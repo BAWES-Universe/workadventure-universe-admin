@@ -1,0 +1,1107 @@
+/**
+ * What a Brick runs on its own computer to look at it (lib/computer-look.ts). Text only, pure: nothing here reaches a machine.
+ *
+ * It is a FIXED program with four verbs (system, files, read, search). No command of the person's or of the model's is ever run: a folder, a file name or a word to
+ * search for travels as base64 data and is only ever compared or opened. It only reads. It runs as the computer's own user, never root, and keeps to the home folder:
+ * hidden files and folders (the agent's settings and keys, the browser's profile with its sign-ins) are never listed, read or searched, and a link that leads out of
+ * the home folder or into a hidden one is refused. It travels with the command, so computers made before it need no new image.
+ *
+ * Passwords and keys are taken out HERE, on whole lines of the whole file, before anything is cut into a page or a match: a filter that only sees the cut piece can
+ * miss the words that mark a secret. A file that is a key by its name is never opened. Orbit filters what comes back once more (lib/computer-redact).
+ */
+
+export type LookAsk =
+  | { verb: 'system' }
+  | { verb: 'files'; path?: string; query?: string }
+  | { verb: 'read'; path: string; offset?: number }
+  | { verb: 'search'; query: string; path?: string };
+
+export const LOOK_SCRIPT = String.raw`import base64, bisect, glob, hashlib, json, os, re, shutil, stat, subprocess, sys, time, wave
+
+ask = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))
+HOME = os.path.realpath(os.environ.get('HOME') or '/home/node')
+SKIP = ('node_modules', '__pycache__')
+UNTIL = time.time() + 8
+LISTED = 200
+READ_CHARS = 12000
+MATCHES = 40
+LINE_BYTES = 1000000
+HIDDEN = '[a line with a password or key is not shown]'
+TOO_LONG = '[a very long line is not shown]'
+
+# Files whose whole content is a secret: named and sized, never opened
+KEY_FILE = re.compile(r'(?i)(\.(pem|key|p12|pfx|ppk|jks|keystore|kdbx|env)$|^id_(rsa|dsa|ecdsa|ed25519)(?![a-z0-9]))')
+KEY_BEGIN = re.compile(r'-----BEGIN[A-Z0-9 ]{0,100}PRIVATE KEY[A-Z0-9 ]{0,100}-----')
+KEY_END = re.compile(r'-----END[A-Z0-9 ]{0,100}PRIVATE KEY[A-Z0-9 ]{0,100}-----')
+# A secret's name, one definition for every rule below (lib/computer-redact says the same). Every repeat has a limit, so one very long line cannot stall a look
+NAMES = r'(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key)s?|token|authorization|x-auth-token|(?<![a-z])auth_config|(?:docker|registry)[_-]?auth[_-]?config|dockerconfigjson|dockercfg)\d{0,4}(?![a-z0-9])[\w-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))'
+# Every name for a secret holds one of these (lower-cased)
+NAME_HINTS = ('pass', 'secret', 'credential', 'key', 'token', 'auth', 'pwd', 'pin', 'pw', 'docker')
+# The shapes of a secret on one line, each with the words one of which it cannot do without: a line is tried only against those it could match, which spares most lines of a large file
+SECRETS = [(words, re.compile(shape)) for words, shape in (
+    (NAME_HINTS, r'(?i)' + NAMES + r'["\']?\s*(:|=>|=)\s*["\']?[^\s"\']'),
+    (('cjt_',), r'\bcjt_[A-Za-z0-9_-]+'),
+    (('k-',), r'\b(sk|pk|rk)-[A-Za-z0-9_-]{8,}'),
+    (('k_',), r'\b(sk|rk)_(live|test)_[A-Za-z0-9]{8,}'),
+    (('whsec_',), r'\bwhsec_[A-Za-z0-9]{8,}'),
+    (('ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_'), r'\b(ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{8,}'),
+    (('glpat-',), r'\bglpat-[A-Za-z0-9_-]{8,}'),
+    (('aiza',), r'\bAIza[A-Za-z0-9_-]{20,}'),
+    (('npm_',), r'\bnpm_[A-Za-z0-9]{20,}'),
+    (('xox',), r'\bxox[abprs]-[A-Za-z0-9-]{8,}'),
+    (('akia',), r'\bAKIA[0-9A-Z]{12,}'),
+    (('eyj',), r'\beyJ[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{6,}|\beyJ[A-Za-z0-9_-]{4000}'),
+    (('authorization', 'x-api-key', 'x-auth-token'), r'(?i)\b(authorization|proxy-authorization|x-api-key|x-auth-token)["\']?\s*[:=]'),
+    (('cookie',), r'(?i)\b(cookie|set-cookie)\s*[:=]\s*\S'),
+    (('bearer',), r'\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+(?!([a-z]+|[A-Z][a-z]+)(?![A-Za-z0-9_~+=]|[./-][A-Za-z0-9._~+/=-]))[A-Za-z0-9._~+/=-]+'),
+    (('basic',), r'\b[Bb][Aa][Ss][Ii][Cc]\s+(?=[A-Za-z0-9._~+/=-]*(\d|[+=_~])|(?=[A-Za-z0-9._~+/=-]{8})[A-Za-z0-9._~+/=-]*[a-z][A-Z])[A-Za-z0-9._~+/=-]{6,}'),
+    (('password', 'passwd', 'token', 'secret', 'api-key', 'apikey', 'auth'), r'(?i)(?<![a-z0-9_])--?(password|passwd|token|secret|api-key|apikey|auth)\b[=\s]+\S'),
+    (('--user', '-u'), r'(?i)(--user|-u)\s+\S+:\S'),
+    # Looked for from the "://", so a very long line is not read again from every letter of it
+    (('://',), r'(?i)(?<=[a-z0-9+.-])://[^\s/@:]+(:[^\s/@]*)?@'),
+)]
+# A line with none of these is tried against no rule at all
+TRIGGERS = tuple(sorted({word for words, _ in SECRETS for word in words} | set(NAME_HINTS)))
+
+# Plain loops: these run for every line of a large file
+def holds_any(text, words):
+    low = text.casefold()
+    for word in words:
+        if word in low:
+            return True
+    return False
+
+def secret_shape(raw):
+    low = raw.casefold()
+    for words, shape in SECRETS:
+        for word in words:
+            if word in low:
+                if shape.search(raw):
+                    return True
+                break
+    return False
+
+# "Basic x" where x is Base64 of "name:password", however short (lib/computer-redact says the same): judged on the whole line, before a page can cut the word off it
+BASIC_RUN = re.compile(r'(?i)\bbasic\s+([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])')
+# A registry login kept as "auth": "..." or _auth=..., also with its value on the next line
+AUTH_RUN = re.compile(r'(?i)(?<![A-Za-z0-9])_?auth["\']?\s*[:=]\s*["\']?([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])')
+AUTH_OPEN = re.compile(r'(?i)(?<![A-Za-z0-9])_?auth["\']?\s*[:=]\s*(?:(?:["\']|[|>][0-9+-]{0,4})\s*)?(?:#.*)?$')
+
+def login(run, unpadded):
+    run = run.replace('-', '+').replace('_', '/')
+    if unpadded and '=' not in run:
+        run += '=' * (-len(run) % 4)
+    bare = run.rstrip('=')
+    if not re.fullmatch(r'[A-Za-z0-9+/]+', bare) or len(run) % 4 or len(run) - len(bare) > 2:
+        return False
+    try:
+        data = base64.b64decode(run, validate=True)
+        decoded = data.decode('utf-8')
+    except ValueError:
+        return False
+    return base64.b64encode(data).decode() == run and ':' in decoded and not re.search(r'[\x00-\x08\x0b-\x1f\x7f]', decoded)
+
+def basic_credential(text):
+    low = text.casefold()
+    if 'basic' in low and any(login(found.group(1), False) for found in BASIC_RUN.finditer(text)):
+        return True
+    return 'auth' in low and any(login(found.group(1), True) for found in AUTH_RUN.finditer(text))
+
+# A secret written over several lines: after a line that names one, what its value leaves open is hidden to its end
+ASSIGNED = re.compile(r'(?i)' + NAMES + r'["\']?\]?\s*(?::=|=>|=(?!=))')
+MAPPED_AT = re.compile(r'(?i)' + NAMES + r'["\']?\s*:(?!=)')
+FLAG_AT = re.compile(r'(?i)(?<![a-z0-9_])--?(?:password|passwd|token|secret|api-key|apikey|auth)\b(?:\s*=|\s)')
+CODE_LINE = re.compile(r'\s*(?:if|elif|while|for|with|else|def|class|return|except|match|case)\b')
+# A value that starts on a later line: nothing, or only what opens one (asked of a value with no space around it)
+NO_VALUE = re.compile(r'(?:[|>][0-9+-]{0,4}|"""|\'\'\'|["\'\x60(\[{]|\\)?\s*(?:(?:#|//).*)?$')
+# A setting written at the start of its line can run on to deeper lines
+SETTING = re.compile(r'(?i)^\s*(?:-\s+)?["\']?[\w.-]{0,200}' + NAMES + r'["\']?\s*[:=]')
+STRING_PREFIX = re.compile(r'(?i)(?<!\w)(?:[rbfu]|rb|br|fr|rf)$')
+KEYWORD = re.compile(r'(?i)password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key|token|authorization|pass|pwd|pin|pw')
+# What may follow a quote that only ends the text a name stands in, as in input("Password: ")
+CLEAN_END = re.compile(r'$|[\s)\],;}+.%:|&<>\\]')
+
+def left_open(text, quote, depth, at=0, until=None):
+    """Reads on through a value: (the quote still open, how many brackets are, where it stopped). It ends at a comma or a closing bracket that is not its own. With "until", only the quotes are followed, up to there."""
+    end = len(text) if until is None else until
+    while at < end:
+        mark = text[at]
+        if quote:
+            if mark == '\\':
+                at += 2
+            elif text.startswith(quote, at):
+                at += len(quote)
+                quote = None
+            else:
+                at += 1
+            continue
+        # A quote inside a word is an apostrophe, unless the word is a string's prefix
+        if mark in '"\'\x60' and (at == 0 or not text[at - 1].isalnum() or STRING_PREFIX.search(text[max(0, at - 3):at])):
+            quote = mark * 3 if text.startswith(mark * 3, at) else mark
+            at += len(quote)
+            continue
+        if until is None:
+            if (mark == '#' or text.startswith('//', at)) and (at == 0 or text[at - 1].isspace()):
+                break
+            if mark in '([{':
+                depth += 1
+            elif mark in ')]}':
+                if not depth:
+                    break
+                depth -= 1
+            elif mark == ',' and not depth:
+                break
+        at += 1
+    return quote, depth, at
+
+def indent_of(line):
+    return len(line) - len(line.lstrip())
+
+def carried_on(held, raw):
+    """What one more line does to a secret being held: (whether it is part of the secret, what is held after it)."""
+    if held['quote'] or held['depth']:
+        quote, depth, _ = left_open(raw, held['quote'], held['depth'])
+        return True, dict(held, quote=quote, depth=depth, next=raw.rstrip().endswith('\\'))
+    if not raw.strip():
+        return False, held
+    indent = indent_of(raw)
+    item = raw.lstrip().startswith('-') and indent == held['indent']
+    if held['next'] or (held['deeper'] and indent > held['indent']) or (held['items'] and item):
+        quote, depth, _ = left_open(raw.strip(), None, 0)
+        return True, dict(held, quote=quote, depth=depth, next=raw.rstrip().endswith('\\'), items=held['items'] or (held['next'] and item))
+    return False, None
+
+def named_ends(raw):
+    """Where each secret's name on a line, with its separator, ends."""
+    # Each shape needs its own sign, so a line without it is not read for that shape
+    ends = [found.end() for found in ASSIGNED.finditer(raw)] if '=' in raw else []
+    if '-' in raw:
+        ends += [found.end() for found in FLAG_AT.finditer(raw)]
+    if ':' in raw and not CODE_LINE.match(raw):
+        equals = raw.find('=')
+        ends += [found.end() for found in MAPPED_AT.finditer(raw) if equals < 0 or found.start() < equals]
+    return sorted(ends)
+
+def opened(raw):
+    """A line that names a secret: (whether it already holds part of a value that runs on, what is left to hide after it). Every name on the line counts."""
+    ends = named_ends(raw)
+    if not ends:
+        return False, None
+    quote, depth, begun = None, 0, ends[-1]
+    around, followed, read_to = None, 0, 0
+    for end in ends:
+        if end < read_to:
+            continue
+        around, _, followed = left_open(raw, around, 0, followed, end)
+        quote, depth, read_to = left_open(raw, around, 0, end)
+        # A quote that does not end cleanly may as well open the value: read it both ways
+        closer = raw.find(around, end) if around else -1
+        if not (quote or depth) and closer >= 0 and not CLEAN_END.match(raw, closer + len(around)):
+            quote, depth, read_to = left_open(raw, None, 0, end)
+        if quote or depth:
+            begun = end
+            break
+    empty = bool(NO_VALUE.match(raw[ends[-1]:].strip()))
+    slash = raw.rstrip().endswith('\\')
+    runs_on = bool(quote or depth or slash) and not NO_VALUE.match(raw[begun:].strip())
+    return runs_on, {'indent': indent_of(raw), 'quote': quote, 'depth': depth, 'next': slash or (empty and not quote and not depth), 'deeper': empty or bool(SETTING.search(raw)), 'items': False}
+
+def name_on(raw):
+    """All of a hidden line that a search may match: which of the fixed words for a secret stand before its value. Nothing joined to them, so that asking again and again cannot spell a value out."""
+    ends = named_ends(raw)
+    return '\n'.join(found.group(0) for found in KEYWORD.finditer(raw, 0, ends[0])) if ends else ''
+
+# A setting written as two entries of one record, as "- name: DB_PASSWORD" then "value: x", or in JSON: the value is hidden, whichever of the two comes first
+PAIR_NAME = re.compile(r'(?i)(?:^\s*(?:-\s+)?|[{,]\s*)["\']?(name|key)["\']?\s*[:=]\s*["\']?([^"\'\n,{}]{1,200})')
+PAIR_VALUE = re.compile(r'(?i)(?:^\s*(?:-\s+)?|[{,]\s*)["\']?value["\']?\s*[:=]')
+# Request headers that carry a login, written as such a pair
+HEADER_NAME = re.compile(r'(?i)(?:(?:set-)?cookie2?|(?:proxy-)?authorization)$')
+PAIR_HINTS = NAME_HINTS + ('cookie',)
+# Quoted stretches are passed over whole (one left open runs to the end of its line), so only real brackets are counted
+BRACKETS = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?$)|(?<!\w)\'(?:[^\'\\]|\\.)*(?:\'|\\?$)|([{\[])|([}\]])')
+# How far a record is followed from its name, each way, and how many lines are walked that way in all: past that, every value written as a pair is hidden
+RECORD_LINES = 200
+WALKED_LINES = 200000
+
+def secret_named(word):
+    word = word.strip()
+    return holds_any(word, PAIR_HINTS) and (names_secret(word) or bool(HEADER_NAME.match(word)))
+
+def secret_pair(raw):
+    low = raw.casefold()
+    return ('name' in low or 'key' in low) and any(secret_named(found.group(2)) for found in PAIR_NAME.finditer(raw))
+
+def pair_lines(lines):
+    hidden, seen = set(), {}
+    walked = 0
+
+    def value_at(at, end):
+        # The line of the value, and the lines it runs on to
+        if at in hidden:
+            return
+        hidden.add(at)
+        rest = lines[at][end:]
+        quote, depth, _ = left_open(rest, None, 0)
+        deeper = bool(NO_VALUE.match(rest.strip()))
+        indent = indent_of(lines[at])
+        after = at + 1
+        if not rest.strip():
+            # Nothing beside it: a quoted value or a bracket on the next line is it, however far that is indented
+            next_one = after
+            while next_one < len(lines) and not lines[next_one].strip():
+                next_one += 1
+            if next_one < len(lines) and lines[next_one].lstrip()[0] in '"\'\x60[{':
+                quote, depth, _ = left_open(lines[next_one].strip(), None, 0)
+                hidden.update(range(after, next_one + 1))
+                after = next_one + 1
+        while after < len(lines) and after not in hidden and (quote or depth or (deeper and (not lines[after].strip() or indent_of(lines[after]) > indent))):
+            if quote or depth:
+                quote, depth, _ = left_open(lines[after], quote, depth)
+            hidden.add(after)
+            after += 1
+
+    def read(at):
+        # A line's brackets, where its content starts, and the names and values written on it
+        if at not in seen:
+            line = lines[at]
+            low = line.casefold()
+            marks = [(found.start(), 1 if found.group(1) else -1) for found in BRACKETS.finditer(line) if found.lastindex]
+            names = [(found.group(1).lower(), found.start(1), found.end()) for found in PAIR_NAME.finditer(line)] if 'name' in low or 'key' in low else []
+            values = [found.end() for found in PAIR_VALUE.finditer(line)] if 'value' in low else []
+            seen[at] = (marks, len(line) - len(line.lstrip(' \t-')), names, values)
+        return seen[at]
+
+    def forward(at, word, start, end):
+        nonlocal walked
+        marks, column, _, _ = read(at)
+        opened_here = sum(step for place, step in marks if place < start) > 0
+        depth = 0
+        for place, step in marks:
+            if place >= end:
+                depth += step
+                if depth < 0:
+                    return
+        for other in range(at + 1, min(len(lines), at + RECORD_LINES + 1)):
+            walked += 1
+            text = lines[other].strip()
+            if not text:
+                continue
+            marks, content, names, values = read(other)
+
+            def level(place):
+                return depth + sum(step for one, step in marks if one < place)
+
+            if depth == 0:
+                if not opened_here and content < column and not text.startswith(('}', ']')):
+                    return
+                if text.startswith('-') and indent_of(lines[other]) <= indent_of(lines[at]):
+                    return
+            # The same word again, no deeper than the first, begins the next record
+            if content <= column and any(one == word and level(place) == 0 for one, place, _ in names):
+                return
+            if any(level(place) == 0 for place in values):
+                value_at(other, next(place for place in values if level(place) == 0))
+            for _, step in marks:
+                depth += step
+                if depth < 0:
+                    return
+
+    def backward(at, word, start):
+        nonlocal walked
+        marks, column, _, _ = read(at)
+        depth = 0
+        for place, step in reversed(marks):
+            if place < start:
+                depth -= step
+                if depth < 0:
+                    return
+        for other in range(at - 1, max(-1, at - RECORD_LINES - 1), -1):
+            walked += 1
+            text = lines[other].strip()
+            if not text:
+                continue
+            marks, content, names, values = read(other)
+
+            def level(place):
+                return depth - sum(step for one, step in marks if one >= place)
+
+            if depth == 0 and content < column and not text.startswith(('{', '[', '}', ']')) and not any(step > 0 for _, step in marks):
+                return
+            # The same word again, no deeper than the first, begins the next record
+            if content <= column and any(one == word and level(place) == 0 for one, place, _ in names):
+                return
+            for place in values:
+                if level(place) == 0:
+                    value_at(other, place)
+                    break
+            for _, step in reversed(marks):
+                depth -= step
+                if depth < 0:
+                    return
+            if depth == 0 and text.startswith('-'):
+                return
+
+    for at, line in enumerate(lines):
+        low = line.casefold()
+        if 'name' not in low and 'key' not in low:
+            continue
+        named = [found for found in PAIR_NAME.finditer(line) if secret_named(found.group(2))]
+        if not named:
+            continue
+        beside = PAIR_VALUE.search(line)
+        if beside:
+            value_at(at, beside.end())
+        if walked > WALKED_LINES:
+            for other, one in enumerate(lines):
+                found = PAIR_VALUE.search(one) if 'value' in one.casefold() else None
+                if found:
+                    value_at(other, found.end())
+            break
+        for found in (named[0], named[-1]) if len(named) > 1 else named:
+            forward(at, found.group(1).lower(), found.start(1), found.end())
+            if not line.lstrip().startswith('-'):
+                backward(at, found.group(1).lower(), found.start(1))
+    return hidden
+
+# Secrets written as markup are found in the file as a whole, never line by line: a tag or an element is one unit, and an element reaches past its line only to its own closing tag (lib/computer-redact says the same)
+MARKUP_BYTES = 4000000
+# The name is taken whole before anything after it is tried, so a long run that never closes is read once
+MARKUP = re.compile(r'<(/?)([^\W\d][\w.:-]*)(?![\w.:-])([^<>"\']*(?:(?:"[^"<]*"|\'[^\'<]*\')[^<>"\']*)*)>')
+ATTRIBUTE = re.compile(r'(?<![\w.:-])([\w.:-]+)\s*=\s*("[^"]*"|\'[^\']*\'|[^\s"\'=<>]+)')
+# A closed comment; one that never closes is only text, and each try stops at the next one, so many of them stay quick
+COMMENT = re.compile(r'<!--[^<-]*(?:(?:<(?!!--)|-(?!->))[^<-]*)*-->')
+ENTITY = re.compile(r'(?i)&(?:(lt|#0{0,6}60|#x0{0,6}3c)|(gt|#0{0,6}62|#x0{0,6}3e)|(quot|#0{0,6}34|#x0{0,6}22));')
+QUOTED = re.compile(r'=\s*(?:"[^"\n]*"|\'[^\'\n]*\')')
+SECRET_WORD = re.compile(r'(?i)' + NAMES)
+CAMEL = re.compile(r'(?<=[a-z])(?=[A-Z])')
+ONE_WORD_LINE = re.compile(r'[^\s<]+[ \t\r]*(?=\n|\Z)')
+# Past the part read whole: a secret's name in a tag, or as the word of a <key> or <name>
+OPEN_TAG = re.compile(r'<(?!/)([^<>]{1,200})')
+NAMING_TAG = re.compile(r'(?i)<(?:[\w.-]{0,60}:)?(?:key|name)\b[^<>]{0,200}>([^<]{1,200})')
+
+def named_in_tags(read):
+    return any(holds_any(part, NAME_HINTS) and names_secret(part) for part in OPEN_TAG.findall(read) + NAMING_TAG.findall(read))
+
+# Parts of a web page: one of these named for a password box holds the page's words, not the password
+# Elements that are a value: named by their id for a secret, their own words are it
+# Elements inside such a one that carry its value
+CARRIERS = ('constructor-arg', 'string', 'value')
+PAGE_TAGS = ('a', 'article', 'aside', 'body', 'br', 'button', 'dialog', 'div', 'fieldset', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'html', 'img', 'input', 'label', 'li', 'link', 'main', 'meta',
+             'nav', 'ol', 'p', 'section', 'select', 'span', 'svg', 'table', 'tbody', 'td', 'textarea', 'tr', 'ul')
+# What an id can name without what is inside being a setting's value: parts of a page, of a drawing or of a written work
+PAGE_PARTS = frozenset(PAGE_TAGS + ('abbr', 'blockquote', 'canvas', 'caption', 'chapter', 'circle', 'code', 'defs', 'desc', 'details', 'em', 'figcaption', 'figure', 'g', 'head', 'iframe', 'legend', 'line', 'marker',
+                                    'mask', 'menu', 'meter', 'noscript', 'optgroup', 'option', 'output', 'path', 'pattern', 'pre', 'progress', 'rect', 'small', 'strong', 'summary', 'symbol', 'tbody', 'template', 'text',
+                                    'tfoot', 'th', 'thead', 'title', 'tspan', 'use', 'video', 'audio'))
+REFERENCE = re.compile(r'@\+?(?:[\w.]+:)?[a-z]+/[\w.]+|\{\{\s*[\w.]*\s*\}\}|\$\{[A-Za-z_][\w.]*\}')
+EXPRESSION = re.compile(r'\{[A-Za-z_$][\w$.?]*\}')
+EXPRESSIONS = re.compile(r'\{[^{}]*\}')
+
+def names_secret(word):
+    # Also when the word is joined on in camel case, as passwordHash
+    return bool(SECRET_WORD.search(word) or SECRET_WORD.search(CAMEL.sub('_', word)))
+
+def unescaped(one):
+    pad = ' ' * (len(one.group(0)) - 1)
+    return pad + ('<' if one.group(1) else '>' if one.group(2) else '"')
+
+def markup_spans(text, unclosed=None):
+    # The stretches of a text that hold a secret written as markup. It is read as it is, with escaped markup read as markup, and with signs inside quoted values set aside (every place stays where it was)
+    readings = [text]
+    if ENTITY.search(text):
+        readings.append(ENTITY.sub(unescaped, text))
+    for reading in list(readings):
+        plain = QUOTED.sub(lambda one: one.group(0).replace('<', '_').replace('>', '_'), reading)
+        if plain != reading:
+            readings.append(plain)
+    ends = [found.start() for found in re.finditer('\n', text)]
+    spans = []
+    for reading in readings:
+        spans += tag_spans(COMMENT.sub(lambda one: ' ' * len(one.group(0)), reading), ends, unclosed)
+        # What was commented out is read too, on its own
+        for comment in COMMENT.finditer(reading):
+            at = comment.start() + 4
+            inner = comment.group(0)[4:-3]
+            spans += [(at + start, at + end) for start, end in tag_spans(inner, [found.start() for found in re.finditer('\n', inner)])]
+    return spans
+
+def points(value, quoted):
+    # A value that only names another: a resource, a template's variable, or an expression in page code
+    return bool(REFERENCE.fullmatch(value) or (not quoted and EXPRESSION.fullmatch(value.rstrip('/'))))
+
+def tag_spans(flat, ends, unclosed=None):
+    # Given a set as unclosed, the elements that hold a secret and never close in this text are noted in it, as (where, name)
+    tags = []
+    for found in MARKUP.finditer(flat):
+        kind = 'close' if found.group(1) else 'self' if found.group(3).rstrip().endswith('/') else 'open'
+        tags.append((kind, found.start(), found.end(), found.group(2), found.group(3)))
+    waiting, partner = {}, {}
+    for at, (kind, _, _, name, _) in enumerate(tags):
+        if kind == 'open':
+            waiting.setdefault(name, []).append(at)
+        elif kind == 'close' and waiting.get(name):
+            partner[waiting[name].pop()] = at
+    parent, values, around = {}, {}, []
+    for at, (kind, _, _, name, _) in enumerate(tags):
+        while around and partner[around[-1]] <= at:
+            around.pop()
+        if kind == 'close':
+            continue
+        parent[at] = around[-1] if around else None
+        if parent[at] is not None and name.rsplit(':', 1)[-1].lower() == 'value':
+            values.setdefault(parent[at], []).append(at)
+        if at in partner:
+            around.append(at)
+
+    def whole(at):
+        return (tags[at][1], tags[partner[at]][2] if at in partner else tags[at][2])
+
+    # How many stretches of bare words lie before each tag
+    words = [0]
+    for at, tag in enumerate(tags):
+        gap = flat[tag[2]:tags[at + 1][1]] if at + 1 < len(tags) else ''
+        words.append(words[-1] + bool(gap.strip() and EXPRESSIONS.sub('', COMMENT.sub('', gap)).strip()))
+
+    spans, seen = [], set()
+    # The elements named by their id for a secret, and the tags inside one
+    by_id, under = set(), set()
+    for at, (kind, start, end, name, attributes) in enumerate(tags):
+        if kind == 'close':
+            continue
+        last = tags[partner[at]][2] if at in partner else None
+        leaf = at in partner and partner[at] == at + 1
+        inner = flat[end:tags[at + 1][1]] if leaf else ''
+        one_word = len(inner.split()) == 1
+        local = name.rsplit(':', 1)[-1].lower()
+        written_pairs = [(found.group(1), found.group(2).strip('"\''), found.group(2)[:1] in ('"', "'")) for found in ATTRIBUTE.finditer(attributes)]
+        pairs = [(written.rsplit(':', 1)[-1].lower(), written, value) for written, value, _ in written_pairs]
+        literal = [(written.rsplit(':', 1)[-1].lower(), value) for written, value, quoted in written_pairs if value and not points(value, quoted)]
+        # An element named for a secret, as <password>...</password>
+        if SECRET_WORD.search(name):
+            if last:
+                spans.append((start, last))
+            else:
+                # Never closed: the one word written straight after it, when the tag begins its line
+                line = bisect.bisect_left(ends, start)
+                word = ONE_WORD_LINE.match(flat, end)
+                if word and not flat[ends[line - 1] + 1 if line else 0:start].strip():
+                    spans.append((start, word.end()))
+            if pairs:
+                spans.append((start, end))
+        elif one_word and names_secret(name):
+            spans.append((start, last))
+        # A tag that carries one: password="x", or a password box with its value
+        holds = any(key == 'value' and value for key, _, value in pairs)
+        boxed = holds and any(key == 'type' and value.lower() == 'password' for key, _, value in pairs)
+        if boxed or any(value and names_secret(written) for _, written, value in pairs):
+            spans.append((start, end))
+        # A tag that says it is one: key="password", with the value beside it or inside it. An id names what it is on: a value beside it is hidden, and so is all that a data element holds.
+        # An id that only points at a resource names a control, so it hides a value written beside it and no more
+        called = any(key in ('name', 'key') and names_secret(value) for key, _, value in pairs)
+        named = any(key == 'id' and names_secret(value) for key, _, value in pairs)
+        known = any(key == 'id' and names_secret(value) for key, value in literal)
+        carries = any(key in ('value', 'text') for key, _ in literal)
+        if parent.get(at) in by_id or parent.get(at) in under:
+            under.add(at)
+            if carries:
+                spans.append((start, end))
+            if local in CARRIERS:
+                spans.append(whole(at))
+        if known:
+            by_id.add(at)
+        if called or (named and carries):
+            spans.append((start, end))
+        # A part of a page or of a picture, and a component that holds no words of its own, stay readable
+        part = local in PAGE_PARTS or (name[:1].isupper() and at in partner and words[partner[at]] == words[at])
+        if last and ((called and (local not in PAGE_TAGS or one_word)) or (known and (one_word or not part))):
+            spans.append((start, last))
+        if unclosed is not None and kind == 'open' and last is None and (names_secret(name) or (called and local not in PAGE_TAGS) or (known and local not in PAGE_PARTS)):
+            unclosed.add((start, name))
+        # A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
+        if local in ('key', 'name') and leaf and names_secret(inner):
+            spans.append((start, last))
+            after = at + 2
+            if after < len(tags) and tags[after][0] != 'close' and not flat[last:tags[after][1]].strip():
+                if after in partner:
+                    spans.append(whole(after))
+                else:
+                    value = re.compile(r'\S').search(flat, tags[after][2])
+                    if value:
+                        line = bisect.bisect_left(ends, value.start())
+                        spans.append((tags[after][1], ends[line] if line < len(ends) else len(flat)))
+                    else:
+                        spans.append(whole(after))
+                    if unclosed is not None and tags[after][0] == 'open':
+                        unclosed.add((tags[after][1], tags[after][3]))
+            holder = parent[at]
+            if holder is not None and holder not in seen and tags[holder][3].rsplit(':', 1)[-1].lower() not in PAGE_TAGS:
+                seen.add(holder)
+                spans += [whole(one) for one in values.get(holder, [])]
+    return spans
+
+def markup_lines(data):
+    # (the numbers of the lines that hold a secret written as markup, and for a file too large to read whole, the line from which each is judged alone)
+    text = data[:MARKUP_BYTES].decode('utf-8', 'replace')
+    ends = [found.start() for found in re.finditer('\n', text)]
+    cut = len(data) > MARKUP_BYTES
+    lines, done, unclosed = set(), 0, set() if cut else None
+    # Every rule here needs a secret's name somewhere, so a text without one is not read as markup at all
+    for start, end in sorted(markup_spans(text, unclosed)) if holds_any(text, NAME_HINTS) else ():
+        first, last = bisect.bisect_left(ends, start), bisect.bisect_left(ends, max(start, end - 1))
+        lines.update(range(max(first, done), last + 1))
+        done = max(done, last + 1)
+    if holds_any(text, PAIR_HINTS):
+        lines |= pair_lines(text.split('\n'))
+    crossing = {(bisect.bisect_left(ends, start), name) for start, name in unclosed or ()}
+    return lines, max(0, len(ends) - 200) if cut else None, crossing
+
+CROSS_TAG = re.compile(r'<(/?)([^\W\d][\w.:-]*)(?![\w.:-])([^<>]{0,2000})')
+
+def crossing_lines(handle, opened_at):
+    # Where each element that holds a secret and goes on past the part read whole closes: the stretches of lines from its first to its last, found in one reading of the file.
+    # One that never closes anywhere is no element, and is judged as in a small file
+    wanted = {name for _, name in opened_at}
+    waiting, stretches, number = {}, [], 0
+    handle.seek(0)
+    while True:
+        data = handle.readline(LINE_BYTES)
+        if not data:
+            return sorted(stretches)
+        if b'<' in data or b'&' in data:
+            read = data.decode('utf-8', 'replace')
+            if '&' in read:
+                read = ENTITY.sub(unescaped, read)
+            if '<!--' in read:
+                read = COMMENT.sub(' ', read)
+            for found in CROSS_TAG.finditer(read):
+                name = found.group(2)
+                if name not in wanted:
+                    continue
+                if found.group(1):
+                    if waiting.get(name):
+                        first = waiting[name].pop()
+                        if (first, name) in opened_at:
+                            stretches.append((first, number))
+                elif not found.group(3).rstrip().endswith('/'):
+                    waiting.setdefault(name, []).append(number)
+        if data.endswith(b'\n'):
+            number += 1
+
+def judged(handle):
+    """Each line of a file as it may be shown, with what a search may match in it: (shown, findable). A private key block is hidden from its first line to its last, and so is a secret written over several lines."""
+    in_key = False
+    held = None
+    withheld = False
+    handle.seek(0)
+    markup, alone, crossing = markup_lines(handle.read(MARKUP_BYTES + 1))
+    stretches = crossing_lines(handle, crossing) if crossing else []
+    next_stretch, hidden_to, auth_open = 0, -1, False
+    handle.seek(0)
+    number = -1
+    while True:
+        data = handle.readline(LINE_BYTES)
+        if not data:
+            return
+        long = False
+        # A line too long to judge is read through: a key that begins or ends in it still counts, and after one that names a secret nothing more is shown
+        piece = data.decode('utf-8', 'replace')
+        named = False
+        tail = ''
+        while data and not data.endswith(b'\n'):
+            more = handle.readline(LINE_BYTES)
+            if not more:
+                break
+            if not long:
+                long = True
+                tail = piece[-300:]
+                named = bool(named_ends(piece))
+                for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
+                    in_key = found.re is KEY_BEGIN
+            data = more
+            piece = tail + more.decode('utf-8', 'replace')
+            tail = piece[-300:]
+            named = named or bool(named_ends(piece))
+            for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
+                in_key = found.re is KEY_BEGIN
+        number += 1
+        while next_stretch < len(stretches) and stretches[next_stretch][0] <= number:
+            hidden_to = max(hidden_to, stretches[next_stretch][1])
+            next_stretch += 1
+        if long:
+            withheld = withheld or named or held is not None
+            yield TOO_LONG + '\n', ''
+            continue
+        line = piece
+        end = '\n' if line.endswith('\n') else ''
+        raw = line[:len(line) - len(end)]
+        # Past the part of a very large file that was read whole: a tag that names a secret ends what is shown
+        worth = holds_any(raw, TRIGGERS)
+        if (worth or holds_any(raw, ('cookie',))) and alone is not None and number >= alone and number not in markup:
+            read = ENTITY.sub(unescaped, raw) if '&' in raw else raw
+            if ('<' in read and named_in_tags(read)) or secret_pair(raw):
+                withheld = True
+        if withheld:
+            yield HIDDEN + end, ''
+            continue
+        begins = KEY_BEGIN.search(raw)
+        crossed = number <= hidden_to
+        # The line after an "auth": that holds its login
+        if auth_open and raw.strip():
+            crossed = crossed or basic_credential('auth: ' + raw.strip().lstrip('"\''))
+            auth_open = False
+        if worth and AUTH_OPEN.search(raw):
+            auth_open = True
+        carried = False
+        if held:
+            carried, held = carried_on(held, raw)
+        if worth and (':' in raw or '=' in raw or '-' in raw) and not (held and (held['quote'] or held['depth'])):
+            runs_on, found = opened(raw)
+            if found:
+                carried = carried or runs_on
+                if held:
+                    found = dict(found, indent=min(found['indent'], held['indent']), next=found['next'] or held['next'], deeper=found['deeper'] or held['deeper'], items=held['items'])
+                held = found
+        if begins or in_key:
+            in_key = not KEY_END.search(raw, begins.end() if begins else 0)
+            yield HIDDEN + end, ''
+        elif carried or crossed or number in markup:
+            yield HIDDEN + end, ''
+        elif worth and (basic_credential(raw) or secret_shape(raw)):
+            yield HIDDEN + end, name_on(raw)
+        else:
+            yield raw + end, raw
+
+def open_folder(real):
+    """Opens a folder the way it was checked: one step at a time from home, following no link that was put in the way since."""
+    folder = os.open(HOME, os.O_RDONLY | os.O_DIRECTORY)
+    for part in [] if real == HOME else os.path.relpath(real, HOME).split(os.sep):
+        try:
+            inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+        finally:
+            os.close(folder)
+        folder = inner
+    return folder
+
+def open_inside(real):
+    """Opens a file the same way."""
+    folder = open_folder(os.path.dirname(real))
+    try:
+        return os.open(os.path.basename(real), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    finally:
+        os.close(folder)
+
+def inside(relative):
+    real = os.path.realpath(os.path.join(HOME, relative or '.'))
+    if real == HOME:
+        return real
+    if not real.startswith(HOME + os.sep):
+        return None
+    if any(part.startswith('.') for part in os.path.relpath(real, HOME).split(os.sep)):
+        return None
+    return real
+
+def walk(base, state):
+    seen = 0
+    # The folder asked for is opened the checked way, and each one under it from the one above: a link put in the way is not followed
+    try:
+        top = open_folder(base)
+    except OSError:
+        return
+    try:
+        for root, dirs, files, here in os.fwalk('.', dir_fd=top, follow_symlinks=False):
+            dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in SKIP)
+            for name in files:
+                seen += 1
+                if seen > 50000 or time.time() > UNTIL:
+                    state['cut'] = True
+                    return
+                if name.startswith('.'):
+                    continue
+                full = os.path.normpath(os.path.join(base, root, name))
+                try:
+                    info = os.stat(name, dir_fd=here, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    yield full, os.path.relpath(full, HOME), info
+    finally:
+        os.close(top)
+
+def clean(text):
+    return text.encode('utf-8', 'replace').decode('utf-8')
+
+MEDIA = ('.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.opus', '.mp4', '.mov', '.webm', '.mkv')
+BITRATES = {3: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320), 2: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)}
+RATES = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+
+def mp3_seconds(data):
+    at = 0
+    if data[:3] == b'ID3' and len(data) > 10:
+        at = 10 + ((data[6] & 127) << 21 | (data[7] & 127) << 14 | (data[8] & 127) << 7 | (data[9] & 127))
+    total = 0.0
+    frames = 0
+    while at + 4 <= len(data):
+        version = (data[at + 1] >> 3) & 3
+        index = data[at + 2] >> 4
+        rate_index = (data[at + 2] >> 2) & 3
+        if data[at] != 255 or (data[at + 1] & 224) != 224 or version == 1 or (data[at + 1] >> 1) & 3 != 1 or index in (0, 15) or rate_index == 3:
+            at += 1
+            continue
+        rate = RATES[version][rate_index]
+        total += (1152 if version == 3 else 576) / rate
+        frames += 1
+        at += (144 if version == 3 else 72) * BITRATES[3 if version == 3 else 2][index] * 1000 // rate + ((data[at + 2] >> 1) & 1)
+    return total if frames > 3 else None
+
+def seconds_of(handle, path, size):
+    name = path.lower()
+    if not name.endswith(MEDIA) or time.time() > UNTIL:
+        return None
+    try:
+        if shutil.which('ffprobe'):
+            done = subprocess.run(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', '/proc/self/fd/%d' % handle.fileno()], capture_output=True, text=True, timeout=3, pass_fds=(handle.fileno(),))
+            if done.returncode == 0:
+                return round(float(done.stdout.strip()), 1)
+        if name.endswith('.wav'):
+            handle.seek(0)
+            with wave.open(handle, 'rb') as sound:
+                return round(sound.getnframes() / sound.getframerate(), 1)
+        if name.endswith('.mp3') and size <= 30000000:
+            handle.seek(0)
+            found = mp3_seconds(handle.read())
+            return None if found is None else round(found, 1)
+    except Exception:
+        return None
+    return None
+
+def sha_of(handle):
+    total = hashlib.sha256()
+    handle.seek(0)
+    for piece in iter(lambda: handle.read(1048576), b''):
+        total.update(piece)
+    return total.hexdigest()
+
+def files(path, query, limit):
+    base = inside(path)
+    if base is None or not os.path.isdir(base):
+        return {'missing': True}
+    want = (query or '').lower()
+    state = {'cut': False}
+    found = []
+    total = 0
+    for full, relative, info in walk(base, state):
+        if want and want not in relative.lower():
+            continue
+        total += info.st_size
+        found.append((info.st_mtime, info.st_size, clean(relative)))
+    found.sort(reverse=True)
+    items = [{'path': r, 'bytes': s, 'modifiedAt': int(m)} for m, s, r in found[:limit]]
+    return {'items': items, 'count': len(found), 'bytes': total, 'more': len(found) > limit or state['cut']}
+
+def read(path, offset):
+    real = inside(path)
+    if real is None or real == HOME or not os.path.exists(real):
+        return {'missing': True}
+    if os.path.isdir(real):
+        return {'folder': True, 'listing': files(path, None, 100)}
+    try:
+        descriptor = open_inside(real)
+    except OSError:
+        return {'missing': True}
+    with os.fdopen(descriptor, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return {'missing': True}
+        out = {'bytes': info.st_size, 'modifiedAt': int(info.st_mtime)}
+        if KEY_FILE.search(os.path.basename(real)):
+            out['withheld'] = True
+            return out
+        length = seconds_of(handle, real, info.st_size)
+        if length is not None:
+            out['seconds'] = length
+        handle.seek(0)
+        head = handle.read(8192)
+        if info.st_size <= 100000000:
+            out['sha256'] = sha_of(handle)
+        if b'\0' in head or real.lower().endswith(MEDIA):
+            out['binary'] = True
+            return out
+        # Positions are counted in the text as it may be shown, and a page ends where a line does
+        start = max(0, int(offset or 0))
+        handle.seek(0)
+        at = 0
+        took = 0
+        page = []
+        following = None
+        last = ''
+        for shown, _ in judged(handle):
+            if shown.startswith(HIDDEN) and last.startswith(HIDDEN):
+                continue
+            last = shown
+            end = at + len(shown)
+            if end > start:
+                piece = shown[max(0, start - at):]
+                if took + len(piece) > READ_CHARS:
+                    if took:
+                        following = at
+                    else:
+                        page.append(piece[:READ_CHARS])
+                        following = max(at, start) + READ_CHARS
+                    break
+                page.append(piece)
+                took += len(piece)
+            at = end
+        out['offset'] = start
+        out['next'] = following
+        out['text'] = ''.join(page)
+        return out
+
+def search(query, path):
+    base = inside(path)
+    want = (query or '').lower()
+    if base is None or not os.path.isdir(base) or not want:
+        return {'missing': True}
+    state = {'cut': False}
+    matches = []
+    for full, relative, info in walk(base, state):
+        if info.st_size > 2000000 or KEY_FILE.search(os.path.basename(full)):
+            continue
+        try:
+            with os.fdopen(open_inside(full), 'rb') as handle:
+                opened_as = os.fstat(handle.fileno())
+                if not stat.S_ISREG(opened_as.st_mode) or opened_as.st_size > 2000000 or b'\0' in handle.read(8192):
+                    continue
+                handle.seek(0)
+                for number, (shown, findable) in enumerate(judged(handle), 1):
+                    found = findable.lower().find(want)
+                    if found < 0:
+                        continue
+                    text = shown.rstrip('\n')
+                    if text != HIDDEN:
+                        text = text[max(0, found - 100):found + 140]
+                    matches.append({'path': clean(relative), 'line': number, 'text': text})
+                    if len(matches) >= MATCHES:
+                        return {'matches': matches, 'more': True}
+        except OSError:
+            continue
+    return {'matches': matches, 'more': state['cut']}
+
+def text_of(path):
+    try:
+        with open(path, 'r', errors='replace') as handle:
+            return handle.read()
+    except OSError:
+        return ''
+
+def version_of(command):
+    if not shutil.which(command):
+        return None
+    try:
+        done = subprocess.run([command, '--version'], capture_output=True, text=True, timeout=3)
+        return (done.stdout or done.stderr).strip().split('\n')[0][:80] or None
+    except Exception:
+        return None
+
+def added_packages():
+    built = set(text_of('/usr/local/share/universe/manual-packages.txt').split())
+    if not built:
+        return None
+    try:
+        done = subprocess.run(['apt-mark', 'showmanual'], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return None
+    if done.returncode != 0:
+        return None
+    return sorted(set(done.stdout.split()) - built)[:150]
+
+def python_packages():
+    names = []
+    for folder in glob.glob(os.path.join(HOME, '.local/lib/python*/site-packages/*.dist-info')):
+        parts = os.path.basename(folder)[:-len('.dist-info')].rsplit('-', 1)
+        names.append(' '.join(parts))
+    return sorted(set(names))[:150]
+
+def node_packages():
+    names = []
+    for root in ('.npm-global/lib/node_modules', '.local/lib/node_modules', 'node_modules'):
+        base = os.path.join(HOME, root)
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.startswith('.'):
+                continue
+            if entry.startswith('@'):
+                try:
+                    names.extend(entry + '/' + inner for inner in os.listdir(os.path.join(base, entry)))
+                except OSError:
+                    pass
+            else:
+                names.append(entry)
+    return sorted(set(names))[:150]
+
+def running():
+    counts = {}
+    mine = os.getuid()
+    for folder in glob.glob('/proc/[0-9]*'):
+        if folder == '/proc/' + str(os.getpid()):
+            continue
+        try:
+            if os.stat(folder).st_uid != mine:
+                continue
+        except OSError:
+            continue
+        name = text_of(folder + '/comm').strip()
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+    return [{'name': n, 'count': c} for n, c in sorted(counts.items())][:60]
+
+def system():
+    release = {}
+    for line in text_of('/etc/os-release').split('\n'):
+        key, _, value = line.partition('=')
+        release[key] = value.strip().strip('"')
+    state = {'cut': False}
+    count = 0
+    used = 0
+    media = []
+    for full, relative, info in walk(HOME, state):
+        count += 1
+        used += info.st_size
+        if relative.lower().endswith(MEDIA):
+            media.append((info.st_mtime, info.st_size, full, clean(relative)))
+    media.sort(reverse=True)
+    lengths = []
+    for changed, size, full, relative in media[:30]:
+        try:
+            with os.fdopen(open_inside(full), 'rb') as handle:
+                length = seconds_of(handle, full, size)
+        except OSError:
+            continue
+        if length is not None:
+            lengths.append({'path': relative, 'bytes': size, 'seconds': length, 'modifiedAt': int(changed)})
+    tools = {name: version_of(name) for name in ('chromium', 'python3', 'node', 'git', 'ffmpeg')}
+    return {
+        'os': release.get('PRETTY_NAME') or 'Linux',
+        'homeFiles': count,
+        'homeBytes': used,
+        'homeCounted': not state['cut'],
+        'programs': running(),
+        'media': lengths,
+        'tools': {k: v for k, v in tools.items() if v},
+        'added': {'system': added_packages(), 'python': python_packages(), 'node': node_packages()},
+    }
+
+verb = ask.get('verb')
+if verb == 'system':
+    answer = system()
+elif verb == 'files':
+    answer = files(ask.get('path'), ask.get('query'), LISTED)
+elif verb == 'read':
+    answer = read(ask.get('path'), ask.get('offset'))
+elif verb == 'search':
+    answer = search(ask.get('query'), ask.get('path'))
+else:
+    answer = {'missing': True}
+print('universe-look ' + json.dumps(answer))
+`;
+
+/** The command for one look. Both the program and what is asked travel as base64, so no word of the person's or the model's ever reaches the shell as words. `timeout` ends a look that hangs on the machine itself. */
+export function lookCommand(ask: LookAsk): string {
+  const script = Buffer.from(LOOK_SCRIPT, 'utf8').toString('base64');
+  const asked = Buffer.from(JSON.stringify(ask), 'utf8').toString('base64');
+  return `printf %s '${script}' | base64 -d | timeout 15 python3 -I - '${asked}'`;
+}
+
+/** The one line the program answers with; null for anything else (nothing from the machine is trusted as it comes). */
+export function parseLookAnswer(stdout: string): Record<string, unknown> | null {
+  const line = stdout.split('\n').find((one) => one.startsWith('universe-look '));
+  if (!line) return null;
+  try {
+    const value: unknown = JSON.parse(line.slice('universe-look '.length));
+    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+const LINE_MAX = 120;
+const LIST_MAX = 150;
+
+/** One name the computer gave (a program, a package, a version): on one line, short. Null for anything that is not words. */
+const word = (value: unknown, max: number = LINE_MAX): string | null => {
+  if (typeof value !== 'string') return null;
+  const one = value.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim();
+  return one ? Array.from(one).slice(0, max).join('') : null;
+};
+const words = (value: unknown): string[] | null => (Array.isArray(value) ? value.map((one) => word(one)).filter((one): one is string => one !== null).slice(0, LIST_MAX) : null);
+const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0);
+const record = (value: unknown): Record<string, unknown> => (value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
+
+/** What is on a computer besides its files, as the computer said it. */
+export interface Inventory {
+  os: string;
+  homeFiles: number;
+  homeBytes: number;
+  /** False when the home folder was too big to count whole: the two numbers are then a floor. */
+  homeCounted: boolean;
+  programs: { name: string; count: number }[];
+  tools: Record<string, string>;
+  /** Software added since the computer was made. `system` is null when it could not be told. */
+  added: { system: string[] | null; python: string[]; node: string[] };
+  /** How long the newest sound and video files play, in seconds. `modifiedAt` (seconds) is when the measured file was last changed. */
+  media: { path: string; bytes: number; seconds: number; modifiedAt: number }[];
+  takenAt: string;
+}
+
+/** The inventory out of what the program answered (or out of what was kept), every field checked; null when it is none. */
+export function inventoryFrom(value: unknown, takenAt?: Date): Inventory | null {
+  const one = record(value);
+  const os = word(one.os);
+  const at = takenAt ? takenAt.toISOString() : word(one.takenAt);
+  if (!os || !at) return null;
+  const added = record(one.added);
+  const tools: Record<string, string> = {};
+  for (const [name, version] of Object.entries(record(one.tools)).slice(0, 10)) {
+    const told = word(version);
+    if (told) tools[name] = told;
+  }
+  return {
+    os,
+    homeFiles: count(one.homeFiles),
+    homeBytes: count(one.homeBytes),
+    homeCounted: one.homeCounted !== false,
+    programs: (Array.isArray(one.programs) ? one.programs : []).slice(0, 60).flatMap((program) => {
+      const name = word(record(program).name, 40);
+      return name ? [{ name, count: count(record(program).count) }] : [];
+    }),
+    tools,
+    added: { system: words(added.system), python: words(added.python) ?? [], node: words(added.node) ?? [] },
+    media: (Array.isArray(one.media) ? one.media : []).slice(0, 30).flatMap((entry) => {
+      const { path, bytes, seconds, modifiedAt } = record(entry);
+      return typeof path === 'string' && path.length <= 300 && typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? [{ path, bytes: count(bytes), seconds, modifiedAt: count(modifiedAt) }] : [];
+    }),
+    takenAt: at,
+  };
+}
+
+/** The inventory kept with a computer's list of files (`brick_computers.files_list`, key `inventory`): taken when its last job ended. */
+export function keptInventory(filesList: unknown): Inventory | null {
+  return inventoryFrom(record(filesList).inventory);
+}
+
+/**
+ * Takes the inventory of a computer a job has just left, before it rests, so the Brick can still say what is on it while it sleeps. Best effort and short:
+ * null when it could not be taken (the one from before then stays). The caller holds the machine awake.
+ */
+export async function takeInventory(run: (command: string) => Promise<{ exitCode: number; stdout: string; truncated: boolean }>, now: Date): Promise<Inventory | null> {
+  try {
+    const done = await run(lookCommand({ verb: 'system' }));
+    if (done.exitCode !== 0 || done.truncated) return null;
+    const answer = parseLookAnswer(done.stdout);
+    return answer ? inventoryFrom(answer, now) : null;
+  } catch (error) {
+    console.error('[Computer] Could not take the inventory of a computer:', error instanceof Error ? error.message : 'unknown');
+    return null;
+  }
+}

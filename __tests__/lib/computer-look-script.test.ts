@@ -1,0 +1,642 @@
+/**
+ * The program a Brick runs on its own computer to look at it (lib/computer-look-script), run for real here by `sh` and `python3` against a throwaway home folder.
+ */
+/** @jest-environment node */
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { inventoryFrom, lookCommand, parseLookAnswer, type LookAsk } from '@/lib/computer-look-script';
+import { HIDDEN_LINE, redactFileText } from '@/lib/computer-redact';
+
+let home: string;
+let outside: string;
+
+interface Answer {
+  items: { path: string }[];
+  count: number;
+  more: boolean;
+  text: string;
+  matches: unknown[];
+}
+
+const run = (ask: LookAsk) => parseLookAnswer(execFileSync('sh', ['-c', lookCommand(ask)], { env: { ...process.env, HOME: home }, encoding: 'utf8' })) as unknown as Answer;
+const paths = (answer: Answer) => answer.items.map((item) => item.path).sort();
+
+beforeAll(() => {
+  home = mkdtempSync(join(tmpdir(), 'look-home-'));
+  outside = mkdtempSync(join(tmpdir(), 'look-outside-'));
+  for (const folder of ['Outputs', 'Inputs/job', '.hermes', '.universe', 'node_modules/x']) mkdirSync(join(home, folder), { recursive: true });
+  writeFileSync(join(home, 'Inputs/job/My Song.mp3'), Buffer.from([73, 68, 51, 0, 1, 2]));
+  writeFileSync(join(home, 'Outputs/notes.txt'), 'the tempo is 92\nplenty of reverb\n');
+  writeFileSync(join(home, '.universe/relay.json'), '{"key":"cjt_secretsecret"}');
+  writeFileSync(join(home, '.hermes/config.yaml'), 'api_key: reverb');
+  writeFileSync(join(home, 'node_modules/x/index.js'), 'reverb');
+  writeFileSync(join(outside, 'other.txt'), 'reverb outside');
+  symlinkSync(join(outside, 'other.txt'), join(home, 'Outputs/away.txt'));
+  symlinkSync(join(home, '.universe/relay.json'), join(home, 'Outputs/key.txt'));
+  symlinkSync(outside, join(home, 'Outputs/awaydir'));
+});
+
+afterAll(() => {
+  rmSync(home, { recursive: true, force: true });
+  rmSync(outside, { recursive: true, force: true });
+});
+
+describe('a look at the computer', () => {
+  it('lists the files of the home folder, never a hidden one, a link or installed packages', () => {
+    const answer = run({ verb: 'files' });
+    expect(paths(answer)).toEqual(['Inputs/job/My Song.mp3', 'Outputs/notes.txt']);
+    expect(answer.count).toBe(2);
+    expect(answer.more).toBe(false);
+  });
+
+  it('finds a file by part of its name, whatever the case', () => {
+    expect(paths(run({ verb: 'files', query: '.MP3' }))).toEqual(['Inputs/job/My Song.mp3']);
+    expect(paths(run({ verb: 'files', query: "no such '; echo hi #" }))).toEqual([]);
+  });
+
+  it('reads a text file, and says a file that is not text is not', () => {
+    expect(run({ verb: 'read', path: 'Outputs/notes.txt' })).toMatchObject({ text: 'the tempo is 92\nplenty of reverb\n', offset: 0, next: null });
+    expect(run({ verb: 'read', path: 'Inputs/job/My Song.mp3' })).toMatchObject({ binary: true, bytes: 6 });
+    expect(run({ verb: 'read', path: 'Outputs/notes.txt', offset: 4 }).text).toMatch(/^tempo/);
+    expect(run({ verb: 'read', path: 'Outputs' })).toMatchObject({ folder: true });
+  });
+
+  it.each(['.universe/relay.json', '.hermes/config.yaml', '../other.txt', '/etc/passwd', 'Outputs/away.txt', 'Outputs/key.txt', 'Outputs/awaydir/other.txt', 'Outputs/../.hermes/config.yaml'])('refuses %s', (path) => {
+    expect(run({ verb: 'read', path })).toEqual({ missing: true });
+  });
+
+  it('refuses to list or search a hidden or outside folder', () => {
+    for (const path of ['.hermes', '..', 'Outputs/awaydir']) {
+      expect(run({ verb: 'files', path })).toEqual({ missing: true });
+      expect(run({ verb: 'search', query: 'reverb', path })).toEqual({ missing: true });
+    }
+  });
+
+  it('searches inside the files it may read only', () => {
+    expect(run({ verb: 'search', query: 'REVERB' }).matches).toEqual([{ path: 'Outputs/notes.txt', line: 2, text: 'plenty of reverb' }]);
+  });
+
+  it('says what is on the computer and how full it is', () => {
+    const inventory = inventoryFrom(run({ verb: 'system' }), new Date('2026-12-23T09:00:00Z'));
+    expect(inventory).toMatchObject({ homeFiles: 2, homeCounted: true, takenAt: '2026-12-23T09:00:00.000Z' });
+    expect(inventory?.os).toBeTruthy();
+    expect(inventory?.tools.python3).toMatch(/Python/);
+  });
+
+  it('says how long a sound plays and what exactly the file is', () => {
+    // Two seconds of 8 kHz mono silence
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0);
+    header.writeUInt32LE(36 + 32000, 4);
+    header.write('WAVEfmt ', 8);
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(8000, 24);
+    header.writeUInt32LE(16000, 28);
+    header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34);
+    header.write('data', 36);
+    header.writeUInt32LE(32000, 40);
+    writeFileSync(join(home, 'Outputs/beat.wav'), Buffer.concat([header, Buffer.alloc(32000)]));
+    // 100 frames of MPEG-1 layer III at 128 kbps and 44.1 kHz: 2.6 seconds
+    const frame = Buffer.alloc(417);
+    frame.set([0xff, 0xfb, 0x90, 0x00]);
+    writeFileSync(join(home, 'Outputs/song.mp3'), Buffer.concat(Array.from({ length: 100 }, () => frame)));
+    expect(run({ verb: 'read', path: 'Outputs/beat.wav' })).toMatchObject({ binary: true, seconds: 2, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(run({ verb: 'read', path: 'Outputs/song.mp3' })).toMatchObject({ binary: true, seconds: 2.6 });
+    const inventory = inventoryFrom(run({ verb: 'system' }), new Date());
+    expect(inventory?.media.find((one) => one.path === 'Outputs/beat.wav')).toMatchObject({ seconds: 2, bytes: 32044 });
+    rmSync(join(home, 'Outputs/beat.wav'));
+    rmSync(join(home, 'Outputs/song.mp3'));
+  });
+
+  it('takes nothing from an answer it did not ask for', () => {
+    expect(parseLookAnswer('hello\n')).toBeNull();
+    expect(parseLookAnswer('universe-look [1]')).toBeNull();
+    expect(parseLookAnswer('universe-look {broken')).toBeNull();
+    expect(inventoryFrom({ os: 5 }, new Date())).toBeNull();
+  });
+});
+
+describe('text read off the computer', () => {
+  it.each([
+    'password: hunter22',
+    'API_KEY = "abcd1234efgh"',
+    '"client_secret": "zzzzzzzz"',
+    'Authorization: Bearer abc123def456',
+    'git clone https://me:pw@example.com/x.git',
+    'token=cjt_abcdefgh',
+  ])('leaves out the line %s', (line) => {
+    expect(redactFileText(`first\n${line}\nlast`)).toBe(`first\n${HIDDEN_LINE}\nlast`);
+  });
+
+  it('leaves a private key block out whole', () => {
+    expect(redactFileText('a\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA\nAAAA\n-----END OPENSSH PRIVATE KEY-----\nz')).toBe(`a\n${HIDDEN_LINE}\nz`);
+  });
+
+  it('keeps ordinary words and code', () => {
+    const code = 'total=5\nmax_tokens: 4000\nReset your password on the site.\nThe secretary said: hello';
+    expect(redactFileText(code)).toBe(code);
+  });
+});
+
+describe('passwords and keys are taken out on the computer, before anything is cut', () => {
+  const body = 'MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu';
+  const said = (answer: Answer) => JSON.stringify(answer);
+  const write = (name: string, text: string) => writeFileSync(join(home, 'Outputs', name), text);
+  const matches = (query: string) => run({ verb: 'search', query, path: 'Outputs' }).matches as { line: number; text: string }[];
+
+  afterEach(() => {
+    for (const name of ['secret.txt', 'long.json', 'server.pem', 'id_rsa', 'prod.env']) rmSync(join(home, 'Outputs', name), { force: true });
+  });
+
+  it('a private key in an ordinary file: not by search, not by reading into the middle of it', () => {
+    write('secret.txt', `notes\n-----BEGIN RSA PRIVATE KEY-----\n${body}\n${body}\n-----END RSA PRIVATE KEY-----\nafter\n`);
+    expect(matches('MIIB')).toEqual([]);
+    const whole = run({ verb: 'read', path: 'Outputs/secret.txt' });
+    expect(whole.text).toBe(`notes\n${HIDDEN_LINE}\nafter\n`);
+    for (const offset of [6, 10, 30, 70]) expect(said(run({ verb: 'read', path: 'Outputs/secret.txt', offset }))).not.toContain('MIIB');
+  });
+
+  it('a long line with its clue far before the match shows none of it', () => {
+    write('long.json', `{"password": "${'x'.repeat(400)}endofit"}\n`);
+    expect(matches('endofit')).toEqual([]);
+    expect(matches('password')).toEqual([expect.objectContaining({ text: HIDDEN_LINE })]);
+    expect(said(run({ verb: 'read', path: 'Outputs/long.json' }))).not.toContain('xxxx');
+  });
+
+  it('a page ends where a line does, so a value is never cut off from its name', () => {
+    const filler = 'a line of notes\n'.repeat(749);
+    write('secret.txt', `${filler}password: hunter2hunter2\nlast\n`);
+    const first = run({ verb: 'read', path: 'Outputs/secret.txt' }) as unknown as { text: string; next: number };
+    const second = run({ verb: 'read', path: 'Outputs/secret.txt', offset: first.next });
+    expect(first.text.endsWith('\n')).toBe(true);
+    expect(first.text + second.text).toBe(`${filler}${HIDDEN_LINE}\nlast\n`);
+    for (let offset = first.next - 30; offset < first.next + 30; offset += 3) expect(said(run({ verb: 'read', path: 'Outputs/secret.txt', offset }))).not.toContain('hunter');
+  });
+
+  it.each([
+    'PASS=hunter2',
+    'pass: hunter2',
+    'pwd=hunter2',
+    'passphrase: open sesame',
+    'PIN: 4821',
+    'DB_PASSWORD=ab1',
+    'stripe sk_live_51HxAbCdEfGhIj',
+    'maps AIzaSyA1234567890abcdefghijklmnopqrs',
+    'git glpat-AbCdEfGhIjKlMnOp',
+  ])('hides %s, on the computer and in Orbit', (line) => {
+    write('secret.txt', `before\n${line}\n`);
+    expect(run({ verb: 'read', path: 'Outputs/secret.txt' }).text).toBe(`before\n${HIDDEN_LINE}\n`);
+    expect(redactFileText(line)).toBe(HIDDEN_LINE);
+  });
+
+  it.each(['max_tokens: 4000', 'bypass: true', 'the compass = north', 'total=5'])('leaves %s alone', (line) => {
+    write('secret.txt', `${line}\n`);
+    expect(run({ verb: 'read', path: 'Outputs/secret.txt' }).text).toBe(`${line}\n`);
+    expect(redactFileText(line)).toBe(line);
+  });
+
+  it.each(['server.pem', 'id_rsa', 'prod.env'])('never opens %s: its name and size only', (name) => {
+    write(name, 'plain looking words\n');
+    const answer = run({ verb: 'read', path: `Outputs/${name}` }) as unknown as Record<string, unknown>;
+    expect(answer).toMatchObject({ withheld: true, bytes: 20 });
+    expect(answer.text).toBeUndefined();
+    expect(answer.sha256).toBeUndefined();
+    expect(matches('plain looking')).toEqual([]);
+  });
+});
+
+describe('secrets a page or a line break could let through', () => {
+  const read = (content: string, offset?: number) => {
+    writeFileSync(join(home, 'Outputs/secret.txt'), content);
+    return run({ verb: 'read', path: 'Outputs/secret.txt', offset }).text;
+  };
+  afterAll(() => rmSync(join(home, 'Outputs/secret.txt'), { force: true }));
+
+  it('hides a short Basic login wherever a page starts', () => {
+    const content = 'Basic dTpw\nBasic information\n';
+    for (const offset of [0, 3, 6, 8]) expect(read(content, offset)).not.toContain('dTpw');
+    expect(read(content)).toContain('Basic information');
+    expect(redactFileText(content)).not.toContain('dTpw');
+  });
+
+  it.each([
+    ['a YAML value on the next line', 'password:\n  hunter22\nname: chef\n'],
+    ['a YAML block', 'api_key: |\n  hunter22\n\n  hunter33\nname: chef\n'],
+    ['a JSON value on the next line', '{\n"token":\n"hunter22",\n"a": 1}\nname: chef\n'],
+    ['an assignment carried on', 'PASSWORD=\\\nhunter22\nname: chef\n'],
+    ['a long quoted value', 'secret = """\nhunter22\nhunter33\n"""\nname: chef\n'],
+    ['a list', 'tokens_secret = [\n  "hunter22",\n]\nname: chef\n'],
+    ['a value that runs on', 'password: first\n  hunter22\nname: chef\n'],
+    ['a note', 'Enter this password:\nhunter22\nname: chef\n'],
+    ['a flag carried on', 'login --password \\\n  hunter22\nname: chef\n'],
+    ['a long quoted value that starts beside its name', 'secret = """hunter11\nhunter22\n"""\nname: chef\n'],
+    ['a quoted setting over two lines', 'password: "first\nhunter22"\nname: chef\n'],
+    ['a list that is not indented', '{"tokens_secret": [\n"hunter22",\n"hunter33"\n]}\nname: chef\n'],
+    ['a list of items at the depth of its name', 'passwords:\n- hunter22\n- hunter33\nname: chef\n'],
+    ['a nested block of logins', 'credentials:\n  user: a\n  key: hunter22\nname: chef\n'],
+  ])('hides %s, in the file, a later page and a search', (_, content) => {
+    for (const shown of [read(content), read(content, 12), redactFileText(content)]) expect(shown).not.toMatch(/hunter/);
+    expect(read(content)).toContain('name: chef');
+    expect(redactFileText(content)).toContain('name: chef');
+    expect(JSON.stringify(run({ verb: 'search', query: 'hunter', path: 'Outputs' }))).not.toMatch(/"text": ?"[^"]*hunter/);
+  });
+
+  it('leaves ordinary code and settings readable', () => {
+    const code = "if not token:\n    ask()\ndef login(user, password):\n    return user\nmax_tokens: 500\n  width: 2\nsize: 4\n";
+    expect(read(code)).toBe(code);
+    expect(redactFileText(code)).toBe(code);
+  });
+
+  it.each([
+    ['a typed signature', 'function f(token: string): void {\n  go();\n}\n'],
+    ['a comparison', 'if (token == other) {\n  go();\n}\n'],
+    ['an apostrophe after the name', "Note on the secret: don't tell\nnext\n  go();\n"],
+  ])('hides nothing after %s', (_, content) => {
+    for (const shown of [read(content), redactFileText(content)]) expect(shown.split('\n').slice(1)).toEqual(content.split('\n').slice(1));
+  });
+
+  it('keeps how long a file plays with the time it was last changed', () => {
+    const inventory = inventoryFrom(run({ verb: 'system' }), new Date());
+    for (const one of inventory?.media ?? []) expect(one.modifiedAt).toBeGreaterThan(0);
+  });
+});
+
+describe('hidden lines, long lines and swapped files', () => {
+  const write = (content: string) => writeFileSync(join(home, 'Outputs/secret.txt'), content);
+  const read = () => run({ verb: 'read', path: 'Outputs/secret.txt' }).text;
+  const found = (query: string) => run({ verb: 'search', query, path: 'Outputs' }).matches as { line: number; text: string }[];
+  afterAll(() => rmSync(join(home, 'Outputs/secret.txt'), { force: true }));
+
+  it('does not let a search confirm a guess at what a hidden line holds', () => {
+    write('export DB_PASSWORD=hunter22\ntoken: "abc123def"\nhunter\n');
+    for (const guess of ['=h', 'd=hunter', 'abc123', ': "a']) expect(found(guess)).toEqual([]);
+    expect(found('password')).toEqual([expect.objectContaining({ line: 1, text: HIDDEN_LINE })]);
+    // Nothing joined to the word for a secret can be matched either
+    write('secret-hunter22 token=1\nQUJD22pw=x\n');
+    for (const guess of ['secret-h', 'hunter22', 'QUJD', '22pw']) expect(found(guess)).toEqual([]);
+    write('export DB_PASSWORD=hunter22\ntoken: "abc123def"\nhunter\n');
+    expect(found('hunter')).toEqual([expect.objectContaining({ line: 3, text: 'hunter' })]);
+  });
+
+  it.each(['passwords: hunter22', 'secrets = hunter22', 'userPassword2: hunter22', 'Passcode: hunter22', 'pw: hunter22', 'token2=hunter22'])('hides %s', (line) => {
+    write(`${line}\nnext\n`);
+    expect(read()).toBe(`${HIDDEN_LINE}\nnext\n`);
+    expect(redactFileText(line)).toBe(HIDDEN_LINE);
+  });
+
+  it.each([
+    ['the second name on a line', 'password: "", token:\nhunter22\nname: chef\n'],
+    ['a second name after a value', 'password=abc token=\nhunter22\nname: chef\n'],
+    ['lines that end the Windows way', 'password:\r\n  hunter22\r\nname: chef\r\n'],
+  ])('hides the next line for %s', (_, content) => {
+    write(content);
+    for (const shown of [read(), redactFileText(content)]) {
+      expect(shown).not.toContain('hunter');
+      expect(shown).toContain('name: chef');
+    }
+  });
+
+  it.each(['name = input("Password: ")\nprint(name)\ndone\n', 'print("Enter the token:")\nrun()\ndone\n'])('reads on after a prompt: %s', (content) => {
+    write(content);
+    for (const shown of [read(), redactFileText(content)]) expect(shown.endsWith('done\n')).toBe(true);
+  });
+
+  it('hides a very large sign-in token', () => {
+    write(`eyJ${'a'.repeat(5_000)}.eyJ${'b'.repeat(5_000)}.signature\nnext\n`);
+    expect(read()).toBe(`${HIDDEN_LINE}\nnext\n`);
+  });
+
+  it('hides a value opened by three quotes after a quote before its name', () => {
+    write('"password:"""hunter11\nhunter22\n"""\nname: chef\n');
+    for (const shown of [read(), redactFileText('"password:"""hunter11\nhunter22\n"""\nname: chef\n')]) expect(shown).not.toContain('hunter');
+  });
+
+  it('keeps a key hidden that begins inside a very long line', () => {
+    write(`-----BEGIN PRIVATE KEY-----${' '.repeat(1_100_000)}\nQUJDREVGR0g\n-----END PRIVATE KEY-----\nafter\n`);
+    expect(read()).toBe(`[a very long line is not shown]\n${HIDDEN_LINE}\nafter\n`);
+    expect(found('QUJD')).toEqual([]);
+  });
+
+  it('shows nothing after a very long line that names a secret', () => {
+    write(`password:${' '.repeat(1_100_000)}\n  hunter22\nmore\n`);
+    expect(read()).toBe(`[a very long line is not shown]\n${HIDDEN_LINE}\n`);
+  });
+
+  it.each([
+    ['a repeated name with dashes', 'token-'.repeat(33_000)],
+    ['a repeated name with underscores', 'password_'.repeat(22_000)],
+    ['a repeated flag', '--token'.repeat(28_000)],
+    ['a repeated token start', 'eyJ-'.repeat(50_000)],
+    ['many spaces', `password:${' '.repeat(200_000)}x`],
+    ['one run of letters', 'a'.repeat(200_000)],
+    ['names in quotes', 'password: " " '.repeat(14_000)],
+    ['names with no value', 'token='.repeat(33_000)],
+    ['a key that never names itself', `-----BEGIN ${'PRIVATE KEY '.repeat(16_000)}`],
+    ['a long run before a setting', `{"img":"${'a'.repeat(900_000)}","token":"x"}`],
+    ['a long dashed run before a setting', `${'a-'.repeat(450_000)}password=x`],
+    ['many tags that never close', '<a x='.repeat(200_000)],
+    ['many tag ends before long words', `>${'a.'.repeat(100)}`.repeat(4_500)],
+    ['one tag with a very long list of attributes', `<a ${'b="c" '.repeat(150_000)}`],
+    ['very many closed secret tags', '<password/>'.repeat(90_000)],
+    ['deeply nested secret elements', `${'<secret>'.repeat(40_000)}${'</secret>'.repeat(40_000)}`],
+    ['many comments that never close', '<!--a'.repeat(150_000)],
+    ['many dashes after a comment start', `<!--${'-a'.repeat(400_000)}`],
+    ['many quotes that never close', '<a b="'.repeat(150_000)],
+    ['one long run inside a tag', `<a ${'b'.repeat(900_000)}>`],
+    ['one long name that never closes', `<${'a'.repeat(100_000)}`],
+    ['one very long name that never closes', `<${'a.'.repeat(450_000)}`],
+    ['many tags never closed named for a secret', '<password>x '.repeat(60_000)],
+    ['many names with no value after them', '<key>password</key><x>'.repeat(30_000)],
+    ['many entities', '&lt;a '.repeat(150_000)],
+    ['many quoted values never closed', `<a ${'b="<c '.repeat(100_000)}`],
+  ])('reads a very long line in good time: %s', (_, line) => {
+    write(`${line}\n`);
+    const began = Date.now();
+    expect(typeof read()).toBe('string');
+    expect(Date.now() - began).toBeLessThan(10_000);
+  });
+
+  it.each([
+    ['one long name that never closes', `<${'a'.repeat(100_000)}`],
+    ['many tags that never close', '<a x='.repeat(200_000)],
+    ['many tags never closed named for a secret', '<password>x '.repeat(60_000)],
+    ['many names with no value after them', '<key>password</key><x>'.repeat(30_000)],
+    ['many closed secret tags', '<password/>'.repeat(90_000)],
+    ['many comments that never close', '<!--a'.repeat(150_000)],
+    ['many quoted values never closed', `<a ${'b="<c '.repeat(100_000)}`],
+  ])('Orbit filters a very long line in good time: %s', (_, line) => {
+    const began = Date.now();
+    redactFileText(`${line}\n`);
+    expect(Date.now() - began).toBeLessThan(10_000);
+  });
+
+  // 'hunter:22' and 'u:p' as a registry keeps them
+  it.each(['{"auths":{"registry.example":{"auth":"aHVudGVyOjIy"}}}', '//registry.example/:_auth=aHVudGVyOjIy'])('hides an encoded registry login: %s', (line) => {
+    writeFileSync(join(home, 'Outputs/login.json'), `${line}\nplain words\n`);
+    for (const shown of [run({ verb: 'read', path: 'Outputs/login.json' }).text, redactFileText(`${line}\nplain words\n`)]) {
+      expect(shown).not.toContain('aHVudGVyOjIy');
+      expect(shown).toContain('plain words');
+    }
+    rmSync(join(home, 'Outputs/login.json'), { force: true });
+  });
+
+  // The part read whole ends at four million bytes: each of these begins before that and goes on past it
+  const filler = (bytes: number) => 'a line of the log\n'.repeat(Math.ceil(bytes / 18));
+  it.each([
+    ['an element', '<password>\n', '</password>\n'],
+    ['an element inside another', '<user><password>\n', '</password></user>\n'],
+    ['a group under an id', '<entry id="db.password">\n', '</entry>\n'],
+    ['an escaped element', '&lt;password&gt;\n', '&lt;/password&gt;\n'],
+  ])('keeps %s hidden where it goes on past the part read whole', (_, opening, closing) => {
+    const content = `${filler(3_990_000)}${opening}${filler(20_000)}hunter22\n${closing}the end\n`;
+    writeFileSync(join(home, 'Outputs/large.txt'), content);
+    const shown = run({ verb: 'read', path: 'Outputs/large.txt', offset: content.indexOf(opening) - 200 }).text;
+    expect(shown).not.toContain('hunter22');
+    expect(shown).toContain('the end');
+    rmSync(join(home, 'Outputs/large.txt'), { force: true });
+  });
+
+  it.each([
+    ['a list after its key', '<key>passwords</key>\n<array>\n', '</array>\n'],
+    ['an element after words on its line', 'login: <password>\n', '</password>\n'],
+    ['an element holding one of its own name', '<entry id="password">\n<entry>\n</entry>\n', '</entry>\n'],
+    ['an element closed on the line that opens another', '<password>\n<password></password>\n', '</password>\n'],
+  ])('keeps %s hidden where it goes on past the part read whole', (_, opening, closing) => {
+    const content = `${filler(3_990_000)}${opening}${filler(20_000)}<string>hunter22</string>\n${closing}the end\n`;
+    writeFileSync(join(home, 'Outputs/large.txt'), content);
+    const shown = run({ verb: 'read', path: 'Outputs/large.txt', offset: content.indexOf(opening) - 200 }).text;
+    expect(shown).not.toContain('hunter22');
+    expect(shown).toContain('the end');
+    rmSync(join(home, 'Outputs/large.txt'), { force: true });
+  });
+
+  it('reads a large file of many tags that never close in good time', () => {
+    const names = Array.from({ length: 400 }, (_, n) => `<password${n}>`).join('\n');
+    writeFileSync(join(home, 'Outputs/large.txt'), `${names}\n${filler(12_000_000)}the end\n`);
+    const began = Date.now();
+    run({ verb: 'read', path: 'Outputs/large.txt', offset: 11_000_000 });
+    expect(Date.now() - began).toBeLessThan(14_000);
+    rmSync(join(home, 'Outputs/large.txt'), { force: true });
+  });
+
+  it.each(['"auth":\n  "aHVudGVyOjIyMg=="', '"auth": "aHVudGVyOjIyMg"'])('hides a registry login kept as %j', (login) => {
+    const content = `{\n${login}\n}\nplain words\n`;
+    writeFileSync(join(home, 'Outputs/login.json'), content);
+    for (const shown of [run({ verb: 'read', path: 'Outputs/login.json' }).text, redactFileText(content)]) {
+      expect(shown).not.toContain('aHVudGVy');
+      expect(shown).toContain('plain words');
+    }
+    rmSync(join(home, 'Outputs/login.json'), { force: true });
+  });
+
+  it.each([
+    ['a key and its value', '<key>password</key>\n<string>hunter22</string>\n'],
+    ['a name in words', '<name>db password</name>\n<value>hunter22</value>\n'],
+    ['a key attribute', '<add key="db.password"\n value="hunter22"/>\n'],
+    ['a name joined on in camel case', '<passwordHash>\nhunter22\n</passwordHash>\n'],
+    ['numbered entities', '&#60;password&#62;\nhunter22\n'],
+  ])('hides %s past the part read whole', (_, secret) => {
+    const content = `${filler(4_010_000)}${secret}`;
+    writeFileSync(join(home, 'Outputs/large.txt'), content);
+    const shown = run({ verb: 'read', path: 'Outputs/large.txt', offset: content.indexOf(secret) - 100 }).text;
+    expect(shown).toContain('a line of the log');
+    expect(shown).not.toContain('hunter22');
+    rmSync(join(home, 'Outputs/large.txt'), { force: true });
+  });
+
+  it('judges each line alone past the part of a very large file that is read whole', () => {
+    writeFileSync(join(home, 'Outputs/large.txt'), `${'<module>x</module>\n'.repeat(260_000)}<password>\nhunter22\n</password>\n`);
+    const end = 260_000 * '<module>x</module>\n'.length - 40;
+    const shown = run({ verb: 'read', path: 'Outputs/large.txt', offset: end }).text;
+    expect(shown).toContain('<module>');
+    expect(shown).not.toContain('hunter22');
+    rmSync(join(home, 'Outputs/large.txt'), { force: true });
+  });
+
+  it('opens no file through a folder that was swapped for a link', () => {
+    const script = Buffer.from(/printf %s '([^']+)'/.exec(lookCommand({ verb: 'files' }))![1], 'base64').toString('utf8');
+    const trial = `${script.slice(0, script.indexOf("verb = ask.get('verb')"))}
+os.makedirs(os.path.join(HOME, 'Outputs/swap'), exist_ok=True)
+open(os.path.join(HOME, 'Outputs/swap/relay.json'), 'w').write('fine')
+checked = inside('Outputs/swap/relay.json')
+os.close(open_inside(checked))
+import shutil
+shutil.rmtree(os.path.join(HOME, 'Outputs/swap'))
+os.symlink(os.path.join(HOME, '.universe'), os.path.join(HOME, 'Outputs/swap'))
+try:
+    open_inside(checked)
+    print('opened')
+except OSError:
+    print('refused')
+print(len(list(walk(os.path.join(HOME, 'Outputs/swap'), {}))), len(list(walk(os.path.dirname(checked), {}))))
+os.remove(os.path.join(HOME, 'Outputs/swap'))
+`;
+    const asked = Buffer.from(JSON.stringify({ verb: 'files' })).toString('base64');
+    expect(execFileSync('python3', ['-I', '-', asked], { input: trial, env: { ...process.env, HOME: home }, encoding: 'utf8' }).trim()).toBe('refused\n0 0');
+  });
+});
+
+describe('secrets written as markup', () => {
+  const read = (content: string, offset?: number) => {
+    writeFileSync(join(home, 'Outputs/settings.xml'), content);
+    return run({ verb: 'read', path: 'Outputs/settings.xml', offset }).text;
+  };
+  afterAll(() => rmSync(join(home, 'Outputs/settings.xml'), { force: true }));
+
+  it.each([
+    ['an element', '<password>hunter22</password>\n<name>chef</name>\n'],
+    ['an element over several lines', '<settings>\n  <password>\n    hunter22\n  </password>\n  <name>chef</name>\n</settings>\n'],
+    ['an element with a namespace and attributes', '<wsse:Password Type="text">hunter22</wsse:Password>\n<name>chef</name>\n'],
+    ['a group of logins', '<credentials>\n<user>a</user>\n<value>hunter22</value>\n</credentials>\n<name>chef</name>\n'],
+    ['a tag that names it in an attribute', '<add key="password" value="hunter22"/>\n<name>chef</name>\n'],
+    ['a tag over several lines', '<add key="password"\n     value="hunter22" />\n<name>chef</name>\n'],
+    ['a tag that only names it on a later line', '<add\n  key="password"\n  value="hunter22" />\n<name>chef</name>\n'],
+    ['a property not indented, with a child', '<property name="password">\n<value>hunter22</value>\n</property>\n<name>chef</name>\n'],
+    ['a closing tag that only starts like another', '<credentials>\n<credentialsId>a</credentialsId>\n<v>hunter22</v>\n</credentials>\n<name>chef</name>\n'],
+    ['a value written before its name, over lines', '<add\n value="hunter22"\n key="password"/>\n<name>chef</name>\n'],
+    ['a comment between a key and its value', '<key>password</key>\n<!-- set on 3 May -->\n<string>hunter22</string>\n<name>chef</name>\n'],
+    ['a sign of greater-than inside an attribute', '<add note="a>b" key="password" value="hunter22"/>\n<name>chef</name>\n'],
+    ['a value on the line after its opening tag', '<key>password</key><string>\nhunter22\n</string>\n<name>chef</name>\n'],
+    ['a key written as CDATA', '<key><![CDATA[password]]></key>\n<string>hunter22</string>\n<name>chef</name>\n'],
+    ['a key over several lines', '<key>\npassword\n</key>\n<string>hunter22</string>\n<name>chef</name>\n'],
+    ['markup written with entities', '&lt;password&gt;\nhunter22\n&lt;/password&gt;\n<name>chef</name>\n'],
+    ['a name in words', '<name>db password</name>\n<value>hunter22</value>\n<name>chef</name>\n'],
+    ['a password box with its value', '<input type="password" value="hunter22">\n<name>chef</name>\n'],
+    ['an element inside a comment-free list', '<servers>\n<server>\n<password>\nhunter22\n</password>\n</server>\n</servers>\n<name>chef</name>\n'],
+    ['a password that was commented out', '<!-- <password>hunter22</password> -->\n<name>chef</name>\n'],
+    ['a commented-out tag over lines', '<!--\n<add key="password"\n  value="hunter22"/>\n-->\n<name>chef</name>\n'],
+    ['an escaped sign inside the value', '<add key="password" value="hunter&lt;22"/>\n<name>chef</name>\n'],
+    ['markup after a comment that never closes', 'a <!-- note\n<password>\nhunter22\n</password>\n<name>chef</name>\n'],
+    ['an element never closed', '<password>hunter22\n<name>chef</name>\n'],
+    ['an escaped element never closed', '&lt;password&gt;hunter22\n<name>chef</name>\n'],
+    ['numbered entities', '&#60;password&#62;\nhunter22\n&#60;/password&#62;\n<name>chef</name>\n'],
+    ['a sign of less-than inside an attribute', '<add note="a<b" key="password" value="hunter22"/>\n<name>chef</name>\n'],
+    ['a value that is not beside its name', '<property>\n<name>db password</name>\n<description>x</description>\n<value>hunter22</value>\n</property>\n<name>chef</name>\n'],
+    ['a value before its name', '<property>\n<value>\nhunter22\n</value>\n<name>db.password</name>\n</property>\n<name>chef</name>\n'],
+    ['one word in a part of a page named for it', '<span id="password">\nhunter22\n</span>\n<name>chef</name>\n'],
+    ['a name joined on in camel case', '<passwordHash>\nhunter22\n</passwordHash>\n<name>chef</name>\n'],
+    ['a name with a letter outside English', '<pré:password>\nhunter22\n</pré:password>\n<name>chef</name>\n'],
+    ['a property with its value inside', '<property name="db.password">\n  <value>hunter22</value>\n</property>\n<name>chef</name>\n'],
+    ['a property that is not indented', '<property name="db.password">\nhunter22\n</property>\n<name>chef</name>\n'],
+    ['a key and then its value', '<key>password</key>\n<string>hunter22</string>\n<key>x</key><string>y</string>\n<name>chef</name>\n'],
+    ['a name and then its value over several lines', '<name>api_key</name>\n\n<value>\nhunter22\n</value>\n<name>chef</name>\n'],
+    ['a value nested under an id', '<entry id="db.password"><value>hunter22</value></entry>\n<name>chef</name>\n'],
+    ['a value nested under an id over lines', '<entry id="db.password">\n  <value>hunter22</value>\n</entry>\n<name>chef</name>\n'],
+    ['a constructor argument under an id', '<bean id="password" class="java.lang.String">\n<constructor-arg value="hunter22"/>\n</bean>\n<name>chef</name>\n'],
+    ['words under an id', '<string id="password">correct horse hunter22</string>\n<name>chef</name>\n'],
+    ['a text attribute beside an id', '<item id="password" text="hunter22"/>\n<name>chef</name>\n'],
+    ['a registry login', 'DOCKER_AUTH_CONFIG={"auths":{"registry.example":{"auth":"hunter22"}}}\n<name>chef</name>\n'],
+    ['a registry login over lines', 'export DOCKER_AUTH_CONFIG=\'{\n  "auths": "hunter22"\n}\'\n<name>chef</name>\n'],
+    ['a setting as two entries', 'env:\n  - name: DOCKER_AUTH_CONFIG\n    value: hunter22\n<name>chef</name>\n'],
+    ['a password as two entries', 'env:\n  - name: DB_PASSWORD\n    value: hunter22\n<name>chef</name>\n'],
+    ['two entries with the value first', 'env:\n  - value: hunter22\n    name: DB_PASSWORD\n<name>chef</name>\n'],
+    ['two entries with a block value', '- name: DB_PASSWORD\n  value: |\n    hunter22\n<name>chef</name>\n'],
+    ['two entries in JSON', '[{"name": "DB_PASSWORD",\n  "value": "hunter22"}]\n<name>chef</name>\n'],
+    ['two entries on one line of JSON', '{"value": "hunter22", "name": "DB_PASSWORD"}\n<name>chef</name>\n'],
+    ['a sign-in setting in capitals', 'AUTH_CONFIG=hunter22\n<name>chef</name>\n'],
+    ['a value under an id on a part of a page', '<div id="password"><value>hunter22</value></div>\n<name>chef</name>\n'],
+    ['markup inside a line of text', 'login: <password>hunter22</password> saved\n<name>chef</name>\n'],
+  ])('hides %s, in the file, a later page and a search', (_, content) => {
+    for (const shown of [read(content), read(content, 12), redactFileText(content)]) expect(shown).not.toMatch(/hunter/);
+    for (const shown of [read(content), redactFileText(content)]) expect(shown).toContain('<name>chef</name>');
+    expect(JSON.stringify(run({ verb: 'search', query: 'hunter', path: 'Outputs' }))).not.toMatch(/"text": ?"[^"]*hunter/);
+  });
+
+  it.each([
+    ['generics named for a secret', 'const [t, set] = useState<Token | null>(null);\nList<Password> all = load();\nfunction f<T extends Token>(x: T) {}\nconst next = 1;\n'],
+    ['a password box on a page', '<input type="password" name="p">\n<button>Go</button>\n</form>\n'],
+    ['a tag over several lines with nothing secret', '<server\n  host="db"\n  port="5432">\n  <name>a</name>\n</server>\n'],
+    ['an include of a header', '#include <pwd.h>\nint main() {\n  return 0;\n}\n'],
+    ['a usage note', 'Usage: login <user> <password>\nthen wait\n  more\n'],
+    ['a note about a header', 'Send your <token> in the header.\nthen wait\n'],
+    ['a cast', 'const t = <Token>value;\nconst next = 1;\n'],
+    ['a line that ends like a tag', 'if a <token\nthen wait\n'],
+    ['a form that resets a password', '<main>\n<form action="/password/reset">\n  <p>Enter your address</p>\n</form>\n</main>\n'],
+    ['a box styled for a password', '<main>\n<div class="password-box">\n  <p>words</p>\n</div>\n</main>\n'],
+    ['a form named for a password', '<form name="reset-password">\n  <p>words</p>\n</form>\n'],
+    ['a heading named for a key', '<main>\n<h2 id="api-key">\n  Your API key\n</h2>\n</main>\n'],
+    ['a dialog named for a password', '<dialog id="password-modal">\n  <p>words here</p>\n</dialog>\n'],
+    ['a code setting about signing in', 'const authConfig = {\n  provider: "github",\n};\nconst next = 1;\n'],
+    ['a form field named by its id', '<main>\n<input id="password" type="password">\n</main>\n'],
+    ['a folding part named for a key', '<main>\n<details id="api-key">\n  <summary>Your key</summary>\n  <p>words here</p>\n</details>\n</main>\n'],
+    ['a template named for a password', '<main>\n<template id="password-form">\n  <p>words here</p>\n</template>\n</main>\n'],
+    ['a drawing named for a pin', '<svg>\n<g id="pin">\n  <path d="M0 0"/>\n</g>\n</svg>\n'],
+    ['a chapter about signing in', '<book>\n<chapter id="authorization">\n  <title>Signing in</title>\n</chapter>\n</book>\n'],
+    ['a screen layout', '<root>\n<LinearLayout android:id="@+id/password_group">\n  <TextView android:text="@string/hint"/>\n</LinearLayout>\n</root>\n'],
+    ['a card in page code', 'return (\n<Card id="api-keys">\n  <Row value={row}/>\n</Card>\n);\n'],
+    ['settings written as two entries with nothing secret', 'env:\n  - name: DB_HOST\n    value: db\n'],
+    ['plain markup', '<settings>\n  <host>db</host>\n  <max_tokens>500</max_tokens>\n</settings>\n'],
+  ])('keeps %s readable', (_, content) => {
+    for (const shown of [read(content), redactFileText(content)]) expect(shown.split('\n').slice(1)).toEqual(content.split('\n').slice(1));
+  });
+});
+
+describe('what an id names, and records written as pairs', () => {
+  const show = (content: string) => {
+    writeFileSync(join(home, 'Outputs/pairs.txt'), content);
+    const shown = run({ verb: 'read', path: 'Outputs/pairs.txt' }).text;
+    rmSync(join(home, 'Outputs/pairs.txt'), { force: true });
+    return [shown, redactFileText(content)];
+  };
+  const far = (from: number) => Array.from({ length: 12 }, (_, n) => `  a${from + n}: 1\n`).join('');
+
+  it.each([
+    ['a data element with other elements inside', '<entry id="db-password"><user>bob</user><text>hunter22</text></entry>\n'],
+    ['a data element with words of its own', '<config id="api-key">hunter22 abc</config>\n'],
+    ['a value that starts with an at sign', '<item id="password" value="@hunter22"/>\n'],
+    ['a value in braces between quotes', '<item id="password" value="{hunter22}"/>\n'],
+    ['a string in braces', '<item id="password" value={"hunter22"}/>\n'],
+    ['text on a control named by a resource id', '<EditText android:id="@+id/password" android:text="hunter22"/>\n'],
+    ['a record with a capital letter that holds words', '<Entry id="db-password"><Text>hunter22</Text></Entry>\n'],
+    ['a key, a name and then the value', '{\n  "key": "DB_PASSWORD",\n  "name": "Database",\n  "value": "hunter22"\n}\n'],
+    ['the value before a name and a key', '{\n  "value": "hunter22",\n  "name": "Database",\n  "key": "DB_PASSWORD"\n}\n'],
+    ['a nested object in between', '{\n  "name": "DB_PASSWORD",\n  "meta": {\n    "a": 1\n  },\n  "value": "hunter22"\n}\n'],
+    ['a nested object in between, nothing indented', '{\n"name": "DB_PASSWORD",\n"meta": {\n"a": 1\n},\n"value": "hunter22"\n}\n'],
+    ['a nested object after the value', '{\n  "value": "hunter22",\n  "meta": {\n    "a": 1\n  },\n  "name": "DB_PASSWORD"\n}\n'],
+    ['a blank line in between', '- name: DB_PASSWORD\n\n  value: hunter22\n'],
+    ['a name of its own deeper in between', '- name: DB_PASSWORD\n  meta:\n    name: x\n  value: hunter22\n'],
+    ['a deeper name, the value first', '- value: hunter22\n  meta:\n    name: x\n  name: DB_PASSWORD\n'],
+    ['many lines in between', `- name: DB_PASSWORD\n${far(0)}  value: hunter22\n`],
+    ['many lines in between, the value first', `- value: hunter22\n${far(0)}  name: DB_PASSWORD\n`],
+    ['a string on the line after its setting', '{\n  "name": "DB_PASSWORD",\n  "value":\n  "hunter22"\n}\n'],
+    ['a string two lines after its setting', '{\n  "name": "DB_PASSWORD",\n  "value":\n\n    "hunter22"\n}\n'],
+    ['a cookie header', '{"name":"Cookie","value":"sid=hunter22"}\n'],
+    ['a cookie being set', '{\n  "name": "Set-Cookie",\n  "value": "sid=hunter22"\n}\n'],
+    ['a cookie after another header', '[{"name":"Accept","value":"x"},{"name":"Cookie","value":"sid=hunter22"}]\n'],
+  ])('hides %s', (_, content) => {
+    for (const shown of show(content)) expect(shown).not.toContain('hunter22');
+  });
+
+  it.each(['auth: |\n  Ym9iOmh1bnRlcjIy\n', 'auth: >-\n  Ym9iOmh1bnRlcjIy\n', '"auth": # set in May\n  Ym9iOmh1bnRlcjIy\n'])('hides a registry login on the line after %j', (content) => {
+    for (const shown of show(content)) expect(shown).not.toContain('Ym9iOmh1bnRlcjIy');
+  });
+
+  it.each([
+    ['the next object in a list', '{\n  "name": "password",\n  "value": "x"\n},\n{\n  "name": "user",\n  "value": "plainword"\n}\n'],
+    ['the next item of a list', '- name: DB_PASSWORD\n  value: x\n- name: USER\n  value: plainword\n'],
+    ['the item after one with its value first', '- value: x\n  name: DB_PASSWORD\n- name: USER\n  value: plainword\n'],
+    ['the objects around it, one a line', '{"name":"user","value":"plainword"},\n{"name":"password","value":"x"},\n{"name":"host","value":"plainword"}\n'],
+    ['what follows the block', 'env:\n  - name: DB_PASSWORD\n    value: x\nother:\n  value: plainword\n'],
+  ])('leaves %s readable', (_, content) => {
+    for (const shown of show(content)) expect(shown.split('plainword')).toHaveLength(content.split('plainword').length);
+  });
+
+  it('reads long runs of spaces, names and brackets in good time', () => {
+    const space = ' '.repeat(100_000);
+    const hostile = [
+      `auth:${space}x`, `auth: "${space}x`, `auth: |${space}x`, `_auth${space}x`, `"name"${space}x`, `name:${space}`, `- ${space}value${space}x`, `{${space}"value"${space}x`, 'name: password\n'.repeat(5_000),
+      'name: password\n{\n'.repeat(3_000), `name: password\n${'\\"'.repeat(50_000)}\\`, `name: password ${'{'.repeat(50_000)}\n`, `<entry id="password">${'<a>'.repeat(3_000)}${'</a>'.repeat(3_000)}</entry>`,
+    ];
+    for (const content of hostile) {
+      const began = Date.now();
+      for (const shown of show(`${content}\n`)) expect(typeof shown).toBe('string');
+      expect(Date.now() - began).toBeLessThan(8_000);
+    }
+  }, 120_000);
+});
