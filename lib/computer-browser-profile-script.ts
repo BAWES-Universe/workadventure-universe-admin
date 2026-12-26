@@ -121,6 +121,82 @@ export function readSignInsAnswer(action: SignInsAction, exitCode: number, stdou
   return { done: 'failed', reason: reason ?? (line ? 'unknown' : `exit_${exitCode}`), cookies: 0, pages: 0 };
 }
 
+/**
+ * The small DevTools client both sign-in commands run in Python (this one, and the owner's own in lib/computer-owner-signins-script). It reads the `host` and `port` of the
+ * loopback address from the script around it.
+ */
+export const DEVTOOLS_CLIENT = String.raw`opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def http(method, where):
+    with opener.open(urllib.request.Request("http://%s:%d%s" % (host, port, where), method=method), timeout=5) as answer:
+        return json.loads(answer.read().decode("utf-8") or "null")
+
+class Socket:
+    def __init__(self, url):
+        rest = url.split("://", 1)[1]
+        where = rest[rest.index("/"):]
+        self.sock = socket.create_connection((host, port), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (where, host, port, key)).encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise IOError("closed")
+            head += chunk
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise IOError("refused")
+        self.buffer = head.split(b"\r\n\r\n", 1)[1]
+        self.next = 0
+    def take(self, n):
+        while len(self.buffer) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise IOError("closed")
+            self.buffer += chunk
+        out, self.buffer = self.buffer[:n], self.buffer[n:]
+        return out
+    def send(self, method, params=None):
+        self.next += 1
+        data = json.dumps({"id": self.next, "method": method, "params": params or {}}).encode()
+        mask = os.urandom(4)
+        size = len(data)
+        head = b"\x81" + (bytes([0x80 | size]) if size < 126 else (bytes([0x80 | 126]) + struct.pack(">H", size) if size < 65536 else bytes([0x80 | 127]) + struct.pack(">Q", size)))
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        while True:
+            message = self.receive()
+            if message.get("id") == self.next:
+                if "error" in message:
+                    raise IOError("devtools said no")
+                return message.get("result") or {}
+    def receive(self):
+        parts = b""
+        while True:
+            first, second = self.take(2)
+            size = second & 0x7F
+            if size == 126:
+                size = struct.unpack(">H", self.take(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", self.take(8))[0]
+            mask = self.take(4) if second & 0x80 else None
+            payload = self.take(size)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            opcode = first & 0x0F
+            if opcode == 8:
+                raise IOError("closed")
+            if opcode in (9, 10):
+                continue
+            parts += payload
+            if first & 0x80:
+                return json.loads(parts.decode("utf-8"))
+
+def browser():
+    return Socket(http("GET", "/json/version")["webSocketDebuggerUrl"])
+
+ALLOWED = ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "priority", "sourceScheme", "sourcePort", "partitionKey")
+`;
+
 export const SIGNINS_SCRIPT = String.raw`set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -253,77 +329,7 @@ import base64, json, os, socket, struct, sys, time, urllib.parse, urllib.request
 mode, path, address, wait = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 host, port = address.rsplit(":", 1)
 port = int(port)
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-def http(method, where):
-    with opener.open(urllib.request.Request("http://%s:%d%s" % (host, port, where), method=method), timeout=5) as answer:
-        return json.loads(answer.read().decode("utf-8") or "null")
-
-class Socket:
-    def __init__(self, url):
-        rest = url.split("://", 1)[1]
-        where = rest[rest.index("/"):]
-        self.sock = socket.create_connection((host, port), timeout=10)
-        key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (where, host, port, key)).encode())
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise IOError("closed")
-            head += chunk
-        if b" 101 " not in head.split(b"\r\n", 1)[0]:
-            raise IOError("refused")
-        self.buffer = head.split(b"\r\n\r\n", 1)[1]
-        self.next = 0
-    def take(self, n):
-        while len(self.buffer) < n:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise IOError("closed")
-            self.buffer += chunk
-        out, self.buffer = self.buffer[:n], self.buffer[n:]
-        return out
-    def send(self, method, params=None):
-        self.next += 1
-        data = json.dumps({"id": self.next, "method": method, "params": params or {}}).encode()
-        mask = os.urandom(4)
-        size = len(data)
-        head = b"\x81" + (bytes([0x80 | size]) if size < 126 else (bytes([0x80 | 126]) + struct.pack(">H", size) if size < 65536 else bytes([0x80 | 127]) + struct.pack(">Q", size)))
-        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
-        while True:
-            message = self.receive()
-            if message.get("id") == self.next:
-                if "error" in message:
-                    raise IOError("devtools said no")
-                return message.get("result") or {}
-    def receive(self):
-        parts = b""
-        while True:
-            first, second = self.take(2)
-            size = second & 0x7F
-            if size == 126:
-                size = struct.unpack(">H", self.take(2))[0]
-            elif size == 127:
-                size = struct.unpack(">Q", self.take(8))[0]
-            mask = self.take(4) if second & 0x80 else None
-            payload = self.take(size)
-            if mask:
-                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-            opcode = first & 0x0F
-            if opcode == 8:
-                raise IOError("closed")
-            if opcode in (9, 10):
-                continue
-            parts += payload
-            if first & 0x80:
-                return json.loads(parts.decode("utf-8"))
-
-def browser():
-    return Socket(http("GET", "/json/version")["webSocketDebuggerUrl"])
-
-ALLOWED = ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "priority", "sourceScheme", "sourcePort", "partitionKey")
-
+${DEVTOOLS_CLIENT}
 if mode == "save":
     cookies, pages = [], []
     try:

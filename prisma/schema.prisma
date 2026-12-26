@@ -3859,6 +3859,14 @@ model BrickComputer {
   returnedAt    DateTime? @map("returned_at")
   returnMs      Int?      @map("return_ms")
   olderCopyUsed Boolean   @default(false) @map("older_copy_used")
+  /// Whose own sign-ins (made with "Open browser") are kept in a root-only file on this machine, and put back for their jobs (lib/computer-owner-signins). Null: none are kept.
+  signInsKeptFor String?  @map("signins_kept_for")
+  /// The last time kept sign-ins were thrown away (the owner's "Forget sign-ins", or a save that did not reach the machine): a save or a load that was under way then does not count.
+  signInsForgottenAt DateTime? @map("signins_forgotten_at")
+  /// The machine still has to delete what was thrown away (`file`: the kept cookies; `all`: the owner forgot them, so the running and parked browsers too). Null: nothing is left to delete.
+  signInsDeleteDue String? @map("signins_delete_due") @db.VarChar(8)
+  /// The browser was asked to show a phone page for its owner (lib/computer-phone): set before the command, cleared once it is off again.
+  phonePageOn   Boolean   @default(false) @map("phone_page_on")
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
 
@@ -4094,6 +4102,8 @@ model ComputerJob {
   restartKind       String?   @map("restart_kind") @db.VarChar(10)
   restartWhat       String?   @map("restart_what") @db.VarChar(150)
   restartWhere      String?   @map("restart_where") @db.VarChar(150)
+  /// A browser session (route `browser`, the owner's own "Open browser"): the last moment they typed, clicked or pointed on the screen, for the idle close. Set as they get the browser.
+  browserUsedAt     DateTime? @map("browser_used_at")
 
   // Brick tells the person how a job went, in their chat with it (the report back). Each ending is said once: `endToldAt` is empty until it was
   // said, and set at once for the endings that are never said (the person's own Stop, turned off, deleted). Each time the job waits for its person

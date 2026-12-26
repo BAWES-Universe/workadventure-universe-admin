@@ -129,7 +129,7 @@ async function allowedToKeep(botId: string, now: Date, hours: number): Promise<s
  * while the command runs, so a cleanup and this never run at once and a job that starts waits for the browser to be put away first.
  * Waits for a claim another holds; a claim left by a server that stopped is taken over after a while.
  */
-async function withClaim<T>(botId: string, work: (renew: () => Promise<boolean>) => Promise<T>, /** How many times (a quarter second apart) to look for the claim: a best-effort caller gives up sooner. */ looks = 400): Promise<T | null> {
+export async function withClaim<T>(botId: string, work: (renew: () => Promise<boolean>) => Promise<T>, /** How many times (a quarter second apart) to look for the claim: a best-effort caller gives up sooner. */ looks = 400): Promise<T | null> {
   let claimedAt: Date | null = null;
   for (let tries = 0; tries < looks && !claimedAt; tries++) {
     const now = new Date();
@@ -280,7 +280,13 @@ export async function restoreProfile(botId: string, jobId: string, now: Date = n
     const outcome = await withClaim(botId, async (renew) => {
       // The state is read under the claim that issues the command, never before it: a restore that was already done by an earlier attempt is never repeated (a second one finds no parked copy and empties the live browser)
       if (fence && !(await fenceHolds(jobId, fence))) return result('left', 'superseded');
-      const back = await restoreUnder(machine, botId, jobId, job.personId, bot, paused, now, hours, renew);
+      // Sign-ins the owner forgot are still to be deleted here, and a parked browser may hold them: nothing is brought back until they are
+      const signIns = () => prisma.brickComputer.findUnique({ where: { botId }, select: { signInsForgottenAt: true, signInsDeleteDue: true } });
+      const before = await signIns();
+      if (before?.signInsDeleteDue === 'all') return result('failed', 'forget_due');
+      let back = await restoreUnder(machine, botId, jobId, job.personId, bot, paused, now, hours, renew);
+      // Forgotten while it was being brought back: the settlement empties the browser like any that did not get its own back
+      if (back.state === 'restored' && (await signIns())?.signInsForgottenAt?.getTime() !== before?.signInsForgottenAt?.getTime()) back = result('fresh', 'forgotten');
       if (settle) await settle(back, { machine, hours, renew });
       return back;
     });
