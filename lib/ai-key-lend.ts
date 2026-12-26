@@ -114,10 +114,12 @@ export async function moveBotsOffKey(
   if (bots.length === 0) return { count: 0, universes: [] };
 
   // Only rows still on the key move, one by one in a single transaction, so a second request that ran at the same time can't be told about or counted twice
-  const results = await prisma.$transaction(
-    bots.map((bot) => prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: providerId }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, aiAssignmentRev: { increment: 1 } } })),
-  );
-  const movedBots = bots.filter((_, index) => results[index].count > 0);
+  // The key's row is taken first, the order an edit of the key takes it in, so the two never wait on each other's bots
+  const [, ...results] = await prisma.$transaction([
+    prisma.$executeRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${providerId} FOR UPDATE`,
+    ...bots.map((bot) => prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: providerId }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, aiAssignmentRev: { increment: 1 } } })),
+  ]);
+  const movedBots = bots.filter((_, index) => (results[index] as { count: number }).count > 0);
   if (movedBots.length === 0) return { count: 0, universes: [] };
 
   const byUniverse = new Map<string, MovedBots['universes'][number]>();
