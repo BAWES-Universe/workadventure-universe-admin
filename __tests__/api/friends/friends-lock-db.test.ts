@@ -80,8 +80,10 @@ run('friend changes at the same moment', () => {
         () => applyFriendAction(a, b, 'block_requests', null, { chosenAt: block, device: 'tab', seq: block.getTime() }).catch((error) => error.code),
         () => applyFriendAction(a, b, 'unblock_requests', null, { chosenAt: unblock, device: 'tab', seq: unblock.getTime() }).catch((error) => error.code),
       );
-      const rows = await prisma.playerBlock.findMany({ where: { blockerId: a.id, blockedId: b.id }, select: { kind: true, createdAt: true } });
-      expect(rows).toEqual([block > unblock ? { kind: 'requests', createdAt: block } : { kind: 'requests_lifted', createdAt: unblock }]);
+      const where = { blockerId: a.id, blockedId: b.id };
+      const stored = await prisma.playerBlock.findMany({ where, select: { createdAt: true } });
+      const lifted = await prisma.playerBlockLift.findMany({ where, select: { createdAt: true } });
+      expect([stored, lifted]).toEqual(block > unblock ? [[{ createdAt: block }], []] : [[], [{ createdAt: unblock }]]);
     }
   }, 60_000);
 
@@ -101,7 +103,12 @@ run('friend changes at the same moment', () => {
 
   describe('an everyday choice that is late, or heard twice', () => {
     const HOUR = 60 * 60 * 1000;
-    const standing = async (a: Account, b: Account) => (await prisma.playerBlock.findMany({ where: { blockerId: a.id, blockedId: b.id }, select: { kind: true } })).map((row) => row.kind);
+    // A lift is kept apart from the Blocks: an older Orbit counts every row of `player_blocks` as one
+    const standing = async (a: Account, b: Account) => {
+      const where = { blockerId: a.id, blockedId: b.id };
+      const blocks = (await prisma.playerBlock.findMany({ where, select: { kind: true } })).map((row) => row.kind);
+      return [...blocks, ...(await prisma.playerBlockLift.findMany({ where })).map(() => 'lifted')];
+    };
     const choose = (a: Account, b: Account, kind: 'block_requests' | 'unblock_requests', at?: number, from?: Parameters<typeof applyFriendAction>[4]) =>
       applyFriendAction(a, b, kind, null, { ...from, ...(at === undefined ? {} : { chosenAt: new Date(at) }) }).then(() => 'taken', (error) => error.code as string);
     const look = async (a: Account) => {
@@ -116,7 +123,7 @@ run('friend changes at the same moment', () => {
       expect(await choose(a, b, 'unblock_requests', undefined, { device: 'tab', seq: 1, seen: await look(a) })).toBe('taken');
       // Its answer was lost. The age it says is turned into a time when it arrives, so the road makes it later
       expect(await choose(a, b, 'block_requests', at + slower, { device: 'phone', seq: 1 })).toBe('superseded');
-      expect(await standing(a, b)).toEqual(['requests_lifted']);
+      expect(await standing(a, b)).toEqual(['lifted']);
       // A new one does
       expect(await choose(a, b, 'block_requests', undefined, { device: 'phone', seq: 2 })).toBe('taken');
       expect(await standing(a, b)).toEqual(['requests']);
@@ -129,7 +136,7 @@ run('friend changes at the same moment', () => {
       await choose(a, b, 'block_requests', at, { device: 'tablet', seq: 1 });
       await choose(a, b, 'unblock_requests', undefined, { device: 'tab', seq: 1, seen: await look(a) });
       for (const device of ['phone', 'tablet']) expect(await choose(a, b, 'block_requests', at + HOUR, { device, seq: 1 })).toBe('superseded');
-      expect(await standing(a, b)).toEqual(['requests_lifted']);
+      expect(await standing(a, b)).toEqual(['lifted']);
     });
 
     it.each([

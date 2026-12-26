@@ -419,9 +419,20 @@ describe('/api/friends', () => {
       });
 
       it('drops a note of a lift once no device sends a choice that old', async () => {
-        db.playerBlocks.push({ blockerId: 'a', blockedId: 'c', kind: 'requests_lifted', createdAt: new Date(now - 40 * 24 * HOUR) });
+        const then = new Date(now - 40 * 24 * HOUR);
+        db.lifts.push({ blockerId: 'a', blockedId: 'c', createdAt: then, writtenAt: then });
         await choose('uuid-b', 'block_requests', now);
-        expect(db.playerBlocks.map((one) => one.blockedId)).toEqual(['b']);
+        expect(db.lifts).toEqual([]);
+      });
+
+      it('keeps the note of a lift made now from a list read longer ago than that', async () => {
+        const seen = now - 40 * 24 * HOUR;
+        await post({ targetUuid: 'uuid-b', action: 'block_requests', chosenAt: seen - HOUR, device: 'tab', seq: 1 });
+        db.playerBlocks[0].writtenAt = new Date(seen - HOUR);
+        expect((await unblock({ chosenAt: now, device: 'phone', seq: 1, seen })).status).toBe(200);
+        // Ordered by what its maker had seen, and kept by when it was noted here
+        expect(db.lifts).toEqual([expect.objectContaining({ blockedId: 'b', createdAt: new Date(seen) })]);
+        expect(await blocked()).toEqual([]);
       });
     });
 

@@ -44,6 +44,8 @@ model User {
   requestedFriendships Friendship[]   @relation("RequestedBy")
   playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
   blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
+  playerBlockLifts   PlayerBlockLift[]   @relation("PlayerBlockLifter")
+  liftedByPlayers    PlayerBlockLift[]   @relation("PlayerBlockLifted")
   heldRequestsSent   HeldFriendRequest[] @relation("HeldRequestFrom")
   heldRequestsToMe   HeldFriendRequest[] @relation("HeldRequestTo")
   roomAccesses      RoomAccess[]
@@ -885,7 +887,6 @@ model Friendship {
 
 // A Block kept beside the pair's one row. `kind` is `requests` for the everyday one (from a person's card or a chat: their
 // friend requests stop, nothing else changes here), or `person` for a People list Block of someone who blocked first.
-// `requests_lifted` is NOT a Block: it notes when the everyday one was lifted, so an older Block cannot come back.
 model PlayerBlock {
   blockerId String   @map("blocker_id")
   blockedId String   @map("blocked_id")
@@ -904,6 +905,24 @@ model PlayerBlock {
   @@id([blockerId, blockedId, kind])
   @@index([blockedId])
   @@map("player_blocks")
+}
+
+// When a person lifted their everyday Block of someone, so an older Block that arrives late does not put it back. It is no
+// Block, and is kept apart from them: an older Orbit reads every row of `player_blocks` as one.
+model PlayerBlockLift {
+  blockerId String   @map("blocker_id")
+  blockedId String   @map("blocked_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  device    String?
+  counts    Json     @default("{}")
+  writtenAt DateTime @default(now()) @map("written_at")
+
+  blocker User @relation("PlayerBlockLifter", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("PlayerBlockLifted", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("player_block_lifts")
 }
 
 // A friend request to someone who blocked its sender: the sender sees it as sent, the other person never gets it.
