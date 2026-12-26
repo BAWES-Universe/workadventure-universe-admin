@@ -185,6 +185,7 @@ async function rowsOf(ownerId: string, artifactId: string, test: boolean, ask: S
   return { shown, next: rows.length > size ? shown[shown.length - 1].createdAt.toISOString() : null };
 }
 
+/** What was taken, less what was given back. A part refund the service names no amount for cannot be taken off: the sale says "part refunded". */
 async function statsOf(ownerId: string, artifactId: string, today: Date, week: Date): Promise<SalesStats> {
   const kept: Prisma.AppPageOrderWhereInput = { artifactId, ownerId, status: 'paid', AND: [LIVE, NOT_ALL_BACK] };
   const since = async (from: Date): Promise<SalesTotal> => {
