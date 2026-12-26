@@ -883,6 +883,7 @@ model Friendship {
 
 // A Block kept beside the pair's one row. `kind` is `requests` for the everyday one (from a person's card or a chat: their
 // friend requests stop, nothing else changes here), or `person` for a People list Block of someone who blocked first.
+// `requests_lifted` is NOT a Block: it notes when the everyday one was lifted, so an older Block cannot come back.
 model PlayerBlock {
   blockerId String   @map("blocker_id")
   blockedId String   @map("blocked_id")
