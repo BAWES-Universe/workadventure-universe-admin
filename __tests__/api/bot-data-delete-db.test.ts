@@ -282,6 +282,25 @@ run('bot data goes for good (real database)', () => {
     await clearFile(wanted);
   });
 
+  // Deleting a Brick asks for what was sent to it whoever else has it, also after one file's delete had to wait for them
+  it('is not held up, for a deleted Brick, by someone else once one file of the same copy was deleted', async () => {
+    const other = await someoneElse();
+    const mine = await brickOf(ownerId);
+    const second = await brickOf(ownerId);
+    const theirs = await brickOf(other);
+    const wanted = `${randomUUID()}.pdf`;
+    const own = await rowFor(mine, ownerId, { bucket: 'chat', fileId: wanted });
+    await rowFor(second, ownerId, { bucket: 'chat', fileId: wanted });
+    await rowFor(theirs, other, { bucket: 'chat', fileId: wanted });
+
+    expect(await deleteSentFile(mine, ownerId, own.id)).toBe(true);
+    expect(await handedOut(mine)).toEqual([]);
+    await dropBrick(second, ownerId);
+
+    expect([...(await handedOut(mine)), ...(await handedOut(second))]).toEqual([wanted]);
+    await clearFile(wanted);
+  });
+
   it('is not held up, for a deleted Brick, by what a Brick made and sent', async () => {
     const mine = await brickOf(ownerId);
     const second = await brickOf(ownerId);

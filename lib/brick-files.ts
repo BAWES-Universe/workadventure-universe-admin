@@ -332,7 +332,10 @@ export async function askForSentCopies(tx: Prisma.TransactionClient, files: Aske
   // In parts: one statement takes only so many values, and a Brick can have any number of files
   for (let from = 0; from < files.length; from += 1000) {
     const named = files.slice(from, from + 1000).map(({ bucket, fileId, sender }) => ({ bucket, fileId, heldFor: sender }));
-    await tx.botFileRemoval.updateMany({ where: { waitsForLists: true, OR: named }, data: { waitsForLists: false, listsHoldUntil: null, sameCopyHolds: oneFile } });
+    // A removal already queued for this sender's copy takes the easier of the two requests: a Brick's delete also stops
+    // waiting for other people's rows, which an earlier delete of one file had to do
+    const held = oneFile ? [{ waitsForLists: true }] : [{ waitsForLists: true }, { sameCopyHolds: true }];
+    await tx.botFileRemoval.updateMany({ where: { AND: [{ OR: named }, { OR: held }] }, data: { waitsForLists: false, listsHoldUntil: null, sameCopyHolds: oneFile } });
   }
 }
 
