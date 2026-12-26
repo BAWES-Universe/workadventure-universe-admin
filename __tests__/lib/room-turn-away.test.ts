@@ -213,6 +213,23 @@ describe('turning away the people inside', () => {
     expect(rules).toEqual([{ roomUrl: 'https://play.test/@/acme/hq/finance', openTo: 'admin,accountant', roomPrivate: true }]);
   });
 
+  it('still tells the later rooms of a newly public place when the game fails one', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    db.room.findMany.mockResolvedValue(Array.from({ length: 12 }, (_, index) => ({ ...room, id: `r${index}`, slug: `r${index}` })));
+    gameWith(() => ['u-ali']);
+    const game = fetchMock.getMockImplementation()!;
+    let failOnce = true;
+    fetchMock.mockImplementation(async (url: URL, init: RequestInit) => {
+      if (url.pathname === '/room/rule' && failOnce) {
+        failOnce = false;
+        return new Response('Could not tell every back server', { status: 503 });
+      }
+      return game(url, init);
+    });
+    await tellGameRoomsInside({ worldId: 'w' });
+    expect(fetchMock.mock.calls.filter(([url]) => (url as URL).pathname === '/room/rule')).toHaveLength(12);
+  });
+
   it('tells the game again about every occupied room of a place that turned public, and no empty one', async () => {
     const around = { ...room.world, isPublic: true, universe: { ...room.world.universe, isPublic: true } };
     db.room.findMany.mockResolvedValue([
