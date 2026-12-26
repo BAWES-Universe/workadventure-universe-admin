@@ -340,6 +340,9 @@ describe('hidden lines, long lines and swapped files', () => {
     ['a key that never names itself', `-----BEGIN ${'PRIVATE KEY '.repeat(16_000)}`],
     ['a long run before a setting', `{"img":"${'a'.repeat(900_000)}","token":"x"}`],
     ['a long dashed run before a setting', `${'a-'.repeat(450_000)}password=x`],
+    ['many tags that never close', '<a x='.repeat(200_000)],
+    ['many tag ends before long words', `>${'a.'.repeat(100)}`.repeat(4_500)],
+    ['one tag with a very long list of attributes', `<a ${'b="c" '.repeat(150_000)}`],
   ])('reads a very long line in good time: %s', (_, line) => {
     write(`${line}\n`);
     const began = Date.now();
@@ -367,5 +370,41 @@ os.remove(os.path.join(HOME, 'Outputs/swap'))
 `;
     const asked = Buffer.from(JSON.stringify({ verb: 'files' })).toString('base64');
     expect(execFileSync('python3', ['-I', '-', asked], { input: trial, env: { ...process.env, HOME: home }, encoding: 'utf8' }).trim()).toBe('refused\n0 0');
+  });
+});
+
+describe('secrets written as markup', () => {
+  const read = (content: string, offset?: number) => {
+    writeFileSync(join(home, 'Outputs/settings.xml'), content);
+    return run({ verb: 'read', path: 'Outputs/settings.xml', offset }).text;
+  };
+  afterAll(() => rmSync(join(home, 'Outputs/settings.xml'), { force: true }));
+
+  it.each([
+    ['an element', '<password>hunter22</password>\n<name>chef</name>\n'],
+    ['an element over several lines', '<settings>\n  <password>\n    hunter22\n  </password>\n  <name>chef</name>\n</settings>\n'],
+    ['an element with a namespace and attributes', '<wsse:Password Type="text">hunter22</wsse:Password>\n<name>chef</name>\n'],
+    ['a group of logins', '<credentials>\n<user>a</user>\n<value>hunter22</value>\n</credentials>\n<name>chef</name>\n'],
+    ['a tag that names it in an attribute', '<add key="password" value="hunter22"/>\n<name>chef</name>\n'],
+    ['a tag over several lines', '<add key="password"\n     value="hunter22" />\n<name>chef</name>\n'],
+    ['a tag that only names it on a later line', '<add\n  key="password"\n  value="hunter22" />\n<name>chef</name>\n'],
+    ['a property with its value inside', '<property name="db.password">\n  <value>hunter22</value>\n</property>\n<name>chef</name>\n'],
+    ['a property that is not indented', '<property name="db.password">\nhunter22\n</property>\n<name>chef</name>\n'],
+    ['a key and then its value', '<key>password</key>\n<string>hunter22</string>\n<key>x</key><string>y</string>\n<name>chef</name>\n'],
+    ['a name and then its value over several lines', '<name>api_key</name>\n\n<value>\nhunter22\n</value>\n<name>chef</name>\n'],
+    ['markup inside a line of text', 'login: <password>hunter22</password> saved\n<name>chef</name>\n'],
+  ])('hides %s, in the file, a later page and a search', (_, content) => {
+    for (const shown of [read(content), read(content, 12), redactFileText(content)]) expect(shown).not.toMatch(/hunter/);
+    for (const shown of [read(content), redactFileText(content)]) expect(shown).toContain('<name>chef</name>');
+    expect(JSON.stringify(run({ verb: 'search', query: 'hunter', path: 'Outputs' }))).not.toMatch(/"text": ?"[^"]*hunter/);
+  });
+
+  it.each([
+    ['generics named for a secret', 'const [t, set] = useState<Token | null>(null);\nList<Password> all = load();\nfunction f<T extends Token>(x: T) {}\nconst next = 1;\n'],
+    ['a password box on a page', '<input type="password" name="p">\n<button>Go</button>\n</form>\n'],
+    ['a tag over several lines with nothing secret', '<server\n  host="db"\n  port="5432">\n  <name>a</name>\n</server>\n'],
+    ['plain markup', '<settings>\n  <host>db</host>\n  <max_tokens>500</max_tokens>\n</settings>\n'],
+  ])('keeps %s readable', (_, content) => {
+    for (const shown of [read(content), redactFileText(content)]) expect(shown.split('\n').slice(1)).toEqual(content.split('\n').slice(1));
   });
 });

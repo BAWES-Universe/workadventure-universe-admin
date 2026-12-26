@@ -229,6 +229,91 @@ function opened(line: string): { part: boolean; held: Held | null } {
   return { part, held: { indent: indentOf(line), ...open, next: slash || (empty && !open.quote && !open.depth), deeper: empty || SETTING.test(line), items: false } };
 }
 
+/**
+ * A secret written as markup: an element named for one, a tag whose attributes name one, or an element whose text is a secret's name, so the next one holds it
+ * (lib/computer-look-script says the same).
+ */
+const XML_TAG = /<([A-Za-z_][A-Za-z0-9_.:-]{0,200})((?:\s[^<>]*)?)(\/?>|$)/g;
+const XML_NAMING = new RegExp(String.raw`>\s*[A-Za-z0-9_.:-]{0,200}` + NAMES_SOURCE + String.raw`\s*</`, 'i');
+const SECRET_WORD = new RegExp(NAMES_SOURCE, 'i');
+/** Tags that never have anything inside. */
+const VOID = ['input', 'meta', 'img', 'link', 'br', 'hr'];
+
+type Markup = { kind: 'open'; name: string; indent: number } | { kind: 'tag'; name: string; loose: boolean; indent: number } | { kind: 'element'; until: string; loose: boolean; indent: number } | { kind: 'next' } | null;
+
+const insideOf = (name: string, loose: boolean, indent: number): Markup => ({ kind: 'element', until: `</${name}`, loose, indent });
+
+/** One line read as markup: whether it is hidden, and what is held for the lines after it. */
+function xmlSecret(before: Markup, line: string): { part: boolean; held: Markup } {
+  let held = before;
+  let part = false;
+  let at = 0;
+  // A tag left unfinished may only name its secret on a later line: from that line on it is one of ours
+  if (held?.kind === 'open') {
+    const close = line.indexOf('>');
+    const inTag = close < 0 ? line : line.slice(0, close + 1);
+    if (inTag.includes('=') && SECRET_WORD.test(inTag)) held = { kind: 'tag', name: held.name, loose: true, indent: held.indent };
+    else if (close < 0) return { part: false, held };
+    else {
+      at = close + 1;
+      held = null;
+    }
+  }
+  if (held?.kind === 'tag') {
+    at = line.indexOf('>') + 1;
+    if (!at) return { part: true, held };
+    part = true;
+    const ended: boolean = line.slice(0, at).endsWith('/>') || (held.loose && VOID.includes(held.name.toLowerCase()));
+    held = ended ? null : insideOf(held.name, held.loose, held.indent);
+  } else if (held?.kind === 'next') {
+    if (!line.trim()) return { part: false, held };
+    const first = [...line.matchAll(XML_TAG)][0];
+    if (!first) return { part: true, held: null };
+    const [whole, name, attributes, end] = first;
+    if (!end) return { part: true, held: { kind: 'tag', name, loose: false, indent: indentOf(line) } };
+    const open = end === '>' && !attributes.trimEnd().endsWith('/') && !VOID.includes(name.toLowerCase()) && !line.includes(`</${name}`, first.index + whole.length);
+    return { part: true, held: open ? insideOf(name, false, indentOf(line)) : null };
+  }
+  if (held?.kind === 'element') {
+    const close = line.indexOf(held.until, at);
+    if (close >= 0) {
+      part = true;
+      at = close + held.until.length;
+      held = null;
+    }
+    // Found by its attributes only, it may never be closed: the next tag that is not deeper ends it
+    else if (held.loose && line.trimStart().startsWith('<') && indentOf(line) <= held.indent) held = null;
+    else return { part: true, held };
+  }
+  for (const tag of line.matchAll(XML_TAG)) {
+    if (tag.index < at) continue;
+    const [whole, name, attributes, end] = tag;
+    const byName = SECRET_WORD.test(name);
+    if (!byName && !(attributes.includes('=') && SECRET_WORD.test(attributes))) {
+      if (!end) held = { kind: 'open', name, indent: indentOf(line) };
+      continue;
+    }
+    const closed = line.includes(`</${name}`, tag.index + whole.length);
+    // Straight after a word, and never closed, it is a generic in code, as in useState<Token>
+    if (!closed && tag.index > 0 && /[A-Za-z0-9_$.)\]]/.test(line[tag.index - 1])) continue;
+    part = true;
+    if (!end) {
+      held = { kind: 'tag', name, loose: !byName, indent: indentOf(line) };
+      break;
+    }
+    if (closed || end === '/>' || attributes.trimEnd().endsWith('/') || (!byName && VOID.includes(name.toLowerCase()))) continue;
+    held = insideOf(name, !byName, indentOf(line));
+    break;
+  }
+  const naming = XML_NAMING.exec(line.slice(at));
+  if (naming) {
+    part = true;
+    const after = line.indexOf('>', at + naming.index + naming[0].length);
+    if (!held && (after < 0 || !line.slice(after + 1).trim())) held = { kind: 'next' };
+  }
+  return { part, held };
+}
+
 /** What stands in place of a line that is not shown. */
 export const HIDDEN_LINE = '[a line with a password or key is not shown]';
 
@@ -238,6 +323,7 @@ export const HIDDEN_LINE = '[a line with a password or key is not shown]';
  */
 export function redactFileText(text: string): string {
   let held: Held | null = null;
+  let markup: Markup = null;
   return text
     .replace(PRIVATE_KEY_BLOCK, HIDDEN_LINE)
     .split('\n')
@@ -254,7 +340,9 @@ export function redactFileText(text: string): string {
           held = held ? { ...start.held, indent: Math.min(start.held.indent, held.indent), next: start.held.next || held.next, deeper: start.held.deeper || held.deeper, items: held.items } : start.held;
         }
       }
-      return carried || SECRET_SHAPES.slice(1).some((shape) => shape.test(bare)) || NAMED_SECRET.test(bare) || MORE_KEYS.test(bare) || basicCredential(bare) ? HIDDEN_LINE + ending : line;
+      const tagged = xmlSecret(markup, bare);
+      markup = tagged.held;
+      return tagged.part || carried || SECRET_SHAPES.slice(1).some((shape) => shape.test(bare)) || NAMED_SECRET.test(bare) || MORE_KEYS.test(bare) || basicCredential(bare) ? HIDDEN_LINE + ending : line;
     })
     .join('\n');
 }

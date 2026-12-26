@@ -172,6 +172,85 @@ def opened(raw):
     runs_on = bool(quote or depth or slash) and not NO_VALUE.match(raw[begun:].strip())
     return runs_on, {'indent': indent_of(raw), 'quote': quote, 'depth': depth, 'next': slash or (empty and not quote and not depth), 'deeper': empty or bool(SETTING.search(raw)), 'items': False}
 
+# A secret written as markup: an element named for one, a tag whose attributes name one, or an element whose text is a secret's name, so the next one holds it (lib/computer-redact says the same)
+XML_TAG = re.compile(r'<([A-Za-z_][\w.:-]{0,200})((?:\s[^<>]*)?)(/?>|$)')
+XML_NAMING = re.compile(r'(?i)>\s*[\w.:-]{0,200}' + NAMES + r'\s*</')
+SECRET_WORD = re.compile(r'(?i)' + NAMES)
+# Tags that never have anything inside
+VOID = ('input', 'meta', 'img', 'link', 'br', 'hr')
+
+def inside_of(name, loose, indent):
+    return {'kind': 'element', 'until': '</' + name, 'loose': loose, 'indent': indent}
+
+def xml_named(tag):
+    return bool(SECRET_WORD.search(tag.group(1)) or ('=' in tag.group(2) and SECRET_WORD.search(tag.group(2))))
+
+def xml_secret(held, raw):
+    # One line read as markup: (whether it is hidden, what is held for the lines after it, the fixed words a search may match in it)
+    hidden, words, at = False, [], 0
+    # A tag left unfinished may only name its secret on a later line: from that line on it is one of ours
+    if held and held['kind'] == 'open':
+        close = raw.find('>')
+        part = raw if close < 0 else raw[:close + 1]
+        if '=' in part and SECRET_WORD.search(part):
+            held = {'kind': 'tag', 'name': held['name'], 'loose': True, 'indent': held['indent']}
+        elif close < 0:
+            return False, held, words
+        else:
+            at, held = close + 1, None
+    if held and held['kind'] == 'tag':
+        at = raw.find('>') + 1
+        if not at:
+            return True, held, words
+        hidden = True
+        ended = raw[:at].endswith('/>') or (held['loose'] and held['name'].lower() in VOID)
+        held = None if ended else inside_of(held['name'], held['loose'], held['indent'])
+    elif held and held['kind'] == 'next':
+        if not raw.strip():
+            return False, held, words
+        first = XML_TAG.search(raw)
+        if first and not first.group(3):
+            return True, {'kind': 'tag', 'name': first.group(1), 'loose': False, 'indent': indent_of(raw)}, words
+        if first and first.group(3) == '>' and not first.group(2).rstrip().endswith('/') and first.group(1).lower() not in VOID and raw.find('</' + first.group(1), first.end()) < 0:
+            return True, inside_of(first.group(1), False, indent_of(raw)), words
+        return True, None, words
+    if held:
+        close = raw.find(held['until'], at)
+        if close >= 0:
+            hidden, at, held = True, close + len(held['until']), None
+        # Found by its attributes only, it may never be closed: the next tag that is not deeper ends it
+        elif held['loose'] and raw.lstrip().startswith('<') and indent_of(raw) <= held['indent']:
+            held = None
+        else:
+            return True, held, words
+    for tag in XML_TAG.finditer(raw, at):
+        if not xml_named(tag):
+            if not tag.group(3):
+                held = {'kind': 'open', 'name': tag.group(1), 'indent': indent_of(raw)}
+            continue
+        name, attributes, end = tag.groups()
+        closed = raw.find('</' + name, tag.end()) >= 0
+        # Straight after a word, and never closed, it is a generic in code, as in useState<Token>
+        if not closed and tag.start() and (raw[tag.start() - 1].isalnum() or raw[tag.start() - 1] in '_$.)]'):
+            continue
+        hidden = True
+        by_name = bool(SECRET_WORD.search(name))
+        words += [found.group(0) for found in KEYWORD.finditer(name)]
+        if not end:
+            held = {'kind': 'tag', 'name': name, 'loose': not by_name, 'indent': indent_of(raw)}
+            break
+        if closed or end == '/>' or attributes.rstrip().endswith('/') or (not by_name and name.lower() in VOID):
+            continue
+        held = inside_of(name, not by_name, indent_of(raw))
+        break
+    naming = XML_NAMING.search(raw, at)
+    if naming:
+        hidden = True
+        after = raw.find('>', naming.end())
+        if not held and (after < 0 or not raw[after + 1:].strip()):
+            held = {'kind': 'next'}
+    return hidden, held, words
+
 def name_on(raw):
     """All of a hidden line that a search may match: which of the fixed words for a secret stand before its value. Nothing joined to them, so that asking again and again cannot spell a value out."""
     ends = named_ends(raw)
@@ -181,6 +260,7 @@ def judged(handle):
     """Each line of a file as it may be shown, with what a search may match in it: (shown, findable). A private key block is hidden from its first line to its last, and so is a secret written over several lines."""
     in_key = False
     held = None
+    markup = None
     withheld = False
     while True:
         data = handle.readline(LINE_BYTES)
@@ -198,17 +278,17 @@ def judged(handle):
             if not long:
                 long = True
                 tail = piece[-300:]
-                named = bool(named_ends(piece))
+                named = bool(markup and markup['kind'] == 'open' and SECRET_WORD.search(piece)) or bool(named_ends(piece)) or any(xml_named(tag) for tag in XML_TAG.finditer(piece)) or bool(XML_NAMING.search(piece))
                 for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
                     in_key = found.re is KEY_BEGIN
             data = more
             piece = tail + more.decode('utf-8', 'replace')
             tail = piece[-300:]
-            named = named or bool(named_ends(piece))
+            named = named or bool(named_ends(piece)) or any(xml_named(tag) for tag in XML_TAG.finditer(piece)) or bool(XML_NAMING.search(piece))
             for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
                 in_key = found.re is KEY_BEGIN
         if long:
-            withheld = withheld or named or held is not None
+            withheld = withheld or named or held is not None or (markup is not None and markup['kind'] != 'open')
             yield TOO_LONG + '\n', ''
             continue
         line = piece
@@ -228,11 +308,14 @@ def judged(handle):
                 if held:
                     found = dict(found, indent=min(found['indent'], held['indent']), next=found['next'] or held['next'], deeper=found['deeper'] or held['deeper'], items=held['items'])
                 held = found
+        in_markup, markup, words = xml_secret(markup, raw)
         if begins or in_key:
             in_key = not KEY_END.search(raw, begins.end() if begins else 0)
             yield HIDDEN + end, ''
         elif carried:
             yield HIDDEN + end, ''
+        elif in_markup:
+            yield HIDDEN + end, '\n'.join(words)
         elif basic_credential(raw) or any(shape.search(raw) for shape in SECRETS):
             yield HIDDEN + end, name_on(raw)
         else:
