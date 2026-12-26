@@ -447,6 +447,17 @@ export async function dropRefusedCopy(row: StoredRow): Promise<void> {
 }
 
 /**
+ * A file somebody sent a Brick that was purged before the file got a row: the purge could not list it, so it is listed here
+ * as the purge lists the others. What the Brick made stays.
+ */
+export async function dropCopyForPurged(row: StoredRow): Promise<void> {
+  if (row.source !== 'person') return;
+  const file = storedOf(row);
+  if (!file || (await prisma.brickPurge.count({ where: { botId: row.botId } })) === 0) return;
+  await inStoredDeletes((tx) => queueSent(tx, [file]));
+}
+
+/**
  * The stored files people sent a Brick that is being purged, in any chat: read before the Brick goes, and listed once its
  * rows are gone. What the Brick made stays. The lock is taken first, so this never waits on a delete that waits on it.
  */

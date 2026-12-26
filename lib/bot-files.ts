@@ -4,7 +4,7 @@ import type { Prisma } from '@prisma/client';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { deleteFileRows, dropRefusedCopy, goingCopies, linkedFileId, UPLOADER_FILE_ID } from '@/lib/brick-files';
+import { deleteFileRows, dropCopyForPurged, dropRefusedCopy, goingCopies, linkedFileId, UPLOADER_FILE_ID } from '@/lib/brick-files';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
 
@@ -368,13 +368,19 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   const store = checkStore(input.store);
   const uploadProven = input.uploadProven === true;
   const madeWith = input.source === 'bot' ? cleanLine(input.madeWith, MAX_TOOL_NAME_LENGTH) : null;
-  const { hidden } = await passBotGate(input);
+  const copy = { botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source, chatKind: input.chat.kind, uploadProven };
+  const { hidden } = await passBotGate(input).catch(async (error: unknown) => {
+    await dropCopyForPurged(copy);
+    throw error;
+  });
   const who = await resolvePerson(input.person);
+  let purged = false;
   const row = await prisma.$transaction(
     async (tx) => {
       // The purge's lock, then the Brick, then its counter: the order a purge takes them in. A file is added before the purge
       // reads what it has to take out of the uploader, or not at all
-      if (await purgedUnderLock(tx, input.botId)) throw new BotFileError('bot_not_found', 404, 'No such Brick.');
+      purged = await purgedUnderLock(tx, input.botId);
+      if (purged) return null;
       await tx.$executeRaw`SELECT 1 FROM "bots" WHERE "id" = ${input.botId} FOR KEY SHARE`;
       // Before the counter: a Forget takes its turn with the deletes first, then the counter
       const stored = 'fileId' in store ? store.fileId : linkedFileId(store.url);
@@ -412,8 +418,12 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
     // As long as a Forget may take (inStoredDeletes): it waits for one that is under way
     { timeout: 120_000 },
   );
+  if (purged) {
+    await dropCopyForPurged(copy);
+    throw new BotFileError('bot_not_found', 404, 'No such Brick.');
+  }
   if (!row) {
-    await dropRefusedCopy({ botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source, chatKind: input.chat.kind, uploadProven });
+    await dropRefusedCopy(copy);
     throw forgotten();
   }
   pruneSometimes(ctx);

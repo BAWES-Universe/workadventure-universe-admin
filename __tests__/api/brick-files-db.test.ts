@@ -286,6 +286,18 @@ run('a Brick’s files (real database)', () => {
     expect((await confirm(botServer('/api/bot-files/removals', { method: 'POST', body: { ids: [] } }))).status).toBe(400);
   });
 
+  it.each(['before its Brick was checked', 'after its Brick was checked'])('lists what a person sent for removal where the Brick was purged %s, and leaves what the Brick made', async (when) => {
+    const gone = (await createBrick({ ownerId: people.sara.id, name: 'Gone' })).id;
+    await prisma.brickPurge.create({ data: { botId: gone, ownerId: people.sara.id, nextTryAt: new Date(), purgedAt: new Date() } });
+    if (when.startsWith('before')) await prisma.bot.delete({ where: { id: gone } });
+    const from = when.startsWith('before') ? 99_950 : 99_960;
+    for (const [n, source, kind] of [[0, 'person', 'dm'], [1, 'person', 'nearby'], [2, 'bot', 'dm']] as const) {
+      const sending = addFile({ botId: gone, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind, ref: 'x-1' }, name: 'late.pdf', source, kind: 'document', store: { bucket: 'refs', fileId: `${uploaderId(from + n)}.pdf` }, uploadProven: true } as unknown as Parameters<typeof addFile>[0]);
+      await expect(sending).rejects.toMatchObject({ code: 'bot_not_found' });
+    }
+    expect((await pendingFileRemovals(gone)).map((removal) => removal.fileId).sort()).toEqual([`${uploaderId(from)}.pdf`, `${uploaderId(from + 1)}.pdf`]);
+  });
+
   describe('a reference that comes while a stored copy is on its way out', () => {
     const add = (fileId: string, as: 'id' | 'link') =>
       addFile({ botId: otherBrickId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'dm', ref: 'dm-1' }, name: 'again.pdf', source: 'person', kind: 'document', store: as === 'id' ? { bucket: 'refs', fileId } : { url: `https://cdn.test/${fileId}` } } as unknown as Parameters<typeof addFile>[0]).then(
