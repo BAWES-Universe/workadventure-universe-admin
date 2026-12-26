@@ -612,14 +612,6 @@ describe('files in bot chats (game #1508)', () => {
       expect(db.files).toHaveLength(1);
     });
 
-    it('takes a file out again when Forget was pressed while it was being written', async () => {
-      // The first check passes; the Forget lands before the second
-      forgetting({ uuids: ['uuid-owner'], afterCalls: 1 });
-      const res = await call(add, song(person('owner')));
-      expect(res.status).toBe(409);
-      expect(db.files).toHaveLength(0);
-    });
-
     it('keeps no text for a person being forgotten', async () => {
       const ref = await addSong(person('owner'), DM);
       forgetting({ uuids: ['uuid-owner'] });

@@ -23,7 +23,7 @@ import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/ro
 import { POST as forget } from '@/app/api/bots/[id]/forget/route';
 import { confirmFileRemovals, deleteFileRows, dropRefusedCopy, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
-import { addFile, nextFileNumber, pruneGoneFiles } from '@/lib/bot-files';
+import { addFile, pruneGoneFiles } from '@/lib/bot-files';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const session = getSessionUser as jest.Mock;
@@ -667,40 +667,77 @@ run('a Brick’s files (real database)', () => {
     await prisma.universe.delete({ where: { id: universe.id } });
   });
 
-  it.each(['one person', 'everyone'])('takes a file that was being added during a Forget of %s, and keeps one accepted after it', async (whom) => {
-    const universe = await prisma.universe.create({ data: { slug: `late-${whom === 'everyone' ? 'all' : 'one'}-${tag}`, name: 'Late', ownerId: people.sara.id, isPublic: false } });
+  // Each side stands still in the database, where the other can overtake it, for as long as the test likes
+  it.each([
+    ['one person', 'INSERT'],
+    ['everyone', 'INSERT'],
+    ['one person', 'DELETE'],
+    ['everyone', 'DELETE'],
+  ])('a Forget of %s and a file added meanwhile never miss each other, the one stopped at its %s', async (whom, step) => {
+    const universe = await prisma.universe.create({ data: { slug: `late-${whom === 'everyone' ? 'all' : 'one'}-${step.toLowerCase()}-${tag}`, name: 'Late', ownerId: people.sara.id, isPublic: false } });
     const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });
     const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
     const botId = (await prisma.bot.create({ data: { roomId: room.id, name: 'Melody', createdById: people.sara.id, hideConversations: true } })).id;
     const memory = await prisma.botsMemory.create({ data: { botId, userUuid: people.sara.uuid, userName: 'Sara' } });
-    const mine = { personRef: people.sara.uuid };
-    const add = (createdAt = new Date()) =>
-      addFile({ botId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'dm', ref: 'dm-1' }, name: 'notes.txt', source: 'person', kind: 'file', store: { url: `https://example.test/${Math.random()}` } } as unknown as Parameters<typeof addFile>[0], { now: createdAt });
-    const late: { began?: string; after?: string } = {};
-    // Between the Forget and its second look: a file that was numbered before the Forget lands, the bot server reports it
-    // dropped the person, and they send another file. The times are the other way round on purpose: they decide nothing
-    const early = await nextFileNumber(prisma, botId);
-    const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
-    let transactions = 0;
-    const spy = jest.spyOn(prisma, '$transaction').mockImplementation((async (...args: unknown[]) => {
-      transactions += 1;
-      if (transactions === 2) {
-        late.began = (await file(botId, people.sara.id, { ...mine, number: early, createdAt: new Date(Date.now() + 60_000) })).id;
-        await prisma.botMemoryForget.deleteMany({ where: { botId } });
-        const added = await add(new Date(Date.now() - 60_000));
-        late.after = (await prisma.botFile.findFirstOrThrow({ where: { botId, number: Number(added.file.ref.slice(1)) }, select: { id: true } })).id;
-      }
-      return real(...args);
-    }) as never);
-    try {
+    const add = () =>
+      addFile({ botId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'dm', ref: 'dm-1' }, name: 'notes.txt', source: 'person', kind: 'file', store: { url: `https://example.test/${Math.random()}` } } as unknown as Parameters<typeof addFile>[0]).then(
+        (added) => added.file.ref,
+        (error) => error.code as string,
+      );
+    const press = async () => {
       session.mockResolvedValue({ id: people.sara.id, email: `sara-${tag}@example.test`, isSuperAdmin: false });
       const body = whom === 'everyone' ? { everyone: true } : { memoryId: memory.id };
       const request = new NextRequest(`http://localhost/api/bots/${botId}/forget`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-      expect((await forget(request, { params: Promise.resolve({ id: botId }) })).status).toBe(200);
+      return (await forget(request, { params: Promise.resolve({ id: botId }) })).status;
+    };
+    /** The bot server says it dropped the person: nothing is left that names the Forget. */
+    const reported = () => prisma.botMemoryForget.deleteMany({ where: { botId } });
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const waiting = async () => {
+      for (let tries = 0; tries < 100; tries++) {
+        const [row] = await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND objid = 424242 AND NOT granted`;
+        if (row.n > 0) return;
+        await pause(20);
+      }
+      throw new Error('nothing stood still');
+    };
+
+    const before = await add();
+    expect(before).toMatch(/^f/);
+    await prisma.$executeRawUnsafe(`CREATE FUNCTION stand_still() RETURNS trigger AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(424242); RETURN COALESCE(NEW, OLD); END $$ LANGUAGE plpgsql`);
+    await prisma.$executeRawUnsafe(`CREATE TRIGGER stand_still BEFORE ${step} ON "bot_files" FOR EACH ROW EXECUTE FUNCTION stand_still()`);
+    let letGo = () => undefined as void;
+    const held = new Promise<void>((resolve) => (letGo = resolve));
+    const holder = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(424242)`;
+      await held;
+    }, { timeout: 30_000 });
+    try {
+      await pause(50);
+      const [first, second] = step === 'INSERT' ? [add, press] : [press, add];
+      const one = first();
+      await waiting();
+      // The other one has all the time it wants. If it gets to its end, the bot server reports the Forget too
+      const other = second().then(async (result) => {
+        if (step === 'INSERT') await reported();
+        return result;
+      });
+      await Promise.race([other, pause(700)]);
+      letGo();
+      expect(step === 'INSERT' ? await other : await one).toBe(200);
+      await Promise.all([one, other]);
     } finally {
-      spy.mockRestore();
+      letGo();
+      await holder;
+      await prisma.$executeRawUnsafe(`DROP TRIGGER stand_still ON "bot_files"`);
+      await prisma.$executeRawUnsafe(`DROP FUNCTION stand_still()`);
     }
-    expect((await prisma.botFile.findMany({ where: { botId }, select: { id: true } })).map((row) => row.id)).toEqual([late.after]);
+    // Whatever the one who added it was told
+    expect(await prisma.botFile.count({ where: { botId } })).toBe(0);
+    // And one sent after it was reported is kept
+    await reported();
+    expect(await add()).toMatch(/^f/);
+    expect(await prisma.botFile.count({ where: { botId } })).toBe(1);
     await prisma.botFile.deleteMany({ where: { botId } });
     await prisma.botFileRemoval.deleteMany({ where: { botId } });
     await prisma.bot.delete({ where: { id: botId } });

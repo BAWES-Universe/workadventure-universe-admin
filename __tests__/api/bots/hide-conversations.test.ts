@@ -96,7 +96,7 @@ beforeEach(() => {
   // Nobody here has a stored file (lib/brick-files deleteFileRows)
   db.botFile.findMany.mockResolvedValue([]);
   db.botFile.deleteMany.mockResolvedValue({ count: 0 });
-  // The number a Forget takes: the second look leaves files numbered after it
+  // The counter a Forget holds while it takes the files out
   db.botFileCounter.upsert.mockResolvedValue({ last: 8 });
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -408,10 +408,11 @@ describe('Forget', () => {
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith({ where: { botId: 'bot-1' } });
     // The files it kept for them go too (game #1508); artifacts are not touched
     expect(db.botFile.deleteMany).toHaveBeenCalledWith({ where: { AND: [{ botId: 'bot-1' }, expect.anything()] } });
-    // Mark, memory and files are one transaction; a second look for late files follows it, for those numbered before this Forget
-    expect(db.botFile.deleteMany).toHaveBeenCalledWith({ where: { AND: [{ AND: [{ botId: 'bot-1' }, { number: { lt: 8 } }] }, expect.anything()] } });
+    // Mark, memory and files are one transaction, and the last look for files has the counter held
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(db.botFileCounter.upsert.mock.invocationCallOrder[0]).toBeGreaterThan(db.botMemoryForget.create.mock.invocationCallOrder[0]);
     expect(db.botMemoryForget.create.mock.invocationCallOrder[0]).toBeGreaterThan(db.$transaction.mock.invocationCallOrder[0]);
-    expect(db.botFile.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(db.$transaction.mock.invocationCallOrder[1]);
+    expect(db.botFile.deleteMany.mock.invocationCallOrder.at(-1)).toBeGreaterThan(db.botFileCounter.upsert.mock.invocationCallOrder[0]);
   });
 
   it('answers that Forget failed when the files could not be taken out', async () => {

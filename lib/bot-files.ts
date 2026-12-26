@@ -128,8 +128,8 @@ export async function passBotGate(call: BotCall): Promise<{ hidden: boolean }> {
  * later. While a Forget names this person (or everyone) and the bot server has not yet reported it dropped them, as for
  * the memory save (#495), nothing is kept for them: the bot server hears 409 `forgotten` and lets it go quietly.
  */
-async function isForgotten(botId: string, who: Who): Promise<boolean> {
-  const forgetting = await takeForgets(botId);
+async function isForgotten(botId: string, who: Who, db: Prisma.TransactionClient = prisma): Promise<boolean> {
+  const forgetting = await takeForgets(botId, db);
   return forgetting.everyone || (who.personRef !== null && forgetting.userUuids.has(who.personRef));
 }
 
@@ -346,8 +346,9 @@ function cleanPrompt(value: string | null | undefined, max: number): string | nu
 }
 
 /**
- * The bot's next file number, counted up in one statement. A Forget takes one too, inside its own transaction, which holds
- * the counter until it is done: a number below the Forget's was given before it was done, one above it after.
+ * The bot's next file number, counted up in one statement. Whoever takes one holds the counter until their transaction ends,
+ * and both sides take it before they look: a file being added is either written before a Forget's last look for files, or
+ * looks for the Forget's mark after it is there. However long either one stands still, nothing falls between them.
  */
 export async function nextFileNumber(db: Prisma.TransactionClient, botId: string): Promise<number> {
   const counter = await db.botFileCounter.upsert({ where: { botId }, create: { botId, last: 1 }, update: { last: { increment: 1 } } });
@@ -366,43 +367,45 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   const madeWith = input.source === 'bot' ? cleanLine(input.madeWith, MAX_TOOL_NAME_LENGTH) : null;
   const { hidden } = await passBotGate(input);
   const who = await resolvePerson(input.person);
-  // Before the look for a Forget: a number given after a Forget was done means the look sees its mark
-  const number = await nextFileNumber(prisma, input.botId);
-  if (await isForgotten(input.botId, who)) {
-    await dropRefusedCopy({ botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source, chatKind: input.chat.kind, uploadProven });
-    throw forgotten();
-  }
-
-  const row = await prisma.botFile.create({
-    data: {
-      botId: input.botId,
-      number,
-      ownerId: who.userId,
-      personRef: who.personRef,
-      source: input.source,
-      kind: input.kind,
-      name,
-      mimeType: cleanLine(input.mimeType, 255),
-      sizeBytes: input.sizeBytes ?? null,
-      bucket: 'bucket' in store ? store.bucket : null,
-      fileId: 'fileId' in store ? store.fileId : null,
-      url: 'url' in store ? store.url : null,
-      uploadProven,
-      line: cleanLine(input.line, MAX_FILE_LINE_LENGTH),
-      ...(madeWith ? { madeWith, madePrompt: cleanPrompt(input.madePrompt, limitsOf(ctx).text) } : {}),
-      lengthSeconds: input.lengthSeconds ?? null,
-      pages: input.pages ?? null,
-      chatKind: input.chat.kind,
-      chatRef: input.chat.ref,
-      // In a direct message nobody else is ever there, whatever was sent
-      seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]),
-      expiresAt: who.userId ? null : new Date(ctx.now.getTime() + limitsOf(ctx).guestDays * DAY_MS),
-      createdAt: ctx.now,
+  const row = await prisma.$transaction(
+    async (tx) => {
+      // The Brick before its counter, the order a purge takes them in
+      await tx.$executeRaw`SELECT 1 FROM "bots" WHERE "id" = ${input.botId} FOR KEY SHARE`;
+      const number = await nextFileNumber(tx, input.botId);
+      if (await isForgotten(input.botId, who, tx)) return null;
+      return tx.botFile.create({
+        data: {
+          botId: input.botId,
+          number,
+          ownerId: who.userId,
+          personRef: who.personRef,
+          source: input.source,
+          kind: input.kind,
+          name,
+          mimeType: cleanLine(input.mimeType, 255),
+          sizeBytes: input.sizeBytes ?? null,
+          bucket: 'bucket' in store ? store.bucket : null,
+          fileId: 'fileId' in store ? store.fileId : null,
+          url: 'url' in store ? store.url : null,
+          uploadProven,
+          line: cleanLine(input.line, MAX_FILE_LINE_LENGTH),
+          ...(madeWith ? { madeWith, madePrompt: cleanPrompt(input.madePrompt, limitsOf(ctx).text) } : {}),
+          lengthSeconds: input.lengthSeconds ?? null,
+          pages: input.pages ?? null,
+          chatKind: input.chat.kind,
+          chatRef: input.chat.ref,
+          // In a direct message nobody else is ever there, whatever was sent
+          seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]),
+          expiresAt: who.userId ? null : new Date(ctx.now.getTime() + limitsOf(ctx).guestDays * DAY_MS),
+          createdAt: ctx.now,
+        },
+      });
     },
-  });
-  // A Forget pressed between the check and the write: take the file out again
-  if (await isForgotten(input.botId, who)) {
-    await deleteFileRows({ id: row.id });
+    // As long as a Forget may take (inStoredDeletes): it waits for one that is under way
+    { timeout: 120_000 },
+  );
+  if (!row) {
+    await dropRefusedCopy({ botId: input.botId, bucket: null, fileId: null, url: null, ...store, source: input.source, chatKind: input.chat.kind, uploadProven });
     throw forgotten();
   }
   pruneSometimes(ctx);
