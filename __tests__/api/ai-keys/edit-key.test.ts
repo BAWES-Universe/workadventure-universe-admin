@@ -10,6 +10,7 @@ import { POST as listModels } from '@/app/api/me/ai-keys/[id]/models/route';
 import { editSavedKey, listModelsForSavedKey } from '@/lib/ai-key-edit';
 import { probeChat, probeModels, allowKeyAttempt } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
+import { clearNotices } from '@/lib/notices';
 
 jest.mock('@/lib/db', () => {
   const prisma: Record<string, unknown> = { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), updateMany: jest.fn() }, bot: { updateMany: jest.fn(), findMany: jest.fn() }, $executeRaw: jest.fn(), aiKeyLend: { findMany: jest.fn() }, $queryRaw: jest.fn() };
@@ -19,6 +20,7 @@ jest.mock('@/lib/db', () => {
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn((value: string) => value.replace('enc:', '')) }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn() }));
+jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
 jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), markWorking: jest.fn() }));
 jest.mock('@/lib/ai-key-models', () => ({
   ...jest.requireActual('@/lib/ai-key-models'),
@@ -51,6 +53,24 @@ beforeEach(() => {
   db.bot.findMany.mockResolvedValue([]);
   (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['qwen3-8b', 'llama-3.1-8b'], facts: {} });
   (probeChat as jest.Mock).mockResolvedValue({ ok: true });
+});
+
+describe('a marked model that gives no reply when it is picked', () => {
+  const marked = { ...lmStudio, settings: { kind: 'lmstudio', refusedModels: { 'llama-3.1-8b': '2026-12-25T00:00:00Z' }, failedOn: { 'llama-3.1-8b': 5 } } };
+
+  it('stays marked, with the model the key had standing in for it, and its notice stays', async () => {
+    db.botsAiProvider.findFirst.mockReset().mockResolvedValue(marked);
+    db.botsAiProvider.findUnique.mockResolvedValue(null);
+    (probeChat as jest.Mock)
+      .mockResolvedValueOnce({ ok: false, reason: 'request', message: 'no' })
+      .mockResolvedValueOnce({ ok: false, reason: 'request', message: 'no' })
+      .mockResolvedValue({ ok: false, reason: 'credit', message: 'no credit' });
+    expect(await editSavedKey('maker', 'key-1', { model: 'llama-3.1-8b' })).toMatchObject({ ok: true, model: 'llama-3.1-8b' });
+    const { data } = db.botsAiProvider.updateMany.mock.calls[0][0];
+    expect(data.tested).toBe(false);
+    expect(data.settings).toMatchObject({ refusedModels: { 'llama-3.1-8b': '2026-12-25T00:00:00Z' }, failedOn: { 'llama-3.1-8b': 5 }, standIn: 'qwen3-8b' });
+    expect(clearNotices).not.toHaveBeenCalled();
+  });
 });
 
 describe('a key whose provider has no model list (#456)', () => {

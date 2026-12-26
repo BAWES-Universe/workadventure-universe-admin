@@ -200,7 +200,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
       const now = isRecord(row?.settings) ? row.settings : {};
       for (const field of MODEL_MEMORY) {
         const kept = isRecord(now[field]) ? { ...now[field] } : {};
-        delete kept[model];
+        // What is known against the model goes only once it has replied: a save with no reply is no proof it works
+        if (answered) delete kept[model];
         if (Object.keys(kept).length > 0) settings[field] = kept;
         else delete settings[field];
       }
@@ -210,6 +211,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
       }
       // The owner picked another model: where pictures go is their choice again
       if (typedModel !== null && before?.model !== model) delete settings.lostSight;
+      // The model picked is still marked (it gave no reply): the one the key had until now stands in for it, so Bricks keep replying
+      if (before?.model && before.model !== model && isRefusedModel(settings, model) && !isRefusedModel(settings, before.model)) settings.standIn = before.model;
     }
     const saved = await tx.botsAiProvider.updateMany({
       where: { providerId: id, ownerId, ...(typedModel === null ? { model: key.model } : {}) },
@@ -260,7 +263,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   forgetKeyModels(id);
   // Where a mark went, its notice goes too
   try {
-    await clearNotices(ownerId, 'ai-key-down', newAddress ? modelNoticePrefix(id) : modelNoticePrefix(id, model));
+    if (newAddress || answered) await clearNotices(ownerId, 'ai-key-down', newAddress ? modelNoticePrefix(id) : modelNoticePrefix(id, model));
     // A model refused again since this change was saved keeps its notice
     const row = await prisma.botsAiProvider.findUnique({ where: { providerId: id }, select: { providerId: true, name: true, ownerId: true, endpoint: true, apiKeyEncrypted: true, settings: true } });
     for (const marked of row ? Object.keys(refusedModels(row.settings)) : []) {

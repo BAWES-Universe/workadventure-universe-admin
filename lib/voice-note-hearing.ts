@@ -101,6 +101,16 @@ function ownerKeyCanHear(profile: VoiceProfile, row: VoiceProvider, lent: string
   return !lent || lent.includes(lendModelId(model));
 }
 
+/** Whether the bot's published profile has it hear voice notes on this key, a key it may still use here. Its health is not looked at. */
+export async function hearsNotesWith(botId: string, providerId: string): Promise<boolean> {
+  const home = await homeOf(botId);
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } });
+  const revision = bot?.voiceRevision != null ? await prisma.botVoiceRevision.findUnique({ where: { botId_number: { botId, number: bot.voiceRevision } } }) : null;
+  const parsed = revision ? voiceProfileSchema.safeParse(revision.profile) : null;
+  if (!parsed?.success || parsed.data.recognition.providerId !== providerId) return false;
+  return (await providersFor(parsed.data, home)).providers.has(providerId);
+}
+
 /**
  * What this bot hears voice notes with now. Throws BotSettingsError(404) for a bot that isn't there (a deleted Brick, a room bot
  * with no room), as the voice routes do.

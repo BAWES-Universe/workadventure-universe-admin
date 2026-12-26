@@ -11,7 +11,7 @@ import { addNotice, clearNotices } from '@/lib/notices';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { ANSWER_TRIES, answeringBeforeDown, oneModels } from '@/lib/ai-key-answering';
 import { botModels } from '@/lib/ai-key-bot-models';
-import { cleanFacts, forgetKeyModels, isRefusedModel, modelFactsOf, refusedModels, lendModels } from '@/lib/ai-key-model-list';
+import { cleanFacts, forgetKeyModels, isRefusedModel, modelFactsOf, refusedModels, lendModels, servedModel, wantedModel } from '@/lib/ai-key-model-list';
 import { answers, askModelNow, askSentModelIfDue, claimAsk, forgetTripped, markModels, modelNoticePrefix, timesTripped } from '@/lib/ai-key-model-marks';
 
 /**
@@ -249,11 +249,11 @@ async function stillOnThisChoice(tx: Pick<typeof prisma, '$queryRaw'>, providerI
 }
 
 /** Marks a Down key Working and clears its notice. Returns true if it flipped. */
-export async function markWorking(key: Pick<KeyRow, 'providerId' | 'ownerId'> & Partial<Pick<KeyRow, 'endpoint' | 'apiKeyEncrypted' | 'settings' | 'downSince'>>, now = new Date()): Promise<boolean> {
+export async function markWorking(key: Pick<KeyRow, 'providerId' | 'ownerId'> & Partial<Pick<KeyRow, 'endpoint' | 'apiKeyEncrypted' | 'settings' | 'downSince'>>, now = new Date(), only: Prisma.BotsAiProviderWhereInput = {}): Promise<boolean> {
   const flipped = await prisma.botsAiProvider.updateMany({
     // A key that carries the configuration it was checked with is marked Working only while it still has it (Edit key, which has just saved the new one, carries none)
     // One that carries the outage it was read in ends only that one
-    where: { providerId: key.providerId, ownerId: { not: null }, downSince: key.downSince ?? { not: null }, ...(key.endpoint !== undefined && key.apiKeyEncrypted !== undefined ? keyConfigWhere({ endpoint: key.endpoint, apiKeyEncrypted: key.apiKeyEncrypted, settings: key.settings }) : {}) },
+    where: { providerId: key.providerId, ownerId: { not: null }, downSince: key.downSince ?? { not: null }, ...(key.endpoint !== undefined && key.apiKeyEncrypted !== undefined ? keyConfigWhere({ endpoint: key.endpoint, apiKeyEncrypted: key.apiKeyEncrypted, settings: key.settings }) : {}), ...only },
     data: { downSince: null, downReason: null, failedReplies: 0, refusedInARow: 0, checkClaim: null, healthCheckedAt: now },
   });
   if (flipped.count === 0) return false;
@@ -508,9 +508,12 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceO
   const asChecked = { providerId: key.providerId, ...keyConfigWhere(key) };
   // A check claimed for a reply writes only while its claim stands: a reply that works, or newer state, ends it
   const claimed = claim ? { healthCheckedAt: claim.at, checkClaim: claim.run } : {};
+  // A recheck writes only while the time it holds is still the key's: once another check has taken over (this one's sign of life
+  // was lost for too long), what this one found is old
+  const ours: Prisma.BotsAiProviderWhereInput = held && !claim ? { healthCheckedAt: held.at } : {};
   // What was seen of single models is kept whatever becomes of the key's claim: a reply that works on another model ends the
   // claim, and says nothing about this one
-  await markModels(key, result, { seen: refusedModels(key.settings) });
+  await markModels(key, result, { seen: refusedModels(key.settings), only: ours });
   // A look for a model to take a gone check model's place saves one that answered, and decides nothing else about the key: a
   // timer finding none says nothing about the models its Bricks reply on. A reply that fails still takes a dead key Down
   if (replaceOnly) {
@@ -519,7 +522,7 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceO
   }
   if ('busy' in result || (afterReply && !result.ok && result.reason === 'stopped')) {
     // Neither Working nor Down is proven: keep the state, and look again at the next due check
-    await prisma.botsAiProvider.updateMany({ where: { ...asChecked, ...claimed }, data: { healthCheckedAt: new Date() } });
+    await prisma.botsAiProvider.updateMany({ where: { ...asChecked, ...claimed, ...ours }, data: { healthCheckedAt: new Date() } });
     // A reply that worked meanwhile ended the claim: the check is over all the same
     if (held) await moveCheckTime(key.providerId, held.at, new Date());
     return result;
@@ -531,11 +534,11 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceO
   }
   if (result.ok) {
     // The new check model is saved first: a save that fails leaves a Down key Down, so the next due check tries again
-    if (result.checkModel && !(await saveCheckModel(key, result.checkModel, result.facts ?? {}, result.refused ? {} : claimed))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
-    if (key.downSince) await markWorking(key);
-    await prisma.botsAiProvider.updateMany({ where: { ...asChecked, ...claimed }, data: { healthCheckedAt: new Date() } });
+    if (result.checkModel && !(await saveCheckModel(key, result.checkModel, result.facts ?? {}, result.refused ? ours : { ...claimed, ...ours }))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
+    if (key.downSince) await markWorking(key, new Date(), ours);
+    await prisma.botsAiProvider.updateMany({ where: { ...asChecked, ...claimed, ...ours }, data: { healthCheckedAt: new Date() } });
     if (held) await moveCheckTime(key.providerId, held.at, new Date());
-  } else if (!(await markDown(key, result.reason, new Date(), claimed))) {
+  } else if (!(await markDown(key, result.reason, new Date(), { ...claimed, ...ours }))) {
     // A check claimed for a reply that marks nothing was overtaken by newer state, which is left as it is: its answer is no word on
     // the key as it is now, so nothing is done with it
     if (claim) {
@@ -545,7 +548,7 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceO
     }
     // Already Down: a plainer "stopped" never replaces a better explanation, but a rejection, no credit or a missing model does.
     await prisma.botsAiProvider.updateMany({
-      where: asChecked,
+      where: { ...asChecked, ...ours },
       data: result.reason === 'stopped' || result.reason === 'errors' ? { healthCheckedAt: new Date() } : { healthCheckedAt: new Date(), downReason: result.reason },
     });
   }
@@ -691,15 +694,27 @@ async function mayRunOn(key: Pick<KeyRow, 'providerId' | 'ownerId'>, botId: stri
   return (await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot })).ok;
 }
 
-/** Whether this Brick can be served this model on this key: the check model, its own pick, or one a lend of the key names. */
+/**
+ * Whether this Brick can be served this model on this key now: the one its pick leads to, or the one served instead, under the lend
+ * that applies to it (its room's universe; for a Brick with no room, also each universe the key is lent to, where it answers others).
+ */
 async function canBeServed(key: Pick<KeyRow, 'providerId' | 'model' | 'settings'>, botId: string, sent: string): Promise<boolean> {
-  const [bot, lends] = await Promise.all([
-    prisma.bot.findUnique({ where: { id: botId }, select: { aiModel: true } }),
-    prisma.aiKeyLend.findMany({ where: { providerId: key.providerId }, select: { models: true } }),
-  ]);
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { aiModel: true, roomId: true } });
+  if (!bot) return false;
+  let lends: (string[] | null)[];
+  if (bot.roomId === null) {
+    const others = await prisma.aiKeyLend.findMany({ where: { providerId: key.providerId }, select: { models: true } });
+    lends = [null, ...others.map((lend) => lendModels(lend.models))];
+  } else {
+    const room = await prisma.room.findUnique({ where: { id: bot.roomId }, select: { world: { select: { universeId: true } } } });
+    const lent = room ? await prisma.aiKeyLend.findUnique({ where: { providerId_universeId: { providerId: key.providerId, universeId: room.world.universeId } }, select: { models: true } }) : null;
+    if (!lent) return false;
+    lends = [lendModels(lent.models)];
+  }
   const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
   const clean = (model: string) => (kind ? cleanModelId(model, kind) : model);
-  return [key.model, bot?.aiModel, ...lends.flatMap((lend) => lendModels(lend.models) ?? [])].some((model) => !!model && clean(model) === clean(sent));
+  const own = { model: key.model ?? null, settings: key.settings };
+  return lends.some((lend) => [wantedModel(bot, own, lend), servedModel(bot, own, lend)].some((model) => !!model && clean(model) === clean(sent)));
 }
 
 /**
@@ -743,8 +758,9 @@ export async function recordReply(
     });
     // A real reply is the test a key saved without one was waiting for, only when it went out on the key as it is now
     if (key.tested === false && botId && model !== undefined && assignment !== undefined) await markTested(providerId, botId, model, assignment);
-    // A reply that works on a marked model may have begun before it broke: the model is asked again before the mark comes off
-    if (sent && isRefusedModel(key.settings, sent)) await askModelNow(key, sent);
+    // A reply that works on a marked model may have begun before it broke: the model is asked again before the mark comes off. Asking spends a
+    // call on the owner's key, so it takes a Brick that may be served that model, and one model is asked at most once in RECHECK_MS
+    if (sent && isRefusedModel(key.settings, sent) && (!botId || ((await mayRunOn(key, botId)) && (await canBeServed(key, botId, sent)))) && claimAsk(`${providerId}|${sent}|worked`)) await askModelNow(key, sent);
     // ...and what was remembered of its failures goes once its mark is off (it stays while the model is still refused)
     if (sent && timesTripped(key.settings, sent) > 0) await forgetTripped(key, sent);
     // One reply that works is the proof the model takes that Brick's requests: it leaves the run, the others stay. A reply of a Brick that was

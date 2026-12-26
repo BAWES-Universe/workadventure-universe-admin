@@ -1584,6 +1584,9 @@ run('goals and tasks, in a real database', () => {
         ['two', 'one', { refusedModels: { two: mark, one: mark }, standIn: 'three' }],
         [null, null, { refusedModels: { one: mark }, standIn: 'three' }],
         [null, 'one', { refusedModels: { one: mark }, standIn: 'three', modelFacts: { three: { tools: false } } }],
+        // Where a provider has no long names, "models/two" is a model of its own
+        ['models/two', 'one', { kind: 'lmstudio', refusedModels: { two: mark, one: mark } }],
+        ['models/two', 'models/one', { kind: 'lmstudio', refusedModels: { 'models/two': mark, one: mark } }],
       ] as const) {
         await prisma.botsAiProvider.update({ where: { providerId: keyId }, data: { model, settings } });
         const bot = await prisma.bot.update({ where: { id: who.brickId }, data: { aiModel } });
@@ -1591,6 +1594,24 @@ run('goals and tasks, in a real database', () => {
         expect([aiModel, model, settings, inSql.paid]).toEqual([aiModel, model, settings, await paidByUniverse(prisma, bot)]);
       }
     });
+
+    it('reaches every marked key of waiting items in turn, past one page of them', async () => {
+      const mine: string[] = [];
+      for (let n = 0; n < 55; n += 1) {
+        const who = await person(`gsmany-${n}`);
+        await ownNumber(who, null);
+        await ownKey(who, { model: 'one', settings: { refusedModels: { one: mark } } });
+        await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+        mine.push(`key-${who.id}`);
+      }
+      jest.mocked(askRefusedModelsIfDue).mockClear();
+      for (let poll = 0; poll < 8; poll += 1) await claimWork(at(HOUR + (2 + poll * 6) * MIN));
+      const asked = new Set(jest.mocked(askRefusedModelsIfDue).mock.calls.map(([key]) => key.providerId));
+      expect(mine.filter((id) => !asked.has(id))).toEqual([]);
+      // Their waiting items would crowd the pages the tests after this one claim from
+      await prisma.brickItem.deleteMany({ where: { bot: { aiProviderRef: { in: mine } } } });
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: mine } } });
+    }, 120_000);
 
     it('asks the marked models of a waiting item\u2019s key again, as a Brick asking for the key does', async () => {
       const who = await person('gsask');

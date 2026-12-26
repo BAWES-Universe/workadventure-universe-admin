@@ -538,6 +538,31 @@ describe('what the bot server reports', () => {
   });
 });
 
+describe('a report about the other job of a key Down for one', () => {
+  const downForSpeech = () => [row({ recognition: true, downSince: THEN, downReason: 'errors', downPart: 'speech', failedRecognition: 1, refusedRecognition: REFUSED_IN_A_ROW_TO_DOWN - 1, refusedRecognitionAt: at(1), healthCheckedAt: THEN })];
+
+  it.each([['an ordinary failure', 503], ['a refusal', 403]])('counts %s only from a bot that uses the key for that job', async (_name, status) => {
+    rows = downForSpeech();
+    speaksWithKey('another');
+    (prisma as unknown as { botVoiceRevision: unknown; bot: unknown }).bot = { findUnique: async () => null };
+    await reportVoiceKeyCall('k1', 'recognition', { ok: false, status }, at(2), async () => false);
+    expect(rows[0]).toMatchObject({ downPart: 'speech', failedRecognition: 1, refusedRecognition: REFUSED_IN_A_ROW_TO_DOWN - 1 });
+    await reportVoiceKeyCall('k1', 'recognition', { ok: false, status }, at(3), async () => true);
+    expect(rows[0]).toMatchObject({ downPart: null, downEachSince: THEN });
+  });
+
+  it('counts a refusal on the key as it is when the other job came back while the report was on its way', async () => {
+    rows = downForSpeech();
+    await reportVoiceKeyCall('k1', 'recognition', { ok: false, status: 403 }, at(2), async () => {
+      Object.assign(rows[0], { downSince: null, downReason: null, downPart: null });
+      return true;
+    });
+    // The fifth in a row: this job is Down, though the report was read while the key was Down for speech only
+    expect(rows[0]).toMatchObject({ downPart: 'recognition' });
+    expect(rows[0].downSince).toEqual(at(2));
+  });
+});
+
 describe('voice replies this month', () => {
   it('counts one for the key, bot and month when a speaking call that worked names the bot', async () => {
     expect((await call({ ok: true, botId: 'b1' })).status).toBe(200);

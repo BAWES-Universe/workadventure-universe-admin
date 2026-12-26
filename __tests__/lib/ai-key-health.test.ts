@@ -1588,13 +1588,50 @@ describe('health is kept for each model', () => {
     db.findFirst.mockResolvedValue(marked);
     db.findUnique.mockResolvedValue(marked);
     chat.mockResolvedValue({ ok: true });
+    // A report naming a model this Brick can't be served spends nothing on the owner's key
+    await recordReply('key-1', { ok: true }, 'bot-1', undefined, undefined, { sentModel: 'deepseek-v4-pro' });
+    expect(chat).not.toHaveBeenCalled();
+    (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ id: 'bot-1', createdById: 'owner', roomId: null, ownerId: 'owner', deletedAt: null, aiProviderRef: 'key-1', aiModel: 'deepseek-v4-pro' });
     await recordReply('key-1', { ok: true }, 'bot-1', undefined, undefined, { sentModel: 'deepseek-v4-pro' });
     expect(db.updateMany.mock.calls.at(-1)?.[0].data.settings).toEqual({ kind: 'deepseek' });
+    // ...and the model is asked at most once in the wait, however many replies name it
+    await recordReply('key-1', { ok: true }, 'bot-1', undefined, undefined, { sentModel: 'deepseek-v4-pro' });
+    expect(chat).toHaveBeenCalledTimes(1);
     db.updateMany.mockClear();
     (moveBotOffGoneModel as jest.Mock).mockReset();
     await recordReply('key-1', { ok: false, status: 404 }, 'bot-1', undefined, undefined, { sentModel: 'deepseek-v4-pro' });
     expect(moveBotOffGoneModel).not.toHaveBeenCalled();
     expect(db.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('counts a failure on the stand-in a Brick is served, and none on one its lend leaves out', async () => {
+    const stood = { ...lent, settings: { kind: 'deepseek', refusedModels: { 'deepseek-v4-flash': '2026-12-25T00:00:00.000Z' }, standIn: 'deepseek-chat' }, failedReplies: 0, refusedInARow: 0 };
+    db.findFirst.mockResolvedValue(stood);
+    db.findUnique.mockResolvedValue(stood);
+    db.update.mockResolvedValue({ failedReplies: 1 });
+    await recordReply('key-1', { ok: false, status: 503 }, 'bot-1', undefined, undefined, { sentModel: 'deepseek-chat' });
+    expect(db.update).toHaveBeenCalledTimes(1);
+    // A room bot under a lend without the stand-in is never served it, so its report of it counts nothing
+    db.update.mockClear();
+    (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ id: 'bot-1', createdById: 'owner', roomId: 'room-1', ownerId: null, deletedAt: null, aiProviderRef: 'key-1', aiModel: null });
+    Object.assign(prisma, { room: { findUnique: jest.fn(async () => ({ world: { universeId: 'u1' } })) } });
+    Object.assign(prisma.aiKeyLend, { findUnique: jest.fn(async () => ({ models: ['deepseek-v4-pro'] })) });
+    await recordReply('key-1', { ok: false, status: 503 }, 'bot-1', undefined, undefined, { sentModel: 'deepseek-chat' });
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it('a recheck whose held time was taken over writes nothing of what it found', async () => {
+    const down = { ...lent, downSince: new Date('2026-12-25T00:00:00.000Z') };
+    const held = { at: new Date('2026-12-26T09:00:00.000Z') };
+    db.findFirst.mockResolvedValue(down);
+    db.findUnique.mockResolvedValue(down);
+    chat.mockResolvedValue({ ok: false, reason: 'credit', message: 'no credit' });
+    db.updateMany.mockResolvedValue({ count: 0 });
+    await checkAndRecord(down, { held });
+    // Every write of the result is held to the stamp this check holds
+    const writes = db.updateMany.mock.calls.map((call) => call[0]).filter((write) => 'downReason' in write.data || write.data.downSince !== undefined || write.data.settings);
+    expect(writes.length).toBeGreaterThan(0);
+    for (const write of writes) expect(write.where.healthCheckedAt).toEqual(held.at);
   });
 
   it('a report from before the key’s address or secret was edited counts for nothing', async () => {

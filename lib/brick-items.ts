@@ -9,6 +9,7 @@ import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { checkAndRecord, recheckIfDue } from '@/lib/ai-key-health';
 import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
 import { noModelWorks } from '@/lib/ai-key-model-list';
+import { AI_KEY_KINDS } from '@/lib/ai-key-kinds';
 import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
@@ -772,23 +773,30 @@ export async function paidByUniverse(db: Tx | typeof prisma, brick: { aiProvider
   return key.ifDown !== 'stop' && (!!key.downSince || noModelWorks(brick, key, null));
 }
 
+/** The kinds whose long model ids ("models/…") name the same model as the short one (`writeModelId`). Elsewhere they are two models. */
+const LONG_ID_KINDS = AI_KEY_KINDS.filter((info) => info.modelId === 'strip-models-prefix').map((info) => info.kind);
+
+/** A model's name as it may be marked: the one held, and the id its provider is asked with (`isRefusedModel`). */
+const markNames = (column: Prisma.Sql) => Prisma.sql`ARRAY[${column}, CASE WHEN m."longIds" THEN regexp_replace(${column}, '^models/', '') ELSE ${column} END]`;
+
 /**
  * The same as `paidByUniverse`, in SQL, for the Brick joined as `b`. `m` is for `noModelWorks` with no lend: the model the Brick wants is
  * marked, and the key's check model, the only other one, is marked, missing or calls no tools. A mark is kept under the id the provider is
- * asked with, so a Brick's long name of it ("models/…") is looked for both ways.
+ * asked with, so where a provider has a long name for a model too, a Brick holding it is looked for both ways.
  */
 export const PAID_BY_UNIVERSE_SQL = Prisma.sql`(b."ai_provider_ref" = ${UNIVERSE_AI_REF}
   OR EXISTS (SELECT 1 FROM "bots_ai_providers" p
     CROSS JOIN LATERAL (SELECT COALESCE(b."ai_model", p."model") AS "wanted", COALESCE(p."settings"::jsonb -> 'refusedModels', '{}'::jsonb) AS "marks",
-      p."settings"::jsonb -> 'modelFacts' -> p."model" AS "listed", p."settings"::jsonb ->> 'standIn' AS "stand") m
+      p."settings"::jsonb -> 'modelFacts' -> p."model" AS "listed", p."settings"::jsonb ->> 'standIn' AS "stand",
+      COALESCE(p."settings"::jsonb ->> 'kind' IN (${Prisma.join(LONG_ID_KINDS)}), false) AS "longIds") m
     WHERE p."provider_id" = b."ai_provider_ref"
       AND (p."owner_id" IS NULL OR p."owner_id" IS DISTINCT FROM b."owner_id" OR (p."if_down" <> 'stop' AND (p."down_since" IS NOT NULL
-        OR (jsonb_exists_any(m."marks", ARRAY[m."wanted", regexp_replace(m."wanted", '^models/', '')])
-          AND (p."model" IS NULL OR jsonb_exists_any(m."marks", ARRAY[p."model", regexp_replace(p."model", '^models/', '')])
+        OR (jsonb_exists_any(m."marks", ${markNames(Prisma.sql`m."wanted"`)})
+          AND (p."model" IS NULL OR jsonb_exists_any(m."marks", ${markNames(Prisma.sql`p."model"`)})
             OR COALESCE(CASE WHEN jsonb_typeof(m."listed") = 'object' THEN m."listed" ->> 'tools' ELSE p."settings"::jsonb -> 'caps' ->> 'tools' END, '') = 'false')
           -- ...nor the model that answered in the check model's place (standInOf), looked at only while that one is marked or missing
-          AND (NOT (p."model" IS NULL OR jsonb_exists_any(m."marks", ARRAY[p."model", regexp_replace(p."model", '^models/', '')]))
-            OR m."stand" IS NULL OR jsonb_exists_any(m."marks", ARRAY[m."stand"])
+          AND (NOT (p."model" IS NULL OR jsonb_exists_any(m."marks", ${markNames(Prisma.sql`p."model"`)}))
+            OR m."stand" IS NULL OR jsonb_exists_any(m."marks", ${markNames(Prisma.sql`m."stand"`)})
             OR COALESCE(p."settings"::jsonb -> 'modelFacts' -> m."stand" ->> 'tools', '') = 'false'))))))
   OR (starts_with(COALESCE(b."ai_provider_ref", ''), ${OWN_KEY_PREFIX}) AND NOT EXISTS (SELECT 1 FROM "bots_ai_providers" p WHERE p."provider_id" = b."ai_provider_ref")))`;
 
@@ -1034,6 +1042,9 @@ function endedOneOff(now: Date): Prisma.BrickItemUpdateInput {
 /** The models a Working key has marked are asked again, as they are when a Brick asks for the key (at most once in five minutes each). */
 const askMarked = (key: BotsAiProvider, now: Date) => askRefusedModelsIfDue(key, now, () => checkAndRecord(key, { replaceOnly: true }));
 
+/** Where the last look at the marked keys of waiting items got to: the next carries on after it, so every one is reached in turn. */
+let markedCursor = '';
+
 /**
  * A Down key, and a marked model, is looked at again when its Brick next asks for the key (lib/ai-key-health.ts). An item that waits, or is
  * due and held back (the runs a day), asks for nothing, so the keys of those are looked at here, Down ones the longest unchecked first; a
@@ -1049,13 +1060,19 @@ async function recheckWaitingKeys(now: Date): Promise<void> {
       ORDER BY p."health_checked_at" ASC NULLS FIRST LIMIT ${CLAIM_BATCH}`);
     // The checks themselves go on in the background: the poll does not wait for a provider
     if (waiting.length > 0) for (const key of await prisma.botsAiProvider.findMany({ where: { providerId: { in: waiting.map((one) => one.provider_id) } } })) await recheckIfDue(key, now);
-    const marked = await prisma.$queryRaw<{ provider_id: string }[]>(Prisma.sql`
+    // Nothing in a look at a marked model moves these keys in an order, so they are taken in pages by id, the next look after the last
+    const markedAfter = (range: Prisma.Sql, size: number) => prisma.$queryRaw<{ provider_id: string }[]>(Prisma.sql`
       SELECT p."provider_id" FROM "bots_ai_providers" p
-      WHERE p."owner_id" IS NOT NULL AND p."down_since" IS NULL AND p."if_down" <> 'stop'
+      WHERE p."owner_id" IS NOT NULL AND p."down_since" IS NULL AND p."if_down" <> 'stop' AND ${range}
         AND COALESCE(p."settings"::jsonb -> 'refusedModels', '{}'::jsonb) <> '{}'::jsonb
         AND EXISTS (SELECT 1 FROM "bots" b JOIN "brick_items" i ON i."bot_id" = b."id"
           WHERE b."ai_provider_ref" = p."provider_id" AND b."enabled" AND b."deleted_at" IS NULL AND i."state" = 'on' AND i."kind" <> 'reminder' AND (i."held_since" IS NOT NULL OR i."next_due_at" <= ${now}))
-      ORDER BY p."provider_id" LIMIT ${CLAIM_BATCH}`);
+      ORDER BY p."provider_id" LIMIT ${size}`);
+    const from = markedCursor;
+    const marked = await markedAfter(Prisma.sql`p."provider_id" > ${from}`, CLAIM_BATCH);
+    // Past the last one it starts over, so keys that fit one page are all looked at every time
+    if (from && marked.length < CLAIM_BATCH) marked.push(...(await markedAfter(Prisma.sql`p."provider_id" <= ${from}`, CLAIM_BATCH - marked.length)));
+    markedCursor = marked.length === CLAIM_BATCH ? (marked.at(-1)?.provider_id ?? '') : '';
     if (marked.length > 0) for (const key of await prisma.botsAiProvider.findMany({ where: { providerId: { in: marked.map((one) => one.provider_id) } } })) void askMarked(key, now);
   } catch (error) {
     console.error('[BrickItems] Could not look at the keys of waiting items:', error instanceof Error ? error.message : 'unknown');

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { reportVoiceKeyCall } from '@/lib/voice-key-health';
 import { effectiveBotVoice } from '@/lib/bot-voice';
+import { hearsNotesWith } from '@/lib/voice-note-hearing';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 
 export const runtime = 'nodejs';
@@ -16,12 +17,16 @@ const outcomeSchema = z.union([
   z.object({ part, ok: z.literal(false), status: z.number().int().min(100).max(599).optional(), rejected: z.boolean().optional(), botId: botId.optional(), keyVersion: keyVersion.optional() }).strict(),
 ]);
 
-/** Whether the named bot speaks with this key now, the rule the key is served by. No bot named, or one that isn't there, does not. */
-async function speaksWith(botId: string | undefined, providerId: string): Promise<boolean> {
+/**
+ * Whether the named bot uses this key for this job now: speaking or listening live with it, or hearing voice notes with it (which a bot
+ * does with its Voice switch off too). No bot named, or one that isn't there, does not.
+ */
+async function servesJob(botId: string | undefined, providerId: string, part: 'recognition' | 'speech'): Promise<boolean> {
   if (!botId) return false;
   try {
     const voice = await effectiveBotVoice(botId, { ignoreKeyHealth: true });
-    return voice.speaks && !!voice.profile && [voice.profile.recognition.providerId, voice.profile.speech.providerId].includes(providerId);
+    if (voice.speaks && voice.profile?.[part].providerId === providerId) return true;
+    return part === 'recognition' && (await hearsNotesWith(botId, providerId));
   } catch (error) {
     if (error instanceof BotSettingsError) return false;
     throw error;
@@ -40,7 +45,8 @@ async function speaksWith(botId: string | undefined, providerId: string): Promis
  * `botId` (optional, on a call that worked) names the bot it was for: a speaking call that worked and names a bot is one voice reply
  * counted for that key, bot and month ("This month" on the AI keys page). A report without it works as before and counts nothing.
  * `keyVersion` (optional) is the one served with the credentials: a call made before the key or its address was edited counts for nothing.
- * The bot server names the bot on a failed call too. A 402 or 403 has the company asked about the key only when that bot speaks with it now.
+ * The bot server names the bot on a failed call too. A 402 or 403 has the company asked about the key only when that bot uses it for
+ * that job now, and only then does a failed call count against the other job of a key that is already Down for one.
  *
  * Auth: service token only.
  */
@@ -50,7 +56,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const parsed = outcomeSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return NextResponse.json({ error: 'Send { part, ok: true, botId?, keyVersion? } or { part, ok: false, status?, rejected?, botId?, keyVersion? }' }, { status: 400 });
     const { id } = await params;
-    const health = await reportVoiceKeyCall(id, parsed.data.part, parsed.data, new Date(), () => speaksWith(parsed.data.botId, id));
+    const health = await reportVoiceKeyCall(id, parsed.data.part, parsed.data, new Date(), () => servesJob(parsed.data.botId, id, parsed.data.part));
     if (!health) return NextResponse.json({ error: 'Provider not found' }, { status: 404 });
     return NextResponse.json(health, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
