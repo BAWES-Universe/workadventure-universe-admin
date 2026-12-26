@@ -203,6 +203,48 @@ run('goals and tasks on the Usage page', () => {
     expect(now.runs).toEqual([expect.objectContaining({ id: claimed.id, running: true, manual: true, steps: 0 })]);
   });
 
+  it('lets a run through under a grant with no limit without reading the figures it only shows', async () => {
+    const nur = await person('nur');
+    await openWindow(nur);
+    await recordGrant({ personId: nur.id, settlement: 'gift', startsAt: new Date(Date.now() - 1000), endsAt: new Date(Date.now() + 3_600_000), givenById: nur.id, grantKey: `goalusage-none-${randomUUID()}`, noLimit: true });
+    const window = jest.spyOn(prisma.replyWindow, 'findUnique').mockRejectedValue(new Error('down'));
+    const counts = jest.spyOn(prisma, '$queryRaw').mockRejectedValue(new Error('down'));
+    try {
+      await expect(goalsRoom(nur.id)).resolves.toEqual({ ok: true });
+    } finally {
+      window.mockRestore();
+      counts.mockRestore();
+    }
+  });
+
+  it('adds up when a step is written while the page is being read', async () => {
+    const dana = await person('dana');
+    await openWindow(dana);
+    const going = await ran((await item(dana)).id, { state: 'claimed', leaseUntil: new Date(Date.now() + 60_000) });
+    await replies(dana, 1, { channel: 'task', brickRunId: going.id });
+    let written = false;
+    // Right after the first counting read, on whichever client the page reads with, another step is committed
+    const slipIn = async (rows: unknown) => {
+      if (!written) {
+        written = true;
+        await replies(dana, 1, { channel: 'task', brickRunId: going.id });
+      }
+      return rows;
+    };
+    // A transaction's client takes this from the same object, so the spy passes on whichever client it was called on
+    const original = prisma.$queryRaw as unknown as (...args: unknown[]) => Promise<unknown>;
+    const reads = jest.spyOn(prisma, '$queryRaw').mockImplementation(function (this: unknown, ...args: unknown[]) {
+      return original.apply(this, args).then(slipIn);
+    } as never);
+    try {
+      const page = await goalUsage(dana.id);
+      expect(written).toBe(true);
+      expect(page.runs.reduce((sum, one) => sum + one.steps, 0)).toBe(page.split.tasks);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
   it('says it cannot be read, rather than show a made-up bar, and leaves the rest of the page', async () => {
     const zed = await person('zed');
     const broken = jest.spyOn(prisma.brickItemRun, 'count').mockRejectedValueOnce(new Error('down'));

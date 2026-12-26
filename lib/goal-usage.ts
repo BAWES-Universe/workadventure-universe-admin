@@ -60,10 +60,29 @@ export interface GoalUsage {
 }
 
 export async function goalUsage(personId: string, now: Date = new Date()): Promise<GoalUsage> {
-  const [standing, limits, brickLimits] = await Promise.all([goalsStanding(personId, now), getUniverseAiReplyLimits(), getBrickLimits()]);
+  const [limits, brickLimits] = await Promise.all([getUniverseAiReplyLimits(), getBrickLimits()]);
   const liveBrick = { ownerId: personId, roomId: null, deletedAt: null };
   // Their own keys only: a Brick pinned to one of the server's providers is paid for by nobody of theirs and is counted like any other
   const ownKeys = (await prisma.botsAiProvider.findMany({ where: { ownerId: personId }, select: { providerId: true } })).map((key) => key.providerId);
+  // The figures and the lines of the runs are read from ONE snapshot, so they add up: a step written while this reads is in both or in neither
+  const { standing, since, split, runs } = await prisma.$transaction(
+    async (tx) => {
+      const standing = await goalsStanding(personId, now, tx, { signedIn: limits.signedIn, windowHours: limits.windowHours, goalsShare: brickLimits.goalsShare });
+      // With no personal limit nothing is held, and the runs are still theirs to see: those of the running window, or of the last window's length
+      let since = standing.windowStart;
+      let split = { chat: standing.chat, tasks: standing.tasks, inFlight: standing.inFlight };
+      if (standing.noLimit && !since) {
+        // No window is running: the figures are counted over the same stretch as the runs
+        since = new Date(now.getTime() - limits.windowHours * 60 * 60 * 1000);
+        const [counted] = await tx.$queryRaw<{ counted: bigint; tasks: bigint; in_flight: bigint }[]>(Prisma.sql`
+          SELECT count(*) AS counted, count(*) FILTER (WHERE a."channel" = 'task') AS tasks, ${placesHeld(personId, since, now)} AS in_flight
+          FROM "bots_ai_usage" a WHERE ${countedUsage(personId, since)}`);
+        split = { chat: Number(counted.counted) - Number(counted.tasks), tasks: Number(counted.tasks), inFlight: Number(counted.in_flight) };
+      }
+      return { standing, since, split, runs: since ? await windowRuns(tx, personId, since, now) : [] };
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  );
   const [today, ownKeyBricks, held, extra] = await Promise.all([
     prisma.brickItemRun.count({ where: countedDayRuns(personId, now) }),
     prisma.bot.findMany({ where: { ...liveBrick, aiProviderRef: { in: ownKeys } }, select: { id: true, name: true }, orderBy: { createdAt: 'asc' } }),
@@ -95,17 +114,6 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   }
 
   const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
-  // With no personal limit nothing is held, and the runs are still theirs to see: those of the running window, or of the last window's length
-  let since = standing.windowStart;
-  let split = { chat: standing.chat, tasks: standing.tasks, inFlight: standing.inFlight };
-  if (standing.noLimit && !since) {
-    // No window is running: the figures are counted over the same stretch as the runs, so they add up
-    since = new Date(now.getTime() - limits.windowHours * 60 * 60 * 1000);
-    const [counted] = await prisma.$queryRaw<{ counted: bigint; tasks: bigint; in_flight: bigint }[]>(Prisma.sql`
-      SELECT count(*) AS counted, count(*) FILTER (WHERE a."channel" = 'task') AS tasks, ${placesHeld(personId, since, now)} AS in_flight
-      FROM "bots_ai_usage" a WHERE ${countedUsage(personId, since)}`);
-    split = { chat: Number(counted.counted) - Number(counted.tasks), tasks: Number(counted.tasks), inFlight: Number(counted.in_flight) };
-  }
   return {
     state: standing.noLimit ? 'no_limit' : standing.hold ?? 'ok',
     total: standing.total,
@@ -118,14 +126,14 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     runsToday: { used: today, max: brickLimits.runsPerDay },
     waiting,
     ownKeyBricks,
-    runs: since ? await windowRuns(personId, since, now) : [],
+    runs,
   };
 }
 
 /** One line for each run that has counted a step in this window, or still holds a place in it, newest first. A retried run is one line. */
-async function windowRuns(personId: string, since: Date, now: Date): Promise<GoalRun[]> {
+async function windowRuns(db: Prisma.TransactionClient, personId: string, since: Date, now: Date): Promise<GoalRun[]> {
   // Running means what holds a place: a claimed run whose lease is over (it crashed) is neither running nor holding one
-  const rows = await prisma.$queryRaw<{ id: string; bot_id: string; name: string; kind: string; claimed_at: Date; manual: boolean; running: boolean; steps: bigint }[]>(Prisma.sql`
+  const rows = await db.$queryRaw<{ id: string; bot_id: string; name: string; kind: string; claimed_at: Date; manual: boolean; running: boolean; steps: bigint }[]>(Prisma.sql`
     SELECT r."id", b."id" AS bot_id, b."name", i."kind", r."claimed_at", r."manual", (r."state" = 'claimed' AND r."lease_until" > ${now}) AS running,
       (SELECT count(*) FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(personId, since)}) AS steps
     FROM "brick_item_runs" r

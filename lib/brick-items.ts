@@ -748,7 +748,7 @@ export interface GoalsStanding {
 /**
  * Read only: a check never starts a window. A Brick on its owner's own key uses its key, so what it does is not counted here.
  */
-export async function goalsStanding(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings): Promise<GoalsStanding> {
+export async function goalsStanding(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings, holdOnly = false): Promise<GoalsStanding> {
   // A caller inside a transaction passes it, and the settings it has already read, so nothing here takes another connection from the pool
   const [{ signedIn, windowHours }, { goalsShare }, extra] = await Promise.all([
     settings ?? getUniverseAiReplyLimits(),
@@ -762,6 +762,8 @@ export async function goalsStanding(ownerId: string, now: Date = new Date(), db:
   const total = noLimit ? 0 : signedIn * (extra?.multiplier ?? 1);
   const share = noLimit ? 0 : Math.max(1, Math.floor((total * goalsShare) / 100));
   const idle = { noLimit, windowStart: null, resumesAt: null, chat: 0, tasks: 0, inFlight: 0, hold: null };
+  // With no limit nothing is ever held, so a caller that only asks whether to hold reads no figures: a failed read can't stop such a run
+  if (noLimit && holdOnly) return { total, percent: goalsShare, share, ...idle };
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });
   const ends = window ? new Date(window.startedAt.getTime() + windowHours * 60 * MINUTE) : null;
   // No window, or one that has ended, has nothing counted in it
@@ -789,7 +791,7 @@ export async function goalsStanding(ownerId: string, now: Date = new Date(), db:
  * Returns when it carries on.
  */
 export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings): Promise<{ ok: true } | { ok: false; resumesAt: Date }> {
-  const { hold, resumesAt } = await goalsStanding(ownerId, now, db, settings);
+  const { hold, resumesAt } = await goalsStanding(ownerId, now, db, settings, true);
   return hold && resumesAt ? { ok: false, resumesAt } : { ok: true };
 }
 
