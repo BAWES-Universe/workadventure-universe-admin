@@ -1434,7 +1434,7 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
     await tx.artifact.deleteMany({ where: { id: artifact.id } });
     // The page's sales stay as records of money; what its buyers wrote for the seller goes with the page. After the delete, so an
     // order that was being made as the page went is caught too
-    await tx.appPageOrder.updateMany({ where: { artifactId: artifact.id, OR: [{ note: { not: null } }, { contact: { not: null } }] }, data: { note: null, contact: null } });
+    await tx.appPageOrder.updateMany({ where: { artifactId: artifact.id, OR: [{ note: { not: null } }, { contact: { not: null } }, { buyerName: { not: null } }] }, data: { note: null, contact: null, buyerName: null } });
     return keysOf(versions);
   });
   await removeFiles(ctx, keys);

@@ -62,7 +62,45 @@ export interface PayLine {
   restored: { paidAt: string | null; own?: true } | null;
   /** The page asked for its purchase back and nothing was found by itself: Restore purchase is offered, quietly (it can be closed). */
   offerRestore: boolean;
+  /** A page with items asked to check out: "Your order" is shown over it until the buyer goes on or goes back. */
+  basket?: BasketLine | null;
 }
+
+/** What a page with items sells, as Orbit says it. */
+export interface PayMenu {
+  currency: string;
+  exponent: number;
+  seller: string | null;
+  items: { id: string; name: string; amount: string; amountMinor: number; soldOut: boolean }[];
+}
+
+export interface BasketLine {
+  menu: PayMenu;
+  picked: { id: string; qty: number }[];
+  /** Why Orbit did not take it: an item sold out, or the prices changed. The list shown is the one read since. */
+  problem: 'sold_out' | 'price_changed' | null;
+  /** What the buyer had already written for the seller, so it is there again. */
+  note?: string;
+  contact?: string;
+}
+
+/** What the page picked, when it is a list of known items with whole numbers of each; null otherwise. */
+export function pickedFrom(menu: PayMenu, raw: unknown): { id: string; qty: number }[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > menu.items.length) return null;
+  const picked: { id: string; qty: number }[] = [];
+  for (const entry of raw as { id?: unknown; qty?: unknown }[]) {
+    const item = menu.items.find((candidate) => candidate.id === entry?.id);
+    const qty = entry?.qty;
+    if (!item || typeof qty !== 'number' || !Number.isInteger(qty) || qty < 0 || qty > 999 || picked.some((one) => one.id === item.id)) return null;
+    // An item left at none is not part of the order
+    if (qty > 0) picked.push({ id: item.id, qty });
+  }
+  return picked.length > 0 ? picked : null;
+}
+
+/** The total of what was picked, in the currency's smallest units, at the listed prices. */
+export const basketTotal = (basket: Pick<BasketLine, 'menu' | 'picked'>): number =>
+  basket.picked.reduce((sum, one) => sum + (basket.menu.items.find((item) => item.id === one.id)?.amountMinor ?? 0) * one.qty, 0);
 
 export const NO_PAY_LINE: PayLine = {
   checking: false,
@@ -145,10 +183,18 @@ export interface PagePaymentsHost {
   checkPayment: () => void;
   /** The buyer pressed Restore purchase. */
   restorePurchase: () => void;
+  /** "Continue to pay" on "Your order", with what the buyer wrote for the seller. */
+  confirmBasket: (note: string, contact: string) => void;
+  /** The buyer went back from "Your order": nothing is made, and the page is told `cancelled`. What they wrote is kept for the next one. */
+  cancelBasket: (note?: string, contact?: string) => void;
   /** After paying, the buyer tells the seller how to reach them (item 46). A field emptied after Orbit was given it is removed. True when Orbit kept it. */
   leaveContact: (contact: string, note: string) => Promise<boolean>;
   /** What Orbit was last given for the seller while this page was open, for the form to show, so it can be changed or removed. */
   savedWords: () => { contact: string; note: string };
+  /** Whether the seller was given a contact or a note: on this page, or before (Orbit says so with a paid purchase). */
+  hasSent: () => boolean;
+  /** "Remove what I sent": the contact and note are taken off all of this buyer's orders of this page. True when Orbit did. */
+  removeSent: () => Promise<boolean>;
   /** The buyer closed a line that can be closed (Restore purchase, or "no purchase found"). */
   dismiss: () => void;
   /** The shared page was opened with a receipt link: its code is kept for finding the purchases made under it, never for making new ones. False when it is not a code. */
@@ -200,6 +246,8 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
   let line: PayLine = NO_PAY_LINE;
   let destroyed = false;
   let given = { contact: '', note: '' };
+  // Orbit said a paid purchase of theirs holds a contact or a note, given before this page was opened
+  let sentBefore = false;
   let busy = false;
   /** The id the page gave the request that is on its way, and the document it came from. */
   let activeRequest = '';
@@ -219,6 +267,10 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
   let durable = true;
   /** The id the document that spoke last gave itself (null when it gave none): another one speaking means another document. */
   let lastSession: string | null = null;
+  /** The request and document "Your order" is open for. */
+  let ordering: { request: string; ticket: Ticket } | null = null;
+  /** What the buyer last wrote on "Your order": there again if it is shown again, until a checkout is made with it. */
+  let written = { note: '', contact: '' };
   /** A Restore from a document that spoke while a checkout was on its way (it was told `busy`): if the checkout ends paid, that page hears it too. */
   let owedRestore: { request: string; session: string } | null = null;
 
@@ -416,6 +468,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     const link = body.restore || body.check ? receiptCode() : null;
     const response = await ask(base, { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, recoveryCode: own, ...(link && link !== own ? { receiptCode: link } : {}) }), signal });
     const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    if (json?.sentWords === true) sentBefore = true;
     if (json && (json.buyer === 'guest' || json.buyer === 'account')) buyer = json.buyer;
     return { ok: response.ok, status: response.status, body: json };
   };
@@ -532,7 +585,55 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     watch(orderId, checkout, request, ticket, byReceipt);
   };
 
-  const begin = (request: string, ticket: Ticket) => {
+  /** What the page sells, asked fresh each time; null when it has no items (or it could not be asked). */
+  const readMenu = async (): Promise<PayMenu | null> => {
+    try {
+      // The answer is read inside the deadline too: one that starts and never ends is given up like one that never comes
+      const body = await bounded(async (signal) => {
+        const response = await ask(base, { cache: 'no-store', signal });
+        return response.ok ? ((await untilAborted(response.json(), signal)) as { menu?: PayMenu }) : null;
+      });
+      return body?.menu && Array.isArray(body.menu.items) ? body.menu : null;
+    } catch {
+      return null;
+    }
+  };
+
+  /** The page asked what it sells, to draw its list: it may show the prices, and can change none of them. */
+  const tellMenu = async (request: string, session: string) => {
+    const menu = await readMenu();
+    if (destroyed || lastSession !== session) return;
+    if (!menu) return tellRequest('unavailable', request, false, session);
+    const items = menu.items.map(({ id, name, amount, soldOut }) => ({ id, name, price: amount, soldOut }));
+    options.frame()?.postMessage({ universe: 'app-result', status: 'menu', request, session, currency: menu.currency, items }, '*');
+  };
+
+  /** The page asked to check out what was picked: "Your order" opens, and nothing is made until the buyer goes on. */
+  const order = async (request: string, ticket: Ticket, raw: unknown) => {
+    busy = true;
+    activeRequest = request;
+    activeTicket = ticket;
+    ordering = { request, ticket };
+    stopTimers();
+    const menu = await readMenu();
+    if (destroyed || ordering?.request !== request || ordering.ticket !== ticket) return;
+    const picked = menu ? pickedFrom(menu, raw) : null;
+    if (!menu || !picked) {
+      ordering = null;
+      return end({ problem: 'unavailable' }, 'unavailable', request, ticket);
+    }
+    const soldOut = picked.some((one) => menu.items.find((item) => item.id === one.id)?.soldOut);
+    publish({ basket: { menu, picked, problem: soldOut ? 'sold_out' : null, ...written } });
+  };
+
+  const closeOrder = () => {
+    const open = ordering;
+    if (!open) return;
+    ordering = null;
+    end({}, 'cancelled', open.request, open.ticket);
+  };
+
+  const begin = (request: string, ticket: Ticket, basket?: { line: BasketLine; note: string; contact: string }) => {
     busy = true;
     activeRequest = request;
     activeTicket = ticket;
@@ -548,6 +649,9 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     } catch {
       popup = null;
     }
+    const wanted = basket
+      ? { basket: { items: basket.line.picked, total: basketTotal(basket.line), currency: basket.line.menu.currency, ...(basket.note.trim() ? { note: basket.note } : {}), ...(basket.contact.trim() ? { contact: basket.contact } : {}) } }
+      : {};
     void (async () => {
       const abort = new AbortController();
       const slowTimer = setTimeout(() => {
@@ -568,7 +672,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
         let answer: Answer | null = null;
         for (let attempt = 0; attempt < START_TRIES && !answer; attempt += 1) {
           try {
-            const got = await post({ intentId, ...(options.version ? { shownVersion: options.version } : {}) }, abort.signal);
+            const got = await post({ intentId, ...(options.version ? { shownVersion: options.version } : {}), ...wanted }, abort.signal);
             // The service had trouble: the order may exist, so the same wish is sent again (it finds the order it made), like a lost answer
             if (got.status >= 500 && attempt + 1 < START_TRIES) {
               await waitFor(TRY_AGAIN_MS);
@@ -597,9 +701,25 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
           const unsure = !limit && (answer.status >= 500 || answer.body?.unsure === true || (answer.ok && (!orderId || !url)));
           // The owner changed the payment on a version this link does not show yet: definite, nothing was made, and the line says why
           const code = answer.body?.code;
+          // An item sold out or a price changed while "Your order" was open: it is shown again with the list as it is now, to look at before paying
+          if (basket && (code === 'sold_out' || code === 'price_changed')) {
+            const menu = await readMenu();
+            const picked = menu ? basket.line.picked.filter((one) => menu.items.some((item) => item.id === one.id)) : [];
+            if (destroyed) return;
+            // Another document spoke while this was asked: the order it came from is gone, so it is not opened again, and nothing waits on it
+            if (!isAsker(ticket)) return end({}, 'cancelled', request, ticket);
+            if (menu && picked.length > 0) {
+              ordering = { request, ticket };
+              return publish({ basket: { menu, picked, problem: code, ...written } });
+            }
+          }
           const refusal: PayProblem = limit ? 'limit' : !unsure && (code === 'not_published' || code === 'page_changed') ? code : 'unavailable';
           return end({ problem: refusal, canCheck: unsure }, limit ? 'limit' : 'unavailable', request, ticket);
         }
+        // What went with the order is what the contact form shows after paying. A field left blank takes nothing back, so what an
+        // earlier order was given stays in the form, where it can be emptied
+        if (basket) given = { contact: basket.contact.trim() || given.contact, note: basket.note.trim() || given.note };
+        written = { note: '', contact: '' };
         if (popup) popup.location.href = url;
         adopt(orderId, { url, app: typeof answer.body?.app === 'string' ? answer.body.app : '', popup }, request, ticket);
         if (isAsker(ticket)) tellRequest('started', request, false, ticket.session);
@@ -668,7 +788,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
   const onMessage = (event: { source: unknown; data: unknown }) => {
     const frame = options.frame();
     if (destroyed || !frame || event.source !== frame) return;
-    const data = event.data as { universe?: unknown; app?: unknown; request?: unknown; restore?: unknown; session?: unknown } | null;
+    const data = event.data as { universe?: unknown; app?: unknown; request?: unknown; restore?: unknown; session?: unknown; menu?: unknown; items?: unknown } | null;
     if (!data || data.universe !== 'use-app' || typeof data.app !== 'string') return;
     // A request without a valid id of its own, or without its document's session, is never answered: there would be no way to tell whose answer
     // it is. The buyer is told so on the host's own line, and can still check a payment (a bare status would be taken for whichever checkout
@@ -681,6 +801,15 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     }
     const session = data.session;
     lastSession = session;
+    // "Your order" left open by a document that is gone: nothing was made, so it is simply closed
+    if (ordering && ordering.ticket.session !== session) {
+      ordering = null;
+      busy = false;
+      activeRequest = '';
+      publish({});
+    }
+    // Only a question about the list: it starts nothing and never touches the line
+    if (data.menu === true) return void tellMenu(data.request, session);
     if (busy) {
       // The same tap heard twice, from the same document, is the same request. Anything else while a checkout is on its way (or its start is
       // still waiting for an answer, however long it takes) is told so under its own id, and the checkout on its way keeps its own
@@ -693,6 +822,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     }
     const ticket: Ticket = { session };
     if (data.restore === true) return restore(data.request, ticket);
+    if (data.items !== undefined) return void order(data.request, ticket, data.items);
     begin(data.request, ticket);
   };
 
@@ -772,15 +902,53 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     onMessage,
     checkPayment: () => askAgain(false),
     restorePurchase: () => askAgain(true),
+    confirmBasket(note, contact) {
+      const open = ordering;
+      const basket = line.basket;
+      if (destroyed || !open || !basket || basket.picked.some((one) => basket.menu.items.find((item) => item.id === one.id)?.soldOut)) return;
+      ordering = null;
+      written = { note, contact };
+      publish({ checking: true });
+      begin(open.request, open.ticket, { line: basket, note, contact });
+    },
+    cancelBasket(note, contact) {
+      if (ordering) written = { note: note ?? written.note, contact: contact ?? written.contact };
+      closeOrder();
+    },
     savedWords: () => ({ ...given }),
+    hasSent: () => sentBefore || !!(given.contact || given.note),
+    async removeSent() {
+      if (destroyed) return false;
+      try {
+        const response = await bounded((signal) => post({ reach: { contact: '', note: '' } }, signal));
+        const removed = response.ok && response.body?.saved === true;
+        if (removed) {
+          given = { contact: '', note: '' };
+          // Nothing removed is written into the next order by itself
+          written = { note: '', contact: '' };
+          sentBefore = false;
+        }
+        return removed;
+      } catch {
+        return false;
+      }
+    },
     async leaveContact(contact, note) {
       if (destroyed) return false;
       // An empty field is sent only when it had words before (it was cleared); one never filled is not sent, so it replaces nothing
       const field = (now: string, before: string) => (now.trim() ? now : before ? '' : undefined);
       try {
-        const response = await bounded((signal) => post({ reach: { contact: field(contact, given.contact), note: field(note, given.note) } }, signal));
+        const sent = { contact: field(contact, given.contact), note: field(note, given.note) };
+        const response = await bounded((signal) => post({ reach: sent }, signal));
         const kept = response.ok && response.body?.saved === true;
-        if (kept) given = { contact: contact.trim(), note: note.trim() };
+        if (kept) {
+          given = { contact: contact.trim(), note: note.trim() };
+          // Both fields emptied: nothing is left with the seller, and nothing is written into the next order by itself
+          if (sent.contact === '' && sent.note === '') {
+            written = { note: '', contact: '' };
+            sentBefore = false;
+          }
+        }
         return kept;
       } catch {
         return false;
