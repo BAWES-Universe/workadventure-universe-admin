@@ -11,7 +11,8 @@ import { prisma } from '@/lib/db';
  * takes what is missing, lets go of what is no longer wanted. A connection that does not answer is thrown away and the wanted marks are taken on a new one at once; only then is
  * the old session ended, so no mark is left behind and none that is still wanted stays lost. The marks are shared and nobody ever asks for one alone, so taking one never
  * waits for another holder; the app's own pool is not touched and no transaction is held open. The one exception: a mark that cannot be taken on that connection (a fence's), or
- * is lost from it while its look runs, is held by a transaction of the pool instead, a few at most at once.
+ * is lost from it while its look runs, is held by a transaction of the pool instead, a few at most at once; with none free it is asked again for as long as the
+ * look or the fence runs.
  */
 const lookKey = (botId: string): string => `computer-look:${botId}`;
 const fenceKey = (botId: string): string => `computer-look-fence:${botId}`;
@@ -198,13 +199,10 @@ export async function underLookLock<T>(botId: string, run: (inTime: () => boolea
     // Asked after the look is marked, so a fence that starts later waits for this look
     if (await within(marked(fenceKey(botId)), ANSWER_MS)) return 'fenced';
     // Should the mark be lost and not taken again, the pool holds it until the command ends: whoever waits for this look must not read it as over
-    let end: () => void = () => undefined;
-    const ended = new Promise<void>((resolve) => { end = resolve; });
-    let spare = false;
+    const { ended, end } = ending();
+    let spare: Promise<void> | null = null;
     const watch = setInterval(() => {
-      if (spare || connection?.keys.has(lookKey(botId))) return;
-      spare = true;
-      void heldByThePool(lookKey(botId), () => ended);
+      if (!spare && !connection?.keys.has(lookKey(botId))) spare = holdByThePool(lookKey(botId), ended);
     }, LOOK_POLL_MS / 2);
     watch.unref?.();
     try {
@@ -244,42 +242,68 @@ export async function untilLookedElsewhere(botId: string, maxMs: number = LOOK_W
   if (failed) console.error('[Computer] Could not wait for a look at a computer:', said(failed));
 }
 
-/** The same mark, held by a transaction of the app's pool while `run` runs. `run` runs once, whatever becomes of the transaction, and also when none is free for it. */
-async function heldByThePool<T>(key: string, run: () => Promise<T>): Promise<T> {
-  if (poolHolds >= POOL_HOLDS) {
-    console.error('[Computer] Could not hold a mark: too many are held by the pool already');
-    return run();
-  }
-  poolHolds += 1;
-  let running: Promise<T> | null = null;
-  try {
-    return await prisma.$transaction(
-      async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`;
-        running = run();
-        return running;
-      },
-      { maxWait: ANSWER_MS, timeout: POOL_HOLD_MS },
-    );
-  } catch (error) {
-    if (running) return running;
-    console.error('[Computer] Could not hold looks off a computer:', said(error));
-    return run();
-  } finally {
-    poolHolds -= 1;
+/** A promise that is kept by calling `end`. */
+function ending(): { ended: Promise<void>; end: () => void } {
+  let end: () => void = () => undefined;
+  const ended = new Promise<void>((resolve) => { end = resolve; });
+  return { ended, end };
+}
+
+/**
+ * The same mark, held by a transaction of the app's pool until `ended`. With as many held that way as may be, or no transaction to be had, it is tried again until then.
+ * `held` is called once the mark is there.
+ */
+async function holdByThePool(key: string, ended: Promise<void>, held: () => void = () => undefined): Promise<void> {
+  let over = false;
+  void ended.then(() => { over = true; });
+  let told = false;
+  const sayOnce = (why: string): void => {
+    if (!told) console.error('[Computer] Could not hold a mark yet:', why);
+    told = true;
+  };
+  while (!over) {
+    if (poolHolds < POOL_HOLDS) {
+      poolHolds += 1;
+      try {
+        await prisma.$transaction(
+          async (tx) => {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`;
+            held();
+            await ended;
+          },
+          { maxWait: ANSWER_MS, timeout: POOL_HOLD_MS },
+        );
+        return;
+      } catch (error) {
+        sayOnce(said(error));
+      } finally {
+        poolHolds -= 1;
+      }
+    } else sayOnce('too many are held by the pool already');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([ended, new Promise<void>((resolve) => { timer = setTimeout(resolve, AGAIN_MS); })]);
+    clearTimeout(timer);
   }
 }
 
 /** Runs a fence while no look may start on any server. A fence is never stopped by this: when it cannot be marked in time, it runs without, and is marked as soon as it can be. */
 export async function withLooksHeldOff<T>(botId: string, run: () => Promise<T>): Promise<T> {
   const fence = mark(fenceKey(botId));
+  const { ended, end } = ending();
+  let spare: Promise<void> | null = null;
   try {
-    const held = await fence.taken.then(() => true, (error) => {
+    const taken = await fence.taken.then(() => true, (error) => {
       console.error('[Computer] Could not hold looks off a computer:', said(error));
       return false;
     });
-    return await (held ? run() : heldByThePool(fenceKey(botId), run));
+    if (!taken) {
+      // The pool holds it: the fence waits a moment for that, and no longer
+      await within(new Promise<void>((resolve) => { spare = holdByThePool(fenceKey(botId), ended, resolve); }), ANSWER_MS).catch(() => undefined);
+    }
+    return await run();
   } finally {
+    end();
+    await spare;
     fence.release();
   }
 }

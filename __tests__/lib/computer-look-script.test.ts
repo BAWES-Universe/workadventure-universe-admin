@@ -576,3 +576,67 @@ describe('secrets written as markup', () => {
     for (const shown of [read(content), redactFileText(content)]) expect(shown.split('\n').slice(1)).toEqual(content.split('\n').slice(1));
   });
 });
+
+describe('what an id names, and records written as pairs', () => {
+  const show = (content: string) => {
+    writeFileSync(join(home, 'Outputs/pairs.txt'), content);
+    const shown = run({ verb: 'read', path: 'Outputs/pairs.txt' }).text;
+    rmSync(join(home, 'Outputs/pairs.txt'), { force: true });
+    return [shown, redactFileText(content)];
+  };
+  const far = (from: number) => Array.from({ length: 12 }, (_, n) => `  a${from + n}: 1\n`).join('');
+
+  it.each([
+    ['a data element with other elements inside', '<entry id="db-password"><user>bob</user><text>hunter22</text></entry>\n'],
+    ['a data element with words of its own', '<config id="api-key">hunter22 abc</config>\n'],
+    ['a value that starts with an at sign', '<item id="password" value="@hunter22"/>\n'],
+    ['a value in braces between quotes', '<item id="password" value="{hunter22}"/>\n'],
+    ['a string in braces', '<item id="password" value={"hunter22"}/>\n'],
+    ['text on a control named by a resource id', '<EditText android:id="@+id/password" android:text="hunter22"/>\n'],
+    ['a record with a capital letter that holds words', '<Entry id="db-password"><Text>hunter22</Text></Entry>\n'],
+    ['a key, a name and then the value', '{\n  "key": "DB_PASSWORD",\n  "name": "Database",\n  "value": "hunter22"\n}\n'],
+    ['the value before a name and a key', '{\n  "value": "hunter22",\n  "name": "Database",\n  "key": "DB_PASSWORD"\n}\n'],
+    ['a nested object in between', '{\n  "name": "DB_PASSWORD",\n  "meta": {\n    "a": 1\n  },\n  "value": "hunter22"\n}\n'],
+    ['a nested object in between, nothing indented', '{\n"name": "DB_PASSWORD",\n"meta": {\n"a": 1\n},\n"value": "hunter22"\n}\n'],
+    ['a nested object after the value', '{\n  "value": "hunter22",\n  "meta": {\n    "a": 1\n  },\n  "name": "DB_PASSWORD"\n}\n'],
+    ['a blank line in between', '- name: DB_PASSWORD\n\n  value: hunter22\n'],
+    ['a name of its own deeper in between', '- name: DB_PASSWORD\n  meta:\n    name: x\n  value: hunter22\n'],
+    ['a deeper name, the value first', '- value: hunter22\n  meta:\n    name: x\n  name: DB_PASSWORD\n'],
+    ['many lines in between', `- name: DB_PASSWORD\n${far(0)}  value: hunter22\n`],
+    ['many lines in between, the value first', `- value: hunter22\n${far(0)}  name: DB_PASSWORD\n`],
+    ['a string on the line after its setting', '{\n  "name": "DB_PASSWORD",\n  "value":\n  "hunter22"\n}\n'],
+    ['a string two lines after its setting', '{\n  "name": "DB_PASSWORD",\n  "value":\n\n    "hunter22"\n}\n'],
+    ['a cookie header', '{"name":"Cookie","value":"sid=hunter22"}\n'],
+    ['a cookie being set', '{\n  "name": "Set-Cookie",\n  "value": "sid=hunter22"\n}\n'],
+    ['a cookie after another header', '[{"name":"Accept","value":"x"},{"name":"Cookie","value":"sid=hunter22"}]\n'],
+  ])('hides %s', (_, content) => {
+    for (const shown of show(content)) expect(shown).not.toContain('hunter22');
+  });
+
+  it.each(['auth: |\n  Ym9iOmh1bnRlcjIy\n', 'auth: >-\n  Ym9iOmh1bnRlcjIy\n', '"auth": # set in May\n  Ym9iOmh1bnRlcjIy\n'])('hides a registry login on the line after %j', (content) => {
+    for (const shown of show(content)) expect(shown).not.toContain('Ym9iOmh1bnRlcjIy');
+  });
+
+  it.each([
+    ['the next object in a list', '{\n  "name": "password",\n  "value": "x"\n},\n{\n  "name": "user",\n  "value": "plainword"\n}\n'],
+    ['the next item of a list', '- name: DB_PASSWORD\n  value: x\n- name: USER\n  value: plainword\n'],
+    ['the item after one with its value first', '- value: x\n  name: DB_PASSWORD\n- name: USER\n  value: plainword\n'],
+    ['the objects around it, one a line', '{"name":"user","value":"plainword"},\n{"name":"password","value":"x"},\n{"name":"host","value":"plainword"}\n'],
+    ['what follows the block', 'env:\n  - name: DB_PASSWORD\n    value: x\nother:\n  value: plainword\n'],
+  ])('leaves %s readable', (_, content) => {
+    for (const shown of show(content)) expect(shown.split('plainword')).toHaveLength(content.split('plainword').length);
+  });
+
+  it('reads long runs of spaces, names and brackets in good time', () => {
+    const space = ' '.repeat(100_000);
+    const hostile = [
+      `auth:${space}x`, `auth: "${space}x`, `auth: |${space}x`, `_auth${space}x`, `"name"${space}x`, `name:${space}`, `- ${space}value${space}x`, `{${space}"value"${space}x`, 'name: password\n'.repeat(5_000),
+      'name: password\n{\n'.repeat(3_000), `name: password\n${'\\"'.repeat(50_000)}\\`, `name: password ${'{'.repeat(50_000)}\n`, `<entry id="password">${'<a>'.repeat(3_000)}${'</a>'.repeat(3_000)}</entry>`,
+    ];
+    for (const content of hostile) {
+      const began = Date.now();
+      for (const shown of show(`${content}\n`)) expect(typeof shown).toBe('string');
+      expect(Date.now() - began).toBeLessThan(8_000);
+    }
+  }, 120_000);
+});

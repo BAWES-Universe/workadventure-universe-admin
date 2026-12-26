@@ -363,6 +363,32 @@ run('a Brick looks at its own computer, in a real database', () => {
     });
   }, 30_000);
 
+  it('a fence that found every pool hold taken is marked as soon as one is free', async () => {
+    await resetLookMarksForTests();
+    await cutOff(async (marks) => {
+      await marks();
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const first = [1, 2, 3].map((n) => withLooksHeldOff(`first-${n}`, () => gate));
+      for (let i = 0; i < 100 && (await marks()) < 3; i++) await pause(50);
+      let finish: () => void = () => undefined;
+      const later = new Promise<void>((resolve) => { finish = resolve; });
+      let inside = false;
+      const fourth = withLooksHeldOff('fourth', () => { inside = true; return later; });
+      for (let i = 0; i < 200 && !inside; i++) await pause(50);
+      // It was not kept waiting for a hold
+      expect(inside).toBe(true);
+      expect(await marks()).toBe(3);
+      release();
+      await Promise.all(first);
+      await pause(1_200);
+      expect(await marks()).toBe(1);
+      finish();
+      await fourth;
+      expect(await marks()).toBe(0);
+    });
+  }, 30_000);
+
   it('nothing is read while a person has the computer', async () => {
     const khalid = await person('held-by-them');
     await working(khalid);

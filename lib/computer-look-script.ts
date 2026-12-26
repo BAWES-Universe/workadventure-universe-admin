@@ -85,7 +85,7 @@ def secret_shape(raw):
 BASIC_RUN = re.compile(r'(?i)\bbasic\s+([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])')
 # A registry login kept as "auth": "..." or _auth=..., also with its value on the next line
 AUTH_RUN = re.compile(r'(?i)(?<![A-Za-z0-9])_?auth["\']?\s*[:=]\s*["\']?([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])')
-AUTH_OPEN = re.compile(r'(?i)(?<![A-Za-z0-9])_?auth["\']?\s*[:=]\s*["\']?\s*$')
+AUTH_OPEN = re.compile(r'(?i)(?<![A-Za-z0-9])_?auth["\']?\s*[:=]\s*(?:(?:["\']|[|>][0-9+-]{0,4})\s*)?(?:#.*)?$')
 
 def login(run, unpadded):
     run = run.replace('-', '+').replace('_', '/')
@@ -212,16 +212,28 @@ def name_on(raw):
     return '\n'.join(found.group(0) for found in KEYWORD.finditer(raw, 0, ends[0])) if ends else ''
 
 # A setting written as two entries of one record, as "- name: DB_PASSWORD" then "value: x", or in JSON: the value is hidden, whichever of the two comes first
-PAIR_NAME = re.compile(r'(?i)(?:^\s*(?:-\s+)?|[{,]\s*)["\']?(?:name|key)["\']?\s*[:=]\s*["\']?([^"\'\n,{}]{1,200})')
+PAIR_NAME = re.compile(r'(?i)(?:^\s*(?:-\s+)?|[{,]\s*)["\']?(name|key)["\']?\s*[:=]\s*["\']?([^"\'\n,{}]{1,200})')
 PAIR_VALUE = re.compile(r'(?i)(?:^\s*(?:-\s+)?|[{,]\s*)["\']?value["\']?\s*[:=]')
-RECORD_LINES = 8
+# Request headers that carry a login, written as such a pair
+HEADER_NAME = re.compile(r'(?i)(?:(?:set-)?cookie2?|(?:proxy-)?authorization)$')
+PAIR_HINTS = NAME_HINTS + ('cookie',)
+# Quoted stretches are passed over whole (one left open runs to the end of its line), so only real brackets are counted
+BRACKETS = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?$)|(?<!\w)\'(?:[^\'\\]|\\.)*(?:\'|\\?$)|([{\[])|([}\]])')
+# How far a record is followed from its name, each way, and how many lines are walked that way in all: past that, every value written as a pair is hidden
+RECORD_LINES = 200
+WALKED_LINES = 200000
+
+def secret_named(word):
+    word = word.strip()
+    return holds_any(word, PAIR_HINTS) and (names_secret(word) or bool(HEADER_NAME.match(word)))
 
 def secret_pair(raw):
     low = raw.casefold()
-    return ('name' in low or 'key' in low) and any(holds_any(found.group(1), NAME_HINTS) and names_secret(found.group(1)) for found in PAIR_NAME.finditer(raw))
+    return ('name' in low or 'key' in low) and any(secret_named(found.group(2)) for found in PAIR_NAME.finditer(raw))
 
 def pair_lines(lines):
-    hidden = set()
+    hidden, seen = set(), {}
+    walked = 0
 
     def value_at(at, end):
         # The line of the value, and the lines it runs on to
@@ -233,34 +245,122 @@ def pair_lines(lines):
         deeper = bool(NO_VALUE.match(rest.strip()))
         indent = indent_of(lines[at])
         after = at + 1
+        if not rest.strip():
+            # Nothing beside it: a quoted value or a bracket on the next line is it, however far that is indented
+            next_one = after
+            while next_one < len(lines) and not lines[next_one].strip():
+                next_one += 1
+            if next_one < len(lines) and lines[next_one].lstrip()[0] in '"\'\x60[{':
+                quote, depth, _ = left_open(lines[next_one].strip(), None, 0)
+                hidden.update(range(after, next_one + 1))
+                after = next_one + 1
         while after < len(lines) and after not in hidden and (quote or depth or (deeper and (not lines[after].strip() or indent_of(lines[after]) > indent))):
             if quote or depth:
                 quote, depth, _ = left_open(lines[after], quote, depth)
             hidden.add(after)
             after += 1
 
+    def read(at):
+        # A line's brackets, where its content starts, and the names and values written on it
+        if at not in seen:
+            line = lines[at]
+            low = line.casefold()
+            marks = [(found.start(), 1 if found.group(1) else -1) for found in BRACKETS.finditer(line) if found.lastindex]
+            names = [(found.group(1).lower(), found.start(1), found.end()) for found in PAIR_NAME.finditer(line)] if 'name' in low or 'key' in low else []
+            values = [found.end() for found in PAIR_VALUE.finditer(line)] if 'value' in low else []
+            seen[at] = (marks, len(line) - len(line.lstrip(' \t-')), names, values)
+        return seen[at]
+
+    def forward(at, word, start, end):
+        nonlocal walked
+        marks, column, _, _ = read(at)
+        opened_here = sum(step for place, step in marks if place < start) > 0
+        depth = 0
+        for place, step in marks:
+            if place >= end:
+                depth += step
+                if depth < 0:
+                    return
+        for other in range(at + 1, min(len(lines), at + RECORD_LINES + 1)):
+            walked += 1
+            text = lines[other].strip()
+            if not text:
+                continue
+            marks, content, names, values = read(other)
+
+            def level(place):
+                return depth + sum(step for one, step in marks if one < place)
+
+            if depth == 0:
+                if not opened_here and content < column and not text.startswith(('}', ']')):
+                    return
+                if text.startswith('-') and indent_of(lines[other]) <= indent_of(lines[at]):
+                    return
+            # The same word again, no deeper than the first, begins the next record
+            if content <= column and any(one == word and level(place) == 0 for one, place, _ in names):
+                return
+            if any(level(place) == 0 for place in values):
+                value_at(other, next(place for place in values if level(place) == 0))
+            for _, step in marks:
+                depth += step
+                if depth < 0:
+                    return
+
+    def backward(at, word, start):
+        nonlocal walked
+        marks, column, _, _ = read(at)
+        depth = 0
+        for place, step in reversed(marks):
+            if place < start:
+                depth -= step
+                if depth < 0:
+                    return
+        for other in range(at - 1, max(-1, at - RECORD_LINES - 1), -1):
+            walked += 1
+            text = lines[other].strip()
+            if not text:
+                continue
+            marks, content, names, values = read(other)
+
+            def level(place):
+                return depth - sum(step for one, step in marks if one >= place)
+
+            if depth == 0 and content < column and not text.startswith(('{', '[', '}', ']')) and not any(step > 0 for _, step in marks):
+                return
+            # The same word again, no deeper than the first, begins the next record
+            if content <= column and any(one == word and level(place) == 0 for one, place, _ in names):
+                return
+            for place in values:
+                if level(place) == 0:
+                    value_at(other, place)
+                    break
+            for _, step in reversed(marks):
+                depth -= step
+                if depth < 0:
+                    return
+            if depth == 0 and text.startswith('-'):
+                return
+
     for at, line in enumerate(lines):
-        if not secret_pair(line):
+        low = line.casefold()
+        if 'name' not in low and 'key' not in low:
+            continue
+        named = [found for found in PAIR_NAME.finditer(line) if secret_named(found.group(2))]
+        if not named:
             continue
         beside = PAIR_VALUE.search(line)
         if beside:
             value_at(at, beside.end())
-        for step in (1, -1):
-            if step == -1 and line.lstrip().startswith('-'):
-                continue
-            for other in range(at + step, at + step * (RECORD_LINES + 1), step):
-                if not 0 <= other < len(lines):
-                    break
-                text = lines[other].strip()
-                if not text or text.startswith(('}', ']', '{')) or PAIR_NAME.search(lines[other]):
-                    break
-                if step == 1 and (indent_of(lines[other]) < indent_of(line) or (text.startswith('-') and indent_of(lines[other]) <= indent_of(line))):
-                    break
-                value = PAIR_VALUE.search(lines[other])
-                if value:
-                    value_at(other, value.end())
-                if step == -1 and text.startswith('-'):
-                    break
+        if walked > WALKED_LINES:
+            for other, one in enumerate(lines):
+                found = PAIR_VALUE.search(one) if 'value' in one.casefold() else None
+                if found:
+                    value_at(other, found.end())
+            break
+        for found in (named[0], named[-1]) if len(named) > 1 else named:
+            forward(at, found.group(1).lower(), found.start(1), found.end())
+            if not line.lstrip().startswith('-'):
+                backward(at, found.group(1).lower(), found.start(1))
     return hidden
 
 # Secrets written as markup are found in the file as a whole, never line by line: a tag or an element is one unit, and an element reaches past its line only to its own closing tag (lib/computer-redact says the same)
@@ -284,11 +384,17 @@ def named_in_tags(read):
 
 # Parts of a web page: one of these named for a password box holds the page's words, not the password
 # Elements that are a value: named by their id for a secret, their own words are it
-DATA_TAGS = ('add', 'constant', 'data', 'entry', 'env', 'field', 'item', 'param', 'parameter', 'prop', 'property', 'secret', 'setting', 'string', 'value', 'var', 'variable')
 # Elements inside such a one that carry its value
 CARRIERS = ('constructor-arg', 'string', 'value')
 PAGE_TAGS = ('a', 'article', 'aside', 'body', 'br', 'button', 'dialog', 'div', 'fieldset', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'html', 'img', 'input', 'label', 'li', 'link', 'main', 'meta',
              'nav', 'ol', 'p', 'section', 'select', 'span', 'svg', 'table', 'tbody', 'td', 'textarea', 'tr', 'ul')
+# What an id can name without what is inside being a setting's value: parts of a page, of a drawing or of a written work
+PAGE_PARTS = frozenset(PAGE_TAGS + ('abbr', 'blockquote', 'canvas', 'caption', 'chapter', 'circle', 'code', 'defs', 'desc', 'details', 'em', 'figcaption', 'figure', 'g', 'head', 'iframe', 'legend', 'line', 'marker',
+                                    'mask', 'menu', 'meter', 'noscript', 'optgroup', 'option', 'output', 'path', 'pattern', 'pre', 'progress', 'rect', 'small', 'strong', 'summary', 'symbol', 'tbody', 'template', 'text',
+                                    'tfoot', 'th', 'thead', 'title', 'tspan', 'use', 'video', 'audio'))
+REFERENCE = re.compile(r'@\+?(?:[\w.]+:)?[a-z]+/[\w.]+|\{\{\s*[\w.]*\s*\}\}|\$\{[A-Za-z_][\w.]*\}')
+EXPRESSION = re.compile(r'\{[A-Za-z_$][\w$.?]*\}')
+EXPRESSIONS = re.compile(r'\{[^{}]*\}')
 
 def names_secret(word):
     # Also when the word is joined on in camel case, as passwordHash
@@ -318,6 +424,10 @@ def markup_spans(text, unclosed=None):
             spans += [(at + start, at + end) for start, end in tag_spans(inner, [found.start() for found in re.finditer('\n', inner)])]
     return spans
 
+def points(value, quoted):
+    # A value that only names another: a resource, a template's variable, or an expression in page code
+    return bool(REFERENCE.fullmatch(value) or (not quoted and EXPRESSION.fullmatch(value.rstrip('/'))))
+
 def tag_spans(flat, ends, unclosed=None):
     # Given a set as unclosed, the elements that hold a secret and never close in this text are noted in it, as (where, name)
     tags = []
@@ -345,6 +455,12 @@ def tag_spans(flat, ends, unclosed=None):
     def whole(at):
         return (tags[at][1], tags[partner[at]][2] if at in partner else tags[at][2])
 
+    # How many stretches of bare words lie before each tag
+    words = [0]
+    for at, tag in enumerate(tags):
+        gap = flat[tag[2]:tags[at + 1][1]] if at + 1 < len(tags) else ''
+        words.append(words[-1] + bool(gap.strip() and EXPRESSIONS.sub('', COMMENT.sub('', gap)).strip()))
+
     spans, seen = [], set()
     # The elements named by their id for a secret, and the tags inside one
     by_id, under = set(), set()
@@ -356,7 +472,9 @@ def tag_spans(flat, ends, unclosed=None):
         inner = flat[end:tags[at + 1][1]] if leaf else ''
         one_word = len(inner.split()) == 1
         local = name.rsplit(':', 1)[-1].lower()
-        pairs = [(found.group(1).rsplit(':', 1)[-1].lower(), found.group(1), found.group(2).strip('"\'')) for found in ATTRIBUTE.finditer(attributes)]
+        written_pairs = [(found.group(1), found.group(2).strip('"\''), found.group(2)[:1] in ('"', "'")) for found in ATTRIBUTE.finditer(attributes)]
+        pairs = [(written.rsplit(':', 1)[-1].lower(), written, value) for written, value, _ in written_pairs]
+        literal = [(written.rsplit(':', 1)[-1].lower(), value) for written, value, quoted in written_pairs if value and not points(value, quoted)]
         # An element named for a secret, as <password>...</password>
         if SECRET_WORD.search(name):
             if last:
@@ -376,11 +494,12 @@ def tag_spans(flat, ends, unclosed=None):
         boxed = holds and any(key == 'type' and value.lower() == 'password' for key, _, value in pairs)
         if boxed or any(value and names_secret(written) for _, written, value in pairs):
             spans.append((start, end))
-        # A tag that says it is one: key="password", with the value beside it or inside it. An id says less: what is hidden for it is a value, not whatever the element happens to hold
+        # A tag that says it is one: key="password", with the value beside it or inside it. An id names what it is on: a value beside it is hidden, and so is all that a data element holds.
+        # An id that only points at a resource names a control, so it hides a value written beside it and no more
         called = any(key in ('name', 'key') and names_secret(value) for key, _, value in pairs)
-        # A value beginning with @ or { only points at one
-        known = any(key == 'id' and not value.startswith('@') and names_secret(value) for key, _, value in pairs)
-        carries = any(key in ('value', 'text') and value and value[0] not in '@{' for key, _, value in pairs)
+        named = any(key == 'id' and names_secret(value) for key, _, value in pairs)
+        known = any(key == 'id' and names_secret(value) for key, value in literal)
+        carries = any(key in ('value', 'text') for key, _ in literal)
         if parent.get(at) in by_id or parent.get(at) in under:
             under.add(at)
             if carries:
@@ -389,11 +508,13 @@ def tag_spans(flat, ends, unclosed=None):
                 spans.append(whole(at))
         if known:
             by_id.add(at)
-        if called or (known and carries):
+        if called or (named and carries):
             spans.append((start, end))
-        if last and ((called and (local not in PAGE_TAGS or one_word)) or (known and (one_word or (leaf and inner.strip() and local in DATA_TAGS)))):
+        # A part of a page or of a picture, and a component that holds no words of its own, stay readable
+        part = local in PAGE_PARTS or (name[:1].isupper() and at in partner and words[partner[at]] == words[at])
+        if last and ((called and (local not in PAGE_TAGS or one_word)) or (known and (one_word or not part))):
             spans.append((start, last))
-        if unclosed is not None and kind == 'open' and last is None and (names_secret(name) or ((called or known) and local not in PAGE_TAGS)):
+        if unclosed is not None and kind == 'open' and last is None and (names_secret(name) or (called and local not in PAGE_TAGS) or (known and local not in PAGE_PARTS)):
             unclosed.add((start, name))
         # A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
         if local in ('key', 'name') and leaf and names_secret(inner):
@@ -428,7 +549,7 @@ def markup_lines(data):
         first, last = bisect.bisect_left(ends, start), bisect.bisect_left(ends, max(start, end - 1))
         lines.update(range(max(first, done), last + 1))
         done = max(done, last + 1)
-    if holds_any(text, NAME_HINTS):
+    if holds_any(text, PAIR_HINTS):
         lines |= pair_lines(text.split('\n'))
     crossing = {(bisect.bisect_left(ends, start), name) for start, name in unclosed or ()}
     return lines, max(0, len(ends) - 200) if cut else None, crossing
@@ -514,7 +635,7 @@ def judged(handle):
         raw = line[:len(line) - len(end)]
         # Past the part of a very large file that was read whole: a tag that names a secret ends what is shown
         worth = holds_any(raw, TRIGGERS)
-        if worth and alone is not None and number >= alone and number not in markup:
+        if (worth or holds_any(raw, ('cookie',))) and alone is not None and number >= alone and number not in markup:
             read = ENTITY.sub(unescaped, raw) if '&' in raw else raw
             if ('<' in read and named_in_tags(read)) or secret_pair(raw):
                 withheld = True

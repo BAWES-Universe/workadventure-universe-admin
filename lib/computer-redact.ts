@@ -60,7 +60,7 @@ const LINE_BREAKS = /\r\n?|[\u000b\u000c\u0085\u2028\u2029\t]/g;
 const BASIC_RUN = /\bbasic\s+([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
 // A registry login kept as "auth": "..." or _auth=..., also with its value on the next line; often written without its padding
 const AUTH_RUN = /(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*["']?([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
-const AUTH_OPEN = /(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*["']?\s*$/i;
+const AUTH_OPEN = /(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*(?:(?:["']|[|>][0-9+-]{0,4})\s*)?(?:#.*)?$/i;
 
 function login(found: string, unpadded: boolean): boolean {
   let run = found.replace(/-/g, '+').replace(/_/g, '/');
@@ -237,12 +237,24 @@ function opened(line: string): { part: boolean; held: Held | null } {
 }
 
 /** A setting written as two entries of one record, as `- name: DB_PASSWORD` then `value: x`, or in JSON: the value is hidden, whichever of the two comes first. */
-const PAIR_NAME = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?(?:name|key)["']?\s*[:=]\s*["']?([^"'\n,{}]{1,200})/gi;
-const PAIR_VALUE = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?value["']?\s*[:=]/i;
-const RECORD_LINES = 8;
+const PAIR_NAME = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?(name|key)["']?\s*[:=]\s*["']?([^"'\n,{}]{1,200})/gi;
+const PAIR_VALUE = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?value["']?\s*[:=]/gi;
+/** Request headers that carry a login, written as such a pair. */
+const HEADER_NAME = /^(?:(?:set-)?cookie2?|(?:proxy-)?authorization)$/i;
+/** Quoted stretches are passed over whole (one left open runs to the end of its line), so only real brackets are counted. */
+const BRACKETS = /"(?:[^"\\]|\\.)*(?:"|\\?$)|(?<![\p{L}\p{N}_])'(?:[^'\\]|\\.)*(?:'|\\?$)|([{[])|([}\]])/gu;
+/** How far a record is followed from its name, each way, and how many lines are walked that way in all: past that, every value written as a pair is hidden. */
+const RECORD_LINES = 200;
+const WALKED_LINES = 200_000;
+
+const secretNamed = (word: string): boolean => namesSecret(word.trim()) || HEADER_NAME.test(word.trim());
+
+type Line = { marks: [number, number][]; content: number; names: { word: string; at: number; end: number }[]; values: number[] };
 
 function pairLines(lines: string[]): Set<number> {
   const hidden = new Set<number>();
+  const seen = new Map<number, Line>();
+  let walked = 0;
   // The line of the value, and the lines it runs on to
   const valueAt = (at: number, end: number) => {
     if (hidden.has(at)) return;
@@ -251,27 +263,114 @@ function pairLines(lines: string[]): Set<number> {
     let { quote, depth } = leftOpen(rest, null, 0);
     const deeper = NO_VALUE.test(rest.trim());
     const indent = indentOf(lines[at]);
-    for (let after = at + 1; after < lines.length && !hidden.has(after) && (quote || depth || (deeper && (!lines[after].trim() || indentOf(lines[after]) > indent))); after++) {
+    let after = at + 1;
+    if (!rest.trim()) {
+      // Nothing beside it: a quoted value or a bracket on the next line is it, however far that is indented
+      let next = after;
+      while (next < lines.length && !lines[next].trim()) next++;
+      if (next < lines.length && /^["'`[{]/.test(lines[next].trim())) {
+        ({ quote, depth } = leftOpen(lines[next].trim(), null, 0));
+        for (; after <= next; after++) hidden.add(after);
+      }
+    }
+    for (; after < lines.length && !hidden.has(after) && (quote || depth || (deeper && (!lines[after].trim() || indentOf(lines[after]) > indent))); after++) {
       if (quote || depth) ({ quote, depth } = leftOpen(lines[after], quote, depth));
       hidden.add(after);
     }
   };
-  lines.forEach((line, at) => {
-    if (![...line.matchAll(PAIR_NAME)].some((found) => namesSecret(found[1]))) return;
-    const beside = PAIR_VALUE.exec(line);
-    if (beside) valueAt(at, beside.index + beside[0].length);
-    for (const step of [1, -1]) {
-      if (step === -1 && line.trimStart().startsWith('-')) continue;
-      for (let other = at + step, read = 0; read < RECORD_LINES && other >= 0 && other < lines.length; other += step, read++) {
-        const text = lines[other].trim();
-        if (!text || /^[}\]{]/.test(text) || lines[other].search(PAIR_NAME) >= 0) break;
-        if (step === 1 && (indentOf(lines[other]) < indentOf(line) || (text.startsWith('-') && indentOf(lines[other]) <= indentOf(line)))) break;
-        const value = PAIR_VALUE.exec(lines[other]);
-        if (value) valueAt(other, value.index + value[0].length);
-        if (step === -1 && text.startsWith('-')) break;
+  // A line's brackets, where its content starts, and the names and values written on it
+  const read = (at: number): Line => {
+    let found = seen.get(at);
+    if (!found) {
+      const line = lines[at];
+      found = {
+        marks: [...line.matchAll(BRACKETS)].filter((mark) => mark[1] || mark[2]).map((mark): [number, number] => [mark.index, mark[1] ? 1 : -1]),
+        content: line.length - line.replace(/^[ \t-]+/, '').length,
+        names: /name|key/i.test(line) ? [...line.matchAll(PAIR_NAME)].map((one) => ({ word: one[1].toLowerCase(), at: one.index + one[0].toLowerCase().indexOf(one[1].toLowerCase()), end: one.index + one[0].length })) : [],
+        values: /value/i.test(line) ? [...line.matchAll(PAIR_VALUE)].map((one) => one.index + one[0].length) : [],
+      };
+      seen.set(at, found);
+    }
+    return found;
+  };
+  const forward = (at: number, word: string, start: number, end: number) => {
+    const { marks, content: column } = read(at);
+    const openedHere = marks.reduce((sum, [place, step]) => (place < start ? sum + step : sum), 0) > 0;
+    let depth = 0;
+    for (const [place, step] of marks) {
+      if (place >= end) {
+        depth += step;
+        if (depth < 0) return;
       }
     }
-  });
+    for (let other = at + 1; other < Math.min(lines.length, at + RECORD_LINES + 1); other++) {
+      walked++;
+      const text = lines[other].trim();
+      if (!text) continue;
+      const line = read(other);
+      const level = (place: number) => line.marks.reduce((sum, [one, step]) => (one < place ? sum + step : sum), depth);
+      if (depth === 0) {
+        if (!openedHere && line.content < column && !/^[}\]]/.test(text)) return;
+        if (text.startsWith('-') && indentOf(lines[other]) <= indentOf(lines[at])) return;
+      }
+      // The same word again, no deeper than the first, begins the next record
+      if (line.content <= column && line.names.some((one) => one.word === word && level(one.at) === 0)) return;
+      const value = line.values.find((place) => level(place) === 0);
+      if (value !== undefined) valueAt(other, value);
+      for (const [, step] of line.marks) {
+        depth += step;
+        if (depth < 0) return;
+      }
+    }
+  };
+  const backward = (at: number, word: string, start: number) => {
+    const { marks, content: column } = read(at);
+    let depth = 0;
+    for (let mark = marks.length - 1; mark >= 0; mark--) {
+      const [place, step] = marks[mark];
+      if (place < start) {
+        depth -= step;
+        if (depth < 0) return;
+      }
+    }
+    for (let other = at - 1; other > Math.max(-1, at - RECORD_LINES - 1); other--) {
+      walked++;
+      const text = lines[other].trim();
+      if (!text) continue;
+      const line = read(other);
+      const level = (place: number) => line.marks.reduce((sum, [one, step]) => (one >= place ? sum - step : sum), depth);
+      if (depth === 0 && line.content < column && !/^[{[}\]]/.test(text) && !line.marks.some(([, step]) => step > 0)) return;
+      // The same word again, no deeper than the first, begins the next record
+      if (line.content <= column && line.names.some((one) => one.word === word && level(one.at) === 0)) return;
+      const value = line.values.find((place) => level(place) === 0);
+      if (value !== undefined) valueAt(other, value);
+      for (let mark = line.marks.length - 1; mark >= 0; mark--) {
+        depth -= line.marks[mark][1];
+        if (depth < 0) return;
+      }
+      if (depth === 0 && text.startsWith('-')) return;
+    }
+  };
+  for (const [at, line] of lines.entries()) {
+    if (!/name|key/i.test(line)) continue;
+    const named = [...line.matchAll(PAIR_NAME)].filter((found) => secretNamed(found[2]));
+    if (!named.length) continue;
+    const beside = line.matchAll(PAIR_VALUE).next().value;
+    if (beside) valueAt(at, beside.index + beside[0].length);
+    for (const found of named.length > 1 ? [named[0], named[named.length - 1]] : named) {
+      const word = found[1].toLowerCase();
+      const start = found.index + found[0].toLowerCase().indexOf(word);
+      forward(at, word, start, found.index + found[0].length);
+      if (!line.trimStart().startsWith('-')) backward(at, word, start);
+    }
+    if (walked > WALKED_LINES) {
+      lines.forEach((one, other) => {
+        const found = one.matchAll(PAIR_VALUE).next().value;
+        if (found) valueAt(other, found.index + found[0].length);
+      });
+      break;
+    }
+  }
   return hidden;
 }
 
@@ -291,7 +390,6 @@ const CAMEL = /(?<=[a-z])(?=[A-Z])/g;
 const ONE_WORD_LINE = /[^\s<]+[ \t\r]*(?=\n|$)/y;
 /** Parts of a web page: one of these named for a password box holds the page's words, not the password. */
 /** Elements that are a value: named by their id for a secret, their own words are it. And those inside such a one that carry its value. */
-const DATA_TAGS = ['add', 'constant', 'data', 'entry', 'env', 'field', 'item', 'param', 'parameter', 'prop', 'property', 'secret', 'setting', 'string', 'value', 'var', 'variable'];
 const CARRIERS = ['constructor-arg', 'string', 'value'];
 const PAGE_TAGS = ['a', 'article', 'aside', 'body', 'br', 'button', 'dialog', 'div', 'fieldset', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'html', 'img', 'input', 'label', 'li', 'link', 'main', 'meta',
   'nav', 'ol', 'p', 'section', 'select', 'span', 'svg', 'table', 'tbody', 'td', 'textarea', 'tr', 'ul'];
@@ -303,6 +401,14 @@ interface Tag {
   name: string;
   attributes: string;
 }
+
+/** What an id can name without what is inside being a setting's value: parts of a page, of a drawing or of a written work. */
+const PAGE_PARTS = new Set([...PAGE_TAGS, ...('abbr blockquote canvas caption chapter circle code defs desc details em figcaption figure g head iframe legend line marker mask menu meter noscript optgroup option output path pattern pre progress rect '
+  + 'small strong summary symbol tbody template text tfoot th thead title tspan use video audio').split(' ')]);
+/** A value that only names another: a resource or a template's variable; unquoted, an expression in page code. */
+const REFERENCE = /^(?:@\+?(?:[\w.]+:)?[a-z]+\/[\w.]+|\{\{\s*[\w.]*\s*\}\}|\$\{[A-Za-z_][\w.]*\})$/;
+const EXPRESSION = /^\{[A-Za-z_$][\w$.?]*\}$/;
+const points = (value: string, quoted: boolean): boolean => REFERENCE.test(value) || (!quoted && EXPRESSION.test(value.replace(/\/+$/, '')));
 
 /** Also when the word is joined on in camel case, as passwordHash. */
 const namesSecret = (word: string): boolean => SECRET_WORD.test(word) || SECRET_WORD.test(word.replace(CAMEL, '_'));
@@ -394,6 +500,12 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
     const closing = partner.get(at);
     return [tags[at].start, closing === undefined ? tags[at].end : tags[closing].end];
   };
+  // How many stretches of bare words lie before each tag
+  const words = [0];
+  tags.forEach((tag, at) => {
+    const gap = at + 1 < tags.length ? flat.slice(tag.end, tags[at + 1].start) : '';
+    words.push(words[at] + (gap.trim() && gap.replace(COMMENT, '').replace(/\{[^{}]*\}/g, '').trim() ? 1 : 0));
+  });
   const spans: [number, number][] = [];
   const seen = new Set<number>();
   // The elements named by their id for a secret, and the tags inside one
@@ -407,7 +519,8 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
     const inner = leaf ? flat.slice(end, tags[at + 1].start) : '';
     const oneWord = inner.trim().length > 0 && !/\s/.test(inner.trim());
     const local = localName(name);
-    const pairs = [...attributes.matchAll(ATTRIBUTE)].map((found) => ({ key: localName(found[1]), written: found[1], value: found[2].replace(/^["']+|["']+$/g, '') }));
+    const pairs = [...attributes.matchAll(ATTRIBUTE)].map((found) => ({ key: localName(found[1]), written: found[1], value: found[2].replace(/^["']+|["']+$/g, ''), quoted: /^["']/.test(found[2]) }));
+    const literal = pairs.filter((pair) => pair.value && !points(pair.value, pair.quoted));
     // An element named for a secret, as <password>...</password>
     if (SECRET_WORD.test(name)) {
       if (last !== null) spans.push([start, last]);
@@ -423,11 +536,12 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
     const holds = pairs.some((pair) => pair.key === 'value' && pair.value);
     const boxed = holds && pairs.some((pair) => pair.key === 'type' && pair.value.toLowerCase() === 'password');
     if (boxed || pairs.some((pair) => pair.value && namesSecret(pair.written))) spans.push([start, end]);
-    // A tag that says it is one: key="password", with the value beside it or inside it. An id says less: what is hidden for it is a value, not whatever the element happens to hold
+    // A tag that says it is one: key="password", with the value beside it or inside it. An id names what it is on: a value beside it is hidden, and so is all that a data element holds.
+    // An id that only points at a resource names a control, so it hides a value written beside it and no more
     const called = pairs.some((pair) => (pair.key === 'name' || pair.key === 'key') && namesSecret(pair.value));
-    // A value beginning with @ or { only points at one
-    const known = pairs.some((pair) => pair.key === 'id' && !pair.value.startsWith('@') && namesSecret(pair.value));
-    const carries = pairs.some((pair) => (pair.key === 'value' || pair.key === 'text') && pair.value && !/^[@{]/.test(pair.value));
+    const named = pairs.some((pair) => pair.key === 'id' && namesSecret(pair.value));
+    const known = literal.some((pair) => pair.key === 'id' && namesSecret(pair.value));
+    const carries = literal.some((pair) => pair.key === 'value' || pair.key === 'text');
     const holder = parent.get(at);
     if (holder !== undefined && (byId.has(holder) || under.has(holder))) {
       under.add(at);
@@ -435,8 +549,10 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
       if (CARRIERS.includes(local)) spans.push(whole(at));
     }
     if (known) byId.add(at);
-    if (called || (known && carries)) spans.push([start, end]);
-    if (last !== null && ((called && (!PAGE_TAGS.includes(local) || oneWord)) || (known && (oneWord || (leaf && inner.trim().length > 0 && DATA_TAGS.includes(local)))))) spans.push([start, last]);
+    if (called || (named && carries)) spans.push([start, end]);
+    // A part of a page or of a picture, and a component that holds no words of its own, stay readable
+    const part = PAGE_PARTS.has(local) || (/^\p{Lu}/u.test(name) && closing !== undefined && words[closing] === words[at]);
+    if (last !== null && ((called && (!PAGE_TAGS.includes(local) || oneWord)) || (known && (oneWord || !part)))) spans.push([start, last]);
     // A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
     if ((local === 'key' || local === 'name') && leaf && last !== null && namesSecret(inner)) {
       spans.push([start, last]);
