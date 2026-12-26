@@ -13,7 +13,7 @@ import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { isStaleSave, staleMessage } from '@/lib/stale-save';
-import { keepMappedAddress, RoomAddressError } from '@/lib/room-wam';
+import { keepBuiltAddress, RoomAddressError } from '@/lib/room-wam';
 
 const updateUniverseSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -321,13 +321,15 @@ export async function PATCH(
       },
     });
     const universe = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
-      await keepMappedAddress(tx, { kind: 'universe', id, slug: existing.slug }, async () =>
+      const leave = await keepBuiltAddress(tx, { kind: 'universe', id, slug: existing.slug }, async () =>
         (await tx.room.findMany({
           where: { world: { universeId: id } },
           select: { slug: true, wamUrl: true, world: { select: { slug: true } } },
         })).map(({ slug, wamUrl, world }) => ({ universe: existing.slug, world: world.slug, slug, wamUrl })));
-      return save(tx);
-    }, { timeout: 50_000 });
+      const saved = await save(tx);
+      await leave();
+      return saved;
+    }, { timeout: 90_000 });
     
     return NextResponse.json(universe);
   } catch (error) {

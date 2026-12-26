@@ -222,7 +222,7 @@ run('room address reservations on PostgreSQL', () => {
   const renames = { universe: patchUniverse, world: patchWorld, room: switchMap } as const;
 
   it.each(['universe', 'world', 'room'] as const)(
-    'never gives a %s a new address while a first visit creates a map under the old one', async (kind) => {
+    'keeps a first visit and a new %s address from leaving a map behind', async (kind) => {
       const storage = 'https://storage.example.test';
       const play = 'https://play.example.test';
       jest.replaceProperty(process, 'env', {
@@ -241,32 +241,43 @@ run('room address reservations on PostgreSQL', () => {
           method: 'PATCH', headers: { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN },
           body: JSON.stringify({ slug: randomUUID() }),
         }), { params: Promise.resolve({ id }) });
-        const visitRoom = (slug: string) => visit(new NextRequest(`${play}/api/map?playUri=${play}/@/${slug}`, {
+        const address = `${universe.slug}/office/lounge`;
+        const visitRoom = () => visit(new NextRequest(`${play}/api/map?playUri=${play}/@/${address}`, {
           headers: { authorization: `Bearer ${process.env.ADMIN_API_TOKEN}` },
         }));
+        const current = `${storage}/play.example.test/${address}/map.wam`;
+        const files = new Map<string, string>();
 
         // One request is held inside storage while it keeps its database lock; the other must wait for it.
-        const hold = (method: 'HEAD' | 'PUT') => {
+        const hold = (matches: (url: string, method: string) => boolean) => {
           let release!: () => void;
           const held = new Promise<void>(resolve => { release = resolve; });
           let reached!: () => void;
           const inside = new Promise<void>(resolve => { reached = resolve; });
-          const files = new Set<string>();
           let waiting = true;
-          let heldNow = false;
           jest.spyOn(global, 'fetch').mockImplementation(async (url, request) => {
-            if (String(url).endsWith('/maps')) return Response.json({ maps: {} });
-            // The visit's own look for a file comes before its lock, so only the renaming request's is held.
-            if (request?.method === method && waiting && (method === 'PUT' || heldNow)) {
+            const method = request?.method ?? 'GET';
+            const key = String(url).split('?')[0];
+            if (key.endsWith('/maps')) return Response.json({ maps: {} });
+            if (waiting && matches(key, method)) {
               waiting = false;
               reached();
               await held;
             }
-            const key = String(url).split('?')[0];
-            if (request?.method === 'PUT') files.add(key);
-            return new Response(null, { status: files.has(key) ? 200 : 404, headers: { 'x-powered-by': 'Express' } });
+            const missing = () => new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
+            if (key === `${storage}/move`) {
+              const { source, destination } = JSON.parse(String(request!.body));
+              const moved = files.get(`${storage}/${source}`);
+              if (moved === undefined) return missing();
+              files.delete(`${storage}/${source}`);
+              files.set(`${storage}/${destination}`, moved);
+              return new Response(null);
+            }
+            if (method === 'PUT') files.set(key, String(request!.body));
+            const found = files.get(key);
+            return found === undefined ? missing() : new Response(method === 'GET' ? found : null);
           });
-          return { release, inside, files, arm: () => { heldNow = true; } };
+          return { release, inside };
         };
         const settles = async (request: Promise<unknown>) => {
           let done = false;
@@ -274,37 +285,34 @@ run('room address reservations on PostgreSQL', () => {
           await new Promise(resolve => setTimeout(resolve, 500));
           return done;
         };
-        const address = `${universe.slug}/office/lounge`;
 
-        // The visit is first: the address must not change.
-        const creating = hold('PUT');
-        const visiting = visitRoom(address);
+        // The visit is first: the rename waits for the new map, then takes it off the old address.
+        const creating = hold((_url, method) => method === 'PUT');
+        const visiting = visitRoom();
         await creating.inside;
         const late = rename();
         expect(await settles(late)).toBe(false);
         creating.release();
         await visiting;
-        const refused = await late;
-        expect(refused.status).toBe(409);
-        expect((await refused.json()).code).toBe('ADDRESS_BUILT');
-        jest.restoreAllMocks();
+        expect((await late).status).toBe(200);
+        expect([...files.keys()]).toEqual([expect.stringContaining(`${current}.left-`)]);
+        expect((await prisma.room.findUniqueOrThrow({ where: { id: room.id } })).wamUrl).toBeNull();
 
-        // The rename is first: the visit creates nothing under the address that is being left.
-        jest.replaceProperty(process, 'env', {
-          ...process.env, PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: 'test',
-          PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
-        });
-        await prisma.room.update({ where: { id: room.id }, data: { wamUrl: null } });
-        const checking = hold('HEAD');
-        checking.arm();
+        // Back at the old address with an empty map. This time a visit arrives after the map was set aside and
+        // before the new address is committed: it must create nothing under the address that is being left.
+        await prisma.universe.update({ where: { id: universe.id }, data: { slug: universe.slug } });
+        await prisma.world.update({ where: { id: world.id }, data: { slug: 'office' } });
+        await prisma.room.update({ where: { id: room.id }, data: { slug: 'lounge', wamUrl: null } });
+        files.set(current, JSON.stringify({ areas: [], entities: {} }));
+        const readingBack = hold((url, method) => method === 'GET' && url.includes('.left-'));
         const renaming = rename();
-        await checking.inside;
-        const visitor = visitRoom(address);
+        await readingBack.inside;
+        const visitor = visitRoom();
         expect(await settles(visitor)).toBe(false);
-        checking.release();
+        readingBack.release();
         expect((await renaming).status).toBe(200);
         expect((await (await visitor).json()).code).toBe('ROOM_CHANGED');
-        expect(checking.files.size).toBe(0);
+        expect(files.has(current)).toBe(false);
       } finally {
         await prisma.user.delete({ where: { id: owner.id } });
       }

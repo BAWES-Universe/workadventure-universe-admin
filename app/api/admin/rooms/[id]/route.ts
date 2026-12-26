@@ -5,7 +5,7 @@ import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
 import {
-  configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, keepMappedAddress, reserveRoomAddress, retireRoomWams, RoomAddressError,
+  configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, keepBuiltAddress, reserveRoomAddress, retireRoomWams, RoomAddressError,
   roomBinding, roomWamAddresses,
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
@@ -419,11 +419,12 @@ export async function PATCH(
         }, { status: 409 });
       }
       const { world, slug, wamUrl } = existing;
+      let leave: (() => Promise<void>) | undefined;
       const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug, async tx => {
-        await keepMappedAddress(tx, { kind: 'room', id, slug }, async () =>
+        leave = await keepBuiltAddress(tx, { kind: 'room', id, slug }, async () =>
           [{ universe: world.universe.slug, world: world.slug, slug, wamUrl }]);
         return tx.room.update({ ...update, data: { ...updateData, wamUrl: null } });
-      }, existing);
+      }, existing, async () => leave?.());
       return NextResponse.json(renamed);
     }
     if (!changeMap || !storage || !token || !play) {
