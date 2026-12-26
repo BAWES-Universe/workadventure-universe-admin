@@ -79,8 +79,15 @@ run('map App upgrade', () => {
   });
 
   it('has a documented way back that restores every grant row as it was, for rolling the code back', async () => {
+    // Added since the upgrade, signed in for one person only: the old code would open it to everyone, so it comes back switched off
+    await db.client.query(`
+      INSERT INTO app_connections (id, source, map_bot_id, name, server_url, auth_type, updated_at) VALUES ('signer', 'map', 'map', 'Mine', 'https://mine.example.test', 'oauth', now());
+      INSERT INTO bot_mcp_servers (id, bot_id, connection_id, name, server_url, updated_at) VALUES ('mine', 'map', 'signer', 'Mine', '', now());
+    `);
     const down = fs.readFileSync(path.join(root, 'docs/rollbacks', migration + '.down.sql'), 'utf8');
     await db.client.query(down);
+    expect((await db.client.query("SELECT enabled FROM bot_mcp_servers WHERE id = 'mine'")).rows[0].enabled).toBe(false);
+    await db.client.query("DELETE FROM bot_mcp_servers WHERE id = 'mine'");
     expect((await grants()).rows).toEqual(before);
     expect((await toolRows()).rows).toEqual(tools);
     expect((await db.client.query("SELECT count(*)::int AS n FROM app_connections WHERE source = 'map'")).rows[0].n).toBe(0);

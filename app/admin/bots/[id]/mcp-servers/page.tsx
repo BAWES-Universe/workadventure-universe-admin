@@ -77,8 +77,12 @@ function Manage({ botId, lang }: { botId: string; lang: Language }) {
   const [tests, setTests] = useState<Record<string, McpTestResult>>({});
   const poll = useRef<number | undefined>(undefined);
   const generation = useRef(0);
+  // Each test result is numbered, so a reload keeps the ones that arrived after it began and drops the older ones
+  const results = useRef(0);
+  const testedAt = useRef<Record<string, number>>({});
   const load = useCallback(async () => {
     const mine = ++generation.current;
+    const before = results.current;
     try {
       const response = await api(endpoint(botId));
       if (mine !== generation.current) return;
@@ -91,7 +95,7 @@ function Manage({ botId, lang }: { botId: string; lang: Language }) {
       if (!Array.isArray(rows)) throw new Error('invalid');
       if (mine === generation.current) {
         setApps(rows);
-        setTests({});
+        setTests((prev) => Object.fromEntries(Object.entries(prev).filter(([id]) => (testedAt.current[id] ?? 0) > before)));
         setError(undefined);
       }
     } catch {
@@ -128,6 +132,7 @@ function Manage({ botId, lang }: { botId: string; lang: Language }) {
       } else if (action === 'test') {
         const response = await api(`${path}/test`, { method: 'POST' });
         const result = resultFromTestAnswer(response.ok ? await response.json() : { success: false });
+        testedAt.current[app.id] = ++results.current;
         setTests((prev) => ({ ...prev, [app.id]: result }));
       } else {
         const response = await api(path, action === 'remove' ? { method: 'DELETE' } : {

@@ -3,9 +3,13 @@
 -- hides its address, so run this BEFORE the old code starts, then `prisma migrate resolve --rolled-back 20261218130000_map_app_connections`.
 -- Each map App goes back into its own grant row (same id, tools, confirmations, switches, policy revisions, encrypted access).
 -- Apps added after the migration come back the same way. What `open_to_visitors` said is lost: old code opens every map App to visitors.
+-- So a sign-in that was only for the person who signed in comes back switched off, for its owner to switch on again if they want that.
 SET lock_timeout = '5s';
 BEGIN;
 LOCK TABLE "bots", "bot_mcp_servers", "app_connections" IN SHARE ROW EXCLUSIVE MODE;
+
+UPDATE "bot_mcp_servers" s SET "enabled" = false FROM "app_connections" c
+WHERE s."connection_id" = c."id" AND c."map_bot_id" IS NOT NULL AND c."auth_type" = 'oauth' AND NOT c."open_to_visitors";
 
 UPDATE "bot_mcp_servers" s SET
   "connection_id" = NULL, "name" = c."name", "server_url" = c."server_url", "auth_type" = c."auth_type",

@@ -621,6 +621,24 @@ run('using a key app, in a real database', () => {
     await expect(prisma.botMcpServer.create({ data: { botId: omarBrick, connectionId: id, name: 'Tap', serverUrl: '', authType: 'none', connectedById: sara } })).rejects.toThrow();
   });
 
+  it('keeps the owner’s Off and Asks first on a key App shared on a map Brick, whoever the bot server says may run it', async () => {
+    const id = await connectGateway(omar);
+    const grant = await prisma.botMcpServer.create({
+      data: { botId: roomBot, connectionId: id, name: 'Till', serverUrl: '', authType: 'none', connectedById: omar, audience: 'everyone', lookUpSetting: 'asksFirst' },
+    });
+    const { definitionHash } = await prisma.appConnection.findUniqueOrThrow({ where: { id } });
+    mockSend.current = () => ({ status: 200 });
+    const as = (who: string) => call(roomBot, grant.id, definitionHash!, { requesterKey: `${who}-${tag}` });
+    const refused = await as('sara');
+    expect([refused.status, await refused.json()]).toEqual([403, { allowed: false, reason: 'not_owner' }]);
+    expect((await as('omar')).status).toBe(200);
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'rightAway' } });
+    expect((await as('sara')).status).toBe(200);
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'off' } });
+    const off = await as('omar');
+    expect([off.status, await off.json()]).toEqual([403, { allowed: false, reason: 'off' }]);
+  });
+
   it('calls straight through the library the same way, with no network in the check', async () => {
     await connectGateway();
     const [app] = await keyAppsOf(saraBrick);

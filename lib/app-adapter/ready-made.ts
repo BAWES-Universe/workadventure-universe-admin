@@ -22,6 +22,7 @@ import { appCallIsPaused } from '@/lib/capability-pause';
 import { routeForRun, type RunRoute } from '@/lib/app-routes';
 import type { OwnAppVersion } from '@/lib/app-routes/own-versions';
 import { actionJudgeFor, slugKey } from '@/lib/app-actions/grant';
+import { askedFirst, askedFirstWords, sharedJudgeFor } from '@/lib/app-actions/share-guard';
 import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
 import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
@@ -395,7 +396,7 @@ const LINK_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/
  * their own signed-in connection and Brick only. A `tools/call` is a use: it needs a call id and is written to the meter first, once
  * for each call id (this is also how the provider's code sandbox runs, as an action of the link). Nothing else is passed on.
  */
-export async function linkReadyMade(input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null }): Promise<ReadyMadeLinkOutcome> {
+export async function linkReadyMade(input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null; /** Someone other than the owner is asking (a map Brick's share). */ others?: boolean }): Promise<ReadyMadeLinkOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -415,7 +416,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   if (!bot || (bot.roomId === null ? bot.ownerId !== input.ownerId : !(await isSharedOnMapBot(input.botId, input.connectionId)))) return { status: 'not_owner' };
   // What this Brick may do with each of the App's actions (lib/app-actions): read for a run and for what the App lists or looks up, so an
   // action that is Off never runs and is never shown. Opening a session needs none of it.
-  const judge = method === 'tools/call' || method === 'tools/list' ? await actionJudgeFor(input.botId, input.connectionId) : null;
+  const judge = method === 'tools/call' || method === 'tools/list' ? await (bot.roomId !== null ? sharedJudgeFor : actionJudgeFor)(input.botId, input.connectionId) : null;
   // One route for the whole message, read once (see runReadyMade); our own version answers the link itself, never a mix of the two
   const toolkit = connection.providerToolkit;
   const route = await routeForRun(toolkit);
@@ -452,6 +453,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     if (judge) {
       const off = offActions(judge, actionsOfCall(params.name, params.arguments));
       if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)) };
+      const asks = input.others ? askedFirst(judge, actionsOfCall(params.name, params.arguments)) : [];
+      if (asks.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, askedFirstWords(asks, bot.name, connection.name)) };
     }
     // A connection that names no account (an App that needs no sign-in, or one made while it needed none): its link runs only the App's
     // own actions, as a use does (see runReadyMade), alone or in a batch, before anything is counted or sent. The link's two look-ups
@@ -590,7 +593,7 @@ async function notActionsOfApp(toolkit: string, tools: readonly string[]): Promi
  * not called again (an unclear outcome is looked up by the caller, never repeated). Paid by the universe: the cost is the super
  * admin's setting while it has one, else the built-in estimate (always `estimated`). Nothing is refused for the price.
  */
-export async function runReadyMade(input: { botId: string; connectionId: string; ownerId: string; tool: string; arguments: Record<string, unknown>; callId: string }): Promise<ReadyMadeUseOutcome> {
+export async function runReadyMade(input: { botId: string; connectionId: string; ownerId: string; tool: string; arguments: Record<string, unknown>; callId: string; others?: boolean }): Promise<ReadyMadeUseOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   // The team paused Apps: nothing is counted or sent
@@ -607,10 +610,12 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   if (touchesSandbox(input.tool, input.arguments)) return { status: 'done', ok: false, data: { error: 'This App does not run code itself.' } };
   if (bot.roomId !== null && (toolsOfCall(input.tool, input.arguments).some(neverOnMapBrick) || linkToolInBatch(input.tool, input.arguments))) return { status: 'done', ok: false, data: { error: NOT_ON_MAP_BRICK_WORDS } };
   // An action that is Off for this Brick never runs, and nothing is counted
-  const judge = await actionJudgeFor(input.botId, input.connectionId);
+  const judge = await (bot.roomId !== null ? sharedJudgeFor : actionJudgeFor)(input.botId, input.connectionId);
   if (judge) {
     const off = offActions(judge, actionsOfCall(input.tool, input.arguments));
     if (off.length > 0) return { status: 'done', ok: false, data: { error: offWords(off, bot.name, connection.name), off: off.map((verdict) => verdict.slug) } };
+    const asks = input.others ? askedFirst(judge, actionsOfCall(input.tool, input.arguments)) : [];
+    if (asks.length > 0) return { status: 'done', ok: false, data: { error: askedFirstWords(asks, bot.name, connection.name) } };
   }
 
   // The route is read once, here, and this run keeps it to the end (a move made meanwhile applies to the next run). Our own version

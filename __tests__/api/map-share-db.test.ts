@@ -7,6 +7,7 @@ import { prisma } from '@/lib/db';
 import { checkAppUse } from '@/lib/app-connections';
 import { claim, createRequest, decide, OWNER_CARDS_PER_PERSON } from '@/lib/bot-actions';
 import { takeBack } from '@/lib/app-sharing';
+import { sharedJudgeFor } from '@/lib/app-actions/share-guard';
 import { holdForRoomSave, narrowSharesAfterMove } from '@/lib/map-share';
 import { flag } from '@/lib/permissions';
 import { GET } from '@/app/api/bots/[id]/shared-apps/route';
@@ -356,6 +357,50 @@ run('Apps a map Brick owner lets it use', () => {
     // Only the owner's tap counts
     await expect(decide(botId, first.action.id, { actorKey: people.sara.uuid, revision: 1, decision: 'approve' })).rejects.toMatchObject({ status: 403 });
     expect((await decide(botId, first.action.id, { actorKey: people.owner.uuid, revision: 1, decision: 'approve' })).outcome).toBe('decided');
+  });
+
+  it('refuses at the call what asks the owner first when someone else asks, and lets the owner through', async () => {
+    const before = process.env.BOT_SERVICE_TOKEN;
+    process.env.BOT_SERVICE_TOKEN = 'fixture-service-token';
+    const github = (await prisma.appConnection.create({ data: { ownerId: people.owner.id, connectedById: people.owner.id, name: 'GitHub', serverUrl: '', source: 'github' } })).id;
+    try {
+      as(people.owner.id);
+      expect((await put(github, { audience: 'roles', roleIds: [staff] })).status).toBe(201);
+      const serverId = (await grant(github)).id;
+      const words = async (requesterKey: string) => {
+        const response = await LINK(
+          new NextRequest('https://fixture.invalid/api/ready-made/link', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer fixture-service-token' },
+            body: JSON.stringify({ botId, serverId, requesterKey, callId: randomUUID(), message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'github_read_file', arguments: {} } } }),
+          }),
+        );
+        return JSON.stringify(await response.json());
+      };
+      expect(await words(people.sara.uuid)).toContain('the owner has not said yes');
+      expect(await words(people.owner.uuid)).not.toContain('the owner has not said yes');
+    } finally {
+      await take(github);
+      await prisma.appConnection.delete({ where: { id: github } });
+      process.env.BOT_SERVICE_TOKEN = before;
+    }
+  });
+
+  it('keeps an Off heading on a share whose App actions cannot be read yet', async () => {
+    const app = (await prisma.appConnection.create({ data: { ownerId: people.owner.id, connectedById: people.owner.id, name: 'Unread', serverUrl: 'https://unread.example.test', source: 'ready_made', providerToolkit: `unread-${tag}` } })).id;
+    // Its list was asked for and did not come: it is waited out, so the grant cannot be brought over
+    await prisma.appActionCatalog.create({ data: { toolkit: `unread-${tag}`, retryAfter: new Date(Date.now() + 3_600_000) } });
+    try {
+      as(people.owner.id);
+      expect((await put(app, { audience: 'everyone', settings: { lookUp: 'rightAway', make: 'off', change: 'rightAway', deleteSend: 'rightAway' } })).ok).toBe(true);
+      const judge = await sharedJudgeFor(botId, app);
+      expect(judge!.judge('UNREAD_CREATE_THING').setting).toBe('off');
+      expect((await grant(app)).appActionsVersion).toBeNull();
+    } finally {
+      await prisma.appActionCatalog.deleteMany({ where: { toolkit: `unread-${tag}` } });
+      await take(app);
+      await prisma.appConnection.delete({ where: { id: app } });
+    }
   });
 
   it('asks again who may use it when the job starts', async () => {

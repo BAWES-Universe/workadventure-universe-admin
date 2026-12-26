@@ -12,6 +12,7 @@ import { digestOf } from '@/lib/bot-actions';
 import type { ActionJudge } from '@/lib/app-actions/grant';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { offWords, refusalAnswer } from '@/lib/app-actions/link-guard';
+import { askedFirstWords } from '@/lib/app-actions/share-guard';
 import { ACCESS_META_KEY, accessCase, accessWords, cleanRepo, connectionKind, REACHABLE_WORDS, tokenForRepo, tokenRefused, UNKNOWN_WORDS, type GitHubAccessCard } from '@/lib/github/access';
 
 /**
@@ -188,7 +189,7 @@ async function checkCall(
 }
 
 export async function linkGitHub(
-  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean; /** The Brick's server row the call goes through (a card's link). */ serverId?: string },
+  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean; /** The Brick's server row the call goes through (a card's link). */ serverId?: string; /** Someone other than the owner is asking (a map Brick's share). */ others?: boolean },
   fetchImpl: FetchLike = fetch,
 ): Promise<GitHubLinkOutcome> {
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -239,6 +240,8 @@ export async function linkGitHub(
       // Off for this Brick: nothing runs, nothing is kept, and the Brick is told so it can say it and offer what it may do
       const verdict = judge!.judge(params.name);
       if (verdict.setting === 'off') return { status: 'done', answer: refusalAnswer(id, offWords([verdict], bot.name, 'GitHub')) };
+      // Someone else's call never runs what asks the owner first: the owner's card runs as the owner
+      if (input.others && verdict.setting === 'asksFirst') return { status: 'done', answer: refusalAnswer(id, askedFirstWords([verdict], bot.name, 'GitHub')) };
       const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
       // The token first: when none can be had (or the owner must sign in again) nothing runs and nothing is kept, so the same call
       // may be asked again once it can work. A key saved for just this repository is used for it, whatever the sign-in's state

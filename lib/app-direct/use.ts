@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { settingsOf, type Heading, type Setting } from '@/lib/mcp-tool-policy';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { checkAppUse, type AppUseVerdict } from '@/lib/app-connections';
 import { recordMeterEvent } from '@/lib/meter';
@@ -66,6 +67,15 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
   if (connection.definitionHash !== input.definitionHash) return { status: 'changed' };
   const operation = definition.operations.find((candidate) => candidate.id === input.operation);
   if (!operation) return { status: 'unknown_operation' };
+  // Shared on a map Brick: the owner's choice for this operation holds here too. Off never runs; what asks first (every operation not
+  // confirmed yet does) never runs for anyone but the owner, whose card runs as the owner
+  if (row.audience !== null) {
+    await ensureKeyAppTools(row.id);
+    const tool = await prisma.botMcpTool.findFirst({ where: { serverId: row.id, name: toolNameOf(definition, operation.id, connection.id) }, select: { heading: true, setting: true, confirmedAt: true } });
+    const setting = (tool?.setting as Setting | null) ?? settingsOf(row)[(tool?.heading as Heading | null) ?? headingOf(operation)];
+    if (setting === 'off') return { status: 'refused', reason: 'off' };
+    if (verdict.askOwner && (!tool?.confirmedAt || setting === 'asksFirst')) return { status: 'refused', reason: 'not_owner' };
+  }
 
   const key = readKey(connection);
   let built;

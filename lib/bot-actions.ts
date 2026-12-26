@@ -631,8 +631,8 @@ export async function extendReview(
     const used = (await tx.botActionDecision.findMany({ where: { requestId: row.id, event: 'extend' } })).length;
     if (used >= MAX_EXTENSIONS) throw new BotActionError(409, 'no_more_time', 'This card cannot wait any longer');
 
-    // A card from a goal or task has the one wait a super admin set, here too
-    const more = TASK_KEY.test(row.conversationKey) ? (await getBrickLimits()).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
+    // A card from a goal or task, or one that asks a shared App's owner, has the one wait a super admin set, here too
+    const more = TASK_KEY.test(row.conversationKey) || row.askedByKey ? (await getBrickLimits()).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
     const wait = new Date(now.getTime() + minutes(more));
     const until = wait > row.reviewExpiresAt ? wait : row.reviewExpiresAt;
     const won = await move(tx, row, ['waiting'], { reviewExpiresAt: until }, 'extend', input.actorKey, { reviewExpiresAt: { gt: now } });
