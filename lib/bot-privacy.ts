@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { fileIdsInRows, fileRowsWithCopy, listedFileIds } from '@/lib/brick-files';
+import { fileIdsInRows, fileRowsWithCopy } from '@/lib/brick-files';
 
 /**
  * Bot chat telemetry (#435, stored as hide-conversations). A universe can switch its bots' chat telemetry off: Orbit
@@ -101,9 +101,10 @@ export async function hiddenBotIds(): Promise<string[]> {
 export const BOT_FILES_DELETE_LOCK = Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0))`;
 
 /**
- * The stored files people sent these bots that nobody else still has, so they can leave the uploader with the bots:
- * sent in a direct message, named by nobody's list of what was shared in a nearby chat (game #1424), and in no row that
- * stays. A stored file is known by the uploader's id, in its own column or at the end of a kept link, as the removal list
+ * The stored files people sent these bots that no other row still has, so they can leave the uploader with the bots:
+ * sent in a direct message, and in no row that stays. One that somebody's list of what was shared in a nearby chat names
+ * (game #1424) is asked for too, but waits on the removal list until no list names it: looked at when it is handed out,
+ * not now, so an entry that arrives later still holds it and one that goes later frees it. A stored file is known by the uploader's id, in its own column or at the end of a kept link, as the removal list
  * reads it (pendingFileRemovals). A file sent in a nearby chat was seen by the others there, so it stays. For room bots
  * only, whose files stayed in storage before: deleting a Brick, or one file sent to it, asks for every copy
  * (lib/brick-purge.ts, lib/brick-files.ts), and a copy asked for waits while any bot's list still names it.
@@ -113,7 +114,7 @@ export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
   const stays = Prisma.sql`NOT ("bot_id" IN (${ids}) AND "chat_kind" = 'dm')`;
   return Prisma.sql`FROM ${fileRowsWithCopy()} f
     WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."file_id" IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM (${listedFileIds()} UNION ALL ${fileIdsInRows(stays)}) AS "named" WHERE "named"."id" = f."file_id")`;
+      AND NOT EXISTS (SELECT 1 FROM (${fileIdsInRows(stays)}) AS "named" WHERE "named"."id" = f."file_id")`;
 }
 
 /** What is deleted: one bot, or a room, world or universe with the bots in it. */
@@ -171,8 +172,8 @@ export async function deleteWithBotData<T>(what: DeletedWithBots, remove: (tx: P
       // The bots' rows are locked: this also waits for any save that holds one (botStands), so what that save wrote is there to delete
       const ids = await lockBotsToDelete(tx, what);
       if (ids.length === 0) return remove(tx);
-      await tx.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
-        SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" ${filesOnlyTheseBotsHold(ids)}
+      await tx.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id", "waits_for_lists")
+        SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id", true ${filesOnlyTheseBotsHold(ids)}
         ORDER BY f."bucket", f."file_id"
         ON CONFLICT DO NOTHING`;
       const removed = await remove(tx);

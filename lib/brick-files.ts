@@ -248,7 +248,7 @@ export async function deleteSentFile(botId: string, userId: string, fileId: stri
     const deleted = await tx.botFile.deleteMany({ where: { id: row.id } });
     if (deleted.count === 0) return false;
     // Written down even while another row still opens the same stored file: it waits there until none does
-    if (bucket && stored) await tx.botFileRemoval.createMany({ data: [{ botId, bucket, fileId: stored }], skipDuplicates: true });
+    if (bucket && stored) await askForSentCopies(tx, [{ botId, bucket, fileId: stored }]);
     return true;
   });
 }
@@ -263,7 +263,7 @@ const endOfLink = (column: Prisma.Sql) => Prisma.sql`regexp_replace(split_part(s
 const ROW_LINK_IDS = Prisma.sql`SELECT ${endOfLink(Prisma.sql`"url"`)} AS "id" FROM "bot_files" WHERE "url" IS NOT NULL`;
 
 /** The uploader ids that a list of what was shared in a nearby chat names, whoever's list it is. */
-export const listedFileIds = (): Prisma.Sql => Prisma.sql`
+const listedFileIds = (): Prisma.Sql => Prisma.sql`
   SELECT ${endOfLink(Prisma.sql`"link"`)} AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
   UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL`;
 
@@ -287,6 +287,16 @@ export const fileRowsWithCopy = (): Prisma.Sql => {
     FROM "bot_files")`;
 };
 
+/**
+ * Lists what a person deletes (a file they sent, or their Brick) for the bot server to take out of the uploader. It leaves
+ * whatever lists of nearby chats still name it, also when deleting a room bot had asked for the same copy to wait for them.
+ */
+export async function askForSentCopies(tx: Prisma.TransactionClient, files: { botId: string; bucket: string; fileId: string }[]): Promise<void> {
+  if (files.length === 0) return;
+  await tx.botFileRemoval.createMany({ data: files, skipDuplicates: true });
+  await tx.botFileRemoval.updateMany({ where: { waitsForLists: true, OR: files.map(({ bucket, fileId }) => ({ bucket, fileId })) }, data: { waitsForLists: false } });
+}
+
 export interface FileRemoval {
   id: string;
   bucket: string;
@@ -295,15 +305,18 @@ export interface FileRemoval {
 
 /**
  * What the bot server still has to take out of the uploader, the oldest first. One whose stored file a bot's list still
- * names, by its id or at the end of its link, waits (two bots in one nearby chat keep the same upload): however that last row goes (deleted, its bot or room
+ * names, by its id or at the end of its link, waits (two bots in one nearby chat keep the same upload), and one asked
+ * for by deleting a room bot also waits while a list of what was shared nearby names it: however that last row goes (deleted, its bot or room
  * deleted, a Forget, its days up), the file is handed out then. The uploader takes a file out by its id alone.
  * A full batch goes to the back of the list once read, so ones the uploader keeps refusing never hold up the rest.
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
   const removals = await prisma.$queryRaw<FileRemoval[]>`
-    WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS})
+    WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS}),
+      "listed" AS (${listedFileIds()})
     SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "bot_file_removals" r
     WHERE NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
+      AND NOT (r."waits_for_lists" AND r."file_id" IN (SELECT "id" FROM "listed" WHERE "id" IS NOT NULL))
     ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
     ORDER BY r."created_at" LIMIT ${take}`;
   if (removals.length === take) await prisma.botFileRemoval.updateMany({ where: { id: { in: removals.map((removal) => removal.id) } }, data: { createdAt: new Date() } });
