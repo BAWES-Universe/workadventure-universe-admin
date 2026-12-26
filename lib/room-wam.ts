@@ -307,8 +307,10 @@ async function refuseSavedMaps(rooms: AddressedRoom[]) {
   const play = configuredPlayUrl();
   if (!storage || !token || !play) return;
   const host = new URL(play).hostname;
-  const addresses = rooms.flatMap(room =>
-    roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl));
+  // An old row whose address map storage cannot hold has no file to find, here as in the survey.
+  const addresses = rooms
+    .filter(room => [room.universe, room.world, room.slug].every(validWamSegment))
+    .flatMap(room => roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl));
   const end = Date.now() + 30_000;
   let saved: boolean[] = [];
   try {

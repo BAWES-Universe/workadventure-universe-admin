@@ -242,7 +242,9 @@ export async function GET(request: NextRequest) {
         } catch (error) {
           // These two answer 200: the game shows the message only from a successful answer, and on any other
           // status it shows its own "Connection error" instead.
-          if (error instanceof WamAddressChanged || (error instanceof Error && 'code' in error && error.code === 'P2025')) {
+          // P2028: the wait for a rename's lock outlasted the transaction, so this address may no longer be the room's.
+          if (error instanceof WamAddressChanged ||
+              (error instanceof Error && 'code' in error && (error.code === 'P2025' || error.code === 'P2028'))) {
             // A map switch or another save during the visit ends here too, with the room still at this address.
             const stillHere = await prisma.room.count({
               where: { id: roomData.id, slug: roomSlug, world: { slug: worldSlug, universe: { slug: universeSlug } } },

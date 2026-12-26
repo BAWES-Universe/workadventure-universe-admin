@@ -291,7 +291,7 @@ export async function bindWam(
     const room = await tx.room.update(link);
     if (!await lockRoomParents(tx, worldId, universe, world)) throw new WamAddressChanged();
     return room;
-  });
+  }, { timeout: 10_000 });
 }
 
 // Called only after a direct 404. First visits and seed must both use the current

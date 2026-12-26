@@ -100,6 +100,12 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
       ['play.example.test/u/w/empty/map.wam', 'play.example.test/u/w/office/map.wam']);
   });
 
+  it('changes address when an old room in it has an address map storage cannot hold', async () => {
+    (prisma.room.findMany as jest.Mock).mockResolvedValue(
+      ['old/room', 'office'].map(slug => ({ slug, wamUrl: null, world: { slug: 'w' } })));
+    expect((await save(place, { slug: 'new' })).status).toBe(200);
+  });
+
   it('is not renamed onto maps a deleted one left behind, and nothing is moved', async () => {
     const left = place === 'universe' ? 'play.example.test/new/w/office/map.wam' : 'play.example.test/u/new/office/map.wam';
     files[left] = file([{ name: 'Theirs' }]);

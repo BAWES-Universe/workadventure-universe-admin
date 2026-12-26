@@ -441,6 +441,25 @@ run('room address reservations on PostgreSQL', () => {
     });
   }, 30_000);
 
+  it('never hands a visit the old link when the rename holds its lock longer than the visit can wait', async () => {
+    await emptyRoomWorld(async ({ url, files, rename, visitRoom, hold }) => {
+      // Held after the file is set aside, where the rename still has time.
+      const readingBack = hold((key, method) => method === 'GET' && key.includes('.left-'));
+      const renaming = rename();
+      await readingBack.inside;
+      // As a visit that looked a moment before the move would find it.
+      files.set(url, JSON.stringify({ areas: [], entities: {} }));
+      const visiting = visitRoom();
+      // Past the visit's transaction limit, within the rename's.
+      await new Promise(resolve => setTimeout(resolve, 11_000));
+      readingBack.release();
+      const answer = await (await visiting).json();
+      expect(['WAM_NOT_READY', 'ROOM_CHANGED']).toContain(answer.code);
+      expect(answer.wamUrl).toBeUndefined();
+      expect((await renaming).status).toBe(200);
+    });
+  }, 40_000);
+
   it.each(['world', 'universe'] as const)(
     'deletes a %s while a world in it changes address, without either request failing', async (kind) => {
       await emptyRoomWorld(async (at) => {
