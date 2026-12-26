@@ -139,6 +139,25 @@ inBrowser('a page that tries to go to another website', () => {
     await tab.context().close();
   }, 30_000);
 
+  it('does not disturb a page that counts its scripts, uses the same names or reads its head', async () => {
+    const tab = await open(
+      '/shared',
+      `<!doctype html><html lang="ar"><head data-theme="night"><script type="application/json">{"dish":"Dinner"}</script><script>
+const universeDrawn = 1, drawn = 2, own = 3, holder = 4, parent = 5, URL = 6, here = 7;
+addEventListener("DOMContentLoaded", () => {
+  document.getElementById("out").textContent = JSON.parse(document.scripts[0].textContent).dish + " " + document.head.dataset.theme + " " + document.scripts.length;
+});
+</script></head><body><p id="out">Loading</p><a href="${other}/menu">Menu</a></body></html>`
+    );
+    const page = artifact(tab, '/shared');
+    await page.locator('#out', { hasText: 'Dinner night 2' }).waitFor();
+    // Its links still open in a new tab
+    const popup = tab.context().waitForEvent('page');
+    await page.getByRole('link', { name: 'Menu' }).click();
+    expect((await popup).url()).toBe(`${other}/menu`);
+    await tab.context().close();
+  }, 30_000);
+
   describe.each(['/held', '/shared'] as const)('on %s', (where) => {
     it('is stopped, and the screen names the other website until the page is asked for again', async () => {
       const tab = await open(where, `<p>Dinner</p><script>setTimeout(() => (location.href = "${other}/next"), 800)</script>`);

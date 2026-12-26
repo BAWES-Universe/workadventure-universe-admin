@@ -9,16 +9,22 @@
  * It is part of what is served, never of what was written: it goes on when a page is stored and comes off when the page is
  * read back (Code view, downloads, edits).
  */
-const OPENER = `<script data-universe-links>function universeDrawn(ask) {
-  if (parent !== window) parent.postMessage({ universe: "universe-artifact-drawn", ask: ask }, "*");
+const OPENER = `<script data-universe-links>(function () {
+var own = document.currentScript;
+if (own) own.remove();
+var page = window, doc = document, holder = page.parent, here = page.location, Address = page.URL, later = page.setTimeout.bind(page);
+function drawn(ask) {
+  if (holder !== page) holder.postMessage({ universe: "universe-artifact-drawn", ask: ask }, "*");
 }
-addEventListener("load", function () {
-  universeDrawn();
+page.addEventListener("load", function () {
+  later(function () {
+    drawn();
+  });
 });
-addEventListener("message", function (event) {
-  if (event.source === parent && event.data && event.data.universe === "universe-artifact-drawn?" && document.readyState === "complete") universeDrawn(event.data.ask);
+page.addEventListener("message", function (event) {
+  if (event.source === holder && event.data && event.data.universe === "universe-artifact-drawn?" && doc.readyState === "complete") drawn(event.data.ask);
 });
-addEventListener("click", function (event) {
+page.addEventListener("click", function (event) {
   var link = (event.composedPath ? event.composedPath() : [event.target]).find(function (node) {
     return (node.localName === "a" || node.localName === "area") && (node.hasAttribute("href") || node.hasAttribute("xlink:href"));
   });
@@ -30,15 +36,16 @@ addEventListener("click", function (event) {
   if (!href) return;
   var to;
   try {
-    to = new URL(href, document.baseURI);
+    to = new Address(href, doc.baseURI);
   } catch (error) {
     return;
   }
   if (to.protocol === "javascript:" || to.protocol === "data:" || to.protocol === "blob:") return;
-  if ((to.protocol === "http:" || to.protocol === "https:") && to.href.split(/[?#]/)[0] === location.href.split(/[?#]/)[0]) return;
+  if ((to.protocol === "http:" || to.protocol === "https:") && to.href.split(/[?#]/)[0] === here.href.split(/[?#]/)[0]) return;
   link.setAttribute("target", "_blank");
   link.setAttribute("rel", "noopener noreferrer");
-}, true);</script>`;
+}, true);
+})();</script>`;
 
 /**
  * Every wording of the script a stored file may hold. When the script changes, the one before it stays in this list:
@@ -46,17 +53,16 @@ addEventListener("click", function (event) {
  */
 const WORDINGS: readonly string[] = [OPENER];
 
+const SPACE = '\t\n\f\r ';
+
 /**
- * Where the script goes: right after the doctype, or at the very start of a page without one. Nothing a page wrote can
- * be open there (a textarea, a comment, a script at the end of a file would swallow it), and the doctype stays first.
+ * Past what may stand between the opening tags: space, comments and the odd `<!…>`, `<?…>` or `</ …>` a browser reads
+ * as one. -1 for one that never ends. One step at a time, so a long file costs one pass.
  */
-function pageStart(html: string): number {
-  const first = html.startsWith('\uFEFF') ? 1 : 0;
-  let at = first;
-  // Past what may stand before a doctype: space, comments and the odd `<!…>`, `<?…>` or `</ …>` a browser reads as one.
-  // One step at a time, so a long file costs one pass
+function pastNotes(html: string, from: number): number {
+  let at = from;
   for (;;) {
-    while ('\t\n\f\r '.includes(html[at] ?? 'x')) at++;
+    while (SPACE.includes(html[at] ?? 'x')) at++;
     if (html.startsWith('<!--', at)) {
       // A browser ends a comment at `-->` or `--!>`. `<!-->` and `<!--->` are whole ones; a `--!>` ends one only when both
       // its dashes come after the `<!--`, so `<!--!>` and `<!---!>` are still open
@@ -67,37 +73,81 @@ function pageStart(html: string): number {
         closer.lastIndex = end.index + 1;
         end = closer.exec(html);
       }
-      if (!end) return first;
+      if (!end) return -1;
       at = end.index + end[0].length;
       continue;
     }
     const odd = /<(?:!(?!doctype)|\?|\/(?![a-z]))/iy;
     odd.lastIndex = at;
-    if (!odd.test(html)) break;
+    if (!odd.test(html)) return at;
     const end = html.indexOf('>', at + 2);
-    if (end < 0) return first;
+    if (end < 0) return -1;
     at = end + 1;
   }
-  const doctype = /<!doctype[^>]*>/iy;
-  doctype.lastIndex = at;
-  return doctype.test(html) ? doctype.lastIndex : first;
+}
+
+/** Where the start tag `<name …>` at `from` ends, or -1 if there is none. A `>` inside a quoted value does not end it. */
+function tagEnd(html: string, from: number, name: string): number {
+  if (html[from] !== '<' || html.slice(from + 1, from + 1 + name.length).toLowerCase() !== name) return -1;
+  let at = from + 1 + name.length;
+  if (!`${SPACE}/>`.includes(html[at] ?? 'x')) return -1;
+  const skip = (over: string) => {
+    while (over.includes(html[at] ?? 'x')) at++;
+  };
+  while (at < html.length) {
+    skip(`${SPACE}/`);
+    if (html[at] === '>') return at + 1;
+    // An attribute's name takes its first character whatever it is, then runs to a space, `/`, `>` or `=`
+    for (at++; at < html.length && !`${SPACE}/>=`.includes(html[at]); at++);
+    skip(SPACE);
+    if (html[at] !== '=') continue;
+    at++;
+    skip(SPACE);
+    const quote = html[at];
+    if (quote === '"' || quote === "'") {
+      const close = html.indexOf(quote, at + 1);
+      if (close < 0) return -1;
+      at = close + 1;
+    } else {
+      while (at < html.length && !`${SPACE}>`.includes(html[at])) at++;
+    }
+  }
+  return -1;
 }
 
 /**
- * The page as it was written. One copy of the script comes off: the one where it was put, or else the first, which an
- * edit made to the stored file as it is may have pushed down. A page that quotes the script keeps its quote.
+ * Where the script goes: after the doctype, `<html>` and `<head>` tags a page opens with, or at its very start. So it is
+ * the first thing in the head: nothing a page wrote can be open there (a textarea, a comment, a script at the end of a
+ * file would swallow it), the doctype stays first and the tags keep their attributes.
+ */
+function openerPlace(html: string): number {
+  let place = html.startsWith('\uFEFF') ? 1 : 0;
+  let at = pastNotes(html, place);
+  if (at < 0) return place;
+  const doctype = /<!doctype[^>]*>/iy;
+  doctype.lastIndex = at;
+  if (doctype.test(html)) place = at = doctype.lastIndex;
+  for (const name of ['html', 'head']) {
+    const next = pastNotes(html, at);
+    if (next < 0) break;
+    const end = tagEnd(html, next, name);
+    if (end >= 0) place = at = end;
+  }
+  return place;
+}
+
+/**
+ * The page as it was written. The script comes off only where it is put, ahead of everything the page holds, so nothing a
+ * page wrote can be taken for it: a page that quotes the script keeps its quote.
  */
 export function withoutLinkOpener(html: string): string {
-  const start = pageStart(html);
-  for (const wording of WORDINGS) {
-    const at = html.startsWith(wording, start) ? start : html.indexOf(wording);
-    if (at >= 0) return html.slice(0, at) + html.slice(at + wording.length);
-  }
-  return html;
+  const at = openerPlace(html);
+  const wording = WORDINGS.find((one) => html.startsWith(one, at));
+  return wording ? html.slice(0, at) + html.slice(at + wording.length) : html;
 }
 
 /** The page as it is served. What it is given is left whole. */
 export function withLinkOpener(html: string): string {
-  const at = pageStart(html);
+  const at = openerPlace(html);
   return html.startsWith(OPENER, at) ? html : html.slice(0, at) + OPENER + html.slice(at);
 }

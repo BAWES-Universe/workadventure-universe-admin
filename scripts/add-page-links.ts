@@ -1,7 +1,8 @@
 /**
  * Run once, after the release that brought lib/page-links.ts, so ordinary links in pages made before it open in a new tab.
  * It needs the database and artifact storage settings Orbit runs with. Safe to run again. Keep the output of --write: it
- * names every version it stored. To undo one, take the script off the end of its file.
+ * names every version it stored. It only adds the script, after the doctype, `<html>` and `<head>` tags a file opens with
+ * (or at its start): to undo one, take exactly that block out again, or put back the copy the bucket held before.
  *
  * Files are served as never changing, so a browser or cache that already holds a page keeps the old copy.
  *

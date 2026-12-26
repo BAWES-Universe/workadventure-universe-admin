@@ -39,7 +39,7 @@ describe('the script that opens a page’s links in a new tab', () => {
     }
   });
 
-  it('goes right after the doctype, or first where there is none, so nothing left open in the page can swallow it', () => {
+  it('goes after the doctype and the html and head tags, so nothing left open in the page can swallow it', () => {
     const opener = withLinkOpener('');
     for (const [before, after] of [
       ['<!DOCTYPE html>', '<textarea>Notes'],
@@ -56,16 +56,32 @@ describe('the script that opens a page’s links in a new tab', () => {
       ['', '<!---!><!doctype html>'],
       ['<!----!><!doctype html>', '<p>empty</p>'],
       ['', `${'<!---->'.repeat(5000)}<p>many comments</p>`],
+      ['<!doctype html><html lang="ar" dir="rtl">\n<head data-theme="a>b" data-x=\'>\' data-y=c>', '<title>Trip'],
+      ['<!doctype html>\n<!-- c -->\n<HTML>\n<!-- d -->\n<Head>', '<script>first()</script>'],
+      ['<html a"b data="x"y>', '<p>loose attributes</p>'],
+      ['<head>', '<p>no doctype</p>'],
+      ['<!doctype html><html>', '<body><header>not the head</header>'],
+      ['<!doctype html>', '<header>not the head</header><headx>'],
+      ['<!doctype html>', '<head data-open="'],
+      ['<!doctype html>', '<html unfinished'],
     ]) {
       expect(withLinkOpener(before + after)).toBe(before + opener + after);
       expect(withoutLinkOpener(before + opener + after)).toBe(before + after);
     }
   });
 
-  it('still comes off a page where an edit of the stored file put something in front of it', () => {
+  it('comes off only where it is put: a copy anywhere else is the page’s own', () => {
     const opener = withLinkOpener('');
-    const edited = `<!doctype html><meta charset="utf-8">${opener}<p>Edited</p>`;
-    expect(withoutLinkOpener(edited)).toBe('<!doctype html><meta charset="utf-8"><p>Edited</p>');
+    for (const own of [
+      `<!doctype html><textarea>${opener}</textarea>`,
+      `<!doctype html><meta charset="utf-8">${opener}<p>moved by an edit of the stored file</p>`,
+      `<p>${opener}</p>`,
+      `<!-- ${opener} -->`,
+      `<p>appended</p>${opener}`,
+    ]) {
+      expect(withoutLinkOpener(own)).toBe(own);
+      expect(withoutLinkOpener(withLinkOpener(own))).toBe(own);
+    }
   });
 
   it('is on a stored page and not on the page read back', async () => {
@@ -89,6 +105,7 @@ describe('the script that opens a page’s links in a new tab', () => {
       // A page that quotes the whole script keeps its quote
       `<!doctype html><textarea>${withLinkOpener('')}</textarea>`,
       `<p>${withLinkOpener('')}</p>`,
+      '<!doctype html><html lang="ar"><head data-a="1"><title>Trip</title>',
       // All of the script but its last character
       withLinkOpener('').slice(0, -1),
     ];
@@ -97,11 +114,9 @@ describe('the script that opens a page’s links in a new tab', () => {
       await artifactFiles.put('a/1/index.html', page, 'text/html; charset=utf-8');
       bucketHolds(stored());
       expect(await artifactFiles.get('a/1/index.html')).toBe(page);
-      // Read as it is, as a page stored before there was a script would be: none of these holds the whole of it but the quotes
-      if (!page.includes(withLinkOpener(''))) {
-        bucketHolds(page);
-        expect(await artifactFiles.get('a/1/index.html')).toBe(page);
-      }
+      // Read as it is, as a page stored before there was a script would be
+      bucketHolds(page);
+      expect(await artifactFiles.get('a/1/index.html')).toBe(page);
     }
   });
 

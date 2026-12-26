@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import type { PrismaClient } from '@prisma/client';
 import { artifactBucket, FILE_CACHE } from '@/lib/artifact-storage';
-import { withLinkOpener, withoutLinkOpener } from '@/lib/page-links';
+import { withLinkOpener } from '@/lib/page-links';
 
 /**
  * Pages stored before lib/page-links.ts have no script for their links. Storing one again, with the script, is all it
@@ -101,7 +101,8 @@ export async function storePagesAgain(
           counts.gone++;
           continue;
         }
-        const served = withLinkOpener(withoutLinkOpener(found.text));
+        // Only ever adds: every byte the file holds stays, and reading it back takes off just what was added
+        const served = withLinkOpener(found.text);
         if (served === found.text) {
           counts.already++;
           continue;
