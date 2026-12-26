@@ -246,7 +246,8 @@ function filesAtTeam(handoffs: Sent[], now: Date) {
 export async function removeQueuedFiles(files: VisitorFiles = bucketFiles, only?: string[]): Promise<void> {
   for (;;) {
     const queued = await prisma.websiteFileRemoval.findMany({
-      where: { queuedAt: { lte: new Date() }, ...(only ? { fileId: { in: only } } : {}) },
+      // A row the database has just queued carries its own clock, rounded to a millisecond: it can read as a moment ahead of ours
+      where: { queuedAt: { lte: new Date(Date.now() + 1000) }, ...(only ? { fileId: { in: only } } : {}) },
       orderBy: { queuedAt: 'asc' },
       take: 1000,
       select: { fileId: true, queuedAt: true, againAt: true },
