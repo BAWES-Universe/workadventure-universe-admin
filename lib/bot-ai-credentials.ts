@@ -157,6 +157,21 @@ export async function credentialsForBot(botId: string, options: { asker?: string
   return vision ? { status: 200, body: { ...answer.body, vision } } : answer;
 }
 
+/**
+ * Whether the AI and model the Brick is set to answer its owner now, for work that is the owner's own (a skill's check). The bot server names
+ * the owner when it asks for it (`asker`), so where the Brick walks or lives changes nothing: the lend of a key is about other people.
+ * `waits`: not now (the key is down, say) and it can come back; a Down key is checked again here, as for a reply. `gone`: waiting mends
+ * nothing (Orbit answers 400 or 404: no AI, a server provider switched off or removed).
+ */
+export async function ownAiState(botId: string): Promise<'ready' | 'waits' | 'gone'> {
+  const bot = await loadBot(botId);
+  if (!bot?.aiProviderRef) return 'gone';
+  if (bot.aiProviderRef === UNIVERSE_AI_REF) return 'ready';
+  const answer = await mainCredentials(bot);
+  if (answer.status !== 200) return answer.status === 400 || answer.status === 404 ? 'gone' : 'waits';
+  return answer.body.source === 'resting' || answer.body.source === 'universe-ai' ? 'waits' : 'ready';
+}
+
 /** The bot's limits (#666) on the provider it was given: the key's own on a person's key, Universe AI's on anything else. */
 async function withLimits(bot: BotForCredentials, body: ServedProvider): Promise<ServedProvider> {
   const [server, key] = await Promise.all([

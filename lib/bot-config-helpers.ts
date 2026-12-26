@@ -1,6 +1,7 @@
 import type { Bot } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { parsePlayUri, buildPlayUri } from '@/lib/utils';
+import type { EnabledSkill } from '@/lib/brick-skills';
 
 /**
  * Resolve a playUri to a roomId
@@ -212,7 +213,9 @@ export function transformBrickToServerFormat(
   >,
   isDefault: boolean,
   /** The owner's WorkAdventure uuid (what a chat names a person by); `ownerId` is Orbit's own id for them. */
-  ownerUuid?: string | null
+  ownerUuid?: string | null,
+  /** Its skills that are on: names and when to use each, never a permission. */
+  skills: EnabledSkill[] = []
 ) {
   const config = bot.behaviorConfig;
   const stored: Record<string, unknown> = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
@@ -220,7 +223,7 @@ export function transformBrickToServerFormat(
   return {
     botId: bot.id,
     name: bot.name,
-    brick: { ownerId: bot.ownerId, ...(ownerUuid ? { ownerUuid } : {}), isDefault, deleted: bot.deletedAt !== null },
+    brick: { ownerId: bot.ownerId, ...(ownerUuid ? { ownerUuid } : {}), isDefault, deleted: bot.deletedAt !== null, ...(skills.length ? { skills } : {}) },
     roomUrl: null,
     worldUrl: null,
     universeUrl: null,
@@ -253,9 +256,10 @@ export function transformVisitingBrickToServerFormat(
   bot: Parameters<typeof transformBrickToServerFormat>[0],
   isDefault: boolean,
   where: { roomUrl: string },
-  owner: { uuid: string; name: string | null }
+  owner: { uuid: string; name: string | null },
+  skills: EnabledSkill[] = []
 ) {
-  const base = transformBrickToServerFormat(bot, isDefault);
+  const base = transformBrickToServerFormat(bot, isDefault, undefined, skills);
   const url = new URL(where.roomUrl);
   const parts = url.pathname.split('/').filter(Boolean);
   const universeUrl = `${url.origin}/${parts.slice(0, 2).join('/')}`;
@@ -297,9 +301,10 @@ export function transformHomedBrickToServerFormat(
   bot: Parameters<typeof transformBrickToServerFormat>[0],
   isDefault: boolean,
   home: { roomUrl: string; behaviorType: string; behaviorConfig: unknown },
-  owner: { uuid: string; name: string | null }
+  owner: { uuid: string; name: string | null },
+  skills: EnabledSkill[] = []
 ) {
-  const base = transformBrickToServerFormat(bot, isDefault);
+  const base = transformBrickToServerFormat(bot, isDefault, undefined, skills);
   const url = new URL(home.roomUrl);
   const parts = url.pathname.split('/').filter(Boolean);
   const stored = homeBehaviorConfig(home.behaviorConfig);
