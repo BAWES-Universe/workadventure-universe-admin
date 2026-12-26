@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 jest.mock('@/lib/push-messages', () => ({ notifyFriendRequest: jest.fn(), notifyFriendAccepted: jest.fn() }));
 
 import { prisma } from '@/lib/db';
-import { applyFriendAction, orderedPair, type Account } from '@/lib/friends';
+import { applyFriendAction, listFriends, orderedPair, type Account } from '@/lib/friends';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const people: string[] = [];
@@ -89,6 +89,85 @@ run('friend changes at the same moment', () => {
       expect(rows).toEqual([{ kind: 'requests' }]);
     }
   }, 60_000);
+
+  describe('an everyday choice that is late, or heard twice', () => {
+    const HOUR = 60 * 60 * 1000;
+    const standing = async (a: Account, b: Account) => (await prisma.playerBlock.findMany({ where: { blockerId: a.id, blockedId: b.id }, select: { kind: true } })).map((row) => row.kind);
+    const choose = (a: Account, b: Account, kind: 'block_requests' | 'unblock_requests', at?: number, from?: Parameters<typeof applyFriendAction>[4]) =>
+      applyFriendAction(a, b, kind, at === undefined ? undefined : new Date(at), from).then(() => 'taken', (error) => error.code as string);
+    const look = async (a: Account) => {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      return new Date((await listFriends(a)).readAt);
+    };
+
+    it.each([10, 210, 400, 30_000])('a Block sent again %i ms slower does not come back once another browser lifted it', async (slower) => {
+      const [a, b] = [await person(), await person()];
+      const at = Date.now() - 1;
+      expect(await choose(a, b, 'block_requests', at, { device: 'phone', seq: 1 })).toBe('taken');
+      expect(await choose(a, b, 'unblock_requests', undefined, { device: 'tab', seq: 1, seen: await look(a) })).toBe('taken');
+      // Its answer was lost. The age it says is turned into a time when it arrives, so the road makes it later
+      expect(await choose(a, b, 'block_requests', at + slower, { device: 'phone', seq: 1 })).toBe('superseded');
+      expect(await standing(a, b)).toEqual(['requests_lifted']);
+      // A new one does
+      expect(await choose(a, b, 'block_requests', undefined, { device: 'phone', seq: 2 })).toBe('taken');
+      expect(await standing(a, b)).toEqual(['requests']);
+    });
+
+    it('nor when a third browser had blocked them too', async () => {
+      const [a, b] = [await person(), await person()];
+      const at = Date.now() - 1;
+      await choose(a, b, 'block_requests', at, { device: 'phone', seq: 1 });
+      await choose(a, b, 'block_requests', at, { device: 'tablet', seq: 1 });
+      await choose(a, b, 'unblock_requests', undefined, { device: 'tab', seq: 1, seen: await look(a) });
+      for (const device of ['phone', 'tablet']) expect(await choose(a, b, 'block_requests', at + HOUR, { device, seq: 1 })).toBe('superseded');
+      expect(await standing(a, b)).toEqual(['requests_lifted']);
+    });
+
+    it.each([
+      ['an app that says neither count nor time', undefined, undefined],
+      ['another browser', undefined, { device: 'phone', seq: 1 }],
+      ['another browser, whose clock says earlier', -HOUR, { device: 'phone', seq: 1 }],
+    ])('a Block made over their own by %s stays through an unblock from before it', async (_who, ago, from) => {
+      const [a, b] = [await person(), await person()];
+      await choose(a, b, 'block_requests', undefined, { device: 'tab', seq: 1 });
+      const seen = await look(a);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      await choose(a, b, 'block_requests', ago === undefined ? undefined : Date.now() + ago, from);
+      expect(await choose(a, b, 'unblock_requests', undefined, { device: 'tab', seq: 2, seen })).toBe('superseded');
+      expect(await standing(a, b)).toEqual(['requests']);
+      expect(await choose(a, b, 'unblock_requests', undefined, { device: 'tab', seq: 3, seen: await look(a) })).toBe('taken');
+    });
+
+    it('a late Block does not make the unblock after it lift another browser’s newer one', async () => {
+      const [a, b] = [await person(), await person()];
+      const seen = await look(a);
+      await choose(a, b, 'block_requests', undefined, { device: 'phone', seq: 1 });
+      // Both made before the phone's, by one browser; the road makes the Block look newer
+      expect(await choose(a, b, 'block_requests', Date.now() + 400, { device: 'tab', seq: 1, seen })).toBe('taken');
+      expect(await choose(a, b, 'unblock_requests', Date.now() + 400, { device: 'tab', seq: 2, seen })).toBe('superseded');
+      expect(await standing(a, b)).toEqual(['requests']);
+    });
+
+    it('a Block that has its time but is not stored yet does not count as seen by a list read meanwhile', async () => {
+      const [a, b] = [await person(), await person()];
+      await choose(a, b, 'block_requests', undefined, { device: 'tab', seq: 1 });
+      await prisma.$executeRawUnsafe(`CREATE FUNCTION stand_still_block() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.4); RETURN NEW; END $$ LANGUAGE plpgsql`);
+      await prisma.$executeRawUnsafe(`CREATE TRIGGER stand_still_block BEFORE UPDATE ON "player_blocks" FOR EACH ROW EXECUTE FUNCTION stand_still_block()`);
+      try {
+        const phone = choose(a, b, 'block_requests', undefined, { device: 'phone', seq: 1 });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const asked = Date.now();
+        const { readAt } = await listFriends(a);
+        // Either the list waited and holds the phone's Block, or it is not said to
+        const waited = Date.now() - asked > 100;
+        expect(await phone).toBe('taken');
+        expect(await choose(a, b, 'unblock_requests', undefined, { device: 'tab', seq: 2, seen: new Date(readAt) })).toBe(waited ? 'taken' : 'superseded');
+      } finally {
+        await prisma.$executeRawUnsafe(`DROP TRIGGER stand_still_block ON "player_blocks"`);
+        await prisma.$executeRawUnsafe(`DROP FUNCTION stand_still_block()`);
+      }
+    });
+  });
 
   it('a request sent while its receiver blocks never reaches them', async () => {
     for (let round = 0; round < 20; round++) {

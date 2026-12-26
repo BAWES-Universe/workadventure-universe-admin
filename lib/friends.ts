@@ -275,8 +275,12 @@ export interface FriendsList {
 
 /** Everything the People panel needs about `me`'s friends, alphabetical by name. Hidden ("Not now") requests are left out. */
 export async function listFriends(me: Account): Promise<FriendsList> {
-  // Before the reads: a Block stored while they run counts as not seen
-  const readAt = Date.now();
+  // Before the reads: a Block stored while they run counts as not seen. In turn with the Blocks being stored, since one
+  // that has its time but is not there to be read yet would count as seen
+  const readAt = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${blocksOf(me)}, 0))`;
+    return Date.now();
+  });
   const rows = await prisma.friendship.findMany({
     where: { OR: [{ user1Id: me.id }, { user2Id: me.id }] },
     select: { user1Id: true, user2Id: true, status: true, requestedById: true, createdAt: true, acceptedAt: true },
@@ -476,45 +480,63 @@ export interface ChoiceFrom {
   seen?: Date;
 }
 
+/** The turn that storing an everyday choice takes, and reading a list waits for. */
+const blocksOf = (me: Account) => `everyday-blocks:${me.id}`;
+
+/** The browsers a pair's row remembers the counts of: the latest ones, so it cannot grow without end. */
+const BROWSERS_KEPT = 100;
+
+/** The counts a row holds, with this choice's. */
+function countsWith(rows: { counts: unknown }[], { device, seq }: ChoiceFrom): Record<string, number> {
+  const all = new Map<string, number>();
+  const add = (name: string, count: unknown) => typeof count === 'number' && all.set(name, Math.max(count, all.get(name) ?? 0));
+  for (const row of rows) for (const [name, count] of Object.entries((row.counts ?? {}) as Record<string, unknown>)) add(name, count);
+  if (device !== undefined) add(device, seq);
+  return Object.fromEntries([...all].sort(([, a], [, b]) => b - a).slice(0, BROWSERS_KEPT));
+}
+
 /**
- * The everyday Block or its lifting. A choice Orbit hears late (another tab or device had not got through) is refused when
- * it cannot be the later one, and where that cannot be told the Block stays:
- * - two choices from one browser go by its own count, whatever the clocks and the road between say;
- * - otherwise a lift takes off only a Block stored before the list its maker had was read, so one made meanwhile, a tie and
- *   an app that says neither leave it, and the person looks again and chooses again;
+ * The everyday Block or its lifting. A choice Orbit hears late (another tab or device had not got through, or its answer was
+ * lost and it is sent again) is refused when it cannot be the later one, and where that cannot be told the Block stays:
+ * - one browser's choices go by its own count, whatever the clocks and the road between say. One heard before changes
+ *   nothing, also when another browser lifted that Block since;
+ * - a lift takes off a Block of its own browser alone, or one stored before the list its maker had was read. One made
+ *   meanwhile, a tie and an app that says neither leave it, and the person looks again and chooses again;
  * - and a Block is refused only when a lift is noted as made after it. `chosenAt` is when it was made, the epoch when that
  *   is not known; without it the choice is being made now.
  */
 async function chooseEveryday(db: Db, me: Account, target: Account, block: boolean, chosenAt: Date | undefined, from: ChoiceFrom = {}): Promise<void> {
+  await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${blocksOf(me)}, 0))`;
   const pair = { blockerId: me.id, blockedId: target.id };
   const [kind, other]: BlockKind[] = block ? ['requests', 'requests_lifted'] : ['requests_lifted', 'requests'];
   const at = chosenAt ?? new Date();
   const rows = await db.playerBlock.findMany({
     where: { ...pair, kind: { in: [kind, other] } },
-    select: { kind: true, createdAt: true, device: true, choiceSeq: true, writtenAt: true },
+    select: { kind: true, createdAt: true, device: true, counts: true, writtenAt: true },
   });
   const { device, seq, seen } = from;
-  const counted = device !== undefined && seq !== undefined;
-  /** Whether this choice came after the one noted on a row, when the same browser made both. */
-  const after = (row: (typeof rows)[number]) => (counted && row.device === device && row.choiceSeq !== null ? seq > row.choiceSeq : undefined);
-
+  const heard = countsWith(rows, {});
   const opposite = rows.find((row) => row.kind === other);
-  if (opposite) {
-    const later = after(opposite);
-    const stands = block
-      ? (later ?? !(chosenAt && opposite.createdAt > chosenAt))
-      : (later ?? (seen !== undefined && opposite.writtenAt < seen));
+  const same = rows.find((row) => row.kind === kind);
+
+  if (device !== undefined && seq !== undefined && Object.hasOwn(heard, device) && seq <= heard[device]) {
+    if (opposite) throw new FriendsError('superseded', 409);
+    return;
+  }
+  if (opposite && !(device !== undefined && opposite.device === device)) {
+    const stands = block ? !(chosenAt && opposite.createdAt > chosenAt) : seen !== undefined && opposite.writtenAt < seen;
     if (!stands) throw new FriendsError('superseded', 409);
   }
 
-  const same = rows.find((row) => row.kind === kind);
   // A lift is known to be later than the list its maker had, and no more: a Block chosen since then is not refused for it
   const made = !block && seen && seen < at ? seen : at;
-  const createdAt = same && same.createdAt > made ? same.createdAt : made;
-  // Whose choice the row now stands for: not an older one arriving late, and not one that says nothing about its place
-  const taken = counted && (!same || after(same) || (same.device !== device && !(chosenAt && chosenAt < same.createdAt)));
-  const place = taken ? { device, choiceSeq: seq, writtenAt: new Date() } : {};
-  await db.playerBlock.upsert({ where: { blockerId_blockedId_kind: { ...pair, kind } }, create: { ...pair, kind, createdAt, ...place }, update: { createdAt, ...place } });
+  const row = {
+    createdAt: same && same.createdAt > made ? same.createdAt : made,
+    device: !same || same.device === (device ?? null) ? (device ?? null) : null,
+    counts: countsWith(rows, from),
+    writtenAt: new Date(),
+  };
+  await db.playerBlock.upsert({ where: { blockerId_blockedId_kind: { ...pair, kind } }, create: { ...pair, kind, ...row }, update: row });
   if (opposite) await db.playerBlock.deleteMany({ where: { ...pair, kind: other } });
   await db.playerBlock.deleteMany({ where: { blockerId: me.id, kind: 'requests_lifted', createdAt: { lt: new Date(Date.now() - LIFT_NOTED_MS) } } });
 }
