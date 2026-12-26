@@ -235,7 +235,10 @@ async function setAside(files: LeftAddress[], kind: PlaceKind) {
   const end = Date.now() + 30_000;
   try {
     if (!await movesSaveFirst(storage!, token!)) {
-      throw new Error('map-storage does not yet save waiting edits before a move: update it with the game');
+      console.warn('Not moving room maps: map-storage does not save waiting edits before a move. Update it with the game.');
+      // This lasts until map-storage is updated, so it does not ask the person to try again.
+      throw new RoomAddressError(503,
+        'This address can\u2019t be changed right now. Nothing was changed. You can still change the name.');
     }
     for (const { path, url, roomId } of files) {
       if (Date.now() >= end) throw new DOMException('Leaving the address took too long', 'TimeoutError');
