@@ -48,7 +48,7 @@ export async function isBannedFrom(userId: string, worldId: string): Promise<boo
 export async function bannedWorlds(userId: string): Promise<Prisma.WorldWhereInput | null> {
   const bans = await currentBans([userId]);
   if (bans.length === 0) return null;
-  if (bans.some((ban) => !ban.worldId && !ban.universeId)) return {};
+  if (bans.some((ban) => !ban.worldId && !ban.universeId)) return { id: { not: '' } };
   return {
     OR: [
       { id: { in: bans.flatMap((ban) => (ban.worldId ? [ban.worldId] : [])) } },

@@ -33,6 +33,7 @@ import { GET as roomList } from '@/app/api/admin/rooms/route';
 import { PATCH as editRoom, DELETE as deleteRoom } from '@/app/api/admin/rooms/[id]/route';
 import { GET as managedWorlds } from '@/app/api/admin/worlds/managed/route';
 import { GET as worldMembers } from '@/app/api/admin/worlds/[id]/members/route';
+import { GET as reportSummary } from '@/app/api/admin/reports/summary/route';
 import { placeNames } from '@/lib/friends';
 import { computeUsedIn } from '@/lib/role-used-in';
 import { canManageRoom, canManageWorld, canManageWorldMembers } from '@/lib/access-scope';
@@ -285,6 +286,16 @@ run('room lookups on PostgreSQL', () => {
 
     const ban = await prisma.ban.create({ data: { userId: users.member, worldId: openWorldId } });
     expect([await listed(), await managed(), await manages()]).toEqual([[], false, [false, false, false]]);
+    // A ban from everywhere takes the worlds they admin too; the card of waiting reports follows either ban
+    await prisma.report.create({
+      data: { worldId: openWorldId, reportedUuid: `bad-${tag}`, reporterUuid: `good-${tag}`, comment: 'waiting' },
+    });
+    const waiting = async () => (await (await reportSummary(request('/x'))).json()).total;
+    expect(await waiting()).toBe(0);
+    const everywhere = await prisma.ban.create({ data: { userId: users.member } });
+    expect([await managed(), await waiting()]).toEqual([false, 0]);
+    await prisma.ban.delete({ where: { id: everywhere.id } });
+
     const patch = new NextRequest('http://orbit.test/x', { method: 'PATCH', body: JSON.stringify({ name: 'renamed' }) });
     expect((await editRoom(patch, params(rooms.closed.id))).status).toBe(403);
     expect((await deleteRoom(request('/x', 'DELETE'), params(rooms.closed.id))).status).toBe(403);
@@ -292,6 +303,8 @@ run('room lookups on PostgreSQL', () => {
     expect((await prisma.room.findUniqueOrThrow({ where: { id: rooms.closed.id } })).name).toBe('closed');
 
     await prisma.ban.delete({ where: { id: ban.id } });
+    expect(await waiting()).toBe(1);
+    await prisma.report.deleteMany({ where: { worldId: openWorldId } });
     await prisma.worldMember.update({ where: membership, data: { tags: ['member'] } });
   });
 
