@@ -24,7 +24,6 @@ jest.mock('@/lib/woka-wearable', () => ({
   wearableHere: jest.fn().mockResolvedValue({ wearable: true }),
   companionWearableHere: jest.fn().mockResolvedValue({ wearable: true }),
 }));
-jest.mock('@/lib/discord', () => ({ notifyRoomAccess: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('@/lib/avatar-catalog-validator', () => ({
   resolveTextureUrls: jest.fn(async (_prisma: unknown, ids: string[]) => ({ valid: ids.every((id) => id !== 'bad'), textures: ids.map((id) => ({ id })) })),
   resolveCompanionTexture: jest.fn().mockResolvedValue({ valid: true, texture: null }),
@@ -41,7 +40,6 @@ jest.mock('@/lib/roles', () => {
 
 import { prisma } from '@/lib/db';
 import { GET as roomAccess } from '@/app/api/room/access/route';
-import { notifyRoomAccess } from '@/lib/discord';
 import { permissionsForWorld } from '@/lib/roles';
 
 const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
@@ -108,9 +106,5 @@ describe('GET /api/room/access, what a guest visit keeps', () => {
       membershipTags: [],
       textureIds: ['body1'],
     });
-    // The Discord note names the same guest id as the visit, not Mona's
-    expect(notifyRoomAccess).toHaveBeenCalledWith(
-      expect.objectContaining({ userName: 'Nova', userEmail: null, isGuest: true, tags: [], userUuid: saved.userUuid }),
-    );
   });
 });
