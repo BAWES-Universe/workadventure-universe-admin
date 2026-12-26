@@ -110,12 +110,29 @@ export async function lockPeople(tx: MemoryTx, botId: string, userUuids: string[
   }
 }
 
-/** How long a reported Forget is noted (lib/forget-notes-sweep.ts). A save may only be written while every note that could stop it is still kept. */
+/** A save may only be written while every note that could stop it for having arrived before a report is surely still kept. */
 export const FORGET_DONE_KEPT_MS = 60 * 60 * 1000;
+
+/**
+ * How long a reported Forget is noted (lib/forget-notes-sweep.ts): longer than a bot server can still hold what it was
+ * made from. What a stopping server leaves for the next one waits up to 7 days.
+ */
+export const FORGET_NOTE_KEPT_MS = 8 * 24 * 60 * 60 * 1000;
 
 /** A whole Forget of this person was reported since this save arrived: the bot server has dropped what it was made from. */
 async function reportedSince(tx: MemoryTx, botId: string, userUuid: string, since: number): Promise<boolean> {
   return !!(await tx.botMemoryForgetDone.findFirst({ where: { botId, doneAt: { gte: await onDatabaseClock(tx, since) }, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }));
+}
+
+/**
+ * A reported whole Forget asked for after the bot server first met them in what it sends: that copy is from before the
+ * Forget, held by a server that never heard of it. Its id, or undefined.
+ */
+async function forgottenSinceMet(tx: MemoryTx, botId: string, userUuid: string, memories: unknown): Promise<string | undefined> {
+  const met = (memories as { relationship?: { firstMet?: unknown } } | null | undefined)?.relationship?.firstMet;
+  if (typeof met !== 'number' || !Number.isFinite(new Date(met).getTime())) return undefined;
+  const note = await tx.botMemoryForgetDone.findFirst({ where: { botId, askedAt: { gt: new Date(met) }, OR: [{ userUuid }, { userUuid: null }] }, orderBy: { askedAt: 'desc' }, select: { id: true } });
+  return note?.id;
 }
 
 /**
@@ -179,7 +196,7 @@ async function against(tx: MemoryTx, botId: string, userUuid: string, memories: 
  * the lock was given is read here; whatever comes after waits until the save is written, and then takes it out.
  * `since` is when the save arrived (performance.now()): a whole Forget the bot server has reported since then holds too, as the save was made
  * from what it held before it dropped the person. Nor is one written that has waited so long that the note of such a report
- * may be gone, or one that does not come after what is stored (`onNewer` is then given the stored one's number). 'same':
+ * may be gone, or one made from what was held before a Forget (`onForgotten` is then given its id), or one that does not come after what is stored (`onNewer` is then given the stored one's number). 'same':
  * it is stored already, so there is nothing to write.
  */
 export async function saveMemoryRow<T>(
@@ -190,6 +207,7 @@ export async function saveMemoryRow<T>(
   since?: number,
   onNewer?: (stored: number) => void,
   emotions?: unknown,
+  onForgotten?: (forgetId: string) => void,
 ): Promise<T | null | false | 'same'> {
   return prisma.$transaction(async (tx) => {
     // Under the lock a purge takes, after looking for its marker again: nothing is written for a Brick that was purged while this save ran, and a
@@ -200,6 +218,12 @@ export async function saveMemoryRow<T>(
     const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
     if (waiting) return false;
     // After the look above: a report takes the Forget away and notes it in one go, so one of the two looks sees it
+    // First, so a bot server that never heard of that Forget is told
+    const forgotten = await forgottenSinceMet(tx, botId, userUuid, memories);
+    if (forgotten) {
+      onForgotten?.(forgotten);
+      return false;
+    }
     if (since !== undefined && (await reportedSince(tx, botId, userUuid, since))) return false;
     // Its age is looked at after the notes were read, so none of this save's could have been dropped before that read
     if (since !== undefined && waitedTooLong(since)) return false;

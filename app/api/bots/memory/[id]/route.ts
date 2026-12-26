@@ -236,6 +236,10 @@ export async function POST(
     const written: string[] = [];
     // What became of each numbered save, under the id the bot server sent: `stored` is the newer number it lost to
     const rows: Array<{ userUuid: string; revision: number; committed: boolean; stored?: number }> = [];
+    // People whose copy here is from before a Forget this bot server never heard of: it is told now. One note can be of
+    // everyone, so each person's row has its own id, and the bot server applies each once
+    const unheard = new Map<string, { id: string; userUuid: string }>();
+    const tellOf = (note: string, userUuid: string) => unheard.set(userUuid, { id: `${note}:${userUuid}`.slice(0, 100), userUuid });
     const report = (userUuid: unknown, data: unknown, committed: boolean, stored?: number) => {
       const revision = (data as { revision?: unknown } | null | undefined)?.revision;
       if (typeof revision === 'number') rows.push({ userUuid: String(userUuid), revision, committed, ...(stored !== undefined ? { stored } : {}) });
@@ -363,7 +367,7 @@ export async function POST(
             },
           });
           return row;
-        }, arrived, (stored) => (newer = stored), emotions);
+        }, arrived, (stored) => (newer = stored), emotions, (note) => tellOf(note, userUuid));
         // Purged while this save was running: nothing was written, and nothing more is
         if (saved === null) break;
         if (saved !== false) written.push(userUuid);
@@ -495,7 +499,7 @@ export async function POST(
             },
           });
           return row;
-        }, arrived, (stored) => (newer = stored), body.emotions);
+        }, arrived, (stored) => (newer = stored), body.emotions, (note) => tellOf(note, storedUuid));
         if (savedNow !== null && savedNow !== false) written.push(storedUuid);
         if (savedNow !== null) report(body.userUuid, fullMemoryData, savedNow !== false, newer);
       }
@@ -516,7 +520,10 @@ export async function POST(
     const named = [...sent.map((memory) => String(memory.sentAs)), ...(body.userUuid ? [String(body.userUuid)] : [])];
     const emails = new Map(named.filter((id) => storedPlayerId(id) !== id).map((id) => [storedPlayerId(id), id]));
     const asker = await botServerAsker(botId, matchesSavedIds(request), emails);
-    const forget = forgetNotice(forgetting, asker);
+    const forget = forgetNotice(
+      unheard.size === 0 ? forgetting : { everyone: forgetting.everyone, userUuids: new Set([...forgetting.userUuids, ...unheard.keys()]), rows: [...forgetting.rows, ...unheard.values()] },
+      asker,
+    );
     const forgetItems = await takeItemForgets(botId, asker);
     return NextResponse.json(
       {

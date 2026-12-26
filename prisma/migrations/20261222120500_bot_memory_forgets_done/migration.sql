@@ -1,10 +1,12 @@
--- Whole Forgets the bot server has reported, kept a short while so a save that arrived before the report is not written.
+-- Whole Forgets a bot server has reported, kept a while so a save made from what was held before the Forget is not written:
+-- one that arrived before the report, or one from a second bot server that never heard of it.
 -- A new empty table: nothing else is locked or changed.
 CREATE TABLE "bot_memory_forgets_done" (
     "id" TEXT NOT NULL,
     "bot_id" VARCHAR(255) NOT NULL,
     "user_uuid" VARCHAR(255),
     "done_at" TIMESTAMP(3) NOT NULL,
+    "asked_at" TIMESTAMP(3) NOT NULL,
 
     CONSTRAINT "bot_memory_forgets_done_pkey" PRIMARY KEY ("id")
 );
@@ -20,14 +22,15 @@ BEGIN
   IF EXISTS (SELECT 1 FROM "brick_purges" WHERE "bot_id" = OLD."bot_id") THEN
     RETURN OLD;
   END IF;
-  INSERT INTO "bot_memory_forgets_done" ("id", "bot_id", "user_uuid", "done_at")
+  INSERT INTO "bot_memory_forgets_done" ("id", "bot_id", "user_uuid", "done_at", "asked_at")
   VALUES (
     gen_random_uuid()::text,
     OLD."bot_id",
     CASE WHEN OLD."user_uuid" ~ '^[^@[:space:]]+@[^@[:space:]]+$'
       THEN 'unverified-' || left(encode(sha256(convert_to(OLD."user_uuid", 'UTF8')), 'hex'), 32)
       ELSE OLD."user_uuid" END,
-    clock_timestamp() AT TIME ZONE 'UTC'
+    clock_timestamp() AT TIME ZONE 'UTC',
+    OLD."created_at"
   );
   RETURN OLD;
 END;

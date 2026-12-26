@@ -625,24 +625,52 @@ run('what a bot remembers about a person (real database)', () => {
   it('writes nothing from a save held up so long that the note of a Forget may be gone', async () => {
     const write = jest.fn(async () => 'written');
     const arrived = performance.now() - 61 * 60 * 1000;
-    // The Forget was reported after the save arrived, and its note has had its hour since
+    // The Forget was reported after the save arrived, and its note has had its time since
     const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
     await acknowledgeForgets(melodyId, [forget.id]);
-    await sweepForgetNotes(performance.now() + 61 * 60 * 1000);
+    await sweepForgetNotes(performance.now() + 9 * 24 * 60 * 60 * 1000);
     expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, arrived)).toBe(false);
     expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, performance.now() - 31 * 60 * 1000)).toBe(false);
     expect(write).not.toHaveBeenCalled();
     expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, performance.now() - 29 * 60 * 1000)).toBe('written');
   });
 
-  it('drops the note of a reported Forget after an hour, with no later report', async () => {
+  it('refuses a copy from before a Forget that this bot server never heard of, tells it, and takes what it learns after', async () => {
+    const saved = storedPlayerId(`unheard-${tag}@example.test`);
+    const met = (firstMet: number) => ({ ...memoryOf(), relationship: { firstMet, lastMet: firstMet, totalConversations: 1, totalMessages: 1, importantEvents: [] } });
+    const before = Date.now() - 60_000;
+    // Another bot server heard the Forget and reported it
+    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: saved } });
+    await acknowledgeForgets(melodyId, [forget.id]);
+    const note = await prisma.botMemoryForgetDone.findFirstOrThrow({ where: { botId: melodyId, userUuid: saved } });
+    const send = async (memories: object, how: 'list' | 'immediate') => {
+      const entry = { userUuid: saved, isGuest: false, memories };
+      const body = how === 'list' ? { memories: [entry] } : { saveType: 'immediate', ...entry, emotions: { mood: 1 }, memories: [entry] };
+      const answer = await save(asCurrentBotServer(`/api/bots/memory/${melodyId}`, body), params(melodyId));
+      await settle();
+      return (await answer.json()) as { forget?: { everyone: boolean; userUuids: string[]; rows: { id: string; userUuid: string }[] } };
+    };
+    for (const how of ['list', 'immediate'] as const) {
+      const told = await send(met(before), how);
+      expect(await rows(melodyId, saved)).toBeNull();
+      expect(told.forget).toEqual({ everyone: false, userUuids: [saved], rows: [{ id: `${note.id}:${saved}`, userUuid: saved }] });
+    }
+    // It dropped them and reports the id it was given, which removes nothing; what it learns from here on is kept
+    await acknowledgeForgets(melodyId, [`${note.id}:${saved}`]);
+    expect((await send(met(Date.now() + 1_000), 'list')).forget).toBeUndefined();
+    expect(await rows(melodyId, saved)).not.toBeNull();
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
+    await prisma.botMemoryForgetDone.deleteMany({ where: { botId: melodyId } });
+  });
+
+  it('drops the note of a reported Forget once nothing can still hold what it was about, with no later report', async () => {
     const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
     await acknowledgeForgets(melodyId, [forget.id]);
     const notes = () => prisma.botMemoryForgetDone.count({ where: { botId: melodyId } });
     const now = performance.now();
-    await sweepForgetNotes(now + 59 * 60 * 1000);
+    await sweepForgetNotes(now + (8 * 24 - 1) * 60 * 60 * 1000);
     expect(await notes()).toBe(1);
-    await sweepForgetNotes(now + 61 * 60 * 1000);
+    await sweepForgetNotes(now + (8 * 24 + 1) * 60 * 60 * 1000);
     expect(await notes()).toBe(0);
   });
 
@@ -1173,7 +1201,7 @@ run('what a bot remembers about a person (real database)', () => {
       running = act();
       await settle();
       await tx.botMemoryForget.deleteMany({ where: { id: forget.id } });
-      await tx.botMemoryForgetDone.createMany({ data: [{ botId: forget.botId, userUuid: forget.userUuid, doneAt: new Date() }] });
+      await tx.botMemoryForgetDone.createMany({ data: [{ botId: forget.botId, userUuid: forget.userUuid, doneAt: new Date(), askedAt: new Date() }] });
     }, { timeout: 20_000 });
     return running!;
   }

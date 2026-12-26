@@ -3195,13 +3195,14 @@ model BotMemoryForget {
   @@map("bot_memory_forgets")
 }
 
-// A whole Forget the bot server has reported, kept a short while: a save that arrived before the report was checked without it,
-// and is not written (see saveMemoryRow). No name or address: the saved id, or null for everyone
+// A whole Forget a bot server has reported, kept a while: a save made from what was held before it is not written (see
+// saveMemoryRow). No name or address: the saved id, or null for everyone, and when it was reported and asked for
 model BotMemoryForgetDone {
   id       String   @id @default(uuid())
   botId    String   @map("bot_id") @db.VarChar(255)
   userUuid String?  @map("user_uuid") @db.VarChar(255)
   doneAt   DateTime @map("done_at")
+  askedAt  DateTime @map("asked_at")
 
   @@index([botId, doneAt])
   @@map("bot_memory_forgets_done")
