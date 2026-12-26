@@ -21,7 +21,7 @@ const actionSchema = z.discriminatedUnion('action', [
   /** The owner says it is still there (every 30 s, in every state it holds the job), so nobody else may claim it; `release` lets it go at once on a graceful stop. */
   z.object({ action: z.literal('beat'), epoch: epochSchema }),
   z.object({ action: z.literal('release'), epoch: epochSchema }),
-  z.object({ action: z.literal('progress'), epoch: epochSchema, stepDone: z.number().int().min(0), stepTotal: z.number().int().min(1).nullable().optional(), label: z.string().max(200).nullable().optional() }),
+  z.object({ action: z.literal('progress'), epoch: epochSchema, stepDone: z.number().int().min(0), stepTotal: z.number().int().min(1).nullable().optional(), label: z.string().max(200).nullable().optional(), background: z.boolean().nullable().optional() }),
   // A renewal is fenced by the EPOCH alone: the handler passes only `epoch` to `renewJob`, and a worker that was replaced answers `stale` because its epoch is no longer the job's. `run` is a compatibility field of the
   // earlier runners: it is accepted and not read, and does not fence anything (CodeRabbit on #1025)
   z.object({ action: z.literal('renew'), epoch: epochSchema, /** Compatibility only: accepted, never read. The epoch is what fences a renewal. */ run: z.string().min(1).max(40).regex(/^[0-9A-Za-z._:-]+$/).nullable().optional() }),
@@ -116,7 +116,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // Sent on a graceful stop (SIGTERM, a rolling deploy, the person taking the machine), so a replacement claims the job at once instead of waiting out the hold. Ownership itself is not given up: a late request of this worker is still refused
         return NextResponse.json(await releaseJob(jobId, { epoch: body.epoch }));
       case 'progress': {
-        const done = await reportProgressAs(jobId, { stepDone: body.stepDone, stepTotal: body.stepTotal, label: body.label }, { epoch: body.epoch });
+        const done = await reportProgressAs(jobId, { stepDone: body.stepDone, stepTotal: body.stepTotal, label: body.label, background: body.background }, { epoch: body.epoch });
         return NextResponse.json(done.superseded ? { ...SUPERSEDED, job: done.job } : { job: done.job });
       }
       case 'renew':
