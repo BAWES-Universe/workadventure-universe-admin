@@ -4,18 +4,22 @@
  */
 import { NextRequest } from 'next/server';
 
-jest.mock('@/lib/db', () => ({
-  prisma: {
+jest.mock('@/lib/db', () => {
+  const prisma: Record<string, unknown> = {
     universe: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     world: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     room: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
-    bot: { findMany: jest.fn().mockResolvedValue([]) }, // Hide bot conversations (#435): no bot hides, so a delete is just the delete
+    // A delete locks what goes (lib/bot-privacy.ts): no bot in it here, so it is just the delete
+    $transaction: (run: (tx: unknown) => unknown) => run(prisma),
+    $queryRaw: jest.fn(async () => []),
+    $executeRaw: jest.fn(),
     user: { findUnique: jest.fn() },
     ownershipOffer: { findUnique: jest.fn().mockResolvedValue(null) },
     worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
     favorite: { groupBy: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), findFirst: jest.fn() },
-  },
-}));
+  };
+  return { prisma };
+});
 
 jest.mock('@/lib/ownership-offer-ends', () => ({ clearOffered: jest.fn(async () => undefined) }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));

@@ -3232,6 +3232,7 @@ model BotFile {
   @@index([botId, chatKind, chatRef])
   @@index([botId, personRef])
   @@index([expiresAt])
+  @@index([fileId])
   @@map("bot_files")
 }
 
@@ -3249,6 +3250,29 @@ model BrickRemoval {
 }
 
 model BotFileRemoval {
+  id        String   @id @default(uuid())
+  botId     String   @map("bot_id") @db.VarChar(255)
+  bucket    String   @db.VarChar(255)
+  fileId    String   @map("file_id") @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at")
+  // Who sent the file that asked for this: while a row of theirs still names the upload, it waits (lib/brick-files.ts)
+  heldFor   String   @default("") @map("held_for") @db.VarChar(320)
+  // One file was deleted: it also waits while any row, of anyone, opens the same bucket and id
+  sameCopyHolds  Boolean   @default(false) @map("same_copy_holds")
+  // Not asked for by a person (a room bot was deleted): it waits while any row names it, and while a list of what was
+  // shared nearby does, until listsHoldUntil at most when that is set
+  waitsForLists  Boolean   @default(false) @map("waits_for_lists")
+  listsHoldUntil DateTime? @map("lists_hold_until")
+
+  // The name of the earlier two-column index on purpose (migration 20261226180000)
+  @@unique([bucket, fileId, heldFor], map: "bot_file_removal_queue_bucket_file_id_key")
+  @@index([createdAt])
+  @@map("bot_file_removal_queue")
+}
+
+// The removals the release before the table above listed. That release hands out every row of this table, also while an
+// old and a new server run side by side or after going back, so a row that may have to wait is never added here.
+model BotFileRemovalEarlier {
   id        String   @id @default(uuid())
   botId     String   @map("bot_id") @db.VarChar(255)
   bucket    String   @db.VarChar(255)

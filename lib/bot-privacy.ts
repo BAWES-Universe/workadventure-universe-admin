@@ -1,5 +1,6 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { fileRowsWithCopy, LISTS_HOLD_DAYS } from '@/lib/brick-files';
 
 /**
  * Bot chat telemetry (#435, stored as hide-conversations). A universe can switch its bots' chat telemetry off: Orbit
@@ -93,31 +94,104 @@ export async function hiddenBotIds(): Promise<string[]> {
 }
 
 /**
- * Delete a bot, or a room, world or universe that holds bots, without leaving the hidden transcripts and memory of
- * its hidden bots behind. Transcripts and memory are kept by bot id, not tied to the bot row, so deleting the bot
- * would leave them with nothing to say they were hidden, and the lists across bots would show them. The hidden bots'
- * data goes in the same transaction as the delete. When no bot in it hides, this is just the delete, as before.
+ * Held while bots are deleted with their files: of two that share a stored file and are deleted at the same moment, the
+ * second then sees the first one's rows gone and queues the file. One lock for all of them: a lock per file could run a
+ * large delete out of Postgres's lock table. Taken before any bot's row, so two deletes never wait on each other.
+ */
+export const BOT_FILES_DELETE_LOCK = Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0))`;
+
+/**
+ * The stored files people sent these bots that no other row names, so they can leave the uploader with the bots: sent in a
+ * direct message (the bot server uploads a copy of its own for each), and in no row that stays, whoever's it is: the
+ * release before never removed a room bot's files, so anything that may still be opened is kept. One that somebody's list
+ * of what was shared in a nearby chat names (game #1424) is asked for too, but waits on the removal list while a list names
+ * it, for LISTS_HOLD_DAYS at most: looked at when it is handed out, not now, so an entry that arrives later still holds it
+ * and one that goes later frees it. A stored file is known by the uploader's id, in its own column or at the end of a kept
+ * link to the uploader, as the removal list reads it (pendingFileRemovals). A file sent in a nearby chat was seen by the
+ * others there, so it stays. For room bots only, whose files stayed in storage before: deleting a Brick, or one file sent
+ * to it, asks for what was sent (lib/brick-purge.ts, lib/brick-files.ts).
+ */
+export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
+  const ids = Prisma.join(botIds);
+  return Prisma.sql`FROM ${fileRowsWithCopy()} f
+    WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."file_id" IS NOT NULL
+      AND f."file_id" NOT IN (
+        SELECT k."file_id" FROM ${fileRowsWithCopy()} k
+        WHERE k."file_id" IS NOT NULL AND NOT (k."bot_id" IN (${ids}) AND k."chat_kind" = 'dm'))`;
+}
+
+/** What is deleted: one bot, or a room, world or universe with the bots in it. */
+export type DeletedWithBots = { id: string } | { roomId: string } | { worldId: string } | { universeId: string };
+
+/**
+ * Locks what is being deleted and says which bots go with it. These are the bots the delete really takes: until the
+ * transaction ends none of them can be moved away, and none can be moved in or added.
+ */
+async function lockBotsToDelete(tx: Prisma.TransactionClient, what: DeletedWithBots): Promise<string[]> {
+  const idsOf = (rows: { id: string }[]) => rows.map((row) => row.id);
+  if ('id' in what) return idsOf(await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "bots" WHERE "id" = ${what.id} FOR UPDATE`);
+
+  const rooms =
+    'roomId' in what
+      ? Prisma.sql`SELECT "id" FROM "rooms" WHERE "id" = ${what.roomId}`
+      : 'worldId' in what
+        ? Prisma.sql`SELECT "id" FROM "rooms" WHERE "world_id" = ${what.worldId}`
+        : Prisma.sql`SELECT r."id" FROM "rooms" r JOIN "worlds" w ON w."id" = r."world_id" WHERE w."universe_id" = ${what.universeId}`;
+  const botsInThem = Prisma.sql`SELECT "id" FROM "bots" WHERE "room_id" IN (${rooms}) FOR UPDATE`;
+  // The bots there now come first: a move holds its bot and then asks for the new room, so taking the rooms first would
+  // deadlock with a move from one of these rooms to another
+  await tx.$queryRaw(botsInThem);
+  // Then the rooms and what holds them, from the top, so nothing is moved or added into them
+  if ('universeId' in what) {
+    await tx.$queryRaw`SELECT 1 FROM "universes" WHERE "id" = ${what.universeId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT 1 FROM "worlds" WHERE "universe_id" = ${what.universeId} FOR UPDATE`;
+  } else if ('worldId' in what) {
+    await tx.$queryRaw`SELECT 1 FROM "worlds" WHERE "id" = ${what.worldId} FOR UPDATE`;
+  }
+  await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "rooms" WHERE "id" IN (${rooms}) FOR UPDATE`);
+  // Read again: now also with a bot that was moved in while the locks were being taken
+  return idsOf(await tx.$queryRaw<{ id: string }[]>(botsInThem));
+}
+
+/**
+ * Delete a bot, or a room, world or universe that holds bots, together with what is kept for those bots by their id (#512):
+ * transcripts, memory, Forget marks, metrics and test results. None of it is tied to the bot row, so deleting only the bot
+ * would leave it for good, with nothing to show it or say it was hidden. The database takes a bot's file rows with the bot,
+ * so the files people sent it that nobody else still has (see filesOnlyTheseBotsHold) are first written to the list the bot
+ * server takes out of the uploader from. All of it goes in the same transaction as the delete.
  *
- * `botsWhere` picks the bots that go with it, `remove` is the delete itself.
+ * `what` says what is deleted, `remove` is the delete itself, run in that transaction.
  *
  * Nothing in Orbit deletes an account today. When something does, it goes through here too: the database takes the
- * account's universes (with their room bots) and its Bricks (game #1992, `{ ownerId }`) with it, and their hidden chats
+ * account's universes (with their room bots) and its Bricks (game #1992, `{ ownerId }`) with it, and their chats
  * and memory would stay behind as above.
  * It must also call forgetReportWordsOf (lib/brick-reports.ts) with the account's User.uuid (the game's id for the person, never User.id):
  * the words that person sent with notes to the Universe team.
  */
-export async function deleteWithHiddenBotData<T>(botsWhere: Prisma.BotWhereInput, remove: () => Prisma.PrismaPromise<T>): Promise<T> {
-  const hidden = await prisma.bot.findMany({ where: { AND: [botsWhere, HIDING_BOTS] }, select: { id: true } });
-  if (hidden.length === 0) return remove();
-  const botIdIn = { botId: { in: hidden.map((bot) => bot.id) } };
-  const results = await prisma.$transaction([
-    prisma.botsConversation.deleteMany({ where: botIdIn }),
-    prisma.botsMemory.deleteMany({ where: botIdIn }),
-    prisma.botMemoryForget.deleteMany({ where: botIdIn }),
-    prisma.botMemoryItemForget.deleteMany({ where: botIdIn }),
-    remove(),
-  ]);
-  return results[results.length - 1] as T;
+export async function deleteWithBotData<T>(what: DeletedWithBots, remove: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(BOT_FILES_DELETE_LOCK);
+      // The bots' rows are locked: this also waits for any save that holds one (botStands), so what that save wrote is there to delete
+      const ids = await lockBotsToDelete(tx, what);
+      if (ids.length === 0) return remove(tx);
+      await tx.$executeRaw`INSERT INTO "bot_file_removal_queue" ("id", "bot_id", "bucket", "file_id", "held_for", "waits_for_lists", "lists_hold_until")
+        SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id", f."sender", true, (now() AT TIME ZONE 'utc') + ${LISTS_HOLD_DAYS} * interval '1 day' ${filesOnlyTheseBotsHold(ids)}
+        ORDER BY f."bucket", f."file_id"
+        ON CONFLICT DO NOTHING`;
+      const removed = await remove(tx);
+      const botIdIn = { botId: { in: ids } };
+      await tx.botsConversation.deleteMany({ where: botIdIn });
+      await tx.botsMemory.deleteMany({ where: botIdIn });
+      await tx.botMemoryForget.deleteMany({ where: botIdIn });
+      await tx.botMemoryItemForget.deleteMany({ where: botIdIn });
+      await tx.botsMetric.deleteMany({ where: botIdIn });
+      await tx.botsTestResult.deleteMany({ where: botIdIn });
+      return removed;
+    },
+    // A large universe has many rows to go, and a save that holds a bot's row is waited for
+    { timeout: 120_000, maxWait: 10_000 },
+  );
 }
 
 /** What a hidden bot may still tell a human: how many people it remembers and when that last changed. No text, no names. */
@@ -199,12 +273,20 @@ export async function dropForgottenFrom(botId: string, written: string[]): Promi
   return drop.length;
 }
 
+/** The most whole-person Forgets one notice carries, and so the most the bot server acknowledges in one report. */
+export const FORGET_BATCH = 500;
+
 /**
  * What the bot server is told to forget, or nothing when nobody was. Each row comes with its id: the same Forget is
  * repeated until the bot server reports it dropped (see acknowledgeForgets), so the bot server applies a row once by
- * its id, and a second Forget of the same person is a new row it still applies (`userUuid` null is everyone).
+ * its id, and a second Forget of the same person is a new row it still applies (`userUuid` null is everyone). At most
+ * FORGET_BATCH go at once (a clean-up can leave more, #511); the rest follow once these are reported. Saves skip all of
+ * them meanwhile.
  */
 export function forgetNotice(forgetting: Forgetting): { everyone: boolean; userUuids: string[]; rows: Forgetting['rows'] } | undefined {
   if (!forgetting.everyone && forgetting.userUuids.size === 0) return undefined;
-  return { everyone: forgetting.everyone, userUuids: [...forgetting.userUuids], rows: forgetting.rows };
+  if (forgetting.rows.length <= FORGET_BATCH) return { everyone: forgetting.everyone, userUuids: [...forgetting.userUuids], rows: forgetting.rows };
+  // Everyone first: it covers the rest
+  const rows = [...forgetting.rows.filter((row) => row.userUuid === null), ...forgetting.rows.filter((row) => row.userUuid !== null)].slice(0, FORGET_BATCH);
+  return { everyone: forgetting.everyone, userUuids: [...new Set(rows.flatMap((row) => (row.userUuid === null ? [] : [row.userUuid])))], rows };
 }

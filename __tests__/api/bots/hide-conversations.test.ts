@@ -19,7 +19,7 @@ import { PATCH as patchUniverse } from '@/app/api/admin/universes/[id]/route';
 import { getSessionUser } from '@/lib/auth-session';
 import { canManageThisBot } from '@/lib/bot-permissions';
 import { prisma } from '@/lib/db';
-import { deleteWithHiddenBotData, resolveBotPrivacy } from '@/lib/bot-privacy';
+import { deleteWithBotData, resolveBotPrivacy } from '@/lib/bot-privacy';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -29,6 +29,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(),
     $executeRaw: jest.fn(),
+    $queryRaw: jest.fn(),
     bot: { findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn() },
     universe: { findUnique: jest.fn(), update: jest.fn() },
     user: { findUnique: jest.fn() },
@@ -38,6 +39,8 @@ jest.mock('@/lib/db', () => ({
     botMemoryForget: { findMany: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botFile: { deleteMany: jest.fn() },
+    botsMetric: { deleteMany: jest.fn() },
+    botsTestResult: { deleteMany: jest.fn() },
     brickPurge: { count: jest.fn() },
   },
 }));
@@ -76,6 +79,8 @@ beforeEach(() => {
   db.$transaction.mockReset().mockImplementation(async (steps: Promise<unknown>[] | ((tx: unknown) => Promise<unknown>)) =>
     typeof steps === 'function' ? steps(prisma) : Promise.all(steps),
   );
+  // The bot's row is there for a save to hold (botStands)
+  (db.$queryRaw as unknown as jest.Mock).mockReset().mockResolvedValue([{}]);
   session.mockReset().mockResolvedValue({ id: 'u-sara', email: 'sara@example.com', isSuperAdmin: false });
   manages.mockReset().mockResolvedValue(true);
   botIs(null);
@@ -632,47 +637,39 @@ describe('the bot server really forgets (it saves a person again whenever they t
   });
 });
 
+// Which bots go, and that none slips in or out meanwhile, is checked against a real database (bot-data-delete-db.test)
 describe('deleting a bot, room, world or universe', () => {
   const remove = jest.fn();
+  const botsLocked = (...ids: string[]) => (db.$queryRaw as unknown as jest.Mock).mockResolvedValue(ids.map((id) => ({ id })));
 
-  beforeEach(() => remove.mockReset().mockReturnValue('removed'));
+  beforeEach(() => remove.mockReset().mockResolvedValue('removed'));
 
-  it('is just the delete, with nothing else touched, when no bot in it hides its conversations (how it was)', async () => {
-    db.bot.findMany.mockResolvedValue([]);
-    expect(await deleteWithHiddenBotData({ roomId: 'r1' }, remove as never)).toBe('removed');
+  it('is just the delete, with nothing else touched, when there is no bot in it', async () => {
+    botsLocked();
+    expect(await deleteWithBotData({ roomId: 'r1' }, remove)).toBe('removed');
     expect(remove).toHaveBeenCalledTimes(1);
-    expect(db.$transaction).not.toHaveBeenCalled();
     expect(db.botsConversation.deleteMany).not.toHaveBeenCalled();
     expect(db.botsMemory.deleteMany).not.toHaveBeenCalled();
   });
 
-  it('only looks at the bots that go with it, and only at those that hide', async () => {
-    db.bot.findMany.mockResolvedValue([]);
-    await deleteWithHiddenBotData({ roomId: 'r1' }, remove as never);
-    expect(db.bot.findMany).toHaveBeenCalledWith({
-      where: { AND: [{ roomId: 'r1' }, { OR: [{ hideConversations: true }, { roomId: null }, { room: { world: { universe: { hideBotConversations: true } } } }] }] },
-      select: { id: true },
-    });
-  });
-
-  it('removes the hidden bots\' transcripts, memory and forget rows in the same transaction as the delete', async () => {
-    db.bot.findMany.mockResolvedValue([{ id: 'bot-1' }, { id: 'bot-2' }]);
-    db.$transaction.mockImplementation(async (steps: unknown[]) => steps.map((_, index) => (index === steps.length - 1 ? 'removed' : { count: 1 })));
-    expect(await deleteWithHiddenBotData({ room: { worldId: 'w1' } }, remove as never)).toBe('removed');
+  it('removes what is kept by their ids in the same transaction as the delete', async () => {
+    botsLocked('bot-1', 'bot-2');
+    expect(await deleteWithBotData({ worldId: 'w1' }, remove)).toBe('removed');
     const where = { where: { botId: { in: ['bot-1', 'bot-2'] } } };
     expect(db.botsConversation.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botMemoryForget.deleteMany).toHaveBeenCalledWith(where);
     expect(db.botMemoryItemForget.deleteMany).toHaveBeenCalledWith(where);
-    expect(db.$transaction.mock.calls[0][0]).toHaveLength(5);
+    expect(db.botsMetric.deleteMany).toHaveBeenCalledWith(where);
+    expect(db.botsTestResult.deleteMany).toHaveBeenCalledWith(where);
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
   });
 
-  it('does not take the data of a bot that does not hide, and takes nothing if the delete cannot happen', async () => {
-    db.bot.findMany.mockResolvedValue([{ id: 'bot-1' }]);
-    db.$transaction.mockRejectedValue(new Error('constraint'));
-    await expect(deleteWithHiddenBotData({ id: 'bot-1' }, remove as never)).rejects.toThrow('constraint');
-    // the data is deleted inside the transaction, so a rolled back delete rolls it back too
-    expect(db.$transaction).toHaveBeenCalledTimes(1);
+  it('takes nothing if the delete cannot happen', async () => {
+    botsLocked('bot-1');
+    remove.mockRejectedValue(new Error('constraint'));
+    await expect(deleteWithBotData({ id: 'bot-1' }, remove)).rejects.toThrow('constraint');
+    expect(db.botsMemory.deleteMany).not.toHaveBeenCalled();
   });
 });
 
