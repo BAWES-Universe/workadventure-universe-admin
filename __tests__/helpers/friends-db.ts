@@ -55,6 +55,7 @@ function matchValue(actual: unknown, expected: unknown): boolean {
     if ('in' in e) return (e.in as unknown[]).includes(actual);
     if ('not' in e) return actual !== e.not;
     if ('gte' in e) return (actual as Date) >= (e.gte as Date);
+    if ('lt' in e) return (actual as Date) < (e.lt as Date);
   }
   return actual === expected;
 }
@@ -195,9 +196,9 @@ export const fakePrisma = {
   playerBlock: {
     findFirst: jest.fn(async ({ where }: { where: Where }) => db.playerBlocks.find((b) => matches(b, where)) ?? null),
     findMany: jest.fn(async ({ where }: { where: Where }) => db.playerBlocks.filter((b) => matches(b, where))),
-    upsert: jest.fn(async ({ where, create }: { where: { blockerId_blockedId_kind: Where }; create: Omit<BlockRow, 'createdAt'> }) => {
+    upsert: jest.fn(async ({ where, create, update }: { where: { blockerId_blockedId_kind: Where }; create: Omit<BlockRow, 'createdAt'>; update?: Partial<BlockRow> }) => {
       const found = db.playerBlocks.find((b) => matches(b, where.blockerId_blockedId_kind));
-      if (found) return found;
+      if (found) return Object.assign(found, update);
       const row = { createdAt: new Date(), ...create };
       db.playerBlocks.push(row);
       return row;

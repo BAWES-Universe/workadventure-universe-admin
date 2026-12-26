@@ -288,7 +288,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   });
   const [held, blocks] = await Promise.all([
     prisma.heldFriendRequest.findMany({ where: { fromId: me.id }, select: { toId: true, createdAt: true } }),
-    prisma.playerBlock.findMany({ where: { blockerId: me.id }, select: { blockedId: true, kind: true } }),
+    prisma.playerBlock.findMany({ where: { blockerId: me.id, kind: { in: BLOCKING } }, select: { blockedId: true, kind: true } }),
   ]);
   const otherIds = [...new Set([...rows.map((row) => otherId(me.id, row)), ...held.map((one) => one.toId), ...blocks.map((one) => one.blockedId)])];
   const users = otherIds.length === 0 ? [] : await prisma.user.findMany({
@@ -418,8 +418,8 @@ export async function placeNames(playUris: string[]): Promise<Record<string, Pla
   return result;
 }
 
-/** Applies `action` from `me` towards `target` and returns how the pair looks afterwards. */
-export async function applyFriendAction(me: Account, target: Account, action: FriendAction): Promise<Relationship> {
+/** Applies `action` from `me` towards `target` and returns how the pair looks afterwards. `chosenAt`: see chooseEveryday. */
+export async function applyFriendAction(me: Account, target: Account, action: FriendAction, chosenAt?: Date): Promise<Relationship> {
   if (me.id === target.id) throw new FriendsError('cannot_friend_yourself', 400);
   // Sent only once the change is kept
   const notices: (() => void)[] = [];
@@ -429,7 +429,7 @@ export async function applyFriendAction(me: Account, target: Account, action: Fr
       notices.length = 0;
       const { user1Id, user2Id } = orderedPair(me.id, target.id);
       await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`friends:${user1Id}:${user2Id}`}, 0))`;
-      return runAction(db, me, target, action, notices);
+      return runAction(db, me, target, action, notices, chosenAt);
     });
   let result: Relationship;
   try {
@@ -463,7 +463,33 @@ async function hold(db: Db, fromId: string, toId: string): Promise<void> {
 }
 
 /** `requests`: the everyday Block. `person`: a People list Block of someone who blocked you first (the pair's row is theirs). */
-type BlockKind = 'requests' | 'person';
+/** 'requests_lifted' is no Block: it keeps when the everyday one was lifted, so an older Block that arrives late does not put it back. */
+type BlockKind = 'requests' | 'person' | 'requests_lifted';
+
+/** The kinds that are a Block. */
+const BLOCKING: BlockKind[] = ['requests', 'person'];
+
+/** A device sends a choice it could not get through for no longer than this, so a lift is noted no longer. */
+const LIFT_NOTED_MS = 31 * 24 * 60 * 60 * 1000;
+
+/**
+ * The everyday Block or its lifting, in the order the choices were made. A choice Orbit hears late (another tab or device
+ * had not got through) is refused when the other one was made after it. `chosenAt` is when it was made, the epoch when
+ * that is not known; without it the choice is being made now.
+ */
+async function chooseEveryday(db: Db, me: Account, target: Account, block: boolean, chosenAt: Date | undefined): Promise<void> {
+  const pair = { blockerId: me.id, blockedId: target.id };
+  const [kind, other]: BlockKind[] = block ? ['requests', 'requests_lifted'] : ['requests_lifted', 'requests'];
+  const at = chosenAt ?? new Date();
+  const rows = await db.playerBlock.findMany({ where: { ...pair, kind: { in: [kind, other] } }, select: { kind: true, createdAt: true } });
+  const opposite = rows.find((row) => row.kind === other);
+  if (chosenAt && opposite && opposite.createdAt > chosenAt) throw new FriendsError('superseded', 409);
+  const same = rows.find((row) => row.kind === kind);
+  const createdAt = same && same.createdAt > at ? same.createdAt : at;
+  await db.playerBlock.upsert({ where: { blockerId_blockedId_kind: { ...pair, kind } }, create: { ...pair, kind, createdAt }, update: { createdAt } });
+  if (opposite) await db.playerBlock.deleteMany({ where: { ...pair, kind: other } });
+  await db.playerBlock.deleteMany({ where: { blockerId: me.id, kind: 'requests_lifted', createdAt: { lt: new Date(Date.now() - LIFT_NOTED_MS) } } });
+}
 
 async function keepBlock(db: Db, me: Account, target: Account, kind: BlockKind): Promise<void> {
   const key = { blockerId: me.id, blockedId: target.id, kind };
@@ -471,10 +497,10 @@ async function keepBlock(db: Db, me: Account, target: Account, kind: BlockKind):
 }
 
 async function hasBlock(blockerId: string, blockedId: string, kind?: BlockKind, db: Db = prisma): Promise<boolean> {
-  return !!(await db.playerBlock.findFirst({ where: { blockerId, blockedId, ...(kind ? { kind } : {}) }, select: { kind: true } }));
+  return !!(await db.playerBlock.findFirst({ where: { blockerId, blockedId, kind: kind ?? { in: BLOCKING } }, select: { kind: true } }));
 }
 
-async function runAction(db: Db, me: Account, target: Account, action: FriendAction, notices: (() => void)[]): Promise<Relationship> {
+async function runAction(db: Db, me: Account, target: Account, action: FriendAction, notices: (() => void)[], chosenAt?: Date): Promise<Relationship> {
   const pair = orderedPair(me.id, target.id);
   const row = await findPair(me.id, target.id, db);
   const current = (await hasBlock(me.id, target.id, 'person', db)) ? 'blocked_by_me' : relationshipFor(me.id, row);
@@ -570,14 +596,14 @@ async function runAction(db: Db, me: Account, target: Account, action: FriendAct
       await db.friendship.deleteMany({ where: { ...pair, status: 'blocked', requestedById: me.id } });
       return 'none';
     case 'block_requests':
-      await keepBlock(db, me, target, 'requests');
+      await chooseEveryday(db, me, target, true, chosenAt);
       // Waiting requests end: theirs stays on their screen only, yours is taken back
       await hold(db, target.id, me.id);
       await db.friendship.deleteMany({ where: { ...pair, status: { in: OPEN_REQUEST } } });
       await db.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
       return current === 'friends' || current === 'blocked_by_me' ? current : 'none';
     case 'unblock_requests':
-      await db.playerBlock.deleteMany({ where: { blockerId: me.id, blockedId: target.id, kind: 'requests' } });
+      await chooseEveryday(db, me, target, false, chosenAt);
       return current;
   }
 }

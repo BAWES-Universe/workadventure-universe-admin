@@ -60,6 +60,22 @@ run('friend changes at the same moment', () => {
     }
   }, 60_000);
 
+  it('the everyday Block chosen last is the one that stands, in whatever order the two arrive', async () => {
+    for (let round = 0; round < 20; round++) {
+      const [a, b] = [await person(), await person()];
+      const older = new Date(Date.now() - 120_000);
+      const newer = new Date(Date.now() - 60_000);
+      const [block, unblock] = round % 4 < 2 ? [newer, older] : [older, newer];
+      await together(
+        round,
+        () => applyFriendAction(a, b, 'block_requests', block).catch((error) => error.code),
+        () => applyFriendAction(a, b, 'unblock_requests', unblock).catch((error) => error.code),
+      );
+      const rows = await prisma.playerBlock.findMany({ where: { blockerId: a.id, blockedId: b.id }, select: { kind: true, createdAt: true } });
+      expect(rows).toEqual([block > unblock ? { kind: 'requests', createdAt: block } : { kind: 'requests_lifted', createdAt: unblock }]);
+    }
+  }, 60_000);
+
   it('a request sent while its receiver blocks never reaches them', async () => {
     for (let round = 0; round < 20; round++) {
       const [a, b] = [await person(), await person()];

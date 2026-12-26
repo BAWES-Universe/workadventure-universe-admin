@@ -286,6 +286,69 @@ describe('/api/friends', () => {
       expect(await byChat('request')).toBe(404);
     });
 
+    describe('choices that arrive out of order', () => {
+      const HOUR = 60 * 60 * 1000;
+      const choose = (targetUuid: string, kind: string, chosenAt?: number) =>
+        send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid, action: kind, chosenAt }).then(async (res) => ({ status: res.status, body: await res.json() }));
+      const blocked = async () => (await friendsOf('a')).requestBlocked;
+      const refused = { status: 409, body: { error: 'superseded' } };
+      let now: number;
+
+      beforeEach(() => {
+        now = Date.now();
+        db.users.find((user) => user.uuid === 'uuid-b')!.matrixChatId = '@omar:chat';
+      });
+
+      it.each([
+        ['@omar:chat', 'uuid-b'],
+        ['uuid-b', '@omar:chat'],
+      ])('keeps a Block against an older unblock that did not get through, made as %s before a Block as %s', async (first, second) => {
+        await choose(first, 'block_requests', now - 3 * HOUR);
+        expect((await choose(second, 'block_requests', now - HOUR)).status).toBe(200);
+        expect(await choose(first, 'unblock_requests', now - 2 * HOUR)).toEqual(refused);
+        expect(await blocked()).toEqual(['uuid-b']);
+      });
+
+      it.each([
+        ['@omar:chat', 'uuid-b'],
+        ['uuid-b', '@omar:chat'],
+      ])('keeps a lift against an older Block that did not get through, made as %s before a lift as %s', async (first, second) => {
+        expect((await choose(second, 'unblock_requests', now - HOUR)).status).toBe(200);
+        expect(await choose(first, 'block_requests', now - 2 * HOUR)).toEqual(refused);
+        expect(await blocked()).toEqual([]);
+      });
+
+      it('notes a lift without it counting as a Block', async () => {
+        await choose('uuid-b', 'block_requests', now - 2 * HOUR);
+        await choose('uuid-b', 'unblock_requests', now - HOUR);
+        expect(await blocked()).toEqual([]);
+        await action('b', 'a', 'request');
+        expect((await friendsOf('a')).incoming).toEqual([expect.objectContaining({ uuid: 'uuid-b' })]);
+      });
+
+      it('takes a Block whose time is not known only where no lift is noted', async () => {
+        await choose('@omar:chat', 'block_requests', 0);
+        expect(await blocked()).toEqual(['uuid-b']);
+        await choose('uuid-b', 'unblock_requests', now - HOUR);
+        expect(await choose('@omar:chat', 'block_requests', 0)).toEqual(refused);
+        expect(await blocked()).toEqual([]);
+        // Chosen now, or by a game that says no time, it is a new choice
+        expect((await choose('@omar:chat', 'block_requests')).status).toBe(200);
+        expect(await blocked()).toEqual(['uuid-b']);
+      });
+
+      it('takes a time ahead of its clock as now', async () => {
+        await choose('uuid-b', 'block_requests', now + 24 * HOUR);
+        expect((await choose('uuid-b', 'unblock_requests', Date.now() + 1000)).status).toBe(200);
+      });
+
+      it('drops a note of a lift once no device sends a choice that old', async () => {
+        db.playerBlocks.push({ blockerId: 'a', blockedId: 'c', kind: 'requests_lifted', createdAt: new Date(now - 40 * 24 * HOUR) });
+        await choose('uuid-b', 'block_requests', now);
+        expect(db.playerBlocks.map((one) => one.blockedId)).toEqual(['b']);
+      });
+    });
+
     it('lifting a People list Block leaves the everyday Block', async () => {
       await action('a', 'b', 'block_requests');
       await action('a', 'b', 'block');
