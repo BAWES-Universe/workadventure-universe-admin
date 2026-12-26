@@ -2,7 +2,7 @@
 --
 -- The foreign keys and the role update take short locks on users, universes and roles. The statements give up on a lock
 -- after 5 seconds instead of queueing behind another transaction; the file is one transaction, so a timeout undoes
--- everything: `prisma migrate resolve --rolled-back 20261224090000_universe_emojis` and deploy again.
+-- everything: `prisma migrate resolve --rolled-back 20261226170000_universe_emojis` and deploy again.
 SET lock_timeout = '5s';
 
 CREATE TABLE "universe_emojis" (

@@ -9,14 +9,30 @@ import { personSchema } from '@/lib/artifact-http';
 import { MAX_EMOJI_UPLOAD_BYTES } from '@/lib/emoji';
 import { EmojiError } from '@/lib/emoji-service';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { prisma } from '@/lib/db';
+import { parsePlayUri } from '@/lib/utils';
 
-export const gameAsksSchema = z.object({ universeId: z.string().trim().min(1).max(255), person: personSchema }).strict();
+export const gameAsksSchema = z.object({ roomUrl: z.string().trim().min(1).max(2000), person: personSchema }).strict();
 export const gameAddsSchema = gameAsksSchema.extend({ name: z.string().max(200) });
 
 export function fromGame(request: NextRequest): boolean {
   const token = request.headers.get('authorization')?.replace(/^Bearer\s+/i, '').trim();
   const expected = process.env.ADMIN_API_TOKEN;
   return !!token && !!expected && token === expected;
+}
+
+/** The universe of the room the game's server says the person is in: the game knows rooms by their address. */
+export async function universeOfRoom(roomUrl: string): Promise<{ id: string; name: string }> {
+  const notFound = new EmojiError('not_found', 404, 'Not found.');
+  let slug: string;
+  try {
+    slug = parsePlayUri(roomUrl).universe;
+  } catch {
+    throw notFound;
+  }
+  const universe = await prisma.universe.findUnique({ where: { slug }, select: { id: true, name: true } });
+  if (!universe) throw notFound;
+  return universe;
 }
 
 /** The account the game named: signed in and not a guest, else null (who may still see and use emojis). */

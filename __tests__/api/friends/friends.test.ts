@@ -9,10 +9,13 @@ import { MAX_OPEN_REQUESTS } from '@/lib/friends';
 import { addUser, db } from '../../helpers/friends-db';
 import { notifyFriendAccepted, notifyFriendRequest } from '@/lib/push-messages';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
+import { visibleStamps } from '@/lib/passport';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/friends-db').fakePrisma }));
 jest.mock('@/lib/push-messages', () => ({ notifyFriendRequest: jest.fn(), notifyFriendAccepted: jest.fn() }));
 jest.mock('@/lib/woka-avatar', () => ({ wokaTexturesForMany: jest.fn() }));
+// Who may see a passport is its own rule, tested with it; here it says what this viewer is shown.
+jest.mock('@/lib/passport', () => ({ visibleStamps: jest.fn(async () => []) }));
 
 const BASE = 'http://localhost:3333/api/friends';
 const TOKEN = 'test-admin-token';
@@ -39,6 +42,11 @@ async function friendsOf(id: string) {
   const res = await get(list, '', { userUuid: `uuid-${id}` });
   expect(res.status).toBe(200);
   return res.json();
+}
+
+/** The next look at a passport shows this one world. */
+function showsStamp(worldId: string, world: string) {
+  jest.mocked(visibleStamps).mockResolvedValueOnce([{ worldId, world, universe: { id: 'u', name: 'Bawes' }, visits: 1, since: '' }]);
 }
 
 /** Both are members of the same world, which is what the "Shared worlds" request setting needs. */
@@ -85,6 +93,7 @@ describe('/api/friends', () => {
     expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'request_sent' });
     expect(db.friendships).toHaveLength(1);
 
+    showsStamp('w1', 'Main Hall');
     const bilal = await friendsOf('b');
     expect(bilal.incoming).toEqual([expect.objectContaining({ uuid: 'uuid-a', name: 'Alice', sharedWorld: 'Main Hall' })]);
     expect((await friendsOf('a')).outgoing).toEqual([expect.objectContaining({ uuid: 'uuid-b' })]);
@@ -189,10 +198,9 @@ describe('/api/friends', () => {
     expect((await action('a', 'b', 'block')).body).toEqual({ relationship: 'blocked_by_me' });
     expect(db.friendships).toEqual([expect.objectContaining({ status: 'blocked', requestedById: 'a', acceptedAt: null })]);
 
-    expect(await action('b', 'a', 'request')).toEqual({ status: 403, body: { error: 'blocked' } });
     expect(await action('a', 'b', 'request')).toEqual({ status: 403, body: { error: 'blocked' } });
-    expect((await action('b', 'a', 'unblock')).body).toEqual({ relationship: 'blocked_by_them' });
-    expect((await action('b', 'a', 'block')).body).toEqual({ relationship: 'blocked_by_them' });
+    // The blocked side is never told
+    expect((await action('b', 'a', 'unblock')).body).toEqual({ relationship: 'none' });
     expect(db.friendships[0].requestedById).toBe('a');
 
     expect((await friendsOf('a')).blocked).toEqual([{ uuid: 'uuid-b', name: 'Bilal' }]);
@@ -201,6 +209,146 @@ describe('/api/friends', () => {
 
     expect((await action('a', 'b', 'unblock')).body).toEqual({ relationship: 'none' });
     expect(db.friendships).toHaveLength(0);
+  });
+
+  describe('a request to someone who blocked you', () => {
+    for (const kind of ['block', 'block_requests']) {
+      it(`looks sent, and they get nothing (${kind})`, async () => {
+        await action('a', 'b', kind);
+        expect((await action('b', 'a', 'request')).body).toEqual({ relationship: 'request_sent' });
+        expect((await friendsOf('b')).outgoing).toEqual([expect.objectContaining({ uuid: 'uuid-a', name: 'Alice' })]);
+        const theirs = await friendsOf('a');
+        expect(theirs.incoming).toEqual([]);
+        expect(theirs.outgoing).toEqual([]);
+        expect(notifyFriendRequest).not.toHaveBeenCalled();
+        // Asking again, and cancelling, work as for any waiting request
+        expect((await action('b', 'a', 'request')).body).toEqual({ relationship: 'request_sent' });
+        expect((await action('b', 'a', 'cancel')).body).toEqual({ relationship: 'none' });
+        expect((await friendsOf('b')).outgoing).toEqual([]);
+      });
+
+      it(`keeps a request that was already waiting on its sender's screen only (${kind})`, async () => {
+        await action('b', 'a', 'request');
+        await action('a', 'b', kind);
+        expect((await friendsOf('a')).incoming).toEqual([]);
+        expect((await friendsOf('b')).outgoing).toEqual([expect.objectContaining({ uuid: 'uuid-a' })]);
+        expect((await action('a', 'b', 'accept')).status).toBe(409);
+      });
+    }
+
+    it('meets the same rules as anyone, so no answer gives the block away', async () => {
+      await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-a', settings: { friendRequestsFrom: 'nobody' } });
+      await action('a', 'b', 'block_requests');
+      expect(await action('b', 'a', 'request')).toEqual({ status: 403, body: { error: 'not_accepting_requests' } });
+      expect(db.held).toEqual([]);
+    });
+
+    it('counts towards the waiting requests one person can have', async () => {
+      for (let i = 0; i < MAX_OPEN_REQUESTS; i++) db.held.push({ fromId: 'b', toId: `z${i}`, createdAt: new Date() });
+      expect(await action('b', 'a', 'request')).toEqual({ status: 429, body: { error: 'too_many_open_requests' } });
+    });
+
+    it('stays unsent after an unblock, and asking them yourself then makes you friends', async () => {
+      await action('a', 'b', 'block_requests');
+      await action('b', 'a', 'request');
+      await action('a', 'b', 'unblock_requests');
+      expect((await friendsOf('a')).incoming).toEqual([]);
+      expect((await friendsOf('b')).outgoing).toHaveLength(1);
+      expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'friends' });
+      expect(db.held).toEqual([]);
+      expect((await friendsOf('b')).outgoing).toEqual([]);
+    });
+
+    it('makes friends when both had asked while blocked, once both lifted their blocks', async () => {
+      await action('a', 'b', 'block_requests');
+      await action('b', 'a', 'block_requests');
+      await action('a', 'b', 'request');
+      await action('b', 'a', 'request');
+      await action('a', 'b', 'unblock_requests');
+      await action('b', 'a', 'unblock_requests');
+      expect(db.held).toHaveLength(2);
+      expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'friends' });
+      expect(db.held).toEqual([]);
+    });
+
+    it('an everyday block leaves a friendship as it is, and is listed for whoever made it', async () => {
+      await action('a', 'b', 'request');
+      await action('b', 'a', 'accept');
+      expect((await action('a', 'b', 'block_requests')).body).toEqual({ relationship: 'friends' });
+      expect((await friendsOf('a')).requestBlocked).toEqual(['uuid-b']);
+      expect((await friendsOf('b')).requestBlocked).toEqual([]);
+      expect((await friendsOf('b')).friends).toHaveLength(1);
+    });
+
+    it('takes the everyday Block, and its undo, by chat address, for someone who is away', async () => {
+      const omar = db.users.find((user) => user.uuid === 'uuid-b')!;
+      omar.matrixChatId = '@omar:chat';
+      const byChat = (kind: string) =>
+        send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@omar:chat', action: kind }).then((res) => res.status);
+      expect(await byChat('block_requests')).toBe(200);
+      expect((await friendsOf('a')).requestBlocked).toEqual(['uuid-b']);
+      expect(await byChat('unblock_requests')).toBe(200);
+      expect((await friendsOf('a')).requestBlocked).toEqual([]);
+      // Only for those two
+      expect(await byChat('request')).toBe(404);
+    });
+
+    it('lifting a People list Block leaves the everyday Block', async () => {
+      await action('a', 'b', 'block_requests');
+      await action('a', 'b', 'block');
+      await action('a', 'b', 'unblock');
+      expect((await friendsOf('a')).requestBlocked).toEqual(['uuid-b']);
+      expect((await action('b', 'a', 'request')).body).toEqual({ relationship: 'request_sent' });
+      expect((await friendsOf('a')).incoming).toEqual([]);
+    });
+
+    it('stops everyone holding a chat address that two accounts hold', async () => {
+      db.users.find((user) => user.uuid === 'uuid-b')!.matrixChatId = '@twice:chat';
+      addUser('t', 'Twin', { matrixChatId: '@twice:chat' });
+      const byChat = (kind: string) => send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@twice:chat', action: kind });
+      expect((await byChat('block_requests')).status).toBe(200);
+      expect((await friendsOf('a')).requestBlocked).toEqual(expect.arrayContaining(['uuid-b', 'uuid-t']));
+      expect((await byChat('unblock_requests')).status).toBe(200);
+      expect((await friendsOf('a')).requestBlocked).toEqual([]);
+    });
+
+    it('tells the game a held request is sent, and still tells it of a block', async () => {
+      const standing = () => get(relationship, '/relationship', { userUuid: 'uuid-b', targetUuid: 'uuid-a' }).then((res) => res.json());
+      await action('a', 'b', 'block_requests');
+      await action('b', 'a', 'request');
+      expect((await standing()).relationship).toBe('request_sent');
+      await action('a', 'b', 'block');
+      expect((await standing()).relationship).toBe('blocked_by_them');
+    });
+
+    it('keeps your own Block as yours when they block back', async () => {
+      await action('a', 'b', 'block');
+      await action('b', 'a', 'block');
+      for (const from of ['a', 'b']) {
+        const to = from === 'a' ? 'b' : 'a';
+        const res = await get(relationship, '/relationship', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}` });
+        expect((await res.json()).relationship).toBe('blocked_by_me');
+      }
+    });
+
+    it('does not list a request an older Orbit let through an everyday Block', async () => {
+      await action('b', 'a', 'request');
+      db.playerBlocks.push({ blockerId: 'a', blockedId: 'b', kind: 'requests', createdAt: new Date() });
+      expect((await friendsOf('a')).incoming).toEqual([]);
+    });
+
+    it('can block back without learning they blocked first', async () => {
+      await action('a', 'b', 'block');
+      expect((await action('b', 'a', 'block')).body).toEqual({ relationship: 'blocked_by_me' });
+      // Theirs looks and works like any Block, before and after the first one is lifted
+      for (const lift of [false, true]) {
+        if (lift) await action('a', 'b', 'unblock');
+        expect(await friendsOf('b')).toMatchObject({ blocked: [{ uuid: 'uuid-a' }], outgoing: [], requestBlocked: [] });
+        expect(await action('b', 'a', 'request')).toEqual({ status: 403, body: { error: 'blocked' } });
+      }
+      expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'request_sent' });
+      expect((await friendsOf('b')).incoming).toEqual([]);
+    });
   });
 
   it('by default anyone signed in can send a request', async () => {
@@ -216,6 +364,9 @@ describe('/api/friends', () => {
     db.visits.push({ userId: 'a', worldId: 'w9', worldName: 'Cafe', accessedAt: new Date() });
     db.visits.push({ userId: 'b', worldId: 'w9', worldName: 'Cafe', accessedAt: new Date() });
     expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'request_sent' });
+    // Named beside the request only when they show it on their passport
+    expect((await friendsOf('b')).incoming[0].sharedWorld).toBeNull();
+    showsStamp('w9', 'Cafe');
     expect((await friendsOf('b')).incoming[0].sharedWorld).toBe('Cafe');
   });
 
@@ -436,5 +587,87 @@ describe('/api/friends', () => {
     expect((await (await get(getSettings, '/settings', { userUuid: 'uuid-a' })).json()).settings.ringFrom).toBe('friends_and_members');
     await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-a', settings: { ringFrom: 'friends' } });
     expect((await (await get(getSettings, '/settings', { userUuid: 'uuid-a' })).json()).settings.ringFrom).toBe('friends');
+  });
+});
+
+describe('/api/friends: words sent with a request ("Ask to meet")', () => {
+  const env = process.env.ADMIN_API_TOKEN;
+  beforeAll(() => { process.env.ADMIN_API_TOKEN = TOKEN; });
+  afterAll(() => { process.env.ADMIN_API_TOKEN = env; });
+
+  beforeEach(() => {
+    db.reset();
+    jest.clearAllMocks();
+    jest.mocked(wokaTexturesForMany).mockResolvedValue(new Map());
+    addUser('a', 'Adam');
+    addUser('l', 'Lina');
+  });
+
+  async function ask(from: string, to: string, reason: unknown, kind = 'request') {
+    const res = await send(act, '/action', 'POST', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}`, action: kind, reason });
+    return { status: res.status, body: await res.json() };
+  }
+
+  it('names a world beside a request only when the sender shows it and the person asked has been there', async () => {
+    shareWorld('a', 'l');
+    await ask('a', 'l', 'Hi Lina');
+    // Both are members, but Adam shows nothing: the world is not named
+    expect((await friendsOf('l')).incoming[0].sharedWorld).toBeNull();
+    jest.mocked(visibleStamps).mockResolvedValueOnce([
+      { worldId: 'w9', world: 'Elsewhere', universe: { id: 'u', name: 'U' }, visits: 1, since: '' },
+      { worldId: 'w1', world: 'Main Hall', universe: { id: 'u', name: 'U' }, visits: 1, since: '' },
+    ]);
+    expect((await friendsOf('l')).incoming[0].sharedWorld).toBe('Main Hall');
+    expect(visibleStamps).toHaveBeenLastCalledWith('l', 'a', expect.any(Number));
+  });
+
+  it('shows the words to the person asked, and to nobody as their own', async () => {
+    expect(await ask('a', 'l', '  Hi Lina,\n  I\u2019m Adam.\u202e ')).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+    expect((await friendsOf('l')).incoming[0].reason).toBe('Hi Lina, I\u2019m Adam.');
+    expect((await friendsOf('a')).outgoing[0]).not.toHaveProperty('reason');
+  });
+
+  it('keeps the words as the first thing between friends, saying whose they were', async () => {
+    await ask('a', 'l', 'Hi Lina');
+    await action('l', 'a', 'accept');
+    expect((await friendsOf('a')).friends[0].hello).toEqual({ text: 'Hi Lina', fromMe: true });
+    expect((await friendsOf('l')).friends[0].hello).toEqual({ text: 'Hi Lina', fromMe: false });
+  });
+
+  it('has no words for a plain request', async () => {
+    await action('a', 'l', 'request');
+    expect((await friendsOf('l')).incoming[0].reason).toBeNull();
+    await action('l', 'a', 'accept');
+    expect((await friendsOf('l')).friends[0].hello).toBeNull();
+  });
+
+  it('adds words to a waiting plain request once, and refuses other words after that', async () => {
+    await action('a', 'l', 'request');
+    expect((await ask('a', 'l', 'Hi Lina')).status).toBe(200);
+    expect((await ask('a', 'l', 'Hi Lina')).status).toBe(200);
+    expect(await ask('a', 'l', 'Other words')).toEqual({ status: 409, body: { error: 'already_asked' } });
+    expect((await friendsOf('l')).incoming[0].reason).toBe('Hi Lina');
+    expect(notifyFriendRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers the same after "Not now" as while waiting, and shows them nothing new', async () => {
+    await ask('a', 'l', 'Hi Lina');
+    await action('l', 'a', 'ignore');
+    expect((await ask('a', 'l', 'Hi Lina')).body).toEqual({ relationship: 'request_sent' });
+    expect((await friendsOf('l')).incoming).toEqual([]);
+  });
+
+  it('drops the words when either blocks', async () => {
+    await ask('a', 'l', 'Hi Lina');
+    await action('l', 'a', 'block');
+    expect(db.friendships[0].reason).toBeNull();
+  });
+
+  it('refuses words that are too long or not words, and stores nothing', async () => {
+    expect(await ask('a', 'l', 'x'.repeat(301))).toEqual({ status: 400, body: { error: 'reason_too_long' } });
+    expect(await ask('a', 'l', { text: 'hi' })).toEqual({ status: 400, body: { error: 'invalid_reason' } });
+    expect(db.friendships).toHaveLength(0);
+    // 300 characters outside the basic plane are 300, not 600.
+    expect((await ask('a', 'l', '\u{1F600}'.repeat(300))).status).toBe(200);
   });
 });

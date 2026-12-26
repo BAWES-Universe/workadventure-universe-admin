@@ -234,17 +234,22 @@ run('universe emojis', () => {
       process.env.ADMIN_API_TOKEN = token;
     });
 
+    const roomIn = (slug: string) => `https://play.example.test/@/${slug}/office/lobby`;
+    let here = '';
+    beforeAll(async () => {
+      here = roomIn((await prisma.universe.findUniqueOrThrow({ where: { id: universe }, select: { slug: true } })).slug);
+    });
     const personOf = (who: string) => ({ signedIn: true, identifier: people[who].email, name: who });
     const json = (body: unknown, method = 'POST', auth = 'Bearer game-token') =>
       new NextRequest('https://orbit.example.test/api', { method, headers: { authorization: auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
     it('need the game’s token', async () => {
-      const response = await listRoute(json({ universeId: universe, person: { signedIn: false } }, 'POST', 'Bearer wrong'));
+      const response = await listRoute(json({ roomUrl: here, person: { signedIn: false } }, 'POST', 'Bearer wrong'));
       expect(response.status).toBe(401);
     });
 
     it('show guests the list, without rights', async () => {
-      const response = await listRoute(json({ universeId: universe, person: { signedIn: false } }));
+      const response = await listRoute(json({ roomUrl: here, person: { signedIn: false } }));
       expect(response.status).toBe(200);
       const body = await response.json();
       expect(body.canAdd).toBe(false);
@@ -252,14 +257,24 @@ run('universe emojis', () => {
       expect(body.emojis.every((emoji: { canRemove: boolean }) => !emoji.canRemove)).toBe(true);
     });
 
+    it('know the universe by the room’s address, and nothing else', async () => {
+      const listed = await listRoute(json({ roomUrl: here, person: { signedIn: false } }));
+      expect((await listed.json()).universeName).toMatch(/^Team /);
+      for (const roomUrl of [roomIn('no-such-universe'), 'https://play.example.test/_/global/map.json', 'not an address']) {
+        expect((await listRoute(json({ roomUrl, person: { signedIn: false } }))).status).toBe(404);
+      }
+      // A universe id is not taken from the game
+      expect((await listRoute(json({ universeId: universe, person: { signedIn: false } }))).status).toBe(400);
+    });
+
     it('add from a form and remove', async () => {
       const form = new FormData();
-      form.set('request', JSON.stringify({ universeId: universe, person: personOf('amy'), name: 'by_form' }));
+      form.set('request', JSON.stringify({ roomUrl: here, person: personOf('amy'), name: 'by_form' }));
       form.set('picture', new File([new Uint8Array(await png())], 'a.png', { type: 'image/png' }));
       const made = await addRoute(new NextRequest('https://orbit.example.test/api/emojis', { method: 'POST', headers: { authorization: 'Bearer game-token' }, body: form }));
       expect(made.status).toBe(201);
       const emoji = await made.json();
-      const removed = await removeRoute(json({ universeId: universe, person: personOf('amy') }, 'DELETE'), { params: Promise.resolve({ id: emoji.id }) });
+      const removed = await removeRoute(json({ roomUrl: here, person: personOf('amy') }, 'DELETE'), { params: Promise.resolve({ id: emoji.id }) });
       expect(removed.status).toBe(200);
     });
 
