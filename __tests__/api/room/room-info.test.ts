@@ -26,11 +26,10 @@ const TOKEN = 'test-admin-token';
 /** A stored room, public at every level unless a level is named. */
 const stored = (
   names: { room: string; world: string; universe: string; universeId: string },
-  privacy: { room?: boolean; world?: boolean; universe?: boolean; enterRoleIds?: string[] } = {},
+  privacy: { room?: boolean; world?: boolean; universe?: boolean } = {},
 ) => ({
   name: names.room,
   isPublic: !privacy.room,
-  enterRoleIds: privacy.enterRoleIds ?? [],
   world: {
     name: names.world,
     isPublic: !privacy.world,
@@ -121,15 +120,6 @@ describe('GET /api/room/info', () => {
     findFirst.mockResolvedValue(stored(FINANCE, { room: true }));
 
     expect((await ask('bawes/office/finance', `Bearer ${TOKEN}`)).status).toBe(404);
-  });
-
-  it('does not name a room open to chosen roles only, and tells the game it is one', async () => {
-    findFirst.mockResolvedValue(stored(FINANCE, { room: true, enterRoleIds: ['r-accountant'] }));
-
-    const body = await (await ask('bawes/office/finance', `Bearer ${TOKEN}`)).json();
-
-    expect(body).toMatchObject({ restricted: true, roomName: 'Private room', worldName: 'Office' });
-    expect((await ask('bawes/office/finance')).status).toBe(404);
   });
 
   it('answers 404 for a room that does not exist', async () => {

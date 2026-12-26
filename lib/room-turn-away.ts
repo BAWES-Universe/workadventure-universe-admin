@@ -408,9 +408,14 @@ export async function tellGameRoomsInside(where: Prisma.RoomWhereInput): Promise
       const rooms = await prisma.room.findMany({ where, select: CLOSED_ROOM_SELECT });
       if (rooms.length === 0) return;
       const addresses = await addressesOf(game.playUrl, rooms);
-      const inside = await peopleAt(game, [...addresses.values()].flat());
+      // Where who is inside cannot be read, every room is told: a rule for an empty room does no harm
+      const inside = await peopleAt(game, [...addresses.values()].flat()).catch((error: unknown) => {
+        console.error('Could not read who is in the rooms of a place turned public:', error);
+        Sentry.captureException(error);
+        return null;
+      });
       const occupied = rooms.flatMap((room) =>
-        (addresses.get(room.id) ?? []).filter((url) => inside.get(url)?.length).map((url) => ({ room, url })));
+        (addresses.get(room.id) ?? []).filter((url) => !inside || inside.get(url)?.length).map((url) => ({ room, url })));
       for (let from = 0; from < occupied.length; from += ROOMS_AT_ONCE) {
         // One room the game could not take never keeps the others, in this batch or a later one, from being told
         const results = await Promise.allSettled(

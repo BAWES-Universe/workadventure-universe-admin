@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { universeColour } from '@/lib/universe-colour';
-import { isRestricted } from '@/lib/room-visibility';
-import { hasAdminToken } from '@/lib/access-scope';
 
 /**
  * GET /api/room/info
@@ -62,7 +60,6 @@ export async function GET(request: NextRequest) {
       select: {
         name: true,
         isPublic: true,
-        enterRoleIds: true,
         world: {
           select: {
             name: true,
@@ -89,12 +86,8 @@ export async function GET(request: NextRequest) {
       );
     }
     
-    // A room open to chosen roles only is not named even to the game, which posts these names where others read them.
-    // `restricted` tells the caller to say nothing of who is in it either.
-    const restricted = isRestricted(roomData);
     return NextResponse.json({
-      ...(restricted ? { restricted: true } : {}),
-      roomName: restricted ? 'Private room' : roomData.name,
+      roomName: roomData.name,
       worldName: roomData.world.name,
       universeName: roomData.world.universe.name,
       universeColour: universeColour(roomData.world.universe.id),
