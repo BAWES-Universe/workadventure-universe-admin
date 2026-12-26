@@ -8,6 +8,8 @@ import { fromKeys } from '@/lib/permissions';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
+    // Nobody here is banned
+    ban: { findMany: async () => [] },
     universe: { findUnique: jest.fn() },
     role: { findMany: jest.fn() },
     universeMember: { findUnique: jest.fn() },

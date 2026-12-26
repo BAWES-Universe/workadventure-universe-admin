@@ -16,6 +16,8 @@ const state = {
 
 jest.mock('@/lib/db', () => ({
   prisma: {
+    // Nobody here is banned
+    ban: { findMany: async () => [] },
     room: {
       findMany: jest.fn(async () => []),
       findUnique: jest.fn(async ({ where }: { where: { id: string } }) => {

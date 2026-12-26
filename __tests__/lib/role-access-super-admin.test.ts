@@ -31,6 +31,7 @@ function fakeDb(members: Record<string, Row[] | 'plain'>) {
       findMany: async () => [{ id: 'u', ownerId: 'owner', worlds: [{ id: 'hq' }, { id: 'campus' }] }],
     },
     role: { findMany: async () => base },
+    ban: { findMany: async () => [] },
     universeMember: {
       findUnique: async ({ where }: { where: { universeId_userId: { userId: string } } }) => memberRow(where.universeId_userId.userId),
       findMany: async ({ where }: { where: { userId: string } }) => [memberRow(where.userId)].filter(Boolean),

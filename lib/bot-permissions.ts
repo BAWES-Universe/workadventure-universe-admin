@@ -5,6 +5,7 @@ import { verdictFor } from '@/lib/bot-rules';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { ownsBrick } from '@/lib/brick';
 import { isLockedOut } from '@/lib/room-entry';
+import { isBannedFromRoom } from '@/lib/banned';
 
 /**
  * Checks if a user can manage bots in a specific room (#423).
@@ -13,6 +14,7 @@ import { isLockedOut } from '@/lib/room-entry';
  * 2. User's permissions in the room's world include Manage bots: Everyone's, Member's, and every role of theirs that
  *    works in that world (the same number the game gets, see permissionsForWorld). A person with no universe
  *    membership is read from their world tags, so an admin or editor there keeps what the tags gave them.
+ * Nobody but the owner manages anything in a world they are banned from.
  */
 export async function canManageBots(userId: string, roomId: string): Promise<boolean> {
   const room = await prisma.room.findUnique({
@@ -33,7 +35,7 @@ export async function canManageBots(userId: string, roomId: string): Promise<boo
     universeId: room.world.universeId,
     worldTags: member?.tags ?? [],
   });
-  return has(permissions, 'MANAGE_BOTS');
+  return has(permissions, 'MANAGE_BOTS') && !(await isBannedFromRoom(userId, roomId));
 }
 
 
@@ -101,8 +103,22 @@ async function stillInUniverse(userId: string, universeId: string, inAWorld: boo
  *
  * A Brick (game #1992) has no room, so none of that applies: only its owner manages it. Nobody else does, a super admin
  * included, because managing a Brick reaches its owner's private chats, memory and apps.
+ *
+ * A current ban from the room's world takes all of it away, from the creator too; the owner and super admins keep it.
  */
 export async function canManageThisBot(
+  userId: string,
+  userEmail: string | null,
+  bot: ManagedBot,
+  options: { creatorPasses: boolean; memo?: ManageMemo },
+): Promise<boolean> {
+  const manages = await managesUnlessBanned(userId, userEmail, bot, options);
+  const roomId = bot.roomId;
+  if (!manages || roomId === null || isSuperAdmin(userEmail)) return manages;
+  return !(await once(options.memo, `${userId}:banned:${roomId}`, () => isBannedFromRoom(userId, roomId)));
+}
+
+async function managesUnlessBanned(
   userId: string,
   userEmail: string | null,
   bot: ManagedBot,

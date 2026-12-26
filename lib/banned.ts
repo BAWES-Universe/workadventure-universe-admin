@@ -11,9 +11,27 @@ interface Membership {
   world?: { universeId: string } | null;
 }
 
+interface CurrentBan {
+  worldId: string | null;
+  universeId: string | null;
+}
+
+/** What the bans in force on somebody take from them in one universe: some of its worlds, or all of it. */
+export interface BanReach {
+  all: boolean;
+  worlds: ReadonlySet<string>;
+}
+
+export function banReach(bans: CurrentBan[], universeId: string): BanReach {
+  return {
+    all: bans.some((ban) => !ban.worldId && (!ban.universeId || ban.universeId === universeId)),
+    worlds: new Set(bans.flatMap((ban) => (ban.worldId ? [ban.worldId] : []))),
+  };
+}
+
 /** The bans in force on these accounts. */
-function currentBans(userIds: string[]) {
-  return prisma.ban.findMany({
+export function currentBans(userIds: string[], db: Pick<Prisma.TransactionClient, 'ban'> = prisma) {
+  return db.ban.findMany({
     where: { userId: { in: userIds }, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
     select: { userId: true, worldId: true, universeId: true },
   });
@@ -42,6 +60,19 @@ export async function isBannedFrom(userId: string, worldId: string): Promise<boo
   if (universes.length === 0) return false;
   const world = await prisma.world.findUnique({ where: { id: worldId }, select: { universeId: true } });
   return !!world && universes.includes(world.universeId);
+}
+
+/** As isBannedFrom, for the world a room is in. The universe's owner is never kept out. */
+export async function isBannedFromRoom(userId: string, roomId: string): Promise<boolean> {
+  const bans = await currentBans([userId]);
+  if (bans.length === 0) return false;
+  const room = await prisma.room.findUnique({
+    where: { id: roomId },
+    select: { world: { select: { id: true, universeId: true, universe: { select: { ownerId: true } } } } },
+  });
+  if (!room || room.world.universe.ownerId === userId) return false;
+  const reach = banReach(bans, room.world.universeId);
+  return reach.all || reach.worlds.has(room.world.id);
 }
 
 /** The worlds this account is banned from, as a database filter; null when there are none. */

@@ -2,6 +2,8 @@ import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
+    // Nobody here is banned
+    ban: { findMany: async () => [] },
     world: { findMany: jest.fn() },
     universe: { findMany: jest.fn() },
     friendship: { findUnique: jest.fn() },
