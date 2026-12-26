@@ -175,6 +175,13 @@ describe('restoring a copy on a computer', () => {
   describe('the compare leaves out the files a running computer rewrites by itself (found on a real computer: the proof failed by chance on Hermes logs, the gateway heartbeat and the browser profile)', () => {
     const live = ['.hermes/logs/gateway.log', '.hermes/logs/agent.log', '.hermes/gateway.heartbeat', '.config/universe-chromium/Local State'];
     /** A copy served first, and another served to the compare in which `changed` differ (and the files in `live` are rewritten as a running computer would). */
+    function sameTime(entry: string): void {
+      const found = fs.lstatSync(entry);
+      if (found.isSymbolicLink()) return fs.lutimesSync(entry, new Date('2000-01-01'), new Date('2000-01-01'));
+      if (found.isDirectory()) for (const name of fs.readdirSync(entry)) sameTime(path.join(entry, name));
+      fs.utimesSync(entry, new Date('2000-01-01'), new Date('2000-01-01'));
+    }
+
     async function compared(changed: string[]) {
       const base = path.join(dir, `live-${++liveCounter}`);
       const source = path.join(base, 'a', 'home', 'node');
@@ -188,6 +195,8 @@ describe('restoring a copy on a computer', () => {
         }
       }
       for (const name of changed) fs.writeFileSync(path.join(other, name), 'a real change');
+      // `tar -d` compares times: the two copies get the same ones, or writing them across a second reads as a difference
+      for (const root of [source, other]) sameTime(root);
       const target = path.join(base, 'target');
       fs.mkdirSync(target, { recursive: true });
       archive = makeArchive(source, 'relative', target);

@@ -42,6 +42,10 @@ model User {
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
+  playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
+  blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
+  heldRequestsSent   HeldFriendRequest[] @relation("HeldRequestFrom")
+  heldRequestsToMe   HeldFriendRequest[] @relation("HeldRequestTo")
   roomAccesses      RoomAccess[]
   visitCard         VisitCard?
   membershipInvitationsSent MembershipInvitation[] @relation("InvitedBy")
@@ -877,6 +881,36 @@ model Friendship {
   @@map("friendships")
 }
 
+// A Block kept beside the pair's one row. `kind` is `requests` for the everyday one (from a person's card or a chat: their
+// friend requests stop, nothing else changes here), or `person` for a People list Block of someone who blocked first.
+model PlayerBlock {
+  blockerId String   @map("blocker_id")
+  blockedId String   @map("blocked_id")
+  kind      String   @default("requests")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  blocker User @relation("PlayerBlocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("PlayerBlocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId, kind])
+  @@index([blockedId])
+  @@map("player_blocks")
+}
+
+// A friend request to someone who blocked its sender: the sender sees it as sent, the other person never gets it.
+model HeldFriendRequest {
+  fromId    String   @map("from_id")
+  toId      String   @map("to_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  from User @relation("HeldRequestFrom", fields: [fromId], references: [id], onDelete: Cascade)
+  to   User @relation("HeldRequestTo", fields: [toId], references: [id], onDelete: Cascade)
+
+  @@id([fromId, toId])
+  @@index([toId])
+  @@map("held_friend_requests")
+}
+
 // Visit Cards
 model VisitCard {
   id        String   @id @default(uuid())
@@ -1365,6 +1399,8 @@ model BrickItem {
   heldSince   DateTime?   @map("held_since")
   heldToldAt  DateTime?   @map("held_told_at")
   heldNoticeAt  DateTime? @map("held_notice_at")
+  // The wait is for a person with no Universe AI usage at all: nothing says when it carries on
+  heldNoUsage   Boolean   @default(false) @map("held_no_usage")
   // When the bot server was last asked to tell the person about a run that was given up without a report (handed out again until it confirms with markTold)
   failureNoticeAt DateTime? @map("failure_notice_at")
   createdAt     DateTime  @default(now()) @map("created_at")
@@ -1411,6 +1447,8 @@ model BrickItemRun {
   requestKey String?   @map("request_key") @db.VarChar(64)
   /// Whether the run used Universe AI (set when it is made, or handed out): only those count in the runs a day, whatever key the Brick uses later.
   universeAi Boolean   @default(true) @map("universe_ai")
+  /// The try (`attempts`) that was checked against its owner's usage for Universe AI. `universeAi` says any try used it
+  universeAttempt Int?      @map("universe_attempt")
   // What it came to: quiet, spoke, waiting, or empty while it runs
   outcome    String?   @db.VarChar(10)
   // The result in a line, for "Everything Brick did"
@@ -1424,6 +1462,8 @@ model BrickItemRun {
   // How the run was to be reported, kept with the delivery (what a goal that reached its outcome said, its progress, whether it waits): a
   // run handed out again after a restart reports that, not a plain "said". Null for a reminder and for a run from before this.
   deliveredReport  Json?     @map("delivered_report")
+  /// Set when that message left news for the next one, to the report's own outcome. Kept beside the report, which an older Orbit reads strictly.
+  deliveredMore    String?   @map("delivered_more") @db.VarChar(10)
   /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.
   complete         Boolean   @default(false)
 
@@ -4069,6 +4109,8 @@ model ComputerJob {
   // starting a turn (until its id is kept). A claim that was never released lapses by itself.
   prepareClaimedAt  DateTime? @map("prepare_claimed_at")
   turnClaimedAt     DateTime? @map("turn_claimed_at")
+  /// Set the first time a turn of this job is seen on the agent, and never cleared: the job was given to it, however short it ran.
+  turnSeenAt        DateTime? @map("turn_seen_at")
   /// Set before the first turn of a job (one with no conversation known yet) is sent to the agent, and cleared when that turn's id is kept or the turn ends. Found set with no turn id and no conversation, the first turn may be running with nothing to find it by, so no second one is opened beside it.
   firstTurnSentAt   DateTime? @map("first_turn_sent_at")
   // What the person asked for in more words than the title, for the agent only: never shown, never sent anywhere else, and cleared when the job ends
@@ -4666,10 +4708,12 @@ model ComputerJobInput {
   id         String    @id @default(uuid())
   jobId      String    @map("job_id")
   botFileId  String    @map("bot_file_id")
+  // The chat file's short id (f12): a file removed from the chat since has no row left to match it by. Null: made before this was kept
+  fileNumber Int?      @map("file_number")
   // The file's own name and size as Orbit recorded them when the person said yes (a name is only text: it is never put in a command as it is)
   name       String    @db.VarChar(255)
   bytes      Int
-  // pending (not copied yet) | copying (one copy is running now: claimed at `copyingAt`, so a second ask never starts a second copy) | copied | failed (could not be copied: `failWhy`) | removed (the copy was taken off the machine at the end of the job)
+  // pending (not copied yet) | copying (one copy is running now: claimed at `copyingAt`, so a second ask never starts a second copy) | copied | failed (could not be copied: `failWhy`) | removing (a carried file taken back, its removal not confirmed yet) | dropped (taken back and confirmed off: the job goes on without it) | removed (the copy was taken off the machine at the end of the job)
   state      String    @default("pending") @db.VarChar(10)
   copyingAt  DateTime? @map("copying_at")
   // The id of the request that claimed the copy: only it records how the copy went (a request that was slow to come back after its claim went stale does not settle a row another one is copying)
@@ -4677,6 +4721,10 @@ model ComputerJobInput {
   failWhy    String?   @map("fail_why") @db.VarChar(20)
   createdAt  DateTime  @default(now()) @map("created_at")
   copiedAt   DateTime? @map("copied_at")
+  // It had arrived once before it was given to the job again: `copiedAt` is about the copy asked for now, and the job's record still says the file got there
+  arrivedBeforeAt DateTime? @map("arrived_before_at")
+  // Given to the job after it was made (with what the person told it): a copy of it that fails is told to the job, which goes on, where a failed copy of a file it was started with ends it
+  added      Boolean   @default(false)
 
   job ComputerJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
 

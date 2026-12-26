@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { resolveUsagePerson } from '@/lib/usage-person';
-import { ackStart, canonicalStartKey, computerView, earlierUnconfirmedStart, refuseAttempt, registerStart, retireStartKey, startAnsweredBefore, startJob, startKeyHasJob, startedJobFor, storedStartAnswer, type Registration } from '@/lib/computer';
+import { ackStart, canonicalStartKey, computerView, earlierUnconfirmedStart, refuseAttempt, registerStart, retireStartKey, startAnsweredBefore, startJob, startKeyHasJob, startedJobFor, storedStartAnswer, type Registration, type Started } from '@/lib/computer';
 import { ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { startStateOf } from '@/lib/computer-values';
 import { ownerSpendAllowed } from '@/lib/spend-rules';
@@ -225,11 +225,28 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // GPT eighth note, A2: the start is known by the first key Orbit saw with its identity (a redelivery of one event under another time prefix is the same start, judged from the first consent time)
     const startKey = attempt?.success ? await canonicalStartKey(id, person.personId, attempt.data) : null;
     const startIssued = acking && startKey ? (issuedOfKey(startKey) ?? issued) : null;
+    const fileRef = parsed.data.files?.length ? parsed.data.files[0].ref : null;
+    // Whether the answering job lacks the file this request named (a "try again" already carried on). A look that fails is tried once more, and then nothing is answered: neither
+    // "it has it" nor "it was not taken" is known, and the game asks again by the key
+    const lacksFile = async (jobId: string) => fileRef !== null && !(await jobHasFile(id, jobId, fileRef).catch(() => jobHasFile(id, jobId, fileRef)));
+    // Every start answer that names a job says so, the first time and on every retry of the key, so Brick never says the job has a file it does not have
+    const startAnswer = async (answer: Started) => {
+      let lacks = false;
+      if (answer.ok) {
+        try {
+          lacks = await lacksFile(answer.job.id);
+        } catch (error) {
+          Sentry.captureException(error, { tags: { area: 'computer-start' } });
+          return NextResponse.json({ error: 'Could not read what the job was given, ask again', retry: true }, { status: 503 });
+        }
+      }
+      return NextResponse.json({ ...startAnswerBody(answer), ...(lacks ? { fileNotTaken: true } : {}) });
+    };
     // Round 8, A1: registered FIRST, before every look and the spending rule below, so no later request can overtake it. A2: a key decided for good is answered here (its kept refusal, `retired`, `stale_consent`)
     if (acking && startKey && startIssued) {
       key = { id, personId: person.personId, startKey };
       const registered = await registerStart(id, person.personId, startKey, began, startIssued);
-      if ('answer' in registered) return NextResponse.json(startAnswerBody(registered.answer));
+      if ('answer' in registered) return startAnswer(registered.answer);
       registration = registered.registration;
     }
     // A refusal decided here is kept on the key (round 8, A1), so its retry is the same answer
@@ -251,7 +268,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // Finding 1 (GPT round 6): a key that was answered before with another start's job gets that same answer again, first: after the job was acknowledged, ended, or the game forgot the key, never a job of its own
     if (startKey) {
       const answered = await startAnsweredBefore(id, person.personId, startKey);
-      if (answered) return NextResponse.json(startAnswerBody(answered));
+      if (answered) return startAnswer(answered);
     }
     if (acking && startKey) {
       const earlier = await earlierUnconfirmedStart(id, person.personId, startKey);
@@ -267,7 +284,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // The chat file named for this job (file reading, step 5): Orbit's own record of it decides, before anything is spent or made: the person's own file, in their direct chat with this Brick, still there and not too big.
     // A refusal is kept on the key like every other. The job is made WITH its file in one commit (`startJob`), so a job is never seen without it.
     // The look is made by the start itself, only when it would MAKE a job: a start answered by the job its run or key made (or the one it carries on) never meets a file that was removed since
-    const fileRef = parsed.data.files?.length ? parsed.data.files[0].ref : null;
     const origin = parsed.data.origin;
     const fileCheck = fileRef
       ? async () => {
@@ -275,7 +291,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           if (number === null || origin?.kind !== 'dm') return { ok: false as const, reason: number === null ? ('file_gone' as const) : ('file_not_dm' as const) };
           const checked = await checkFileByNumber(id, person.personId as string, number, began);
           if (!checked.ok) return { ok: false as const, reason: checked.reason };
-          return { ok: true as const, files: [{ id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes }] };
+          return { ok: true as const, files: [{ id: checked.file.id, name: checked.file.name, bytes: checked.file.bytes, number }] };
         }
       : undefined;
     // A rule the person said in chat ("no more than $1 a month", "only my own accounts") is held before a job exists, so Brick can say so at once
@@ -300,7 +316,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     });
     // The refusal could not be kept on the key: nothing final is answered, the game asks again (CodeRabbit on #1025, I8)
     if (!started.ok && started.reason === 'not_kept') return NextResponse.json({ error: 'Could not keep the answer, ask again', retry: true }, { status: 503 });
-    return NextResponse.json(startAnswerBody(started));
+    return startAnswer(started);
   } catch (error) {
     // A registered start that failed before it was handed to the start lets its attempt go (only when this request made it): it is asked again under the same key and reopened
     if (registration?.opened && key && !handedOn) await closeRegistered(key);
@@ -310,6 +326,21 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   } finally {
     await registration?.release();
   }
+}
+
+/**
+ * Whether the job was given this chat file of the Brick's (`f12` or 12): by the short id kept with the job's copy, which says it also of a file removed from the chat since, and by
+ * the file's own row for a copy without one. A copy without a short id whose file is gone (made before the id was kept, and removed before it could be filled in) cannot be told apart
+ * from the one asked about, when that one is gone too: it is taken to be it.
+ */
+async function jobHasFile(botId: string, jobId: string, ref: string | number): Promise<boolean> {
+  const number = numberOfRef(ref);
+  if (number === null) return false;
+  const file = await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: { id: true } });
+  if ((await prisma.computerJobInput.count({ where: { jobId, OR: [{ fileNumber: number }, ...(file ? [{ botFileId: file.id }] : [])] } })) > 0) return true;
+  if (file) return false;
+  const unnamed = (await prisma.computerJobInput.findMany({ where: { jobId, fileNumber: null }, select: { botFileId: true } })).map((one) => one.botFileId);
+  return unnamed.length > (await prisma.botFile.count({ where: { id: { in: unnamed } } }));
 }
 
 /** A registered start that failed before its decision: its attempt is let go (state `expired`, so a retry of the key reopens it). Never throws. */
