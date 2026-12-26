@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { FriendsError, findAccount, loadPeopleSettings, relationshipBetween, requireAccount, sharesMemberWorld } from '@/lib/friends';
+import { FriendsError, findAccount, loadPeopleSettings, requireAccount, serverRelationship, sharesMemberWorld } from '@/lib/friends';
 import { friendsRoute } from '@/lib/friends-http';
 
 // GET /api/friends/relationship?userUuid=&targetUuid= - how the pair stands, whether they are members of a world together, and the target's invite and location settings
@@ -12,7 +12,7 @@ export const GET = friendsRoute('/api/friends/relationship', async (request: Nex
   if (!target) throw new FriendsError('player_not_found', 404);
   const settings = await loadPeopleSettings(target.id);
   return {
-    relationship: await relationshipBetween(me, target),
+    relationship: await serverRelationship(me, target),
     sharedWorld: await sharesMemberWorld(me.id, target.id),
     target: { ringFrom: settings.ringFrom, friendsSeeLocation: settings.friendsSeeLocation },
   };
