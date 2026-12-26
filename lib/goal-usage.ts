@@ -47,9 +47,11 @@ export interface GoalUsage {
   share: number;
   /** Counted in the running window: chat replies, steps of goals and tasks, and places runs still hold. */
   split: { chat: number; tasks: number; inFlight: number };
+  /** The person's number of replies is none: nothing carries on at any time, so no time is given here or on what waits. */
+  noUsage?: true;
   resumesAt: string | null;
   windowStartedAt: string | null;
-  /** Chat's own amount for one window, whether it is an exception for this person (goals use the usual amount plus extra usage), and whether extra usage is running. */
+  /** Chat's own amount for one window, whether it is an exception for this person (goals use it too), and whether extra usage is running. */
   replies: { perWindow: number; exception: boolean; extra: boolean; windowHours: number };
   runsToday: { used: number; max: number };
   waiting: WaitingItem[];
@@ -124,7 +126,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     if (!reason) continue;
     // With both used up, the later of the two is when it can run
     const eligible = reason === 'daily_runs' ? freeDay : freeDay && standing.resumesAt && freeDay > standing.resumesAt ? freeDay : standing.resumesAt;
-    waiting.push({ itemId: item.id, brickId: item.botId, brickName: item.bot.name, kind: item.kind, words: item.words, reason, eligibleAt: eligible?.toISOString() ?? null });
+    waiting.push({ itemId: item.id, brickId: item.botId, brickName: item.bot.name, kind: item.kind, words: item.words, reason, eligibleAt: standing.noUsage ? null : eligible?.toISOString() ?? null });
   }
 
   // A Brick whose own key is down and set to use Universe AI is counted here like any other
@@ -138,7 +140,8 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     percent: standing.percent,
     share: standing.share,
     split,
-    resumesAt: standing.resumesAt?.toISOString() ?? null,
+    ...(standing.noUsage ? { noUsage: true as const } : {}),
+    resumesAt: standing.noUsage ? null : standing.resumesAt?.toISOString() ?? null,
     windowStartedAt: since?.toISOString() ?? null,
     replies: { perWindow: perWindow * (extra?.multiplier ?? 1), exception: perWindow !== limits.signedIn, extra: extra !== null && (extra.noLimit || (extra.multiplier ?? 1) > 1), windowHours: limits.windowHours },
     runsToday: { used: today, max: brickLimits.runsPerDay },

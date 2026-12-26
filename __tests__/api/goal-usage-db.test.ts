@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
+import { saveException } from '@/lib/credit-rules';
 import { recordGrant } from '@/lib/meter-grants';
 import { goalUsage } from '@/lib/goal-usage';
 import { claimWork, goalsRoom } from '@/lib/brick-items';
@@ -119,6 +120,15 @@ run('goals and tasks on the Usage page', () => {
     const now = await goalUsage(lina.id);
     expect(now.state).toBe('window_full');
     expect(now.waiting.map((one) => one.reason)).toEqual(['window_full']);
+  });
+
+  it('gives no time to a person whose number of replies is none', async () => {
+    const noor = await person('noor');
+    const held = await item(noor, { heldSince: new Date() });
+    await saveException({ categoryId: 'universe_ai', schedule: 'none', recipients: { kind: 'people', userIds: [noor.id] } }, { userId: noor.id, superAdmin: true }, new Date(Date.now() - 1000));
+    const now = await goalUsage(noor.id);
+    expect(now).toMatchObject({ state: 'window_full', noUsage: true, total: 0, resumesAt: null });
+    expect(now.waiting).toEqual([expect.objectContaining({ itemId: held.id, reason: 'window_full', eligibleAt: null })]);
   });
 
   it('says the runs of a day are used up while the window has room, and when one is free again', async () => {
