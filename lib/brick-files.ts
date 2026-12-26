@@ -355,12 +355,8 @@ export interface FileRemoval {
  * A Brick's delete asks for what was sent to it whoever else has it, as before, save the sender's other copies.
  * However the last thing holding one goes (deleted, its bot or room deleted, a Forget, its days up), it is handed out then.
  * A row names a file by its stored id or by a link to the uploader, never by a link somewhere else. A full batch goes to
- * the back of the list once read, so ones the uploader keeps refusing never hold up the rest.
- *
- * The older table: what the release before listed is handed out as that release does, at once. A database whose older
- * table has the column "waits_for_lists" has also run code that lists rows there that may have to wait: those wait while
- * any file row names them, and marked ones while a nearby list does, with no end date. The column is read through the row
- * as JSON, so this works whether it is there or not.
+ * the back of the list once read, so ones the uploader keeps refusing never hold up the rest. What the release before
+ * listed, in its own table, is handed out as that release does: at once.
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
   // Joined, not looked up row by row: the sets of names can be large
@@ -370,10 +366,7 @@ export async function pendingFileRemovals(botId?: string, take = 100): Promise<F
           "bucket" = 'link' OR "waits_for_lists" AS "any_row",
           "bucket" = 'link' OR ("waits_for_lists" AND ("lists_hold_until" IS NULL OR "lists_hold_until" > (now() AT TIME ZONE 'utc'))) AS "lists"
         FROM "bot_file_removal_queue"
-        UNION ALL SELECT e."id", e."bot_id", e."bucket", e."file_id", e."created_at", '', false, false,
-          jsonb_exists(to_jsonb(e), 'waits_for_lists'),
-          COALESCE((to_jsonb(e) ->> 'waits_for_lists')::boolean, false)
-        FROM "bot_file_removals" e),
+        UNION ALL SELECT "id", "bot_id", "bucket", "file_id", "created_at", '', false, false, false, false FROM "bot_file_removals"),
       "copies" AS (SELECT "file_id" AS "id", "sender", "source" FROM ${fileRowsWithCopy()} f WHERE "file_id" IS NOT NULL),
       "of_sender" AS (SELECT DISTINCT "id", "sender" FROM "copies" WHERE "source" = 'person'),
       "of_anyone" AS (SELECT DISTINCT "id" FROM "copies"),

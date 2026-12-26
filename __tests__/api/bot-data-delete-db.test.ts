@@ -14,6 +14,7 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => nul
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { BOT_FILES_DELETE_LOCK, deleteWithBotData, FORGET_BATCH, forgetNotice, takeForgets } from '@/lib/bot-privacy';
+import { checkStore } from '@/lib/bot-files';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
@@ -339,6 +340,22 @@ run('bot data goes for good (real database)', () => {
     await clearFile(heard);
   });
 
+  // Links are stored read as addresses, and so is the setting: how either was typed makes no difference
+  it('knows a link to the uploader however the host and port were written', async () => {
+    const mine = await brickOf(ownerId);
+    const id = `${randomUUID()}.pdf`;
+    const own = await rowFor(mine, ownerId, checkStore({ url: `HTTPS://Play.Example:443/uploader/upload-file/${id}` }) as { url: string });
+    const before = process.env.UPLOADER_URL;
+    process.env.UPLOADER_URL = 'https://PLAY.example:443/uploader/';
+    try {
+      expect(await deleteSentFile(mine, ownerId, own.id)).toBe(true);
+      expect(await handedOut(mine)).toEqual([id]);
+    } finally {
+      process.env.UPLOADER_URL = before;
+      await clearFile(id);
+    }
+  });
+
   it('takes a file kept only as a link from under nobody who still opens or lists it', async () => {
     const other = await someoneElse();
     const mine = await brickOf(ownerId);
@@ -356,31 +373,6 @@ run('bot data goes for good (real database)', () => {
     await prisma.nearbySharedItem.deleteMany({ where: { itemKey: id } });
     expect(await handedOut(theirs)).toEqual([id]);
     await clearFile(id);
-  });
-
-  // Another change lists rows that may have to wait in the older table, under a column of its own there
-  it('lets a marked row of the older table wait while a list or a file row names it', async () => {
-    const [{ there }] = await prisma.$queryRaw<{ there: boolean }[]>`SELECT EXISTS (SELECT 1 FROM information_schema.columns
-      WHERE table_schema = current_schema() AND table_name = 'bot_file_removals' AND column_name = 'waits_for_lists') AS "there"`;
-    if (!there) await prisma.$executeRaw`ALTER TABLE "bot_file_removals" ADD COLUMN "waits_for_lists" BOOLEAN NOT NULL DEFAULT false`;
-    const other = await newBot();
-    const [marked, plain] = [`marked-${randomUUID()}`, `plain-${randomUUID()}`];
-    try {
-      for (const fileId of [marked, plain]) await prisma.botFileRemovalEarlier.create({ data: { botId: other, bucket: 'chat', fileId } });
-      await prisma.$executeRaw`UPDATE "bot_file_removals" SET "waits_for_lists" = true WHERE "file_id" = ${marked}`;
-      await listFor(ownerId, marked, marked);
-      await listFor(ownerId, plain, plain);
-
-      expect(await handedOut(other)).toEqual([plain]);
-      await prisma.nearbySharedItem.deleteMany({ where: { itemKey: marked } });
-      expect((await handedOut(other)).sort()).toEqual([marked, plain].sort());
-      await file(other, plain);
-      expect(await handedOut(other)).toEqual([marked]);
-    } finally {
-      await prisma.nearbySharedItem.deleteMany({ where: { itemKey: { in: [marked, plain] } } });
-      await prisma.botFileRemovalEarlier.deleteMany({ where: { botId: other } });
-      if (!there) await prisma.$executeRaw`ALTER TABLE "bot_file_removals" DROP COLUMN "waits_for_lists"`;
-    }
   });
 
   it('hands out what the release before listed as that release would, whatever names it', async () => {
