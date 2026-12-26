@@ -10,7 +10,7 @@ import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { RESTING_LINE, checkAndRecord, recheckIfDue } from '@/lib/ai-key-health';
 import { autoVision, keyVisionModels, readVisionPick, usableVisionKey, type VisionPick } from '@/lib/bot-vision';
 import { resolveVisionSupport } from '@/lib/vision-models';
-import { lendModels, modelFactsOf, modelSupportsVision, noModelWorks, servedModel } from '@/lib/ai-key-model-list';
+import { lendModels, modelFactsOf, modelSupportsVision, noModelWorks, servedModel, wantedModel } from '@/lib/ai-key-model-list';
 import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
 import { keyVersionOf } from '@/lib/ai-key-refusals';
 import { getServerLimits, keyReplyLimits, servedLimits, type ServedLimits } from '@/lib/bot-limits';
@@ -188,7 +188,7 @@ export async function visionPlan(bot: BotForCredentials, main: ServedProvider, o
   // A bot on its own model still has the key's check model to look at images when that one sees (#575)
   const key =
     own && !picked && !mainSees
-      ? ((await prisma.botsAiProvider.findUnique({ where: { providerId: main.providerId }, select: { model: true, supportsVision: true, settings: true } })) ?? main)
+      ? ((await prisma.botsAiProvider.findUnique({ where: { providerId: main.providerId }, select: { model: true, supportsVision: true, settings: true, ifDown: true } })) ?? main)
       : main;
   const choice: VisionPick | null =
     picked ??
@@ -206,6 +206,8 @@ export async function visionPlan(bot: BotForCredentials, main: ServedProvider, o
         })
       : null);
   if (!choice || (!picked && choice.choice === 'this')) return undefined;
+  // "Stop replying": no picture goes to Universe AI because the model on the key that would have looked at it is marked Not working
+  if (!picked && choice.choice === 'universe-ai' && 'ifDown' in key && key.ifDown === 'stop' && looksWithNoMarks(bot, key, lend)) return { choice: 'this', problem: 'key' };
   if (choice.choice !== 'another') return choice;
   const usable = await usableVisionKey(choice, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, { recheck: true, mainKeyOwnerId: own ? main.keyOwnerId ?? null : null });
   if (!usable.ok) return { choice: 'this', problem: 'key' };
@@ -220,6 +222,14 @@ export async function visionPlan(bot: BotForCredentials, main: ServedProvider, o
       keyAddressTyped: isTypedEndpoint(info, usable.key.endpoint),
     },
   };
+}
+
+/** Whether, were no model of the key marked, its pictures would be looked at on it: by the model the bot wants, or another that sees. */
+function looksWithNoMarks(bot: { aiModel: string | null }, key: { model: string | null; supportsVision: boolean | null; settings: unknown }, lend: string[] | null): boolean {
+  const unmarked = { ...key, settings: { ...((key.settings as Record<string, unknown> | null) ?? {}), refusedModels: {} } };
+  const wanted = wantedModel(bot, unmarked, lend);
+  if (wanted && resolveVisionSupport(wanted, modelSupportsVision(unmarked, wanted))) return true;
+  return keyVisionModels(unmarked).some((model) => !lend || lend.includes(model));
 }
 
 /** The models a key's lend to this universe allows (null: all of them). */

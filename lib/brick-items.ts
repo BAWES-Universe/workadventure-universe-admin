@@ -780,12 +780,15 @@ export async function paidByUniverse(db: Tx | typeof prisma, brick: { aiProvider
 export const PAID_BY_UNIVERSE_SQL = Prisma.sql`(b."ai_provider_ref" = ${UNIVERSE_AI_REF}
   OR EXISTS (SELECT 1 FROM "bots_ai_providers" p
     CROSS JOIN LATERAL (SELECT COALESCE(b."ai_model", p."model") AS "wanted", COALESCE(p."settings"::jsonb -> 'refusedModels', '{}'::jsonb) AS "marks",
-      p."settings"::jsonb -> 'modelFacts' -> p."model" AS "listed") m
+      p."settings"::jsonb -> 'modelFacts' -> p."model" AS "listed", p."settings"::jsonb ->> 'standIn' AS "stand") m
     WHERE p."provider_id" = b."ai_provider_ref"
       AND (p."owner_id" IS NULL OR p."owner_id" IS DISTINCT FROM b."owner_id" OR (p."if_down" <> 'stop' AND (p."down_since" IS NOT NULL
         OR (jsonb_exists_any(m."marks", ARRAY[m."wanted", regexp_replace(m."wanted", '^models/', '')])
           AND (p."model" IS NULL OR jsonb_exists_any(m."marks", ARRAY[p."model", regexp_replace(p."model", '^models/', '')])
-            OR COALESCE(CASE WHEN jsonb_typeof(m."listed") = 'object' THEN m."listed" ->> 'tools' ELSE p."settings"::jsonb -> 'caps' ->> 'tools' END, '') = 'false'))))))
+            OR COALESCE(CASE WHEN jsonb_typeof(m."listed") = 'object' THEN m."listed" ->> 'tools' ELSE p."settings"::jsonb -> 'caps' ->> 'tools' END, '') = 'false')
+          -- ...nor the model that answered in the check model's place (standInOf), looked at only while that one is marked or missing
+          AND (NOT (p."model" IS NULL OR jsonb_exists_any(m."marks", ARRAY[p."model", regexp_replace(p."model", '^models/', '')]))
+            OR m."stand" IS NULL OR jsonb_exists_any(m."marks", ARRAY[m."stand"])))))))
   OR (starts_with(COALESCE(b."ai_provider_ref", ''), ${OWN_KEY_PREFIX}) AND NOT EXISTS (SELECT 1 FROM "bots_ai_providers" p WHERE p."provider_id" = b."ai_provider_ref")))`;
 
 const NO_USAGE = 'Your account has no Universe AI usage right now';

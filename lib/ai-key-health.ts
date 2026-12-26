@@ -277,6 +277,8 @@ export type KeyCheck = (
   answered?: string[];
   /** Those of `refused` there is no credit for, so their owner is told that. */
   unpaid?: string[];
+  /** A model that answered while the check model did not (`standInOf`). */
+  standIn?: string;
 };
 
 /** A refusal of this one model: the provider has no such model for this key, or answers it 403. */
@@ -396,7 +398,7 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
       const found = rest.candidates.length > 0 || used.length > 0 ? await firstOf(rest, used) : null;
       // Not every model could say: busy or no answer is no word on the account, so the key stays as it is
       if (found && !found.ok && (found.momentary || !oneModels(found)) && found.reason !== 'rejected') return { ok: false, busy: true, message: found.message };
-      if (found?.ok) return { ok: true, refused: [asked], ...(chat.reason === 'credit' ? { unpaid: [asked] } : {}), ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}) };
+      if (found?.ok) return { ok: true, refused: [asked], standIn: found.model, ...(chat.reason === 'credit' ? { unpaid: [asked] } : {}), ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}) };
       // ...and with none, no credit is the account's, and a refused request is no reply: a Down key is left as it is
       return chat.reason === 'credit' ? failed(chat) : { ok: false, busy: true, message: chat.message };
     }
@@ -933,7 +935,7 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
   // A reply worked while this was asked: nothing is marked on older word. Looked at in the same step as the mark is written, and
   // only for the run that was seen (a new one started since has not reached its count, or carries another name)
   const stillTheRun = run && seen ? { [run]: { gte: Math.max(1, seen[run]) }, ...(run === 'refusedInARow' && seen.checkClaim ? { checkClaim: seen.checkClaim } : {}) } : {};
-  const marked = await markModels(key, { refused: [failing], ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}), ...(credit ? { unpaid: [failing] } : {}) }, { onReplies: trustReplies && run === 'failedReplies', seen: refusedModels(key.settings), only: stillTheRun });
+  const marked = await markModels(key, { refused: [failing], standIn: found.model, ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}), ...(credit ? { unpaid: [failing] } : {}) }, { onReplies: trustReplies && run === 'failedReplies', seen: refusedModels(key.settings), only: stillTheRun });
   if (!marked) return 'answers';
   await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, downSince: null, ...keyConfigWhere(key) }, data: { failedReplies: 0, refusedInARow: 0 } });
   return 'alone';

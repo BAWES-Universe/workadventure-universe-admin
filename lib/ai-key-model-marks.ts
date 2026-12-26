@@ -5,7 +5,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, probeChat } from '@/lib/ai-key-models';
 import { RECHECK_MS } from '@/lib/key-recheck';
-import { refusedModels } from '@/lib/ai-key-model-list';
+import { refusedModels, standInOf } from '@/lib/ai-key-model-list';
 import { keyConfigWhere } from '@/lib/ai-key-refusals';
 import { addNotice, clearNotices } from '@/lib/notices';
 
@@ -47,7 +47,7 @@ async function changeMarks(key: MarkedKey, change: (marks: Record<string, string
  */
 export async function markModels(
   key: MarkedKey,
-  { refused = [], answered = [], unpaid = [] }: { refused?: string[]; answered?: string[]; unpaid?: string[] },
+  { refused = [], answered = [], unpaid = [], standIn }: { refused?: string[]; answered?: string[]; unpaid?: string[]; /** A model that answered while the refused one did not. */ standIn?: string },
   /** `seen`: the marks as they were when the models were asked. An answer takes off only the mark that was there then, never a later one. */
   /** `only`: what the key's row must still say for anything to be written, looked at with the row held. */
   { quiet = false, onReplies = false, seen, only }: { quiet?: boolean; onReplies?: boolean; seen?: Record<string, string>; only?: Prisma.BotsAiProviderWhereInput } = {},
@@ -76,6 +76,8 @@ export async function markModels(
     const next = { ...marks };
     for (const model of back) delete next[model];
     for (const model of refused) next[model] = now;
+    // What Bricks with no lend reply with while the check model is marked (`standInOf`)
+    if (standIn && refused.length > 0) settings.standIn = ids([standIn])[0];
     return next;
   }, only);
   if (written && key.ownerId) await tellOwner(key.ownerId, key, quiet ? [] : added, cleared, now, unpaid);
@@ -233,7 +235,7 @@ async function neededModels(key: MarkedKey & { model?: string | null }): Promise
   const kind = info?.kind;
   const picked = seeing.map((brick) => (brick.behaviorConfig as { vision?: { model?: unknown } } | null)?.vision?.model);
   const documented = Object.entries(info?.knownFacts ?? {}).flatMap(([model, fact]) => (fact.vision === true ? [model] : []));
-  const named = [key.model, ...bricks.map((brick) => brick.aiModel), ...lends.flatMap((lend) => (Array.isArray(lend.models) ? lend.models : [])), ...picked, ...documented];
+  const named = [key.model, standInOf(key.settings), ...bricks.map((brick) => brick.aiModel), ...lends.flatMap((lend) => (Array.isArray(lend.models) ? lend.models : [])), ...picked, ...documented];
   return new Set(named.filter((model): model is string => typeof model === 'string').map((model) => (kind ? cleanModelId(model, kind) : model)));
 }
 

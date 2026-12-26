@@ -104,7 +104,7 @@ function withTools(list: { models: string[]; facts: ModelFactsById }, label: str
 }
 
 /** What a key's settings remember about single models (lib/ai-key-model-marks.ts, lib/ai-key-health.ts). */
-const MODEL_MEMORY = ['refusedModels', 'tripped', 'failedOn'] as const;
+const MODEL_MEMORY = ['refusedModels', 'tripped', 'failedOn', 'standIn'] as const;
 
 export async function editSavedKey(ownerId: string, id: string, input: KeyEditInput): Promise<KeyEditResult> {
   const key = await loadOwnKey(ownerId, id);

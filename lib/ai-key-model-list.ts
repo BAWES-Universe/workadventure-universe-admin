@@ -220,12 +220,20 @@ export function wantedModel(bot: { aiModel: string | null }, key: ServedKey, len
   return firstForBots(lend, key);
 }
 
+/** The model that answered when another was marked (lib/ai-key-model-marks.ts), or null. */
+export function standInOf(settings: unknown): string | null {
+  const saved = (settings as { standIn?: unknown } | null)?.standIn;
+  return typeof saved === 'string' && saved ? saved : null;
+}
+
 /** The model a bot can be served: the one it wants, else another it may use that works. Null when none is left. */
 function workingModel(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): string | null {
   const wanted = wantedModel(bot, key, lend);
   if (wanted && !isRefusedModel(key.settings, wanted)) return wanted;
-  // With no lend the check model is the only other one: it has answered a real request, a listed one may never have been asked
-  const others = (lend ?? [key.model]).filter(
+  // With no lend the others are ones that have answered: the check model, and while that is marked, the one that answered in its place
+  // (`standIn`, saved by the check that marked it). A listed model may never have been asked
+  const own = key.model && !isRefusedModel(key.settings, key.model) ? key.model : standInOf(key.settings);
+  const others = (lend ?? [own]).filter(
     (model): model is string => !!model && !isRefusedModel(key.settings, model) && canCallTools(modelFactsOf({ settings: key.settings, model: key.model }, model)),
   );
   return others.length > 0 ? firstForBots(others, key) : null;

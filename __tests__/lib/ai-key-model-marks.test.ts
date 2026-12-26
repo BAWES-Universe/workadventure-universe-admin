@@ -66,6 +66,27 @@ describe('markModels', () => {
   });
 });
 
+describe('the model that answered in a marked check model’s place', () => {
+  const at = '2026-12-26T00:00:00.000Z';
+  const settings = (marks: Record<string, string>, standIn?: string) => ({ kind: 'openai', refusedModels: marks, ...(standIn ? { standIn } : {}) });
+  const on = (marks: Record<string, string>, standIn?: string) => ({ model: 'gpt-a', settings: settings(marks, standIn) });
+
+  it('is kept with the mark', async () => {
+    await markModels(key, { refused: ['gpt-a'], standIn: 'gpt-c' });
+    expect(stored.standIn).toBe('gpt-c');
+  });
+
+  it('serves a Brick with no lend while the check model is marked, and only then', () => {
+    expect(servedModel({ aiModel: null }, on({ 'gpt-a': at }, 'gpt-c'), null)).toBe('gpt-c');
+    expect(noModelWorks({ aiModel: null }, on({ 'gpt-a': at }, 'gpt-c'), null)).toBe(false);
+    // The check model working comes first, and a lend keeps to its own list
+    expect(servedModel({ aiModel: 'gpt-b' }, on({ 'gpt-b': at }, 'gpt-c'), null)).toBe('gpt-a');
+    expect(noModelWorks({ aiModel: null }, on({ 'gpt-a': at }, 'gpt-c'), ['gpt-a'])).toBe(true);
+    // Marked itself, it is served to nobody
+    expect(noModelWorks({ aiModel: null }, on({ 'gpt-a': at, 'gpt-c': at }, 'gpt-c'), null)).toBe(true);
+  });
+});
+
 describe('asking a refused model again', () => {
   const at = new Date('2026-12-25T10:00:00Z');
   const marks = { 'gpt-a': '2026-12-25T09:00:00.000Z', 'gpt-b': '2026-12-25T09:59:00.000Z' };

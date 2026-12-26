@@ -1486,7 +1486,7 @@ describe('health is kept for each model', () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
     const broke = { ok: false, reason: 'credit', status: 402, message: 'no credit' };
     chat.mockResolvedValueOnce(broke).mockResolvedValue({ ok: true });
-    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true })).toEqual({ ok: true, refused: ['deepseek-v4-flash'], unpaid: ['deepseek-v4-flash'] });
+    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true })).toEqual({ ok: true, refused: ['deepseek-v4-flash'], standIn: 'deepseek-v4-pro', unpaid: ['deepseek-v4-flash'] });
     chat.mockReset().mockResolvedValue(broke);
     const none = await checkKey({ ...hosted, model: 'deepseek-v4-flash' }, { askChat: true });
     expect(none).toMatchObject({ ok: false, reason: 'credit' });
@@ -1496,7 +1496,7 @@ describe('health is kept for each model', () => {
   it('a Down key whose check model turns the test down comes back when another replies, with the choice unchanged', async () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
     chat.mockResolvedValueOnce({ ok: false, reason: 'request', message: 'no' }).mockResolvedValue({ ok: true });
-    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash', downSince: new Date('2026-12-25T00:00:00.000Z') })).toEqual({ ok: true, refused: ['deepseek-v4-flash'] });
+    expect(await checkKey({ ...hosted, model: 'deepseek-v4-flash', downSince: new Date('2026-12-25T00:00:00.000Z') })).toEqual({ ok: true, refused: ['deepseek-v4-flash'], standIn: 'deepseek-v4-pro' });
   });
 
   /** A Working key one failure into a run, with two listed models; `working` are the ones that answer a tiny request. */
