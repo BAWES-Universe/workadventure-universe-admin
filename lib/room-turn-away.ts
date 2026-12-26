@@ -262,17 +262,26 @@ export async function hiddenFrom(viewerId: string | null, userIds: string[]): Pr
   );
 }
 
-/** Asks the game to send these out of the room at this address, with this screen. */
+/**
+ * Asks the game to send these out of the room at this address, with this screen. A batch it fails does not stop the
+ * ones after it; the first failure is thrown at the end.
+ */
 async function sendOut(game: Game, roomUrl: string, userUuids: string[], screen: Awaited<ReturnType<typeof closedRoomScreen>>): Promise<void> {
+  const failed: unknown[] = [];
   for (let from = 0; from < userUuids.length; from += BATCH) {
-    const response = await fetch(new URL('/room/turn-away', game.playUrl), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: game.token },
-      body: JSON.stringify({ roomUrl, userUuids: userUuids.slice(from, from + BATCH), screen }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (!response.ok) throw new Error(`The game answered ${response.status} to turning people away`);
+    try {
+      const response = await fetch(new URL('/room/turn-away', game.playUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: game.token },
+        body: JSON.stringify({ roomUrl, userUuids: userUuids.slice(from, from + BATCH), screen }),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      if (!response.ok) throw new Error(`The game answered ${response.status} to turning people away`);
+    } catch (error) {
+      failed.push(error);
+    }
   }
+  if (failed.length > 0) throw failed[0];
 }
 
 /**

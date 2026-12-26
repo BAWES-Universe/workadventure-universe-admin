@@ -188,6 +188,22 @@ describe('turning away the people inside', () => {
     expect(console.error).toHaveBeenCalledWith('Could not turn people away from a room:', expect.any(Error));
   });
 
+  it('still sends the later batches when the game fails one', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    gameWith(() => Array.from({ length: 501 }, (_, index) => `guest-${index}`));
+    const game = fetchMock.getMockImplementation()!;
+    let failOnce = true;
+    fetchMock.mockImplementation(async (url: URL, init: RequestInit) => {
+      if (url.pathname === '/room/turn-away' && failOnce) {
+        failOnce = false;
+        return new Response('Could not tell every back server', { status: 503 });
+      }
+      return game(url, init);
+    });
+    await turnAwayThoseInside({ id: 'finance' });
+    expect(sent().map((call) => call.userUuids.length)).toEqual([500, 1]);
+  });
+
   it('tells the game which roles the room is now open to', async () => {
     gameWith(() => ['u-ali']);
     await turnAwayThoseInside({ id: 'finance' });

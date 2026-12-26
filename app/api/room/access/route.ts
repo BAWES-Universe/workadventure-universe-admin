@@ -663,6 +663,9 @@ export async function GET(request: NextRequest) {
       // For a room open to chosen roles: the game keeps its name and address from people who hold none of them
       const roomOpenTo = await openToKeys({ isPublic: entering.isPublic, enterRoleIds: entering.enterRoleIds, world: worldData });
       if (roomOpenTo) response.roomOpenTo = roomOpenTo;
+      // For a private room the game keeps its name and address from anyone Orbit has not said may be told, also while
+      // it cannot ask
+      if (!entering.isPublic || !worldData.isPublic || !worldData.universe.isPublic) response.roomPrivate = true;
       
       return NextResponse.json(response);
     } catch (parseError) {
