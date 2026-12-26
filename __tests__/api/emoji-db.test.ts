@@ -259,7 +259,7 @@ run('universe emojis', () => {
 
     it('know the universe by the room’s address, and nothing else', async () => {
       const listed = await listRoute(json({ roomUrl: here, person: { signedIn: false } }));
-      expect((await listed.json()).universeName).toMatch(/^Team /);
+      expect(await listed.json()).toMatchObject({ universeId: universe, universeName: expect.stringMatching(/^Team /) });
       for (const roomUrl of [roomIn('no-such-universe'), 'https://play.example.test/_/global/map.json', 'not an address']) {
         expect((await listRoute(json({ roomUrl, person: { signedIn: false } }))).status).toBe(404);
       }
