@@ -363,9 +363,6 @@ export async function POST(request: NextRequest) {
       body.description = null;
     }
     
-    // Debug logging
-    console.log('Creating universe with data:', JSON.stringify(body, null, 2));
-    
     const data = createUniverseSchema.parse(body);
 
     if (refusesFeaturedChange(canFeature, data.featured, false)) {

@@ -243,6 +243,30 @@ describe('artifacts', () => {
     });
   });
 
+  describe('addresses with no id, as a built app calls them', () => {
+    const built = (handler: unknown, body: object) =>
+      (handler as (request: NextRequest, context: { params: undefined }) => Promise<Response>)(
+        new NextRequest('http://localhost:3333/api/artifacts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ADMIN_TOKEN}` },
+          body: JSON.stringify(body),
+        }),
+        { params: undefined },
+      );
+
+    it('saves a new page', async () => {
+      const response = await built(make, { botId: 'bot1', person: person('owner'), chat: NEARBY, title: 'Quests board', kind: 'page', content: APP });
+      expect(response.status).toBe(200);
+      expect(db.artifacts).toHaveLength(1);
+    });
+
+    it('lists what a person made', async () => {
+      await makeApp();
+      const response = await built(mine, { person: person('owner') });
+      expect(response.status).toBe(200);
+    });
+  });
+
   describe('change', () => {
     it('applies small edits as a new version and keeps the old one', async () => {
       const made = await makeApp();

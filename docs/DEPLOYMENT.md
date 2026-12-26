@@ -114,7 +114,6 @@ UPLOADER_URL=https://uploader.example.com
 S3_CDN_USER_REFS_PUBLIC_URL=
 S3_CDN_BOT_GENS_PUBLIC_URL=
 START_ROOM_URL=https://example.com/start.tmj
-DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 ```
 
 ### Container Port
