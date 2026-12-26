@@ -1564,7 +1564,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   }
   if (!kinds || kinds.includes('watch')) {
     try {
-      for (const { apps, ...pause } of await claimAppUsePauses(now, noticeRetry, limit)) held.push({ ...pause, kind: 'watch', words: apps.join(', '), apps });
+      for (const { apps, ...pause } of await claimAppUsePauses(now, noticeRetry, limit)) held.push({ ...pause, kind: 'watch', apps });
     } catch (error) {
       console.error('[BrickItems] Could not read which Apps wait for App use:', error instanceof Error ? error.message : 'unknown');
     }

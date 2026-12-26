@@ -133,6 +133,8 @@ export interface AppUsePause {
   userId: string;
   matrixUserId: string | null;
   apps: string[];
+  /** The first of those watches in their own words: the line is said in the language they are written in. */
+  words: string;
   timeZone: string;
   resumesAt: string;
   waitId: string;
@@ -179,6 +181,7 @@ export async function claimAppUsePauses(now: Date, retryMs: number, limit: numbe
           userId: first.item.owner.uuid,
           matrixUserId: first.item.owner.matrixChatId,
           apps: [...new Set(rows.map((row) => row.appName))],
+          words: first.item.words,
           timeZone: first.item.timeZone,
           resumesAt: month.end.toISOString(),
           waitId: first.noRoomSince!.toISOString(),
