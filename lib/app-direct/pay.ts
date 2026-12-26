@@ -1271,10 +1271,14 @@ export interface Menu {
   items: ItemView[];
 }
 
-export async function pageMenu(artifactId: string): Promise<Menu | null> {
-  const job = await prisma.appPageJob.findUnique({ where: { artifactId }, select: { status: true, currency: true, items: true, owner: { select: { name: true } } } });
+/**
+ * The list of a page with items, for someone who sees the latest version (`seesLatest`: its owner and the people in its chat) or only the
+ * published one. Items and prices set on a version newer than the one they are shown are not told to them.
+ */
+export async function pageMenu(artifactId: string, seesLatest: boolean): Promise<Menu | null> {
+  const job = await prisma.appPageJob.findUnique({ where: { artifactId }, select: { status: true, currency: true, items: true, artifactVersion: true, artifact: { select: { latestVersion: true, publishedVersion: true } }, owner: { select: { name: true } } } });
   const items = job?.status === 'active' ? itemsOf(job.items) : null;
-  if (!job || !items) return null;
+  if (!job || !items || shownVersionFor(job.artifact, seesLatest) < job.artifactVersion) return null;
   // Never an address: an account named after its email is shown with no name at all
   const name = cleanWords(job.owner.name, 60);
   return { currency: job.currency, exponent: currencyExponent(job.currency) ?? 2, seller: name && !name.includes('@') ? name : null, items: itemViews(items, job.currency) };

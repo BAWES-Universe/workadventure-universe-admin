@@ -60,14 +60,18 @@ export const itemsOf = (value: unknown): PageItem[] | null => (Array.isArray(val
 export const linesOf = (value: unknown): OrderLine[] | null => (Array.isArray(value) && value.length > 0 && value.every(isLine) ? value : null);
 
 /**
+ * An id for an item the page has not had. Never counted up from the items there are now: a removed item's number would be given again, and
+ * a basket made before the change would buy the new item.
+ */
+const newId = (): string => `i${globalThis.crypto.randomUUID().slice(0, 8)}`;
+
+/**
  * The items the owner asked for, ready to save. An item of the same name as one the page already has keeps its id and whether it is sold
  * out, so setting a price again does not put a sold-out item back on sale.
  */
 export function newItems(input: { name: string; amount: unknown }[], before: PageItem[] | null, toMinor: (amount: unknown) => number | null): PageItem[] | { message: string } {
   if (input.length === 0 || input.length > ITEMS_MOST) return { message: `A page can list between 1 and ${ITEMS_MOST} items` };
   const kept = new Map((before ?? []).map((item) => [item.name.toLowerCase(), item]));
-  // An id is never given to a different item: the ones the page has had stay taken
-  let next = Math.max(0, ...(before ?? []).map((item) => Number(item.id.slice(1)) || 0));
   const seen = new Set<string>();
   const items: PageItem[] = [];
   for (const one of input) {
@@ -78,7 +82,7 @@ export function newItems(input: { name: string; amount: unknown }[], before: Pag
     const amountMinor = toMinor(one.amount);
     if (amountMinor === null) return { message: `The price of ${name} must be more than zero, with no more decimals than the currency has` };
     const old = kept.get(name.toLowerCase());
-    items.push({ id: old?.id ?? `i${(next += 1)}`, name, amountMinor, soldOut: old?.soldOut ?? false });
+    items.push({ id: old?.id ?? newId(), name, amountMinor, soldOut: old?.soldOut ?? false });
   }
   return items;
 }

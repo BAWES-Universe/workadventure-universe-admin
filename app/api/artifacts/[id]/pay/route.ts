@@ -91,7 +91,7 @@ export const POST = artifactRoute('POST /api/artifacts/:id/pay', 'game', schema,
     return { ...view, ...(view.status === 'paid' ? { sentWords: await hasSentWords(params.id, buyerKeys) } : {}), buyer };
   }
   if (!body.start) {
-    const menu = await pageMenu(params.id);
+    const menu = await pageMenu(params.id, seesLatest);
     return { enabled: await pageTakesPayments(params.id), ...(menu ? { menu } : {}) };
   }
   if (body.intentId && !buyerKey) throw new ArtifactError('buyer_required', 400, 'Say who is asking.');

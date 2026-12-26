@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { basketTotal, type BasketLine } from '@/lib/page-payments-host';
 
 /**
@@ -41,6 +41,45 @@ export const ORDER_WORDS = {
   },
 } as const;
 
+/**
+ * The order covers the page, so the page under it takes no focus and no click while it is open: focus moves into the order, and goes back to
+ * where it was when the order closes.
+ */
+function useModal() {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const dialog = box.current;
+    if (!dialog) return;
+    const before = document.activeElement;
+    const still: Element[] = [];
+    for (let node: Element = dialog; node !== document.body && node.parentElement; node = node.parentElement) {
+      for (const beside of Array.from(node.parentElement.children)) {
+        if (beside === node || beside.hasAttribute('inert')) continue;
+        beside.setAttribute('inert', '');
+        still.push(beside);
+      }
+    }
+    dialog.focus();
+    return () => {
+      still.forEach((element) => element.removeAttribute('inert'));
+      if (before instanceof HTMLElement && before.isConnected) before.focus();
+    };
+  }, []);
+  return box;
+}
+
+/** Tab goes round inside the order. */
+function keepTabInside(event: KeyboardEvent<HTMLElement>) {
+  if (event.key !== 'Tab') return;
+  const stops = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'));
+  const [first, last] = [stops[0], stops.at(-1)];
+  if (!first || !last) return;
+  const at = document.activeElement;
+  if (event.shiftKey ? at !== first && at !== event.currentTarget : at !== last) return;
+  event.preventDefault();
+  (event.shiftKey ? last : first).focus();
+}
+
 const languageNow = () => (navigator.language.toLowerCase().startsWith('ar') ? 'ar' : 'en');
 const noChange = () => () => undefined;
 
@@ -49,6 +88,12 @@ export function OrderCheck({ basket, onBack, onPay }: { basket: BasketLine; onBa
   const words = ORDER_WORDS[language];
   const [note, setNote] = useState(basket.note ?? '');
   const [contact, setContact] = useState(basket.contact ?? '');
+  const dialog = useModal();
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Escape' || event.nativeEvent.isComposing) return keepTabInside(event);
+    event.preventDefault();
+    onBack(note, contact);
+  };
   const { menu, picked, problem } = basket;
   const money = (minor: number) => `${(minor / 10 ** menu.exponent).toFixed(menu.exponent)} ${menu.currency}`;
   const soldOut = picked.some((one) => menu.items.find((item) => item.id === one.id)?.soldOut);
@@ -56,7 +101,7 @@ export function OrderCheck({ basket, onBack, onPay }: { basket: BasketLine; onBa
   const field = 'h-11 w-full min-w-0 rounded-xl border border-white/[.12] bg-white/[.06] px-4 text-[14px] text-[#f3f1fa]';
 
   return (
-    <div role="dialog" aria-modal="true" aria-label={words.title} dir={language === 'ar' ? 'rtl' : 'ltr'} data-testid="orderCheck" className="fixed inset-0 z-30 flex flex-col overflow-y-auto bg-[#14121e] text-start text-[14px] text-[#f3f1fa] [font-family:var(--font-inter),system-ui,sans-serif]">
+    <div ref={dialog} tabIndex={-1} onKeyDown={onKeyDown} role="dialog" aria-modal="true" aria-label={words.title} dir={language === 'ar' ? 'rtl' : 'ltr'} data-testid="orderCheck" className="fixed inset-0 z-30 flex flex-col overflow-y-auto bg-[#14121e] outline-none text-start text-[14px] text-[#f3f1fa] [font-family:var(--font-inter),system-ui,sans-serif]">
       <div className="mx-auto flex w-full max-w-[460px] flex-1 flex-col gap-3 p-4">
         <header className="flex items-center gap-3">
           <button type="button" aria-label={words.back} onClick={() => onBack(note, contact)} data-testid="orderBack" className="grid size-10 place-items-center rounded-full border-0 bg-white/[.08] text-[18px] text-white">

@@ -122,3 +122,59 @@ describe('buying from a page with items', () => {
     host.destroy();
   });
 });
+
+describe('the list and the order, when the page under them changes', () => {
+  const menu = { currency: 'KWD', exponent: 3, seller: null, items: [{ id: 'i1', name: 'Cedar', amount: '3.000', amountMinor: 3000, soldOut: false }] };
+  const frameOf = (told: Record<string, unknown>[]) => ({ postMessage: (message: Record<string, unknown>) => told.push(message) }) as unknown as Window;
+
+  it('does not open an order again for a page that is gone', async () => {
+    const told: Record<string, unknown>[] = [];
+    const frame = frameOf(told);
+    let answer: (menu: unknown) => void = () => undefined;
+    let asked = 0;
+    const fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST') return { ok: false, status: 409, json: async () => ({ code: 'price_changed' }) } as Response;
+      asked += 1;
+      // The first list is read at once; the one asked after the refusal is held
+      const body = asked === 1 ? Promise.resolve({ menu }) : new Promise((resolve) => (answer = resolve));
+      return { ok: true, status: 200, json: () => body } as unknown as Response;
+    });
+    const host = createPagePaymentsHost({ artifactId: 'a1', frame: () => frame, fetch, storage: null, tabStorage: null, indexedDB: null, randomId: (length) => 'k'.repeat(length), version: 2 });
+    let line: PayLine | undefined;
+    host.subscribe((next) => (line = next));
+    const wait = () => new Promise((resolve) => setTimeout(resolve, 20));
+    const say = async (data: Record<string, unknown>) => {
+      host.onMessage({ source: frame, data: { universe: 'use-app', app: 'pay', ...data } });
+      await wait();
+    };
+    await say({ session: 's1', request: 'r1', items: [{ id: 'i1', qty: 1 }] });
+    host.confirmBasket('', '');
+    await wait();
+    // A reload: the new page speaks while the list is still being read
+    await say({ session: 's2', request: 'r2', items: [{ id: 'i1', qty: 1 }] });
+    answer({ menu });
+    await wait();
+    expect(line?.basket).toBeFalsy();
+    // Nothing is left busy: the new page can order
+    await say({ session: 's2', request: 'r3', menu: true });
+    await say({ session: 's2', request: 'r4', items: [{ id: 'i1', qty: 1 }] });
+    expect(told.filter((message) => message.status === 'busy').map((message) => message.request)).toEqual(['r2']);
+    host.destroy();
+  });
+
+  it('gives up a list whose body never ends', async () => {
+    jest.useFakeTimers();
+    try {
+      const told: Record<string, unknown>[] = [];
+      const frame = frameOf(told);
+      const fetch = jest.fn(async () => ({ ok: true, status: 200, json: () => new Promise(() => undefined) }) as unknown as Response);
+      const host = createPagePaymentsHost({ artifactId: 'a1', frame: () => frame, fetch, storage: null, tabStorage: null, indexedDB: null });
+      host.onMessage({ source: frame, data: { universe: 'use-app', app: 'pay', session: 's1', request: 'm1', menu: true } });
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+      expect(told).toEqual([{ universe: 'app-result', status: 'unavailable', request: 'm1', session: 's1' }]);
+      host.destroy();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});

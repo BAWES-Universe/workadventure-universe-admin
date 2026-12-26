@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { appsRoute, preflight } from '@/lib/me-apps-route';
-import { pageSales, SALE_FILTERS } from '@/lib/app-direct/sales';
+import { pageSales, readCursor, SALE_FILTERS } from '@/lib/app-direct/sales';
 import { NOT_FOUND } from '@/lib/app-connections';
 
 export const runtime = 'nodejs';
@@ -25,9 +25,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       const time = new Date(query.get(name) ?? '');
       return Number.isNaN(time.getTime()) ? undefined : time;
     };
-    const time = dateOf('before');
+    const cursor = readCursor(query.get('before'));
     const sales = await pageSales(user.id, jobId, {
-      before: time ? { kind: query.get('kind') === 'test' ? 'test' : 'live', time } : undefined,
+      before: cursor ? { kind: query.get('kind') === 'test' ? 'test' : 'live', ...cursor } : undefined,
       filter: SALE_FILTERS.find((filter) => filter === query.get('filter')),
       q: query.get('q') ?? undefined,
       today: dateOf('today'),

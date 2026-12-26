@@ -59,7 +59,7 @@ export interface SaleView {
 
 export interface SalesList {
   orders: SaleView[];
-  /** Ask with `before` set to this for the ones before these; null when there are none. */
+  /** Ask with `before` set to this for the ones before these; null when there are none. The sender reads nothing into it. */
   next: string | null;
 }
 
@@ -87,7 +87,8 @@ export interface Sales {
 }
 
 export interface SalesAsk {
-  before?: { kind: 'live' | 'test'; time: Date };
+  /** Where the list shown so far ends: the oldest sale's time and, so that sales made in the same instant are not skipped, its id. */
+  before?: { kind: 'live' | 'test'; time: Date; id?: string };
   filter?: SaleFilter;
   /** A buyer's name, an item or an order number. */
   q?: string;
@@ -105,6 +106,13 @@ function stateOfSale(order: SaleRow): SaleState {
   if (order.status !== 'paid') return 'cant_confirm';
   if (order.refundedAt) return order.refundPartial ? 'partly_refunded' : 'refunded';
   return order.sentAt ? 'sent' : 'paid';
+}
+
+/** `next` as it is sent back in `before`; one without an id (made before this) is a time alone. */
+export function readCursor(before: string | null): { time: Date; id?: string } | undefined {
+  const [at, id] = (before ?? '').split('_', 2);
+  const time = new Date(at);
+  return Number.isNaN(time.getTime()) ? undefined : { time, ...(id ? { id } : {}) };
 }
 
 const accountOf = (order: SaleRow): string | null => (order.buyerName && order.buyerKey?.startsWith('acct:') ? order.buyerKey.slice('acct:'.length) : null);
@@ -168,21 +176,24 @@ async function idsMatching(ownerId: string, artifactId: string, words: string): 
  */
 async function rowsOf(ownerId: string, artifactId: string, test: boolean, ask: SalesAsk, ids: string[] | null): Promise<{ shown: SaleRow[]; next: string | null }> {
   const size = ask.all ? SALES_EXPORT : SALES_PAGE;
-  const before = ask.before && (ask.before.kind === 'test') === test ? ask.before.time : undefined;
+  const before = ask.before && (ask.before.kind === 'test') === test ? ask.before : undefined;
+  const earlier: Prisma.AppPageOrderWhereInput[] = before
+    ? [before.id ? { OR: [{ createdAt: { lt: before.time } }, { createdAt: before.time, id: { lt: before.id } }] } : { createdAt: { lt: before.time } }]
+    : [];
   const rows = await prisma.appPageOrder.findMany({
     where: {
       artifactId,
       ownerId,
       ...(ids ? { id: { in: ids } } : {}),
-      ...(before ? { createdAt: { lt: before } } : {}),
-      AND: [FILTERS[ask.filter ?? 'all'], test ? { mode: 'test' } : LIVE],
+      AND: [FILTERS[ask.filter ?? 'all'], test ? { mode: 'test' } : LIVE, ...earlier],
     },
-    orderBy: { createdAt: 'desc' },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     take: size + 1,
     include: { connection: { select: { name: true } } },
   });
   const shown = rows.slice(0, size);
-  return { shown, next: rows.length > size ? shown[shown.length - 1].createdAt.toISOString() : null };
+  const last = shown.at(-1);
+  return { shown, next: rows.length > size && last ? `${last.createdAt.toISOString()}_${last.id}` : null };
 }
 
 /** What was taken, less what was given back. A part refund the service names no amount for cannot be taken off: the sale says "part refunded". */
@@ -322,13 +333,20 @@ function givenBack(order: { amountMinor: number; currency: string }, shown: unkn
 }
 
 /**
+ * What one look for a refund came to. `changed`: what the sale holds about money given back is new. `unchanged`: asked and nothing new, or
+ * there is nothing that could be asked. `wait`: not asked (asked a moment ago, the hour's budget, no time left) or overtaken by a later
+ * look. `unanswered`: the service gave nothing that could be read. The last two mean: look again later.
+ */
+export type RefundLook = 'changed' | 'unchanged' | 'wait' | 'unanswered';
+
+/**
  * Asks the payment service whether a paid order has been refunded, in part or in whole. Only its own record, read with the key, for this
  * very order, marks it. One look at a time per order, spaced by `spacingSeconds`, within the same hourly numbers as payment looks.
- * True when the look found something new.
+ * `until` is when the pass this look is part of has to be over: the service is not waited on past it.
  */
-export async function lookForRefund(orderId: string, spacingSeconds: number, deps: GuardDeps = {}): Promise<boolean> {
+export async function lookForRefund(orderId: string, spacingSeconds: number, deps: GuardDeps = {}, until?: number): Promise<RefundLook> {
   const order = await prisma.appPageOrder.findUnique({ where: { id: orderId }, include: { connection: true } });
-  if (!order || order.status !== 'paid' || (order.refundedAt && !order.refundPartial)) return false;
+  if (!order || order.status !== 'paid' || (order.refundedAt && !order.refundPartial)) return 'unchanged';
   // An app that was disconnected: the page's app as it is now is asked, and believed only for a record that names this very order
   const page = order.connection ? null : await prisma.appPageJob.findUnique({ where: { artifactId: order.artifactId }, include: { connection: true } });
   const connection = order.connection ?? (page && page.ownerId === order.ownerId ? page.connection : null);
@@ -345,9 +363,11 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
   if (!connection || !definition || !lookup || !order.providerRef || !key) {
     // Nothing can ask about this order now: it goes to the back of the line, so it never keeps others from being looked at
     await prisma.appPageOrder.updateMany({ where: { id: order.id }, data: { refundCheckedAt: new Date() } });
-    return false;
+    return 'unchanged';
   }
   const limits = await getBrickLimits();
+  const timeLeft = () => (until === undefined ? Number.POSITIVE_INFINITY : until - Date.now());
+  if (timeLeft() <= 0) return 'wait';
   const now = new Date();
   const claimed = await prisma
     .$transaction(async (tx) => {
@@ -370,41 +390,58 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
       if (error instanceof NoRoom) return false;
       throw error;
     });
-  if (!claimed) return false;
+  if (!claimed) return 'wait';
+  // A look the pass had no time to finish gives its turn back, so the next pass asks about this order first
+  const giveBack = async (): Promise<RefundLook> => {
+    await prisma.appPageOrder.updateMany({ where: { id: order.id, refundCheckedAt: now }, data: { refundCheckedAt: order.refundCheckedAt } });
+    return 'wait';
+  };
+  const whole = limits.keyCallSeconds * 1000;
+  const left = timeLeft();
+  if (left <= 0) return giveBack();
   let answer;
   try {
     const built = buildRequest(definition, lookup.operation, { [lookup.idParam]: order.providerRef }, key);
-    answer = await guardedRequest({ ...built, timeoutMs: limits.keyCallSeconds * 1000, maxBytes: limits.keyAnswerKb * 1024 }, deps);
+    answer = await guardedRequest({ ...built, timeoutMs: Math.min(whole, left), maxBytes: limits.keyAnswerKb * 1024 }, deps);
   } catch (error) {
-    if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, now);
-    if (error instanceof RequestError || error instanceof GuardError) return false;
+    if (serviceDidNotAnswer(error)) {
+      // Cut short by our own deadline says nothing about the service
+      if (left < whole) return giveBack();
+      await reportKeyNoAnswer(connection.id, now);
+    }
+    if (error instanceof RequestError || error instanceof GuardError) return 'unanswered';
     throw error;
   }
   if (answer.status === 401 || answer.status === 403) {
     await reportConnectionSignIn(connection.id, { state: 'expired', status: answer.status }, now).catch(() => undefined);
-    return false;
+    return 'unanswered';
   }
-  if (answer.redirected || answer.truncated || answer.status < 200 || answer.status >= 300) return false;
+  if (answer.redirected || answer.truncated || answer.status < 200 || answer.status >= 300) return 'unanswered';
   await reportKeyWorked(connection.id, connection.keyVersion, now).catch(() => undefined);
   let record: unknown;
   try {
     record = pickFields(JSON.parse(answer.body), definition.operations.find((candidate) => candidate.id === lookup.operation)?.returns ?? []);
   } catch {
-    return false;
+    return 'unanswered';
   }
-  if (valueAt(record, lookup.orderPath) !== order.id) return false;
+  if (valueAt(record, lookup.orderPath) !== order.id) return 'unanswered';
   const states = lookup.refundStates ?? [];
   const status = valueAt(record, lookup.statusPath);
   const shown = lookup.refundPath ? valueAt(record, lookup.refundPath) : undefined;
-  const refunded =
-    (typeof status === 'string' && states.includes(status)) ||
-    shown === true ||
-    (typeof shown === 'number' && shown > 0) ||
-    (typeof shown === 'string' && (states.includes(shown) || Number(shown) > 0));
-  if (!refunded) return false;
+  // What the service says in so many words, apart from any amount it names
+  const stated = (typeof status === 'string' && states.includes(status)) || shown === true || (typeof shown === 'string' && states.includes(shown));
+  const amount = typeof shown === 'number' || typeof shown === 'string' ? amountToMinor(shown, order.currency) : null;
+  // An amount above zero that cannot be read exactly ("1e0", more decimals than the currency has) says neither how much went back nor that
+  // all of it did: on its own it marks nothing
+  if (!stated && amount === null) return (typeof shown === 'number' || typeof shown === 'string') && Number(shown) > 0 ? 'unanswered' : 'unchanged';
   const { partial, back } = givenBack(order, shown, status);
-  await prisma.appPageOrder.updateMany({ where: { id: order.id, ...NOT_ALL_BACK }, data: { refundedAt: order.refundedAt ?? now, refundPartial: partial, refundedMinor: back } });
-  return !order.refundedAt || !partial;
+  // Only the latest look writes a part, so an older one that answers late never replaces what a newer one read. All of it back is final
+  const moved = await prisma.appPageOrder.updateMany({
+    where: { id: order.id, ...NOT_ALL_BACK, ...(partial ? { refundCheckedAt: now } : {}) },
+    data: { refundedAt: order.refundedAt ?? now, refundPartial: partial, refundedMinor: back },
+  });
+  if (moved.count === 0) return 'wait';
+  return !order.refundedAt || order.refundPartial !== partial || order.refundedMinor !== back ? 'changed' : 'unchanged';
 }
 
 /**
@@ -430,7 +467,7 @@ export async function checkRefunds(ownerId: string, jobId: string, deps: GuardDe
   const refunded: string[] = [];
   for (const order of [...live, ...test]) {
     if (Date.now() >= until) break;
-    if (await lookForRefund(order.id, spacing, deps)) refunded.push(order.id);
+    if ((await lookForRefund(order.id, spacing, deps, until)) === 'changed') refunded.push(order.id);
   }
   return { refunded };
 }

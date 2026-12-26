@@ -588,8 +588,11 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
   /** What the page sells, asked fresh each time; null when it has no items (or it could not be asked). */
   const readMenu = async (): Promise<PayMenu | null> => {
     try {
-      const response = await bounded((signal) => ask(base, { cache: 'no-store', signal }));
-      const body = response.ok ? ((await response.json()) as { menu?: PayMenu }) : null;
+      // The answer is read inside the deadline too: one that starts and never ends is given up like one that never comes
+      const body = await bounded(async (signal) => {
+        const response = await ask(base, { cache: 'no-store', signal });
+        return response.ok ? ((await untilAborted(response.json(), signal)) as { menu?: PayMenu }) : null;
+      });
       return body?.menu && Array.isArray(body.menu.items) ? body.menu : null;
     } catch {
       return null;
@@ -703,6 +706,8 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
             const menu = await readMenu();
             const picked = menu ? basket.line.picked.filter((one) => menu.items.some((item) => item.id === one.id)) : [];
             if (destroyed) return;
+            // Another document spoke while this was asked: the order it came from is gone, so it is not opened again, and nothing waits on it
+            if (!isAsker(ticket)) return end({}, 'cancelled', request, ticket);
             if (menu && picked.length > 0) {
               ordering = { request, ticket };
               return publish({ basket: { menu, picked, problem: code, ...written } });

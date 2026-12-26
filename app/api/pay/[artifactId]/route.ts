@@ -31,7 +31,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if (!meOriginAllowed(request) || !(await isOpenByLink(artifactId))) return respond({ error: 'Not found' }, 404);
   const order = request.nextUrl.searchParams.get('order');
   if (!order) {
-    const menu = await pageMenu(artifactId);
+    const menu = await pageMenu(artifactId, false);
     return respond({ enabled: await pageTakesPayments(artifactId), ...(menu ? { menu } : {}) });
   }
   // Who is signed in now: an order made under an account is told only to that account (see `orderForArtifact`)
