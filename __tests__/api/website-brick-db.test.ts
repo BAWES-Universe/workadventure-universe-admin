@@ -484,6 +484,49 @@ run('a Brick on its owner’s website, in a real database', () => {
     await expect(visitorChat(siteKey, token)).rejects.toMatchObject({ code: 'chat_gone' });
   });
 
+  it('tells the visitor which file did not arrive, and sends only that file again', async () => {
+    await saveWebsite(brickId, sara.id, { filesOn: true, fileMbPerVisitor: 100, fileMbTotal: 500 });
+    const ip = '203.0.113.14';
+    const token = await visitor(ip);
+    const add = (name: string) => addVisitorFile({ siteKey, token, name, type: 'image/png', bytes: Buffer.from(name), ip }, store);
+    const [list, photo] = [await add('order-list.png'), await add('photo.png')];
+    const asked = handoff(token, { files: [list.id, photo.id], ip });
+    const first = await askForPerson(asked);
+    if (first.state !== 'deliver') throw new Error('not handed over');
+    await reportDelivery(asked.requestId, { outcome: 'sent', attempt: first.delivery.attempt, missed: [{ id: photo.id, why: 'too_big' }] });
+    expect(await visitorChat(siteKey, token)).toMatchObject({ sentFiles: [list.id], missedFiles: [{ id: photo.id, why: 'too_big', requestId: asked.requestId, sending: false }] });
+
+    // Only that file, with no question of its own, and not counted as asking for a person again
+    const smaller = await add('photo-small.png');
+    const people = () => prisma.websiteCount.count({ where: { botId: brickId, kind: 'person', ipHash: { not: '' } } });
+    const before = await people();
+    const again = handoff(token, { question: '', files: [smaller.id], again: { requestId: asked.requestId, fileId: photo.id }, ip });
+    const second = await askForPerson(again);
+    if (second.state !== 'deliver') throw new Error('not handed over');
+    expect(second.delivery.files.map((file) => file.name)).toEqual(['photo-small.png']);
+    expect(second.delivery.text).not.toContain('Their question');
+    expect(second.delivery.text).toContain('photo-small');
+    expect(await people()).toBe(before);
+    expect(await visitorChat(siteKey, token)).toMatchObject({ missedFiles: [{ id: photo.id, sending: true }] });
+    // Asked twice while it goes: nothing is recorded a second time
+    expect(await askForPerson(handoff(token, { question: '', files: [smaller.id], again: { requestId: asked.requestId, fileId: photo.id }, ip }))).toEqual({ state: 'pending' });
+
+    // It misses too, so it can be added once more; then it gets there
+    await reportDelivery(again.requestId, { outcome: 'sent', attempt: second.delivery.attempt, missed: [{ id: smaller.id, why: 'not_sent' }] });
+    expect(await visitorChat(siteKey, token)).toMatchObject({ sentFiles: [list.id], missedFiles: [{ id: photo.id, why: 'not_sent', sending: false }] });
+    const third = handoff(token, { question: '', files: [(await add('photo-again.png')).id], again: { requestId: asked.requestId, fileId: photo.id }, ip });
+    const last = await askForPerson(third);
+    if (last.state !== 'deliver') throw new Error('not handed over');
+    await reportDelivery(third.requestId, { outcome: 'sent', attempt: last.delivery.attempt });
+    const chat = await visitorChat(siteKey, token);
+    expect(chat.missedFiles).toEqual([]);
+    expect(chat.sentFiles).toContain(photo.id);
+    expect(chat.handoff!.requestId).toBe(asked.requestId);
+
+    // A file that is no longer kept is named
+    await expect(askForPerson(handoff(token, { files: [randomUUID()], ip }))).rejects.toMatchObject({ code: 'file_gone', details: { files: [expect.any(String)] } });
+  });
+
   it('seals a file before it is stored', () => {
     const sealed = sealBytes(Buffer.from('report'));
     expect(sealed.includes(Buffer.from('report'))).toBe(false);

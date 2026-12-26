@@ -215,6 +215,49 @@ describe('a file there is no room for', () => {
   });
 });
 
+describe('a file that did not reach the team', () => {
+  const chat = (why: 'too_big' | 'not_sent', sending = false) => ({
+    body: {
+      messages: [{ from: 'visitor', text: 'Can you check my order?', files: [{ id: 'f1', name: 'order-list.pdf' }, { id: 'f2', name: 'photo.png' }], at: new Date().toISOString() }],
+      sentToTeam: true,
+      sentFiles: ['f1'],
+      missedFiles: [{ id: 'f2', why, requestId: 'request-1234', sending }],
+    },
+  });
+  const open = async (why: 'too_big' | 'not_sent') => {
+    window.localStorage.setItem('universe-brick:pub_abcdefgh1234', 'token-0123456789-0123456789');
+    answers['/chat'] = [chat(why)];
+    await panel({ filesOn: true });
+  };
+
+  it('says so under the file, and sends only that one again', async () => {
+    await open('not_sent');
+    expect(text()).toContain('PDF · sent to the team');
+    expect(text()).toContain('Didn’t reach the team');
+    answers['/files'] = [{ body: { id: 'f3', name: 'photo.png' } }];
+    answers['/handoff'] = [{ body: { state: 'received' } }];
+    answers['/chat'] = [{ body: { ...chat('not_sent').body, sentFiles: ['f1', 'f2'], missedFiles: [] } }];
+    await tap('Add it again');
+    const picker = document.querySelector<HTMLInputElement>('input[data-again="f2"]')!;
+    Object.defineProperty(picker, 'files', { value: [new File(['x'], 'photo.png', { type: 'image/png' })] });
+    picker.dispatchEvent(new Event('change'));
+    await settle();
+    await settle();
+    const sent = calls.filter((call) => call.url.includes('/handoff'));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].body).toMatchObject({ question: '', includeChat: false, files: ['f3'], again: { requestId: 'request-1234', fileId: 'f2' } });
+    expect(text()).toContain('PNG · sent to the team');
+    expect(text()).not.toContain('Didn’t reach the team');
+  });
+
+  it('asks for a smaller one only when size was the reason', async () => {
+    await open('too_big');
+    expect(text()).toContain('Too big for the team’s chat');
+    expect(button('Add a smaller one')).toBeTruthy();
+    expect(text()).not.toContain('Add it again');
+  });
+});
+
 describe('the loader on a company’s page', () => {
   async function load(lang = 'en', config: unknown = { name: 'Lumen' }) {
     document.documentElement.lang = lang;

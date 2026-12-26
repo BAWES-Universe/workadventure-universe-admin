@@ -109,6 +109,8 @@ CREATE TABLE "website_handoffs" (
     "state" VARCHAR(10) NOT NULL DEFAULT 'pending',
     "lease_until" TIMESTAMP(3),
     "event_id" VARCHAR(255),
+    "missed" JSONB,
+    "again_of" VARCHAR(80),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "delivered_at" TIMESTAMP(3),
 

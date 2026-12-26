@@ -44,6 +44,8 @@ const TEAM_CHAT_BYTES = 20_000;
 
 const HOUR = 3_600_000;
 const SEND_LEASE_MS = 60_000;
+/** How long the outbox keeps trying a send that never finished. */
+const HANDOFF_TRIED_MS = 7 * 24 * 60 * 60 * 1000;
 /** Longer than a reply can take to be written and closed. */
 const LOST_REPLY_MS = 15 * 60_000;
 /** How old an upload that never finished is when the sweep gives its space back. Far longer than any one upload takes. */
@@ -203,14 +205,38 @@ export async function visitorChat(siteKey: unknown, token: unknown) {
     prisma.websiteMessage.findMany({ where: { visitorId: visitor.id }, orderBy: { createdAt: 'desc' }, take: CHAT_MESSAGES }),
     prisma.websiteHandoff.findMany({ where: { visitorId: visitor.id }, orderBy: { createdAt: 'desc' } }),
   ]);
-  const latest = handoffs[0];
+  const latest = handoffs.find((one) => !one.againOf);
+  const { arrived, missed } = filesAtTeam(handoffs, new Date());
   return {
     messages: messages.reverse().map((message) => ({ from: message.sender, text: message.text, files: (message.files as { id: string; name: string }[] | null) ?? [], at: message.createdAt.toISOString() })),
     handoff: latest ? { requestId: latest.requestId, state: latest.state, question: latest.question, at: latest.createdAt.toISOString() } : null,
     sentToTeam: handoffs.some((one) => one.state === 'received'),
-    // Which of their files the team has too
-    sentFiles: handoffs.filter((one) => one.state === 'received').flatMap((one) => one.fileIds),
+    // Which of their files the team has too, and which they ticked that never got there
+    sentFiles: arrived,
+    missedFiles: missed,
   };
+}
+
+type Missed = { id: string; why: 'too_big' | 'not_sent'; again?: string };
+type Sent = { requestId: string; state: string; fileIds: string[]; missed: Prisma.JsonValue; againOf: string | null; createdAt: Date };
+
+const missedOf = (one: { missed: Prisma.JsonValue }): Missed[] => (Array.isArray(one.missed) ? (one.missed as unknown as Missed[]) : []);
+
+/** Whether the send trying a file once more may still get it there: after the outbox gave up on it, the visitor may add it again. */
+const stillTrying = (send: { state: string; createdAt: Date } | null | undefined, now: Date) => send?.state === 'pending' && now.getTime() - send.createdAt.getTime() < HANDOFF_TRIED_MS;
+
+/** What of a visitor's ticked files is in the team's chat, and what is not and can be added again. `handoffs` newest first. */
+function filesAtTeam(handoffs: Sent[], now: Date) {
+  const received = handoffs.filter((one) => one.state === 'received');
+  const arrived = new Set(received.flatMap((one) => one.fileIds.filter((id) => !missedOf(one).some((missed) => missed.id === id))));
+  const missed = new Map<string, { id: string; why: Missed['why']; requestId: string; sending: boolean }>();
+  for (const one of received) {
+    if (one.againOf) continue;
+    for (const { id, why, again } of missedOf(one)) {
+      if (!arrived.has(id) && !missed.has(id)) missed.set(id, { id, why, requestId: one.requestId, sending: !!again && stillTrying(handoffs.find((other) => other.requestId === again), now) });
+    }
+  }
+  return { arrived: [...arrived], missed: [...missed.values()] };
 }
 
 /**
@@ -379,7 +405,7 @@ async function filesOfVisitor(visitorId: string, named: string[]) {
   const ids = [...new Set(named)];
   if (ids.length === 0) return [];
   const rows = await prisma.websiteFile.findMany({ where: { visitorId, id: { in: ids } } });
-  if (rows.length !== ids.length) throw new WebsiteError('One of those files is gone. Add it again.', 404, 'file_gone');
+  if (rows.length !== ids.length) throw new WebsiteError('One of those files is gone. Add it again.', 404, 'file_gone', { files: ids.filter((id) => !rows.some((row) => row.id === id)) });
   if (rows.reduce((sum, row) => sum + row.size, 0) > TURN_BYTES_MAX) throw new WebsiteError('Those files are too large together.', 413, 'too_big');
   return ids.map((id) => rows.find((row) => row.id === id)!);
 }
@@ -686,14 +712,17 @@ export const handoffSchema = z
     key: z.string().max(40),
     token: z.string().max(100),
     requestId: z.string().regex(/^[A-Za-z0-9._:-]{8,64}$/),
-    question: z.preprocess(storable, z.string().trim().min(1).max(4000)),
+    question: z.preprocess(storable, z.string().trim().max(4000)),
     email: z.union([z.string().trim().email().max(254), z.literal('')]).default(''),
     // Nothing is attached unless the visitor ticked it
     includeChat: z.boolean().default(false),
     files: z.array(z.string().uuid()).max(FILES_MAX).default([]),
+    // Only a file that did not arrive, added once more: which send it was ticked in, and which of its files
+    again: z.object({ requestId: z.string().max(80), fileId: z.string().uuid() }).strict().optional(),
     ip: z.string().max(100).default(''),
   })
-  .strict();
+  .strict()
+  .refine((ask) => (ask.again ? ask.files.length === 1 : ask.question.length > 0), { message: 'Not a request' });
 
 export interface Delivery {
   requestId: string;
@@ -702,6 +731,8 @@ export interface Delivery {
   text: string;
   transactionId: string;
   files: { id: string; name: string; type: string }[];
+  /** The visitor's language, which the team is written to in. */
+  lang: Lang;
   /** Which send of this request this is: what comes back says it, so an earlier sender cannot settle a later one's work. */
   attempt: string;
 }
@@ -746,7 +777,7 @@ export function teamMessage(input: { lang: Lang; site: string; visitorId: string
   }
   return [
     words.head(new URL(input.site).host, visitorLabel(input.visitorId)),
-    `${words.question}:\n${quoted(input.question)}`,
+    input.question ? `${words.question}:\n${quoted(input.question)}` : '',
     input.email ? words.email(`<${input.email}>`) : words.noEmail,
     lines.length ? `${words.chat}:\n${lines.join('\n\n')}` : '',
     input.files.length ? `${words.files}:\n${quoted(input.files.join('\n'))}` : '',
@@ -764,16 +795,20 @@ async function deliveryFor(requestId: string, attempt: string): Promise<Delivery
   const { visitor } = row;
   const bot = visitor.website.bot;
   if (!bot.owner?.matrixChatId || bot.deletedAt || !bot.enabled) return null;
+  const lang = langOf(visitor.lang);
   const [chat, files] = await Promise.all([
     row.includeChat ? prisma.websiteMessage.findMany({ where: { visitorId: visitor.id, createdAt: { lte: row.createdAt } }, orderBy: { createdAt: 'desc' }, take: CHAT_MESSAGES }) : [],
     row.fileIds.length ? prisma.websiteFile.findMany({ where: { visitorId: visitor.id, id: { in: row.fileIds } } }) : [],
   ]);
+  // A send of one file has nothing to say without it
+  if (row.againOf && files.length === 0) return null;
   return {
     requestId,
     attempt,
+    lang,
     botId: bot.id,
     matrixUserId: bot.owner.matrixChatId,
-    text: teamMessage({ lang: langOf(visitor.lang), site: visitor.site, visitorId: visitor.id, brick: bot.name, question: row.question, email: row.email, chat: chat.reverse().map((one) => ({ from: one.sender, text: one.text })), files: files.map((file) => file.name) }),
+    text: teamMessage({ lang, site: visitor.site, visitorId: visitor.id, brick: bot.name, question: row.question, email: row.email, chat: chat.reverse().map((one) => ({ from: one.sender, text: one.text })), files: files.map((file) => file.name) }),
     transactionId: `website-handoff:${requestId}`,
     files: files.map((file) => ({ id: file.id, name: file.name, type: file.type })),
   };
@@ -797,7 +832,58 @@ async function refuse(requestId: string, attempt: string) {
       where: { requestId, state: 'pending', leaseUntil: new Date(attempt) },
       data: { state: 'refused', question: '', email: null, includeChat: false, fileIds: [], leaseUntil: null },
     });
-    if (turned.count) await tx.websiteCount.deleteMany({ where: { id: `person:${requestId}` } });
+    if (!turned.count) return;
+    await tx.websiteCount.deleteMany({ where: { id: { in: [`person:${requestId}`, `again:${requestId}`] } } });
+    const row = await tx.websiteHandoff.findUnique({ where: { requestId }, select: { againOf: true } });
+    if (row?.againOf) await settleAgain(tx, row.againOf, requestId, null);
+  });
+}
+
+/**
+ * What became of the send that tried one file once more, kept on the send it was ticked in. `outcome`: there (the file is no longer
+ * missed), why it is not, or null when nothing went and it can be added again as before.
+ */
+async function settleAgain(tx: Prisma.TransactionClient, originalId: string, againId: string, outcome: 'there' | Missed['why'] | null) {
+  // Two of its files may be tried at once: one writer of the list at a time
+  await tx.$executeRaw(Prisma.sql`SELECT 1 FROM "website_handoffs" WHERE "request_id" = ${originalId} FOR UPDATE`);
+  const original = await tx.websiteHandoff.findUnique({ where: { requestId: originalId }, select: { missed: true } });
+  if (!original) return;
+  const missed = missedOf(original).flatMap((one): Missed[] => {
+    if (one.again !== againId) return [one];
+    return outcome === 'there' ? [] : [{ id: one.id, why: outcome ?? one.why }];
+  });
+  await tx.websiteHandoff.update({ where: { requestId: originalId }, data: { missed: missed as unknown as Prisma.InputJsonValue } });
+}
+
+/**
+ * Records a send of only a file that did not arrive. It is not another request for a person, so it takes none of those; it is
+ * counted on its own against the same number, so a file that keeps failing cannot be sent without end.
+ */
+async function recordAgain(
+  website: WebsiteBrick,
+  visitorId: string,
+  input: z.infer<typeof handoffSchema> & { again: { requestId: string; fileId: string } },
+  now: Date,
+): Promise<'recorded' | 'pending' | 'refused'> {
+  const [file] = await filesOfVisitor(visitorId, input.files);
+  const ipHash = hashIp(input.ip);
+  const since = new Date(now.getTime() - website.perVisitorSeconds * 1000);
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:bot:${website.botId}`}))`);
+    const original = await tx.websiteHandoff.findFirst({ where: { requestId: input.again.requestId, visitorId, state: 'received', againOf: null } });
+    const entry = original && missedOf(original).find((one) => one.id === input.again.fileId);
+    if (!original || !entry) return 'refused' as const;
+    const earlier = entry.again ? await tx.websiteHandoff.findUnique({ where: { requestId: entry.again }, select: { state: true, createdAt: true } }) : null;
+    if (stillTrying(earlier, now)) return 'pending' as const;
+    const asked = { botId: website.botId, kind: 'file_again' };
+    if ((await tx.websiteCount.count({ where: { ...asked, createdAt: { gt: since }, OR: [{ visitorId }, { ipHash }] } })) >= website.perVisitorReplies) {
+      throw new WebsiteError('Try again later.', 429, 'slow_down');
+    }
+    await tx.websiteCount.create({ data: { id: `again:${input.requestId}`, ...asked, visitorId, ipHash, createdAt: now } });
+    await tx.websiteHandoff.create({ data: { requestId: input.requestId, visitorId, question: '', email: original.email, fileIds: [file.id], againOf: original.requestId, createdAt: now } });
+    const missed = missedOf(original).map((one) => (one.id === entry.id ? { ...one, again: input.requestId } : one));
+    await tx.websiteHandoff.update({ where: { requestId: original.requestId }, data: { missed: missed as unknown as Prisma.InputJsonValue } });
+    return 'recorded' as const;
   });
 }
 
@@ -810,7 +896,11 @@ export async function askForPerson(input: z.infer<typeof handoffSchema>, now: Da
   const before = await prisma.websiteHandoff.findUnique({ where: { requestId: input.requestId } });
   if (before && before.visitorId !== visitor.id) throw new WebsiteError('That request belongs to another chat.', 409);
   if (before && before.state !== 'pending') return { state: before.state as 'received' | 'refused' };
-  if (!before) {
+  if (!before && input.again) {
+    if (!(await liveWebsite(input.key))) return { state: 'refused' };
+    const recorded = await recordAgain(website, visitor.id, { ...input, again: input.again }, now);
+    if (recorded !== 'recorded') return { state: recorded };
+  } else if (!before) {
     // A request the team's side turns down: the website is off, or the owner has no chat to get it in
     if (!(await liveWebsite(input.key))) return { state: 'refused' };
     const fileIds = (await filesOfVisitor(visitor.id, input.files)).map((file) => file.id);
@@ -850,18 +940,32 @@ export async function askForPerson(input: z.infer<typeof handoffSchema>, now: Da
   return { state: 'deliver', delivery };
 }
 
-export const deliveredSchema = z.object({ outcome: z.enum(['sent', 'refused', 'unsure']), attempt: z.string().datetime(), eventId: z.string().max(255).optional() }).strict();
+export const deliveredSchema = z
+  .object({
+    outcome: z.enum(['sent', 'refused', 'unsure']),
+    attempt: z.string().datetime(),
+    eventId: z.string().max(255).optional(),
+    // The files that did not get into the team's chat and never will on this send
+    missed: z.array(z.object({ id: z.string().max(64), why: z.enum(['too_big', 'not_sent']) }).strict()).max(FILES_MAX).optional(),
+  })
+  .strict();
 
 /** What the team's side said: the request is "received" only once its message is in their chat. */
 export async function reportDelivery(requestId: string, input: z.infer<typeof deliveredSchema>, now: Date = new Date()) {
-  const row = await prisma.websiteHandoff.findUnique({ where: { requestId }, select: { state: true, visitorId: true } });
+  const row = await prisma.websiteHandoff.findUnique({ where: { requestId }, select: { state: true, visitorId: true, fileIds: true, againOf: true } });
   if (!row) return { state: 'gone' as const };
   if (row.state !== 'pending') return { state: row.state as 'received' | 'refused' };
   if (input.outcome === 'sent') {
-    await prisma.$transaction([
-      prisma.websiteHandoff.update({ where: { requestId }, data: { state: 'received', deliveredAt: now, eventId: input.eventId ?? null, leaseUntil: null } }),
-      prisma.websiteVisitor.update({ where: { id: row.visitorId }, data: { lastAt: now } }),
-    ]);
+    const missed: Missed[] = (input.missed ?? []).filter((one) => row.fileIds.includes(one.id));
+    await prisma.$transaction(async (tx) => {
+      const kept = await tx.websiteHandoff.updateMany({
+        where: { requestId, state: 'pending' },
+        data: { state: 'received', deliveredAt: now, eventId: input.eventId ?? null, leaseUntil: null, ...(missed.length ? { missed: missed as unknown as Prisma.InputJsonValue } : {}) },
+      });
+      if (!kept.count) return;
+      if (row.againOf) await settleAgain(tx, row.againOf, requestId, missed[0]?.why ?? 'there');
+      await tx.websiteVisitor.update({ where: { id: row.visitorId }, data: { lastAt: now } });
+    });
     return { state: 'received' as const };
   }
   // "Sent" is true whoever says it. Anything else settles only the attempt that says it: a sender whose turn ran out says nothing
@@ -888,7 +992,7 @@ export interface MoreAdded {
 /** Requests whose first send never finished, and owners to tell that the replies they asked for were added. */
 export async function outbox(now: Date = new Date()): Promise<{ handoffs: Delivery[]; told: MoreAdded[] }> {
   const waiting = await prisma.websiteHandoff.findMany({
-    where: { state: 'pending', createdAt: { lte: new Date(now.getTime() - SEND_LEASE_MS), gt: new Date(now.getTime() - 7 * 24 * HOUR) }, OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }] },
+    where: { state: 'pending', createdAt: { lte: new Date(now.getTime() - SEND_LEASE_MS), gt: new Date(now.getTime() - HANDOFF_TRIED_MS) }, OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }] },
     orderBy: { createdAt: 'asc' },
     take: 20,
     select: { requestId: true },

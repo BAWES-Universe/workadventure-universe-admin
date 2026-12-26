@@ -109,6 +109,13 @@
       writing: 'Still writing that answer…',
       cantStart: 'Couldn’t start the chat. Try again in a moment.',
       tooBig: 'That file is too large.',
+      missed: 'Didn’t reach the team',
+      addAgain: 'Add it again',
+      tooBigTeam: 'Too big for the team’s chat',
+      addSmaller: 'Add a smaller one',
+      goneText: function (names) {
+        return names + ' is no longer kept, so nothing was sent. Add it again.';
+      },
       tooMany: 'That’s as many files as one message can take.',
       fileLater: 'Try again later.',
       fileFailed: 'Couldn’t add that file.',
@@ -197,6 +204,13 @@
       writing: 'ما زال يكتب الرد…',
       cantStart: 'تعذّر بدء المحادثة. حاول بعد قليل.',
       tooBig: 'هذا الملف كبير جدًا.',
+      missed: 'لم يصل إلى الفريق',
+      addAgain: 'أضفه مرة أخرى',
+      tooBigTeam: 'أكبر من أن تستقبله محادثة الفريق',
+      addSmaller: 'أضف ملفًا أصغر',
+      goneText: function (names) {
+        return 'لم يعد ' + names + ' محفوظًا، فلم يُرسل شيء. أضفه مرة أخرى.';
+      },
       tooMany: 'هذا أقصى عدد من الملفات في رسالة واحدة.',
       fileLater: 'حاول لاحقًا.',
       fileFailed: 'تعذّرت إضافة هذا الملف.',
@@ -235,6 +249,7 @@
     starting: false,
     messages: [],
     sentFiles: {},
+    missed: {}, // files that did not reach the team, by id: { id, why, requestId, sending }
     sentAt: null,
     sentToTeam: false,
     pending: [],
@@ -296,6 +311,7 @@
     state.loading = false;
     state.error = '';
     state.sentFiles = {};
+    state.missed = {};
     state.sentAt = null;
     state.sentToTeam = false;
     state.send = null;
@@ -322,10 +338,7 @@
         if (answer.status === 404) forget();
         else if (answer.ok) {
           state.messages = answer.body.messages;
-          state.sentToTeam = answer.body.sentToTeam;
-          (answer.body.sentFiles || []).forEach(function (id) {
-            state.sentFiles[id] = true;
-          });
+          atTeam(answer.body);
           if (answer.body.handoff && answer.body.handoff.state === 'received') state.sentAt = answer.body.handoff.at;
           // A send that was never confirmed is checked again, with the very same request
           resume();
@@ -336,6 +349,68 @@
         if (state.token !== token) return;
         state.loading = false;
         render();
+      });
+  }
+
+  /** What the team has of this chat, as Universe says it now. */
+  function atTeam(body) {
+    state.sentToTeam = body.sentToTeam;
+    state.sentFiles = {};
+    (body.sentFiles || []).forEach(function (id) {
+      state.sentFiles[id] = true;
+    });
+    state.missed = {};
+    (body.missedFiles || []).forEach(function (file) {
+      state.missed[file.id] = file;
+    });
+  }
+
+  /** Asked again after something went to the team with files: one of them may not have got there. */
+  function refreshTeam() {
+    var token = state.token;
+    call(api + '/chat', { headers: auth() })
+      .then(function (answer) {
+        if (state.token !== token || !answer.ok) return;
+        atTeam(answer.body);
+        render();
+      })
+      .catch(function () {});
+  }
+
+  /** Only that file goes again: it is uploaded, then sent to the team by itself. */
+  function addAgain(missed, file) {
+    var token = state.token;
+    state.error = '';
+    if (file.size > FILE_BYTES_MAX) {
+      state.error = t.tooBig;
+      return render();
+    }
+    missed.sending = true;
+    render();
+    var failed = function (text) {
+      if (state.token !== token) return;
+      missed.sending = false;
+      state.error = text;
+      render();
+    };
+    var headers = auth();
+    headers['Content-Type'] = file.type || 'application/octet-stream';
+    headers['X-File-Name'] = encodeURIComponent(file.name);
+    call(api + '/files', { method: 'POST', headers: headers, body: file })
+      .then(function (answer) {
+        if (state.token !== token) return;
+        if (!answer.ok) return failed(answer.body.code === 'no_room' ? t.noRoom : answer.status === 413 ? t.tooBig : answer.status === 429 ? t.fileLater : t.fileFailed);
+        var body = { key: config.key, token: token, requestId: uid(), question: '', includeChat: false, email: '', files: [answer.body.id], again: { requestId: missed.requestId, fileId: missed.id } };
+        return asJson(config.botServerUrl + '/api/website-brick/handoff', body).then(function (sent) {
+          if (state.token !== token) return;
+          if (sent.status === 429) return failed(t.fileLater);
+          // Universe says what became of it; a send it recorded and has not finished is tried again by itself
+          refreshTeam();
+        });
+      })
+      .catch(function () {
+        failed(t.fileFailed);
+        refreshTeam();
       });
   }
 
@@ -523,6 +598,17 @@
     return all;
   }
 
+  function namesOf(ids) {
+    return chatFiles()
+      .filter(function (file) {
+        return ids.indexOf(file.id) !== -1;
+      })
+      .map(function (file) {
+        return file.name;
+      })
+      .join(', ');
+  }
+
   // ------------------------------------------------------------------------------------------------------------------
   // Talk to a person
   // ------------------------------------------------------------------------------------------------------------------
@@ -594,6 +680,7 @@
           payload.files.forEach(function (id) {
             state.sentFiles[id] = true;
           });
+          if (payload.files.length) refreshTeam();
         }
       }
       render();
@@ -610,7 +697,11 @@
         if (answer.body.state === 'received') return settle('received');
         if (answer.body.state === 'refused') return settle('failed');
         // Turned away before anything was recorded: nothing went
-        if (answer.status >= 400 && answer.status < 500 && answer.status !== 409 && answer.status !== 408) return settle('failed');
+        if (answer.status >= 400 && answer.status < 500 && answer.status !== 409 && answer.status !== 408) {
+          // A file that is no longer kept is named
+          if (answer.body.code === 'file_gone') send.gone = answer.body.files || [];
+          return settle('failed');
+        }
         settle('unsure');
       })
       .catch(function () {
@@ -772,11 +863,48 @@
 
   function fileBubble(file) {
     var type = (file.name.split('.').pop() || '').toUpperCase().slice(0, 6);
+    var missed = state.missed[file.id];
+    if (missed && !missed.sending) return missedBubble(file, missed);
     return h(
       'div',
       { class: 'file' },
       h('i', { 'aria-hidden': 'true' }),
-      h('div', {}, file.name, h('small', {}, type + ' · ' + (state.sentFiles[file.id] ? t.withTeam : t.inChat))),
+      h('div', {}, file.name, h('small', {}, type + ' · ' + (missed ? t.sending : state.sentFiles[file.id] ? t.withTeam : t.inChat))),
+    );
+  }
+
+  function missedBubble(file, missed) {
+    var big = missed.why === 'too_big';
+    var pick = h('input', {
+      type: 'file',
+      hidden: true,
+      'data-again': file.id,
+      onchange: function () {
+        if (pick.files && pick.files[0]) addAgain(missed, pick.files[0]);
+      },
+    });
+    return h(
+      'div',
+      { class: 'file missed' },
+      h('i', { 'aria-hidden': 'true' }),
+      h(
+        'div',
+        {},
+        file.name,
+        h('small', { class: 'bad' }, big ? t.tooBigTeam : t.missed),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'link',
+            onclick: function () {
+              pick.click();
+            },
+          },
+          big ? t.addSmaller : t.addAgain,
+        ),
+        pick,
+      ),
     );
   }
 
@@ -907,7 +1035,7 @@
       );
     } else {
       out.push(
-        note('bad', t.failed, t.failedText(send.payload.includeChat)),
+        note('bad', t.failed, send.gone && send.gone.length ? t.goneText(namesOf(send.gone)) : t.failedText(send.payload.includeChat)),
         h(
           'div',
           { class: 'row' },
@@ -917,7 +1045,7 @@
               var before = send.payload;
               var files = {};
               before.files.forEach(function (id) {
-                files[id] = true;
+                if ((send.gone || []).indexOf(id) === -1) files[id] = true;
               });
               // What they had ticked, for them to look at again before anything goes
               state.send = { phase: 'check', question: before.question, includeChat: before.includeChat, files: files, email: before.email, error: '' };

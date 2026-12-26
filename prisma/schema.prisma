@@ -5642,6 +5642,10 @@ model WebsiteHandoff {
   // Held by the sender until then, so two tries never send at once
   leaseUntil  DateTime? @map("lease_until")
   eventId     String?   @map("event_id") @db.VarChar(255)
+  // Ticked files that could not be put in the team's chat: [{ id, why: "too_big" | "not_sent", again? }]. `again` is the send trying that one once more
+  missed      Json?
+  // A send that carries only a file an earlier one missed: that request's id
+  againOf     String?   @map("again_of") @db.VarChar(80)
   createdAt   DateTime  @default(now()) @map("created_at")
   deliveredAt DateTime? @map("delivered_at")
 

@@ -26,6 +26,8 @@ export class WebsiteError extends Error {
     message: string,
     readonly status: 400 | 403 | 404 | 409 | 411 | 413 | 429 | 503,
     readonly code?: string,
+    /** Said beside the code, for a caller that must name what was refused. */
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
   }

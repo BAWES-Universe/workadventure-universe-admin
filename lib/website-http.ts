@@ -8,7 +8,7 @@ import { WebsiteError } from '@/lib/website-brick';
 /** How the website Brick's routes answer (item 73): the owner's (the game), the visitor's (the bubble), the bot server's. */
 
 function failed(error: unknown, answer: (body: unknown, status: number) => NextResponse): NextResponse {
-  if (error instanceof WebsiteError) return answer({ error: error.message, ...(error.code ? { code: error.code } : {}) }, error.status);
+  if (error instanceof WebsiteError) return answer({ ...error.details, error: error.message, ...(error.code ? { code: error.code } : {}) }, error.status);
   Sentry.captureException(error, { tags: { area: 'website-brick' } });
   console.error('[WebsiteBrick] Failed:', error instanceof Error ? error.message : 'unknown');
   return answer({ error: 'Something went wrong. Try again.' }, 500);
