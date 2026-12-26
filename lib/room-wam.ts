@@ -263,16 +263,22 @@ async function setAside(files: RoomWamAddress[], kind: PlaceKind) {
 
 /**
  * Keeps a new address from leaving anything built behind. Run it in the transaction that writes the new address: it
- * first locks the row being renamed, which a first visit waits for before it creates a file, and it refuses a page
- * whose old address was renamed meanwhile. It throws 409 while something is built, and returns what must still run
- * once every other check has passed, to take the empty files off the address.
+ * first locks what is being renamed, which a first visit waits for before it creates a file, and it refuses a page
+ * whose old address (or, for a world, universe address) was renamed meanwhile. It throws 409 while something is
+ * built, and returns what must still run once every other check has passed, to take the empty files off the address.
  */
 export async function keepBuiltAddress(
   tx: Prisma.TransactionClient,
-  place: { kind: PlaceKind; id: string; slug: string },
+  place: { kind: PlaceKind; id: string; slug: string; universe?: { id: string; slug: string } },
   rooms: () => Promise<AddressedRoom[]>
 ): Promise<() => Promise<void>> {
+  // Rooms first, then their parents, as a first visit takes them. The other way round, each can wait for the other.
+  await lockRoomsUnder(tx, place);
   if (!await lockAt(tx, place)) throw new RoomAddressError(409, staleMessage(place.kind, true));
+  // A world's files are filed under its universe's address, which must be the one they are looked up by.
+  if (place.universe && !await holdUniverse(tx, place.universe)) {
+    throw new RoomAddressError(409, 'The universe address changed. Reload before saving.');
+  }
   const { built, empty } = await surveyRooms(await rooms());
   if (built) throw new RoomAddressError(409, addressBuiltMessage(place.kind, built), ADDRESS_BUILT);
   return async () => {
@@ -281,6 +287,20 @@ export async function keepBuiltAddress(
     // A stored link to a file that is no longer there would be handed to whatever reads it before the next visit.
     await tx.room.updateMany({ where: { wamUrl: { in: empty.map(file => file.url) } }, data: { wamUrl: null } });
   };
+}
+
+async function lockRoomsUnder(tx: Prisma.TransactionClient, { kind, id }: { kind: PlaceKind; id: string }) {
+  if (kind === 'world') {
+    await tx.$queryRaw`SELECT id FROM rooms WHERE world_id = ${id} ORDER BY id FOR NO KEY UPDATE`;
+  } else if (kind === 'universe') {
+    await tx.$queryRaw`SELECT r.id FROM rooms r JOIN worlds w ON w.id = r.world_id
+      WHERE w.universe_id = ${id} ORDER BY r.id FOR NO KEY UPDATE OF r`;
+  }
+}
+
+async function holdUniverse(tx: Prisma.TransactionClient, { id, slug }: { id: string; slug: string }) {
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM universes WHERE id = ${id} AND slug = ${slug} FOR SHARE`;
+  return rows.length > 0;
 }
 
 async function lockAt(tx: Prisma.TransactionClient, { kind, id, slug }: { kind: PlaceKind; id: string; slug: string }) {

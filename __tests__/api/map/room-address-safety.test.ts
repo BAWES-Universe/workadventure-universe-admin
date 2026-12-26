@@ -184,6 +184,17 @@ describe('room addresses', () => {
     expect([...files.keys()]).toEqual([expect.stringMatching(/\/u\/w\/r\/map\.wam\.left-[0-9a-f-]{36}$/)]);
   });
 
+  it('looks at a file a visit bound to the room after the page was read', async () => {
+    const bound = 'old.example.test';
+    files.set(at('r', bound), furnished());
+    (prisma.room.findUnique as jest.Mock).mockImplementation(async ({ where, select }) => {
+      if (select?.wamUrl) return { wamUrl: `${storage}/${at('r', bound)}` };
+      return where.id ? { ...room } : null;
+    });
+    expect((await save({ slug: 'typo' })).status).toBe(409);
+    expect(room.slug).toBe('r');
+  });
+
   it('keeps the address when something was saved while the empty file was being set aside', async () => {
     files.set(at('r'), blank());
     const storageFake = jest.mocked(fetch).getMockImplementation()!;

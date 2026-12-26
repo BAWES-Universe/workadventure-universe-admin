@@ -302,7 +302,7 @@ run('room address reservations on PostgreSQL', () => {
         // before the new address is committed: it must create nothing under the address that is being left.
         await prisma.universe.update({ where: { id: universe.id }, data: { slug: universe.slug } });
         await prisma.world.update({ where: { id: world.id }, data: { slug: 'office' } });
-        await prisma.room.update({ where: { id: room.id }, data: { slug: 'lounge', wamUrl: null } });
+        await prisma.room.update({ where: { id: room.id }, data: { slug: 'lounge', wamUrl: current } });
         files.set(current, JSON.stringify({ areas: [], entities: {} }));
         const readingBack = hold((url, method) => method === 'GET' && url.includes('.left-'));
         const renaming = rename();
@@ -317,4 +317,47 @@ run('room address reservations on PostgreSQL', () => {
         await prisma.user.delete({ where: { id: owner.id } });
       }
     }, 30_000);
+
+  it('refuses a world rename that began before its universe was renamed', async () => {
+    const storage = 'https://storage.example.test';
+    const play = 'https://play.example.test';
+    jest.replaceProperty(process, 'env', {
+      ...process.env, PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: 'test',
+      PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
+    });
+    const owner = await prisma.user.create({ data: { uuid: randomUUID(), name: 'Race test' } });
+    try {
+      const universe = await prisma.universe.create({ data: { name: 'Test', slug: randomUUID(), ownerId: owner.id } });
+      const world = await prisma.world.create({ data: { name: 'Office', slug: 'office', universeId: universe.id } });
+      await prisma.room.create({ data: { name: 'Lounge', slug: 'lounge', worldId: world.id, mapUrl: play + '/a.tmj' } });
+      const rename = (kind: 'universe' | 'world', id: string) => renames[kind](
+        new NextRequest(`${play}/api/admin/${kind}s/${id}`, {
+          method: 'PATCH', headers: { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN },
+          body: JSON.stringify({ slug: randomUUID() }),
+        }), { params: Promise.resolve({ id }) });
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let reached!: () => void;
+      const inside = new Promise<void>(resolve => { reached = resolve; });
+      // The universe rename is held while it looks for maps, with its locks taken.
+      jest.spyOn(global, 'fetch').mockImplementation(async () => {
+        reached();
+        await held;
+        return new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
+      });
+
+      const first = rename('universe', universe.id);
+      await inside;
+      const second = rename('world', world.id);
+      await new Promise(resolve => setTimeout(resolve, 500));
+      release();
+      expect((await first).status).toBe(200);
+      const refused = await second;
+      expect(refused.status).toBe(409);
+      expect((await refused.json()).error).toBe('The universe address changed. Reload before saving.');
+      expect((await prisma.world.findUniqueOrThrow({ where: { id: world.id } })).slug).toBe('office');
+    } finally {
+      await prisma.user.delete({ where: { id: owner.id } });
+    }
+  }, 30_000);
 });

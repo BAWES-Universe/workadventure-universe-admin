@@ -418,11 +418,14 @@ export async function PATCH(
           error: 'Save a map change separately. Changing the address does not move saved areas or objects.',
         }, { status: 409 });
       }
-      const { world, slug, wamUrl } = existing;
+      const { world, slug } = existing;
       let leave: (() => Promise<void>) | undefined;
       const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug, async tx => {
-        leave = await keepBuiltAddress(tx, { kind: 'room', id, slug }, async () =>
-          [{ universe: world.universe.slug, world: world.slug, slug, wamUrl }]);
+        leave = await keepBuiltAddress(tx, { kind: 'room', id, slug }, async () => {
+          // Read under the lock: a visit may just have bound the room to a file under another host name.
+          const bound = await tx.room.findUnique({ where: { id }, select: { wamUrl: true } });
+          return [{ universe: world.universe.slug, world: world.slug, slug, wamUrl: bound?.wamUrl }];
+        });
         return tx.room.update({ ...update, data: { ...updateData, wamUrl: null } });
       }, existing, async () => leave?.());
       return NextResponse.json(renamed);

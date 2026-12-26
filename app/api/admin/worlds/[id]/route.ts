@@ -264,7 +264,8 @@ export async function PATCH(
       },
     });
     const world = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
-      const leave = await keepBuiltAddress(tx, { kind: 'world', id, slug: existing.slug }, async () =>
+      const universe = { id: existing.universeId, slug: existing.universe.slug };
+      const leave = await keepBuiltAddress(tx, { kind: 'world', id, slug: existing.slug, universe }, async () =>
         (await tx.room.findMany({ where: { worldId: id }, select: { slug: true, wamUrl: true } }))
           .map(room => ({ ...room, universe: existing.universe.slug, world: existing.slug })));
       const saved = await save(tx);
