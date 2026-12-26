@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, accessDetailFor, detailForRecord, redactAccess, unauthorizedResponse } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
-import { lockedRooms } from '@/lib/room-entry';
+import { unseenRooms } from '@/lib/room-entry';
 import { withWokas } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { utcHourBucketsFor } from '@/lib/analytics-hours';
@@ -22,9 +22,9 @@ export async function GET(
     const page = parseInt(searchParams.get('page') || '1');
     const limit = parseInt(searchParams.get('limit') || '50');
     const skip = (page - 1) * limit;
-    // Totals count every visit; no room open to chosen roles only is named to somebody it keeps out
-    const locked = viewer.kind === 'admin-token' ? new Set<string>() : await lockedRooms(viewer.user, { world: { universeId: id } });
-    const named = locked.size > 0 ? { roomId: { notIn: [...locked] } } : {};
+    // Totals count every visit; no room, or its world, is named to somebody who may not see it
+    const unseen = viewer.kind === 'admin-token' ? new Set<string>() : await unseenRooms(viewer.user, { world: { universeId: id } });
+    const named = unseen.size > 0 ? { roomId: { notIn: [...unseen] } } : {};
     
     // Get total accesses for this universe
     const totalAccesses = await prisma.roomAccess.count({

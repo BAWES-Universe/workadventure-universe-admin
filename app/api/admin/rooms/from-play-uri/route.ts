@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { parsePlayUri } from '@/lib/utils';
 import { getSystemUserId, hiddenSystemOwnerId } from '@/lib/system-user';
-import { lockedRooms } from '@/lib/room-entry';
+import { unseenRooms } from '@/lib/room-entry';
 
 // GET /api/admin/rooms/from-play-uri?playUri=<full_play_url>
 export async function GET(request: NextRequest) {
@@ -109,8 +109,8 @@ export async function GET(request: NextRequest) {
       },
     });
 
-    // A room open to chosen roles only does not exist for anyone else
-    if (!room || (viewer && (await lockedRooms(viewer, { id: room.id })).size > 0)) {
+    // A room this person may not see does not exist for them
+    if (!room || (viewer && (await unseenRooms(viewer, { id: room.id })).size > 0)) {
       return NextResponse.json(
         { error: 'Room not found for provided playUri' },
         { status: 404 },

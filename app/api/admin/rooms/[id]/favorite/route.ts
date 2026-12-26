@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireSession } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { lockedRooms } from '@/lib/room-entry';
+import { unseenRooms } from '@/lib/room-entry';
 
 // POST /api/admin/rooms/[id]/favorite
 // Toggle favorite status for the current user
@@ -50,8 +50,8 @@ export async function POST(
       });
       isStarred = false;
     } else {
-      // A room open to chosen roles only does not exist for anyone else
-      if ((await lockedRooms(user, { id })).size > 0) {
+      // A room this person may not see does not exist for them
+      if ((await unseenRooms(user, { id })).size > 0) {
         return NextResponse.json({ error: 'Room not found' }, { status: 404 });
       }
       // Star: create the favorite with universeId and worldId populated

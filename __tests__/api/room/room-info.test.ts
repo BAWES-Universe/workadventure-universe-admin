@@ -1,5 +1,6 @@
 /**
- * Room info names a room for the game's Discord report: room, world and universe names, plus the universe's own shade.
+ * Room info names a room for the game's servers: room, world and universe names, plus the universe's own shade.
+ * A room that is not public is named only to a caller holding ADMIN_API_TOKEN.
  */
 import { NextRequest } from 'next/server';
 
@@ -13,14 +14,47 @@ import { GET } from '@/app/api/room/info/route';
 
 const findFirst = (prisma as unknown as { room: { findFirst: jest.Mock } }).room.findFirst;
 
-const ask = (slug?: string) =>
-  GET(new NextRequest(`http://localhost/api/room/info${slug === undefined ? '' : `?slug=${encodeURIComponent(slug)}`}`));
+const ask = (slug?: string, authorization?: string) =>
+  GET(
+    new NextRequest(`http://localhost/api/room/info${slug === undefined ? '' : `?slug=${encodeURIComponent(slug)}`}`, {
+      headers: authorization ? { authorization } : {},
+    }),
+  );
+
+const TOKEN = 'test-admin-token';
+
+/** A stored room, public at every level unless a level is named. */
+const stored = (
+  names: { room: string; world: string; universe: string; universeId: string },
+  privacy: { room?: boolean; world?: boolean; universe?: boolean; enterRoleIds?: string[] } = {},
+) => ({
+  name: names.room,
+  isPublic: !privacy.room,
+  enterRoleIds: privacy.enterRoleIds ?? [],
+  world: {
+    name: names.world,
+    isPublic: !privacy.world,
+    universe: { id: names.universeId, name: names.universe, isPublic: !privacy.universe },
+  },
+});
+
+const FINANCE = { room: 'Finance', world: 'Office', universe: 'BAWES', universeId: 'u-bawes' };
 
 describe('GET /api/room/info', () => {
-  beforeEach(() => findFirst.mockReset());
+  const originalToken = process.env.ADMIN_API_TOKEN;
+
+  beforeEach(() => {
+    findFirst.mockReset();
+    process.env.ADMIN_API_TOKEN = TOKEN;
+  });
+
+  afterAll(() => {
+    if (originalToken === undefined) delete process.env.ADMIN_API_TOKEN;
+    else process.env.ADMIN_API_TOKEN = originalToken;
+  });
 
   it('returns the names and the universe colour Orbit uses for that universe', async () => {
-    findFirst.mockResolvedValue({ name: 'Headquarters', world: { name: 'Office', universe: { id: 'u-bawes', name: 'BAWES' } } });
+    findFirst.mockResolvedValue(stored({ room: 'Headquarters', world: 'Office', universe: 'BAWES', universeId: 'u-bawes' }));
 
     const response = await ask('bawes/office/hq');
 
@@ -35,14 +69,17 @@ describe('GET /api/room/info', () => {
       expect.objectContaining({
         where: { slug: 'hq', world: { slug: 'office', universe: { slug: 'bawes' } } },
         select: expect.objectContaining({
-          world: { select: { name: true, universe: { select: { id: true, name: true } } } },
+          isPublic: true,
+          world: {
+            select: { name: true, isPublic: true, universe: { select: { id: true, name: true, isPublic: true } } },
+          },
         }),
       }),
     );
   });
 
   it('keeps the same colour for the same universe on every call', async () => {
-    findFirst.mockResolvedValue({ name: 'Lobby', world: { name: 'Town', universe: { id: 'u-42', name: 'Forty Two' } } });
+    findFirst.mockResolvedValue(stored({ room: 'Lobby', world: 'Town', universe: 'Forty Two', universeId: 'u-42' }));
 
     const first = await (await ask('forty-two/town/lobby')).json();
     const second = await (await ask('forty-two/town/lobby')).json();
@@ -51,17 +88,48 @@ describe('GET /api/room/info', () => {
     expect(second.universeColour).toBe(first.universeColour);
   });
 
-  it('does not name a room open to chosen roles only, and tells the caller it is one', async () => {
-    findFirst.mockResolvedValue({
-      name: 'Finance',
-      isPublic: false,
-      enterRoleIds: ['r-accountant'],
-      world: { name: 'Office', universe: { id: 'u-bawes', name: 'BAWES' } },
-    });
+  it.each(['room', 'world', 'universe'] as const)(
+    'answers a room whose %s is private like a missing one, without the admin token',
+    async (level) => {
+      findFirst.mockResolvedValueOnce(null);
+      const missing = await ask('bawes/office/finance');
+      const missingBody = await missing.json();
 
-    const body = await (await ask('bawes/office/finance')).json();
+      findFirst.mockResolvedValue(stored(FINANCE, { [level]: true }));
+      for (const authorization of [undefined, 'Bearer wrong-token', 'Bearer ']) {
+        const response = await ask('bawes/office/finance', authorization);
+        expect(response.status).toBe(missing.status);
+        expect(await response.json()).toEqual(missingBody);
+      }
+    },
+  );
+
+  it.each(['room', 'world', 'universe'] as const)(
+    'names a room whose %s is private to a caller holding the admin token',
+    async (level) => {
+      findFirst.mockResolvedValue(stored(FINANCE, { [level]: true }));
+
+      const response = await ask('bawes/office/finance', `Bearer ${TOKEN}`);
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ roomName: 'Finance', worldName: 'Office', universeName: 'BAWES' });
+    },
+  );
+
+  it('keeps a private room unnamed, not failing, when no admin token is configured', async () => {
+    delete process.env.ADMIN_API_TOKEN;
+    findFirst.mockResolvedValue(stored(FINANCE, { room: true }));
+
+    expect((await ask('bawes/office/finance', `Bearer ${TOKEN}`)).status).toBe(404);
+  });
+
+  it('does not name a room open to chosen roles only, and tells the game it is one', async () => {
+    findFirst.mockResolvedValue(stored(FINANCE, { room: true, enterRoleIds: ['r-accountant'] }));
+
+    const body = await (await ask('bawes/office/finance', `Bearer ${TOKEN}`)).json();
 
     expect(body).toMatchObject({ restricted: true, roomName: 'Private room', worldName: 'Office' });
+    expect((await ask('bawes/office/finance')).status).toBe(404);
   });
 
   it('answers 404 for a room that does not exist', async () => {

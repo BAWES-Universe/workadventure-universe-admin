@@ -1,0 +1,183 @@
+/**
+ * Which rooms each lookup names, on real PostgreSQL: a room is private when it, its world or its universe is.
+ */
+import { randomUUID } from 'node:crypto';
+import { PrismaPg } from '@prisma/adapter-pg';
+import { PrismaClient } from '@prisma/client';
+import { NextRequest } from 'next/server';
+
+const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
+jest.mock('@/lib/db', () => ({ get prisma() { return prisma; } }));
+
+let session: { id: string; uuid: string; email: null; isSuperAdmin: boolean } | null = null;
+jest.mock('@/lib/auth-session', () => ({
+  getSessionUser: jest.fn(async () => session),
+  requireSession: jest.fn(async () => {
+    if (!session) throw new Error('Unauthorized');
+    return session;
+  }),
+}));
+
+import { GET as roomsOfMap } from '@/app/api/admin/templates/maps/[id]/rooms/route';
+import { GET as fromPlayUri } from '@/app/api/admin/rooms/from-play-uri/route';
+import { GET as worldAnalytics } from '@/app/api/admin/analytics/worlds/[id]/route';
+import { GET as universeAnalytics } from '@/app/api/admin/analytics/universes/[id]/route';
+import { POST as toggleStar } from '@/app/api/admin/rooms/[id]/favorite/route';
+import { GET as starredRooms } from '@/app/api/admin/stars/rooms/route';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+
+run('room lookups on PostgreSQL', () => {
+  const tag = randomUUID().slice(0, 8);
+  const users: Record<'owner' | 'member' | 'stranger', string> = { owner: '', member: '', stranger: '' };
+  const rooms: Record<'open' | 'closed' | 'inClosedWorld' | 'inClosedUniverse', { id: string; path: string }> = {
+    open: { id: '', path: '' },
+    closed: { id: '', path: '' },
+    inClosedWorld: { id: '', path: '' },
+    inClosedUniverse: { id: '', path: '' },
+  };
+  let universeId = '';
+  let closedWorldId = '';
+  let openWorldId = '';
+  let categoryId = '';
+  let mapId = '';
+
+  const as = (who: keyof typeof users | null) => {
+    session = who ? { id: users[who], uuid: `uuid-${who}-${tag}`, email: null, isSuperAdmin: false } : null;
+  };
+  const request = (path: string, method = 'GET') => new NextRequest(`http://orbit.test${path}`, { method });
+  const params = (id: string) => ({ params: Promise.resolve({ id }) });
+  const names = (list: Array<{ name: string } | null | undefined>) =>
+    [...new Set(list.flatMap((row) => (row ? [row.name] : [])))].sort();
+
+  beforeAll(async () => {
+    for (const who of Object.keys(users) as Array<keyof typeof users>) {
+      users[who] = (await prisma.user.create({ data: { uuid: `uuid-${who}-${tag}`, name: who } })).id;
+    }
+    const category = await prisma.roomTemplateCategory.create({ data: { slug: `c-${tag}`, name: 'Category' } });
+    categoryId = category.id;
+    const template = await prisma.roomTemplate.create({ data: { categoryId, slug: `t-${tag}`, name: 'Template' } });
+    mapId = (
+      await prisma.roomTemplateMap.create({
+        data: { templateId: template.id, slug: 'map', name: 'Map', mapUrl: 'https://maps.test/map.tmj' },
+      })
+    ).id;
+
+    const make = async (name: string, isPublic: boolean) =>
+      prisma.universe.create({ data: { name, slug: `${name}-${tag}`, ownerId: users.owner, isPublic } });
+    const universe = await make('universe', true);
+    const closedUniverse = await make('closeduniverse', false);
+    universeId = universe.id;
+
+    const world = async (name: string, inUniverse: string, isPublic: boolean) =>
+      prisma.world.create({ data: { name, slug: name, universeId: inUniverse, isPublic } });
+    const openWorld = await world('openworld', universe.id, true);
+    const closedWorld = await world('closedworld', universe.id, false);
+    const farWorld = await world('farworld', closedUniverse.id, true);
+    openWorldId = openWorld.id;
+    closedWorldId = closedWorld.id;
+    for (const worldId of [openWorld.id, closedWorld.id, farWorld.id]) {
+      await prisma.worldMember.create({ data: { userId: users.member, worldId, tags: ['member'] } });
+    }
+
+    const room = async (
+      key: keyof typeof rooms,
+      at: { id: string; slug: string },
+      universeSlug: string,
+      isPublic: boolean,
+    ) => {
+      const created = await prisma.room.create({
+        data: { name: key, slug: key.toLowerCase(), worldId: at.id, isPublic, templateMapId: mapId },
+      });
+      rooms[key] = { id: created.id, path: `${universeSlug}/${at.slug}/${created.slug}` };
+    };
+    await room('open', openWorld, universe.slug, true);
+    await room('closed', openWorld, universe.slug, false);
+    await room('inClosedWorld', closedWorld, universe.slug, true);
+    await room('inClosedUniverse', farWorld, closedUniverse.slug, true);
+
+    for (const [key, { id }] of Object.entries(rooms)) {
+      const { worldId, world: { universeId: inUniverse, slug: worldSlug, universe: { slug: universeSlug } } } =
+        await prisma.room.findUniqueOrThrow({
+          where: { id },
+          select: { worldId: true, world: { select: { slug: true, universeId: true, universe: { select: { slug: true } } } } },
+        });
+      await prisma.roomAccess.create({
+        data: {
+          ipAddress: '203.0.113.1', universeId: inUniverse, worldId, roomId: id, universeSlug, worldSlug,
+          roomSlug: key.toLowerCase(), playUri: 'https://play.test',
+        },
+      });
+    }
+  });
+
+  afterAll(async () => {
+    await prisma.user.deleteMany({ where: { id: { in: Object.values(users) } } });
+    await prisma.roomTemplateCategory.deleteMany({ where: { id: categoryId } });
+    await prisma.$disconnect();
+  });
+
+  it.each(['created', 'accesses', 'stars'])('lists only public rooms of a template map, sorted by %s', async (sortBy) => {
+    as(null);
+    const body = await (await roomsOfMap(request(`/x?sortBy=${sortBy}`), params(mapId))).json();
+
+    expect(names(body.rooms)).toEqual(['open']);
+    expect(body.pagination.total).toBe(1);
+  });
+
+  it('answers a play link to a private room only for its members and the owner', async () => {
+    const ask = (key: keyof typeof rooms) =>
+      fromPlayUri(request(`/x?playUri=${encodeURIComponent(`https://play.test/@/${rooms[key].path}`)}`));
+    for (const key of ['closed', 'inClosedWorld', 'inClosedUniverse'] as const) {
+      as('stranger');
+      expect([key, (await ask(key)).status]).toEqual([key, 404]);
+      as('member');
+      expect([key, (await ask(key)).status]).toEqual([key, 200]);
+      as('owner');
+      expect([key, (await ask(key)).status]).toEqual([key, 200]);
+    }
+    as('stranger');
+    expect((await ask('open')).status).toBe(200);
+  });
+
+  it('names no private room, or private world, in analytics to a stranger', async () => {
+    as('stranger');
+    const universe = await (await universeAnalytics(request('/x'), params(universeId))).json();
+    expect(names(universe.recentActivity.map((row: { room?: { name: string } }) => row.room))).toEqual(['open']);
+    expect(names(universe.recentActivity.map((row: { world?: { name: string } }) => row.world))).toEqual(['openworld']);
+    expect(universe.mostActiveWorld.name).toBe('openworld');
+
+    const closed = await (await worldAnalytics(request('/x'), params(closedWorldId))).json();
+    expect(closed.recentActivity).toEqual([]);
+    expect(closed.mostActiveRoom).toBeNull();
+    const open = await (await worldAnalytics(request('/x'), params(openWorldId))).json();
+    expect(names(open.recentActivity.map((row: { room?: { name: string } }) => row.room))).toEqual(['open']);
+  });
+
+  it('still names them in analytics to a member', async () => {
+    as('member');
+    const universe = await (await universeAnalytics(request('/x'), params(universeId))).json();
+
+    expect(names(universe.recentActivity.map((row: { room?: { name: string } }) => row.room))).toEqual([
+      'closed',
+      'inClosedWorld',
+      'open',
+    ]);
+  });
+
+  it('keeps a stranger from starring a private room, and lists no star on one they may not see', async () => {
+    as('stranger');
+    expect((await toggleStar(request('/x', 'POST'), params(rooms.closed.id))).status).toBe(404);
+
+    // A star kept from before, or from before leaving the world
+    const closedRoom = await prisma.room.findUniqueOrThrow({ where: { id: rooms.closed.id }, select: { worldId: true } });
+    await prisma.favorite.create({
+      data: { userId: users.stranger, roomId: rooms.closed.id, worldId: closedRoom.worldId, universeId },
+    });
+    expect((await (await starredRooms(request('/x'))).json()).rooms).toEqual([]);
+
+    as('member');
+    expect((await toggleStar(request('/x', 'POST'), params(rooms.closed.id))).status).toBe(200);
+    expect(names((await (await starredRooms(request('/x'))).json()).rooms)).toEqual(['closed']);
+  });
+});

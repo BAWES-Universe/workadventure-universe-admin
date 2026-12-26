@@ -15,7 +15,8 @@ export type Viewer =
   | { kind: 'admin-token' }
   | { kind: 'user'; user: SessionUser };
 
-function hasAdminToken(request: NextRequest): boolean {
+/** Whether the caller presented ADMIN_API_TOKEN. Never throws. */
+export function hasAdminToken(request: NextRequest): boolean {
   try {
     return validateAdminToken(request);
   } catch {
