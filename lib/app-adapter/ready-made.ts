@@ -7,6 +7,7 @@ import { connectableForPerson } from '@/lib/provider-apps/directory';
 import { providerDetail } from '@/lib/provider-apps/detail';
 import { createConnection } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
+import { lockConnect, noteChatSignIn, queueAccountRemoval, removeAccountNow, thisServer } from '@/lib/app-account-removal';
 import { getMeterSettings } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
 import { personKeyOf } from '@/lib/meter-values';
@@ -68,7 +69,7 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
   try {
     return await prisma.$transaction(
       async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
+        await lockConnect(tx, ownerId, key);
         // How the App connects, read again here with its row of the list of Apps held: a read of that list that changes it waits for this
         // connect to be saved (and then clears what it must, lib/provider-apps/refresh.ts), and one that changed it first is seen here.
         // So a connection is never confirmed with no account once the App needs a sign-in. (An App a super admin added by hand has no row.)
@@ -201,7 +202,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
   try {
     const outcome = await prisma.$transaction(
       async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
+        await lockConnect(tx, ownerId, key);
         // How the App connects, read again now with its row of the list of Apps held (as connectReadyMade does): the App read above, before
         // this connect waited for its turn, may be older than a read of the list saved since. One that no longer takes a person's own key is
         // answered so before any field is sent anywhere. (An App a super admin added by hand has no row; a setup never makes an App a key App
@@ -228,7 +229,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
           if (existing.providerAccountId && existing.providerAccountId !== made.providerAccountId) replacedAccount = existing.providerAccountId;
           await tx.appConnection.update({
             where: { id: existing.id },
-            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
+            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, accountMadeBy: thisServer(), providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
           });
           return { status: 'done' as const, id: existing.id, created: false };
         }
@@ -243,13 +244,13 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
       },
       { maxWait: 15_000, timeout: 90_000 },
     );
-    if (replacedAccount) await adapter.dropConnectedAccount?.(replacedAccount);
+    if (replacedAccount) await removeAccountNow(replacedAccount);
     return outcome;
   } catch (error) {
     // Nothing was saved, so the account just made is removed, unless the row names it after all (a commit can fail after it went
     // through); a row that cannot be read back is not proof either way, and the account is kept rather than removed on a guess
     const again = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key } }).then((row) => row, () => undefined);
-    if (madeAccount && again !== undefined && again?.providerAccountId !== madeAccount) await adapter.dropConnectedAccount?.(madeAccount);
+    if (madeAccount && again !== undefined && again?.providerAccountId !== madeAccount) await queueAccountRemoval(madeAccount);
     if (createFailed && again) return { status: 'done', id: again.id, created: false };
     throw error;
   }
@@ -271,7 +272,7 @@ async function restartIfNotSignedIn(
     const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
     await db.appConnection.update({
       where: { id: existing.id },
-      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+      data: { serverUrl: link.url, providerAccountId: null, accountMadeBy: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
     });
     return { id: existing.id, redirectUrl: null, created: false };
   }
@@ -287,7 +288,7 @@ async function restartIfNotSignedIn(
   const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: start.providerAccountId } });
   await db.appConnection.update({
     where: { id: existing.id },
-    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, accountMadeBy: thisServer(), providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
   });
   return { id: existing.id, redirectUrl: start.redirectUrl, created: false };
 }
@@ -469,6 +470,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
     if (!written.recorded) return { status: 'already_asked' };
   }
+  if (callParams) await noteChatSignIn(input.ownerId, toolkit, toolsOfCall(callParams.name, callParams.arguments));
   try {
     const sent =
       route.provider === 'universe' && route.own
@@ -635,6 +637,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
+  await noteChatSignIn(input.ownerId, toolkit, toolsOfCall(input.tool, input.arguments));
   try {
     const request = { person: input.ownerId, tool: input.tool, arguments: input.arguments, providerAccountId: connection.providerAccountId, callId: input.callId };
     const result = route.provider === 'universe' && route.own ? await route.own.use(request) : await adapter.use({ ...request, toolkit, noAccount });
