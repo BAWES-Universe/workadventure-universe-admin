@@ -25,15 +25,17 @@ interface OnMachine {
 }
 
 const here = 'cd "${HOME:-/home/node}" 2>/dev/null || exit 3';
+/** A program on the machine could make either folder a link to somewhere else: nothing is listed or removed through one. */
+const ownFolder = '[ ! -L .universe ] && [ ! -L .universe/skills ] || exit 3';
 
-export const listCommand = (): string => [here, `for d in ${FOLDER}/*/; do [ -d "$d" ] && printf '%s %s\\n' "$(basename "$d")" "$(cat "$d.orbit-hash" 2>/dev/null)"; done; true`].join('\n');
+export const listCommand = (): string => [here, ownFolder, `for d in ${FOLDER}/*/; do [ -d "$d" ] && printf '%s %s\\n' "$(basename "$d")" "$(cat "$d.orbit-hash" 2>/dev/null)"; done; true`].join('\n');
 
-export const removeCommand = (names: string[]): string => [here, ...names.map((name) => `rm -rf -- ${shellQuote(`${FOLDER}/${name}`)}`)].join('\n');
+export const removeCommand = (names: string[]): string => [here, ownFolder, ...names.map((name) => `rm -rf -- ${shellQuote(`${FOLDER}/${name}`)}`)].join('\n');
 
 /** The commands that write one skill: its folder emptied, each file in pieces, and last the mark that it is whole. */
 export function writeCommands(skill: { name: string; files: SkillFile[]; hash: string }): string[] {
   const base = `${FOLDER}/${skill.name}`;
-  const commands = [[here, '[ ! -L .universe ] && [ ! -L .universe/skills ] || exit 3', `rm -rf -- ${shellQuote(base)}`, `mkdir -p -- ${shellQuote(base)}`].join('\n')];
+  const commands = [[here, ownFolder, `rm -rf -- ${shellQuote(base)}`, `mkdir -p -- ${shellQuote(base)}`].join('\n')];
   for (const file of skill.files) {
     const path = `${base}/${file.path}`;
     const data = Buffer.from(file.text, 'utf8').toString('base64');

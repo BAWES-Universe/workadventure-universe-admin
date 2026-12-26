@@ -4,7 +4,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
@@ -225,6 +225,25 @@ describe('on a Brick’s computer', () => {
       expect(sh(listCommand())).toBe('');
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('lists and removes nothing through a folder that was made a link', () => {
+    for (const linked of ['.universe', '.universe/skills']) {
+      const home = mkdtempSync(join(tmpdir(), 'skills-'));
+      const sh = (command: string) => execFileSync('sh', ['-c', command], { env: { ...process.env, HOME: home }, encoding: 'utf8', stdio: 'pipe' });
+      try {
+        mkdirSync(join(home, 'elsewhere/keep'), { recursive: true });
+        if (linked === '.universe/skills') mkdirSync(join(home, '.universe'));
+        symlinkSync(join(home, 'elsewhere'), join(home, linked));
+        expect(() => sh(listCommand())).toThrow(expect.objectContaining({ status: 3 }));
+        // With nothing named, so that what is run here removes nothing even without the guard
+        expect(() => sh(removeCommand([]))).toThrow(expect.objectContaining({ status: 3 }));
+        const lines = removeCommand(['keep']).split('\n');
+        expect(lines.findIndex((line) => line.includes('! -L .universe/skills'))).toBeLessThan(lines.findIndex((line) => line.startsWith('rm ')));
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
     }
   });
 });
