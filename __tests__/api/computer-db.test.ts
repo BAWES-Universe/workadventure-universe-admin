@@ -1403,18 +1403,17 @@ run('a Brick’s computer, in a real database', () => {
       expect((await currentEnvelope(NOW)).reservedMicros).toBe(0);
     });
 
-    it('brings a broken computer back from its last saved copy and says which day that was; nothing is made again', async () => {
+    it('wakes a broken computer as it is: nothing is made again, and nothing says its files came from an earlier day', async () => {
       const sara = await person('sara');
       await giveComputer(sara.brickId, sara.id);
       const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
       if (!a.ok) throw new Error('no');
       await finishJob(a.job.id, 'done', minutes(1));
-      const savedAt = (await computerView(sara.brickId, sara.id))?.files.savedAt;
       provider.failNext.wake = true;
       expect(await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(2))).toEqual({ ok: false, reason: 'broken_start' });
       expect((await computerView(sara.brickId, sara.id))?.machine).toBe('broken');
       const again = await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(3));
-      expect(again.ok && again.restoredFrom).toEqual(savedAt);
+      expect(again.ok && again.restoredFrom).toBeNull();
       expect(provider.calls.filter((call) => call.name === 'create')).toHaveLength(1);
     });
   });
@@ -1481,7 +1480,7 @@ run('a Brick’s computer, in a real database', () => {
       const { sara, used, skipped } = await brokenOnOlder();
       const again = await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(3));
       expect(again.ok).toBe(true);
-      // The wake from broken says which day its files are from (the last saved copy's) and no longer says the return was on an older copy
+      // The wake from broken no longer says the return was on an older copy
       expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false });
       expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
       const saveBegan = new Date(Date.now() + 60_000);
@@ -1597,6 +1596,22 @@ run('a Brick’s computer, in a real database', () => {
       expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: second.job.id } })).toMatchObject({ status: 'running' });
       await finishJob(second.job.id, 'done', minutes(4));
       expect(provider.commands.filter((entry) => entry.command === 'universe-clean')).toHaveLength(1);
+    });
+
+    it('a cleanup that was taken over writes no file list over what the newer one saved', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!first.ok) throw new Error('no');
+      const newer = { at: minutes(2).toISOString(), files: [] };
+      provider.execAnswer = async (command: string) => {
+        if (command !== FILES_LIST_COMMAND) return {};
+        // this list is slow to come back: meanwhile another cleanup took the claim and saved its own
+        await prisma.brickComputer.updateMany({ where: { botId: sara.brickId }, data: { cleanClaimedAt: minutes(2), filesList: newer } });
+        return { stdout: '3\t1794679000\told.txt\n' };
+      };
+      await finishJob(first.job.id, 'done', minutes(1));
+      expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).filesList).toEqual(newer);
     });
   });
 
