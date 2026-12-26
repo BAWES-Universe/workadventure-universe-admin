@@ -15,8 +15,8 @@ import { bucketPages, storePagesAgain } from '../lib/page-links-backfill';
 async function main() {
   const write = process.argv.includes('--write');
   const pages = bucketPages();
-  if (write && !(await pages.refusesRemoved())) {
-    throw new Error('This bucket does not refuse a write over a removed file, so no page was written.');
+  if (write && !(await pages.refusesStale())) {
+    throw new Error('This bucket does not refuse a write over a changed or removed file, so no page was written.');
   }
   const { lacking, stored, already, gone, failed } = await storePagesAgain(prisma, pages, write, (line) => console.log(line));
   console.log(write ? `Stored ${stored} of ${lacking} pages that lacked the script.` : `${lacking} pages lack the script. Nothing was changed.`);

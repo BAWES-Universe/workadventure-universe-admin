@@ -17,8 +17,8 @@ export interface StoredPages {
   read(key: string): Promise<{ text: string; mark: string } | null>;
   /** Writes over the copy that was read, and nothing else. False when it has changed or gone since. */
   writeOver(key: string, text: string, mark: string): Promise<boolean>;
-  /** Whether the bucket really refuses a write over a removed file: not every S3-compatible store honours the condition. */
-  refusesRemoved(): Promise<boolean>;
+  /** Whether the bucket really refuses a write over a changed or removed file: not every S3-compatible store honours the condition. */
+  refusesStale(): Promise<boolean>;
 }
 
 const statusOf = (error: unknown): number | undefined => (error as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode;
@@ -51,16 +51,19 @@ export function bucketPages(): StoredPages {
   return {
     read,
     writeOver,
-    async refusesRemoved() {
+    async refusesStale() {
       const key = `page-links-check/${randomUUID()}.txt`;
+      const put = (text: string) => s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: text, ContentType: 'text/plain' }));
       const remove = () => s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
-      await s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: 'check', ContentType: 'text/plain' }));
+      await put('first');
       const found = await read(key);
+      // Changed since it was read, then gone: the old mark must write over neither
+      await put('second');
+      const overChanged = !found || (await writeOver(key, 'stale', found.mark));
       await remove();
-      if (!found) return false;
-      const wrote = await writeOver(key, 'check', found.mark);
-      if (wrote) await remove();
-      return !wrote;
+      const overRemoved = !found || (await writeOver(key, 'stale', found.mark));
+      if (overRemoved) await remove();
+      return !overChanged && !overRemoved;
     },
   };
 }

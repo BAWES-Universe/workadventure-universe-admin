@@ -133,7 +133,7 @@ describe('storing older pages again', () => {
   let writes = 0;
 
   /** A bucket that honours `IfMatch` as S3 and R2 do, unless told not to. */
-  function bucket({ honoursCondition = true, afterRead = () => {} }: { honoursCondition?: boolean; afterRead?: (key: string) => void } = {}) {
+  function bucket({ honoursCondition = true, afterRead = () => {} }: { honoursCondition?: boolean | 'presence'; afterRead?: (key: string) => void } = {}) {
     send.mockImplementation(async ({ kind, input }: Command) => {
       const held = files.get(input.Key);
       if (kind === 'delete') {
@@ -145,7 +145,7 @@ describe('storing older pages again', () => {
         afterRead(input.Key);
         return { ETag: held.mark, Body: { transformToString: async () => held.text } };
       }
-      if (honoursCondition && input.IfMatch !== undefined && held?.mark !== input.IfMatch) {
+      if (honoursCondition && input.IfMatch !== undefined && (!held || (honoursCondition !== 'presence' && held.mark !== input.IfMatch))) {
         throw Object.assign(new Error('refused'), { $metadata: { httpStatusCode: held ? 412 : 404 } });
       }
       files.set(input.Key, { text: input.Body as string, mark: `"${++writes}"` });
@@ -202,12 +202,17 @@ describe('storing older pages again', () => {
     expect(lines).toEqual(['failed a: TypeError']);
   });
 
-  it('checks first that the bucket refuses a write over a removed file, and leaves nothing behind', async () => {
+  it('checks first that the bucket refuses a write over a changed or removed file, and leaves nothing behind', async () => {
     for (const honoursCondition of [true, false]) {
       files.clear();
       bucket({ honoursCondition });
-      expect(await bucketPages().refusesRemoved()).toBe(honoursCondition);
+      expect(await bucketPages().refusesStale()).toBe(honoursCondition);
       expect(files.size).toBe(0);
     }
+    // A store that only looks at whether the file is there
+    files.clear();
+    bucket({ honoursCondition: 'presence' });
+    expect(await bucketPages().refusesStale()).toBe(false);
+    expect(files.size).toBe(0);
   });
 });
