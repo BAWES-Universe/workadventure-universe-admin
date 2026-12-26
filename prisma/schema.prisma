@@ -1518,6 +1518,10 @@ model BrickWake {
   unheard      Boolean   @default(false)
   // arrivedAt stands for a catch-up look: nothing is known to have arrived, and the run is not told that something did
   catchUp      Boolean   @default(false) @map("catch_up")
+  // Many at once are read together: what arrives before this time waits for it and is looked at in one go. It starts at each
+  // look and is never pushed back; `windowStep` says how long the next one is (lib/brick-wake-run.ts GROUP_MINUTES)
+  windowUntil  DateTime? @map("window_until")
+  windowStep   Int       @default(0) @map("window_step")
   createdAt    DateTime  @default(now()) @map("created_at")
 
   item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)

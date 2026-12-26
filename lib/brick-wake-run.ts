@@ -8,6 +8,11 @@ import { monthOf } from '@/lib/meter-values';
  */
 
 const DAY = 24 * 60 * 60 * 1000;
+/**
+ * Many at once are read together (approved 26 Dec 2026): the first is looked at at once, what arrives in the next 5 minutes is
+ * looked at together, then 10, 20 and up to 30 while more keeps coming. After a quiet spell, at once again.
+ */
+export const GROUP_MINUTES = [5, 10, 20, 30];
 
 /** What a run is told about its wake. Never anything the App sent: the Brick reads the App itself, as it may. */
 export interface RunWake {
@@ -17,6 +22,8 @@ export interface RunWake {
   logo?: string | null;
   /** When what woke it arrived; null when nothing is known to have arrived, also for a catch-up look. */
   arrivedAt: string | null;
+  /** This look follows the one before by a few minutes: what it reads came in since, so it says how many more. */
+  more?: boolean;
   /** A catch-up look (nothing is known to have arrived): owed since when, so one that fails is owed again. */
   catchUpAt?: string;
   /** The App could not tell us between these two times, and this run is the look after. */
@@ -53,6 +60,13 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
       rest.restingUntil = restsUntil;
     }
   }
+  let more = false;
+  if (!manual && wake.event) {
+    more = !wake.catchUp && wake.arrivedAt !== null && wake.windowUntil !== null && wake.arrivedAt <= wake.windowUntil;
+    const step = more ? Math.min(wake.windowStep + 1, GROUP_MINUTES.length - 1) : 0;
+    rest.windowStep = step;
+    rest.windowUntil = new Date(now.getTime() + GROUP_MINUTES[step] * 60 * 1000);
+  }
   const away = wake.awaySince && wake.awayUntil ? { from: wake.awaySince.toISOString(), to: wake.awayUntil.toISOString() } : null;
   await tx.brickWake.update({ where: { itemId }, data: { ...rest, arrivedAt: null, catchUp: false, ...(away ? { awaySince: null, awayUntil: null } : {}) } });
   const owedSince = wake.arrivedAt?.toISOString() ?? null;
@@ -64,6 +78,7 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
       logo: wake.logo,
       arrivedAt: wake.catchUp ? null : owedSince,
       ...(wake.catchUp && owedSince ? { catchUpAt: owedSince } : {}),
+      ...(more ? { more: true } : {}),
       away,
       restsUntil: restsUntil?.toISOString() ?? null,
       maxPerDay: wake.maxPerDay,
@@ -85,7 +100,13 @@ export async function owedAgain(tx: Prisma.TransactionClient, itemId: string, ru
   const arrived = run.arrivedAt ?? (wake.arrivedAt && !wake.catchUp ? wake.arrivedAt.toISOString() : null);
   await tx.brickWake.update({
     where: { itemId },
-    data: { arrivedAt: new Date(arrived ?? owed), catchUp: arrived === null, ...(run.away && !wake.awaySince ? { awaySince: new Date(run.away.from), awayUntil: new Date(run.away.to) } : {}) },
+    data: {
+      arrivedAt: new Date(arrived ?? owed),
+      catchUp: arrived === null,
+      // A first look that did not happen is tried again as a first one: nothing "more" came in since a look nobody saw
+      ...(run.more ? {} : { windowUntil: null }),
+      ...(run.away && !wake.awaySince ? { awaySince: new Date(run.away.from), awayUntil: new Date(run.away.to) } : {}),
+    },
   });
   if (retryAt) await tx.brickItem.updateMany({ where: { id: itemId, state: 'on' }, data: { nextDueAt: retryAt } });
 }

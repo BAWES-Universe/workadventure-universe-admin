@@ -23,6 +23,8 @@ CREATE TABLE "brick_wakes" (
     "resting_until" TIMESTAMP(3),
     "unheard" BOOLEAN NOT NULL DEFAULT false,
     "catch_up" BOOLEAN NOT NULL DEFAULT false,
+    "window_until" TIMESTAMP(3),
+    "window_step" INTEGER NOT NULL DEFAULT 0,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "brick_wakes_pkey" PRIMARY KEY ("item_id")

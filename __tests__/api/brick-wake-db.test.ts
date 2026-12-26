@@ -160,7 +160,11 @@ const charges = async (who: Who) =>
 const finish = (claimed: { runId: string; attempt: number }, now = new Date()) => finishRun(claimed.runId, runReportSchema.parse({ attempt: claimed.attempt, state: 'done', outcome: 'spoke', result: 'Drafted a reply' }), now);
 const itemOf = (id: string) => prisma.brickItem.findUniqueOrThrow({ where: { id }, include: { wake: true } });
 
+/** As after a quiet spell: the time in which what arrives is read together is over (the tests of other things do not wait it out). */
+const quiet = (itemId: string) => prisma.brickWake.updateMany({ where: { itemId }, data: { windowUntil: null } });
+
 async function wokenOnce(who: Who, itemId: string) {
+  await quiet(itemId);
   expect((await send(message(who))).status).toBe(204);
   const [claimed] = await claim(itemId);
   expect(claimed).toBeDefined();
@@ -299,10 +303,41 @@ run('an App wakes a Brick, in a real database', () => {
     await send(message(noor));
     expect(await claim(itemId)).toEqual([]);
     await finish(first);
-    const [second] = await claim(itemId);
-    expect(second).toBeDefined();
-    await finish(second);
-    expect(await claim(itemId)).toEqual([]);
+    // What came in the next few minutes is looked at together, once they are over
+    expect(await claim(itemId, later(4 * MIN))).toEqual([]);
+    const [second] = await claim(itemId, later(6 * MIN));
+    expect(second.wake).toMatchObject({ more: true });
+    await finish(second, later(6 * MIN));
+    expect(await claim(itemId, later(60 * MIN))).toEqual([]);
+  });
+
+  it('looks at the first at once, then at what came in 5, 10, 20 and up to 30 minutes, and at once again after a quiet spell', async () => {
+    const huda = await person('hudagroups');
+    const itemId = (await watch(huda)).body.item.id;
+    const windowOf = async (claimedAt: Date) => Math.round(((await itemOf(itemId)).wake!.windowUntil!.getTime() - claimedAt.getTime()) / MIN);
+    await send(message(huda));
+    let now = later(1000);
+    const [first] = await claim(itemId, now);
+    expect(first.wake!.more).toBeUndefined();
+    expect(await windowOf(now)).toBe(5);
+    await finish(first, now);
+    for (const [waited, next] of [[5, 10], [10, 20], [20, 30], [30, 30]]) {
+      await send(message(huda));
+      await send(message(huda));
+      // Not before the time is over, however much arrives meanwhile
+      expect(await claim(itemId, new Date(now.getTime() + (waited - 1) * MIN))).toEqual([]);
+      now = new Date(now.getTime() + waited * MIN);
+      const [together] = await claim(itemId, now);
+      expect(together.wake).toMatchObject({ more: true });
+      expect(await windowOf(now)).toBe(next);
+      await finish(together, now);
+    }
+    // Nothing came while the last one ran out: the next is looked at at once, and the steps start over
+    await quiet(itemId);
+    await send(message(huda));
+    const [again] = await claim(itemId);
+    expect(again.wake!.more).toBeUndefined();
+    expect((await itemOf(itemId)).wake!.windowStep).toBe(0);
   });
 
   it('stops at the owner’s most a day, and looks once after a rest in which it could not hear', async () => {
@@ -371,6 +406,7 @@ run('an App wakes a Brick, in a real database', () => {
       const [first] = await claim(itemId);
       expect(heard(who)).toHaveLength(1);
       await finish(first);
+      await quiet(itemId);
       await flood();
       expect(await charges(who)).toBe(2);
       const [second] = await claim(itemId);
@@ -771,6 +807,7 @@ run('an App wakes a Brick, in a real database', () => {
     const karim = await person('karim');
     const itemId = (await watch(karim)).body.item.id;
     await wokenOnce(karim, itemId);
+    await quiet(itemId);
     await prisma.brickWake.update({ where: { itemId }, data: { triggerId: null, accountId: null } });
     subscriptions.clear();
     triggers.create.mockRejectedValueOnce(new Error('down')).mockRejectedValueOnce(new Error('down'));
@@ -795,6 +832,7 @@ run('an App wakes a Brick, in a real database', () => {
     const dana = await person('dana');
     const itemId = (await watch(dana, { maxPerDay: 1 })).body.item.id;
     await wokenOnce(dana, itemId);
+    await quiet(itemId);
     await send(message(dana));
     mockUser.current = { id: dana.id };
     const response = await changeWake(json(`/api/bricks/${dana.brickId}/wake/${itemId}`, 'PATCH', { maxPerDay: 5 }), params({ id: dana.brickId, itemId }));
@@ -886,6 +924,7 @@ run('an App wakes a Brick, in a real database', () => {
       expect((await itemOf(itemId)).wake).toMatchObject({ triggerId: renewed, accountId: next, ending: false });
       expect(await setAside()).toMatchObject([{ triggerId: old }]);
       await finish(first, later(12 * MIN));
+      await quiet(itemId);
 
       expect((await send(message(fahad, { trigger_id: renewed, connected_account_id: next }))).status).toBe(204);
       const [woken] = await claim(itemId, later(13 * MIN));
@@ -1036,6 +1075,7 @@ run('an App wakes a Brick, in a real database', () => {
     await limit(0);
     const [first] = await claim(itemId);
     await finish(first);
+    await quiet(itemId);
     expect(heard(bana)).toEqual([]);
     expect((await itemOf(itemId)).wake!.unheard).toBe(true);
     await wakeHousekeeping(later(MIN));

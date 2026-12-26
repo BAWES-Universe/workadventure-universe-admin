@@ -413,9 +413,13 @@ async function noteCatchUp(itemId: string, now: Date, where: Prisma.BrickWakeWhe
   return (await prisma.brickWake.updateMany({ where: { ...where, itemId, arrivedAt: null }, data: { arrivedAt: now, catchUp: true, unheard: false } })).count > 0;
 }
 
-/** Makes the watch due now, once. A run already due or waiting for usage is left as it is. */
+/**
+ * Makes the watch due, once: now, or when the time in which what arrives is read together is over (lib/brick-wake-run.ts). A run
+ * already due or waiting for usage is left as it is.
+ */
 export async function dueNow(tx: Prisma.TransactionClient | typeof prisma, itemId: string, now: Date): Promise<void> {
-  await tx.brickItem.updateMany({ where: { id: itemId, state: 'on', nextDueAt: null }, data: { nextDueAt: now } });
+  const until = (await tx.brickWake.findUnique({ where: { itemId }, select: { windowUntil: true } }))?.windowUntil;
+  await tx.brickItem.updateMany({ where: { id: itemId, state: 'on', nextDueAt: null }, data: { nextDueAt: until && until > now ? until : now } });
 }
 
 export type WakeState = 'gone' | 'idle' | 'listening' | 'no_room' | 'not_at_once' | 'failed';
