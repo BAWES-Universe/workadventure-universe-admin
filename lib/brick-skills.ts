@@ -147,21 +147,25 @@ export async function lookAt(botId: string, from: SkillFrom): Promise<Checked<{ 
   return { ok: true, value: { id: row.id } };
 }
 
-/** Adds a skill, in place of one of the same name. */
-async function keep(tx: Prisma.TransactionClient, botId: string, name: string, keepId: string | null): Promise<boolean> {
-  await tx.brickSkill.deleteMany({ where: { botId, name, status: 'added', ...(keepId ? { id: { not: keepId } } : {}) } });
-  return (await tx.brickSkill.count({ where: { botId, status: 'added' } })) < MAX_SKILLS;
-}
-
-/** "Add to …": only a draft that passed the check. */
+/** "Add to …": only a draft that passed the check, in place of one of the same name. */
 export async function addSkill(botId: string, id: string): Promise<'added' | 'full' | 'not_checked'> {
-  return prisma.$transaction(async (tx) => {
-    const row = await tx.brickSkill.findFirst({ where: { id, botId, status: 'checked' }, select: { name: true } });
-    if (!row) return 'not_checked';
-    if (!(await keep(tx, botId, row.name, id))) return 'full';
-    const { count } = await tx.brickSkill.updateMany({ where: { id, botId, status: 'checked' }, data: { status: 'added', on: true, createdAt: new Date() } });
-    return count ? 'added' : 'not_checked';
-  });
+  const full = new Error('full');
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const row = await tx.brickSkill.findFirst({ where: { id, botId, status: 'checked' }, select: { name: true } });
+      if (!row) return 'not_checked';
+      // The draft is taken first, which holds it: after a Cancel that got there first, nothing is replaced
+      const { count } = await tx.brickSkill.updateMany({ where: { id, botId, status: 'checked' }, data: { status: 'added', on: true, createdAt: new Date() } });
+      if (!count) return 'not_checked';
+      await tx.brickSkill.deleteMany({ where: { botId, name: row.name, status: 'added', id: { not: id } } });
+      // A full list is left exactly as it was, the draft too
+      if ((await tx.brickSkill.count({ where: { botId, status: 'added' } })) > MAX_SKILLS) throw full;
+      return 'added';
+    });
+  } catch (error) {
+    if (error === full) return 'full';
+    throw error;
+  }
 }
 
 export async function cancelDraft(botId: string, id: string): Promise<void> {

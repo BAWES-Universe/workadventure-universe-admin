@@ -114,6 +114,31 @@ run('a Brick’s skills', () => {
     expect(await stillWanted(next, again.lease)).toBe(false);
   });
 
+  it('leaves the added one in place when a Cancel of its replacement gets there first', async () => {
+    await teachSkill(brick, 'pdf', 'Fill it with my address.');
+    const id = await look();
+    const check = await claim();
+    await takeVerdict(id, check.lease, true, '');
+    const before = (await skillsOf(brick)).skills;
+
+    // The Cancel has deleted the draft but not yet committed when Add reads it
+    let adding: ReturnType<typeof addSkill> | undefined;
+    await prisma.$transaction(async (tx) => {
+      await tx.brickSkill.deleteMany({ where: { id, botId: brick } });
+      adding = addSkill(brick, id);
+      // Add is waiting on the draft's row by now
+      for (let tries = 0; tries < 200; tries++) {
+        const [{ waiting }] = await prisma.$queryRaw<Array<{ waiting: bigint }>>`SELECT count(*) AS waiting FROM pg_locks WHERE NOT granted`;
+        if (waiting > 0) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error('Add never waited');
+    });
+
+    expect(await adding).toBe('not_checked');
+    expect((await skillsOf(brick)).skills).toEqual(before);
+  });
+
   it('never adds a harmful one, and drops its files', async () => {
     const id = await look();
     const check = await claim();
