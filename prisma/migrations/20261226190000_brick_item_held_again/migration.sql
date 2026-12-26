@@ -2,4 +2,5 @@
 ALTER TABLE "brick_items"
   ADD COLUMN "held_times" INTEGER NOT NULL DEFAULT 0,
   ADD COLUMN "held_told_until" TIMESTAMP(3),
-  ADD COLUMN "held_event_id" VARCHAR(255);
+  ADD COLUMN "held_event_id" VARCHAR(255),
+  ADD COLUMN "held_delivery" VARCHAR(64);

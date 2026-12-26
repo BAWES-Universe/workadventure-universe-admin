@@ -1270,6 +1270,10 @@ run('goals and tasks, in a real database', () => {
       // The resent notice carries the item's time zone too (the retry path reads it again)
       expect(offered.timeZone).toBe(first.held.find((one) => one.itemId === watch.id)!.timeZone);
       expect(offered.waitId).toBe(first.held.find((one) => one.itemId === watch.id)!.waitId);
+      // Those handed out together name one message, and a notice handed out again keeps that name
+      const named = (work: typeof first) => new Set(work.held.filter((one) => one.userId === gsbea.uuid).map((one) => one.delivery));
+      expect(named(first).size).toBe(1);
+      expect(named(retry)).toEqual(named(first));
       // A confirm for another wait marks nothing; the right one keeps it, and it is not handed out again for this wait
       expect(await markHeldTold(watch.id, new Date(0).toISOString())).toEqual({ ok: true, told: false });
       expect(await markHeldTold('00000000-0000-4000-8000-000000000000', offered.waitId)).toMatchObject({ ok: false, status: 404 });
@@ -1278,6 +1282,8 @@ run('goals and tasks, in a real database', () => {
       const after = await claimWork(at(2 * HOUR));
       expect(mineIn(after, watch.id, briefing.id)).toEqual([]);
       expect(after.held.filter((one) => one.userId === gsbea.uuid).map((one) => one.itemId)).toEqual([briefing.id]);
+      // Only one of the two was confirmed: the other is still the same message, so the chat does not notify again
+      expect(after.held.find((one) => one.itemId === briefing.id)!.delivery).toBe(offered.delivery);
       // The window ends: they carry on, as ordinary runs, and nothing is marked late
       const back = await claimWork(at(5 * HOUR + MIN));
       expect(mineIn(back, watch.id, briefing.id)).toHaveLength(2);

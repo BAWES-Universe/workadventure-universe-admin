@@ -395,7 +395,7 @@ export async function goalIsOn(tx: Tx, goalId: string): Promise<boolean> {
 }
 
 /** Whatever changes an item's state or time ends a wait for usage: nothing is held or owed any more, and a new wait starts from nothing. */
-const NEW_WAIT = { heldToldAt: null, heldNoticeAt: null, heldTimes: 0, heldToldUntil: null, heldEventId: null } as const;
+const NEW_WAIT = { heldToldAt: null, heldNoticeAt: null, heldTimes: 0, heldToldUntil: null, heldEventId: null, heldDelivery: null } as const;
 const NOT_HELD = { heldSince: null, heldNoUsage: false, ...NEW_WAIT } as const;
 
 /** Whatever takes an item out of "on", or sets its time afresh, ends a snoozed occurrence: nothing is snoozed and the recurrence stands alone. */
@@ -915,6 +915,11 @@ export interface HeldNotice {
    */
   again?: 'message' | 'card';
   eventId?: string;
+  /**
+   * The one message this notice goes out in: the notices handed out together share it, and a notice handed out again keeps it. So when
+   * only some of a shared card's confirms arrived, the rest is the same message to the chat and never notifies a second time.
+   */
+  delivery: string;
 }
 
 export interface HeldFacts {
@@ -1194,6 +1199,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   const noticeRetry = limits.longestRun * MINUTE;
   await recheckWaitingKeys(now);
 
+  // The notices of this ask that go out as one message (one Brick, one person, one kind of telling) share its name
+  const deliveries = new Map<string, string>();
+  const deliveryFor = (group: string) => deliveries.get(group) ?? deliveries.set(group, randomUUID()).get(group)!;
+
   // Puts an item to wait until `resumesAt`, inside the caller's transaction and under its locks. Returns the notice that is owed now.
   const holdItem = async (tx: Tx, item: Prisma.BrickItemGetPayload<object>, room: { resumesAt: Date; noUsage?: true }): Promise<HeldNotice | null> => {
     // The notice is owed until the bot server confirms it (markHeldTold); it is handed out now, and handed out again after the
@@ -1210,6 +1219,9 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
     const noticeAt = fresh ? null : item.heldNoticeAt;
     // Words for "none" need a bot server that has them: until one asks, the notice stays owed
     const owed = (!noUsage || accepts.noUsageNotice) && toldAt === null && (noticeAt === null || noticeAt.getTime() <= now.getTime() - noticeRetry);
+    const told = againOf(times, item.heldEventId);
+    // Kept from the first time it was handed out; a new telling (a new wait, or said once more) is a new message
+    const delivery = (!fresh && item.heldDelivery) || deliveryFor(JSON.stringify([item.botId, item.ownerId, noUsage ? item.id : '', told.again ?? '', told.eventId ?? '']));
     await tx.brickItem.update({
       where: { id: item.id },
       data: {
@@ -1218,12 +1230,12 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         heldNoUsage: noUsage,
         ...(turned ? NEW_WAIT : {}),
         ...(again ? { heldToldAt: null, heldNoticeAt: null, heldToldUntil: null } : {}),
-        ...(owed ? { heldNoticeAt: now } : {}),
+        ...(owed ? { heldNoticeAt: now, heldDelivery: delivery } : {}),
       },
     });
     if (!owed) return null;
     const owner = await tx.user.findUniqueOrThrow({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
-    return { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: room.resumesAt.toISOString(), waitId: since.toISOString(), ...(noUsage ? { noUsage: true as const } : {}), ...againOf(times, item.heldEventId) };
+    return { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: room.resumesAt.toISOString(), waitId: since.toISOString(), ...(noUsage ? { noUsage: true as const } : {}), ...told, delivery };
   };
 
   // Runs handed out and never reported
@@ -1616,8 +1628,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (!locked.length) return null;
         const item = await tx.brickItem.findUniqueOrThrow({ where: { id }, include: { owner: { select: { uuid: true, matrixChatId: true } } } });
         if (!item.heldSince || !item.nextDueAt) return null;
-        await tx.brickItem.update({ where: { id }, data: { heldNoticeAt: now } });
-        return { itemId: item.id, brickId: item.botId, userId: item.owner.uuid, matrixUserId: item.owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: item.nextDueAt.toISOString(), waitId: item.heldSince.toISOString(), ...(item.heldNoUsage ? { noUsage: true as const } : {}), ...againOf(item.heldTimes, item.heldEventId) } satisfies HeldNotice;
+        const told = againOf(item.heldTimes, item.heldEventId);
+        const delivery = item.heldDelivery ?? deliveryFor(JSON.stringify([item.botId, item.ownerId, item.heldNoUsage ? item.id : '', told.again ?? '', told.eventId ?? '']));
+        await tx.brickItem.update({ where: { id }, data: { heldNoticeAt: now, heldDelivery: delivery } });
+        return { itemId: item.id, brickId: item.botId, userId: item.owner.uuid, matrixUserId: item.owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: item.nextDueAt.toISOString(), waitId: item.heldSince.toISOString(), ...(item.heldNoUsage ? { noUsage: true as const } : {}), ...told, delivery } satisfies HeldNotice;
       });
       if (notice) held.push(notice);
     } catch (error) {
