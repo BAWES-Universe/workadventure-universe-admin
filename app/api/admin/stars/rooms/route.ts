@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireSession } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
-import { lockedRooms } from '@/lib/room-entry';
+import { unseenRooms } from '@/lib/room-entry';
 
 // GET /api/admin/stars/rooms
 // Fetch all starred rooms for the current user
@@ -47,10 +47,10 @@ export async function GET(request: NextRequest) {
 
     // A room since closed to them keeps its star and shows again if they are let back in
     const starred = favorites.flatMap((f) => (f.room ? [f.room.id] : []));
-    const locked = starred.length > 0 ? await lockedRooms(user, { id: { in: starred } }) : new Set<string>();
+    const unseen = starred.length > 0 ? await unseenRooms(user, { id: { in: starred } }) : new Set<string>();
 
     // Get star counts for all rooms in one query
-    const roomIds = starred.filter((roomId) => !locked.has(roomId));
+    const roomIds = starred.filter((roomId) => !unseen.has(roomId));
 
     const starCounts = await prisma.favorite.groupBy({
       by: ['roomId'],
@@ -70,7 +70,7 @@ export async function GET(request: NextRequest) {
 
     // Transform to room format with star information
     const starredRooms = favorites
-      .filter((f) => f.room !== null && !locked.has(f.room.id))
+      .filter((f) => f.room !== null && !unseen.has(f.room.id))
       .map((favorite) => {
         const room = favorite.room!;
         return {

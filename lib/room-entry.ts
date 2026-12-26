@@ -83,6 +83,41 @@ export async function lockedRooms(
   return new Set((await lockedRows(viewer, where, options)).map((room) => room.id));
 }
 
+/** A room that is not public: the room, its world or its universe is private. */
+export const NOT_PUBLIC_ROOMS = {
+  OR: [{ isPublic: false }, { world: { isPublic: false } }, { world: { universe: { isPublic: false } } }],
+} satisfies Prisma.RoomWhereInput;
+
+/**
+ * Of the rooms `where` matches, the ids of those this person may not see at all, for lookups that name a room to
+ * whoever holds an id: lockedRooms, and every other room that is not public in a world they are not a member of, in a
+ * universe they do not own. A super admin sees all.
+ */
+export async function unseenRooms(
+  viewer: { id: string; isSuperAdmin?: boolean } | null,
+  where: Prisma.RoomWhereInput,
+): Promise<Set<string>> {
+  if (viewer?.isSuperAdmin) return new Set();
+  const [unseen, closed] = await Promise.all([
+    lockedRooms(viewer, where),
+    prisma.room.findMany({
+      where: { AND: [where, NOT_PUBLIC_ROOMS] },
+      select: { id: true, world: { select: { id: true, universe: { select: { ownerId: true } } } } },
+    }),
+  ]);
+  const others = closed.filter((room) => !viewer || room.world.universe.ownerId !== viewer.id);
+  const memberships =
+    viewer && others.length > 0
+      ? await prisma.worldMember.findMany({
+          where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] } },
+          select: { worldId: true },
+        })
+      : [];
+  const mine = new Set(memberships.map((membership) => membership.worldId));
+  for (const room of others) if (!mine.has(room.world.id)) unseen.add(room.id);
+  return unseen;
+}
+
 /**
  * How many of each world's (or universe's) rooms are kept from this person, to take off the room count shown beside it:
  * a count must not tell of a room the list beside it leaves out.
