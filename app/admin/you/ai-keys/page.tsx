@@ -366,7 +366,7 @@ export default function AiKeysPage() {
           )}
           {key.status !== 'down' && (key.notWorking?.length ?? 0) > 0 && (
             <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
-              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key. Until {key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks set to {key.notWorking.length === 1 ? 'it' : 'them'} use another allowed model that works, or else {key.ifDown === 'stop' ? 'rest' : 'reply on Universe AI'}.
+              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key. Until {key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use {key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or {key.ifDown === 'stop' ? 'rest' : 'with Universe AI'} if none can.
             </p>
           )}
           {isRefusing(key) && (

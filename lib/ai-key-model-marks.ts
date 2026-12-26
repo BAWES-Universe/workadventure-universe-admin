@@ -129,6 +129,8 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
   const label = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.label ?? 'The provider';
   try {
     for (const model of back) await clearNotices(ownerId, NOTICE_KIND, modelNoticePrefix(key.providerId, model));
+    // What the Bricks do when no model on the key can, as the owner has it set now
+    const stops = added.length > 0 && (await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { ifDown: true } }))?.ifDown === 'stop';
     const tell = (model: string, stamp: string) =>
       addNotice({
         userId: ownerId,
@@ -136,7 +138,7 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
         dedupeKey: `${modelNoticePrefix(key.providerId, model)}${stamp}`,
         title: `${model} isn’t working on ${key.name ?? 'your key'}`.slice(0, 200),
         badge: 'Not working',
-        body: `${unpaid.includes(model) ? `${label} says there isn’t enough credit for this model on your key.` : `${label} doesn’t answer with this model on your key.`} Bricks set to it use another model if one is allowed, and otherwise Universe AI or rest, as you chose. Universe asks it again, at most every 5 minutes, and switches back when it answers.`,
+        body: `${unpaid.includes(model) ? `${label} says there isn’t enough credit for this model on your key.` : `${label} doesn’t answer with this model on your key.`} Until it answers, Bricks that use it reply with another model on this key, or ${stops ? 'rest' : 'with Universe AI'} if none can. Universe tries it again from time to time and switches back by itself.`,
         href: '/admin/you/ai-keys',
       });
     for (const model of added) await tell(model, at);

@@ -47,6 +47,17 @@ describe('markModels', () => {
     expect(clearNotices).toHaveBeenCalledWith('owner', 'ai-key-down', modelNoticePrefix('key-1', 'gpt-a'));
   });
 
+  it.each([
+    ['universe-ai', 'with Universe AI'],
+    ['stop', 'rest'],
+  ])('says what Bricks do meanwhile, as the owner set it (%s)', async (ifDown, otherwise) => {
+    db.findUnique.mockImplementation(async () => ({ settings: stored, ifDown }));
+    await markModels(key, { refused: ['gpt-a'] });
+    expect(notice.mock.calls[0][0].body).toBe(
+      `OpenAI doesn’t answer with this model on your key. Until it answers, Bricks that use it reply with another model on this key, or ${otherwise} if none can. Universe tries it again from time to time and switches back by itself.`,
+    );
+  });
+
   it('writes only on the key as it was read, and tells nobody when it was edited since', async () => {
     db.updateMany.mockResolvedValue({ count: 0 });
     await markModels(key, { refused: ['gpt-a'] });
