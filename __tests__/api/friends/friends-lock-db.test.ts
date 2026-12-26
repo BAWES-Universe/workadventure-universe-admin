@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 jest.mock('@/lib/push-messages', () => ({ notifyFriendRequest: jest.fn(), notifyFriendAccepted: jest.fn() }));
 
 import { prisma } from '@/lib/db';
-import { applyFriendAction, listFriends, orderedPair, type Account } from '@/lib/friends';
+import { applyFriendAction, listFriends, orderedPair, requestersOf, type Account } from '@/lib/friends';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const people: string[] = [];
@@ -36,6 +36,15 @@ run('friend changes at the same moment', () => {
   afterAll(async () => {
     await prisma.user.deleteMany({ where: { id: { in: people } } });
     await prisma.$disconnect();
+  });
+
+  it('whoever asked can be found again once the everyday Block is lifted', async () => {
+    const [a, b] = [await person(), await person()];
+    await applyFriendAction(b, a, 'request');
+    await applyFriendAction(a, b, 'block_requests', null, { device: 'tab', seq: 1 });
+    expect(await requestersOf(a)).toEqual([]);
+    await applyFriendAction(a, b, 'unblock_requests', null, { device: 'tab', seq: 2 });
+    expect((await requestersOf(a)).map((one) => one.uuid)).toEqual([b.uuid]);
   });
 
   it('a cancelled held request never makes a friendship', async () => {
