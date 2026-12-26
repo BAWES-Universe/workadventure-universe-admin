@@ -71,7 +71,7 @@ describe('GitHub for Universe in the menu', () => {
     expect(within(screen.getByRole('region', { name: 'Admin' })).getByRole('link', { name: 'GitHub for Universe' })).toBe(link);
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'github' } });
     expect(screen.getAllByRole('link', { name: 'GitHub for Universe' })).toHaveLength(1);
-    expect(screen.queryByRole('link', { name: 'Bots' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Bricks' })).toBeNull();
   });
 
   it('is not in the menu of anyone else', () => {

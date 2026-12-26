@@ -49,7 +49,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     });
     if (!key) return respond(request, { error: 'Key not found' }, 404);
     if (!(await lendAccess(user.id, universeId))) {
-      return respond(request, { error: 'You need Manage bots in that universe to lend a key to it.' }, 403);
+      return respond(request, { error: 'You need Manage Bricks in that universe to lend a key to it.' }, 403);
     }
     // Only models the key has now that can call tools can be allowed; they are kept in the provider's order
     let models = parsed.models;

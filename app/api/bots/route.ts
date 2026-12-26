@@ -473,7 +473,7 @@ export async function POST(request: NextRequest) {
       const hasPermission = await canManageBots(userId, roomId);
       if (!hasPermission) {
         const response = NextResponse.json(
-          { error: 'You do not have permission to manage bots in this room' },
+          { error: 'You do not have permission to manage Bricks in this room' },
           { status: 403 }
         );
         Object.entries(corsHeaders(request)).forEach(([key, value]) => {

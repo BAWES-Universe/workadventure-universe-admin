@@ -174,7 +174,7 @@ describe('Home rooms keep their numbers', () => {
     });
     expect(cards[0].textContent).toContain('1 here');
     expect(cards[1].textContent).not.toContain(' here');
-    expect(document.body.textContent).not.toMatch(/bot/);
+    expect(document.body.textContent).not.toMatch(/bot|brick/i);
   });
 
   it('keeps "You are here" when nobody else is in the room', async () => {
