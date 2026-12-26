@@ -26,7 +26,7 @@ export function otherSite(to: string, own: string): { name: string; address: str
   }
 }
 
-const CHOICE = 'inline-flex min-h-12 w-full max-w-80 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-full border px-[18px] text-[15px] font-bold text-white no-underline';
+const CHOICE = 'inline-flex min-h-12 w-full max-w-80 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-full border px-[18px] py-2.5 text-center text-[15px] leading-snug font-bold text-white no-underline';
 
 /**
  * Shown in place of a page that tried to send its reader to another website: the same words as in the game's window, in
@@ -35,6 +35,7 @@ const CHOICE = 'inline-flex min-h-12 w-full max-w-80 shrink-0 cursor-pointer ite
 export function ArtifactLeftScreen({ to, own, back }: { to: string; own: string; back: () => void }) {
   const site = otherSite(to, own);
   const { lang, dir, words } = leftWords(navigator.languages ?? []);
+  const [beforeSite, afterSite] = words.open.split('{site}');
   return (
     <div
       role="alert"
@@ -66,8 +67,13 @@ export function ArtifactLeftScreen({ to, own, back }: { to: string; own: string;
       </button>
       {site ? (
         <a data-testid="artifactLeftOpen" href={site.address} target="_blank" rel="noopener noreferrer" className={`${CHOICE} border-white/[.14] bg-white/[.06]`}>
-          {words.open}
-          <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          {/* The name is kept in its own direction, and wraps rather than being cut: its end says whose it is */}
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            {beforeSite}
+            <bdi dir="ltr">{site.name}</bdi>
+            {afterSite}
+          </span>
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
             <path d="M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6M11 13l9 -9M15 4h5v5" />
           </svg>
         </a>
