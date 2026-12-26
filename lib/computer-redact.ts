@@ -39,8 +39,8 @@ const SECRET_SHAPES: readonly RegExp[] = [
   /(?<![A-Za-z0-9_])--?(?:password|passwd|token|secret|api-key|apikey|auth)\b(?:[=\s]+)\S/i,
   // curl -u name:password
   /(?:--user|-u)\s+\S+:\S/i,
-  // A login in an address: scheme://user:password@host
-  /[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+(?::[^\s/@]*)?@/i,
+  // A login in an address: scheme://user:password@host. Read from where the scheme's run of characters begins only, so a long word is walked once, not once from each of its letters
+  /(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+(?::[^\s/@]*)?@/i,
 ];
 
 /** A long unbroken run of letters and digits with both: what keys and tokens look like, and also some file names, so only the run is hidden, never the whole label. */
