@@ -12,7 +12,7 @@ import { isLinkableGuestId, linkGuestVisits } from '@/lib/guest-sign-in-link';
 import { adoptGuestChatKeepingIt, finishKeptGuestChats, GuestChatNotKeptError } from '@/lib/guest-brick';
 import { currentOutfit, recordOutfitPick } from '@/lib/user-outfits';
 import { companionWearableHere, wearableHere } from '@/lib/woka-wearable';
-import { openToKeys, roomsOpenByRole } from '@/lib/room-entry';
+import { roomRuleOf, roomsOpenByRole } from '@/lib/room-entry';
 import { closedRoomScreen } from '@/lib/room-turn-away';
 import { canSeeRoom, isRestricted } from '@/lib/room-visibility';
 import { isSuperAdmin } from '@/lib/super-admin';
@@ -660,12 +660,11 @@ export async function GET(request: NextRequest) {
         world: world,
         chatID: chatID || account?.matrixChatId || undefined,
       };
-      // For a room open to chosen roles: the game keeps its name and address from people who hold none of them
-      const roomOpenTo = await openToKeys({ isPublic: entering.isPublic, enterRoleIds: entering.enterRoleIds, world: worldData });
-      if (roomOpenTo) response.roomOpenTo = roomOpenTo;
-      // For a private room the game keeps its name and address from anyone Orbit has not said may be told, also while
-      // it cannot ask
-      if (!entering.isPublic || !worldData.isPublic || !worldData.universe.isPublic) response.roomPrivate = true;
+      // The game keeps a private room's name and address from anyone Orbit has not said may be told, also while it
+      // cannot ask
+      const { openTo, roomPrivate } = await roomRuleOf({ isPublic: entering.isPublic, enterRoleIds: entering.enterRoleIds, world: worldData });
+      if (openTo) response.roomOpenTo = openTo;
+      if (roomPrivate) response.roomPrivate = true;
       
       return NextResponse.json(response);
     } catch (parseError) {

@@ -8,7 +8,7 @@ import { memberWorldIdsOf } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { SHARING_KEYS, shareRoomFromRows } from '@/lib/people-settings';
 import { brickIsHereFor } from '@/lib/brick-visit';
-import { openToKeys, roomsOpenByRoleFor } from '@/lib/room-entry';
+import { roomRuleOf, roomsOpenByRoleFor } from '@/lib/room-entry';
 import { canSeeRoom, isRestricted, type VisibleRoomRecord } from '@/lib/room-visibility';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { buildPlayUri, parsePlayUri } from '@/lib/utils';
@@ -301,12 +301,12 @@ async function bricksIn(rooms: ClosedRoom[]): Promise<Map<string, string[]>> {
   return placed;
 }
 
-/** Tells the game which roles the room at this address is open to, so those who stay are shown accordingly. */
+/** Tells the game who may now be named the room at this address, so those who stay are shown accordingly. */
 async function tellRule(game: Game, room: ClosedRoom, roomUrl: string): Promise<void> {
   const response = await fetch(new URL('/room/rule', game.playUrl), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: game.token },
-    body: JSON.stringify({ roomUrl, openTo: await openToKeys(room) }),
+    body: JSON.stringify({ roomUrl, ...(await roomRuleOf(room)) }),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`The game answered ${response.status} to a room's new rule`);
@@ -349,8 +349,8 @@ async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, insid
 }
 
 /**
- * After a room kept to chosen roles is opened to everyone: tells the game its rule as it now stands, so those inside
- * are shown by the room's name again. It never fails the change.
+ * After a change that opens a room, or the place around a private one: tells the game its rule as it now stands, so
+ * those inside are shown accordingly. It never fails the change.
  */
 export async function tellGameRoomRule(roomId: string): Promise<void> {
   const game = gameAddress();
@@ -392,6 +392,21 @@ async function onePass(rooms: ClosedRoom[]): Promise<void> {
         Sentry.captureException(result.reason);
       }
     }
+  }
+}
+
+/**
+ * After a world or universe turns public: a room in it that is still private now has visitors around it, so the game is
+ * told again who may be named it.
+ */
+export async function tellGamePrivateRooms(where: Prisma.RoomWhereInput): Promise<void> {
+  if (!gameAddress()) return;
+  try {
+    const rooms = await prisma.room.findMany({ where: { AND: [where, { isPublic: false }] }, select: { id: true } });
+    await Promise.all(rooms.map((room) => tellGameRoomRule(room.id)));
+  } catch (error) {
+    console.error('Could not tell the game about private rooms:', error);
+    Sentry.captureException(error);
   }
 }
 

@@ -19,7 +19,7 @@ jest.mock('@/lib/brick-visit', () => ({ brickIsHereFor: jest.fn() }));
 
 import { brickIsHereFor } from '@/lib/brick-visit';
 import { prisma } from '@/lib/db';
-import { closedRoomScreen, LOOK_AGAIN_MS, peopleInside, tellGameRoomRule, turnAwayThoseInside } from '@/lib/room-turn-away';
+import { closedRoomScreen, LOOK_AGAIN_MS, peopleInside, tellGamePrivateRooms, tellGameRoomRule, turnAwayThoseInside } from '@/lib/room-turn-away';
 
 const db = prisma as unknown as Record<'room' | 'user' | 'worldMember' | 'role' | 'brickHome' | 'brickVisit', { findMany: jest.Mock }> & {
   room: { findFirst: jest.Mock; findUnique: jest.Mock };
@@ -210,7 +210,20 @@ describe('turning away the people inside', () => {
     const rules = fetchMock.mock.calls
       .filter(([url]) => (url as URL).pathname === '/room/rule')
       .map(([, init]) => JSON.parse((init as RequestInit).body as string));
-    expect(rules).toEqual([{ roomUrl: 'https://play.test/@/acme/hq/finance', openTo: 'admin,accountant' }]);
+    expect(rules).toEqual([{ roomUrl: 'https://play.test/@/acme/hq/finance', openTo: 'admin,accountant', roomPrivate: true }]);
+  });
+
+  it('tells the game again about the private rooms of a place that turned public, with visitors around them', async () => {
+    const around = { ...room.world, isPublic: true, universe: { ...room.world.universe, isPublic: true } };
+    db.room.findUnique.mockResolvedValue({ ...room, enterRoleIds: [], world: around });
+    db.room.findMany.mockResolvedValue([{ id: 'finance' }]);
+    gameWith(() => []);
+    await tellGamePrivateRooms({ worldId: 'w' });
+    expect(db.room.findMany.mock.calls[0][0]).toMatchObject({ where: { AND: [{ worldId: 'w' }, { isPublic: false }] } });
+    const rules = fetchMock.mock.calls
+      .filter(([url]) => (url as URL).pathname === '/room/rule')
+      .map(([, init]) => JSON.parse((init as RequestInit).body as string));
+    expect(rules).toEqual([{ roomUrl: 'https://play.test/@/acme/hq/finance', openTo: '*', roomPrivate: true }]);
   });
 
   it('tells the game a room opened to everyone again is kept to no roles', async () => {
@@ -220,7 +233,7 @@ describe('turning away the people inside', () => {
     const rules = fetchMock.mock.calls
       .filter(([url]) => (url as URL).pathname === '/room/rule')
       .map(([, init]) => JSON.parse((init as RequestInit).body as string));
-    expect(rules).toEqual([{ roomUrl: 'https://play.test/@/acme/hq/finance', openTo: '' }]);
+    expect(rules).toEqual([{ roomUrl: 'https://play.test/@/acme/hq/finance', openTo: '', roomPrivate: true }]);
     expect(sent()).toEqual([]);
     // And once more shortly after, should the first call have been missed
     fetchMock.mockClear();
