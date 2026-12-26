@@ -9,8 +9,6 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     universe: { findUnique: jest.fn(), findMany: jest.fn() },
     worldMember: { findMany: jest.fn() },
-    // Nobody here is banned
-    ban: { findMany: async () => [] },
     universeMember: { findMany: jest.fn() },
     bot: { findMany: jest.fn(), updateMany: jest.fn() },
     botsAiProvider: { findUnique: jest.fn() },

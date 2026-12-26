@@ -61,8 +61,6 @@ jest.mock('@/lib/db', () => {
       universeMember: mockUniverseMember,
       botMcpServer: mockBotMcpServer,
       botAccessRule: mockBotAccessRule,
-      // Nobody here is banned
-      ban: { findMany: async () => [] },
       // No saved limits: the app limit is five
       appSetting: { findUnique: jest.fn(async () => null) },
     },

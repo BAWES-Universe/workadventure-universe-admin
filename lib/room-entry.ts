@@ -26,23 +26,23 @@ export interface GatedRoom {
 /**
  * For many people at once: the ids of the restricted rooms each one's roles open. No queries when no room is
  * restricted, so places that use no such rule cost what they did before. `withoutRoleId` asks what they would still
- * open if that role were taken away. A ban closes a world's rooms to them; `bansAside` asks what their roles alone open.
+ * open if that role were taken away.
  */
 export async function roomsOpenByRoleFor(
   userIds: string[],
   rooms: GatedRoom[],
   withoutRoleId?: string,
-  { bansAside = false }: { bansAside?: boolean } = {},
 ): Promise<Map<string, Set<string>>> {
   const open = new Map(userIds.map((id) => [id, new Set<string>()]));
   const gated = rooms.filter(isRestricted);
   if (gated.length === 0 || open.size === 0) return open;
 
-  const held = await prisma.worldMember.findMany({
-    where: { userId: { in: [...open.keys()] }, worldId: { in: [...new Set(gated.map((room) => room.world.id))] } },
-    select: { userId: true, worldId: true, tags: true, world: { select: { universeId: true } } },
-  });
-  const memberships = bansAside ? held : await withoutBanned(held);
+  const memberships = await withoutBanned(
+    await prisma.worldMember.findMany({
+      where: { userId: { in: [...open.keys()] }, worldId: { in: [...new Set(gated.map((room) => room.world.id))] } },
+      select: { userId: true, worldId: true, tags: true, world: { select: { universeId: true } } },
+    }),
+  );
   if (memberships.length === 0) return open;
   const roles = await prisma.role.findMany({
     where: { universeId: { in: [...new Set(memberships.map((membership) => membership.world.universeId))] } },
@@ -65,13 +65,9 @@ export async function roomsOpenByRoleFor(
 }
 
 /** The ids of the restricted rooms this person's roles open. Nobody signed in opens none. */
-export async function roomsOpenByRole(
-  userId: string | null | undefined,
-  rooms: GatedRoom[],
-  options?: { bansAside?: boolean },
-): Promise<Set<string>> {
+export async function roomsOpenByRole(userId: string | null | undefined, rooms: GatedRoom[]): Promise<Set<string>> {
   if (!userId) return new Set();
-  return (await roomsOpenByRoleFor([userId], rooms, undefined, options)).get(userId) ?? new Set();
+  return (await roomsOpenByRoleFor([userId], rooms)).get(userId) ?? new Set();
 }
 
 /** What makes a room one open to chosen roles only, as a database filter (isRestricted says the same of a row). */
@@ -85,7 +81,7 @@ export const RESTRICTED_ROOMS = { isPublic: false, enterRoleIds: { isEmpty: fals
 export async function lockedRooms(
   viewer: { id: string; isSuperAdmin?: boolean } | null,
   where: Prisma.RoomWhereInput,
-  options?: { editorsPass?: boolean; bansAside?: boolean },
+  options?: { editorsPass?: boolean },
 ): Promise<Set<string>> {
   return new Set((await lockedRows(viewer, where, options)).map((room) => room.id));
 }
@@ -159,7 +155,7 @@ export async function lockedRoomCounts(
 async function lockedRows(
   viewer: { id: string; isSuperAdmin?: boolean } | null,
   where: Prisma.RoomWhereInput,
-  { editorsPass = true, bansAside = false }: { editorsPass?: boolean; bansAside?: boolean } = {},
+  { editorsPass = true }: { editorsPass?: boolean } = {},
 ) {
   if (viewer?.isSuperAdmin) return [];
   const rooms = await prisma.room.findMany({
@@ -170,7 +166,7 @@ async function lockedRows(
   const others = rooms.filter((room) => room.world.universe.ownerId !== viewer.id);
   if (others.length === 0) return [];
   const [open, edited] = await Promise.all([
-    roomsOpenByRole(viewer.id, others, { bansAside }),
+    roomsOpenByRole(viewer.id, others),
     editorsPass
       ? prisma.worldMember
           .findMany({
@@ -187,17 +183,17 @@ async function lockedRows(
 /**
  * Whether the room's door refuses this account, where only the id is known: what somebody may not enter, they may not
  * act inside either, by placing, keeping or running a Brick there. No exception for room editors, unlike the lists:
- * they may change the room, but go in only with one of its roles. `bansAside` asks what their roles alone say.
+ * they may change the room, but go in only with one of its roles.
  */
-export async function isLockedOut(userId: string, roomId: string, options: { bansAside?: boolean } = {}): Promise<boolean> {
-  return (await lockedRoomsOfAccount(userId, { id: roomId }, { editorsPass: false, ...options })).size > 0;
+export async function isLockedOut(userId: string, roomId: string): Promise<boolean> {
+  return (await lockedRoomsOfAccount(userId, { id: roomId }, { editorsPass: false })).size > 0;
 }
 
 /** As lockedRooms, where only the account's id is known: whether it is a super admin is looked up when it matters. */
 export async function lockedRoomsOfAccount(
   userId: string,
   where: Prisma.RoomWhereInput,
-  options?: { editorsPass?: boolean; bansAside?: boolean },
+  options?: { editorsPass?: boolean },
 ): Promise<Set<string>> {
   return unlessSuperAdmin(userId, await lockedRooms({ id: userId }, where, options));
 }

@@ -1,7 +1,6 @@
 import { prisma } from '@/lib/db';
 import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
 import { lendModels } from '@/lib/ai-key-model-list';
-import { isBannedFromRoom } from '@/lib/banned';
 import { ownsBrick } from '@/lib/brick';
 
 /**
@@ -20,8 +19,7 @@ import { ownsBrick } from '@/lib/brick';
  */
 export type KeyForBot =
   | { ok: true; lendModels: string[] | null }
-  /** `banned`: their roles would let them, but a ban, which can run out, keeps them out for now. */
-  | { ok: false; reason: 'no-owner' | 'not-lent' | 'no-access' | 'no-room'; banned?: true };
+  | { ok: false; reason: 'no-owner' | 'not-lent' | 'no-access' | 'no-room' };
 
 /** The bot a key would run: a bot not made yet has no id, and then the room's Manage bots decides. */
 export interface BotForKey {
@@ -47,12 +45,10 @@ export async function checkKeyForBot(input: { keyId: string; keyOwnerId: string 
     select: { id: true, models: true },
   });
   if (!lent) return { ok: false, reason: 'not-lent' };
-  // Their roles are asked with bans left out, then the ban: so a ban never reads as access lost for good
   const manages = input.bot.id
-    ? await canManageThisBot(input.keyOwnerId, null, { id: input.bot.id, createdById: input.bot.createdById, roomId, ownerId: input.bot.ownerId, deletedAt: input.bot.deletedAt }, { creatorPasses: false, bansAside: true })
-    : await canManageBots(input.keyOwnerId, roomId, { bansAside: true });
+    ? await canManageThisBot(input.keyOwnerId, null, { id: input.bot.id, createdById: input.bot.createdById, roomId, ownerId: input.bot.ownerId, deletedAt: input.bot.deletedAt }, { creatorPasses: false })
+    : await canManageBots(input.keyOwnerId, roomId);
   if (!manages) return { ok: false, reason: 'no-access' };
-  if (await isBannedFromRoom(input.keyOwnerId, roomId)) return { ok: false, reason: 'no-access', banned: true };
   return { ok: true, lendModels: lendModels(lent.models) };
 }
 

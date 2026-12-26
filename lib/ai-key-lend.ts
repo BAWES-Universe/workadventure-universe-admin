@@ -1,5 +1,4 @@
 import { prisma } from '@/lib/db';
-import { banReach, currentBans } from '@/lib/banned';
 import { has } from '@/lib/permissions';
 import { permissionsForWorld } from '@/lib/roles';
 import { addNotice } from '@/lib/notices';
@@ -29,15 +28,12 @@ export async function lendAccess(userId: string, universeId: string): Promise<Le
   });
   if (!universe) return null;
   if (universe.ownerId === userId) return 'owner';
-  const [members, bans] = await Promise.all([
-    prisma.worldMember.findMany({ where: { userId, world: { universeId } }, select: { worldId: true, tags: true } }),
-    currentBans([userId]),
-  ]);
+  const members = await prisma.worldMember.findMany({
+    where: { userId, world: { universeId } },
+    select: { worldId: true, tags: true },
+  });
   const tagsOf = new Map(members.map((member) => [member.worldId, member.tags]));
-  // A world they are banned from gives them nothing for as long as the ban lasts
-  const banned = banReach(bans, universeId);
   for (const world of universe.worlds) {
-    if (banned.all || banned.worlds.has(world.id)) continue;
     const permissions = await permissionsForWorld({ userId, worldId: world.id, universeId, worldTags: tagsOf.get(world.id) ?? [] });
     if (has(permissions, 'MANAGE_BOTS')) return 'manage';
   }
@@ -53,18 +49,15 @@ export async function lendAccessMany(userIds: readonly string[], universeId: str
   const ids = [...new Set(userIds)];
   const allowed = new Set<string>();
   if (ids.length === 0) return allowed;
-  const [universe, members, bans] = await Promise.all([
+  const [universe, members] = await Promise.all([
     prisma.universe.findUnique({ where: { id: universeId }, select: { ownerId: true, worlds: { select: { id: true } } } }),
     prisma.worldMember.findMany({ where: { userId: { in: ids }, world: { universeId } }, select: { userId: true, worldId: true, tags: true } }),
-    currentBans(ids),
   ]);
   if (!universe) return allowed;
   const tagsOf = new Map(members.map((member) => [`${member.userId}:${member.worldId}`, member.tags]));
   const check = async (userId: string) => {
     if (universe.ownerId === userId) return allowed.add(userId);
-    const banned = banReach(bans.filter((ban) => ban.userId === userId), universeId);
     for (const world of universe.worlds) {
-      if (banned.all || banned.worlds.has(world.id)) continue;
       const permissions = await permissionsForWorld({ userId, worldId: world.id, universeId, worldTags: tagsOf.get(`${userId}:${world.id}`) ?? [] });
       if (has(permissions, 'MANAGE_BOTS')) return allowed.add(userId);
     }

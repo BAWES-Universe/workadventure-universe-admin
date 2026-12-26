@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { bannedWorlds } from '@/lib/banned';
 import { getSessionUser } from '@/lib/auth-session';
 import { hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
 import { accessForMany, allows, invitationReach, worldsAllowing } from '@/lib/role-access';
@@ -25,8 +24,6 @@ export async function GET(
 
     // Get all worlds where user is universe owner or world admin, never System's once they are hidden
     const hidden = await hiddenSystemOwnerId();
-    // A world they are banned from is not theirs to invite into for as long as the ban lasts
-    const banned = await bannedWorlds(sessionUser.id);
     const worlds = await prisma.world.findMany({
       where: {
         ...notSystemWorld(hidden),
@@ -43,7 +40,6 @@ export async function GET(
                 tags: { has: 'admin' },
               },
             },
-            ...(banned ? { NOT: banned } : {}),
           },
         ],
       },

@@ -6,11 +6,8 @@
  * - A permission from a role limited to some worlds only works in those worlds. Changing the Roles list itself
  *   (Manage roles) needs the permission in every world: from Everyone, or a role that works in every world.
  * - Nobody hands out a permission they don't have.
- * - A ban takes the permissions where it reaches. Short of one world, nothing works "in every world"; the owner is
- *   never kept out.
  */
 import type { Prisma, PrismaClient } from '@prisma/client';
-import { banReach, currentBans, type BanReach } from '@/lib/banned';
 import { ALL_PERMISSIONS, flag, has, parsePermissions, type PermissionKey } from '@/lib/permissions';
 import { EVERYONE_KEY, MEMBER_KEY, coversWorld, permissionsInWorld, type ScopedRole, type WorldScope } from '@/lib/roles';
 
@@ -45,37 +42,31 @@ export interface AccessInput {
   /** Null when they never joined. */
   membership: WorldScope | null;
   roles: ScopedRole[];
-  /** What current bans take from them here. Never set for the owner. */
-  ban?: BanReach;
 }
 
 /** Work out someone's access from what they hold. Pure, so the rules can be tested without a database. */
 export function computeAccess(input: AccessInput): Access {
-  const { membership, roles, ban } = input;
-  const bannedFrom = (worldId: string) => !!ban && (ban.all || ban.worlds.has(worldId));
+  const { membership, roles } = input;
   const perWorld = new Map<string, bigint>();
   for (const worldId of input.worldIds) {
     const inWorld = !!membership && (coversWorld(membership, worldId) || roles.some((role) => coversWorld(role, worldId)));
     perWorld.set(
       worldId,
-      bannedFrom(worldId)
-        ? ZERO
-        : permissionsInWorld(worldId, input.everyone, membership ? { scope: membership, member: input.member, inWorld } : null, roles),
+      permissionsInWorld(worldId, input.everyone, membership ? { scope: membership, member: input.member, inWorld } : null, roles),
     );
   }
   let everywhere = input.everyone;
   if (membership?.allWorlds) everywhere |= input.member;
   for (const role of roles) if (role.allWorlds) everywhere |= role.permissions;
   if (has(everywhere, 'ADMINISTRATOR')) everywhere |= ALL_PERMISSIONS;
-  if (ban && (ban.all || input.worldIds.some(bannedFrom))) everywhere = ZERO;
 
   const ranks = roles.map((role) => role.position);
-  const highest = input.full ? Infinity : ban?.all ? 0 : Math.max(membership ? 1 : 0, ...ranks);
+  const highest = input.full ? Infinity : Math.max(membership ? 1 : 0, ...ranks);
   return {
     universeId: input.universeId,
     full: input.full,
     isOwner: input.isOwner,
-    inUniverse: !!membership && !ban?.all,
+    inUniverse: !!membership,
     highest,
     worldIds: input.worldIds,
     everywhere,
@@ -157,13 +148,12 @@ export async function accessFor(
     select: { ownerId: true, worlds: { select: { id: true }, orderBy: { createdAt: 'asc' } } },
   });
   if (!universe) return null;
-  const [base, membership, bans] = await Promise.all([
+  const [base, membership] = await Promise.all([
     db.role.findMany({ where: { universeId, key: { in: [EVERYONE_KEY, MEMBER_KEY] } }, select: { key: true, permissions: true } }),
     db.universeMember.findUnique({
       where: { universeId_userId: { universeId, userId: user.id } },
       include: { roles: { include: { role: { select: { key: true, position: true, permissions: true } } } } },
     }),
-    universe.ownerId === user.id ? [] : currentBans([user.id], db),
   ]);
   const permissionsOf = (key: string) => parsePermissions(base.find((role) => role.key === key)?.permissions ?? 0) ?? ZERO;
   const isOwner = universe.ownerId === user.id;
@@ -174,7 +164,6 @@ export async function accessFor(
     isOwner,
     everyone: permissionsOf(EVERYONE_KEY),
     member: permissionsOf(MEMBER_KEY),
-    ban: isOwner ? undefined : banReach(bans, universeId),
     membership: membership ? { allWorlds: membership.allWorlds, worldIds: membership.worldIds } : null,
     roles: (membership?.roles ?? []).map((given) => ({
       key: given.role.key,
@@ -188,7 +177,7 @@ export async function accessFor(
 
 /**
  * The access of one person to several universes at once: one query for the universes and their worlds, one for the
- * Everyone and Member roles, one for their memberships and roles, one for their bans, however many universes there are. Universes that
+ * Everyone and Member roles, one for their memberships and roles, however many universes there are. Universes that
  * don't exist are left out of the map.
  */
 export async function accessForMany(
@@ -198,7 +187,7 @@ export async function accessForMany(
 ): Promise<Map<string, Access>> {
   const result = new Map<string, Access>();
   if (universeIds.length === 0) return result;
-  const [universes, base, memberships, bans] = await Promise.all([
+  const [universes, base, memberships] = await Promise.all([
     db.universe.findMany({
       where: { id: { in: universeIds } },
       select: { id: true, ownerId: true, worlds: { select: { id: true }, orderBy: { createdAt: 'asc' } } },
@@ -208,7 +197,6 @@ export async function accessForMany(
       where: { universeId: { in: universeIds }, userId: user.id },
       include: { roles: { include: { role: { select: { key: true, position: true, permissions: true } } } } },
     }),
-    currentBans([user.id], db),
   ]);
   for (const universe of universes) {
     const permissionsOf = (key: string) =>
@@ -224,7 +212,6 @@ export async function accessForMany(
         isOwner,
         everyone: permissionsOf(EVERYONE_KEY),
         member: permissionsOf(MEMBER_KEY),
-        ban: isOwner ? undefined : banReach(bans, universe.id),
         membership: membership ? { allWorlds: membership.allWorlds, worldIds: membership.worldIds } : null,
         roles: (membership?.roles ?? []).map((given) => ({
           key: given.role.key,
