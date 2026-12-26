@@ -1583,6 +1583,7 @@ run('goals and tasks, in a real database', () => {
         [null, 'one', { refusedModels: { one: mark, three: mark }, standIn: 'three' }],
         ['two', 'one', { refusedModels: { two: mark, one: mark }, standIn: 'three' }],
         [null, null, { refusedModels: { one: mark }, standIn: 'three' }],
+        [null, 'one', { refusedModels: { one: mark }, standIn: 'three', modelFacts: { three: { tools: false } } }],
       ] as const) {
         await prisma.botsAiProvider.update({ where: { providerId: keyId }, data: { model, settings } });
         const bot = await prisma.bot.update({ where: { id: who.brickId }, data: { aiModel } });

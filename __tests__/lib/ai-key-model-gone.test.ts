@@ -100,6 +100,16 @@ describe('moveBotOffGoneModel', () => {
     expect(tellStillMarked).toHaveBeenCalledWith(key, 'meta-llama/llama-4-maverick');
   });
 
+  it.each([
+    ['sees onto one that doesn’t', { 'meta-llama/llama-4-maverick': { vision: true } }, true],
+    ['never saw', {}, false],
+  ])('notes on the key when a move takes a bot off a model that %s', async (_what, modelFacts, noted) => {
+    db.botsAiProvider.findUnique.mockResolvedValue({ ...key, supportsVision: null, settings: { kind: 'openrouter', modelFacts } });
+    expect(await moveBotOffGoneModel(key, guide.id)).toBe(true);
+    const wrote = db.botsAiProvider.updateMany.mock.calls.some(([input]) => (input as { data?: { settings?: { lostSight?: boolean } } }).data?.settings?.lostSight === true);
+    expect(wrote).toBe(noted);
+  });
+
   it('keeps to the lend: the first model it allows that the provider still lists', async () => {
     db.aiKeyLend.findUnique.mockResolvedValue({ models: ['meta-llama/llama-4-maverick', 'openai/gpt-5-mini'] });
     await moveBotOffGoneModel(key, 'b1');
@@ -152,7 +162,8 @@ describe('moveBotOffGoneModel', () => {
     await moveBotOffGoneModel(key, 'b1');
     expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith({
       where: expect.objectContaining({ providerId: 'key-1', ownerId: { not: null }, model: 'openai/gpt-5-mini', endpoint: 'https://openrouter.ai/api/v1', apiKeyEncrypted: 'enc', settings: { path: ['kind'], equals: 'openrouter' } }),
-      data: { model: 'deepseek/deepseek-v4-flash', settings: { kind: 'openrouter' }, supportsVision: null },
+      // The one that went looks at pictures and its replacement doesn't, which is remembered (`lostSight`)
+      data: { model: 'deepseek/deepseek-v4-flash', settings: { kind: 'openrouter', lostSight: true }, supportsVision: null },
     });
     expect(db.bot.findMany).toHaveBeenCalledWith({ where: { aiProviderRef: 'key-1', roomId: null, aiModel: null, deletedAt: null, ownerId: 'maker' }, select: { id: true, aiAssignmentRev: true } });
     expect(db.bot.updateMany).toHaveBeenCalledWith({ where: { id: { in: ['follower-1', 'follower-2'] } }, data: { aiAssignmentRev: { increment: 1 } } });
@@ -573,7 +584,8 @@ describe('moveBotOffGoneModel, for a Brick', () => {
       db.botsAiProvider.findUnique.mockImplementation(async () => { order.push('read key'); return key; });
       db.bot.updateMany.mockImplementation(async () => { order.push('move'); return { count: 1 }; });
       await moveBotOffGoneModel(key, brick.id);
-      expect(order.slice(order.indexOf('lock'))).toEqual(['lock', 'read key', 'move']);
+      // The second read, after the move, is for what the key can still look at
+      expect(order.slice(order.indexOf('lock'))).toEqual(['lock', 'read key', 'move', 'read key']);
     });
   });
 

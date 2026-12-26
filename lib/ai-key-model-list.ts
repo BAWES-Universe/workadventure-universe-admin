@@ -1,3 +1,4 @@
+import { resolveVisionSupport } from '@/lib/vision-models';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
@@ -150,6 +151,18 @@ export function modelFactsOf(key: { settings: unknown; model: string | null; sup
   const listed = isRecord(settings.modelFacts) && isRecord(settings.modelFacts[model]) ? (settings.modelFacts[model] as Record<string, unknown>) : null;
   const known = kindInfo(settings.kind)?.knownFacts?.[model];
   return cleanFacts(listed ?? known ?? (model === key.model && isRecord(settings.caps) ? settings.caps : null));
+}
+
+/**
+ * An automatic step (a check model replaced, a Brick moved off a model that is gone) took a model that saw pictures out of use on this
+ * key. The owner did not choose that, so it never widens where their pictures go: with "Stop replying" none goes to Universe AI by
+ * default (lib/bot-ai-credentials.ts). Picking another model for the key, or another address, ends it.
+ */
+export const lostSight = (settings: unknown): boolean => (settings as { lostSight?: unknown } | null)?.lostSight === true;
+
+/** Whether this model of the key looks at pictures itself. */
+export function modelSees(key: { settings: unknown; model: string | null; supportsVision: boolean | null }, model: string): boolean {
+  return resolveVisionSupport(model, modelSupportsVision(key, model));
 }
 
 /** Whether a bot on this model sees images: the provider's word (null when it said nothing, left to the bot server's guess). */

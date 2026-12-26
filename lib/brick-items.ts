@@ -788,7 +788,8 @@ export const PAID_BY_UNIVERSE_SQL = Prisma.sql`(b."ai_provider_ref" = ${UNIVERSE
             OR COALESCE(CASE WHEN jsonb_typeof(m."listed") = 'object' THEN m."listed" ->> 'tools' ELSE p."settings"::jsonb -> 'caps' ->> 'tools' END, '') = 'false')
           -- ...nor the model that answered in the check model's place (standInOf), looked at only while that one is marked or missing
           AND (NOT (p."model" IS NULL OR jsonb_exists_any(m."marks", ARRAY[p."model", regexp_replace(p."model", '^models/', '')]))
-            OR m."stand" IS NULL OR jsonb_exists_any(m."marks", ARRAY[m."stand"])))))))
+            OR m."stand" IS NULL OR jsonb_exists_any(m."marks", ARRAY[m."stand"])
+            OR COALESCE(p."settings"::jsonb -> 'modelFacts' -> m."stand" ->> 'tools', '') = 'false'))))))
   OR (starts_with(COALESCE(b."ai_provider_ref", ''), ${OWN_KEY_PREFIX}) AND NOT EXISTS (SELECT 1 FROM "bots_ai_providers" p WHERE p."provider_id" = b."ai_provider_ref")))`;
 
 const NO_USAGE = 'Your account has no Universe AI usage right now';

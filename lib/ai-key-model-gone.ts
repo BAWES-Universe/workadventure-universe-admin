@@ -6,7 +6,7 @@ import { ANSWER_TRIES, firstAnswering } from '@/lib/ai-key-answering';
 import { cleanModelId, probeChat, type ModelFactsById, type ProbeFailure } from '@/lib/ai-key-models';
 import { addNotice } from '@/lib/notices';
 import { moveBotsOffKey } from '@/lib/ai-key-lend';
-import { allowedModels, forgetKeyModels, isRefusedModel, keyModels, lendModels, modelFactsOf, servedModel, wantedModel, type KeyForModels } from '@/lib/ai-key-model-list';
+import { allowedModels, forgetKeyModels, isRefusedModel, keyModels, lendModels, modelFactsOf, servedModel, wantedModel, type KeyForModels, modelSees } from '@/lib/ai-key-model-list';
 import { markModels, tellStillMarked } from '@/lib/ai-key-model-marks';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, replaceCheckModelFollowing, type FollowingBrick } from '@/lib/ai-key-refusals';
@@ -72,7 +72,7 @@ const answers = new Map<string, { at: number; users: number; asked: Map<string, 
  * key edit and a Brick save take them in. Its choice's number goes up, so a reply that began before it moved is not the new choice's. The move is made only while the
  * Brick is on the same NUMBER of choice the decision began on: an owner who saved it away and back during the asking (the same key and model again) has made a newer choice.
  */
-async function moveBrick(key: KeyForModels & { ownerId: string }, bot: { id: string; aiModel: string | null; aiAssignmentRev?: number }, to: { aiProviderRef?: string; aiModel: string | null }): Promise<boolean> {
+async function moveBrick(key: KeyForModels & { ownerId: string }, bot: { id: string; aiModel: string | null; aiAssignmentRev?: number }, to: { aiProviderRef?: string; aiModel: string | null }, offGone?: string): Promise<boolean> {
   const moved = await prisma.$transaction(async (tx) => {
     await lockKeysOfRun(bot.id, tx, key.providerId, key.ownerId);
     // With the key's row held: "Stop replying" picked while the provider was asked keeps the Brick on its key
@@ -84,6 +84,11 @@ async function moveBrick(key: KeyForModels & { ownerId: string }, bot: { id: str
       data: { ...to, aiAssignmentRev: { increment: 1 } },
     });
     if (done.count > 0) await clearBrickRefusals(bot.id, tx);
+    // Moved off a model that sees onto one that doesn't, by nobody's choice (`lostSight`)
+    if (done.count > 0 && offGone && to.aiModel) {
+      const row = await tx.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true, model: true, supportsVision: true } });
+      if (row && modelSees(row, offGone) && !modelSees(row, to.aiModel)) await tx.botsAiProvider.updateMany({ where: { providerId: key.providerId }, data: { settings: { ...((row.settings as Record<string, unknown> | null) ?? {}), lostSight: true } } });
+    }
     return done.count > 0;
   });
   return moved;
@@ -261,7 +266,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       return found.why === 'busy' || found.why === 'unreachable';
     }
     const next = found.model;
-    if (await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiModel: next })) {
+    if (await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiModel: next }, gone)) {
       told = true;
       await tellBrickMoved(key, bot, { label, listed, gone, next, universe });
     }

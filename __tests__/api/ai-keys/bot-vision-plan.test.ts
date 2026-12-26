@@ -101,6 +101,14 @@ describe('nothing picked', () => {
     expect((await ask()).vision).toEqual({ choice: 'universe-ai' });
   });
 
+  it('with Stop replying, still sends none once a model that sees was replaced by one that doesn’t; Use Universe AI does as before', async () => {
+    setRows(universeAiProvider, { ...groqKey, ifDown: 'stop', settings: { kind: 'groq', lostSight: true } });
+    bot.findUnique.mockResolvedValue(botOn('key-4'));
+    expect((await ask()).vision).toEqual({ choice: 'this', problem: 'key' });
+    setRows(universeAiProvider, { ...groqKey, settings: { kind: 'groq', lostSight: true } });
+    expect((await ask()).vision).toEqual({ choice: 'universe-ai' });
+  });
+
   it('keeps the images on a key on the person’s own computer: no Universe AI unless the owner picks it', async () => {
     bot.findUnique.mockResolvedValue(botOn('key-2'));
     const body = await ask();

@@ -951,6 +951,16 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await key.marks()).toEqual([]);
   });
 
+  it('a replaced check model keeps the saved stand-in, and notes when pictures can no longer be looked at', async () => {
+    const key = await listedKey('lina', ['gpt-x', 'p1'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { supportsVision: true } });
+    const read = await key.read();
+    // Saved after the key was read: the replacement must not drop it
+    await markModels(read, { refused: ['gpt-x'], standIn: 'p1' });
+    await replaceCheckModelFollowing(read, 'p1', { settings: read.settings as never, supportsVision: false });
+    expect((await key.read()).settings).toMatchObject({ standIn: 'p1', lostSight: true });
+  });
+
   it('gives each request of a check a person waits for only the time that is left', async () => {
     const key = await listedKey('sara', ['gpt-x'], () => ok);
     (probeChat as jest.Mock).mockClear();

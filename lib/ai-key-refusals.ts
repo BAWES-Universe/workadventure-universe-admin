@@ -1,3 +1,4 @@
+import { modelSees } from '@/lib/ai-key-model-list';
 import { createHash } from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
@@ -106,14 +107,16 @@ export async function replaceCheckModelFollowing(
     const held = await tx.botsAiProvider.updateMany({ where, data: { refusedInARow: { increment: 0 } } });
     let settings = data.settings;
     if (held.count > 0 && settings) {
-      const row = await tx.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } });
+      const row = await tx.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true, model: true, supportsVision: true } });
       const now = (row?.settings ?? {}) as Record<string, unknown>;
       const next = { ...(settings as Record<string, unknown>) };
       // What the row remembers of single models is newer than the copy the caller read, a mark taken off included
-      for (const field of ['refusedModels', 'tripped', 'failedOn', 'askedFrom']) {
+      for (const field of ['refusedModels', 'tripped', 'failedOn', 'askedFrom', 'standIn', 'lostSight']) {
         if (now[field] === undefined) delete next[field];
         else next[field] = now[field];
       }
+      const old = row?.model;
+      if (old && old !== model && modelSees({ settings: now, model: old, supportsVision: row.supportsVision }, old) && !modelSees({ settings: next, model, supportsVision: (data.supportsVision as boolean | null | undefined) ?? null }, model)) next.lostSight = true;
       settings = next as Prisma.InputJsonValue;
     }
     const saved = await tx.botsAiProvider.updateMany({ where, data: { model, ...data, ...(settings ? { settings } : {}) } });

@@ -104,7 +104,9 @@ function withTools(list: { models: string[]; facts: ModelFactsById }, label: str
 }
 
 /** What a key's settings remember about single models (lib/ai-key-model-marks.ts, lib/ai-key-health.ts). */
-const MODEL_MEMORY = ['refusedModels', 'tripped', 'failedOn', 'standIn'] as const;
+const MODEL_MEMORY = ['refusedModels', 'tripped', 'failedOn'] as const;
+/** Remembered of the key's models as one value each: gone with a new address, else kept as the row has it. */
+const KEY_MEMORY = ['standIn', 'lostSight'] as const;
 
 export async function editSavedKey(ownerId: string, id: string, input: KeyEditInput): Promise<KeyEditResult> {
   const key = await loadOwnKey(ownerId, id);
@@ -168,7 +170,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   // At a new address the key starts over: what was refused was refused at the old one. A change of model alone leaves what is
   // known of the other models as it is, and takes off only what was kept about the one that has just been asked
   const newAddress = typedAddress !== null && target.target.endpoint !== key.endpoint;
-  if (newAddress) for (const field of MODEL_MEMORY) delete settings[field];
+  if (newAddress) for (const field of [...MODEL_MEMORY, ...KEY_MEMORY]) delete settings[field];
   if (onList) {
     if (Object.keys(caps).length > 0) settings.caps = caps;
     else delete settings.caps;
@@ -202,6 +204,12 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
         if (Object.keys(kept).length > 0) settings[field] = kept;
         else delete settings[field];
       }
+      for (const field of KEY_MEMORY) {
+        if (now[field] === undefined) delete settings[field];
+        else settings[field] = now[field];
+      }
+      // The owner picked another model: where pictures go is their choice again
+      if (typedModel !== null && before?.model !== model) delete settings.lostSight;
     }
     const saved = await tx.botsAiProvider.updateMany({
       where: { providerId: id, ownerId, ...(typedModel === null ? { model: key.model } : {}) },
