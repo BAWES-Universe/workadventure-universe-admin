@@ -420,8 +420,11 @@ the statements it sends keep working against the new columns, which are all null
 251. `20261217112000_discover_facts_actions_validate`
 252. `20261222120000_bot_rows_without_email`
 253. `20261222120500_bot_memory_forgets_done`
-254. `20261224120000_brick_item_held_no_usage`
-255. `20261224170000_player_blocks`
+254. `20261222170000_friend_request_reason`
+255. `20261224120000_brick_item_held_no_usage`
+256. `20261224170000_player_blocks`
+257. `20261226160000_held_friend_request_reason`
+258. `20261226160100_held_friend_request_ignored`
 <!-- migrations:end -->
 
 **Migration 253** (`20261222120500_bot_memory_forgets_done`) creates one empty table, `bot_memory_forgets_done`, and a trigger on `bot_memory_forgets` that writes a note there whenever a waiting Forget's row goes. Making the trigger holds writes to that table for an instant. An older Orbit still serving during the deploy knows nothing of the table, and a Forget reported through it is noted all the same.
