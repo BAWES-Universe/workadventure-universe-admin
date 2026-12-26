@@ -32,7 +32,7 @@ export async function quickAllowance(personId:string, now:Date) {
       if (count) warnings.push(kind === 'used' ? 'Your App allowance is used up.' : 'Your App allowance reached ' + level + '%.');
     }
     return {totalMicros:total, availableMicros:total === null || sum.unknown ? null : Math.max(0,total-used),
-      renewsAt:end.toISOString(), stops:'For Apps that Universe pays for. Apps on your own account or key don’t use it, and keep working if it runs out.', warnings};
+      renewsAt:end.toISOString(), stops:'For Apps that Universe pays for.', warnings};
   });
 }
 
