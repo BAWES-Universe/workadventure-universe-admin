@@ -50,9 +50,13 @@ async function answer(body: object): Promise<Record<string, unknown>> {
   return data;
 }
 
-/** `working`: closing takes a while; ask again. Throws when it has to be tried again. */
-export async function askChat(task: ChatTask): Promise<'done' | 'working'> {
-  return (await answer(task)).state as 'done' | 'working';
+/**
+ * `working`: closing takes a while; ask again. Throws when it has to be tried again. `roomsLeft`: said with `done`, rooms
+ * that still show their name or picture because nobody there could take the lines back.
+ */
+export async function askChat(task: ChatTask): Promise<{ state: 'done' | 'working'; roomsLeft: number }> {
+  const data = await answer(task);
+  return { state: data.state as 'done' | 'working', roomsLeft: typeof data.roomsLeft === 'number' ? data.roomsLeft : 0 };
 }
 
 export interface SentChat {

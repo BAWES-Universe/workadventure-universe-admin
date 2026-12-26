@@ -69,7 +69,13 @@ async function unlockIfKept(id: string, code: string, lock: ChatTask): Promise<v
 async function run(id: string, code: string, task: Cleanup): Promise<'working' | void> {
   if (task.kind === 'chat-account') {
     try {
-      return (await askChat(task.payload)) === 'working' ? 'working' : undefined;
+      const { state, roomsLeft } = await askChat(task.payload);
+      // Asking again would not change it: it is written down for whoever runs the chat server
+      if (roomsLeft > 0) {
+        console.error(`[Account] A chat account was closed, but ${roomsLeft} room(s) still show the name or picture. Account:`, code);
+        Sentry.captureException(new Error('A closed chat account is still named in some rooms'), { tags: { area: 'account', step: 'cleanup' }, extra: { account: code, rooms: roomsLeft } });
+      }
+      return state === 'working' ? 'working' : undefined;
     } finally {
       if (task.payload.action === 'lock') await unlockIfKept(id, code, task.payload);
     }

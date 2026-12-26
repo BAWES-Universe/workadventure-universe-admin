@@ -4,6 +4,7 @@
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/account
  */
+import * as Sentry from '@sentry/nextjs';
 import { randomUUID } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
 import { NextRequest } from 'next/server';
@@ -734,6 +735,21 @@ run('a person’s data file and account deletion', () => {
     await keepAccount(s.leaver.id);
     const who = { subject: s.leaver.uuid, email: s.email, chatId: s.chat };
     expect(askedFor(asked, s.leaver.uuid)).toEqual([{ action: 'lock', ...who }, { action: 'unlock', ...who }]);
+    expect(await chatRows(s.leaver.id)).toEqual([]);
+  });
+
+  it('notes it when a closed chat account is still named in some rooms, and is done with it', async () => {
+    const s = await seed();
+    game();
+    const calls = global.fetch as unknown as jest.Mock;
+    calls.mockImplementation(async (url: URL | string) => (String(url).endsWith('/chat-account') ? Response.json({ state: 'done', roomsLeft: 2 }) : new Response('{}', { status: 202 })));
+    const code = accountCode(s.leaver.id);
+    await prisma.accountCleanup.create({ data: { code, kind: 'chat-account', payload: { action: 'keep', subject: s.leaver.uuid, email: s.email, chatId: s.chat }, nextTryAt: new Date(0) } });
+    const seen = jest.mocked(Sentry.captureException);
+    seen.mockClear();
+    jest.spyOn(console, 'error').mockImplementationOnce(() => undefined);
+    await runCleanups(new Date(), 50, { code, kind: 'chat-account' });
+    expect(seen).toHaveBeenCalledWith(expect.objectContaining({ message: 'A closed chat account is still named in some rooms' }), expect.objectContaining({ extra: { account: code, rooms: 2 } }));
     expect(await chatRows(s.leaver.id)).toEqual([]);
   });
 
