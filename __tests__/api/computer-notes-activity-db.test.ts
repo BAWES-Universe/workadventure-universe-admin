@@ -357,8 +357,11 @@ run('notes to a running job, Activity, and Brick’s door (computers full plan, 
         [3, 'Checking the form'],
       ]);
       const activity = await jobActivity(sara.brickId, sara.id, jobId);
-      expect(activity).toMatchObject({ ok: true, job: { id: jobId, title: 'Visa form', status: 'running' } });
+      expect(activity).toMatchObject({ ok: true, job: { id: jobId, title: 'Visa form', status: 'running', endedBy: null } });
       if (activity.ok) expect(activity.steps).toHaveLength(3);
+      // A job that was stopped says who or what stopped it, so the game can tell the person's own Stop from a job that did not work
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'stopped', endedBy: 'error' } });
+      expect(await jobActivity(sara.brickId, sara.id, jobId)).toMatchObject({ ok: true, job: { status: 'stopped', endedBy: 'error' } });
     });
 
     it('shows the person’s own notes and the pauses between the steps, in time order, each with a stable key; a job paused while in line shows its pause', async () => {

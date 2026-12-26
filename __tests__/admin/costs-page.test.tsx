@@ -51,7 +51,7 @@ const report = (over: Partial<CostsReport> = {}): CostsReport => ({
   ],
   guests: [{ universeKey: 'u1', name: 'BAWES Universe', guests: 61, replies: 148, costMicros: 1_320_000 }],
   days: [{ day: '2026-11-10', people: 31, costMicros: 8_900_000 }],
-  asked: [{ personId: 'sara', name: 'Sara', woka: [], askedAt: new Date().toISOString() }],
+  asked: [{ personId: 'sara', name: 'Sara', woka: [], askedAt: new Date().toISOString(), category: 'computer' }],
   askedMore: 0,
   given: [
     { grantKey: 'g1', personId: 'sara', name: 'Sara', woka: [], multiplier: 5, noLimit: false, startsAt: localNoon(2026, 11, 10), endsAt: localNoon(2026, 11, 30), ended: false, givenByName: 'Khalid', settlement: 'to_bill', billedAt: null, note: null, aboveUsualMicros: 4_200_000 },
@@ -108,6 +108,15 @@ describe('the Costs page', () => {
     expect(within(bricks).getByText('111 replies on their own key')).toBeTruthy();
     expect(within(bricks).getByText('Paid by someone else')).toBeTruthy();
     expect(within(bricks).getByText(/55 more Bricks · /)).toBeTruthy();
+  });
+
+  it('never calls an ask computer time when the answer does not say what was asked for', async () => {
+    const { category: _category, ...row } = report().asked[0] as CostsReport['asked'][number] & { category?: string };
+    answer(report({ asked: [row] }));
+    render(<CostsPage />);
+    const asked = await screen.findByTestId('costs-asked');
+    expect(within(asked).getByRole('link', { name: 'Sara' })).toBeTruthy();
+    expect(asked.textContent).not.toContain('used up');
   });
 
   it('shows who asked for more and nobody waiting when none did', async () => {
