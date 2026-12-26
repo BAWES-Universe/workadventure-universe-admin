@@ -198,13 +198,17 @@ run('a banned admin on PostgreSQL', () => {
     const bot = await prisma.bot.create({ data: { name: 'Lent', roomId, createdById: users.admin, aiProviderRef: key.providerId, behaviorConfig: {} } });
     const servedBy = async () => {
       const answer = await credentialsForBot(bot.id);
-      const body = answer.status === 200 && 'source' in answer.body && answer.body.source !== 'resting' ? answer.body : null;
-      return [body?.source, body?.standingInFor, (await prisma.bot.findUniqueOrThrow({ where: { id: bot.id } })).aiProviderRef];
+      const body = answer.status === 200 && 'source' in answer.body ? answer.body : null;
+      return [body?.source, body && 'standingInFor' in body ? body.standingInFor : undefined, (await prisma.bot.findUniqueOrThrow({ where: { id: bot.id } })).aiProviderRef];
     };
     expect(await servedBy()).toEqual(['own-key', undefined, key.providerId]);
 
     const ban = await prisma.ban.create({ data: { userId: users.admin, worldId: worlds.a } });
     expect(await servedBy()).toEqual(['universe-ai', key.providerId, key.providerId]);
+
+    // "Stop replying" holds through a ban too: nothing goes to another AI
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { ifDown: 'stop' } });
+    expect(await servedBy()).toEqual(['resting', undefined, key.providerId]);
 
     await prisma.ban.delete({ where: { id: ban.id } });
     expect(await servedBy()).toEqual(['own-key', undefined, key.providerId]);
