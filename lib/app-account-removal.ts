@@ -178,7 +178,16 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
   const asClaimed = { ownerId, toolkit, nextTryAt };
   let found: string[];
   try {
-    const accounts = await adapter.listAccounts({ person: ownerId, toolkit });
+    // A list read page by page can name one sign-in twice: it is one sign-in, and answers for one step. Two times for one sign-in
+    // cannot both be right, so it is given none and left for a person
+    const byId = new Map<string, { id: string; createdAt: number | null }>();
+    const conflicting = new Set<string>();
+    for (const account of await adapter.listAccounts({ person: ownerId, toolkit })) {
+      const seen = byId.get(account.id);
+      if (seen && seen.createdAt !== account.createdAt) conflicting.add(account.id);
+      byId.set(account.id, conflicting.has(account.id) ? { id: account.id, createdAt: null } : account);
+    }
+    const accounts = [...byId.values()];
     const since = await recordedSince();
     // Only what was there when they disconnected: what they sign in to afterwards is in use
     const upTo = row.createdAt;
@@ -215,7 +224,7 @@ export async function searchAccounts(ownerId: string, toolkit: string, now: Date
     // Steps left without one, and accounts left over that could be theirs (made after, or at an unknown time): the company may have
     // made one late. An account a connection or a removal already names is not a step's match. Nothing more is removed on a guess
     const uncertain = loose.filter(
-      ({ id, createdAt }) => contested.has(id) || (!found.includes(id) && unmatched.some((chat) => createdAt === null || createdAt >= chat.at.getTime() - CLOCK_SKEW)),
+      ({ id, createdAt }) => contested.has(id) || conflicting.has(id) || (!found.includes(id) && unmatched.some((chat) => createdAt === null || createdAt >= chat.at.getTime() - CLOCK_SKEW)),
     );
     // Every step stays written down for whoever looks: which account answers which step is not known. Otherwise a recent step that
     // got no account stays, so one made after this look is not forgotten

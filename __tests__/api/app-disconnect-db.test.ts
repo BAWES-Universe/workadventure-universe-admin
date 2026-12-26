@@ -521,6 +521,46 @@ run('disconnecting an App removes what is stored for it, in a real database', ()
     expect(reports('account-search')).toBe(1);
   });
 
+  it('counts one sign-in once when the list names it twice, so the other step still waits for its own', async () => {
+    const adapter = fake();
+    setAdapterForTests(adapter);
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
+    await prisma.appChatSignIn.updateMany({ where: { ownerId: sara }, data: { at: later(-30 * MINUTE) } });
+    await prisma.appChatSignIn.create({ data: { ownerId: sara, toolkit: APP, madeBy: HERE, at: later(-18 * MINUTE) } });
+    const connection = await connected(sara, account('button10'));
+    const early = { id: account('early10'), createdAt: Date.now() - 29 * MINUTE };
+    adapter.listAccounts.mockResolvedValue([early, early, { id: account('late10'), createdAt: Date.now() - 6 * MINUTE }]);
+    expect(await disconnect(sara, connection.id)).toBe(204);
+    expect(adapter.endConnectedAccount.mock.calls.map(([id]) => id).sort()).toEqual([account('button10'), account('early10')].sort());
+    expect(await prisma.appAccountSearch.findMany()).toMatchObject([{ stopped: 'needs_person', lastError: expect.stringContaining(account('late10')) }]);
+    expect(await prisma.appChatSignIn.count({ where: { ownerId: sara } })).toBe(2);
+  });
+
+  it('takes two sign-ins made at the same moment as two, one for each step', async () => {
+    const adapter = fake();
+    setAdapterForTests(adapter);
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS', 'COMPOSIO_MANAGE_CONNECTIONS']);
+    await prisma.appChatSignIn.updateMany({ where: { ownerId: sara }, data: { at: later(-30 * MINUTE) } });
+    const connection = await connected(sara, account('button11'));
+    const at = Date.now() - 29 * MINUTE;
+    adapter.listAccounts.mockResolvedValue([{ id: account('one11'), createdAt: at }, { id: account('two11'), createdAt: at }]);
+    expect(await disconnect(sara, connection.id)).toBe(204);
+    expect(adapter.endConnectedAccount.mock.calls.map(([id]) => id).sort()).toEqual([account('button11'), account('one11'), account('two11')].sort());
+    expect(await prisma.appAccountSearch.count()).toBe(0);
+  });
+
+  it('leaves a sign-in listed with two different times for a person', async () => {
+    const adapter = fake();
+    setAdapterForTests(adapter);
+    await noteChatSignIn(sara, APP, ['COMPOSIO_MANAGE_CONNECTIONS']);
+    await prisma.appChatSignIn.updateMany({ where: { ownerId: sara }, data: { at: later(-30 * MINUTE) } });
+    const connection = await connected(sara, account('button12'));
+    adapter.listAccounts.mockResolvedValue([{ id: account('odd12'), createdAt: Date.now() - 29 * MINUTE }, { id: account('odd12'), createdAt: Date.now() - 90 * MINUTE }]);
+    expect(await disconnect(sara, connection.id)).toBe(204);
+    expect(adapter.endConnectedAccount.mock.calls).toEqual([[account('button12')]]);
+    expect(await prisma.appAccountSearch.findMany()).toMatchObject([{ stopped: 'needs_person', lastError: expect.stringContaining(account('odd12')) }]);
+  });
+
   it('keeps a recent step that got no account, and reports one made after the disconnect at the next one', async () => {
     const adapter = fake();
     setAdapterForTests(adapter);
