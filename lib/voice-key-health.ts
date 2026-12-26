@@ -218,6 +218,54 @@ async function refusedCall(id: string, part: VoicePart, row: SavedKey & { downSi
   }
 }
 
+type OutageRead = { downSince: Date | null; downPart: string | null; downEachSince: Date | null };
+
+/**
+ * A call that worked: this job's runs are over, and the outage this report read ends for it. The other job can change the key
+ * while the report is on its way, so what the key is Down for is read with its row held.
+ */
+async function recordWorkingCall(key: OutageRead & { id: string }, part: VoicePart, asRead: Prisma.VoiceProviderWhereInput, now: Date) {
+  const where = { AND: [personal(key.id), asRead] };
+  const counted = [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }];
+  // A check still out, for either job, was asked about a key that has worked since, so its claim goes in the same write
+  const over = (db: Pick<Prisma.TransactionClient, 'voiceProvider'>) =>
+    db.voiceProvider.updateMany({ where: { AND: [where, { downSince: null, OR: [...counted, { checkClaim: { not: null } }] }] }, data: { [counter(part)]: 0, [refusals(part)]: 0, checkClaim: null } });
+  if (!key.downSince) {
+    if ((await over(prisma)).count > 0) return;
+    // Nothing to clear, or the other job took the key Down meanwhile and this one's runs still stand
+    if (!(await prisma.voiceProvider.findFirst({ where: { AND: [where, { downSince: { not: null } }] }, select: { id: true } }))) return;
+  }
+  await prisma.$transaction(async (tx) => {
+    // Both jobs can report at once, so the row is held and they are taken one after the other
+    if ((await tx.voiceProvider.updateMany({ where, data: { failedSpeech: { increment: 0 } } })).count === 0) return;
+    const is = await tx.voiceProvider.findFirst({ where, select: { downSince: true, downPart: true, downEachSince: true, downReasonRecognition: true, downReasonSpeech: true } });
+    if (!is) return;
+    if (!is.downSince) {
+      await over(tx);
+      return;
+    }
+    if (!downFor(is, part)) {
+      // The key stays Down for the other job; this one's failures and refusals in a row are over
+      await tx.voiceProvider.updateMany({ where: { AND: [where, { OR: counted }] }, data: { [counter(part)]: 0, [refusals(part)]: 0 } });
+      return;
+    }
+    // Only an outage of this job that the report read is its to end: one that began while it was on its way is newer word
+    if (!downFor(key, part) || is.downSince.getTime() !== key.downSince!.getTime()) return;
+    const turnedWhole = (row: OutageRead) => !row.downPart && !eachByItself(row);
+    // ...nor is a refusal of the whole key that arrived since
+    if (turnedWhole(is) && !turnedWhole(key)) return;
+    const outage = { AND: [where, { downSince: is.downSince }] };
+    if (eachByItself(is)) {
+      // This job works again; the key stays Down for the other one
+      const stillWhy = is[reasonOf(otherPart(part))];
+      await tx.voiceProvider.updateMany({ where: outage, data: { downPart: otherPart(part), downEachSince: null, ...(stillWhy ? { downReason: stillWhy } : {}), ...runsOf(part) } });
+    } else {
+      // A Down key is Working again when the job that failed works; a key the provider turned away whole, when any job does
+      await tx.voiceProvider.updateMany({ where: outage, data: { downSince: null, downReason: null, downPart: null, downEachSince: null, ...(is.downPart ? runsOf(part) : NO_RUNS), healthCheckedAt: now } });
+    }
+  });
+}
+
 /**
  * What the bot server reports after using a key for one job: a call that worked, or one that failed. Returns the key's health
  * now, or null when it is not a person's key.
@@ -241,35 +289,7 @@ export async function reportVoiceKeyCall(
   if (outcome.ok) {
     // What follows is written on the key as it was read: one edited since keeps its own state and runs
     const asRead = { adapter: key.adapter, apiKeyEncrypted: key.apiKeyEncrypted, endpoint: key.endpoint, region: key.region };
-    if (key.downSince) {
-      // Both jobs can report at once, so what the key is Down for is read with its row held, and they are taken one after the other
-      await prisma.$transaction(async (tx) => {
-        const held = await tx.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: key.downSince }, data: { failedSpeech: { increment: 0 } } });
-        if (held.count === 0) return;
-        // Only the outage this report read: one that began while it was on its way is not its to end
-        const is = await tx.voiceProvider.findFirst({ where: { ...personal(id), ...asRead, downSince: key.downSince }, select: { downSince: true, downPart: true, downEachSince: true, downReasonRecognition: true, downReasonSpeech: true } });
-        if (!is) return;
-        const turnedWhole = (row: { downSince: Date | null; downPart: string | null; downEachSince: Date | null }) => !row.downPart && !eachByItself(row);
-        // ...nor is a refusal of the whole key that arrived since
-        if (turnedWhole(is) && !turnedWhole(key)) return;
-        const where = { ...personal(id), ...asRead, downSince: key.downSince };
-        if (eachByItself(is)) {
-          // This job works again; the key stays Down for the other one
-          const stillWhy = is[reasonOf(otherPart(part))];
-          await tx.voiceProvider.updateMany({ where, data: { downPart: otherPart(part), downEachSince: null, ...(stillWhy ? { downReason: stillWhy } : {}), ...runsOf(part) } });
-        } else if (!is.downPart || is.downPart === part) {
-          // A Down key is Working again when the job that failed works; a key the provider turned away whole, when any job does
-          await tx.voiceProvider.updateMany({ where, data: { downSince: null, downReason: null, downPart: null, downEachSince: null, ...(is.downPart ? runsOf(part) : NO_RUNS), healthCheckedAt: now } });
-        } else {
-          // The key stays Down for the other job; this one's failures and refusals in a row are over
-          await tx.voiceProvider.updateMany({ where: { ...where, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0 } });
-        }
-      });
-    } else {
-      // Only this job's failures and refusals in a row are over. A check still out, for either job, was asked about a key that has
-      // worked since, so its claim goes in the same write
-      await prisma.voiceProvider.updateMany({ where: { ...personal(id), ...asRead, downSince: null, OR: [{ [counter(part)]: { gt: 0 } }, { [refusals(part)]: { gt: 0 } }, { checkClaim: { not: null } }] }, data: { [counter(part)]: 0, [refusals(part)]: 0, checkClaim: null } });
-    }
+    await recordWorkingCall(key, part, asRead, now);
   } else if (outcome.status === 402 || outcome.status === 403) {
     await refusedCall(id, part, key, outcome.status, now, servesJob);
   } else {

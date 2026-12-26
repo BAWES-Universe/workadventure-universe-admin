@@ -399,7 +399,8 @@ describe('moveBotOffGoneModel', () => {
   it('keeps settings saved meanwhile, and leaves a model someone else picked meanwhile', async () => {
     db.bot.findUnique.mockResolvedValue({ ...guide, aiModel: null, aiProviderRef: 'key-9' });
     db.botsAiProvider.findUnique.mockResolvedValue({ settings: { kind: 'openrouter', label: 'Work' } });
-    db.botsAiProvider.updateMany.mockResolvedValue({ count: 0 });
+    // The row is held, and by the save someone else has picked a model: the save matches nothing
+    db.botsAiProvider.updateMany.mockImplementation(async ({ data }: { data: { model?: string } }) => ({ count: data.model ? 0 : 1 }));
     list.mockResolvedValue({ ok: true, models: ['deepseek/deepseek-v4-flash', 'qwen/qwen3-235b'], facts: {}, listed: true });
     const other = { ...key, providerId: 'key-9' };
     await moveBotOffGoneModel(other, guide.id);
@@ -492,6 +493,19 @@ describe('moveBotOffGoneModel, for a Brick', () => {
     expect(await moveBotOffGoneModel(key, guide.id)).toBe(true);
     expect(db.bot.updateMany).not.toHaveBeenCalled();
     expect(notice).not.toHaveBeenCalled();
+  });
+
+  it('marks a model that calls no tools when Stop replying is picked just as the Brick would move', async () => {
+    const noTools = { ...key, settings: { ...key.settings, modelFacts: { 'meta-llama/llama-4-maverick': { tools: false } } } };
+    db.botsAiProvider.findUnique.mockResolvedValue({ ...noTools, ifDown: 'universe-ai' });
+    (prisma.$transaction as unknown as jest.Mock).mockImplementation(async (run: (tx: unknown) => Promise<unknown>) => {
+      db.botsAiProvider.findUnique.mockResolvedValue({ ...noTools, ifDown: 'stop' });
+      return run(prisma);
+    });
+    chat.mockReset().mockResolvedValue(gone404);
+    expect(await moveBotOffGoneModel(noTools, brick.id)).toBe(true);
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
+    expect(markModels).toHaveBeenCalledWith(noTools, { refused: ['meta-llama/llama-4-maverick'] });
   });
 
   it('moves only the Brick to Universe AI when the key has no other model that answers, and tells its owner', async () => {

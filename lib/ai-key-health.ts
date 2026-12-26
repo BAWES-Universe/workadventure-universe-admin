@@ -801,7 +801,7 @@ export async function recordReply(
       // Asked every fifth, not on each one that follows
       if (refused % REFUSED_IN_A_ROW_TO_DOWN !== 0) return;
       // Unless the run is one model's: it has no credit when asked alone, and another of the key's models replies
-      const whose = sent && (!botId || (await mayRunOn(key, botId))) ? await isItThisModel(key, sent, { credit: true, run: 'refusedInARow' }) : 'key';
+      const whose = sent && (!botId || (await mayRunOn(key, botId))) ? await isItThisModel(key, sent, { credit: true, run: 'refusedInARow', name: run }) : 'key';
       if (whose === 'alone') return;
       // Another model could not say: it is asked again after as many more, a few times. After that, with not one reply working in
       // between, the refusals stand on their own
@@ -821,7 +821,7 @@ export async function recordReply(
     if (!check && sent) {
       // ...at most once in the same wait, however many 402s land between working replies
       if (outcome.status === 402) {
-        if (claimAsk(`${providerId}|${sent}|credit`)) await isItThisModel(key, sent, { credit: true, run: 'refusedInARow' });
+        if (claimAsk(`${providerId}|${sent}|credit`)) await isItThisModel(key, sent, { credit: true, run: 'refusedInARow', name: run });
       } else asked = await askSentModelIfDue(key, sent);
     }
     // Only a check that says the key itself is Down, or the model refused: one that could not tell leaves the Brick's run as it is
@@ -862,8 +862,10 @@ export async function recordReply(
   // The key's count and the model's move together: the first write holds the row until the second is in
   const bumped = await prisma
     .$transaction(async (tx) => {
-      const { failedReplies } = await tx.botsAiProvider.update({ where: { providerId }, data: { failedReplies: { increment: 1 } }, select: { failedReplies: true } });
-      return { failedReplies, onSent: sent ? await countOnModel(tx, providerId, sent, failedReplies === 1) : 0 };
+      // The run's name: a count that a reply emptied and later failures filled again is another run
+      await tx.$executeRaw`UPDATE "bots_ai_providers" SET "failed_run" = ${randomUUID()} WHERE "provider_id" = ${providerId} AND ("failed_replies" = 0 OR "failed_run" IS NULL)`;
+      const { failedReplies, failedRun } = await tx.botsAiProvider.update({ where: { providerId }, data: { failedReplies: { increment: 1 } }, select: { failedReplies: true, failedRun: true } });
+      return { failedReplies, run: failedRun, onSent: sent ? await countOnModel(tx, providerId, sent, failedReplies === 1) : 0 };
     })
     .catch((error: unknown) => {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') return null;
@@ -874,10 +876,11 @@ export async function recordReply(
   if (bumped.failedReplies < FAILED_REPLIES_TO_DOWN) return;
   if (sent && (!botId || (await mayRunOn(key, botId)))) {
     // A model that answers when asked is not condemned on two failures (one may have been another model's): only on a long run
-    const verdict = await isItThisModel(key, sent, { trustReplies: onSent >= REFUSED_IN_A_ROW_TO_DOWN, run: 'failedReplies' });
+    const verdict = await isItThisModel(key, sent, { trustReplies: onSent >= REFUSED_IN_A_ROW_TO_DOWN, run: 'failedReplies', name: bumped.run });
     if (verdict !== 'key') return;
   }
-  await markDown(key, 'errors');
+  // Only while the run this failure was counted in is still the one that is long enough: a reply that worked meanwhile ended it
+  await markDown(key, 'errors', new Date(), { failedReplies: { gte: FAILED_REPLIES_TO_DOWN }, failedRun: bumped.run });
 }
 
 /** Whose the failures are: that model's alone (it is marked), nobody's yet (it answers when asked, or another could not say), or the whole key's. */
@@ -889,6 +892,8 @@ type ModelQuestion = {
   credit?: boolean;
   /** The count the failures are kept in: a reply that works empties it, and then nothing is marked. */
   run?: 'failedReplies' | 'refusedInARow';
+  /** The name of the run these failures were counted in: once another has that count, this question is about a run that ended. */
+  name?: string | null;
 };
 
 /** Failures reported together share one question, so a burst of them makes one set of calls on the owner's key. */
@@ -914,7 +919,7 @@ async function otherModelAnswers(key: KeyRow, botId: string, sent: string | unde
  * answers, the failure is that model's, so it alone is marked Not working and the key stays Working. Nothing else of the owner's
  * changes: these pass, so the check model stays the one they chose and is asked again like any marked model.
  */
-async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credit = false, run }: ModelQuestion): Promise<ModelVerdict> {
+async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credit = false, run, name }: ModelQuestion): Promise<ModelVerdict> {
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
   if (!info) return 'key';
   let apiKey: string | undefined;
@@ -931,9 +936,11 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
   // A busy list is no word on the key, and one that can't be had is none on refusals for credit either
   if (!models.ok && !models.noList) return models.reason === 'busy' ? (run === 'failedReplies' ? 'key' : 'unsure') : credit && noWord(models.reason) ? 'unsure' : 'key';
   // The run these failures belong to, as it is before anything is waited for
-  const seen = run ? await prisma.botsAiProvider.findFirst({ where: { providerId: key.providerId }, select: { failedReplies: true, refusedInARow: true, checkClaim: true } }) : null;
+  const seen = run ? await prisma.botsAiProvider.findFirst({ where: { providerId: key.providerId }, select: { failedReplies: true, refusedInARow: true, checkClaim: true, failedRun: true } }) : null;
+  const runName = run === 'failedReplies' ? name ?? seen?.failedRun : name ?? seen?.checkClaim;
+  const sameRun = run === 'failedReplies' ? seen?.failedRun === runName : seen?.checkClaim === runName;
   // A reply has worked since these failures were counted: there is no run left to judge
-  if (run && seen && seen[run] === 0) return 'answers';
+  if (run && seen && (seen[run] === 0 || (runName && !sameRun))) return 'answers';
   const listed = models.ok ? models.models.filter((model) => model !== failing && models.facts?.[model]?.tools !== false && !isRefusedModel(key.settings, model)) : [];
   // The models bots are on count too, listed or not, and marked ones before the key is judged
   const used = (await botModels(key, info.kind)).filter((model) => model !== failing);
@@ -950,10 +957,11 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
   // Marked on the word of real replies, with the tiny test not asked: it is remembered, as that test may well pass
   // A reply worked while this was asked: nothing is marked on older word. Looked at in the same step as the mark is written, and
   // only for the run that was seen (a new one started since has not reached its count, or carries another name)
-  const stillTheRun = run && seen ? { [run]: { gte: Math.max(1, seen[run]) }, ...(run === 'refusedInARow' && seen.checkClaim ? { checkClaim: seen.checkClaim } : {}) } : {};
+  const stillTheRun = run && seen ? { [run]: { gte: Math.max(1, seen[run]) }, ...(runName ? (run === 'failedReplies' ? { failedRun: runName } : { checkClaim: runName }) : {}) } : {};
   const marked = await markModels(key, { refused: [failing], standIn: found.model, ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}), ...(credit ? { unpaid: [failing] } : {}) }, { onReplies: trustReplies && run === 'failedReplies', seen: refusedModels(key.settings), only: stillTheRun });
   if (!marked) return 'answers';
-  await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, downSince: null, ...keyConfigWhere(key) }, data: { failedReplies: 0, refusedInARow: 0 } });
+  // The run that was judged is over; one begun since the mark was written keeps its count
+  await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, downSince: null, ...keyConfigWhere(key), ...stillTheRun }, data: { failedReplies: 0, refusedInARow: 0 } });
   return 'alone';
 }
 

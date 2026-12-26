@@ -77,7 +77,10 @@ const send = (route: typeof report | typeof check, body?: unknown, headers: Reco
 const at = (minutes: number) => new Date(Date.UTC(2026, 9, 30, 11, minutes));
 const THEN = at(0);
 
+let transactions: Promise<unknown>;
+
 beforeEach(() => {
+  transactions = Promise.resolve();
   process.env.BOT_SERVICE_TOKEN = 'service-secret';
   rows = [row(), row({ id: 'server', ownerId: null })];
   usage = new Map();
@@ -87,7 +90,12 @@ beforeEach(() => {
   Object.assign(prisma, {
     voiceProvider: { ...table, findMany: async ({ where }: { where: { ownerId: string } }) => rows.filter((r) => r.ownerId === where.ownerId) },
     voiceKeyUsage: { findMany: async () => [], upsert: usageUpsert },
-    $transaction: async (work: (tx: unknown) => unknown) => work(prisma),
+    // One at a time, as the held row makes them in the database
+    $transaction: async (work: (tx: unknown) => unknown) => {
+      const run = transactions.then(() => work(prisma));
+      transactions = run.then(() => undefined, () => undefined);
+      return run;
+    },
     bot: { findMany: async () => [] },
     botVoiceRevision: { findMany: async () => [] },
   });
@@ -568,6 +576,47 @@ describe('a report about the other job of a key Down for one', () => {
     // The fifth in a row: this job is Down, though the report was read while the key was Down for speech only
     expect(rows[0]).toMatchObject({ downPart: 'recognition' });
     expect(rows[0].downSince).toEqual(at(2));
+  });
+});
+
+describe('a call that worked while the other job changed the key', () => {
+  /** The next write finds the rows as `change` left them: what happened while the report was on its way. */
+  const meanwhile = (change: () => void) => {
+    const table = prisma.voiceProvider as unknown as { updateMany: (args: unknown) => Promise<unknown> };
+    const write = table.updateMany;
+    table.updateMany = async (args) => {
+      table.updateMany = write;
+      change();
+      return write(args);
+    };
+  };
+  const both = { recognition: true, downReasonRecognition: 'errors', downReasonSpeech: 'errors' };
+
+  it('ends this job\'s runs when the other job took the key Down', async () => {
+    rows = [row({ recognition: true, failedSpeech: 1, refusedSpeech: 2 })];
+    meanwhile(() => Object.assign(rows[0], { downSince: at(1), downReason: 'errors', downPart: 'recognition' }));
+    await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(2));
+    expect(rows[0]).toMatchObject({ downSince: at(1), downPart: 'recognition', failedSpeech: 0, refusedSpeech: 0 });
+  });
+
+  it('ends this job\'s runs when the other job came back', async () => {
+    rows = [row({ recognition: true, downSince: THEN, downReason: 'errors', downPart: 'recognition', failedSpeech: 1 })];
+    meanwhile(() => Object.assign(rows[0], { downSince: null, downReason: null, downPart: null }));
+    await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(2));
+    expect(rows[0]).toMatchObject({ downSince: null, failedSpeech: 0 });
+  });
+
+  it('leaves an outage of this job that began since the report read the key', async () => {
+    rows = [row({ recognition: true, downSince: THEN, downReason: 'errors', downPart: 'recognition' })];
+    meanwhile(() => Object.assign(rows[0], { ...both, downPart: null, downEachSince: THEN }));
+    await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(2));
+    expect(rows[0]).toMatchObject({ downSince: THEN, downPart: null, downEachSince: THEN });
+  });
+
+  it('still brings this job back when both were Down already', async () => {
+    rows = [row({ ...both, downSince: THEN, downReason: 'errors', downPart: null, downEachSince: THEN })];
+    await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(2));
+    expect(rows[0]).toMatchObject({ downSince: THEN, downPart: 'recognition', downEachSince: null });
   });
 });
 

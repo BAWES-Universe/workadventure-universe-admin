@@ -216,7 +216,10 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       // A Brick is the only bot where it lives: it alone leaves the key, and its owner, whose key it is, is told
       if (!universe) {
         // Only while the Brick still has the model the 404 was about: one its owner picked in the meantime is a newer choice, not ours to undo
-        if (await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiProviderRef: UNIVERSE_AI_REF, aiModel: null })) {
+        const left = await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiProviderRef: UNIVERSE_AI_REF, aiModel: null });
+        // "Stop replying" picked since the look above: the Brick stays, and the model it stays on is marked all the same
+        if (!left && !marked && (await stopsWhenDown(key.providerId))) await markModels(key, { refused: [gone] });
+        if (left) {
           told = true;
           try {
             await addNotice({
@@ -235,8 +238,10 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       }
       // Nothing allowed here is offered any more: the bots here can't run on this key, as if it were pulled
       const moved = await moveBotsOffKey(key.providerId, { universeId: universe.id, actor: { id: '', name: label }, why: 'models-gone' });
-      // None moved because "Stop replying" was picked just now: the owner still hears of the mark
-      told = moved.count > 0 || !(await stopsWhenDown(key.providerId));
+      // None moved because "Stop replying" was picked just now: the model is marked, and the owner still hears of the mark
+      const stopped = moved.count === 0 && (await stopsWhenDown(key.providerId));
+      if (stopped && !marked) await markModels(key, { refused: [gone] });
+      told = !stopped;
       // That tells the universe's owner. The key's owner made these bots, so they hear it too when it is someone else's universe.
       const elsewhere = moved.universes.find((entry) => entry.ownerId !== key.ownerId);
       if (elsewhere) {

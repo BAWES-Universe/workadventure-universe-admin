@@ -105,8 +105,10 @@ export async function replaceCheckModelFollowing(
     const where = { providerId: key.providerId, ownerId: { not: null }, model: key.model ?? null, ...keyConfigWhere(key), ...only };
     // The row is held, then the models marked on it now are carried into the settings written: one marked meanwhile is not lost
     const held = await tx.botsAiProvider.updateMany({ where, data: { refusedInARow: { increment: 0 } } });
+    // No row to hold: nothing is written from the caller's older copy, even if the row comes to match a moment later
+    if (held.count === 0) return { count: 0, followers: [] };
     let settings = data.settings;
-    if (held.count > 0 && settings) {
+    if (settings) {
       const row = await tx.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true, model: true, supportsVision: true } });
       const now = (row?.settings ?? {}) as Record<string, unknown>;
       const next = { ...(settings as Record<string, unknown>) };

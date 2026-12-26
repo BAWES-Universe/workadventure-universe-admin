@@ -630,6 +630,48 @@ run('a key\'s refused replies, in a real database', () => {
   const busy = { ok: false, reason: 'busy', message: 'busy' };
   const broke = { ok: false, reason: 'credit', status: 402, message: 'no credit' };
 
+  it('a change of model keeps a mark set while the new model was being asked', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'c'], () => ok);
+    await markModels(await key.read(), { refused: ['c'] });
+    const before = await key.read();
+    (probeChat as jest.Mock).mockImplementation(async () => {
+      // Refused again after this ask was sent: newer word than its reply
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await markModels(before, { refused: ['c'] });
+      return ok;
+    });
+    await expect(editSavedKey(before.ownerId!, key.providerId, { model: 'c' })).resolves.toMatchObject({ ok: true });
+    expect(await key.marks()).toEqual(['c']);
+    expect(await prisma.userNotice.count({ where: { dismissedAt: null, dedupeKey: { startsWith: modelNoticePrefix(key.providerId, 'c') } } })).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['is left Working when another run has its count by the time the models answer', 'another', null],
+    ['goes Down when the run that was asked about still stands', null, expect.any(Date)],
+  ])('a key with two failed replies %s', async (_name, renamed, downSince) => {
+    const key = await listedKey('sara', ['gpt-x', 'b'], () => busy);
+    await recordReply(key.providerId, { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'gpt-x' });
+    const first = (await key.read()).failedRun;
+    expect(first).toEqual(expect.any(String));
+    (probeChat as jest.Mock).mockImplementation(async () => {
+      // A reply worked and two more failed while this was asked: the same count, another run
+      if (renamed) await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { failedRun: renamed, failedReplies: 2 } });
+      return busy;
+    });
+    await recordReply(key.providerId, { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'gpt-x' });
+    expect((await key.read()).downSince).toEqual(downSince);
+  });
+
+  it('gives a run of failed replies a new name once a reply has worked', async () => {
+    const key = await listedKey('sara', ['gpt-x'], () => ok);
+    const fail = () => recordReply(key.providerId, { ok: false, status: 503 });
+    await fail();
+    const first = (await key.read()).failedRun;
+    await recordReply(key.providerId, { ok: true });
+    await fail();
+    expect((await key.read()).failedRun).not.toBe(first);
+  });
+
   it('a count left from days ago is started over, not added to', async () => {
     const key = await listedKey('sara', ['gpt-x'], () => ok);
     await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { refusedInARow: 4, checkClaim: 'old', healthCheckedAt: new Date(Date.now() - 2 * DAY) } });

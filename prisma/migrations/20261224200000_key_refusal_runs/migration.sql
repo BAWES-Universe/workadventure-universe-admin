@@ -4,7 +4,8 @@ SET lock_timeout = '5s';
 
 ALTER TABLE "bots_ai_providers"
   ADD COLUMN "refused_in_a_row" INTEGER NOT NULL DEFAULT 0,
-  ADD COLUMN "check_claim" TEXT;
+  ADD COLUMN "check_claim" TEXT,
+  ADD COLUMN "failed_run" TEXT;
 
 ALTER TABLE "voice_providers"
   ADD COLUMN "refused_recognition" INTEGER NOT NULL DEFAULT 0,

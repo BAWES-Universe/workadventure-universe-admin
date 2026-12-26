@@ -34,10 +34,13 @@ export const applyData = (row: ProviderRow, data: ProviderRow) => {
   }
 };
 
+const copy = (row: ProviderRow | undefined) => (row ? { ...row } : null);
+
 /** The `voiceProvider` delegate over `rows`. */
 export const voiceProviderTable = (rows: () => ProviderRow[]) => ({
-  findFirst: async ({ where }: { where: Where }) => rows().find((row) => matches(row, where)) ?? null,
-  findUnique: async ({ where }: { where: Where }) => rows().find((row) => matches(row, where)) ?? null,
+  // A read is a copy, as from the database: what is written afterwards does not change what was read
+  findFirst: async ({ where }: { where: Where }) => copy(rows().find((row) => matches(row, where))),
+  findUnique: async ({ where }: { where: Where }) => copy(rows().find((row) => matches(row, where))),
   updateMany: async ({ where, data }: { where: Where; data: ProviderRow }) => {
     const hit = rows().filter((row) => matches(row, where));
     for (const row of hit) applyData(row, data);

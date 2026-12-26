@@ -34,6 +34,7 @@ beforeEach(() => {
   for (const fn of [...Object.values(db), notice, clear, probe, chat]) fn.mockReset();
   db.updateMany.mockResolvedValue({ count: 1 });
   (prisma.$transaction as jest.Mock).mockReset().mockImplementation(async (work: (tx: unknown) => unknown) => work(prisma));
+  (prisma.$executeRaw as jest.Mock).mockClear();
   // The key as it is saved now: the one each test checked, unless a test says it was edited meanwhile
   db.findUnique.mockImplementation(async ({ where }: { where: { providerId: string } }) => {
     const now = where.providerId === own.providerId ? own : hosted;
@@ -199,6 +200,8 @@ describe('checkAndRecord: a new check model (#575)', () => {
     await checkAndRecord({ ...hosted, model: 'deepseek-v4-flash' });
     expect(rawRun).not.toHaveBeenCalled();
     expect(followersRev).not.toHaveBeenCalled();
+    // With no row to hold, nothing of the older copy is written
+    expect(db.updateMany.mock.calls.some(([args]) => args.data.model)).toBe(false);
   });
 
   // Opus on d655e699 (Low): a check of an OLD address that ends after Edit key saved a working new one must not mark the new one Down (or Working) either
@@ -1502,10 +1505,10 @@ describe('health is kept for each model', () => {
   /** A Working key one failure into a run, with two listed models; `working` are the ones that answer a tiny request. */
   const failing = (failures: number, working: string[], onModel = failures) => {
     (prisma.$queryRaw as unknown as jest.Mock).mockReset().mockResolvedValue([{ n: onModel }]);
-    const row = { ...hosted, model: 'deepseek-v4-flash', failedReplies: failures - 1, refusedInARow: 0 };
+    const row = { ...hosted, model: 'deepseek-v4-flash', failedReplies: failures - 1, refusedInARow: 0, failedRun: 'run-1' };
     db.findFirst.mockResolvedValue(row);
     db.findUnique.mockResolvedValue(row);
-    db.update.mockResolvedValue({ failedReplies: failures });
+    db.update.mockResolvedValue({ failedReplies: failures, failedRun: 'run-1' });
     probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
     chat.mockImplementation(async ({ model }: { model: string }) => (working.includes(model) ? { ok: true } : { ok: false, reason: 'busy', message: 'busy' }));
   };
