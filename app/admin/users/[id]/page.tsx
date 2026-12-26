@@ -903,7 +903,7 @@ export default function UserDetailPage() {
               </div>
             </dl>
 
-            {isSuperAdmin && !user.isGuest && <ExtraUsage userId={id} name={name} />}
+            {isSuperAdmin && !user.isGuest && <ExtraUsage userId={id} name={name} woka={user.woka} />}
 
             {!accessHistoryHidden && (
               <div className="grid min-w-0 gap-3" data-testid="access-history">
