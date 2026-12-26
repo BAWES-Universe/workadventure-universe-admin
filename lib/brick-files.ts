@@ -258,9 +258,30 @@ export const UPLOADER_FILE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 /** What a file kept as a link is listed under: the uploader takes a file out by its id alone, whatever its bucket. */
 const LINK = 'link';
 
-/** The uploader's id at the end of a kept link, or null. A bucket with a public address answers an upload with a plain link. */
+/**
+ * Where the uploader's links start: its own address and the public addresses of its buckets, under the names the uploader
+ * itself is set up with. A link anywhere else is no upload of ours, whatever it ends in.
+ */
+function uploaderAddresses(): string[] {
+  return [process.env.UPLOADER_URL, process.env.S3_CDN_USER_REFS_PUBLIC_URL, process.env.S3_CDN_BOT_GENS_PUBLIC_URL].flatMap((value) => {
+    try {
+      const address = new URL(value?.trim() ?? '');
+      return address.protocol === 'https:' || address.protocol === 'http:' ? [`${address.origin}${address.pathname.replace(/\/+$/, '')}/`] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
+ * The uploader's id at the end of a kept link to the uploader, or null. A bucket with a public address answers an upload with
+ * a plain link.
+ */
 export function linkedFileId(url: string | null): string | null {
   if (!url) return null;
+  const ours = uploaderAddresses();
+  if (ours.length === 0) console.warn('[bot-files] no uploader address is set (UPLOADER_URL): a file kept only as a link is not listed for removal');
+  if (!ours.some((address) => url.startsWith(address))) return null;
   let path: string;
   try {
     path = new URL(url).pathname;
@@ -424,20 +445,28 @@ export interface FileRemoval {
  * What the bot server still has to take out of the uploader, the oldest first. One whose stored file a file row still names,
  * by its id or at the end of its link, waits: however that last row goes, the file is handed out then. One that was listed
  * by itself (a Forget, days up, a refused add) also waits while a list of what was shared nearby names it.
+ *
+ * The older table holds what the release before listed. It is handed out as that release does, at once, and nothing is added
+ * to it: that release hands out every row of it, also while an old and a new server run side by side or after going back.
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
   return prisma.$queryRaw<FileRemoval[]>`
     WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS}),
       "listed" AS (${LISTED_IDS})
-    SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "bot_file_removals" r
-    WHERE NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
-    AND NOT EXISTS (SELECT 1 FROM "listed" l WHERE r."waits_for_lists" AND l."id" = r."file_id") ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
-    ORDER BY r."created_at" LIMIT ${take}`;
+    SELECT "id", "bucket", "fileId" FROM (
+      SELECT r."id", r."bucket", r."file_id" AS "fileId", r."created_at" FROM "bot_file_removal_queue" r
+      WHERE NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
+      AND NOT EXISTS (SELECT 1 FROM "listed" l WHERE r."waits_for_lists" AND l."id" = r."file_id") ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
+      UNION ALL
+      SELECT e."id", e."bucket", e."file_id", e."created_at" FROM "bot_file_removals" e ${botId ? Prisma.sql`WHERE e."bot_id" = ${botId}` : Prisma.empty}
+    ) AS "asked"
+    ORDER BY "created_at" LIMIT ${take}`;
 }
 
 /** The bot server confirms it removed these (or that they were gone already). Unknown ids are ignored. */
 export async function confirmFileRemovals(ids: string[]): Promise<number> {
   if (ids.length === 0) return 0;
-  const { count } = await prisma.botFileRemoval.deleteMany({ where: { id: { in: ids } } });
-  return count;
+  const where = { id: { in: ids } };
+  const [listed, earlier] = await prisma.$transaction([prisma.botFileRemoval.deleteMany({ where }), prisma.botFileRemovalEarlier.deleteMany({ where })]);
+  return listed.count + earlier.count;
 }

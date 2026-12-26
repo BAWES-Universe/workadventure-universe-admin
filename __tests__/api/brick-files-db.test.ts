@@ -20,7 +20,7 @@ import { createBrick } from '@/lib/brick-create';
 import { GET as listFiles } from '@/app/api/bricks/[id]/files/route';
 import { DELETE as deleteFile } from '@/app/api/bricks/[id]/files/[fileId]/route';
 import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/route';
-import { deleteFileRows, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
+import { confirmFileRemovals, deleteFileRows, dropRefusedCopy, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
 import { pruneGoneFiles } from '@/lib/bot-files';
 
@@ -75,6 +75,8 @@ function file(botId: string, ownerId: string | null, extra: Record<string, unkno
 run('a Brick’s files (real database)', () => {
   beforeAll(async () => {
     process.env.BOT_SERVICE_TOKEN = SERVICE_TOKEN;
+    process.env.UPLOADER_URL = 'https://play.test/uploader';
+    process.env.S3_CDN_USER_REFS_PUBLIC_URL = 'https://cdn.test';
     for (const name of ['sara', 'omar', 'root', 'guest']) {
       const user = await prisma.user.create({ data: { uuid: `${name}-${tag}`, email: `${name}-${tag}@example.test`, name, isGuest: name === 'guest' } });
       people[name] = { id: user.id, uuid: user.uuid };
@@ -520,7 +522,7 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     const victim = await file(otherBrickId, people.omar.id);
     const forged = await file(brickId, people.sara.id, { uploadProven: true, bucket: 'x', fileId: victim.fileId });
-    const linked = await file(brickId, people.sara.id, { uploadProven: true, ...asLink(`https://any.test/x/${victim.fileId}`) });
+    const linked = await file(brickId, people.sara.id, { uploadProven: true, ...asLink(`https://cdn.test/x/${victim.fileId}`) });
     await press(forged);
     await press(linked);
     expect(await listed()).toEqual([]);
@@ -572,6 +574,28 @@ run('a Brick’s files (real database)', () => {
     expect(await listed()).toEqual([forgotten.fileId]);
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     await prisma.nearbySharedItem.deleteMany({ where: { userId: people.omar.id } });
+  });
+
+  it('lists a linked file only when the link starts at the uploader', async () => {
+    const [elsewhere, lookalike, inPath, ours] = [921, 922, 923, 924].map((n) => `${uploaderId(n)}.pdf`);
+    for (const url of [`https://elsewhere.test/${elsewhere}`, `https://cdn.test.elsewhere.test/${lookalike}`, `https://elsewhere.test/https://cdn.test/${inPath}`, `https://cdn.test/${ours}`]) await press(await file(brickId, people.sara.id, asLink(url)));
+    await dropRefusedCopy({ botId: brickId, bucket: null, fileId: null, url: `https://elsewhere.test/${elsewhere}`, source: 'person', chatKind: 'dm', uploadProven: true });
+    expect(await listed()).toEqual([ours]);
+  });
+
+  // The release before hands the bot server every row of its own table, so nothing that may have to wait is put there
+  it('lists into a table of its own, and hands out what the release before listed as that release did', async () => {
+    const held = await file(brickId, people.sara.id);
+    const other = await file(otherBrickId, people.omar.id, { bucket: held.bucket, fileId: held.fileId });
+    await press(held);
+    expect(await prisma.botFileRemovalEarlier.count({ where: { botId: brickId } })).toBe(0);
+    expect(await listed()).toEqual([]);
+    const earlier = await prisma.botFileRemovalEarlier.create({ data: { botId: brickId, bucket: other.bucket!, fileId: other.fileId! } });
+    const handed = await pendingFileRemovals(brickId);
+    expect(handed.map((row) => row.id)).toEqual([earlier.id]);
+    expect(await confirmFileRemovals([earlier.id])).toBe(1);
+    expect(await prisma.botFileRemovalEarlier.count({ where: { botId: brickId } })).toBe(0);
+    expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(1);
   });
 
   it('leaves a nearby file in the uploader when a row is forgotten, proof or not', async () => {

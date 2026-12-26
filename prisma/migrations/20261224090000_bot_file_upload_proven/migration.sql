@@ -2,9 +2,22 @@
 -- receipt says the sender uploaded. A column with a constant default: no table rewrite.
 SET lock_timeout = '5s';
 ALTER TABLE "bot_files" ADD COLUMN "upload_proven" BOOLEAN NOT NULL DEFAULT false;
--- A removal listed by itself rather than asked for also waits for lists of what was shared nearby (lib/brick-files.ts)
-ALTER TABLE "bot_file_removals" ADD COLUMN "waits_for_lists" BOOLEAN NOT NULL DEFAULT false;
 RESET lock_timeout;
+-- Removals that may have to wait live apart from "bot_file_removals": the release before hands out every row of that table.
+-- "waits_for_lists": listed by itself rather than asked for, so it also waits for lists of what was shared nearby
+-- (lib/brick-files.ts)
+CREATE TABLE IF NOT EXISTS "bot_file_removal_queue" (
+    "id" TEXT NOT NULL,
+    "bot_id" VARCHAR(255) NOT NULL,
+    "bucket" VARCHAR(255) NOT NULL,
+    "file_id" VARCHAR(255) NOT NULL,
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "waits_for_lists" BOOLEAN NOT NULL DEFAULT false,
+
+    CONSTRAINT "bot_file_removal_queue_pkey" PRIMARY KEY ("id")
+);
+CREATE INDEX IF NOT EXISTS "bot_file_removal_queue_created_at_idx" ON "bot_file_removal_queue"("created_at");
+CREATE UNIQUE INDEX IF NOT EXISTS "bot_file_removal_queue_bucket_file_id_key" ON "bot_file_removal_queue"("bucket", "file_id");
 -- What people sent nearby before this column keeps being removed with its row, as before. Only rows added from here on need the
 -- mark.
 UPDATE "bot_files" SET "upload_proven" = true WHERE "chat_kind" = 'nearby' AND "source" = 'person';
