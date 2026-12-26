@@ -233,11 +233,16 @@ function opened(line: string): { part: boolean; held: Held | null } {
  * Secrets written as markup are found in the text as a whole, never line by line: a tag or an element is one unit, and an element reaches past its line only to its own closing tag
  * (lib/computer-look-script says the same).
  */
-const MARKUP = /<(\/?)([A-Za-z_][A-Za-z0-9_.:-]*)([^<>"']*(?:(?:"[^"<]*"|'[^'<]*')[^<>"']*)*)>/g;
-const ATTRIBUTE = /(?<![A-Za-z0-9_.:-])([A-Za-z0-9_.:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>]+)/g;
+// The name is taken whole before anything after it is tried, so a long run that never closes is read once
+const MARKUP = /<(\/?)([\p{L}_][\p{L}\p{N}_.:-]*)(?![\p{L}\p{N}_.:-])([^<>"']*(?:(?:"[^"<]*"|'[^'<]*')[^<>"']*)*)>/gu;
+const ATTRIBUTE = /(?<![\p{L}\p{N}_.:-])([\p{L}\p{N}_.:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>]+)/gu;
 /** A closed comment; one that never closes is only text, and each try stops at the next one, so many of them stay quick. */
 const COMMENT = /<!--[^<-]*(?:(?:<(?!!--)|-(?!->))[^<-]*)*-->/g;
+const ENTITY = /&(?:(lt|#0{0,6}60|#x0{0,6}3c)|(gt|#0{0,6}62|#x0{0,6}3e)|(quot|#0{0,6}34|#x0{0,6}22));/gi;
+const QUOTED = /=\s*(?:"[^"\n]*"|'[^'\n]*')/g;
 const SECRET_WORD = new RegExp(NAMES_SOURCE, 'i');
+const CAMEL = /(?<=[a-z])(?=[A-Z])/g;
+const ONE_WORD_LINE = /[^\s<]+[ \t\r]*(?=\n|$)/y;
 /** Parts of a web page: one of these named for a password box holds the page's words, not the password. */
 const PAGE_TAGS = ['a', 'article', 'aside', 'body', 'button', 'div', 'fieldset', 'footer', 'form', 'header', 'html', 'label', 'li', 'main', 'nav', 'ol', 'p', 'section', 'span', 'table', 'tbody', 'td', 'tr', 'ul'];
 
@@ -249,29 +254,62 @@ interface Tag {
   attributes: string;
 }
 
+/** Also when the word is joined on in camel case, as passwordHash. */
+const namesSecret = (word: string): boolean => SECRET_WORD.test(word) || SECRET_WORD.test(word.replace(CAMEL, '_'));
+const localName = (name: string): string => name.slice(name.lastIndexOf(':') + 1).toLowerCase();
+
+function lineBreaks(text: string): number[] {
+  const ends: number[] = [];
+  for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) ends.push(at);
+  return ends;
+}
+
+/** The line a place is on. */
+function lineOf(ends: number[], place: number): number {
+  let low = 0;
+  let high = ends.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (ends[middle] < place) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
 /**
- * The stretches of a text that hold a secret written as markup: in the text as it is, with its comments set aside, inside each comment, and again with escaped markup read as markup
- * (padded so that every place stays where it was).
+ * The stretches of a text that hold a secret written as markup. It is read as it is, with escaped markup read as markup, and with signs inside quoted values set aside (every place
+ * stays where it was).
  */
 function markupSpans(text: string): [number, number][] {
   const readings = [text];
-  if (text.includes('&lt;')) readings.push(text.replaceAll('&lt;', '   <').replaceAll('&gt;', '>   ').replaceAll('&quot;', '     "'));
+  const unescaped = text.replace(ENTITY, (whole: string, less?: string, more?: string) => {
+    const pad = ' '.repeat(whole.length - 1);
+    return `${pad}${less ? '<' : more ? '>' : '"'}`;
+  });
+  if (unescaped !== text) readings.push(unescaped);
+  for (const reading of [...readings]) {
+    const plain = reading.replace(QUOTED, (value) => value.replace(/[<>]/g, '_'));
+    if (plain !== reading) readings.push(plain);
+  }
+  const ends = lineBreaks(text);
   const spans: [number, number][] = [];
   for (const reading of readings) {
-    for (const span of tagSpans(reading.replace(COMMENT, (comment) => ' '.repeat(comment.length)))) spans.push(span);
+    for (const span of tagSpans(reading.replace(COMMENT, (comment) => ' '.repeat(comment.length)), ends)) spans.push(span);
+    // What was commented out is read too, on its own
     for (const comment of reading.matchAll(COMMENT)) {
       const at = comment.index + 4;
-      for (const [start, end] of tagSpans(comment[0].slice(4, -3))) spans.push([at + start, at + end]);
+      const inner = comment[0].slice(4, -3);
+      for (const [start, end] of tagSpans(inner, lineBreaks(inner))) spans.push([at + start, at + end]);
     }
   }
   return spans;
 }
 
-function tagSpans(flat: string): [number, number][] {
+function tagSpans(flat: string, ends: number[]): [number, number][] {
   const tags: Tag[] = [];
   for (const found of flat.matchAll(MARKUP)) {
-    const [whole, slash, name, attributes] = found;
-    if (name !== undefined) tags.push({ kind: slash ? 'close' : attributes.trimEnd().endsWith('/') ? 'self' : 'open', start: found.index, end: found.index + whole.length, name, attributes });
+    const [all, slash, name, attributes] = found;
+    tags.push({ kind: slash ? 'close' : attributes.trimEnd().endsWith('/') ? 'self' : 'open', start: found.index, end: found.index + all.length, name, attributes });
   }
   const waiting = new Map<string, number[]>();
   const partner = new Map<number, number>();
@@ -285,38 +323,77 @@ function tagSpans(flat: string): [number, number][] {
       if (open !== undefined) partner.set(open, at);
     }
   });
+  const parent = new Map<number, number>();
+  const values = new Map<number, number[]>();
+  const around: number[] = [];
+  tags.forEach((tag, at) => {
+    while (around.length && partner.get(around[around.length - 1])! <= at) around.pop();
+    if (tag.kind === 'close') return;
+    const holder = around[around.length - 1];
+    if (holder !== undefined) {
+      parent.set(at, holder);
+      if (localName(tag.name) === 'value') {
+        const same = values.get(holder);
+        if (same) same.push(at);
+        else values.set(holder, [at]);
+      }
+    }
+    if (partner.has(at)) around.push(at);
+  });
+  const whole = (at: number): [number, number] => {
+    const closing = partner.get(at);
+    return [tags[at].start, closing === undefined ? tags[at].end : tags[closing].end];
+  };
   const spans: [number, number][] = [];
+  const seen = new Set<number>();
   tags.forEach(({ kind, start, end, name, attributes }, at) => {
     if (kind === 'close') return;
     const closing = partner.get(at);
     const last = closing === undefined ? null : tags[closing].end;
-    const local = name.slice(name.lastIndexOf(':') + 1).toLowerCase();
-    const pairs = [...attributes.matchAll(ATTRIBUTE)].map((found) => ({ key: found[1].slice(found[1].lastIndexOf(':') + 1).toLowerCase(), written: found[1], value: found[2].replace(/^["']+|["']+$/g, '') }));
+    const leaf = closing === at + 1;
+    const inner = leaf ? flat.slice(end, tags[at + 1].start) : '';
+    const oneWord = inner.trim().length > 0 && !/\s/.test(inner.trim());
+    const local = localName(name);
+    const pairs = [...attributes.matchAll(ATTRIBUTE)].map((found) => ({ key: localName(found[1]), written: found[1], value: found[2].replace(/^["']+|["']+$/g, '') }));
     // An element named for a secret, as <password>...</password>
     if (SECRET_WORD.test(name)) {
       if (last !== null) spans.push([start, last]);
+      else {
+        // Never closed: the one word written straight after it, when the tag begins its line
+        const line = lineOf(ends, start);
+        ONE_WORD_LINE.lastIndex = end;
+        if (ONE_WORD_LINE.test(flat) && !flat.slice(line ? ends[line - 1] + 1 : 0, start).trim()) spans.push([start, ONE_WORD_LINE.lastIndex]);
+      }
       if (pairs.length) spans.push([start, end]);
-    }
+    } else if (oneWord && last !== null && namesSecret(name)) spans.push([start, last]);
     // A tag that carries one: password="x", or a password box with its value
-    const boxed = pairs.some((pair) => pair.key === 'type' && pair.value.toLowerCase() === 'password') && pairs.some((pair) => pair.key === 'value' && pair.value);
-    if (boxed || pairs.some((pair) => pair.value && SECRET_WORD.test(pair.written))) spans.push([start, end]);
-    // A tag that says it is one: key="password", with the value beside it or inside it
-    if (pairs.some((pair) => ['name', 'key', 'id'].includes(pair.key) && SECRET_WORD.test(pair.value))) {
-      spans.push([start, end]);
-      if (last !== null && !PAGE_TAGS.includes(local)) spans.push([start, last]);
-    }
-    // A name and then its value, as <key>password</key><string>x</string>
-    if ((local === 'key' || local === 'name') && last !== null && closing === at + 1 && SECRET_WORD.test(flat.slice(end, tags[at + 1].start))) {
+    const holds = pairs.some((pair) => pair.key === 'value' && pair.value);
+    const boxed = holds && pairs.some((pair) => pair.key === 'type' && pair.value.toLowerCase() === 'password');
+    if (boxed || pairs.some((pair) => pair.value && namesSecret(pair.written))) spans.push([start, end]);
+    // A tag that says it is one: key="password", with the value beside it or inside it. An id says less: it counts with a value, or around one word
+    const called = pairs.some((pair) => (pair.key === 'name' || pair.key === 'key') && namesSecret(pair.value));
+    const known = pairs.some((pair) => pair.key === 'id' && namesSecret(pair.value));
+    if (called || (known && holds)) spans.push([start, end]);
+    if (last !== null && ((called && !PAGE_TAGS.includes(local)) || ((called || known) && oneWord))) spans.push([start, last]);
+    // A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
+    if ((local === 'key' || local === 'name') && leaf && last !== null && namesSecret(inner)) {
       spans.push([start, last]);
       const next = tags[at + 2];
       if (next && next.kind !== 'close' && !flat.slice(last, next.start).trim()) {
-        const nextClosing = partner.get(at + 2);
-        if (nextClosing !== undefined) spans.push([next.start, tags[nextClosing].end]);
+        if (partner.has(at + 2)) spans.push(whole(at + 2));
         else {
-          const value = /\S[^\n]*/g;
+          const value = /\S/g;
           value.lastIndex = next.end;
-          spans.push([next.start, value.exec(flat) ? value.lastIndex : next.end]);
+          if (value.test(flat)) {
+            const line = lineOf(ends, value.lastIndex - 1);
+            spans.push([next.start, line < ends.length ? ends[line] : flat.length]);
+          } else spans.push(whole(at + 2));
         }
+      }
+      const holder = parent.get(at);
+      if (holder !== undefined && !seen.has(holder) && !PAGE_TAGS.includes(localName(tags[holder].name))) {
+        seen.add(holder);
+        for (const one of values.get(holder) ?? []) spans.push(whole(one));
       }
     }
   });
@@ -325,23 +402,12 @@ function tagSpans(flat: string): [number, number][] {
 
 /** The numbers of the lines of a text that hold a secret written as markup. */
 function markupLines(text: string): Set<number> {
-  const ends: number[] = [];
-  for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) ends.push(at);
-  const lineOf = (place: number): number => {
-    let low = 0;
-    let high = ends.length;
-    while (low < high) {
-      const middle = (low + high) >> 1;
-      if (ends[middle] < place) low = middle + 1;
-      else high = middle;
-    }
-    return low;
-  };
+  const ends = lineBreaks(text);
   const lines = new Set<number>();
   let done = 0;
   for (const [start, end] of markupSpans(text).sort((a, b) => a[0] - b[0])) {
-    const last = lineOf(Math.max(start, end - 1));
-    for (let line = Math.max(lineOf(start), done); line <= last; line++) lines.add(line);
+    const last = lineOf(ends, Math.max(start, end - 1));
+    for (let line = Math.max(lineOf(ends, start), done); line <= last; line++) lines.add(line);
     done = Math.max(done, last + 1);
   }
   return lines;

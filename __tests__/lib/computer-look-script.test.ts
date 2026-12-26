@@ -349,11 +349,40 @@ describe('hidden lines, long lines and swapped files', () => {
     ['many dashes after a comment start', `<!--${'-a'.repeat(400_000)}`],
     ['many quotes that never close', '<a b="'.repeat(150_000)],
     ['one long run inside a tag', `<a ${'b'.repeat(900_000)}>`],
+    ['one long name that never closes', `<${'a'.repeat(100_000)}`],
+    ['one very long name that never closes', `<${'a.'.repeat(450_000)}`],
+    ['many tags never closed named for a secret', '<password>x '.repeat(60_000)],
+    ['many names with no value after them', '<key>password</key><x>'.repeat(30_000)],
+    ['many entities', '&lt;a '.repeat(150_000)],
+    ['many quoted values never closed', `<a ${'b="<c '.repeat(100_000)}`],
   ])('reads a very long line in good time: %s', (_, line) => {
     write(`${line}\n`);
     const began = Date.now();
     expect(typeof read()).toBe('string');
     expect(Date.now() - began).toBeLessThan(10_000);
+  });
+
+  it.each([
+    ['one long name that never closes', `<${'a'.repeat(100_000)}`],
+    ['many tags that never close', '<a x='.repeat(200_000)],
+    ['many tags never closed named for a secret', '<password>x '.repeat(60_000)],
+    ['many names with no value after them', '<key>password</key><x>'.repeat(30_000)],
+    ['many closed secret tags', '<password/>'.repeat(90_000)],
+    ['many comments that never close', '<!--a'.repeat(150_000)],
+    ['many quoted values never closed', `<a ${'b="<c '.repeat(100_000)}`],
+  ])('Orbit filters a very long line in good time: %s', (_, line) => {
+    const began = Date.now();
+    redactFileText(`${line}\n`);
+    expect(Date.now() - began).toBeLessThan(10_000);
+  });
+
+  it('judges each line alone past the part of a very large file that is read whole', () => {
+    writeFileSync(join(home, 'Outputs/large.txt'), `${'<module>x</module>\n'.repeat(260_000)}<password>\nhunter22\n</password>\n`);
+    const end = 260_000 * '<module>x</module>\n'.length - 40;
+    const shown = run({ verb: 'read', path: 'Outputs/large.txt', offset: end }).text;
+    expect(shown).toContain('<module>');
+    expect(shown).not.toContain('hunter22');
+    rmSync(join(home, 'Outputs/large.txt'), { force: true });
   });
 
   it('opens no file through a folder that was swapped for a link', () => {
@@ -410,6 +439,15 @@ describe('secrets written as markup', () => {
     ['a commented-out tag over lines', '<!--\n<add key="password"\n  value="hunter22"/>\n-->\n<name>chef</name>\n'],
     ['an escaped sign inside the value', '<add key="password" value="hunter&lt;22"/>\n<name>chef</name>\n'],
     ['markup after a comment that never closes', 'a <!-- note\n<password>\nhunter22\n</password>\n<name>chef</name>\n'],
+    ['an element never closed', '<password>hunter22\n<name>chef</name>\n'],
+    ['an escaped element never closed', '&lt;password&gt;hunter22\n<name>chef</name>\n'],
+    ['numbered entities', '&#60;password&#62;\nhunter22\n&#60;/password&#62;\n<name>chef</name>\n'],
+    ['a sign of less-than inside an attribute', '<add note="a<b" key="password" value="hunter22"/>\n<name>chef</name>\n'],
+    ['a value that is not beside its name', '<property>\n<name>db password</name>\n<description>x</description>\n<value>hunter22</value>\n</property>\n<name>chef</name>\n'],
+    ['a value before its name', '<property>\n<value>\nhunter22\n</value>\n<name>db.password</name>\n</property>\n<name>chef</name>\n'],
+    ['one word in a part of a page named for it', '<span id="password">\nhunter22\n</span>\n<name>chef</name>\n'],
+    ['a name joined on in camel case', '<passwordHash>\nhunter22\n</passwordHash>\n<name>chef</name>\n'],
+    ['a name with a letter outside English', '<pré:password>\nhunter22\n</pré:password>\n<name>chef</name>\n'],
     ['a property with its value inside', '<property name="db.password">\n  <value>hunter22</value>\n</property>\n<name>chef</name>\n'],
     ['a property that is not indented', '<property name="db.password">\nhunter22\n</property>\n<name>chef</name>\n'],
     ['a key and then its value', '<key>password</key>\n<string>hunter22</string>\n<key>x</key><string>y</string>\n<name>chef</name>\n'],
@@ -433,6 +471,8 @@ describe('secrets written as markup', () => {
     ['a form that resets a password', '<main>\n<form action="/password/reset">\n  <p>Enter your address</p>\n</form>\n</main>\n'],
     ['a box styled for a password', '<main>\n<div class="password-box">\n  <p>words</p>\n</div>\n</main>\n'],
     ['a form named for a password', '<form name="reset-password">\n  <p>words</p>\n</form>\n'],
+    ['a heading named for a key', '<main>\n<h2 id="api-key">\n  Your API key\n</h2>\n</main>\n'],
+    ['a dialog named for a password', '<dialog id="password-modal">\n  <p>words here</p>\n</dialog>\n'],
     ['plain markup', '<settings>\n  <host>db</host>\n  <max_tokens>500</max_tokens>\n</settings>\n'],
   ])('keeps %s readable', (_, content) => {
     for (const shown of [read(content), redactFileText(content)]) expect(shown.split('\n').slice(1)).toEqual(content.split('\n').slice(1));

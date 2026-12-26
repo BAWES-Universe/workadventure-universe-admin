@@ -179,86 +179,140 @@ def name_on(raw):
 
 # Secrets written as markup are found in the file as a whole, never line by line: a tag or an element is one unit, and an element reaches past its line only to its own closing tag (lib/computer-redact says the same)
 MARKUP_BYTES = 4000000
-MARKUP = re.compile(r'<(/?)([A-Za-z_][\w.:-]*)([^<>"\']*(?:(?:"[^"<]*"|\'[^\'<]*\')[^<>"\']*)*)>')
+# The name is taken whole before anything after it is tried, so a long run that never closes is read once
+MARKUP = re.compile(r'<(/?)([^\W\d][\w.:-]*)(?![\w.:-])([^<>"\']*(?:(?:"[^"<]*"|\'[^\'<]*\')[^<>"\']*)*)>')
 ATTRIBUTE = re.compile(r'(?<![\w.:-])([\w.:-]+)\s*=\s*("[^"]*"|\'[^\']*\'|[^\s"\'=<>]+)')
 # A closed comment; one that never closes is only text, and each try stops at the next one, so many of them stay quick
 COMMENT = re.compile(r'<!--[^<-]*(?:(?:<(?!!--)|-(?!->))[^<-]*)*-->')
+ENTITY = re.compile(r'(?i)&(?:(lt|#0{0,6}60|#x0{0,6}3c)|(gt|#0{0,6}62|#x0{0,6}3e)|(quot|#0{0,6}34|#x0{0,6}22));')
+QUOTED = re.compile(r'=\s*(?:"[^"\n]*"|\'[^\'\n]*\')')
 SECRET_WORD = re.compile(r'(?i)' + NAMES)
+CAMEL = re.compile(r'(?<=[a-z])(?=[A-Z])')
+ONE_WORD_LINE = re.compile(r'[^\s<]+[ \t\r]*(?=\n|\Z)')
+SECRET_TAG = re.compile(r'(?i)<[^<>]{0,200}?' + NAMES)
 # Parts of a web page: one of these named for a password box holds the page's words, not the password
 PAGE_TAGS = ('a', 'article', 'aside', 'body', 'button', 'div', 'fieldset', 'footer', 'form', 'header', 'html', 'label', 'li', 'main', 'nav', 'ol', 'p', 'section', 'span', 'table', 'tbody', 'td', 'tr', 'ul')
 
+def names_secret(word):
+    # Also when the word is joined on in camel case, as passwordHash
+    return bool(SECRET_WORD.search(word) or SECRET_WORD.search(CAMEL.sub('_', word)))
+
+def unescaped(one):
+    pad = ' ' * (len(one.group(0)) - 1)
+    return pad + ('<' if one.group(1) else '>' if one.group(2) else '"')
+
 def markup_spans(text):
-    # The stretches of a text that hold a secret written as markup: in the text as it is, with its comments set aside, inside each comment, and again with escaped markup read as markup (padded so that every place stays where it was)
+    # The stretches of a text that hold a secret written as markup. It is read as it is, with escaped markup read as markup, and with signs inside quoted values set aside (every place stays where it was)
     readings = [text]
-    if '&lt;' in text:
-        readings.append(text.replace('&lt;', '   <').replace('&gt;', '>   ').replace('&quot;', '     "'))
-    spans, tagged = [], False
+    if ENTITY.search(text):
+        readings.append(ENTITY.sub(unescaped, text))
+    for reading in list(readings):
+        plain = QUOTED.sub(lambda one: one.group(0).replace('<', '_').replace('>', '_'), reading)
+        if plain != reading:
+            readings.append(plain)
+    ends = [found.start() for found in re.finditer('\n', text)]
+    spans = []
     for reading in readings:
-        found, any_tags = tag_spans(COMMENT.sub(lambda one: ' ' * len(one.group(0)), reading))
-        spans += found
-        tagged = tagged or any_tags
+        spans += tag_spans(COMMENT.sub(lambda one: ' ' * len(one.group(0)), reading), ends)
+        # What was commented out is read too, on its own
         for comment in COMMENT.finditer(reading):
             at = comment.start() + 4
-            spans += [(at + start, at + end) for start, end in tag_spans(comment.group(0)[4:-3])[0]]
-    return spans, tagged
+            inner = comment.group(0)[4:-3]
+            spans += [(at + start, at + end) for start, end in tag_spans(inner, [found.start() for found in re.finditer('\n', inner)])]
+    return spans
 
-def tag_spans(flat):
+def tag_spans(flat, ends):
     tags = []
     for found in MARKUP.finditer(flat):
-        if found.group(2) is not None:
-            kind = 'close' if found.group(1) else 'self' if found.group(3).rstrip().endswith('/') else 'open'
-            tags.append((kind, found.start(), found.end(), found.group(2), found.group(3)))
+        kind = 'close' if found.group(1) else 'self' if found.group(3).rstrip().endswith('/') else 'open'
+        tags.append((kind, found.start(), found.end(), found.group(2), found.group(3)))
     waiting, partner = {}, {}
     for at, (kind, _, _, name, _) in enumerate(tags):
         if kind == 'open':
             waiting.setdefault(name, []).append(at)
         elif kind == 'close' and waiting.get(name):
             partner[waiting[name].pop()] = at
-    spans = []
+    parent, values, around = {}, {}, []
+    for at, (kind, _, _, name, _) in enumerate(tags):
+        while around and partner[around[-1]] <= at:
+            around.pop()
+        if kind == 'close':
+            continue
+        parent[at] = around[-1] if around else None
+        if parent[at] is not None and name.rsplit(':', 1)[-1].lower() == 'value':
+            values.setdefault(parent[at], []).append(at)
+        if at in partner:
+            around.append(at)
+
+    def whole(at):
+        return (tags[at][1], tags[partner[at]][2] if at in partner else tags[at][2])
+
+    spans, seen = [], set()
     for at, (kind, start, end, name, attributes) in enumerate(tags):
         if kind == 'close':
             continue
         last = tags[partner[at]][2] if at in partner else None
+        leaf = at in partner and partner[at] == at + 1
+        inner = flat[end:tags[at + 1][1]] if leaf else ''
+        one_word = len(inner.split()) == 1
         local = name.rsplit(':', 1)[-1].lower()
         pairs = [(found.group(1).rsplit(':', 1)[-1].lower(), found.group(1), found.group(2).strip('"\'')) for found in ATTRIBUTE.finditer(attributes)]
         # An element named for a secret, as <password>...</password>
         if SECRET_WORD.search(name):
             if last:
                 spans.append((start, last))
+            else:
+                # Never closed: the one word written straight after it, when the tag begins its line
+                line = bisect.bisect_left(ends, start)
+                word = ONE_WORD_LINE.match(flat, end)
+                if word and not flat[ends[line - 1] + 1 if line else 0:start].strip():
+                    spans.append((start, word.end()))
             if pairs:
                 spans.append((start, end))
+        elif one_word and names_secret(name):
+            spans.append((start, last))
         # A tag that carries one: password="x", or a password box with its value
-        boxed = any(key == 'type' and value.lower() == 'password' for key, _, value in pairs) and any(key == 'value' and value for key, _, value in pairs)
-        if boxed or any(value and SECRET_WORD.search(written) for _, written, value in pairs):
+        holds = any(key == 'value' and value for key, _, value in pairs)
+        boxed = holds and any(key == 'type' and value.lower() == 'password' for key, _, value in pairs)
+        if boxed or any(value and names_secret(written) for _, written, value in pairs):
             spans.append((start, end))
-        # A tag that says it is one: key="password", with the value beside it or inside it
-        if any(key in ('name', 'key', 'id') and SECRET_WORD.search(value) for key, _, value in pairs):
+        # A tag that says it is one: key="password", with the value beside it or inside it. An id says less: it counts with a value, or around one word
+        called = any(key in ('name', 'key') and names_secret(value) for key, _, value in pairs)
+        known = any(key == 'id' and names_secret(value) for key, _, value in pairs)
+        if called or (known and holds):
             spans.append((start, end))
-            if last and local not in PAGE_TAGS:
-                spans.append((start, last))
-        # A name and then its value, as <key>password</key><string>x</string>
-        if local in ('key', 'name') and last and partner[at] == at + 1 and SECRET_WORD.search(flat[end:tags[at + 1][1]]):
+        if last and ((called and local not in PAGE_TAGS) or ((called or known) and one_word)):
+            spans.append((start, last))
+        # A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
+        if local in ('key', 'name') and leaf and names_secret(inner):
             spans.append((start, last))
             after = at + 2
             if after < len(tags) and tags[after][0] != 'close' and not flat[last:tags[after][1]].strip():
                 if after in partner:
-                    spans.append((tags[after][1], tags[partner[after]][2]))
+                    spans.append(whole(after))
                 else:
-                    value = re.compile(r'\S[^\n]*').search(flat, tags[after][2])
-                    spans.append((tags[after][1], value.end() if value else tags[after][2]))
-    return spans, bool(tags)
+                    value = re.compile(r'\S').search(flat, tags[after][2])
+                    if value:
+                        line = bisect.bisect_left(ends, value.start())
+                        spans.append((tags[after][1], ends[line] if line < len(ends) else len(flat)))
+                    else:
+                        spans.append(whole(after))
+            holder = parent[at]
+            if holder is not None and holder not in seen and tags[holder][3].rsplit(':', 1)[-1].lower() not in PAGE_TAGS:
+                seen.add(holder)
+                spans += [whole(one) for one in values.get(holder, [])]
+    return spans
 
 def markup_lines(data):
-    # (the numbers of the lines that hold a secret written as markup, the line from which a file too large to read whole is not shown)
+    # (the numbers of the lines that hold a secret written as markup, and for a file too large to read whole, the line from which each is judged alone)
     text = data[:MARKUP_BYTES].decode('utf-8', 'replace')
-    spans, tagged = markup_spans(text)
     ends = [found.start() for found in re.finditer('\n', text)]
     lines, done = set(), 0
-    for start, end in sorted(spans):
+    for start, end in sorted(markup_spans(text)):
         first, last = bisect.bisect_left(ends, start), bisect.bisect_left(ends, max(start, end - 1))
         lines.update(range(max(first, done), last + 1))
         done = max(done, last + 1)
-    return lines, len(ends) if tagged and len(data) > MARKUP_BYTES else None
+    return lines, max(0, len(ends) - 200) if len(data) > MARKUP_BYTES else None
 
 def judged(handle):
     """Each line of a file as it may be shown, with what a search may match in it: (shown, findable). A private key block is hidden from its first line to its last, and so is a secret written over several lines."""
@@ -266,7 +320,7 @@ def judged(handle):
     held = None
     withheld = False
     handle.seek(0)
-    markup, unread = markup_lines(handle.read(MARKUP_BYTES + 1))
+    markup, alone = markup_lines(handle.read(MARKUP_BYTES + 1))
     handle.seek(0)
     number = -1
     while True:
@@ -302,6 +356,9 @@ def judged(handle):
         line = piece
         end = '\n' if line.endswith('\n') else ''
         raw = line[:len(line) - len(end)]
+        # Past the part of a very large file that was read whole: a tag that names a secret ends what is shown
+        if alone is not None and number >= alone and '<' in raw and number not in markup and SECRET_TAG.search(raw):
+            withheld = True
         if withheld:
             yield HIDDEN + end, ''
             continue
@@ -319,7 +376,7 @@ def judged(handle):
         if begins or in_key:
             in_key = not KEY_END.search(raw, begins.end() if begins else 0)
             yield HIDDEN + end, ''
-        elif carried or number in markup or (unread is not None and number >= unread):
+        elif carried or number in markup:
             yield HIDDEN + end, ''
         elif basic_credential(raw) or any(shape.search(raw) for shape in SECRETS):
             yield HIDDEN + end, name_on(raw)
