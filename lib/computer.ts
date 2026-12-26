@@ -15,6 +15,7 @@ import { getComputerProvider, type ComputerProvider } from '@/lib/computer-provi
 import { renewJobTokens, revokeJobTokens, TOKEN_RENEW_EVERY_SECONDS } from '@/lib/computer-token';
 import {
   beginTransition,
+  agentMayAct,
   CONTROL_TIMING,
   drainHumanInput,
   finishTransition,
@@ -3098,6 +3099,19 @@ async function recordJobVisits(job: { id: string; botId: string; startedAt: Date
   }
 }
 
+/** How much longer than the longest input grant a job's end waits for the computer to be the Brick's again. */
+const BACK_SLACK_MS = 5_000;
+
+/** Waits for a computer no job holds to be the Brick's again (a person's input still draining). False when it is not within the time input can run. */
+async function untilBricks(botId: string): Promise<boolean> {
+  const until = Date.now() + Math.max(CONTROL_TIMING.openLeaseMs, CONTROL_TIMING.inputLeaseMs) + BACK_SLACK_MS;
+  for (;;) {
+    if (await releaseIfUnheld(botId)) return true;
+    if (Date.now() >= until) return false;
+    await sleep(CONTROL_TIMING.pollMs);
+  }
+}
+
 /**
  * Once no job holds an awake machine: what is on it is listed for the Files list, then the browser is cleared (the image's
  * `universe-clean`), so a page one job was signed in to never carries into the next and a screen link left open goes dead. Best
@@ -3117,6 +3131,8 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
       void showOnScreen(botId);
       return null;
     }
+    // A person's turn that is just ending may still have input on its way, and what they put there is theirs until it is over: the list waits for the computer to be the Brick's again
+    const bricks = row.controlState === 'agent' || (await untilBricks(botId));
     // The cleanup is claimed first (one at a time, a claim that was never let go is taken over after a while), and the holders are counted
     // again after: a job that took the machine before the claim is seen here, and one that comes after it waits for the cleanup in bringUp
     const now = new Date();
@@ -3131,8 +3147,9 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
       return null;
     }
     try {
-      const listed = await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
-      if (listed.exitCode === 0 && !listed.truncated) {
+      const listed = bricks && (await agentMayAct(botId)) ? await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 }) : null;
+      if (!listed) console.error('[Computer] The files after a job were not listed: the computer was not the Brick’s again in time');
+      else if (listed.exitCode === 0 && !listed.truncated) {
         taken = parseFilesList(listed.stdout, new Date());
         // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). The one before is kept with the new
         // list, and the new one is read on the side: the person is told their job is done without waiting for it, only the machine's rest does

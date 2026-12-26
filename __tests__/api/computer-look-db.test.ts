@@ -354,6 +354,19 @@ run('a Brick looks at its own computer, in a real database', () => {
     }
   }, 60_000);
 
+  it('a wait for looks gives up soon when the database will not say', async () => {
+    const down = jest.spyOn(prisma, '$queryRaw').mockRejectedValue(new Error('the database is down'));
+    const from = Date.now();
+    try {
+      await untilLookedElsewhere('unknown-brick');
+    } finally {
+      down.mockRestore();
+    }
+    // It kept asking for a while (not knowing is not "no look"), but not for the whole of a look's time
+    expect(Date.now() - from).toBeGreaterThanOrEqual(5_000);
+    expect(Date.now() - from).toBeLessThan(12_000);
+  }, 30_000);
+
   it('a look whose connection is lost is still waited for', async () => {
     let open!: () => void;
     const gate = new Promise<void>((resolve) => { open = resolve; });

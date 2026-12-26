@@ -31,6 +31,7 @@ import { authorizeHumanInput, beginTransition, CONTROL_TIMING, closeInputSocket,
 import { checkScreen, openScreen, releaseScreen, screenTicket, switchScreen } from '@/lib/computer-screen';
 import { mintJobToken, verifyJobToken } from '@/lib/computer-token';
 import { prepareJob, startTurn } from '@/lib/computer-broker';
+import { FILES_LIST_COMMAND } from '@/lib/computer-files';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -819,20 +820,30 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
 
   describe('ending a job that the person holds', () => {
     it('a job that ends while the person holds the computer gives control back, after what the gateway was granted has drained', async () => {
-      // Room for the job's end itself (it also asks whether a look is still running) before the grant runs out
+      // Room for what the test itself does while the grant drains
       CONTROL_TIMING.openLeaseMs = 1_500;
       const { sara, jobId } = await running();
       await takeOver(sara.brickId, sara.id, NOW);
       const ticket = await screenTicket(sara.brickId, sara.id, 'input', NOW);
       if (!ticket.ok) throw new Error('no ticket');
       await openScreen(ticket.ticket, NOW);
-      await finishJob(jobId, 'done', NOW);
+      // Who had the computer each time its files were listed: what a person adds on their turn is not read until it is over
+      const listedUnder: (string | undefined)[] = [];
+      fake.execAnswer = async (command) => {
+        if (command === FILES_LIST_COMMAND) listedUnder.push((await readControl(sara.brickId))?.state);
+        return isFenceCheckCommand(command) ? { stdout: 'remaining=0\n' } : {};
+      };
+      // The ending waits for the computer to be Brick's again before it reads it
+      const ending = finishJob(jobId, 'done', NOW);
+      for (let tries = 0; tries < 200 && (await readControl(sara.brickId))?.state !== 'returning'; tries++) await pause(5);
       // The input is dead at once (the computer rests too); Brick is admitted only once the grant has run out
       expect((await checkScreen(ticket.ticket, NOW)).ok).toBe(false);
       expect((await readControl(sara.brickId))?.state).toBe('returning');
       const early = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Next' }, NOW);
       expect(early.ok && early.job.status).toBe('queued');
-      await pause(CONTROL_TIMING.openLeaseMs + 100);
+      expect(listedUnder).toEqual([]);
+      await ending;
+      expect(new Set(listedUnder)).toEqual(new Set(['agent']));
       await sweepComputers(new Date(NOW.getTime() + 60_000));
       expect((await readControl(sara.brickId))?.state).toBe('agent');
       expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: early.ok ? early.job.id : '' } })).toMatchObject({ status: 'running' });

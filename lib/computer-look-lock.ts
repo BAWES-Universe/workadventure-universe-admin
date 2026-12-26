@@ -21,12 +21,10 @@ export const LONGEST_COMMAND_MS = 20_000;
 export const SEND_WITHIN_MS = 4_000;
 const LOOK_WAIT_MS = LONGEST_COMMAND_MS + SEND_WITHIN_MS + 2_000;
 const LOOK_POLL_MS = 200;
-/**
- * A mark that reads as gone may be one whose connection was lost, and which is being taken again: it counts as gone only after staying gone for a while.
- * Longer once it was seen held. Shorter when it never was (the usual case, which every end of a job pays for): still enough for a new connection.
- */
-const CLEAR_AFTER_HELD_MS = 600;
-const CLEAR_FIRST_MS = 100;
+/** A mark that reads as gone may be one whose connection was lost, and which is being taken again: it counts as gone only after staying gone this long. */
+const CLEAR_MS = 600;
+/** How long a wait for looks goes on while the database will not say: then it stops, so a rest or a fence is not held up for the whole of a look's time. */
+const UNKNOWN_MS = 5_000;
 const CONNECT_MS = 3_000;
 const ANSWER_MS = 2_000;
 const MARK_MS = 7_000;
@@ -201,24 +199,24 @@ export async function underLookLock<T>(botId: string, run: (inTime: () => boolea
 export async function untilLookedElsewhere(botId: string, maxMs: number = LOOK_WAIT_MS): Promise<void> {
   const until = Date.now() + maxMs;
   let clearSince: number | null = null;
-  let clearFor = CLEAR_FIRST_MS;
+  let failingSince: number | null = null;
   let failed: unknown;
   for (;;) {
     try {
-      if (await within(marked(lookKey(botId)), ANSWER_MS)) {
-        clearSince = null;
-        clearFor = CLEAR_AFTER_HELD_MS;
-      } else clearSince ??= Date.now();
+      if (await within(marked(lookKey(botId)), ANSWER_MS)) clearSince = null;
+      else clearSince ??= Date.now();
       failed = undefined;
+      failingSince = null;
     } catch (error) {
       // Not knowing is not "no look": it is asked again while there is time
       clearSince = null;
-      clearFor = CLEAR_AFTER_HELD_MS;
       failed = error;
+      failingSince ??= Date.now();
+      if (Date.now() - failingSince >= UNKNOWN_MS) break;
     }
-    if (clearSince !== null && Date.now() - clearSince >= clearFor) return;
+    if (clearSince !== null && Date.now() - clearSince >= CLEAR_MS) return;
     if (Date.now() >= until) break;
-    await new Promise((resolve) => setTimeout(resolve, clearSince === null ? LOOK_POLL_MS : Math.min(clearFor, LOOK_POLL_MS)));
+    await new Promise((resolve) => setTimeout(resolve, LOOK_POLL_MS));
   }
   if (failed) console.error('[Computer] Could not wait for a look at a computer:', said(failed));
 }
