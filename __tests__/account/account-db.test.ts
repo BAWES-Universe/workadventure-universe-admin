@@ -258,6 +258,35 @@ run('a person’s data file and account deletion', () => {
     expect(JSON.stringify(tables, (_key, value) => (typeof value === 'bigint' ? value.toString() : value))).not.toContain('never delivered');
   });
 
+  it('says nothing of who blocked first, and tells a held request apart neither by its place nor from one file to the next', async () => {
+    const s = await seed();
+    const me = s.leaver.id;
+    const more = async (n: string) => (await prisma.user.create({ data: { uuid: `${n}-${s.tag}`, email: `${n}-${s.tag}@example.com`, name: `${n} ${s.tag}` } })).id;
+    const [first, second, third, theyDidFirst, iDidFirst] = [await more('first'), await more('second'), await more('third'), await more('theydid'), await more('idid')];
+    const day = (n: number) => new Date(Date.UTC(2020, 0, n));
+    await prisma.friendship.create({ data: { ...orderedPair(me, third), status: 'pending', requestedById: me, createdAt: day(3) } });
+    await prisma.heldFriendRequest.create({ data: { fromId: me, toId: second, createdAt: day(2) } });
+    await prisma.friendship.create({ data: { ...orderedPair(me, first), status: 'pending', requestedById: me, createdAt: day(1) } });
+    await prisma.friendship.create({ data: { ...orderedPair(me, iDidFirst), status: 'blocked', requestedById: me, createdAt: day(4) } });
+    await prisma.friendship.create({ data: { ...orderedPair(me, theyDidFirst), status: 'blocked', requestedById: theyDidFirst, createdAt: day(4) } });
+    await prisma.playerBlock.create({ data: { blockerId: me, blockedId: theyDidFirst, kind: 'person', createdAt: day(5) } });
+
+    const person = (await personOf(me))!;
+    const { Friendship: rows, PlayerBlock: blocks } = await personRows(person);
+    const early = rows.filter((row) => (row.createdAt as Date) < day(6));
+    expect(early.map((row) => [row.user1Id === me ? row.user2Id : row.user1Id, row.status, row.requestedById === me])).toEqual([
+      [first, 'pending', true],
+      [second, 'pending', true],
+      [third, 'pending', true],
+      [iDidFirst, 'blocked', true],
+      [theyDidFirst, 'blocked', true],
+    ]);
+    expect(new Set(early.map((row) => Object.keys(row).sort().join())).size).toBe(1);
+    expect(blocks).toBeUndefined();
+    // Made again, with nothing changed, it says the same
+    expect((await personRows(person)).Friendship).toEqual(rows);
+  });
+
   it('puts everything of theirs in the file, and no key, other person’s email or report about them', async () => {
     const s = await seed();
     await requestFile(s.leaver.id);
