@@ -18,6 +18,6 @@ CREATE TABLE IF NOT EXISTS "bot_file_removal_queue" (
 );
 CREATE INDEX IF NOT EXISTS "bot_file_removal_queue_created_at_idx" ON "bot_file_removal_queue"("created_at");
 CREATE UNIQUE INDEX IF NOT EXISTS "bot_file_removal_queue_bucket_file_id_key" ON "bot_file_removal_queue"("bucket", "file_id");
--- What people sent nearby before this column keeps being removed with its row, as before. Only rows added from here on need the
--- mark.
-UPDATE "bot_files" SET "upload_proven" = true WHERE "chat_kind" = 'nearby' AND "source" = 'person';
+-- A stored file (a bucket and an id) that someone sent nearby before this column keeps being removed with its row, as before.
+-- A row that only keeps a link was never removed with it, so it gets no mark. Only rows added from here on need one.
+UPDATE "bot_files" SET "upload_proven" = true WHERE "chat_kind" = 'nearby' AND "source" = 'person' AND "bucket" <> '' AND "file_id" <> '';

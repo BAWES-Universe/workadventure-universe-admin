@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
-import { Prisma } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
 import { forgetFilesWhere } from '@/lib/bot-files';
-import { deleteFileRows } from '@/lib/brick-files';
+import { deleteFileRows, deleteFileRowsIn, inStoredDeletes } from '@/lib/brick-files';
 import { corsHeaders } from '@/lib/cors';
 
 export const runtime = 'nodejs';
@@ -19,6 +19,17 @@ const bodySchema = z.union([
 
 export async function OPTIONS(request: NextRequest) {
   return NextResponse.json({}, { headers: corsHeaders(request) });
+}
+
+/** A file that was being added while the Forget ran could not see its mark yet: take that one out too. */
+async function takeOutLateFiles(where: Prisma.BotFileWhereInput): Promise<void> {
+  try {
+    await deleteFileRows(where);
+  } catch (error) {
+    // What was there when the manager pressed is already gone: this must not turn the answer into a failure
+    Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
+    console.error('Error taking out a file added during a Forget:', error);
+  }
 }
 
 /**
@@ -52,35 +63,34 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return json(request, { error: 'Forget is for Bricks whose chat telemetry is off.' }, 409);
     }
 
-    // In each case the mark is written first, together with the memory going: a bot server that reports the mark and loads the
-    // Brick again is handed nothing, and a file added from then on is refused, or takes itself out again. The files follow
-    // What is left of a memory once forgotten, until its files are gone too
-    const emptied = { memories: Prisma.DbNull, userName: null, emotions: Prisma.DbNull, lastEmotionUpdate: null };
+    // The mark, the memory and the files go together or not at all: a step that fails leaves everything, the button too
     if ('everyone' in parsed.data) {
-      // The emptied rows keep "Forget everyone" there to press: they go last, so pressing it again finishes a step that failed
-      await prisma.$transaction([
-        prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } }),
-        prisma.botsMemory.updateMany({ where: { botId: id }, data: emptied }),
-      ]);
-      await deleteFileRows(forgetFilesWhere(id, 'everyone'));
-      const deleted = await prisma.botsMemory.deleteMany({ where: { botId: id, memories: { equals: Prisma.DbNull }, userName: null } });
-      return json(request, { forgotten: deleted.count, everyone: true });
+      const files = forgetFilesWhere(id, 'everyone');
+      const deleted = await inStoredDeletes(async (tx) => {
+        await tx.botMemoryForget.create({ data: { botId: id, userUuid: null } });
+        const rows = await tx.botsMemory.deleteMany({ where: { botId: id } });
+        await deleteFileRowsIn(tx, files);
+        return rows.count;
+      });
+      await takeOutLateFiles(files);
+      return json(request, { forgotten: deleted, everyone: true });
     }
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
     if (!person) return json(request, { error: 'The Brick does not remember that person.' }, 404);
-    // The emptied row is what the manager picked: it goes last, so pressing Forget again finishes a step that failed
-    await prisma.$transaction([
-      prisma.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } }),
-      prisma.botsMemory.updateMany({ where: { id: person.id }, data: emptied }),
-    ]);
-    await deleteFileRows(forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId }));
-    // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
-    // people still named on it
-    if (person.userUuid) await prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${person.userUuid}) WHERE "bot_id" = ${id} AND ${person.userUuid} = ANY("seen_by")`;
-    // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
-    const deleted = await prisma.botsMemory.deleteMany({ where: { id: person.id } });
-    return json(request, { forgotten: deleted.count, everyone: false });
+    const files = forgetFilesWhere(id, { userUuid: person.userUuid, userId: person.userId });
+    const deleted = await inStoredDeletes(async (tx) => {
+      await tx.botMemoryForget.create({ data: { botId: id, userUuid: person.userUuid } });
+      // deleteMany, not delete: two managers pressing Forget on the same person at once must both succeed.
+      const rows = await tx.botsMemory.deleteMany({ where: { id: person.id } });
+      await deleteFileRowsIn(tx, files);
+      // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
+      // people still named on it
+      if (person.userUuid) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${person.userUuid}) WHERE "bot_id" = ${id} AND ${person.userUuid} = ANY("seen_by")`;
+      return rows.count;
+    });
+    await takeOutLateFiles(files);
+    return json(request, { forgotten: deleted, everyone: false });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
     console.error('Error forgetting bot memory:', error);
