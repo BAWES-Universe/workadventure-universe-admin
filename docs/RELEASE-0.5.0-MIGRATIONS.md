@@ -52,6 +52,10 @@ Three migrations build an index and say so in their own header: `20261119090001`
 Prisma runs them outside a transaction and checkouts in flight are never blocked), and `20261119230000_ai_usage_report_key` builds a **non-concurrent** unique
 index on `bots_ai_usage`, which blocks writes to that table while it builds: check the table's size on production first (the release checklist has it).
 
+`20261227090200_page_sales_number_index` builds its unique index with `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS`. A build that fails leaves an invalid index behind, and running the statement again
+would skip it. After deploying, `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;` must not name `app_page_orders_owner_id_number_key`; if it does, `DROP INDEX CONCURRENTLY` it and run the
+migration's statement again.
+
 `20261211100000_discover_listing_core` builds two **non-concurrent** indexes on `artifacts` (`copied_from_id`, and a GIN on `copy_ancestors`) in the same transaction as the backfill above, so it holds an
 exclusive lock on `artifacts` (reads wait too) for the whole migration: about 1.5 s for 300k rows plus about 4-5 s per 100,000 copies (measured on main 232 with 300k artifacts, 100k of them copies: 4.47 s in all, 4.35 s of it blocking `artifacts`). Run
 `SELECT count(*), count(copied_from_id) FROM artifacts;` first and deploy in a quiet window; on a timeout, `prisma migrate resolve --rolled-back 20261211100000_discover_listing_core` and deploy again.
@@ -141,7 +145,7 @@ when a path that must share one writer stops sharing it. Adding a writer is allo
 | A lease on someone's allowance | `meter_reservations` | `lib/meter-allowance.ts`, `lib/computer-calls.ts` | unique reservation key; the pool lock is held to take, renew, settle or release a lease, and the state is read after it is held. `lib/computer-calls.ts` writes one field only, the stretch a model call was admitted in, once (`stretch IS NULL`), under the job's cutoff lock |
 | A receipt that must always settle | `task_receipts` | `lib/task-receipts.ts` (and `lib/brick-purge.ts`, which ends a purged Brick's open receipts) | advisory lock per task, a lease the bot server renews, a generation so a stale close cannot end a newer turn |
 | Tries on a key form | `app_key_requests` | `lib/app-direct/connect.ts` (and the purge) | the form row and its reserved epoch |
-| A checkout order and its moves | `app_page_orders`, `app_page_order_events` | `lib/app-direct/pay.ts` | unique (page, buyer, wish); every move written as an event |
+| A checkout order and its moves | `app_page_orders`, `app_page_order_events` | `lib/app-direct/pay.ts` (every status move), `lib/app-direct/sales.ts` (the seller’s sent mark, refund marks, the buyer’s words), `lib/artifact-service.ts` (erases those words with a deleted page) | unique (page, buyer, wish); every move written as an event; the other writes are conditional updates of their own columns |
 | A computer job's credit given back | `meter_events` of the job | `giveBackComputerCredit`, called only by `giveBackModelCalls` (the end of a job, a late call and the sweep all go through it) | advisory lock `computer:giveback:<person>`; the same draw under the same key is one draw |
 | A computer job | `computer_jobs` | eight files, one per kind of column: `lib/computer.ts` (state, ending, time), `lib/computer-job-controls.ts` (a person's pause, resume, do-this-first and cancel of one job, each one transaction under the job's cutoff lock with its row locked), `lib/computer-job-notes.ts` (a note's number and its sent mark, under the job's lock and owner epoch), `lib/computer-limit-pause.ts` (a paused job carried on by itself when more time arrives, a conditional flip under the job's locks), `lib/computer-broker.ts` (model calls, claims), `lib/computer-report.ts` (the report to the person), `lib/computer-visits.ts`, and `lib/computer-giveback.ts` for whether a failed job was given back (its ending mark and whether it counts against the person's bound, under the person's give-back lock) | one writer per running job (`computer_jobs_one_writer`), claim columns for key and turn, unique `run_id` per Brick |
 | Whether a failed computer job is given back, and why | `computer_give_back_decisions` | `lib/computer-giveback.ts` | one row per job (primary key); every write under the person's advisory lock `computer:giveback:<person>`; a held decision is decided again by the sweep with a growing wait |
@@ -418,7 +422,13 @@ the statements it sends keep working against the new columns, which are all null
 249. `20261217110000_discover_browse`
 250. `20261217111000_discover_facts_actions`
 251. `20261217112000_discover_facts_actions_validate`
-252. `20261224090000_bot_file_upload_proven`
+252. `20261223160000_page_sales`
+253. `20261223170000_page_items`
+254. `20261224090000_bot_file_upload_proven`
+255. `20261227090000_page_sales_numbers`
+256. `20261227090100_page_sales_refunded_minor`
+257. `20261227090200_page_sales_number_index`
+258. `20261227090300_page_sales_words_with_page`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

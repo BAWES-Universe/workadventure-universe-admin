@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { askKeysOf, buyerKeysOf, checkPurchase, INTENT_ID, isOpenByLink, orderForArtifact, pageTakesPayments, restorePurchase, startCheckout } from '@/lib/app-direct/pay';
+import { askKeysOf, buyerKeysOf, checkPurchase, INTENT_ID, isOpenByLink, orderForArtifact, pageMenu, pageTakesPayments, restorePurchase, startCheckout } from '@/lib/app-direct/pay';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed } from '@/lib/me-route';
+import { CONTACT_CHARS, hasSentWords, leaveContact, NOTE_CHARS } from '@/lib/app-direct/sales';
+import { basketSchema } from '@/lib/app-direct/basket';
 
 export const runtime = 'nodejs';
 
@@ -28,7 +30,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const { artifactId } = await params;
   if (!meOriginAllowed(request) || !(await isOpenByLink(artifactId))) return respond({ error: 'Not found' }, 404);
   const order = request.nextUrl.searchParams.get('order');
-  if (!order) return respond({ enabled: await pageTakesPayments(artifactId) });
+  if (!order) {
+    const menu = await pageMenu(artifactId, false);
+    return respond({ enabled: await pageTakesPayments(artifactId), ...(menu ? { menu } : {}) });
+  }
   // Who is signed in now: an order made under an account is told only to that account (see `orderForArtifact`)
   const session = await getSessionUser(request).catch(() => null);
   const view = await orderForArtifact(order, artifactId, {}, { accountId: session?.id ?? null });
@@ -47,6 +52,10 @@ const bodySchema = z.object({
   restore: z.boolean().optional(),
   /** The version the page the buyer has open shows (the link page sends it): terms set on a newer one are never charged on it, and a new order needs it. */
   shownVersion: z.number().int().positive().optional(),
+  /** A buyer who has paid tells the seller how to reach them (item 46). Only the page's owner ever sees it. */
+  reach: z.object({ contact: z.string().max(CONTACT_CHARS).optional(), note: z.string().max(NOTE_CHARS).optional() }).optional(),
+  /** With a start, on a page with items: what the buyer picked and the total they were shown. */
+  basket: basketSchema.optional(),
 });
 
 /**
@@ -56,6 +65,7 @@ const bodySchema = z.object({
  *    a new order needs `shownVersion`, an order already made for that wish is carried on without it.
  *    200 { orderId, checkoutUrl, amount, currency, app, reused, buyer } · 404 · 409 unavailable (the owner stopped it or the app stopped working; with `unsure: true` an order may have been made, so ask with Check payment) · 409 not_published (the owner set these terms on a version newer than the one the link shows; nothing was made) · 409 page_changed (`shownVersion`, the version the open page shows, is older than the one these terms were set on, or a new order was asked for without it; nothing was made, and a reload gives a page that says it) · 429 too many.
  *  - `{ check: true, intentId, recoveryCode }`: Check payment, where the order that wish made stands { status, checkoutUrl, testPayment, orderId, pollAfterMs, buyer } · 404.
+ *  - `{ reach: { contact?, note? }, recoveryCode }`: after paying, how the seller can reach the buyer; kept on their newest paid order. A field left out keeps what the order has; one sent empty is removed from all their orders of this page. { saved } · 404.
  *  - `{ restore: true, recoveryCode }`: Restore purchase, { status: paid | checking | none, testPayment, orderId, pollAfterMs, paidAt, checkoutUrl, via, buyer } for this buyer.
  *    `via` is `own` (found by their account or recovery code) or `receipt` (found only through a `receiptCode`, which finds and never starts).
  *    An open order whose start never finished is carried on first, for its own buyer only.
@@ -82,21 +92,31 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const parsed = bodySchema.safeParse(raw);
   if (!parsed.success) return respond({ error: 'Invalid request data', code: 'bad_request' }, 400);
   const body = parsed.data;
-  const session = body.restore || body.check || body.intentId ? await getSessionUser(request).catch(() => null) : null;
+  const session = body.restore || body.check || body.intentId || body.reach ? await getSessionUser(request).catch(() => null) : null;
   // The account when signed in, and the recovery code when this browser holds one: a guest who paid and then signed in is looked for under both
   const buyerKeys = buyerKeysOf({ accountId: session?.id ?? null, recoveryCode: body.recoveryCode });
   const buyerKey = buyerKeys[0] ?? null;
   // Who the buyer is, for the host: a guest keeps a receipt link (which holds the recovery code); an account has nothing to keep
   const buyer = session ? 'account' : 'guest';
-  if (body.restore) return buyerKey ? respond({ ...(await restorePurchase({ artifactId, buyerKeys: askKeysOf(buyerKeys, body.receiptCode), ownKeys: buyerKeys })), buyer }) : respond({ error: 'Say who is asking', code: 'buyer_required' }, 400);
+  if (body.reach) {
+    if (!buyerKey) return respond({ error: 'Say who is asking', code: 'buyer_required' }, 400);
+    return (await leaveContact({ artifactId, buyerKeys, ...body.reach })) ? respond({ saved: true, buyer }) : respond({ error: 'Not found' }, 404);
+  }
+  if (body.restore) {
+    if (!buyerKey) return respond({ error: 'Say who is asking', code: 'buyer_required' }, 400);
+    const found = await restorePurchase({ artifactId, buyerKeys: askKeysOf(buyerKeys, body.receiptCode), ownKeys: buyerKeys });
+    return respond({ ...found, ...(found.status === 'paid' ? { sentWords: await hasSentWords(artifactId, buyerKeys) } : {}), buyer });
+  }
   if (body.check) {
     if (!buyerKey || !body.intentId) return respond({ error: 'Say who is asking, and about which purchase', code: 'buyer_required' }, 400);
     const view = await checkPurchase({ artifactId, buyerKeys: askKeysOf(buyerKeys, body.receiptCode), ownKeys: buyerKeys, intentId: body.intentId });
-    return view ? respond({ ...view, buyer }) : respond({ error: 'Not found' }, 404);
+    return view ? respond({ ...view, ...(view.status === 'paid' ? { sentWords: await hasSentWords(artifactId, buyerKeys) } : {}), buyer }) : respond({ error: 'Not found' }, 404);
   }
   if (body.intentId && !buyerKey) return respond({ error: 'Say who is asking', code: 'buyer_required' }, 400);
-  const outcome = await startCheckout({ artifactId, visitor: visitorOf(request), intentId: body.intentId, buyerKey: body.intentId ? buyerKey : null, alsoBuyerKeys: buyerKeys.slice(1), shownVersion: body.shownVersion ?? null });
+  const outcome = await startCheckout({ artifactId, visitor: visitorOf(request), intentId: body.intentId, buyerKey: body.intentId ? buyerKey : null, alsoBuyerKeys: buyerKeys.slice(1), shownVersion: body.shownVersion ?? null, basket: body.basket });
   if (outcome.status === 'ok') return respond({ orderId: outcome.orderId, checkoutUrl: outcome.checkoutUrl, amount: outcome.amount, currency: outcome.currency, app: outcome.app, reused: outcome.reused, buyer });
+  if (outcome.status === 'sold_out') return respond({ error: 'One of these is sold out now', code: 'sold_out' }, 409);
+  if (outcome.status === 'price_changed') return respond({ error: 'The prices changed. Look at the order again', code: 'price_changed' }, 409);
   if (outcome.status === 'limit') return respond({ error: 'Too many tries for now', code: 'limit' }, 429);
   // The link shows an older published version than the one the owner set these terms on: a definite answer, nothing was made. The words
   // never say a newer version exists (game #2115): only the owner is told why (their Brick, when they set the terms)
