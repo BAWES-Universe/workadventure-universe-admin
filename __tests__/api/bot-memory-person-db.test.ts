@@ -20,7 +20,7 @@ import { memoryItemKey } from '@/lib/bot-memory-items';
 import { storedPlayerId } from '@/lib/player-id';
 import { passBotGate, seenByAll } from '@/lib/bot-files';
 import { dropForgottenFrom, sweepForgetNotes } from '@/lib/bot-privacy';
-import { adoptEmailRows, forgetKeys, forgetMyEverything, ITEM_FORGET_BATCH, lockForgetNumbers, lockPeople, lockRowMoves, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
+import { adoptEmailRows, forgetKeys, forgetMyEverything, ITEM_FORGET_BATCH, lockForgetNumbers, lockPeople, lockRowMoves, rememberingOf, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
 import { findFiles } from '@/lib/bot-file-search';
 import { acknowledgeForgets, takeForgets } from '@/lib/bot-privacy';
 import { GET as listMine } from '@/app/api/bots/[id]/my-memory/route';
@@ -688,6 +688,18 @@ run('what a bot remembers about a person (real database)', () => {
     expect(after.forget).toBeUndefined();
     expect(after.forgetsHeard).toBe(note.number);
     expect(await rows(melodyId, saved)).not.toBeNull();
+  });
+
+  it('leaves nothing waiting of a person’s own Forget once the address one is reported, where their account id is an address', async () => {
+    const email = `own-press-${tag}@example.test`;
+    const user = await prisma.user.create({ data: { uuid: email, email, name: 'Own' } });
+    await forgetMyEverything(melodyId, (await rememberingOf(user.id))!);
+    const put = await prisma.botMemoryForget.findMany({ where: { botId: melodyId, userUuid: { in: [email, storedPlayerId(email)] } }, orderBy: { number: 'asc' } });
+    expect(put.map((one) => one.userUuid)).toEqual([storedPlayerId(email), email]);
+    // A bot server from before the saved ids reports the one it knows them by
+    await acknowledgeForgets(melodyId, [put[1].id]);
+    expect(await prisma.botMemoryForget.count({ where: { id: { in: put.map((one) => one.id) } } })).toBe(0);
+    await prisma.user.delete({ where: { id: user.id } });
   });
 
   it('keeps a saved id’s Forget put down after the address one, whatever the times say', async () => {

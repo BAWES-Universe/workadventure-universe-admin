@@ -141,6 +141,9 @@ export async function onDatabaseClock(tx: MemoryTx, moment: number): Promise<Dat
  */
 export const lockForgetNumbers = (tx: Pick<MemoryTx, '$executeRaw'>, botId: string) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bot_forgets:${botId}`}))`;
 
+/** The order one press puts its Forgets down in: an address last, so that a report of it takes the saved id's notice too (acknowledgeForgets). */
+export const addressesLast = (names: Iterable<string>): string[] => [...names].sort((a, b) => Number(isEmailId(a)) - Number(isEmailId(b)));
+
 /** How far a bot server has heard the Forgets of a Brick: the highest number it has, or, before it has one, since when (performance.now()) it has held anything of the Brick's. */
 export type ForgetsHeard = { number: number } | { since: number };
 
@@ -359,7 +362,7 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     }
     // The person as a whole, by every id the bot server may name them by, saved or not: it drops them from memory, and
     // Orbit skips their saves until it says it did. A row's own id is one of them too.
-    for (const userUuid of new Set([...(await refsNotHeldByOthers(tx, botId, who)), ...rows.map((row) => row.userUuid)])) {
+    for (const userUuid of addressesLast(new Set([...(await refsNotHeldByOthers(tx, botId, who)), ...rows.map((row) => row.userUuid)]))) {
       // None for a row no bot server holds
       if (!isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId, userUuid } });
     }
