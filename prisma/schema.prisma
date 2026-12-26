@@ -42,6 +42,10 @@ model User {
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
+  playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
+  blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
+  heldRequestsSent   HeldFriendRequest[] @relation("HeldRequestFrom")
+  heldRequestsToMe   HeldFriendRequest[] @relation("HeldRequestTo")
   roomAccesses      RoomAccess[]
   visitCard         VisitCard?
   membershipInvitationsSent MembershipInvitation[] @relation("InvitedBy")
@@ -877,6 +881,38 @@ model Friendship {
   @@index([user1Id])
   @@index([user2Id])
   @@map("friendships")
+}
+
+// A Block kept beside the pair's one row. `kind` is `requests` for the everyday one (from a person's card or a chat: their
+// friend requests stop, nothing else changes here), or `person` for a People list Block of someone who blocked first.
+model PlayerBlock {
+  blockerId String   @map("blocker_id")
+  blockedId String   @map("blocked_id")
+  kind      String   @default("requests")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  blocker User @relation("PlayerBlocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("PlayerBlocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId, kind])
+  @@index([blockedId])
+  @@map("player_blocks")
+}
+
+// A friend request to someone who blocked its sender: the sender sees it as sent, the other person never gets it.
+model HeldFriendRequest {
+  fromId    String   @map("from_id")
+  toId      String   @map("to_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  // The sender's words with it, as on `Friendship`, so a held request answers like a waiting one.
+  reason    String?  @db.VarChar(300)
+
+  from User @relation("HeldRequestFrom", fields: [fromId], references: [id], onDelete: Cascade)
+  to   User @relation("HeldRequestTo", fields: [toId], references: [id], onDelete: Cascade)
+
+  @@id([fromId, toId])
+  @@index([toId])
+  @@map("held_friend_requests")
 }
 
 // Visit Cards

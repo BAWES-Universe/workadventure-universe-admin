@@ -5,7 +5,7 @@ import { addUser, db, fakePrisma } from '../helpers/friends-db';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import { visibleStamps } from '@/lib/passport';
 import { tellGameFriendsChanged } from '@/lib/friends-game';
-import { cleanReason } from '@/lib/friends';
+import { applyFriendAction, cleanReason, findAccount, listFriends } from '@/lib/friends';
 
 jest.mock('@/lib/db', () => {
   const { fakePrisma, db } = jest.requireActual('../helpers/friends-db');
@@ -153,6 +153,13 @@ describe('GET /api/bots/:id/people', () => {
     expect((await lookUp('Lina')).body.people[0]).toMatchObject({ relationship: 'request_sent', noteSent: true });
   });
 
+  it('reads a held request with words like any other waiting one', async () => {
+    db.held.push({ fromId: 'a', toId: 'l', createdAt: new Date(), reason: null });
+    expect((await lookUp('Lina')).body.people[0]).toMatchObject({ relationship: 'request_sent', noteSent: false, canAsk: false });
+    db.held[0].reason = 'Hi';
+    expect((await lookUp('Lina')).body.people[0].noteSent).toBe(true);
+  });
+
   it('answers the same for blocked either way, not findable by name, and nobody', async () => {
     const nobody = { status: 200, body: { people: [], more: false } };
     expect(await lookUp('Nour')).toEqual(nobody);
@@ -190,6 +197,7 @@ describe('GET /api/bots/:id/people', () => {
 });
 
 describe('POST /api/bots/:id/people/ask', () => {
+  const account = async (uuid: string) => (await findAccount(uuid))!;
   const env = { admin: process.env.ADMIN_API_TOKEN, bot: process.env.BOT_SERVICE_TOKEN };
   beforeAll(() => { process.env.ADMIN_API_TOKEN = TOKEN; process.env.BOT_SERVICE_TOKEN = BOT_TOKEN; });
   afterAll(() => { process.env.ADMIN_API_TOKEN = env.admin; process.env.BOT_SERVICE_TOKEN = env.bot; });
@@ -235,12 +243,42 @@ describe('POST /api/bots/:id/people/ask', () => {
     expect(cleanReason('🏴\u{e0067}\u{e0062}\u{e007f}')).toBe('🏴\u{e0067}\u{e0062}\u{e007f}');
   });
 
-  it('never tells a block apart from anyone who cannot be asked', async () => {
+  it('answers a sender they blocked as it answers anyone, and keeps the words with the held request', async () => {
     row('a', 'l', 'blocked', 'l');
-    expect(await ask(hello)).toEqual({ status: 403, body: { error: 'cannot_ask' } });
-    expect(tellGameFriendsChanged).not.toHaveBeenCalled();
+    expect(await ask(hello)).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+    expect(db.held).toMatchObject([{ fromId: 'a', toId: 'l', reason: 'Hi Lina' }]);
+    expect(db.friendships).toMatchObject([{ status: 'blocked', requestedById: 'l', reason: null }]);
+    expect(await ask(hello)).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+    expect(await ask({ ...hello, reason: 'Other words' })).toEqual({ status: 409, body: { error: 'already_asked' } });
     db.friendships.length = 0;
+    db.held.length = 0;
     expect(await ask({ ...hello, targetUuid: 'uuid-g' })).toEqual({ status: 403, body: { error: 'cannot_ask' } });
+  });
+
+  it('puts words on a held request that had none, once', async () => {
+    db.held.push({ fromId: 'a', toId: 'l', createdAt: new Date(), reason: null });
+    expect((await ask(hello)).status).toBe(200);
+    expect(db.held).toMatchObject([{ reason: 'Hi Lina' }]);
+  });
+
+  it('keeps the request on the sender\'s list when the other person blocks them afterwards', async () => {
+    await ask(hello);
+    await applyFriendAction(await account('uuid-l'), await account('uuid-a'), 'block');
+    expect((await listFriends(await account('uuid-a'))).outgoing.map((one) => one.uuid)).toEqual(['uuid-l']);
+    expect(db.held).toMatchObject([{ fromId: 'a', toId: 'l', reason: 'Hi Lina' }]);
+  });
+
+  it('never says yes with words to a request held from someone you had blocked', async () => {
+    db.held.push({ fromId: 'l', toId: 'a', createdAt: new Date(), reason: 'Hello from Lina' });
+    expect(await ask(hello)).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+    expect(db.friendships).toMatchObject([{ status: 'pending', requestedById: 'a', reason: 'Hi Lina' }]);
+    expect(db.held).toEqual([]);
+  });
+
+  it('makes friends with the held words as the hello when you add them back without words', async () => {
+    db.held.push({ fromId: 'l', toId: 'a', createdAt: new Date(), reason: 'Hello from Lina' });
+    expect(await applyFriendAction(await account('uuid-a'), await account('uuid-l'), 'request')).toBe('friends');
+    expect(db.friendships).toMatchObject([{ status: 'accepted', requestedById: 'l', reason: 'Hello from Lina' }]);
   });
 
   it('never tells their choice of who may send requests apart either', async () => {

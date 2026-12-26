@@ -17,8 +17,8 @@ export const runtime = 'nodejs';
  * It only ever sends a request: if they are friends already (`already_friends`) or the other one asked first
  * (`they_asked_first`), nothing is changed, so the words are never dropped and nothing is accepted from here.
  *
- * A block in either direction, or their choice of who may send requests, is `cannot_ask`, the same as anyone who
- * cannot be asked, so nobody learns of it here.
+ * Their choice of who may send requests is `cannot_ask`, the same as anyone who cannot be asked, and so is your own
+ * block. Their block is never told: the request reads as sent and is held (see `lib/friends.ts`).
  *
  * Auth: ADMIN_API_TOKEN, the same credential as the game's friend actions (POST /api/friends/action). Sending as a
  * player is that authority, so the narrower bot service token, which other services also hold, is not enough.

@@ -142,6 +142,7 @@ describe('saving and deleting', () => {
   it('lets a super admin save and delete a room in a world they do not run', async () => {
     expect((await patchRoom(req('/api/admin/rooms/r-1', 'root', 'PATCH', { name: 'New name' }), params('r-1'))).status).toBe(200);
     expect(db.room.update).toHaveBeenCalled();
+    db.room.delete.mockResolvedValue({ id: 'r-1', slug: 'r', wamUrl: null, world: { slug: 'w', universe: { slug: 'u' } } });
     expect((await deleteRoom(req('/api/admin/rooms/r-1', 'root', 'DELETE'), params('r-1'))).status).toBe(200);
     expect(db.room.delete).toHaveBeenCalled();
   });
