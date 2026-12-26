@@ -2209,6 +2209,9 @@ model AppCatalogEntry {
   headers     Json?
   enabled     Boolean  @default(true)
   sortOrder   Int      @default(0) @map("sort_order")
+  // An App of the directory's own sign-in, chosen on the super admin's Apps page (lib/app-own-sign-in.ts): its key is the App's, it is
+  // reached from the App's own page (never listed under "Connect another"), and `enabled` says whether new sign-ins use it
+  ownSignIn   Boolean  @default(false) @map("own_sign_in")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 

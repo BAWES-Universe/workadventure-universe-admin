@@ -168,6 +168,8 @@ export async function listCatalogForPerson(ownerId: string, query?: string): Pro
     prisma.appCatalogEntry.findMany({
       where: {
         enabled: true,
+        // An App of the directory with its own sign-in is reached from its own page, never listed a second time here
+        ownSignIn: false,
         ...(q ? { OR: [{ name: { contains: q, mode: 'insensitive' } }, { blurb: { contains: q, mode: 'insensitive' } }, { key: { contains: q, mode: 'insensitive' } }] } : {}),
       },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
