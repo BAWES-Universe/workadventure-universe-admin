@@ -598,7 +598,7 @@ export async function POST(request: NextRequest) {
       bot = await prisma.$transaction(async (tx) => {
         const moved = await holdForRoomSave(tx, botId, roomId, userId ?? null);
         // The Brick may have moved since this save read its room: the privacy check is made again on where it is now
-        if (moved) keepPrivate = (await mustStayPrivateAfterMove(botId, roomId)) || keepPrivate;
+        if (moved) keepPrivate = (await mustStayPrivateAfterMove(botId, roomId, tx)) || keepPrivate;
         return save(tx);
       });
       statusCode = 200;

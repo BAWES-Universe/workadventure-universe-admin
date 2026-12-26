@@ -615,7 +615,7 @@ export async function PUT(
       ? await prisma.$transaction(async (tx) => {
           const moved = await holdForRoomSave(tx, id, resolvedRoomId, userId ?? null);
           // The Brick may have moved since this save read its room: the privacy check is made again on where it is now
-          if (moved && (await mustStayPrivateAfterMove(id, resolvedRoomId))) {
+          if (moved && (await mustStayPrivateAfterMove(id, resolvedRoomId, tx))) {
             updateData.hideConversations = true;
           }
           return save(tx);
