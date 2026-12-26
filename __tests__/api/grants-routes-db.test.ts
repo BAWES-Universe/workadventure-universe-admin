@@ -21,6 +21,7 @@ import { PUT as putDefault } from '@/app/api/admin/grants/defaults/[category]/ro
 import { POST as postException } from '@/app/api/admin/grants/exceptions/route';
 import { DELETE as deleteException } from '@/app/api/admin/grants/exceptions/[id]/route';
 import { ensureIssued } from '@/lib/credit-issue';
+import { endPrograms } from '@/lib/credit-rules';
 import { askForMore, openRequestFor } from '@/lib/meter-requests';
 import { POST as postGift } from '@/app/api/admin/grants/gifts/route';
 import { PATCH as patchGift } from '@/app/api/admin/grants/gifts/[id]/route';
@@ -337,6 +338,170 @@ run('the grants routes, on the real books', () => {
     const id = (await made_.json()).id;
     expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }))).status).toBe(200);
     expect((await overview()).gifts[0]).toMatchObject({ ended: true });
+  });
+
+  it('answers what a picked person asked for with the gift of Instant Apps credit, and only that, without writing the credit early', async () => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    await askForMore(omar, new Date(), 'apps');
+    const give = (scope: string, grantKey: string = randomUUID()) => call(postGift, '/x', { method: 'POST', body: { grantKey, audience: { kind: 'people', userIds: [omar, noor] }, scope, amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } });
+    expect((await give('computers')).status).toBe(201);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+    const key = randomUUID();
+    expect((await give('apps', key)).status).toBe(201);
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+    // It can still be taken back with "End it now", since nothing is written until it is needed
+    expect(await prisma.creditLot.count({ where: { subjectKey: { contains: omar } } })).toBe(0);
+    // The same save heard again never answers an ask made after it
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await askForMore(omar, new Date(), 'apps');
+    expect((await give('apps', key)).status).toBeLessThan(300);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+  });
+
+  it('opens a request again when the gift that answered it is ended before any credit was written, and not once it was', async () => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    await askForMore(omar, new Date(), 'apps');
+    await askForMore(noor, new Date(), 'apps');
+    const made_ = await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar, noor] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } });
+    const id = (await made_.json()).id;
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+    await ensureIssued(noor);
+    expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }))).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+    expect(await openRequestFor(noor, 'apps')).toBeNull();
+  });
+
+  it('does not open an old request again when a later gift or a later request has met it', async () => {
+    const omar = await person('Omar');
+    const give = async () => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
+    const end = (id: string) => call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }));
+    await askForMore(omar, new Date(), 'apps');
+    const first = await give();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await askForMore(omar, new Date(), 'apps');
+    await give();
+    expect((await end(first)).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+    // Nor one that other Apps credit, written after the answer, has met
+    const noor = await person('Noor');
+    await askForMore(noor, new Date(), 'apps');
+    const forNoor = async () => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [noor] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
+    const unused = await forNoor();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await forNoor();
+    await ensureIssued(noor);
+    await prisma.creditLot.deleteMany({ where: { programId: unused } });
+    expect((await end(unused)).status).toBe(200);
+    expect(await openRequestFor(noor, 'apps')).toBeNull();
+  });
+
+  it('moves a request to a later gift that is still unused when the one that answered it is ended', async () => {
+    const omar = await person('Omar');
+    const give = async () => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
+    const end = (id: string) => call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }));
+    await askForMore(omar, new Date(), 'apps');
+    const first = await give();
+    const second = await give();
+    expect((await end(first)).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+    // Ending that one too leaves nothing that answers it
+    expect((await end(second)).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+  });
+
+  it('refuses a gift for picked people with nobody listed in words, not with a server error', async () => {
+    const answer = await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people' }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } });
+    expect(answer.status).toBe(400);
+    expect((await answer.json()).error).toBe('Pick at least one person');
+  });
+
+  it('opens a request again rather than move it to a later gift that is being ended at the same moment', async () => {
+    const omar = await person('Omar');
+    const give = async () => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
+    const end = (id: string) => call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }));
+    await askForMore(omar, new Date(), 'apps');
+    const first = await give();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const second = await give();
+    const rule = await prisma.grantRule.findFirstOrThrow({ where: { recipients: { some: { userId: omar } } }, orderBy: { createdAt: 'desc' }, select: { programId: true } });
+    expect(second).toContain(rule.programId);
+    // The later gift's end holds its row, not yet saved
+    await prisma.$transaction(async (tx) => {
+      await tx.grantProgram.update({ where: { id: rule.programId }, data: { status: 'ended' } });
+      expect((await end(first)).status).toBe(200);
+    }, { timeout: 20_000 });
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+  });
+
+  it('answers what was asked before a gift when a retry finds it saved without the answer, as an earlier Orbit leaves it', async () => {
+    const omar = await person('Omar');
+    const body = { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' };
+    const give = () => call(postGift, '/x', { method: 'POST', body });
+    await askForMore(omar, new Date(), 'apps');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect((await give()).status).toBe(201);
+    await prisma.meterRequest.updateMany({ where: { personId: omar }, data: { answeredAt: null, grantKey: null } });
+    expect((await give()).status).toBeLessThan(300);
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+  });
+
+  it('keeps a request open when its gift is ended while a retry is still answering it', async () => {
+    const omar = await person('Omar');
+    const body = { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' };
+    const give = () => call<any>(postGift, '/x', { method: 'POST', body });
+    await askForMore(omar, new Date(), 'apps');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const id = (await (await give()).json()).id as string;
+    await prisma.meterRequest.updateMany({ where: { personId: omar }, data: { answeredAt: null, grantKey: null } });
+    // The retry has read the gift as active and waits to answer, behind the lock this holds
+    let release!: () => void;
+    const mayFinish = new Promise<void>((resolve) => (release = resolve));
+    let held!: () => void;
+    const isHeld = new Promise<void>((resolve) => (held = resolve));
+    const holder = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${omar}:apps`}))`;
+      held();
+      await mayFinish;
+    });
+    await isHeld;
+    const retrying = give();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const ending = call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    release();
+    await Promise.all([holder, retrying, ending]);
+    expect((await ending).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+  });
+
+  it('ends a gift without breaking on an ask saved late, and opens the request of one an earlier Orbit ended', async () => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    const give = async (userId: string) => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [userId] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
+    const end = (id: string) => call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }));
+    await askForMore(omar, new Date(), 'apps');
+    const late = await give(omar);
+    // An ask stamped before the answered one but saved after it
+    await askForMore(omar, new Date(Date.now() - 3_600_000), 'apps');
+    expect((await end(late)).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+    await askForMore(noor, new Date(), 'apps');
+    const earlier = await give(noor);
+    // Ended the old way: the program ends and nothing else happens
+    await endPrograms([earlier], { userId: admin.id, superAdmin: true });
+    expect(await openRequestFor(noor, 'apps')).toBeNull();
+    expect((await end(earlier)).status).toBe(200);
+    expect(await openRequestFor(noor, 'apps')).not.toBeNull();
+  });
+
+  it('leaves a request answered when shared credit for Apps from another gift meets it', async () => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    const give = async (userIds: string[], shared: boolean) => (await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds }, scope: 'apps', amountMicros: 5 * MILLION, shared, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id as string;
+    await askForMore(omar, new Date(), 'apps');
+    const own = await give([omar], false);
+    await give([omar, noor], true);
+    await ensureIssued(noor);
+    expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id: own }))).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
   });
 
   it('saves an exception for people you pick, one rule for each category, and ends it', async () => {

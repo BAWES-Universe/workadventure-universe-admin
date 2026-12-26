@@ -373,8 +373,8 @@ export function chatPath(info: AiKeyKindInfo): string {
 const PROBE_TOOL = { name: 'noop', description: 'Does nothing.', schema: { type: 'object', properties: { note: { type: 'string', description: 'Not used.' } } } };
 
 // The same harmless probe on a model that expressly requires the Responses API for tools.
-export function responsesProbeBody(model: string) {
-  const chat = chatProbeBody({ protocol: 'openai', tokenLimitField: 'max_completion_tokens' }, model);
+export function responsesProbeBody(model: string, maxTokens?: number) {
+  const chat = chatProbeBody({ protocol: 'openai', tokenLimitField: 'max_completion_tokens' }, model, { maxTokens });
   return {
     model, input: chat.messages, max_output_tokens: chat.max_completion_tokens, stream: false, store: false,
     tools: [{ type: 'function', name: PROBE_TOOL.name, description: PROBE_TOOL.description, parameters: PROBE_TOOL.schema, strict: false }],
@@ -382,11 +382,11 @@ export function responsesProbeBody(model: string) {
 }
 
 /** The smallest chat call that gets one reply, in the provider's own format. */
-export function chatProbeBody(info: Pick<AiKeyKindInfo, 'protocol' | 'tokenLimitField'>, model: string, options: { withTool?: boolean } = {}): Record<string, unknown> {
+export function chatProbeBody(info: Pick<AiKeyKindInfo, 'protocol' | 'tokenLimitField'>, model: string, options: { withTool?: boolean; maxTokens?: number } = {}): Record<string, unknown> {
   if (info.protocol === 'anthropic') {
     return {
       model,
-      max_tokens: 32,
+      max_tokens: options.maxTokens ?? 32,
       messages: [{ role: 'user', content: 'Say ok.' }],
       ...(options.withTool ? { tools: [{ name: PROBE_TOOL.name, description: PROBE_TOOL.description, input_schema: PROBE_TOOL.schema }] } : {}),
     };
@@ -395,7 +395,7 @@ export function chatProbeBody(info: Pick<AiKeyKindInfo, 'protocol' | 'tokenLimit
     model,
     messages: [{ role: 'user', content: 'Say ok.' }],
     stream: false,
-    [info.tokenLimitField ?? 'max_tokens']: 16,
+    [info.tokenLimitField ?? 'max_tokens']: options.maxTokens ?? 16,
     ...(options.withTool ? { tools: [{ type: 'function', function: { name: PROBE_TOOL.name, description: PROBE_TOOL.description, parameters: PROBE_TOOL.schema } }] } : {}),
   };
 }

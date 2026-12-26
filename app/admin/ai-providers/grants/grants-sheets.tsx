@@ -22,6 +22,7 @@ import {
   type Interval,
   type MoneyCategory,
   type MoneyDefaultView,
+  type PersonView,
   type PreviewRequest,
   type Recipients,
 } from '@/lib/grants-view';
@@ -335,7 +336,8 @@ export function ExceptionSheet({ open, editing, onClose, onSaved }: { open: bool
 
 type Settlement = 'gift' | 'to_bill';
 
-export function GiftSheet({ open, onClose, onSaved }: { open: boolean; onClose: Done; onSaved: Done }) {
+/** `person`: opened from that person's page for what they asked, so they are already picked and it pays for Instant Apps. */
+export function GiftSheet({ open, onClose, onSaved, person }: { open: boolean; onClose: Done; onSaved: Done; person?: PersonView }) {
   const { addToast } = useToast();
   const [audience, setAudience] = useState<RecipientDraft>(emptyDraft('people'));
   const [picking, setPicking] = useState(true);
@@ -351,16 +353,16 @@ export function GiftSheet({ open, onClose, onSaved }: { open: boolean; onClose: 
   const pending = useRef<{ key: string; sig: string } | null>(null);
   useEffect(() => {
     if (!open) return;
-    setAudience(emptyDraft('people'));
-    setPicking(true);
-    setScope('both');
+    setAudience({ ...emptyDraft('people'), people: person ? [person] : [] });
+    setPicking(!person);
+    setScope(person ? 'apps' : 'both');
     setAmount('');
     setShared('each');
     setUntil(dateInput(inDays(30)));
     setSettlement('gift');
     setNote('');
-    pending.current = null;
-  }, [open]);
+    // The key of a save that got no answer is kept: the same gift given again after reopening is still given once
+  }, [open, person]);
 
   const zoneName = (() => {
     try {
@@ -405,7 +407,7 @@ export function GiftSheet({ open, onClose, onSaved }: { open: boolean; onClose: 
   const audienceTitle = audience.kind === 'all' ? 'All signed-in members' : audience.kind === 'new_from' ? 'New people from a date' : audience.kind === 'universe' ? `${audience.universe?.name ?? 'A universe'}’s members` : `${audience.people.length} ${audience.people.length === 1 ? 'person' : 'people'} you picked`;
 
   return (
-    <FormSheet open={open} onOpenChange={(next) => !next && onClose()} title={picking ? 'Give credit to…' : 'Give credit'} description={picking ? 'Who this gift is for. Being picked gives no rooms, apps or admin rights.' : 'A one-time extra with an end date. Paid by Universe.'}>
+    <FormSheet open={open} onOpenChange={(next) => !next && !saving && onClose()} title={picking ? 'Give credit to…' : 'Give credit'} description={picking ? 'Who this gift is for. Being picked gives no rooms, apps or admin rights.' : 'A one-time extra with an end date. Paid by Universe.'}>
       {picking ? (
         <div className="grid max-h-[70dvh] gap-5 overflow-y-auto">
           <RecipientPicker allow={['people', 'universe', 'all', 'new_from']} draft={audience} onChange={setAudience} />

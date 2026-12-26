@@ -291,9 +291,20 @@ describe('POST /api/me/ai-keys with no model picked (#575)', () => {
     provider.create.mockClear();
     chat.mockResolvedValue({ ok: false, reason: 'request', message: 'a chat call failed (400).' });
     expect((await post({ kind: 'lmstudio', address: 'https://lm.example.com' })).status).toBe(201);
-    // Each model is asked with the tool, then without it
-    expect(chat).toHaveBeenCalledTimes(6);
-    expect(provider.create.mock.calls[0][0].data.model).toBe('a-embed');
+    // Each model is asked with the tool, then without it, and the one kept once more at a normal size
+    expect(chat).toHaveBeenCalledTimes(7);
+    expect(chat.mock.calls[6][0]).toMatchObject({ model: 'a-embed', withTool: true, maxTokens: 500 });
+    // It never gave a real reply: saved, and not marked tested
+    expect(provider.create.mock.calls[0][0].data).toMatchObject({ model: 'a-embed', tested: false, testedAt: null });
+  });
+
+  it('marks a model tested when it refused the tiny request and answered at a normal size', async () => {
+    models.mockResolvedValue({ ok: true, models: ['o4-mini'], facts: {} });
+    const refused = { ok: false, reason: 'request', message: 'max_tokens is too small (400).' };
+    chat.mockReset();
+    chat.mockResolvedValueOnce(refused).mockResolvedValueOnce(refused).mockResolvedValueOnce({ ok: true });
+    expect((await post({ kind: 'lmstudio', address: 'https://lm.example.com' })).status).toBe(201);
+    expect(provider.create.mock.calls[0][0].data).toMatchObject({ model: 'o4-mini', tested: true, testedAt: expect.any(Date) });
   });
 
   it('tries models the provider says call tools first, ahead of a name-sorted list’s first ones', async () => {
