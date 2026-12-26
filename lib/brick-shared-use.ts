@@ -1,5 +1,5 @@
 import { prisma } from '@/lib/db';
-import { sharedWithMe } from '@/lib/brick-people';
+import { sharedWithMe } from '@/lib/brick-members';
 
 /** How far back the Usage page counts a person's replies on each shared Brick. */
 export const SHARED_USE_DAYS = 30;

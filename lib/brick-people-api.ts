@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { brickJson, brickOwner } from '@/lib/brick-api';
-import { BrickPeopleError } from '@/lib/brick-people';
+import { BrickPeopleError } from '@/lib/brick-members';
 
 export const partSchema = z.enum(['runs', 'uses']);
 

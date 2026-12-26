@@ -4,7 +4,7 @@ import { brickJson, brickOwner, newBricksAnswer } from '@/lib/brick-api';
 import { listBricks, listDeletedBricks } from '@/lib/brick-default';
 import { removeGoneBricks } from '@/lib/brick-delete';
 import { makeBrickOnce, newBrickRequestSchema } from '@/lib/brick-make';
-import { sharedWithMe, type SharedWithMe } from '@/lib/brick-people';
+import { sharedWithMe, type SharedWithMe } from '@/lib/brick-members';
 import { BrickRequestKeyUsed, NewBricksLimit } from '@/lib/brick-new-limit';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { corsHeaders } from '@/lib/cors';

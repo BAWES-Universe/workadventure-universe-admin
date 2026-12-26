@@ -2,7 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
 import { takesMyKey } from '@/lib/brick-own-key';
-import { activeMember } from '@/lib/brick-people';
+import { activeMember } from '@/lib/brick-members';
 import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
 import { cleanFacts, lendModels, modelFactsOf, servedModel } from '@/lib/ai-key-model-list';

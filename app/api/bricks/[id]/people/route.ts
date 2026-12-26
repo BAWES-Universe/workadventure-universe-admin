@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { candidates, invite, peopleView } from '@/lib/brick-people';
+import { candidates, invite, peopleView } from '@/lib/brick-members';
 import { bodyOf, partSchema, peopleRoute } from '@/lib/brick-people-api';
 import { corsHeaders } from '@/lib/cors';
 

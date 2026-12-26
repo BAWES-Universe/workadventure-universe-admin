@@ -4,11 +4,11 @@ import { providerPayload } from '@/lib/ai-provider-payload';
 import { checkKeyForBot, checkKeyForOthers, type KeyForBot } from '@/lib/ai-key-pay';
 import { whereIsBrick } from '@/lib/brick-visit';
 import { isTakenOff, standingMeeting } from '@/lib/brick-met';
-import { activeMember } from '@/lib/brick-people';
+import { activeMember } from '@/lib/brick-members';
 import { imageKeyLent, lentUniverseFor, visitorUniverse } from '@/lib/brick-lend';
 import { chosenKey, type MemberKey } from '@/lib/brick-own-key';
 import { addNotice } from '@/lib/notices';
-import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
+import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider, OWN_KEY_PREFIX } from '@/lib/universe-ai';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { RESTING_LINE, recheckIfDue } from '@/lib/ai-key-health';
 import { autoVision, keyVisionModels, readVisionPick, usableVisionKey, type VisionPick } from '@/lib/bot-vision';
@@ -53,7 +53,7 @@ type ServedProvider = ReturnType<typeof providerPayload> & {
    */
   forOthers?: boolean;
   /**
-   * Set with `forOthers` when the asker is someone this Brick is shared with (lib/brick-people.ts): the bot server speaks to
+   * Set with `forOthers` when the asker is someone this Brick is shared with (lib/brick-members.ts): the bot server speaks to
    * them as one of its team, not as a stranger it is visiting with. Their part says whether they run it.
    */
   member?: { part: 'runs' | 'uses'; holderName: string | null };
@@ -100,9 +100,6 @@ const MOVED_BECAUSE: Record<Exclude<KeyForBot, { ok: true }>['reason'] | 'gone',
   'no-room': 'Its room could not be found.',
   gone: 'The key it ran on was removed.',
 };
-
-/** Every personal key's id starts with this (app/api/me/ai-keys/route.ts); a server provider's never does. */
-const OWN_KEY_PREFIX = 'key-';
 
 type BotForCredentials = NonNullable<Awaited<ReturnType<typeof loadBot>>>;
 

@@ -6,6 +6,7 @@ import { GrantKeyUsed, GrantRefused, changeGrant, endGrantNow, markGrantBilled, 
 import { answerRequests } from '@/lib/meter-requests';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
+import { wakeWaitingItems } from '@/lib/brick-items';
 import { personUsage } from '@/lib/meter-person';
 
 export const runtime = 'nodejs';
@@ -127,6 +128,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: outcome.status === 404 ? 'Person not found' : 'endsAt must be a date in the future, within a year' }, { status: outcome.status });
     }
     const { recorded } = outcome;
+    await wakeWaitingItems(id);
     return NextResponse.json({ recorded, usage: await personUsage(id, new Date(), admin.id) }, { status: recorded ? 201 : 200 });
   } catch (error) {
     // Something is saved under this key, with other figures than these (changed since, most likely): not a refusal, so the sheet
@@ -188,6 +190,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     } else {
       return NextResponse.json({ error: 'action must be change, end or billed' }, { status: 400 });
     }
+    if (body.action === 'change') await wakeWaitingItems(id);
     return NextResponse.json({ usage: await personUsage(id, new Date(), viewer.id) });
   } catch (error) {
     if (error instanceof GrantRefused) return NextResponse.json({ error: error.message }, { status: 400 });

@@ -48,7 +48,7 @@ jest.mock('@/lib/brick-default', () => ({
 }));
 jest.mock('@/lib/brick-delete', () => ({ deleteBrick: jest.fn(), undoBrickDelete: jest.fn(), removeGoneBricks: jest.fn(), recentlyRemovedBricks: jest.fn(async () => []) }));
 // What others share with a person has its own database tests (__tests__/api/brick-people-db.test.ts)
-jest.mock('@/lib/brick-people', () => ({ ...jest.requireActual('@/lib/brick-people'), sharedWithMe: jest.fn(async () => ({ shared: [], invites: [], ownShared: {}, former: [] })) }));
+jest.mock('@/lib/brick-members', () => ({ ...jest.requireActual('@/lib/brick-members'), sharedWithMe: jest.fn(async () => ({ shared: [], invites: [], ownShared: {}, former: [] })) }));
 jest.mock('@/lib/brick-visit', () => ({ endStaleVisits: jest.fn(async () => 0) }));
 jest.mock('@/lib/brick-home', () => ({ dropHomesWithoutAccess: jest.fn(async () => 0) }));
 jest.mock('@/lib/brick-make', () => ({ ...jest.requireActual('@/lib/brick-make'), makeBrickOnce: jest.fn() }));

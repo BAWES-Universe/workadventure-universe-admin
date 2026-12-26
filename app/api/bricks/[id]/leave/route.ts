@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { keepHolding, leaveBrick } from '@/lib/brick-people';
+import { keepHolding, leaveBrick } from '@/lib/brick-members';
 import { bodyOf, peopleRoute } from '@/lib/brick-people-api';
 import { corsHeaders } from '@/lib/cors';
 

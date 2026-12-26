@@ -6,7 +6,7 @@ import { textReserve } from '@/lib/voice-limit-values';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { runningExtra } from '@/lib/meter-grants';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
-import { activeMember } from '@/lib/brick-people';
+import { activeMember } from '@/lib/brick-members';
 import { takesMyKey } from '@/lib/brick-own-key';
 
 /**

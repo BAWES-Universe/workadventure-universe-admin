@@ -20,13 +20,13 @@ import {
   sharedWithMe,
   standingOf,
   type BrickStanding,
-} from '@/lib/brick-people';
+} from '@/lib/brick-members';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 
 /**
  * Sharing a Brick by asking (step 1): what a Brick is told about the Bricks of the person writing to it, and what it does
  * after that person taps yes on its card. The bot server calls these with the asker's own id; every rule of who may do what
- * is the same as the People page's (lib/brick-people.ts), asked again here for each step.
+ * is the same as the People page's (lib/brick-members.ts), asked again here for each step.
  */
 
 /**

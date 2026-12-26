@@ -36,7 +36,7 @@ import {
   sharedBricksToHandOn,
   removeTeam,
   sharedWithMe,
-} from '@/lib/brick-people';
+} from '@/lib/brick-members';
 import { listAiKeys } from '@/lib/ai-keys';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { grantToBrick } from '@/lib/app-connections';
@@ -106,6 +106,29 @@ run('a Brick a team shares, in a real database', () => {
     await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [serverProviderId, keyId] } } });
     await prisma.universe.deleteMany({ where: { id: universeId } });
     await prisma.user.deleteMany({ where: { id: { in: [sara.id, omar.id, lina.id, stranger.id] } } });
+  });
+
+  it('puts no invitation from someone they blocked in front of a person, and tells nobody', async () => {
+    const botId = await newBrick('Blocked');
+    await invite(botId, sara.id, { people: [{ uuid: omar.uuid, part: 'uses' }], universeId });
+    const invited = async (who: Person) => (await sharedWithMe(who.id)).invites.some((one) => one.id === botId);
+    const [user1Id, user2Id] = sara.id < lina.id ? [sara.id, lina.id] : [lina.id, sara.id];
+    try {
+      expect(await invited(omar)).toBe(true);
+      expect(await invited(lina)).toBe(true);
+      // Omar blocked Sara from a card; Lina blocked them on the People list, after the Brick was shared
+      await prisma.playerBlock.create({ data: { blockerId: omar.id, blockedId: sara.id, kind: 'requests' } });
+      await prisma.friendship.create({ data: { user1Id, user2Id, requestedById: lina.id, status: 'blocked' } });
+      expect(await invited(omar)).toBe(false);
+      expect(await invited(lina)).toBe(false);
+      // To Sara it still reads as asked
+      expect((await peopleView(botId, sara.id)).people.find((one) => one.uuid === omar.uuid)).toMatchObject({ invited: true });
+      await prisma.playerBlock.deleteMany({ where: { blockerId: omar.id } });
+      expect(await invited(omar)).toBe(true);
+    } finally {
+      await prisma.playerBlock.deleteMany({ where: { blockerId: omar.id } });
+      await prisma.friendship.deleteMany({ where: { user1Id, user2Id } });
+    }
   });
 
   it('hears a teammate’s voice note on their own allowance while no key is lent for them, and checks their replies first', async () => {

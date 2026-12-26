@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { setMyKey } from '@/lib/brick-people';
+import { setMyKey } from '@/lib/brick-members';
 import { bodyOf, peopleRoute } from '@/lib/brick-people-api';
 import { corsHeaders } from '@/lib/cors';
 

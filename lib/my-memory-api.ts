@@ -3,7 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { corsHeaders } from '@/lib/cors';
 import { ownsBrick } from '@/lib/brick';
-import { wasMember } from '@/lib/brick-people';
+import { wasMember } from '@/lib/brick-members';
 import { rememberingOf, type Remembering } from '@/lib/bot-memory-person';
 
 /** An answer for the game, which calls from its own origin. */

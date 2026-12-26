@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { json } from '@/lib/bot-access-api';
 import { corsHeaders } from '@/lib/cors';
-import { activeMember } from '@/lib/brick-people';
+import { activeMember } from '@/lib/brick-members';
 import { askForMore } from '@/lib/meter-requests';
 
 export const runtime = 'nodejs';

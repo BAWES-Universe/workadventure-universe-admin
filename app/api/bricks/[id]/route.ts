@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { brickJson, brickOwner } from '@/lib/brick-api';
-import { changeSettings, instructionsChange, instructionsTooLong, readSettings, standingOf } from '@/lib/brick-people';
+import { changeSettings, instructionsChange, instructionsTooLong, readSettings, standingOf } from '@/lib/brick-members';
 import { bodyOf, peopleRoute } from '@/lib/brick-people-api';
 import { listBricks } from '@/lib/brick-default';
 import { deleteBrick } from '@/lib/brick-delete';

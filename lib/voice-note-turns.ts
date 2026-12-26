@@ -10,7 +10,7 @@ import { checkReplyAllowance, closeRepliesAsk, type ReplyAllowance, type ReplySl
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { placeFor } from '@/lib/guest-brick';
 import { botHearing, universeAiHearing, type NoteHearing } from '@/lib/voice-note-hearing';
-import { activeMember } from '@/lib/brick-people';
+import { activeMember } from '@/lib/brick-members';
 import { lendUniversesFor, lentUniverseFor } from '@/lib/brick-lend';
 import { chosenKey } from '@/lib/brick-own-key';
 import { BotSettingsError } from '@/lib/bot-access-settings';
@@ -476,7 +476,7 @@ async function failUnused(turn: VoiceNoteTurn) {
   });
 }
 
-/** Whether the sender is one of the Brick's team, not its holder (lib/brick-people.ts). */
+/** Whether the sender is one of the Brick's team, not its holder (lib/brick-members.ts). */
 async function isTeammate(botId: string, personKey: string): Promise<boolean> {
   return personKey.startsWith('person:') && !!(await activeMember(botId, personKey.slice('person:'.length)));
 }

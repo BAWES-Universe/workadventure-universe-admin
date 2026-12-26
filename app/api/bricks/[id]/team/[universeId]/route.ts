@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { peopleView, removeTeam } from '@/lib/brick-people';
+import { peopleView, removeTeam } from '@/lib/brick-members';
 import { peopleRoute } from '@/lib/brick-people-api';
 import { corsHeaders } from '@/lib/cors';
 

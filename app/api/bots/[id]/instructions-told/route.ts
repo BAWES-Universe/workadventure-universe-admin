@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
-import { instructionsTold } from '@/lib/brick-people';
+import { instructionsTold } from '@/lib/brick-members';
 
 export const runtime = 'nodejs';
 

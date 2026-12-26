@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { whereIsBrick } from '@/lib/brick-visit';
 import { standingMeeting } from '@/lib/brick-met';
-import { universesOf } from '@/lib/brick-people';
+import { universesOf } from '@/lib/brick-members';
 import { checkKeyForOthers } from '@/lib/ai-key-pay';
 import { lendModels } from '@/lib/ai-key-model-list';
 

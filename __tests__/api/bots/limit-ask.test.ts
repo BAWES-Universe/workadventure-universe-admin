@@ -6,12 +6,12 @@ import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/bots/[id]/limit-ask/route';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
-import { activeMember } from '@/lib/brick-people';
+import { activeMember } from '@/lib/brick-members';
 import { askForMore } from '@/lib/meter-requests';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
-jest.mock('@/lib/brick-people', () => ({ activeMember: jest.fn() }));
+jest.mock('@/lib/brick-members', () => ({ activeMember: jest.fn() }));
 jest.mock('@/lib/meter-requests', () => ({ askForMore: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
