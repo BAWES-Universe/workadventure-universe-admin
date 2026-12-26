@@ -2083,6 +2083,17 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(ended).toMatchObject({ brought: expect.arrayContaining(['old.mp3', 'new.mp3']), missed: [] });
     });
 
+    it('a file given again after it had arrived is still reported as arrived when the job ends before the new copy', async () => {
+      const sara = await owner('givenagain');
+      const file = await fileOf(sara, { name: 'old.mp3' });
+      const jobId = (await post(sara, { files: [{ ref: file.number }] })).job.id as string;
+      await prisma.computerJobInput.updateMany({ where: { jobId }, data: { state: 'removed', copiedAt: new Date() } });
+      expect(await tell(sara, jobId, [{ ref: file.number }])).toMatchObject({ ok: true });
+      expect(await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } })).toMatchObject({ state: 'pending', copiedAt: null, arrivedBeforeAt: expect.any(Date) });
+      await finishJob(jobId, 'done');
+      expect((await jobsNow(sara.brickId, sara.id)).ended.find((job) => job.id === jobId)).toMatchObject({ brought: ['old.mp3'], missed: [] });
+    });
+
     /** The server stopped after the file was marked as taken back and before the computer answered the removal. */
     async function stoppedMidRemoval(name: string) {
       const { jobId, old } = await carriedOn(name);

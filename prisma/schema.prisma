@@ -4681,6 +4681,8 @@ model ComputerJobInput {
   failWhy    String?   @map("fail_why") @db.VarChar(20)
   createdAt  DateTime  @default(now()) @map("created_at")
   copiedAt   DateTime? @map("copied_at")
+  // It had arrived once before it was given to the job again: `copiedAt` is about the copy asked for now, and the job's record still says the file got there
+  arrivedBeforeAt DateTime? @map("arrived_before_at")
   // Given to the job after it was made (with what the person told it): a copy of it that fails is told to the job, which goes on, where a failed copy of a file it was started with ends it
   added      Boolean   @default(false)
 
