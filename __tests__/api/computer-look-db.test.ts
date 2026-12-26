@@ -1,0 +1,511 @@
+/**
+ * A Brick looks at its own computer to answer its owner (Khalid, 23 Dec; lib/computer-look), against a real database: GET /api/bots/:id/computer-look. The pretend provider
+ * runs Orbit's real commands with `sh` against a throwaway home folder. Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database:
+ *
+ *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/computer-look-db.test.ts --runInBand
+ */
+/** @jest-environment node */
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
+jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn(), captureException: jest.fn(), addBreadcrumb: jest.fn(), withScope: jest.fn(), getClient: jest.fn(() => undefined), flush: jest.fn(async () => true) }));
+
+import { NextRequest } from 'next/server';
+import { prisma } from '@/lib/db';
+import { createBrick } from '@/lib/brick-create';
+import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
+import { finishJob, giveComputer, startJob } from '@/lib/computer';
+import { holdScreenWrites, readBesideJob, resetScreenHomeForTests, untilScreenWritten } from '@/lib/computer-screen-home';
+import { POST } from '@/app/api/bots/[id]/computer-look/route';
+import { LOOKS_A_MINUTE, resetLooksForTests } from '@/lib/computer-look';
+import { saveMeterSettings } from '@/lib/meter';
+import { resetLookMarksForTests, underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
+import { connect, createServer, type Socket } from 'node:net';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+
+const tag = randomUUID().slice(0, 8);
+const NOW = new Date();
+const minutes = (n: number) => new Date(NOW.getTime() + n * 60_000);
+const people: string[] = [];
+let made = 0;
+let home: string;
+let provider: FakeComputerProvider;
+const env = process.env.COMPUTER_PROVIDER;
+
+async function person(name: string) {
+  const unique = `${name}-${tag}-${++made}`;
+  const user = await prisma.user.create({ data: { uuid: unique, email: `${unique}@example.test`, name } });
+  people.push(user.id);
+  const brick = await createBrick({ ownerId: user.id, name: `${name}'s Brick` });
+  await giveComputer(brick.id, user.id);
+  return { id: user.id, uuid: unique, brickId: brick.id };
+}
+type Who = { id: string; uuid: string; brickId: string };
+
+async function ask(brickId: string, userId: string, query = '') {
+  const given: Record<string, unknown> = Object.fromEntries(new URLSearchParams(query));
+  if ('isGuest' in given) given.isGuest = given.isGuest === 'true';
+  if ('offset' in given) given.offset = Number(given.offset);
+  const request = new NextRequest(`http://orbit.test/api/bots/${brickId}/computer-look`, { method: 'POST', body: JSON.stringify({ userId, ...given }) });
+  const response = await POST(request, { params: Promise.resolve({ id: brickId }) });
+  return { status: response.status, body: await response.json() };
+}
+const look = async (who: Who, query = '') => (await ask(who.brickId, who.uuid, query)).body;
+
+const looks = () => provider.commands.filter((entry) => entry.command.includes('python3 -I -')).length;
+
+async function working(who: Who, title = 'Make a remix') {
+  const started = await startJob({ botId: who.brickId, personId: who.id, title, brief: 'Remix my song at 92 bpm' }, NOW);
+  if (!started.ok) throw new Error('did not start');
+  return started.job;
+}
+
+run('a Brick looks at its own computer, in a real database', () => {
+  beforeAll(async () => {
+    process.env.COMPUTER_PROVIDER = 'fake';
+    await saveMeterSettings({ memberAllowanceMicros: 1_000_000, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
+  });
+  beforeEach(() => {
+    resetScreenHomeForTests();
+    resetLooksForTests();
+    home = mkdtempSync(join(tmpdir(), 'look-db-'));
+    mkdirSync(join(home, 'Outputs'), { recursive: true });
+    mkdirSync(join(home, '.universe'), { recursive: true });
+    writeFileSync(join(home, '.universe/relay.json'), '{"key":"cjt_shouldneverbeseen"}');
+    writeFileSync(join(home, 'My Song.mp3'), Buffer.from([73, 68, 51, 0, 1, 2]));
+    writeFileSync(join(home, 'Outputs/notes.txt'), 'the tempo is 92\npassword: hunter22\n');
+    provider = new FakeComputerProvider();
+    provider.execAnswer = async (command: string) => {
+      if (command === 'universe-clean') return { stdout: 'cleaned=1\n' };
+      if (!command.includes('python3 -I -') && !command.startsWith('HOME_DIR=')) return {};
+      return { stdout: execFileSync('sh', ['-c', command], { env: { ...process.env, HOME: home }, encoding: 'utf8' }) };
+    };
+    setComputerProviderForTests(provider);
+  });
+  afterEach(() => rmSync(home, { recursive: true, force: true }));
+  afterAll(async () => {
+    await prisma.computerGiveBackDecision.deleteMany({ where: { personId: { in: people } } });
+    await prisma.computerRefundObligation.deleteMany({ where: { personId: { in: people } } });
+    await prisma.computerJobFile.deleteMany({ where: { ownerId: { in: people } } });
+    await prisma.computerStartMark.deleteMany({});
+    await prisma.computerJob.deleteMany({ where: { personId: { in: people } } });
+    await prisma.meterEvent.deleteMany({});
+    await prisma.meterReservation.deleteMany({});
+    await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
+    setComputerProviderForTests(null);
+    process.env.COMPUTER_PROVIDER = env;
+    await prisma.user.deleteMany({ where: { id: { in: people } } });
+    await prisma.$disconnect();
+  });
+
+  it('while a job has it awake: the files as they are now, what is installed, and what a file says, with a password line and every hidden file left out', async () => {
+    const khalid = await person('live');
+    await working(khalid);
+    const overview = await look(khalid);
+    expect(overview).toMatchObject({ mine: true, now: true, notNow: null, computer: { has: true, state: 'working' } });
+    expect(overview.files.source).toBe('now');
+    expect(overview.files.items.map((item: { path: string }) => item.path).sort()).toEqual(['My Song.mp3', 'Outputs/notes.txt']);
+    expect(overview.inventory).toMatchObject({ homeFiles: 2 });
+    expect(overview.jobs).toMatchObject([{ title: 'Make a remix', status: 'running' }]);
+
+    const file = await look(khalid, `&view=read&path=${encodeURIComponent('Outputs/notes.txt')}`);
+    expect(file.file.text).toBe('the tempo is 92\n[a line with a password or key is not shown]\n');
+    const hidden = await look(khalid, `&view=read&path=${encodeURIComponent('.universe/relay.json')}`);
+    expect(hidden.file).toEqual({ path: '.universe/relay.json', missing: true });
+    expect(JSON.stringify([overview, file, hidden])).not.toContain('cjt_');
+
+    const found = await look(khalid, '&view=search&query=tempo');
+    expect(found.matches).toEqual([{ path: 'Outputs/notes.txt', line: 1, text: 'the tempo is 92' }]);
+    const jobs = await look(khalid, '&view=jobs&query=remix');
+    expect(jobs.jobs[0].details.asked).toBe('Remix my song at 92 bpm');
+  });
+
+  it('asleep after the job: answered from what was kept when it ended, and nothing is sent to the computer', async () => {
+    const khalid = await person('asleep');
+    const job = await working(khalid);
+    await finishJob(job.id, 'done', minutes(1));
+    const sent = provider.commands.length;
+    const files = await look(khalid, '&view=files&query=mp3');
+    expect(files).toMatchObject({ now: false, notNow: 'asleep', files: { source: 'last_job', count: 1 } });
+    expect(files.files.items[0].path).toBe('My Song.mp3');
+    const overview = await look(khalid);
+    expect(overview.inventory).toMatchObject({ homeFiles: 2 });
+    const file = await look(khalid, `&view=read&path=${encodeURIComponent('My Song.mp3')}`);
+    expect(file.file).toMatchObject({ path: 'My Song.mp3', bytes: 6 });
+    expect(file.file.text).toBeUndefined();
+    expect(provider.commands.length).toBe(sent);
+  });
+
+  it('says how long a file plays only while it is the file that was measured', async () => {
+    const khalid = await person('lengths');
+    const wav = (rate: number) => {
+      const data = Buffer.alloc(32000);
+      const head = Buffer.alloc(44);
+      head.write('RIFF', 0); head.writeUInt32LE(36 + data.length, 4); head.write('WAVEfmt ', 8); head.writeUInt32LE(16, 16);
+      head.writeUInt16LE(1, 20); head.writeUInt16LE(1, 22); head.writeUInt32LE(rate, 24); head.writeUInt32LE(rate * 2, 28);
+      head.writeUInt16LE(2, 32); head.writeUInt16LE(16, 34); head.write('data', 36); head.writeUInt32LE(data.length, 40);
+      return Buffer.concat([head, data]);
+    };
+    const path = join(home, 'Outputs/beat.wav');
+    writeFileSync(path, wav(8000));
+    utimesSync(path, 1_700_000_000, 1_700_000_000);
+    await finishJob((await working(khalid)).id, 'done', minutes(1));
+    await untilScreenWritten(khalid.brickId);
+    await working(khalid, 'Change the beat');
+    const beat = async () => (await look(khalid, '&view=files&query=beat')).files.items[0];
+    expect(await beat()).toMatchObject({ seconds: 2 });
+    // The same name and size, another sound
+    writeFileSync(path, wav(16000));
+    utimesSync(path, 1_700_000_100, 1_700_000_100);
+    expect((await beat()).seconds).toBeUndefined();
+  });
+
+  it('a rest or a take-over on another server waits for a look that is sending', async () => {
+    const khalid = await person('elsewhere');
+    await working(khalid);
+    const answer = provider.execAnswer!;
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    let sending = false;
+    provider.execAnswer = async (command: string) => {
+      if (command.includes('python3 -I -')) { sending = true; await gate; }
+      return answer(command);
+    };
+    const looking = look(khalid);
+    while (!sending) await new Promise((resolve) => setTimeout(resolve, 20));
+    let waited = false;
+    const wait = untilLookedElsewhere(khalid.brickId).then(() => { waited = true; });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(waited).toBe(false);
+    open();
+    await looking;
+    await wait;
+    expect(waited).toBe(true);
+  });
+
+  it('nothing is sent while a fence runs on any server, also one that marks nothing on the row', async () => {
+    const khalid = await person('fenced');
+    await working(khalid);
+    const before = looks();
+    const during = await withLooksHeldOff(khalid.brickId, () => look(khalid));
+    expect(during).toMatchObject({ now: false, notNow: 'changing_hands' });
+    expect(looks()).toBe(before);
+    expect(await look(khalid)).toMatchObject({ now: true });
+  });
+
+  const marks = async () => Number((await prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n);
+
+  /** Marks are let go of behind the answer: wait for the database to show it. */
+  const settled = async (count: number) => {
+    for (let tries = 0; (await marks()) !== count && tries < 300; tries++) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await marks()).toBe(count);
+  };
+
+  it('any number of fences and looks run at once, none waits for another, and nothing stays held', async () => {
+    const before = await marks();
+    let inside = 0;
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const stay = async () => { inside++; await gate; return 'done'; };
+    const all = [
+      ...Array.from({ length: 12 }, (_, n) => withLooksHeldOff(`many-${n % 3}`, stay)),
+      ...Array.from({ length: 12 }, (_, n) => underLookLock(`other-${n % 3}`, stay)),
+    ];
+    while (inside < 24) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await marks()).toBeGreaterThan(before);
+    open();
+    expect(await Promise.all(all)).toEqual(Array(24).fill('done'));
+    await settled(before);
+  });
+
+  it('two looks at once never read each other as a fence', async () => {
+    const answers = await Promise.all(Array.from({ length: 20 }, () => underLookLock('same-brick', async () => 'sent')));
+    expect(answers).toEqual(Array(20).fill('sent'));
+  });
+
+  it('a fence that fails still says why, and runs once', async () => {
+    let times = 0;
+    const before = await marks();
+    await expect(withLooksHeldOff('no-such-brick', async () => { times++; throw new Error('fence broke'); })).rejects.toThrow('fence broke');
+    expect(times).toBe(1);
+    await settled(before);
+  });
+
+  it('a lost connection takes its live marks again, and leaves none behind', async () => {
+    const before = await marks();
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    let inside = false;
+    const running = withLooksHeldOff('lost-brick', async () => { inside = true; await gate; return 'done'; });
+    while (!inside) await new Promise((resolve) => setTimeout(resolve, 20));
+    await prisma.$queryRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    // Still fenced, on a new connection
+    expect(await underLookLock('lost-brick', async () => 'sent')).toBe('fenced');
+    open();
+    expect(await running).toBe('done');
+    await settled(before);
+    expect(await underLookLock('lost-brick', async () => 'sent')).toBe('sent');
+  });
+
+  it('a connection that stops answering delays nothing for ever, and leaves no mark behind', async () => {
+    const before = await marks();
+    const way = await quietable();
+    try {
+      expect(await underLookLock('quiet-brick', async () => 'sent')).toBe('sent');
+      await settled(before);
+
+      // A mark is held when the database goes quiet: letting go of it does not delay the answer
+      let began = 0;
+      expect(await underLookLock('quiet-brick', async () => { way.quiet(true); began = Date.now(); return 'sent'; })).toBe('sent');
+      expect(Date.now() - began).toBeLessThan(1_000);
+
+      // A fence still starts, and a look says it cannot be marked, in bounded time
+      began = Date.now();
+      expect(await withLooksHeldOff('quiet-brick', async () => 'fenced anyway')).toBe('fenced anyway');
+      await expect(underLookLock('quiet-brick', async () => 'sent')).rejects.toThrow();
+      expect(Date.now() - began).toBeLessThan(25_000);
+
+      way.quiet(false);
+      await settled(before);
+      expect(await underLookLock('quiet-brick', async () => 'sent')).toBe('sent');
+    } finally {
+      way.close();
+    }
+  }, 60_000);
+
+  it('nothing is read while a person has the computer', async () => {
+    const khalid = await person('held-by-them');
+    await working(khalid);
+    await prisma.brickComputer.update({ where: { botId: khalid.brickId }, data: { controlState: 'human_ready' } });
+    const before = looks();
+    for (const query of ['', '&view=files', '&view=read&path=Outputs%2Fnotes.txt', '&view=search&query=tempo']) {
+      expect(await look(khalid, query)).toMatchObject({ now: false, notNow: 'person_has_it' });
+    }
+    expect(looks()).toBe(before);
+  });
+
+  it.each([
+    ['is still with them', { controlState: 'human_ready' }, 'person_has_it'],
+    ['went to them and came back', { controlState: 'agent' }, 'changing_hands'],
+  ])('what a command saw is dropped when control moved while it ran and %s', async (name, data, notNow) => {
+    const khalid = await person(`moved-${notNow}`);
+    await working(khalid);
+    const answer = provider.execAnswer!;
+    provider.execAnswer = async (command: string) => {
+      const result = await answer(command);
+      if (command.includes('python3 -I -')) await prisma.brickComputer.update({ where: { botId: khalid.brickId }, data: { ...data, controlEpoch: { increment: 2 } } });
+      return result;
+    };
+    const seen = await look(khalid, '&view=read&path=Outputs%2Fnotes.txt');
+    expect(seen).toMatchObject({ now: false, notNow });
+    expect(JSON.stringify(seen)).not.toContain('tempo is');
+  });
+
+  /** A way to the database that can go quiet: what is on a quiet socket is passed nowhere, and nothing is closed. */
+  async function quietable() {
+    const real = new URL(process.env.DATABASE_URL!);
+    const sockets: { near: Socket; far: Socket; quiet: boolean; waiting: (() => void)[] }[] = [];
+    let all = false;
+    const proxy = createServer((near) => {
+      const far = connect(Number(real.port || 5432), real.hostname);
+      const one = { near, far, quiet: false, waiting: [] as (() => void)[] };
+      sockets.push(one);
+      for (const [from, to] of [[near, far], [far, near]]) {
+        from.on('data', (chunk) => { if (!all && !one.quiet) to.write(chunk); });
+        from.on('error', () => undefined);
+      }
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const through = new URL(process.env.DATABASE_URL!);
+    through.hostname = '127.0.0.1';
+    through.port = String((proxy.address() as { port: number }).port);
+    const direct = process.env.DATABASE_URL;
+    resetLookMarksForTests();
+    process.env.DATABASE_URL = through.toString();
+    return {
+      /** The connections made so far go quiet; new ones work. */
+      quietOnes: () => sockets.forEach((one) => { one.quiet = true; }),
+      quiet: (on: boolean) => { all = on; },
+      close: () => {
+        process.env.DATABASE_URL = direct;
+        resetLookMarksForTests();
+        sockets.forEach((one) => { one.near.destroy(); one.far.destroy(); });
+        proxy.close();
+      },
+    };
+  }
+
+  it('a connection that had died quietly does not leave a fence unmarked', async () => {
+    const before = await marks();
+    const way = await quietable();
+    try {
+      await underLookLock('dead-brick', async () => 'sent');
+      await settled(before);
+      way.quietOnes();
+      expect(await withLooksHeldOff('dead-brick', async () => underLookLock('dead-brick', async () => 'sent'))).toBe('fenced');
+    } finally {
+      way.close();
+    }
+  }, 60_000);
+
+  it('a wait for looks gives up soon when the database will not say', async () => {
+    const down = jest.spyOn(prisma, '$queryRaw').mockRejectedValue(new Error('the database is down'));
+    const from = Date.now();
+    try {
+      await untilLookedElsewhere('unknown-brick');
+    } finally {
+      down.mockRestore();
+    }
+    // It kept asking for a while (not knowing is not "no look"), but not for the whole of a look's time
+    expect(Date.now() - from).toBeGreaterThanOrEqual(5_000);
+    expect(Date.now() - from).toBeLessThan(12_000);
+  }, 30_000);
+
+  it('a look whose connection is lost is still waited for', async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    let inside = false;
+    const looking = underLookLock('dropped-brick', async () => { inside = true; await gate; return 'sent'; });
+    while (!inside) await new Promise((resolve) => setTimeout(resolve, 20));
+    await prisma.$queryRaw`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+    let waited = false;
+    const wait = untilLookedElsewhere('dropped-brick').then(() => { waited = true; });
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(waited).toBe(false);
+    open();
+    await looking;
+    await wait;
+  }, 30_000);
+
+  it('a computer the provider says is asleep is not sent a command (a command would wake it)', async () => {
+    const khalid = await person('dozed');
+    await working(khalid);
+    jest.spyOn(provider, 'awake').mockResolvedValue(false);
+    const before = looks();
+    expect(await look(khalid)).toMatchObject({ now: false, notNow: 'asleep' });
+    expect(looks()).toBe(before);
+  });
+
+  it.each(['fencing', 'returning'])('nothing is read while control is %s', async (controlState) => {
+    const khalid = await person(`c-${controlState}`);
+    await working(khalid);
+    await prisma.brickComputer.update({ where: { botId: khalid.brickId }, data: { controlState } });
+    const before = looks();
+    expect(await look(khalid)).toMatchObject({ now: false, notNow: 'changing_hands' });
+    expect(looks()).toBe(before);
+  });
+
+  it('the take-over fence starts no read, and waits for one that is running', async () => {
+    const khalid = await person('fence');
+    await working(khalid);
+    const release = holdScreenWrites(khalid.brickId);
+    const before = looks();
+    expect(await look(khalid)).toMatchObject({ now: false, notNow: 'changing_hands' });
+    expect(looks()).toBe(before);
+    release();
+
+    let finish: (value: string) => void = () => undefined;
+    const reading = readBesideJob(khalid.brickId, () => new Promise<string>((resolve) => { finish = resolve; }));
+    let waited = false;
+    const fence = untilScreenWritten(khalid.brickId).then(() => { waited = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(waited).toBe(false);
+    finish('done');
+    await Promise.all([reading, fence]);
+    expect(waited).toBe(true);
+  });
+
+  it('a job that ends while the provider is being asked leaves the computer alone: no command after it', async () => {
+    const khalid = await person('gone');
+    const job = await working(khalid);
+    let after = -1;
+    jest.spyOn(provider, 'awake').mockImplementationOnce(async () => {
+      await finishJob(job.id, 'done', minutes(1));
+      after = looks();
+      return true;
+    });
+    const said = await look(khalid, '&view=files');
+    expect(said).toMatchObject({ now: false, notNow: 'asleep' });
+    expect(after).toBeGreaterThanOrEqual(0);
+    expect(looks()).toBe(after);
+  });
+
+  it('one look at a time, and past the limit the record answers with nothing sent', async () => {
+    const khalid = await person('often');
+    await working(khalid);
+    const results = await Promise.all(Array.from({ length: LOOKS_A_MINUTE }, () => look(khalid, '&view=files')));
+    expect(results.every((one) => one.now === true)).toBe(true);
+    const before = looks();
+    expect(await look(khalid, '&view=files')).toMatchObject({ now: false, notNow: 'too_many' });
+    expect(looks()).toBe(before);
+  });
+
+  it('the computer is not put to rest under a look that is running', async () => {
+    const khalid = await person('rest');
+    const job = await working(khalid);
+    const rest = jest.spyOn(provider, 'rest');
+    let finish: (value: string) => void = () => undefined;
+    const reading = readBesideJob(khalid.brickId, () => new Promise<string>((resolve) => { finish = resolve; }));
+    const ending = finishJob(job.id, 'done', minutes(1));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(rest).not.toHaveBeenCalled();
+    finish('done');
+    await Promise.all([reading, ending]);
+    expect(rest).toHaveBeenCalledTimes(1);
+  });
+
+  it('a job ends without waiting for the inventory; the computer rests only after it, and it is kept', async () => {
+    const khalid = await person('later');
+    const job = await working(khalid);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let asked = false;
+    const answer = provider.execAnswer;
+    provider.execAnswer = async (command: string) => {
+      // The inventory is the one look made while a job ends
+      if (command.includes('python3 -I -')) {
+        asked = true;
+        await held;
+      }
+      return answer(command);
+    };
+    const rest = jest.spyOn(provider, 'rest');
+    const ending = finishJob(job.id, 'done', minutes(1));
+    for (let i = 0; i < 100 && !asked; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(asked).toBe(true);
+    expect(rest).not.toHaveBeenCalled();
+    release();
+    await ending;
+    expect(rest).toHaveBeenCalledTimes(1);
+    const row = await prisma.brickComputer.findUniqueOrThrow({ where: { botId: khalid.brickId } });
+    expect(row.filesList).toMatchObject({ inventory: { homeFiles: 2 } });
+  });
+
+  it('only the owner: another person and a guest get nothing, and nothing is sent', async () => {
+    const khalid = await person('owner');
+    const other = await person('other');
+    await working(khalid);
+    const before = looks();
+    expect((await ask(khalid.brickId, other.uuid)).body).toEqual({ mine: false });
+    expect((await ask(khalid.brickId, khalid.uuid.replace('owner', 'nobody'), '&isGuest=true')).body).toEqual({ mine: false });
+    expect(looks()).toBe(before);
+  });
+
+  it('refuses a view it does not know', async () => {
+    const khalid = await person('bad');
+    expect((await ask(khalid.brickId, khalid.uuid, '&view=run')).status).toBe(400);
+  });
+
+  it('a Brick with no computer yet says so', async () => {
+    const user = await person('none');
+    await prisma.brickComputer.deleteMany({ where: { botId: user.brickId } });
+    expect(await look(user)).toMatchObject({ mine: true, computer: { has: false }, now: false });
+  });
+});

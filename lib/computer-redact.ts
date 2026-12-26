@@ -105,3 +105,156 @@ export function cleanStepLabel(label: string | null | undefined): string | null 
   const letters = Array.from(shown);
   return letters.length > STEP_LABEL_MAX ? `${letters.slice(0, STEP_LABEL_MAX - 1).join('').trimEnd()}…` : shown;
 }
+
+/** A secret's name, one definition for every rule here (lib/computer-look-script says the same). Every repeat has a limit, so a very long line stays quick. */
+const NAMES_SOURCE = String.raw`(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key)s?|token|authorization|x-auth-token)\d{0,4}(?![a-z0-9])[A-Za-z0-9_-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))`;
+
+/** A password or key written as a setting in a file (`password: x`, `API_KEY = "x"`, `"token": "x"`, `PIN: 4821`), which the shapes above do not catch outside a command. */
+const NAMED_SECRET = new RegExp(NAMES_SOURCE + String.raw`["']?\s*(?::|=>|=)\s*["']?[^\s"']`, 'i');
+/** Keys of services the label shapes above do not name. */
+const MORE_KEYS = /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|\bwhsec_[A-Za-z0-9]{8,}|\bglpat-[A-Za-z0-9_-]{8,}|\bAIza[A-Za-z0-9_-]{20,}|\bnpm_[A-Za-z0-9]{20,}/;
+const PRIVATE_KEY_BLOCK = /-----BEGIN[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]*?(?:-----END[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|$)/g;
+
+/** A secret written over several lines: after a line that names one, what its value leaves open is hidden to its end. */
+const ASSIGNED = new RegExp(NAMES_SOURCE + String.raw`["']?\]?\s*(?::=|=>|=(?!=))`, 'gi');
+const MAPPED_AT = new RegExp(NAMES_SOURCE + String.raw`["']?\s*:(?!=)`, 'gi');
+const FLAG_AT = /(?<![a-z0-9_])--?(?:password|passwd|token|secret|api-key|apikey|auth)\b(?:\s*=|\s)/gi;
+const CODE_LINE = /^\s*(?:if|elif|while|for|with|else|def|class|return|except|match|case)\b/;
+/** A value that starts on a later line: nothing, or only what opens one (asked of a value with no space around it). */
+const NO_VALUE = /^(?:[|>][0-9+-]{0,4}|"""|'''|["'`([{]|\\)?\s*(?:(?:#|\/\/).*)?$/;
+/** A setting written at the start of its line can run on to deeper lines. */
+const SETTING = new RegExp(String.raw`^\s*(?:-\s+)?["']?[A-Za-z0-9_.-]{0,200}` + NAMES_SOURCE + String.raw`["']?\s*[:=]`, 'i');
+const STRING_PREFIX = /(?<![A-Za-z0-9_])(?:[rbfu]|rb|br|fr|rf)$/i;
+/** What may follow a quote that only ends the text a name stands in, as in input("Password: "). */
+const CLEAN_END = /^(?:$|[\s)\],;}+.%:|&<>\\])/;
+
+/** What is still open of a secret's value, and which later lines belong to it. */
+interface Held {
+  indent: number;
+  quote: string | null;
+  depth: number;
+  next: boolean;
+  deeper: boolean;
+  items: boolean;
+}
+
+/** Reads on through a value: the quote still open, how many brackets are and where it stopped. It ends at a comma or a closing bracket that is not its own. With `until`, only the quotes are followed, up to there. */
+function leftOpen(text: string, quote: string | null, depth: number, at = 0, until?: number): { quote: string | null; depth: number; at: number } {
+  const end = until ?? text.length;
+  while (at < end) {
+    const mark = text[at];
+    if (quote) {
+      if (mark === '\\') at += 2;
+      else if (text.startsWith(quote, at)) {
+        at += quote.length;
+        quote = null;
+      } else at += 1;
+      continue;
+    }
+    // A quote inside a word is an apostrophe, unless the word is a string's prefix
+    if (`"'\``.includes(mark) && (at === 0 || !/[A-Za-z0-9]/.test(text[at - 1]) || STRING_PREFIX.test(text.slice(Math.max(0, at - 3), at)))) {
+      quote = text.startsWith(mark.repeat(3), at) ? mark.repeat(3) : mark;
+      at += quote.length;
+      continue;
+    }
+    if (until === undefined) {
+      if ((mark === '#' || text.startsWith('//', at)) && (at === 0 || /\s/.test(text[at - 1]))) break;
+      if ('([{'.includes(mark)) depth += 1;
+      else if (')]}'.includes(mark)) {
+        if (!depth) break;
+        depth -= 1;
+      } else if (mark === ',' && !depth) break;
+    }
+    at += 1;
+  }
+  return { quote, depth, at };
+}
+
+const indentOf = (line: string): number => line.length - line.trimStart().length;
+
+/** What one more line does to a secret being held: whether it is part of the secret, and what is held after it. */
+function carriedOn(held: Held, line: string): { part: boolean; held: Held | null } {
+  const slash = line.trimEnd().endsWith('\\');
+  if (held.quote || held.depth) {
+    const { quote, depth } = leftOpen(line, held.quote, held.depth);
+    return { part: true, held: { ...held, quote, depth, next: slash } };
+  }
+  if (!line.trim()) return { part: false, held };
+  const indent = indentOf(line);
+  const item = line.trimStart().startsWith('-') && indent === held.indent;
+  if (held.next || (held.deeper && indent > held.indent) || (held.items && item)) {
+    const { quote, depth } = leftOpen(line.trim(), null, 0);
+    return { part: true, held: { ...held, quote, depth, next: slash, items: held.items || (held.next && item) } };
+  }
+  return { part: false, held: null };
+}
+
+/** Where each secret's name on a line, with its separator, ends. */
+function namedEnds(line: string): number[] {
+  const ends = [ASSIGNED, FLAG_AT].flatMap((shape) => [...line.matchAll(shape)].map((found) => found.index + found[0].length));
+  if (!CODE_LINE.test(line)) {
+    const equals = line.indexOf('=');
+    ends.push(...[...line.matchAll(MAPPED_AT)].filter((found) => equals < 0 || found.index < equals).map((found) => found.index + found[0].length));
+  }
+  return ends.sort((a, b) => a - b);
+}
+
+/** A line that names a secret: whether it already holds part of a value that runs on, and what is left to hide after it. Every name on the line counts. */
+function opened(line: string): { part: boolean; held: Held | null } {
+  const ends = namedEnds(line);
+  if (ends.length === 0) return { part: false, held: null };
+  const last = ends[ends.length - 1];
+  let open: { quote: string | null; depth: number } = { quote: null, depth: 0 };
+  let begun = last;
+  let around: string | null = null;
+  let followed = 0;
+  let readTo = 0;
+  for (const end of ends) {
+    if (end < readTo) continue;
+    ({ quote: around, at: followed } = leftOpen(line, around, 0, followed, end));
+    let value = leftOpen(line, around, 0, end);
+    // A quote that does not end cleanly may as well open the value: read it both ways
+    const closer: number = around ? line.indexOf(around, end) : -1;
+    if (!(value.quote || value.depth) && around && closer >= 0 && !CLEAN_END.test(line.slice(closer + around.length, closer + around.length + 1))) value = leftOpen(line, null, 0, end);
+    open = { quote: value.quote, depth: value.depth };
+    readTo = value.at;
+    if (value.quote || value.depth) {
+      begun = end;
+      break;
+    }
+  }
+  const empty = NO_VALUE.test(line.slice(last).trim());
+  const slash = line.trimEnd().endsWith('\\');
+  const part = Boolean(open.quote || open.depth || slash) && !NO_VALUE.test(line.slice(begun).trim());
+  return { part, held: { indent: indentOf(line), ...open, next: slash || (empty && !open.quote && !open.depth), deeper: empty || SETTING.test(line), items: false } };
+}
+
+/** What stands in place of a line that is not shown. */
+export const HIDDEN_LINE = '[a line with a password or key is not shown]';
+
+/**
+ * Text read from a file on a Brick's computer, with every line that carries a password or a key left out. Unlike a step's label, one such line never hides the rest:
+ * this is the owner's own file, and code full of plain assignments (`total=5`) stays readable. A secret written over several lines is left out to its end.
+ */
+export function redactFileText(text: string): string {
+  let held: Held | null = null;
+  return text
+    .replace(PRIVATE_KEY_BLOCK, HIDDEN_LINE)
+    .split('\n')
+    .map((line) => {
+      // A line may end the Windows way: it is judged without that
+      const ending = line.endsWith('\r') ? '\r' : '';
+      const bare = line.slice(0, line.length - ending.length);
+      let carried = false;
+      if (held) ({ part: carried, held } = carriedOn(held, bare));
+      if (!held?.quote && !held?.depth) {
+        const start = opened(bare);
+        if (start.held) {
+          carried ||= start.part;
+          held = held ? { ...start.held, indent: Math.min(start.held.indent, held.indent), next: start.held.next || held.next, deeper: start.held.deeper || held.deeper, items: held.items } : start.held;
+        }
+      }
+      return carried || SECRET_SHAPES.slice(1).some((shape) => shape.test(bare)) || NAMED_SECRET.test(bare) || MORE_KEYS.test(bare) || basicCredential(bare) ? HIDDEN_LINE + ending : line;
+    })
+    .join('\n');
+}
