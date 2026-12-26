@@ -405,9 +405,11 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
     answer = await guardedRequest({ ...built, timeoutMs: Math.min(whole, left), maxBytes: limits.keyAnswerKb * 1024 }, deps);
   } catch (error) {
     if (serviceDidNotAnswer(error)) {
-      // Cut short by our own deadline says nothing about the service
-      if (left < whole) return giveBack();
-      await reportKeyNoAnswer(connection.id, now);
+      // A wait our own deadline cut short says nothing about the service, and one cut to less than half gives its turn back too. A service
+      // that could not be reached says the same however long there was
+      const cutShort = left < whole && (error as GuardError).code === 'timeout';
+      if (cutShort && left < whole / 2) return giveBack();
+      if (!cutShort) await reportKeyNoAnswer(connection.id, now);
     }
     if (error instanceof RequestError || error instanceof GuardError) return 'unanswered';
     throw error;
@@ -431,9 +433,10 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
   // What the service says in so many words, apart from any amount it names
   const stated = (typeof status === 'string' && states.includes(status)) || shown === true || (typeof shown === 'string' && states.includes(shown));
   const amount = typeof shown === 'number' || typeof shown === 'string' ? amountToMinor(shown, order.currency) : null;
-  // An amount above zero that cannot be read exactly ("1e0", more decimals than the currency has) says neither how much went back nor that
-  // all of it did: on its own it marks nothing
-  if (!stated && amount === null) return (typeof shown === 'number' || typeof shown === 'string') && Number(shown) > 0 ? 'unanswered' : 'unchanged';
+  // An amount that is there and cannot be read exactly ("1e0", more decimals than the currency has) says neither how much went back nor
+  // that all of it did, whatever the state says: nothing is marked from such a record
+  if (amount === null && ((typeof shown === 'number' && shown !== 0) || (typeof shown === 'string' && /[1-9]/.test(shown) && !states.includes(shown)))) return 'unanswered';
+  if (!stated && amount === null) return 'unchanged';
   const { partial, back } = givenBack(order, shown, status);
   // Only the latest look writes a part, so an older one that answers late never replaces what a newer one read. All of it back is final
   const moved = await prisma.appPageOrder.updateMany({
@@ -465,9 +468,10 @@ export async function checkRefunds(ownerId: string, jobId: string, deps: GuardDe
   const test = live.length < SALES_PAGE ? await due({ mode: 'test' }, SALES_PAGE - live.length) : [];
   const until = Date.now() + limits.keyCallSeconds * 1000;
   const refunded: string[] = [];
-  for (const order of [...live, ...test]) {
+  for (const [index, order] of [...live, ...test].entries()) {
     if (Date.now() >= until) break;
-    if ((await lookForRefund(order.id, spacing, deps, until)) === 'changed') refunded.push(order.id);
+    // The first has all the time one call may take, so a service that never answers is found out and its order goes to the back of the line
+    if ((await lookForRefund(order.id, spacing, deps, index === 0 ? undefined : until)) === 'changed') refunded.push(order.id);
   }
   return { refunded };
 }

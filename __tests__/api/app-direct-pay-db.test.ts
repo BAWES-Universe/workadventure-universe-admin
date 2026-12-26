@@ -721,6 +721,54 @@ run('payments for pages, in a real database', () => {
       expect((await list(jobId)).body.test.orders[0].state).toBe('refunded');
     });
 
+    it('marks nothing from an unreadable amount, also where the state says refunded', async () => {
+      let back: unknown = '1e0';
+      gateway({ record: (order) => ({ ...paidRecord(order), refunded: back }) });
+      const { artifactId, jobId } = await shop();
+      const connection = await prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara } });
+      const raw = connection.definition as unknown as { payment: { lookup: Record<string, unknown> } };
+      // The paid record's own state is one that means money given back
+      raw.payment.lookup.refundStates = ['CAPTURED'];
+      const definition = definitionSchema.parse(raw);
+      await prisma.appConnection.update({ where: { id: connection.id }, data: { definition: definition as object, definitionHash: hashDefinition(definition) } });
+      await prisma.appPageJob.update({ where: { id: jobId }, data: { definitionHash: hashDefinition(definition) } });
+      const orderId = await paidFor(artifactId, 'wish-unread-state-1');
+      const later = () => prisma.appPageOrder.update({ where: { id: orderId }, data: { refundCheckedAt: new Date(0) } });
+      for (const value of ['1e0', '1.5000001', 1.5000001, 'KWD 1.500']) {
+        back = value;
+        await later();
+        expect(await refunds(jobId)).toEqual({ refunded: [] });
+        expect(await prisma.appPageOrder.findUniqueOrThrow({ where: { id: orderId } })).toMatchObject({ refundedAt: null });
+      }
+      back = 1.5;
+      await later();
+      expect(await refunds(jobId)).toEqual({ refunded: [orderId] });
+      expect(await prisma.appPageOrder.findUniqueOrThrow({ where: { id: orderId } })).toMatchObject({ refundPartial: true, refundedMinor: 1500 });
+    });
+
+    it('moves on from a service that never answers the sales screen, and notes that it did not', async () => {
+      gateway({ record: (order) => paidRecord(order) });
+      const { artifactId, jobId } = await shop();
+      const first = await paidFor(artifactId, 'wish-dead-1');
+      const second = await paidFor(artifactId, 'wish-dead-2');
+      const checked = async () => (await prisma.appPageOrder.findMany({ where: { id: { in: [first, second] }, refundCheckedAt: { not: null } } })).length;
+      const connection = () => prisma.appConnection.findFirstOrThrow({ where: { ownerId: sara } });
+      const before = await connection();
+      mockSend.current = () => {
+        throw new GuardError('timeout', 'No answer in time');
+      };
+      expect(await refunds(jobId)).toEqual({ refunded: [] });
+      expect(await checked()).toBe(2);
+      expect(await connection()).not.toEqual(before);
+      // Not reachable is the service's own, however little time was left
+      await prisma.appPageOrder.update({ where: { id: first }, data: { refundCheckedAt: null } });
+      mockSend.current = () => {
+        throw new GuardError('unreachable', 'The service could not be reached');
+      };
+      expect(await lookForRefund(first, 0, {}, Date.now() + 1_000)).toBe('unanswered');
+      expect(await checked()).toBe(2);
+    });
+
     it('keeps what a later look read when an earlier one answers after it', async () => {
       let back = 0;
       let release = () => {};
