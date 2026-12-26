@@ -38,14 +38,14 @@ const CREDENTIAL_WORDS = new Set(['key', 'apikey', 'accesskey', 'accesstoken', '
 /** The value of a link's query parameter that is named like a credential ("?key=", "&access_token=", "&sig="): that one is a key, not an address. */
 const afterCredentialParam = (head: string) => {
   const name = /[?&;]([A-Za-z0-9_.-]*)=$/.exec(head)?.[1];
-  if (name === undefined) return false;
-  // Split at separators and where a capital follows a small letter ("apiKey"), then every word is looked at on its own
-  return name
+  return name !== undefined && wordsOf(name).some((word) => CREDENTIAL_WORDS.has(word));
+};
+/** Split at separators and where a capital follows a small letter ("apiKey"), then every word is looked at on its own */
+const wordsOf = (name: string) =>
+  name
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
     .toLowerCase()
-    .split(/[_.-]+/)
-    .some((word) => CREDENTIAL_WORDS.has(word));
-};
+    .split(/[_.\-[\]]+/);
 const mixesCases = (value: string) => /[a-z]/.test(value) && /[A-Z]/.test(value) && /\d/.test(value);
 
 const PATTERNS: Pattern[] = [
@@ -107,3 +107,137 @@ export function findInText(text: string | null | undefined, where: string): Find
 
 /** Whether anything found must be taken out before sharing. */
 export const blocksSharing = (findings: Finding[]): boolean => findings.some((finding) => finding.kind === 'secret');
+
+/** A link is held to more names than words are: any value of one of these is a way in. */
+const LINK_CREDENTIAL_WORDS: ReadonlySet<string> = new Set([...CREDENTIAL_WORDS, 'pass', 'passcode', 'passphrase', 'jwt', 'bearer', 'session', 'sessionid', 'sid', 'otp', 'creds', 'code', 'hapikey']);
+/** "authkey", "apitoken", "clientsecret", "PHPSESSID": a parameter's word that ends like one of these is one too. */
+const ENDS_LIKE_A_CREDENTIAL = /(?:key|keys|token|tokens|secret|secrets|password|sessid)$/;
+const namesLinkCredential = (name: string) => wordsOf(name).some((word) => LINK_CREDENTIAL_WORDS.has(word) || ENDS_LIKE_A_CREDENTIAL.test(word));
+
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const LONG_HEX = /[0-9a-f]{32,}/i;
+/** Sites that hold code, where a whole commit hash after one of these words names a version of a page, not a key. */
+const CODE_HOSTS = new Set(['github.com', 'gitlab.com', 'bitbucket.org', 'codeberg.org', 'huggingface.co']);
+const BEFORE_A_VERSION = new Set(['blob', 'tree', 'commit', 'commits', 'blame', 'raw']);
+const COMMIT_HASH = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+/** GitHub's own mark for a file in a change ("#diff-<hash>L10"). */
+const GITHUB_DIFF = /^#diff-[0-9a-f]{64}(?:[LR]\d+(?:-[LR]\d+)?)?$/i;
+const digitsIn = (value: string) => value.replace(/\D/g, '').length;
+
+const kindOf = (char: string) => (/[a-z]/.test(char) ? 'small' : /[A-Z]/.test(char) ? 'capital' : /\d/.test(char) ? 'digit' : null);
+
+/**
+ * How often a run changes between small letters, capitals and digits. A key changes all the time; a name seldom does. A
+ * capital starting a word ("Soup") and a change across "-" or "_" are how names are written, so they are not counted.
+ */
+function kindChanges(run: string): number {
+  let changes = 0;
+  for (let index = 1; index < run.length; index += 1) {
+    const before = kindOf(run[index - 1]);
+    const after = kindOf(run[index]);
+    if (before && after && before !== after && !(before === 'capital' && after === 'small')) changes += 1;
+  }
+  return changes;
+}
+
+/** Letters and digits with nothing between them that are a key by themselves: a shorter hex one, small letters and digits, or capitals and digits. */
+const unbrokenKey = (run: string) =>
+  (/^[0-9a-f]{20,31}$/i.test(run) && /[a-f]/i.test(run) && /\d/.test(run)) ||
+  (/^[a-z0-9]{20,}$/.test(run) && /[a-z]/.test(run) && digitsIn(run) >= 4) ||
+  (/^[A-Z0-9]{20,}$/.test(run) && /[A-Z]/.test(run) && digitsIn(run) >= 2);
+
+/** The 12 hex characters an article's address ends in after its words or a year ("...-your-own-server-1a2b3c4d5e6f"). */
+const ARTICLE_ID = /(?<=(?:^|-)(?:[A-Za-z]+|(?:19|20)\d{2}))-[0-9a-f]{12}$/;
+/** Words joined with "-" with a real word among them ("getting-started-2026"): a page's name. */
+const namesAPage = (part: string) => part.includes('-') && part.split(/[-_]/).some((piece) => /^\p{L}[\p{L}\p{M}]{3,}$/u.test(piece));
+
+/** Whether one part of a link, between its separators, looks like a key and not like the name of a page. */
+function looksLikeKey(part: string, before: string | undefined): boolean {
+  // "/token/abc12345": what follows such a word is one, however short
+  if (before && LINK_CREDENTIAL_WORDS.has(before.toLowerCase().replace(/[-_]/g, '')) && part.length >= 8 && /\d/.test(part) && !namesAPage(part)) return true;
+  if (UUID.test(part) || LONG_HEX.test(part)) return true;
+  const words = part.replace(ARTICLE_ID, '');
+  if (words.match(/[A-Za-z0-9]+/g)?.some(unbrokenKey)) return true;
+  return !!words.match(/[A-Za-z0-9_-]{20,}/g)?.some((run) => kindChanges(run) >= 5);
+}
+
+const partsOf = (text: string) => decoded(text).split(/[/?&#=;:,]+/).filter(Boolean);
+
+/** Addresses that are themselves the key: whoever has one can use it. */
+function isHookAddress(host: string, path: string): boolean {
+  if (['hooks.slack.com', 'hooks.zapier.com', 'maker.ifttt.com'].includes(host)) return true;
+  if (host === 'api.telegram.org') return /\/bot/i.test(path);
+  return /(?:^|\.)discord(?:app)?\.com$/.test(host) && /\/api(?:\/v\d+)?\/webhooks\//i.test(path);
+}
+
+/** Addresses that stand for someone's own machine or hook for a while: never a page that shows how, and often the way in. */
+const TEMPORARY_HOSTS = ['.m.pipedream.net', '.trycloudflare.com', '.ngrok.io', '.ngrok.app', '.ngrok.dev', '.ngrok-free.app', '.ngrok-free.dev'];
+
+/** A YouTube playlist's id looks like a key and is not one. */
+const YOUTUBE_PLAYLIST = /([?&])list=(?:PL|UU|FL|RD|OLAK5uy_)[A-Za-z0-9_-]+(?=&|$)/;
+
+/** A link as a browser reads it: what is written as %2D is the same character. A broken escape is left as it is. */
+const decoded = (text: string) =>
+  text.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+
+const hostOf = (url: URL) => url.hostname.replace(/\.+$/, '');
+
+/** Where a link leads, as host and path: how an example is told apart from an app's own address. Null for what is no link. */
+export function addressOf(link: string): string | null {
+  try {
+    const url = new URL(link);
+    return `${hostOf(url)}${url.port ? `:${url.port}` : ''}${decoded(url.pathname).replace(/\/+$/, '')}`.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/** The same place, or one inside the other: "/s/abc" gives away as much as "/s/abc/mcp". A bare host is not "inside". */
+export function sameWayIn(one: string, other: string): boolean {
+  const inside = (path: string, start: string) => start.includes('/') && path.startsWith(`${start}/`);
+  return one === other || inside(one, other) || inside(other, one);
+}
+
+/**
+ * The example link a maker adds for an app people must run themselves. It goes out with the template, so it is held to more
+ * than words are: https only, no sign-in in it, and nothing in it that looks like a key (in its host, its path, its query
+ * or what follows a #). Says what is wrong with it in words, or null when it may be shared.
+ */
+export function exampleRefusal(link: string): string | null {
+  const key = 'a link with a key in it';
+  let url: URL;
+  try {
+    url = new URL(link);
+  } catch {
+    return 'a link that does not start with https://';
+  }
+  if (url.protocol !== 'https:') return 'a link that does not start with https://';
+  if (url.username || url.password) return 'a link with a sign-in in it';
+  // As it is written and as a browser would read it
+  for (const text of [url.href, decoded(url.href)]) {
+    const secret = findInText(text, 'example').find((finding) => finding.kind === 'secret');
+    if (secret) return secret.what;
+    // Any value of a parameter named like a credential ("?key=", "#access_token=", "?user[token]="), however short
+    for (const [, name] of text.matchAll(/[?&#;]([A-Za-z0-9_.\-[\]]+)=[^&#;]/g)) {
+      if (namesLinkCredential(name)) return key;
+    }
+  }
+  const host = hostOf(url);
+  if (isHookAddress(host, decoded(url.pathname))) return key;
+  if (TEMPORARY_HOSTS.some((end) => host.endsWith(end))) return 'a temporary private address';
+  // A name in Arabic or another script arrives as "xn--" and letters and digits that only look like a key
+  if (host.split('.').some((label) => (label.startsWith('xn--') ? UUID.test(label) || LONG_HEX.test(label) : looksLikeKey(label, undefined)))) return key;
+  const path = partsOf(url.pathname);
+  const version = (part: string, before: string | undefined) => CODE_HOSTS.has(host) && BEFORE_A_VERSION.has(before ?? '') && COMMIT_HASH.test(part);
+  if (path.some((part, index) => !version(part, path[index - 1]) && looksLikeKey(part, path[index - 1]))) return key;
+  const query = /(?:^|\.)youtube\.com$|^youtu\.be$/.test(host) ? url.search.replace(YOUTUBE_PLAYLIST, '$1') : url.search;
+  const rest = partsOf(`${query}${host === 'github.com' && GITHUB_DIFF.test(url.hash) ? '' : url.hash}`);
+  if (rest.some((part, index) => looksLikeKey(part, rest[index - 1]))) return key;
+  return null;
+}
