@@ -1,10 +1,13 @@
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, refusedTinyRequest, type ModelFactsById } from '@/lib/ai-key-models';
+import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, refusedTinyRequest, NORMAL_REPLY_TOKENS, type ModelFactsById } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
 import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 import { canCallTools, forgetKeyModels, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
+
+/** The most the second, normal-sized ask of a saved key may take, so the person's save is not left waiting on it. */
+const SECOND_ASK_MS = 20_000;
 
 /**
  * Changing where a saved key points, or which model it uses (#374). The row stays the same row, so its lends and the
@@ -145,6 +148,10 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
     }
   }
 
+  // Saved although the tiny request was refused: asked once more at a normal size, and marked tested only on a real reply
+  const again = chat.ok ? chat : await probeChat({ kind: info.kind, address, apiKey, model, withTool: true, maxTokens: NORMAL_REPLY_TOKENS, startedAt: Date.now(), timeoutMs: SECOND_ASK_MS });
+  const answered = again.ok;
+
   // What the provider says about the model now in use. A saved model the list misses keeps what it had.
   const onList = models.models.includes(model);
   const caps = modelCaps(models.facts, model);
@@ -170,23 +177,26 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   const count = await prisma.$transaction(async (tx) => {
     // Another Change model may have saved while this one was checked: bots it moved are on its model, so they move too. The
     // row is locked first, so a save at the same moment waits for this one and then reads the model it saved.
-    if (movesBots) await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${id} AND "owner_id" = ${ownerId} FOR UPDATE`;
-    const before = movesBots ? await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { model: true } }) : null;
+    await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${id} AND "owner_id" = ${ownerId} FOR UPDATE`;
+    const before = await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { model: true, endpoint: true } });
     const saved = await tx.botsAiProvider.updateMany({
       where: { providerId: id, ownerId, ...(typedModel === null ? { model: key.model } : {}) },
       data: {
         endpoint: target.target.endpoint,
         model,
-        tested: true,
-        testedAt: new Date(),
+        tested: answered,
+        testedAt: answered ? new Date() : null,
         healthCheckedAt: new Date(),
         ...(probed.ok ? { settings } : {}),
         ...(onList ? { supportsVision: caps.vision ?? null } : {}),
       },
     });
+    // A new address, or a key saved without a reply to show for it, is a new choice for every bot on it: what a reply sent before reports
+    // no longer counts for it
+    if (saved.count > 0 && before && (before.endpoint !== target.target.endpoint || !answered)) await tx.bot.updateMany({ where: { aiProviderRef: id }, data: { aiAssignmentRev: { increment: 1 } } });
     // Only the model the key has now, read under the lock: one it had when this edit was opened may have been left since,
     // and a bot put on it on purpose afterwards keeps it
-    const from = before?.model && before.model !== model ? before.model : null;
+    const from = movesBots && before?.model && before.model !== model ? before.model : null;
     if (saved.count > 0 && from) {
       const lends = await tx.aiKeyLend.findMany({ where: { providerId: id }, select: { universeId: true, models: true } });
       const closed = lends.filter((lend) => !(lendModels(lend.models)?.includes(model) ?? true)).map((lend) => lend.universeId);
@@ -213,7 +223,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (count === 0) return { ok: false, status: 409, message: 'This key changed while it was checked. Open Edit again.' };
   // A new address can list other models: the list kept for the old one is asked again next time
   forgetKeyModels(id);
-  // It just answered a real chat call, so a key that was Down is Working again
-  if (key.downSince) await markWorking({ providerId: key.providerId, ownerId });
+  // Only a real reply brings a Down key back. A refused request, a busy provider or no answer proves nothing: the next check decides.
+  if (key.downSince && again.ok) await markWorking({ providerId: key.providerId, ownerId });
   return { ok: true, model, endpoint: target.target.endpoint };
 }
