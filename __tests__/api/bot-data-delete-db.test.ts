@@ -36,6 +36,8 @@ jest.mock('@/lib/auth-session', () => ({ ...jest.requireActual('@/lib/auth-sessi
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
+process.env.UPLOADER_URL = 'https://play.example/uploader';
+
 const SERVICE_TOKEN = 'service-secret';
 const ADMIN_TOKEN = 'admin-secret';
 const tag = randomUUID().slice(0, 8);
@@ -185,7 +187,9 @@ run('bot data goes for good (real database)', () => {
   });
 
   const handedOut = async (botId: string) => (await pendingFileRemovals(botId)).map((one) => one.fileId);
-  const askedDaysAgo = (fileId: string, days: number) => prisma.botFileRemoval.updateMany({ where: { fileId }, data: { askedAt: new Date(Date.now() - days * DAY) } });
+  // As if the removal had been asked for this many days ago: its end date moves back with it
+  const askedDaysAgo = (fileId: string, days: number) =>
+    prisma.botFileRemoval.updateMany({ where: { fileId, heldUntil: { not: null } }, data: { heldUntil: new Date(Date.now() + (REMOVAL_HOLD_DAYS - days) * DAY) } });
   const listFor = (userId: string, itemKey: string, fileId: string) =>
     prisma.nearbySharedItem.create({ data: { userId, itemKey, kind: 'file', name: 'n', senderName: 's', sentAt: new Date(), fileId: `chat/${fileId}` } });
 
@@ -249,14 +253,49 @@ run('bot data goes for good (real database)', () => {
     await prisma.botFileRemoval.deleteMany({ where: { fileId: wanted } });
   });
 
-  it('holds what the release before listed for a month from then at most, when a row names it', async () => {
+  // Two Bricks that heard a file nearby both list it under whoever sent it; only the sender's own delete ends by a date
+  it.each(['the file', 'the Brick'])('never takes a file from under another row for someone who did not bring it, deleting %s', async (what) => {
+    const sender = await prisma.user.create({ data: { uuid: `sender-${randomUUID()}` } });
+    const theirs = (await createBrick({ ownerId: sender.id, name: 'Sender' })).id;
+    const mine = (await createBrick({ ownerId, name: 'Listener' })).id;
+    const wanted = `${randomUUID()}.pdf`;
+    const row = { source: 'person', kind: 'document', name: 'n.pdf', chatKind: 'nearby', chatRef: 'bubble', bucket: 'chat', fileId: wanted };
+    const earlier = new Date(Date.now() - DAY);
+    await prisma.botFile.create({ data: { ...row, botId: theirs, ownerId: sender.id, number: ++fileNumber, createdAt: earlier } });
+    // What a listener's Brick lists as its owner's own, passed on after
+    const passedOn = await prisma.botFile.create({ data: { ...row, botId: mine, ownerId, number: ++fileNumber } });
+
+    if (what === 'the file') {
+      expect(await deleteSentFile(mine, ownerId, passedOn.id)).toBe(true);
+    } else {
+      await deleteBrick(mine, ownerId, new Date(Date.now() - 30 * DAY));
+      expect(await purgeBrick(mine)).toBe('purged');
+    }
+    const [queued] = await prisma.botFileRemoval.findMany({ where: { fileId: wanted } });
+    expect(queued.heldUntil).toBeNull();
+    // Long after, still not handed out
+    await prisma.botFileRemoval.update({ where: { id: queued.id }, data: { createdAt: new Date(Date.now() - 400 * DAY) } });
+    expect(await handedOut(mine)).toEqual([]);
+
+    // The sender asks too: now it ends by a date, counted from their asking
+    const own = await prisma.botFile.findFirstOrThrow({ where: { botId: theirs } });
+    await prisma.botFile.create({ data: { ...row, botId: await newBot(), ownerId: null, number: ++fileNumber } });
+    expect(await deleteSentFile(theirs, sender.id, own.id)).toBe(true);
+    await askedDaysAgo(wanted, REMOVAL_HOLD_DAYS - 1);
+    expect(await handedOut(mine)).toEqual([]);
+    await askedDaysAgo(wanted, REMOVAL_HOLD_DAYS + 1);
+    expect(await handedOut(mine)).toEqual([wanted]);
+    await prisma.botFile.deleteMany({ where: { fileId: wanted } });
+    await prisma.botFileRemoval.deleteMany({ where: { fileId: wanted } });
+    await prisma.brickPurge.deleteMany({ where: { botId: mine } });
+  });
+
+  it('hands out what the release before listed as that release would, whatever names it', async () => {
     const other = await newBot();
     const wanted = `earlier-${randomUUID()}`;
     await file(other, wanted);
     const old = await prisma.botFileRemovalEarlier.create({ data: { botId: other, bucket: 'chat', fileId: wanted } });
 
-    expect(await handedOut(other)).toEqual([]);
-    await prisma.botFileRemovalEarlier.update({ where: { id: old.id }, data: { createdAt: new Date(Date.now() - (REMOVAL_HOLD_DAYS + 1) * DAY) } });
     expect(await handedOut(other)).toEqual([wanted]);
     await prisma.botFileRemovalEarlier.deleteMany({ where: { id: old.id } });
   });
@@ -311,7 +350,7 @@ run('bot data goes for good (real database)', () => {
   });
 
   it('asks for more copies at once than one statement can name', async () => {
-    const files = Array.from({ length: 18_000 }, (_, index) => ({ botId: `many-${tag}`, bucket: 'chat', fileId: `many-${tag}-${index}` }));
+    const files = Array.from({ length: 18_000 }, (_, index) => ({ botId: `many-${tag}`, bucket: 'chat', fileId: `many-${tag}-${index}`, first: index % 2 === 0 }));
 
     await prisma.$transaction((tx) => askForSentCopies(tx, files), { timeout: 60_000 });
 
@@ -588,11 +627,13 @@ run('bot data goes for good (real database)', () => {
     const gone = await newBot();
     const stays = await newBot();
     const [linked, rowLinked, listedByLink, listedByPath, alone] = [1, 2, 3, 4, 5].map(() => `${randomUUID()}.pdf`);
-    const link = (id: string) => `https://files.example.test/public/${id}?v=1#top`;
+    const link = (id: string) => `https://play.example/uploader/upload-file/${id}?v=1#top`;
     const sent = (botId: string, data: Record<string, unknown>) =>
       prisma.botFile.create({ data: { botId, number: ++fileNumber, source: 'person', kind: 'document', name: 'notes.txt', chatKind: 'dm', chatRef: 'dm-1', ...data } });
     // Sent to the deleted bot and kept only as a link
     await sent(gone, { url: link(linked) });
+    // A link somewhere else is no upload of ours, whatever it ends in
+    await sent(gone, { url: `https://elsewhere.example/a/${randomUUID()}.pdf` });
     // The bot that stays opens the same stored file through a link
     await sent(gone, { bucket: 'chat', fileId: rowLinked });
     await sent(stays, { url: link(rowLinked) });

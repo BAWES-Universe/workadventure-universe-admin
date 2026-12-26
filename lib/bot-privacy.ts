@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { fileIdsInRows, fileRowsWithCopy } from '@/lib/brick-files';
+import { fileIdsInRows, fileRowsWithCopy, REMOVAL_HOLD_DAYS } from '@/lib/brick-files';
 
 /**
  * Bot chat telemetry (#435, stored as hide-conversations). A universe can switch its bots' chat telemetry off: Orbit
@@ -172,10 +172,11 @@ export async function deleteWithBotData<T>(what: DeletedWithBots, remove: (tx: P
       // The bots' rows are locked: this also waits for any save that holds one (botStands), so what that save wrote is there to delete
       const ids = await lockBotsToDelete(tx, what);
       if (ids.length === 0) return remove(tx);
-      await tx.$executeRaw`INSERT INTO "bot_file_removal_queue" ("id", "bot_id", "bucket", "file_id", "asked_at", "waits_for_lists")
-        SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id", now() AT TIME ZONE 'utc', true ${filesOnlyTheseBotsHold(ids)}
+      await tx.$executeRaw`INSERT INTO "bot_file_removal_queue" AS q ("id", "bot_id", "bucket", "file_id", "held_until", "waits_for_lists")
+        SELECT DISTINCT ON (f."bucket", f."file_id") gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id",
+          (now() AT TIME ZONE 'utc') + ${REMOVAL_HOLD_DAYS} * interval '1 day', true ${filesOnlyTheseBotsHold(ids)}
         ORDER BY f."bucket", f."file_id"
-        ON CONFLICT DO NOTHING`;
+        ON CONFLICT ("bucket", "file_id") DO UPDATE SET "held_until" = COALESCE(q."held_until", EXCLUDED."held_until")`;
       const removed = await remove(tx);
       const botIdIn = { botId: { in: ids } };
       await tx.botsConversation.deleteMany({ where: botIdIn });
