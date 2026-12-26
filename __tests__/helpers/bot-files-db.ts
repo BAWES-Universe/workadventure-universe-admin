@@ -148,6 +148,8 @@ const client: Row = {
   // The one raw question asked of this database: where a kept link still ends in one of these uploader ids (lib/brick-files)
   $queryRaw: async (_strings: unknown, ...parts: { values: string[] }[]) => {
     const ids = parts[parts.length - 1];
+    // And which of them are already on their way out of the uploader (goingCopies)
+    if ((_strings as TemplateStringsArray).join('').includes('handed_at')) return db.removals.filter((row) => (row.handedAt || row.removedAt) && ids.values.includes(row.fileId)).map((row) => ({ id: row.fileId }));
     const last = (value: unknown) => String(value).split('?')[0].replace(/^.*\//, '');
     const named = [
       ...db.files.filter((file) => file.url).map((file) => ({ id: last(file.url), user_id: null })),

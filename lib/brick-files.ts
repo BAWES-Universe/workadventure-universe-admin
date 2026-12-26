@@ -465,7 +465,9 @@ export interface FileRemoval {
 }
 
 /**
- * What the bot server still has to take out of the uploader, the oldest first. One whose stored file a file row still names,
+ * What the bot server still has to take out of the uploader, the oldest first. Each is marked as handed out here, under the
+ * same turn as the deletes: a reference that got in first keeps the copy, and after this none is taken (goingCopies). One
+ * the bot server has confirmed stays marked for some days, so a late reference is still refused. One whose stored file a file row still names,
  * by its id or at the end of its link, waits: however that last row goes, the file is handed out then. One that was listed
  * by itself (a Forget, days up, a refused add) also waits while a list of what was shared nearby names it.
  *
@@ -473,23 +475,52 @@ export interface FileRemoval {
  * to it: that release hands out every row of it, also while an old and a new server run side by side or after going back.
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
-  return prisma.$queryRaw<FileRemoval[]>`
+  return prisma.$transaction(
+    async (tx) => {
+      await lockStoredDeletes(tx);
+      await tx.botFileRemoval.deleteMany({ where: { removedAt: { lt: new Date(Date.now() - REMOVED_KEPT_MS) } } });
+      const asked = await tx.$queryRaw<FileRemoval[]>`
     WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS}),
       "listed" AS (${LISTED_IDS})
     SELECT "id", "bucket", "fileId" FROM (
       SELECT r."id", r."bucket", r."file_id" AS "fileId", r."created_at" FROM "bot_file_removal_queue" r
-      WHERE NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
+      WHERE r."removed_at" IS NULL AND NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
       AND NOT EXISTS (SELECT 1 FROM "listed" l WHERE r."waits_for_lists" AND l."id" = r."file_id") ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
       UNION ALL
       SELECT e."id", e."bucket", e."file_id", e."created_at" FROM "bot_file_removals" e ${botId ? Prisma.sql`WHERE e."bot_id" = ${botId}` : Prisma.empty}
     ) AS "asked"
     ORDER BY "created_at" LIMIT ${take}`;
+      if (asked.length > 0) await tx.botFileRemoval.updateMany({ where: { id: { in: asked.map((row) => row.id) }, handedAt: null }, data: { handedAt: new Date() } });
+      return asked;
+    },
+    { timeout: 120_000 },
+  );
+}
+
+/** How long a confirmed removal still refuses a reference to the stored file. */
+const REMOVED_KEPT_MS = 8 * DAY;
+
+/**
+ * Which of these uploader ids are on their way out of the uploader, or gone: nothing may come to name one. Asked inside the
+ * transaction that adds the reference, which it holds against a handout until it ends; references do not wait for each other.
+ * The older table is handed out at once, so anything it lists is on its way.
+ */
+export async function goingCopies(tx: Prisma.TransactionClient, ids: string[]): Promise<Set<string>> {
+  if (ids.length === 0) return new Set();
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended('bot-files-delete', 0))`;
+  const going = await tx.$queryRaw<{ id: string }[]>`
+    SELECT "file_id" AS "id" FROM "bot_file_removal_queue" WHERE "file_id" IN (${Prisma.join(ids)}) AND ("handed_at" IS NOT NULL OR "removed_at" IS NOT NULL)
+    UNION SELECT "file_id" FROM "bot_file_removals" WHERE "file_id" IN (${Prisma.join(ids)})`;
+  return new Set(going.map((row) => row.id));
 }
 
 /** The bot server confirms it removed these (or that they were gone already). Unknown ids are ignored. */
 export async function confirmFileRemovals(ids: string[]): Promise<number> {
   if (ids.length === 0) return 0;
   const where = { id: { in: ids } };
-  const [listed, earlier] = await prisma.$transaction([prisma.botFileRemoval.deleteMany({ where }), prisma.botFileRemovalEarlier.deleteMany({ where })]);
+  const [listed, earlier] = await prisma.$transaction([
+    prisma.botFileRemoval.updateMany({ where: { ...where, removedAt: null }, data: { removedAt: new Date() } }),
+    prisma.botFileRemovalEarlier.deleteMany({ where }),
+  ]);
   return listed.count + earlier.count;
 }

@@ -21,3 +21,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS "bot_file_removal_queue_bucket_file_id_key" ON
 -- A stored file (a bucket and an id) that someone sent nearby before this column keeps being removed with its row, as before.
 -- A row that only keeps a link was never removed with it, so it gets no mark. Only rows added from here on need one.
 UPDATE "bot_files" SET "upload_proven" = true WHERE "chat_kind" = 'nearby' AND "source" = 'person' AND "bucket" <> '' AND "file_id" <> '';
+-- "handed_at": given to the bot server to remove, so no new reference to the stored file is taken. "removed_at": it confirmed.
+ALTER TABLE "bot_file_removal_queue" ADD COLUMN IF NOT EXISTS "handed_at" TIMESTAMP(3);
+ALTER TABLE "bot_file_removal_queue" ADD COLUMN IF NOT EXISTS "removed_at" TIMESTAMP(3);
+CREATE INDEX IF NOT EXISTS "bot_file_removal_queue_file_id_idx" ON "bot_file_removal_queue"("file_id");

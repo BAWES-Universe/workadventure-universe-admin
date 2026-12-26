@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { deleteFileRows, dropRefusedCopy, UPLOADER_FILE_ID } from '@/lib/brick-files';
+import { deleteFileRows, dropRefusedCopy, goingCopies, linkedFileId, UPLOADER_FILE_ID } from '@/lib/brick-files';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
 
@@ -134,6 +134,8 @@ async function isForgotten(botId: string, who: Who, db: Prisma.TransactionClient
 }
 
 const forgotten = () => new BotFileError('forgotten', 409, 'The Brick was asked to forget this person.');
+/** The stored copy is already being taken out of the uploader: a row naming it would open nothing. */
+const gone = () => new BotFileError('gone', 410, 'That file was already deleted.');
 
 export function shortIdOf(number: number): string {
   return `f${number}`;
@@ -371,6 +373,9 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
     async (tx) => {
       // The Brick before its counter, the order a purge takes them in
       await tx.$executeRaw`SELECT 1 FROM "bots" WHERE "id" = ${input.botId} FOR KEY SHARE`;
+      // Before the counter: a Forget takes its turn with the deletes first, then the counter
+      const stored = 'fileId' in store ? store.fileId : linkedFileId(store.url);
+      if (stored && (await goingCopies(tx, [stored])).size > 0) throw gone();
       const number = await nextFileNumber(tx, input.botId);
       if (await isForgotten(input.botId, who, tx)) return null;
       return tx.botFile.create({

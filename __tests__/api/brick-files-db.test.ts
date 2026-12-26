@@ -281,8 +281,53 @@ run('a Brick’s files (real database)', () => {
     const ids = removals.map((removal) => removal.id);
     const done = await confirm(botServer('/api/bot-files/removals', { method: 'POST', body: { ids } }));
     expect(done.status).toBe(200);
-    expect(await prisma.botFileRemoval.count({ where: { id: { in: ids } } })).toBe(0);
+    expect(await prisma.botFileRemoval.count({ where: { id: { in: ids }, removedAt: null } })).toBe(0);
+    expect((await pendingFileRemovals(brickId)).filter((removal) => ids.includes(removal.id))).toEqual([]);
     expect((await confirm(botServer('/api/bot-files/removals', { method: 'POST', body: { ids: [] } }))).status).toBe(400);
+  });
+
+  describe('a reference that comes while a stored copy is on its way out', () => {
+    const add = (fileId: string, as: 'id' | 'link') =>
+      addFile({ botId: otherBrickId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'dm', ref: 'dm-1' }, name: 'again.pdf', source: 'person', kind: 'document', store: as === 'id' ? { bucket: 'refs', fileId } : { url: `https://cdn.test/${fileId}` } } as unknown as Parameters<typeof addFile>[0]).then(
+        () => 'added',
+        (error) => error.code as string,
+      );
+    const deleted = async (n: number) => {
+      const row = await file(brickId, people.sara.id, { fileId: `${uploaderId(n)}.pdf` });
+      await deleteFile(as('sara', `/api/bricks/${brickId}/files/${row.id}`, 'DELETE'), fileParams(brickId, row.id));
+      return row.fileId!;
+    };
+
+    it.each(['id', 'link'] as const)('keeps the copy when the reference (by %s) gets in before the handout', async (as_) => {
+      const fileId = await deleted(as_ === 'id' ? 930 : 931);
+      expect(await add(fileId, as_)).toBe('added');
+      expect(await handedOut(fileId)).toBe(0);
+    });
+
+    it.each(['id', 'link'] as const)('refuses a reference (by %s) after the handout, and after the bot server confirmed it', async (as_) => {
+      const fileId = await deleted(as_ === 'id' ? 932 : 933);
+      expect(await handedOut(fileId)).toBe(1);
+      expect(await add(fileId, as_)).toBe('gone');
+      // Asked again until confirmed
+      const [removal] = (await pendingFileRemovals(brickId)).filter((one) => one.fileId === fileId);
+      expect(await confirmFileRemovals([removal.id])).toBe(1);
+      expect(await confirmFileRemovals([removal.id])).toBe(0);
+      expect(await handedOut(fileId)).toBe(0);
+      expect(await add(fileId, as_)).toBe('gone');
+      expect(await prisma.botFile.count({ where: { botId: otherBrickId } })).toBe(0);
+      // The mark goes once its days are over
+      await prisma.botFileRemoval.update({ where: { id: removal.id }, data: { removedAt: new Date(Date.now() - 9 * DAY) } });
+      await pendingFileRemovals(brickId);
+      expect(await prisma.botFileRemoval.count({ where: { id: removal.id } })).toBe(0);
+    });
+
+    it('never ends with a row naming a copy that was handed out, when both happen at once', async () => {
+      for (let n = 0; n < 8; n += 1) {
+        const fileId = await deleted(940 + n);
+        const [answer, times] = await Promise.all([add(fileId, 'id'), handedOut(fileId)]);
+        expect([answer, times]).toEqual(times === 0 ? ['added', 0] : ['gone', 1]);
+      }
+    });
   });
 
   describe('more than the first look shows', () => {
