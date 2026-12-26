@@ -6,14 +6,20 @@ import { NextRequest } from 'next/server';
 import { PUT } from '@/app/api/bots/[id]/route';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
+import { holdForRoomSave } from '@/lib/map-share';
 
-jest.mock('@/lib/db', () => ({
-  prisma: {
+jest.mock('@/lib/map-share', () => ({ holdForRoomSave: jest.fn(async () => false) }));
+jest.mock('@/lib/db', () => {
+  const prisma: Record<string, unknown> = {
     bot: { findUnique: jest.fn(), update: jest.fn() },
     room: { findUnique: jest.fn() },
     user: { findFirst: jest.fn(), findUnique: jest.fn(), create: jest.fn() },
-  },
-}));
+    // A move holds the Brick while it is saved
+    $queryRaw: jest.fn(async () => []),
+    $transaction: jest.fn(async (run: (tx: unknown) => unknown): Promise<unknown> => run(prisma)),
+  };
+  return { prisma };
+});
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/bot-permissions', () => {
@@ -63,6 +69,17 @@ describe('PUT /api/bots/:id moving a bot between rooms', () => {
     newUniverseHides(false);
     expect((await move()).status).toBe(200);
     expect(savedData()).toMatchObject({ roomId: NEW_ROOM, hideConversations: true });
+  });
+
+  it('checks again when another save moved the bot into a hiding universe while this one was on its way', async () => {
+    botIs(null, false);
+    newUniverseHides(false);
+    (holdForRoomSave as jest.Mock).mockImplementationOnce(async () => {
+      botIs(null, true);
+      return true;
+    });
+    await move();
+    expect(savedData().hideConversations).toBe(true);
   });
 
   it('pins a bot set to Normal too: it was hidden only because its universe hid it', async () => {

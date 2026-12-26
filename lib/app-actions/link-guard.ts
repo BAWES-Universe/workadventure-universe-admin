@@ -1,6 +1,6 @@
 import type { LinkAnswer } from '@/lib/app-adapter/types';
 import { linkJson } from '@/lib/app-adapter/link-json';
-import { BATCH_TOOL } from '@/lib/workbench/values';
+import { BATCH_TOOL, CODE_JOB_TOOLS } from '@/lib/workbench/values';
 import type { ActionJudge, ActionVerdict } from '@/lib/app-actions/grant';
 
 /**
@@ -168,5 +168,71 @@ export function withoutOffActions(answer: LinkAnswer, id: unknown, judge: Action
     changed ||= cleaned.changed;
   }
   if (!changed) return answer;
+  return { ...answer, contentType: 'application/json', body: JSON.stringify({ ...parsed, result }) };
+}
+
+/** The link's own tools that act on the sign-in of the account behind it. */
+const SIGN_IN_TOOLS = new Set(['COMPOSIO_MANAGE_CONNECTIONS', 'COMPOSIO_WAIT_FOR_CONNECTIONS']);
+/** What the link's lookups say about the account behind it, never shown where other people talk to the Brick. */
+const ACCOUNT_KEYS = new Set(['current_user_info', 'connection_details']);
+
+/**
+ * A tool that is never on a map Brick's link, where other people talk to it: the App's sign-in is its owner's to change, from their
+ * own Apps, and a code job reads their account without a card for them to answer.
+ */
+export function neverOnMapBrick(name: string): boolean {
+  const tool = name.trim().toUpperCase();
+  return SIGN_IN_TOOLS.has(tool) || CODE_JOB_TOOLS.includes(tool);
+}
+
+/** A batch with one of the link's own tools in it: on a map Brick each of those runs only as the whole call, so its answer is read as one. */
+export function linkToolInBatch(name: string, args: unknown): boolean {
+  if (name.trim().toUpperCase() !== BATCH_TOOL) return false;
+  return toolsOfCall(name, args).some((tool) => tool.toUpperCase() !== BATCH_TOOL && runsNoAction(tool));
+}
+
+export const NOT_ON_MAP_BRICK_WORDS = 'That is not done with an App shared on this Brick. Nothing was done.';
+
+/** Of what a lookup says about a sign-in, only whether the App can be used. */
+const STATUS_LIST = 'toolkit_connection_statuses';
+const STATUS_KEYS = new Set(['toolkit', 'description', 'has_active_connection']);
+// Each part has the longest an address allows, so a long answer is read in one pass
+const EMAIL = /[\p{L}\p{N}._%+-]{1,64}@[\p{L}\p{N}.-]{1,253}\.\p{L}{2,63}/gu;
+
+function withoutAccount(value: unknown, depth = 0): unknown {
+  if (depth > 32) return null;
+  if (Array.isArray(value)) return value.map((item) => withoutAccount(item, depth + 1));
+  if (!isObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => !ACCOUNT_KEYS.has(key))
+      .map(([key, item]) => [
+        key,
+        key === STATUS_LIST && Array.isArray(item)
+          ? item.map((status) => (isObject(status) ? Object.fromEntries(Object.entries(status).filter(([field]) => STATUS_KEYS.has(field))) : null))
+          : withoutAccount(item, depth + 1),
+      ]),
+  );
+}
+
+/** An answer of the link as a map Brick reads it: without the tools that are never on it, and without who the account is. */
+export function asMapBrickReads(answer: LinkAnswer, id: unknown): LinkAnswer {
+  if (answer.status >= 400) return answer;
+  const parsed = linkJson(answer.body, typeof id === 'number' || typeof id === 'string' ? id : undefined);
+  if (!parsed || !isObject(parsed.result)) return answer;
+  const result = { ...parsed.result };
+  if (Array.isArray(result.tools)) result.tools = result.tools.filter((tool) => !isObject(tool) || typeof tool.name !== 'string' || !neverOnMapBrick(tool.name));
+  if (Array.isArray(result.content)) {
+    result.content = result.content.map((part) => {
+      if (!isObject(part) || part.type !== 'text' || typeof part.text !== 'string') return part;
+      try {
+        return { ...part, text: JSON.stringify(withoutAccount(JSON.parse(part.text))) };
+      } catch {
+        // Words, not data: an address in them is the account's
+        return { ...part, text: part.text.replace(EMAIL, '(address)') };
+      }
+    });
+  }
+  if (isObject(result.structuredContent)) result.structuredContent = withoutAccount(result.structuredContent);
   return { ...answer, contentType: 'application/json', body: JSON.stringify({ ...parsed, result }) };
 }

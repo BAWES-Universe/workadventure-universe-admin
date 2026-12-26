@@ -16,6 +16,8 @@ import { mustStayPrivateAfterMove } from '@/lib/bot-privacy';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { tellKeyOwnerMovedOff } from '@/lib/ai-key-moved-off';
 import { z } from 'zod';
+import { holdForRoomSave } from '@/lib/map-share';
+import type { Prisma } from '@prisma/client';
 import { corsHeaders } from '@/lib/cors';
 import { ROOM_BOTS_ONLY, brickHasNoRoomText } from '@/lib/brick';
 
@@ -530,6 +532,7 @@ export async function POST(request: NextRequest) {
       // assignedSpace is preserved unless the request explicitly supplies it.
       let keepPrivate = false;
       let moveOffModel = false;
+      let movesRoom = false;
       let fromRef: string | null = null;
       {
         const existing = await prisma.bot.findUnique({
@@ -550,7 +553,8 @@ export async function POST(request: NextRequest) {
         // A model belongs to one key (#575): a bot moved to another key, or off keys, starts on that key's check model
         moveOffModel = updateData.aiProviderRef !== undefined && updateData.aiProviderRef !== (existing?.aiProviderRef ?? null);
         // Hide bot conversations (#435): a move out of a hiding universe keeps the bot Private
-        keepPrivate = !!existing?.roomId && existing.roomId !== roomId && (await mustStayPrivateAfterMove(validatedData.botId, roomId));
+        movesRoom = !!existing?.roomId && existing.roomId !== roomId;
+        keepPrivate = movesRoom && (await mustStayPrivateAfterMove(validatedData.botId, roomId));
         const existingConfig = (existing?.behaviorConfig as Record<string, unknown> | null) || {};
         const provided = (validatedData.behaviorConfig || {}) as Record<string, unknown>;
         updateData.behaviorConfig = {
@@ -568,8 +572,9 @@ export async function POST(request: NextRequest) {
         }
         fromRef = existing?.aiProviderRef ?? null;
       }
-      bot = await prisma.bot.update({
-        where: { id: validatedData.botId },
+      const botId = validatedData.botId;
+      const save = (db: Prisma.TransactionClient) => db.bot.update({
+        where: { id: botId },
         data: { ...updateData, ...(keepPrivate ? { hideConversations: true } : {}), ...(moveOffModel ? { aiModel: null } : {}) },
         include: {
           room: {
@@ -588,6 +593,13 @@ export async function POST(request: NextRequest) {
             select: { id: true, name: true, email: true },
           },
         },
+      });
+      // A share is never open in a place its owner did not choose (lib/map-share.ts), whichever route moves the Brick
+      bot = await prisma.$transaction(async (tx) => {
+        const moved = await holdForRoomSave(tx, botId, roomId, userId ?? null);
+        // The Brick may have moved since this save read its room: the privacy check is made again on where it is now
+        if (moved) keepPrivate = (await mustStayPrivateAfterMove(botId, roomId, tx)) || keepPrivate;
+        return save(tx);
       });
       statusCode = 200;
       // What the bot runs on changed: the notices that said where it was are out of date

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authorizeToolsRequest, json, toolsFailure } from '@/lib/mcp-tool-api';
+import { assertOwnShare } from '@/lib/map-share';
 import { saveServerSettings, serverSettingsSchema } from '@/lib/mcp-tool-policy';
 import { corsHeaders } from '@/lib/cors';
 
@@ -23,6 +24,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     const { id, serverId } = await params;
     const auth = await authorizeToolsRequest(request, id, { adminToken: 'none' });
     if (auth.response) return auth.response;
+    if (auth.person) await assertOwnShare(id, serverId, auth.person.id);
 
     const parsed = serverSettingsSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);

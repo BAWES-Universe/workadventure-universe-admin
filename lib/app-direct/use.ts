@@ -190,6 +190,8 @@ export interface KeyAppView {
   definitionHash: string;
   /** The grant's switch (an explicit Off stays Off). */
   enabled: boolean;
+  /** A person's App on a map Brick with an audience: an Ask on it goes to the App's owner. */
+  sharedByOwner?: true;
   /** The app can take a payment for a page (its definition has a payment contract): the Brick may set one up through it. */
   payments: boolean;
   /** False while the service refuses the key ("Key stopped working"): the Brick says so and carries on without it. */
@@ -227,6 +229,7 @@ export async function keyAppsOf(botId: string): Promise<KeyAppView[]> {
       short: parsed.data.short,
       definitionHash: connection.definitionHash as string,
       enabled: row.enabled,
+      ...(row.audience ? { sharedByOwner: true as const } : {}),
       payments: !!parsed.data.payment,
       working: !connection.signInLostAt,
       settings: { looksUp: row.lookUpSetting, makesNew: row.makeSetting, changesThings: row.changeSetting, deletesOrSends: row.deleteSendSetting },
