@@ -197,7 +197,7 @@ describe('a bot whose maker lent their own listening key', () => {
       route: 'owner-key',
       reason: null,
       payer: 'owner',
-      provider: { id: 'key-soniox', adapter: 'soniox', name: 'My Soniox', endpoint: null, region: null, apiKeyEncrypted: 'iv:tag:own' },
+      provider: { id: 'key-soniox', adapter: 'soniox', name: 'My Soniox', endpoint: null, region: null, apiKeyEncrypted: 'iv:tag:own', keyVersion: expect.any(String) },
       model: 'stt-rt-v3',
       language: null,
     });
