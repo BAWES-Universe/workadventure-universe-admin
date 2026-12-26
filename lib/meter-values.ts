@@ -202,6 +202,11 @@ export interface MeterSettings {
   rolloutBudgetMicros: number | null;
   /** How long room is held before a job must renew it, in minutes. */
   renewMinutes: number;
+  /**
+   * The most Universe AI is meant to cost in a calendar month (UTC), all people together (approved 26 Dec 2026, lib/universe-ai-month.ts):
+   * at this, watches and tasks run once a day; chat goes on, so it is not a ceiling on the bill. Empty means no limit.
+   */
+  universeAiMonthMicros: number | null;
 }
 
 export const METER_RENEW_MINUTES_RECOMMENDED = 10;
@@ -220,6 +225,7 @@ export const METER_SETTINGS_EMPTY: MeterSettings = {
   speechMemberCeilingSeconds: null,
   rolloutBudgetMicros: null,
   renewMinutes: METER_RENEW_MINUTES_RECOMMENDED,
+  universeAiMonthMicros: null,
 };
 
 export interface MeterRange {
@@ -242,12 +248,13 @@ export const METER_RANGES: Record<keyof MeterSettings, MeterRange> = {
   speechMemberCeilingSeconds: { min: 0, max: 100_000_000 },
   rolloutBudgetMicros: { min: 0, max: 1_000_000_000_000_000 },
   renewMinutes: { min: 1, max: 1_440 },
+  universeAiMonthMicros: { min: 1, max: 1_000_000_000_000_000 },
 };
 
 const NEEDED: (keyof MeterSettings)[] = ['memberAllowanceMicros', 'poolCeilingMicros', 'reserveMicros', 'storageMicrosPerGbMonth', 'atOnceMember', 'atOnceAll'];
 
 /** Settings that may be emptied again but that nothing is refused without (see `missingSettings`). */
-const OPTIONAL_MONEY: (keyof MeterSettings)[] = ['appUseMicros', 'appUseCeilingMicros', 'appUseMemberCeilingMicros', 'speechCeilingSeconds', 'speechMemberCeilingSeconds', 'rolloutBudgetMicros'];
+const OPTIONAL_MONEY: (keyof MeterSettings)[] = ['appUseMicros', 'appUseCeilingMicros', 'appUseMemberCeilingMicros', 'speechCeilingSeconds', 'speechMemberCeilingSeconds', 'rolloutBudgetMicros', 'universeAiMonthMicros'];
 
 const fits = (value: unknown, range: MeterRange): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= range.min && value <= range.max;
 

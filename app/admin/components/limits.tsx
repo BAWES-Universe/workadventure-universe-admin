@@ -44,6 +44,8 @@ export interface Limit {
   options: LimitOption[];
   /** Nothing is set yet and no value is suggested (game #1999: a computer's money comes from our own test): the row says "Not set", with no recommended mark. */
   unset?: boolean;
+  /** What an unset row says in place of "Not set". */
+  unsetLabel?: string;
   /** Shown under the choices in the sheet: cost or what it affects. */
   note?: string;
   /** No "Other" box (a choice between fixed steps). */
@@ -68,7 +70,7 @@ export interface ModelCap {
 }
 
 export function shown(limit: Limit, value = limit.value): string {
-  if (limit.unset && value === limit.value) return 'Not set';
+  if (limit.unset && value === limit.value) return limit.unsetLabel ?? 'Not set';
   const option = limit.options.find((entry) => entry.value === value);
   if (option) return option.label;
   // Money reads as dollars and a share as a percent, not as "0.5 dollars"
@@ -1197,6 +1199,35 @@ export function rolloutStatus(micros: number | null, rollout: RolloutStanding | 
   return `${issued} ${people} not given credit this month because it would go past this.${ownNote}`;
 }
 
+export const UNIVERSE_AI_MONTH_ID = 'universeAiMonth';
+export type UniverseAiMonthStanding = { spentMicros: number; unpriced: number };
+
+/** Where this month stands against the total, said on the row only while there is one. */
+function universeAiMonthStatus(micros: number | null, standing: UniverseAiMonthStanding | null | undefined): string | undefined {
+  if (micros === null || !standing) return undefined;
+  const soFar = `${asDollars(standing.spentMicros)} of ${asDollars(micros)} this month.`;
+  if (standing.unpriced === 0) return soFar;
+  return `${soFar} ${standing.unpriced === 1 ? '1 call with no known price is' : `${standing.unpriced.toLocaleString('en')} calls with no known price are`} not in this.`;
+}
+
+/** One monthly total for everyone (approved 26 Dec 2026): no amount is suggested, and empty means no limit. */
+export function universeAiMonthLimit(micros: number | null, standing?: UniverseAiMonthStanding | null): Limit {
+  return {
+    id: UNIVERSE_AI_MONTH_ID,
+    label: 'Universe AI for everyone, a month',
+    hint: 'You get a message at 50%, 75% and 100%. At 100%, watches and tasks run once a day. Chat goes on, so the cost can still go past this.',
+    unit: 'dollars',
+    value: micros === null ? 0 : micros / 1_000_000,
+    recommended: -1,
+    unset: micros === null,
+    unsetLabel: 'No limit yet',
+    options: [],
+    clearable: { label: 'No limit', meaning: 'Watches and tasks are never slowed.' },
+    range: { min: 0.01, max: 1_000_000_000 },
+    status: universeAiMonthStatus(micros, standing),
+  };
+}
+
 export function moneyLimits(settings: MoneyLimitSettings, rollout?: RolloutStanding | null): Limit[] {
   const micros = settings.rolloutBudgetMicros ?? null;
   return [
@@ -1691,6 +1722,8 @@ export function UniverseAiLimits() {
   // The money limits live in the same settings (spec v3 O3): what is given back, and how much Universe funds
   const [money, setMoney] = useState<MoneyLimitSettings>({});
   const [rollout, setRollout] = useState<RolloutStanding | null>(null);
+  // Universe AI's monthly total for everyone, and what this month has cost so far
+  const [universeAiTotal, setUniverseAiTotal] = useState<{ micros: number | null; standing: UniverseAiMonthStanding | null } | null>(null);
   const [allowanceFailed, setAllowanceFailed] = useState(false);
   // Instant Apps' own limits come from their own route; when it is not there (or not readable) the group is simply not shown
   const [instant, setInstant] = useState<InstantLimitViews | null>(null);
@@ -1729,7 +1762,8 @@ export function UniverseAiLimits() {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch('/api/admin/meter-settings');
       if (!response.ok) throw new Error('load');
-      const { settings, rollout: standing } = (await response.json()) as { settings: { memberAllowanceMicros: number | null } & MoneyLimitSettings; rollout?: RolloutStanding | null };
+      const { settings, rollout: standing, universeAi } = (await response.json()) as { settings: { memberAllowanceMicros: number | null; universeAiMonthMicros?: number | null } & MoneyLimitSettings; rollout?: RolloutStanding | null; universeAi?: UniverseAiMonthStanding | null };
+      setUniverseAiTotal({ micros: settings.universeAiMonthMicros ?? null, standing: universeAi ?? null });
       setAllowance({ micros: settings.memberAllowanceMicros });
       setMoney(settings);
       setRollout(standing ?? null);
@@ -1779,6 +1813,19 @@ export function UniverseAiLimits() {
       return false;
     }
     setAllowance({ micros: (result.data as { settings: { memberAllowanceMicros: number | null } }).settings.memberAllowanceMicros });
+    addToast({ description: 'Saved', variant: 'success', duration: 2000 });
+    return true;
+  }
+
+  async function saveUniverseAiTotal(dollars: number): Promise<boolean> {
+    // A negative value is the "No limit" card: empty is saved as null
+    const result = await sendLimits('/api/admin/meter-settings', { universeAiMonthMicros: dollars < 0 ? null : dollarsToMicros(dollars) });
+    if (!result.ok) {
+      addToast({ description: result.error, variant: 'error' });
+      return false;
+    }
+    const saved = result.data as { settings: { universeAiMonthMicros?: number | null }; universeAi?: UniverseAiMonthStanding | null };
+    setUniverseAiTotal({ micros: saved.settings.universeAiMonthMicros ?? null, standing: saved.universeAi ?? null });
     addToast({ description: 'Saved', variant: 'success', duration: 2000 });
     return true;
   }
@@ -1854,6 +1901,9 @@ export function UniverseAiLimits() {
   return (
     <section className="grid min-w-0 gap-5" aria-labelledby="limits" data-testid="universe-ai-limits">
       <SectionHeader id="limits" title="Limits" />
+      {universeAiTotal && (
+        <LimitGroup title="For everyone on Universe" limits={[universeAiMonthLimit(universeAiTotal.micros, universeAiTotal.standing)]} onChange={(_, value) => saveUniverseAiTotal(value)} />
+      )}
       {failed ? (
         <LoadError label="the limits" retry={load} />
       ) : !limits ? (

@@ -1416,6 +1416,7 @@ model BrickItem {
   checks BrickItem[]    @relation("BrickItemChecks")
   runs   BrickItemRun[]
   records BrickCheckRecord[]
+  slowNotices UniverseAiSlowNotice[]
 
   @@index([ownerId, state])
   @@index([botId])
@@ -1425,6 +1426,24 @@ model BrickItem {
 
   // A report from before Forget or disconnect must not repopulate the list.
   recordsClearedAt DateTime? @map("records_cleared_at")
+}
+
+// The one line a Brick owes its owner when Universe AI's monthly total slows their watches and tasks (lib/universe-ai-month.ts): once
+// a month for each Brick, handed to the bot server until it confirms (`told_at`)
+model UniverseAiSlowNotice {
+  ownerId    String    @map("owner_id")
+  botId      String    @map("bot_id")
+  monthStart DateTime  @map("month_start")
+  itemId     String    @map("item_id")
+  item       BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  since      DateTime
+  noticeAt   DateTime? @map("notice_at")
+  toldAt     DateTime? @map("told_at")
+  delivery   String?   @db.VarChar(64)
+
+  @@id([ownerId, botId, monthStart])
+  @@index([itemId])
+  @@map("universe_ai_slow_notices")
 }
 
 // One run of an item at one due time. The unique pair (itemId, dueAt) is what makes a run happen once: whoever writes the row

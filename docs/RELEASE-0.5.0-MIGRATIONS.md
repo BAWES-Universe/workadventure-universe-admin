@@ -421,6 +421,7 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261224120000_brick_item_held_no_usage`
 253. `20261224170000_player_blocks`
 254. `20261226190000_brick_item_held_again`
+255. `20261227100000_universe_ai_month`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

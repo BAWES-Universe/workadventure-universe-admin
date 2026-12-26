@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, type GoalsHold } from '@/lib/brick-items';
+import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, NORMAL_LOOK, type GoalsHold } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
@@ -73,7 +73,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   // The figures and the lines of the runs are read from ONE snapshot, so they add up: a step written while this reads is in both or in neither
   const { standing, since, split, listed } = await prisma.$transaction(
     async (tx) => {
-      const standing = await goalsStanding(personId, now, tx, { signedIn: limits.signedIn, windowHours: limits.windowHours, goalsShare: brickLimits.goalsShare });
+      const standing = await goalsStanding(personId, now, tx, { signedIn: limits.signedIn, windowHours: limits.windowHours, goalsShare: brickLimits.goalsShare }, false, '', NORMAL_LOOK);
       // With no personal limit nothing is held, and the runs are still theirs to see: those of the running window, or of the last window's length
       let since = standing.windowStart;
       let split = { chat: standing.chat, tasks: standing.tasks, inFlight: standing.inFlight };
