@@ -1,3 +1,6 @@
+import { purgeOldTrash } from '@/lib/drive-trash';
+import { driveRoomCheck } from '@/lib/drive-room';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
@@ -355,37 +358,47 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   const who = await resolvePerson(input.person);
   if (await isForgotten(input.botId, who)) throw forgotten();
 
-  const counter = await prisma.botFileCounter.upsert({
-    where: { botId: input.botId },
-    create: { botId: input.botId, last: 1 },
-    update: { last: { increment: 1 } },
-  });
-  const row = await prisma.botFile.create({
-    data: {
-      botId: input.botId,
-      number: counter.last,
-      ownerId: who.userId,
-      personRef: who.personRef,
-      source: input.source,
-      kind: input.kind,
-      name,
-      mimeType: cleanLine(input.mimeType, 255),
-      sizeBytes: input.sizeBytes ?? null,
-      bucket: 'bucket' in store ? store.bucket : null,
-      fileId: 'fileId' in store ? store.fileId : null,
-      url: 'url' in store ? store.url : null,
-      line: cleanLine(input.line, MAX_FILE_LINE_LENGTH),
-      ...(madeWith ? { madeWith, madePrompt: cleanPrompt(input.madePrompt, limitsOf(ctx).text) } : {}),
-      lengthSeconds: input.lengthSeconds ?? null,
-      pages: input.pages ?? null,
-      chatKind: input.chat.kind,
-      chatRef: input.chat.ref,
-      // In a direct message nobody else is ever there, whatever was sent
-      seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]),
-      expiresAt: who.userId ? null : new Date(ctx.now.getTime() + limitsOf(ctx).guestDays * DAY_MS),
-      createdAt: ctx.now,
-    },
-  });
+  // A full Drive takes nothing new from its owner. What is there stays, and what the Brick makes is still kept
+  const hasRoom = input.source === 'person' && who.userId ? await driveRoomCheck(input.botId, who.userId, input.sizeBytes ?? null, ctx.now) : null;
+  const save = async (db: Prisma.TransactionClient) => {
+    const counter = await db.botFileCounter.upsert({
+      where: { botId: input.botId },
+      create: { botId: input.botId, last: 1 },
+      update: { last: { increment: 1 } },
+    });
+    return db.botFile.create({
+      data: {
+        botId: input.botId,
+        number: counter.last,
+        ownerId: who.userId,
+        personRef: who.personRef,
+        source: input.source,
+        kind: input.kind,
+        name,
+        mimeType: cleanLine(input.mimeType, 255),
+        sizeBytes: input.sizeBytes ?? null,
+        bucket: 'bucket' in store ? store.bucket : null,
+        fileId: 'fileId' in store ? store.fileId : null,
+        url: 'url' in store ? store.url : null,
+        line: cleanLine(input.line, MAX_FILE_LINE_LENGTH),
+        ...(madeWith ? { madeWith, madePrompt: cleanPrompt(input.madePrompt, limitsOf(ctx).text) } : {}),
+        lengthSeconds: input.lengthSeconds ?? null,
+        pages: input.pages ?? null,
+        chatKind: input.chat.kind,
+        chatRef: input.chat.ref,
+        // In a direct message nobody else is ever there, whatever was sent
+        seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]),
+        expiresAt: who.userId ? null : new Date(ctx.now.getTime() + limitsOf(ctx).guestDays * DAY_MS),
+        createdAt: ctx.now,
+      },
+    });
+  };
+  const row = hasRoom
+    ? await prisma.$transaction(async (tx) => {
+        if (!(await hasRoom(tx))) throw new BotFileError('drive_full', 409, 'Your Drive is full.');
+        return save(tx);
+      })
+    : await save(prisma);
   // A Forget pressed between the check and the write: take the file out again
   if (await isForgotten(input.botId, who)) {
     await prisma.botFile.deleteMany({ where: { id: row.id } });
@@ -438,6 +451,22 @@ const HIGH_HALF = /[\uD800-\uDBFF]$/;
  * next one starts where the last ended. The bot server reads the whole file in the background after the reply; a
  * failure there marks the file and never touches the reply.
  */
+/**
+ * Keeps the fingerprint of a file's content (SHA-256), which the bot server works out after the file is on the list: how
+ * the Drive tells a second copy of a file from another file. Only the person's own file of this Brick. Its size comes with it,
+ * kept when the file came with none.
+ */
+export async function keepFingerprint(input: BotCall & { ref: string; sha256: string; sizeBytes?: number }, ctx: Context = defaultContext()): Promise<{ file: BotFileView; hidden: boolean }> {
+  const { hidden } = await passBotGate(input);
+  const who = await resolvePerson(input.person);
+  const row = await loadUsable(input, who, ctx);
+  if (await isForgotten(input.botId, who)) throw forgotten();
+  // Theirs: sent by them or made for them, not one they can only see because they were in the chat
+  if (!((who.userId && row.ownerId === who.userId) || row.personRef === who.personRef)) throw notFound();
+  await prisma.botFile.updateMany({ where: { id: row.id }, data: { sha256: input.sha256, ...(row.sizeBytes == null && input.sizeBytes ? { sizeBytes: input.sizeBytes } : {}) } });
+  return { file: viewOf(row, who, input.chat), hidden };
+}
+
 export async function keepFileText(input: KeepTextInput, ctx: Context = defaultContext()): Promise<{ file: BotFileView; hidden: boolean }> {
   const hasText = typeof input.text === 'string';
   if (hasText === (input.failed === true)) throw new BotFileError('text_or_failed', 422, 'Send the text, or that it failed, not both and not neither.');
@@ -527,4 +556,5 @@ function pruneSometimes(ctx: Context): void {
   if (at - lastPruneAt < PRUNE_EVERY_MS) return;
   lastPruneAt = at;
   void pruneGoneFiles(ctx).catch((error) => console.error('Could not clear gone bot files:', error instanceof Error ? error.message : 'unknown'));
+  void purgeOldTrash(ctx.now).catch((error) => console.error('Could not clear old deleted files:', error instanceof Error ? error.message : 'unknown'));
 }

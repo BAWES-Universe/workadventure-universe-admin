@@ -1,0 +1,239 @@
+/**
+ * The Drive (approved items 28 and 36), against a real database: what a person's Drive holds and who may see it, deleted files kept 30 days and
+ * put back, extra copies, building leftovers (never turning a computer on), the amount a super admin types and Get more. Runs only with
+ * ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database:
+ *
+ *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/drive-db.test.ts
+ */
+import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+
+process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
+
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
+
+import { prisma } from '@/lib/db';
+import { getSessionUser } from '@/lib/auth-session';
+import { createBrick } from '@/lib/brick-create';
+import { addFile, keepFingerprint } from '@/lib/bot-files';
+import { deleteSentFile, listBrickFiles } from '@/lib/brick-files';
+import { getServerLimits, saveServerLimits } from '@/lib/bot-limits';
+import { setCopySourceForTests } from '@/lib/computer-browse';
+import { driveRoomCheck } from '@/lib/drive-room';
+import { copiesSize, removeCopies } from '@/lib/drive';
+import { purgeOldTrash, emptyTrash } from '@/lib/drive-trash';
+import { GET as drive } from '@/app/api/bricks/drive/route';
+import { GET as clearable, POST as clear } from '@/app/api/bricks/drive/clear/route';
+import { GET as bin, POST as binAct } from '@/app/api/bricks/drive/trash/route';
+import { POST as more } from '@/app/api/bricks/drive/more/route';
+import { PUT as give } from '@/app/api/admin/users/[id]/drive/route';
+import { memoryCopies, rawTar } from '../helpers/computer-home';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const session = getSessionUser as jest.Mock;
+const tag = randomUUID().slice(0, 8);
+const people: Record<string, { id: string; uuid: string; email: string }> = {};
+let brickId = '';
+let otherId = '';
+const copies = memoryCopies();
+const hash = (letter: string) => letter.repeat(64);
+
+type Who = 'sara' | 'omar' | 'root';
+function signIn(who: Who | null) {
+  session.mockResolvedValue(who ? { id: people[who].id, uuid: people[who].uuid, email: people[who].email, name: who, tags: [], isSuperAdmin: who === 'root' } : null);
+}
+const url = (path: string) => `http://localhost/api/bricks/drive${path}`;
+const posted = (path: string, body: unknown) => new NextRequest(url(path), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+async function overview(who: Who, query = '') {
+  signIn(who);
+  const answer = await drive(new NextRequest(url(query)));
+  return answer.json();
+}
+
+async function sent(who: Who, bot: string, name: string, sizeBytes: number, sha256: string | null = null, fileId = `${randomUUID()}.pdf`) {
+  const { file } = await addFile({ botId: bot, person: { signedIn: true, identifier: people[who].uuid, name: who }, chat: { kind: 'dm', ref: `dm-${who}` }, source: 'person', kind: 'document', name, sizeBytes, store: { bucket: 'chat', fileId } });
+  if (sha256) await keepFingerprint({ botId: bot, person: { signedIn: true, identifier: people[who].uuid, name: who }, chat: { kind: 'dm', ref: `dm-${who}` }, ref: file.ref, sha256 });
+  return (await prisma.botFile.findFirstOrThrow({ where: { botId: bot, name: file.name }, orderBy: { createdAt: 'desc' } })).id;
+}
+
+run('the Drive', () => {
+  let limitsBefore = 0;
+  beforeAll(async () => {
+    for (const who of ['sara', 'omar', 'root']) {
+      const user = await prisma.user.create({ data: { uuid: randomUUID(), email: `${who}-${tag}@example.test`, name: who, isGuest: false } });
+      people[who] = { id: user.id, uuid: user.uuid, email: user.email as string };
+    }
+    brickId = (await createBrick({ ownerId: people.sara.id, name: `Scout ${tag}` })).id;
+    otherId = (await createBrick({ ownerId: people.omar.id, name: `Nora ${tag}` })).id;
+    limitsBefore = (await getServerLimits()).files.drive;
+    setCopySourceForTests(copies.source);
+  });
+
+  afterAll(async () => {
+    setCopySourceForTests(null);
+    await saveServerLimits({ files: { drive: limitsBefore } }, people.root.id);
+    await prisma.bot.deleteMany({ where: { ownerId: { in: Object.values(people).map((p) => p.id) } } });
+    await prisma.meterRequest.deleteMany({ where: { personId: { in: Object.values(people).map((p) => p.id) } } });
+    await prisma.user.deleteMany({ where: { id: { in: Object.values(people).map((p) => p.id) } } });
+    await prisma.$disconnect();
+  });
+
+  it('holds only the person’s own, counts each stored file once, and shows no limit', async () => {
+    await sent('sara', brickId, 'contract.pdf', 1000, hash('a'), '11111111-1111-4111-8111-111111111111.pdf');
+    await sent('omar', otherId, 'secret.pdf', 5000);
+    const mine = await overview('sara');
+    expect(mine.limit).toBeNull();
+    expect(mine.used).toBe(1000);
+    expect(mine.parts).toEqual({ projects: 0, media: 0, documents: 1000, other: 0 });
+    expect(mine.bricks).toEqual([{ id: brickId, name: `Scout ${tag}`, bytes: 1000 }]);
+    expect(mine.recent.map((item: { name: string }) => item.name)).toEqual(['contract.pdf']);
+    expect((await overview('sara', '?q=secret')).found).toEqual([]);
+    expect((await overview('sara', '?q=CONTR')).found).toHaveLength(1);
+    signIn(null);
+    expect((await drive(new NextRequest(url('')))).status).toBe(401);
+  });
+
+  it('keeps a deleted file 30 days, out of the Brick’s reach, and puts it back with its text', async () => {
+    const id = await sent('sara', brickId, 'plan.txt', 200);
+    await prisma.botFile.update({ where: { id }, data: { textState: 'kept', textChars: 4 } });
+    await prisma.botFilePart.create({ data: { botFileId: id, number: 1, start: 0, text: 'plan' } });
+    expect(await deleteSentFile(brickId, people.sara.id, id)).toBe(true);
+    const files = await listBrickFiles(brickId, people.sara.id, (await getServerLimits()).files);
+    expect(files.sent.files.map((file) => file.name)).not.toContain('plan.txt');
+    signIn('sara');
+    const listed = await (await bin(new NextRequest(url('/trash')))).json();
+    expect(listed.files).toMatchObject([{ id, name: 'plan.txt', sizeBytes: 200 }]);
+    // Still takes room, and the uploader keeps it
+    expect((await overview('sara')).used).toBe(1200);
+    expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(0);
+    // Nobody else sees or restores it
+    signIn('omar');
+    expect((await (await bin(new NextRequest(url('/trash')))).json()).files).toEqual([]);
+    expect((await binAct(posted('/trash', { action: 'restore', id }))).status).toBe(404);
+    signIn('sara');
+    expect((await binAct(posted('/trash', { action: 'restore', id }))).status).toBe(200);
+    expect(await prisma.botFile.findUnique({ where: { id }, select: { textState: true, parts: { select: { text: true } } } })).toEqual({ textState: 'kept', parts: [{ text: 'plan' }] });
+  });
+
+  it('releases the stored file when the 30 days pass, not before', async () => {
+    const id = await sent('sara', brickId, 'old.txt', 10);
+    const then = new Date(Date.now() - 31 * 86_400_000);
+    await deleteSentFile(brickId, people.sara.id, id, then);
+    expect((await purgeOldTrash(new Date(then.getTime() + 29 * 86_400_000)))).toBe(0);
+    expect(await purgeOldTrash()).toBeGreaterThan(0);
+    expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(1);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
+  it('clears deleted files and second copies, keeping one of each', async () => {
+    const gone = await sent('sara', brickId, 'gone.pdf', 300);
+    await deleteSentFile(brickId, people.sara.id, gone);
+    await sent('sara', brickId, 'contract (again).pdf', 1000, hash('a'));
+    await sent('sara', brickId, 'unrelated.pdf', 1000, hash('b'));
+    signIn('sara');
+    const can = await (await clearable(new NextRequest(url('/clear')))).json();
+    expect(can.trash).toEqual({ bytes: 300, count: 1 });
+    expect(can.copies).toEqual({ bytes: 1000, count: 1 });
+    expect((await clear(posted('/clear', {}))).status).toBe(400);
+    expect((await clear(posted('/clear', { trash: true, copies: true }))).status).toBe(200);
+    const names = (await prisma.botFile.findMany({ where: { botId: brickId }, select: { name: true } })).map((file) => file.name).sort();
+    // The newest of the two copies is the one kept
+    expect(names).toEqual(['contract (again).pdf', 'plan.txt', 'unrelated.pdf']);
+    expect(await prisma.driveTrash.count({ where: { ownerId: people.sara.id } })).toBe(0);
+    expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(2);
+  });
+
+  it('keeps a copy someone else saw under another name, and joins who saw two copies of one name', async () => {
+    const seen = async (id: string, by: string[]) => prisma.botFile.update({ where: { id }, data: { seenBy: by } });
+    const nearby = await sent('sara', brickId, 'private name.pdf', 500, hash('c'));
+    await seen(nearby, [people.sara.uuid, people.omar.uuid]);
+    const newest = await sent('sara', brickId, 'other name.pdf', 500, hash('c'));
+    await seen(newest, [people.sara.uuid]);
+    expect((await copiesSize(people.sara.id)).count).toBe(0);
+    await prisma.botFile.update({ where: { id: nearby }, data: { name: 'other name.pdf' } });
+    expect(await removeCopies(people.sara.id)).toBe(1);
+    expect((await prisma.botFile.findUniqueOrThrow({ where: { id: newest } })).seenBy.sort()).toEqual([people.omar.uuid, people.sara.uuid].sort());
+    // It waits in Deleted files like anything else deleted
+    expect(await prisma.driveTrash.count({ where: { id: nearby } })).toBe(1);
+    await emptyTrash(people.sara.id);
+    await prisma.botFile.deleteMany({ where: { id: newest } });
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
+  it('leaves a second copy alone when clearing it would lose something or let more people read more', async () => {
+    const older = await sent('sara', brickId, 'poster.pdf', 500, hash('d'));
+    const newer = await sent('sara', brickId, 'poster.pdf', 500, hash('d'));
+    const set = (id: string, data: object) => prisma.botFile.update({ where: { id }, data });
+    const extra = async () => (await copiesSize(people.sara.id)).count;
+    const both = [people.sara.uuid, people.omar.uuid];
+    expect(await extra()).toBe(1);
+    // Joined, omar would read a caption or a request that was never put in front of them
+    await set(older, { seenBy: both });
+    await set(newer, { seenBy: [people.sara.uuid], line: 'for my eyes' });
+    expect(await extra()).toBe(0);
+    await set(newer, { line: null, madePrompt: 'my private request' });
+    expect(await extra()).toBe(0);
+    // Others saw it in a chat the kept one did not come in
+    await set(newer, { madePrompt: null, chatRef: 'dm-elsewhere' });
+    expect(await extra()).toBe(0);
+    await set(newer, { chatRef: 'dm-sara' });
+    expect(await extra()).toBe(1);
+    // Only the older one had its text read, or is stored here
+    await set(older, { textState: 'kept', textChars: 4 });
+    expect(await extra()).toBe(0);
+    await set(older, { textState: 'none', textChars: 0 });
+    await set(newer, { bucket: null, fileId: null, url: 'https://example.test/poster.pdf' });
+    expect(await extra()).toBe(0);
+    await prisma.botFile.deleteMany({ where: { id: { in: [older, newer] } } });
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
+  it('counts leftovers from the saved copy and asks the computer to clear them when it is next on', async () => {
+    await prisma.brickComputer.upsert({
+      where: { botId: brickId },
+      create: { botId: brickId, provider: 'fake', machine: 'resting', filesBytes: 400, filesSavedAt: new Date() },
+      update: { machine: 'resting', filesBytes: 400, filesSavedAt: new Date(), clearLeftoversAt: null },
+    });
+    copies.save(brickId, rawTar([
+      { name: './shop/package.json', data: '{}' },
+      { name: './shop/node_modules/a/index.js', data: 'x'.repeat(50) },
+      { name: './loose/node_modules/a.js', data: 'y'.repeat(9) },
+      { name: './.cache/pip/http/1', data: 'z'.repeat(20) },
+    ]));
+    signIn('sara');
+    const can = await (await clearable(new NextRequest(url('/clear')))).json();
+    expect(can.leftovers).toEqual({ bytes: 70, looking: false, bricks: [{ id: brickId, name: `Scout ${tag}`, bytes: 70 }] });
+    const done = await (await clear(posted('/clear', { leftovers: true }))).json();
+    expect(done.waiting).toEqual([`Scout ${tag}`]);
+    const computer = await prisma.brickComputer.findUniqueOrThrow({ where: { botId: brickId } });
+    expect(computer.clearLeftoversAt).not.toBeNull();
+    expect(computer.machine).toBe('resting');
+  });
+
+  it('refuses a new upload only once the typed amount is full, and Get more is answered by giving space', async () => {
+    expect(await driveRoomCheck(brickId, people.sara.id, 10 ** 12)).toBeNull();
+    await saveServerLimits({ files: { drive: 1 } }, people.root.id);
+    expect((await overview('sara')).limit).toBe(1024 ** 3);
+    await expect(sent('sara', brickId, 'huge.bin', 1024 ** 3)).rejects.toMatchObject({ code: 'drive_full' });
+    await sent('sara', brickId, 'small.txt', 5);
+    // A file sent without its size is taken only with room for the most it can be measured as
+    const unsized = await driveRoomCheck(brickId, people.sara.id, null, new Date());
+    expect(await prisma.$transaction((tx) => unsized!(tx))).toBe(true);
+    signIn('sara');
+    expect((await more(posted('/more', {}))).status).toBe(200);
+    expect((await overview('sara')).asked).toBe(true);
+    const put = (who: Who, gb: unknown) => {
+      signIn(who);
+      return give(new NextRequest(`http://localhost/api/admin/users/${people.sara.id}/drive`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ gb }) }), { params: Promise.resolve({ id: people.sara.id }) });
+    };
+    expect((await put('omar', 5)).status).toBe(403);
+    process.env.SUPER_ADMINS = people.root.email;
+    expect((await put('root', 0)).status).toBe(400);
+    expect((await put('root', 5)).status).toBe(200);
+    const after = await overview('sara');
+    expect(after.asked).toBe(false);
+    expect(after.limit).toBe(5 * 1024 ** 3);
+  });
+});

@@ -1,7 +1,9 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import type { FileLimits } from '@/lib/bot-files';
+import { lockStored, moveToTrash } from '@/lib/drive-trash';
 import { resultTotalsOf, resultsOf, type ResultDelivery } from '@/lib/computer-file-cards';
+import { readFilesList } from '@/lib/computer-files';
 
 /**
  * A Brick's files in one place (game #2003): what it made for its person, what they sent it, and, later, what is on its
@@ -28,12 +30,12 @@ export interface BrickFile {
 }
 
 /**
- * What is on the Brick's computer, from Orbit's last reading of it (game #2000). Never read from the computer itself:
- * looking at files never starts a computer that is off, and a resting one is not woken to be listed. Null until a Brick
- * has one.
+ * What is kept of the files on the Brick's computer, from Orbit's own record (game #2000). Never read from the computer
+ * itself: looking at files never starts a computer that is off, and a resting one is not woken to be listed. Null until a
+ * copy of them was saved. Browsing and downloading read that copy (lib/computer-browse).
  */
 export interface BrickComputerFiles {
-  /** on | resting | off: only `on` can be browsed; the rest show the last saved copy. */
+  /** `on` while Computer is on (working or resting), `off` once it is turned off. */
   state: 'on' | 'resting' | 'off';
   files: number;
   bytes: number;
@@ -193,7 +195,7 @@ async function totalOf(where: Prisma.BotFileWhereInput): Promise<{ count: number
 export async function listBrickFiles(botId: string, userId: string, limits: FileLimits, now: Date = new Date()): Promise<BrickFiles> {
   const madeWhere = liveWhere(botId, userId, 'made', limits, now);
   const sentWhere = liveWhere(botId, userId, 'sent', limits, now);
-  const [made, sent, madeTotal, sentTotal, artifacts, results, resultTotals] = await Promise.all([
+  const [made, sent, madeTotal, sentTotal, artifacts, results, resultTotals, computer] = await Promise.all([
     readPage(madeWhere, null, MADE_SHOWN),
     readPage(sentWhere, null, FILES_PAGE),
     totalOf(madeWhere),
@@ -202,15 +204,27 @@ export async function listBrickFiles(botId: string, userId: string, limits: File
     // What the Brick's computer made for the person: the latest of them, and all of them counted
     resultsOf(botId, userId),
     resultTotalsOf(botId, userId),
+    computerOf(botId),
   ]);
   return {
     made: { ...made, total: madeTotal.count + artifacts, artifacts, fileTotal: madeTotal.count },
     sent: { ...sent, total: sentTotal.count },
-    // Nothing on a computer until a Brick has one (game #2000)
-    computer: null,
+    computer,
     results: results.map((result) => ({ id: result.id, name: result.name, sizeBytes: result.bytes, job: result.jobTitle, at: result.at.toISOString(), delivery: result.delivery })),
     count: madeTotal.count + sentTotal.count + resultTotals.count,
     bytes: madeTotal.bytes + sentTotal.bytes + resultTotals.bytes,
+  };
+}
+
+/** What Orbit's own record says is kept of the computer's files. Null until a copy was saved: there is nothing to browse or download before that. */
+async function computerOf(botId: string): Promise<BrickComputerFiles | null> {
+  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { enabled: true, filesBytes: true, filesSavedAt: true, filesList: true } });
+  if (!row?.filesSavedAt) return null;
+  return {
+    state: row.enabled ? 'on' : 'off',
+    files: readFilesList(row.filesList)?.items.length ?? 0,
+    bytes: Number(row.filesBytes),
+    savedAt: row.filesSavedAt.toISOString(),
   };
 }
 
@@ -237,25 +251,17 @@ export async function listBrickFilesPage(
 /**
  * Delete a file the person sent their Brick. False when it is not one of theirs to delete: someone else's, one the Brick
  * made (those are the person's to keep, and are deleted from Your artifacts), or one that is gone. The Brick can no
- * longer find, read or send it, the text kept from it goes with it, and an uploader file waits in the removal list until
- * the bot server has taken it out of the uploader (see lib/bot-file-removals.ts), unless another row still opens the same stored file.
+ * longer find, read or send it at once. It waits 30 days in the person's Deleted files (lib/drive-trash.ts), and the
+ * uploader's copy goes when it is cleared from there or those days pass.
  */
-export async function deleteSentFile(botId: string, userId: string, fileId: string): Promise<boolean> {
+export async function deleteSentFile(botId: string, userId: string, fileId: string, now: Date = new Date()): Promise<boolean> {
   const row = await prisma.botFile.findFirst({ where: { id: fileId, botId, ownerId: userId, source: 'person' }, select: { id: true, bucket: true, fileId: true } });
   if (!row) return false;
   const { bucket, fileId: stored } = row;
   return prisma.$transaction(async (tx) => {
-    // The same stored file can be named by more than one row. Rows of one stored file are deleted one at a time, so of two that delete
-    // the last two rows at the same moment, the second sees the first one gone and queues the removal; neither leaves the file behind
-    if (bucket && stored) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`bot-file:${bucket}:${stored}`}, 0))`;
-    const deleted = await tx.botFile.deleteMany({ where: { id: row.id } });
-    if (deleted.count === 0) return false;
-    if (bucket && stored) {
-      // The uploader's file goes only when no other row still opens it
-      const stillUsed = await tx.botFile.count({ where: { bucket, fileId: stored } });
-      if (stillUsed === 0) await tx.botFileRemoval.upsert({ where: { bucket_fileId: { bucket, fileId: stored } }, update: {}, create: { botId, bucket, fileId: stored } });
-    }
-    return true;
+    // The same stored file can be named by more than one row, and rows of one stored file change one at a time
+    if (bucket && stored) await lockStored(tx, bucket, stored);
+    return moveToTrash(tx, row.id, userId, now);
   });
 }
 
