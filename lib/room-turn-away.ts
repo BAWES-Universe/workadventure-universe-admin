@@ -309,10 +309,18 @@ async function tellRule(game: Game, room: ClosedRoom, roomUrl: string): Promise<
  */
 async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, inside: string[], bricks: string[]): Promise<void> {
   const leaving = await whoCannotStay(room, inside);
+  // The game may fail one of these (a back server it could not reach): the others are still sent, then it is reported
+  const failed: unknown[] = [];
+  const send = async (userUuids: string[], member: boolean) => {
+    try {
+      await sendOut(game, roomUrl, userUuids, await closedRoomScreen(room, true, member));
+    } catch (error) {
+      failed.push(error);
+    }
+  };
   for (const member of [true, false]) {
     const people = leaving.filter((person) => person.member === member);
-    if (people.length === 0) continue;
-    await sendOut(game, roomUrl, people.map((person) => person.userUuid), await closedRoomScreen(room, true, member));
+    if (people.length > 0) await send(people.map((person) => person.userUuid), member);
   }
   // Asked as the door asks it, by the room's address today, so a Brick that may be here is never sent out
   const address = roomUrlOf(game.playUrl, room);
@@ -325,9 +333,10 @@ async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, insid
       return answer.status === 'fulfilled' && !answer.value;
     })
     .map((botId) => `bot-${botId}`);
-  if (out.length > 0) await sendOut(game, roomUrl, out, await closedRoomScreen(room, true, false));
+  if (out.length > 0) await send(out, false);
   // Last, so a game that cannot take it still sends people out
   await tellRule(game, room, roomUrl);
+  if (failed.length > 0) throw failed[0];
 }
 
 /**
