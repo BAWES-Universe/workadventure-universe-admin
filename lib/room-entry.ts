@@ -241,6 +241,21 @@ export async function openToKeys(room: {
   return [...new Set([ADMIN_KEY, ...opens.map((role) => role.key), ...accounts.map((account) => account.uuid)])].join(',');
 }
 
+/**
+ * What the game is told about who may be named a room. `roomPrivate`: the room, its world or its universe is private.
+ * `openTo`: the roles that open it, or "*" for a room that is private by itself in a public world and universe, where
+ * visitors stand beside members and no role says which is which.
+ */
+export async function roomRuleOf(room: {
+  isPublic: boolean;
+  enterRoleIds?: string[] | null;
+  world: { universeId: string; isPublic: boolean; universe: { isPublic: boolean } };
+}): Promise<{ openTo: string; roomPrivate: boolean }> {
+  const around = room.world.isPublic && room.world.universe.isPublic;
+  const openTo = (await openToKeys(room)) || (!room.isPublic && around ? '*' : '');
+  return { openTo, roomPrivate: !room.isPublic || !around };
+}
+
 /** Whether their tags there let them edit the world's rooms: the same check the room's own save makes. */
 export async function editsRoomsIn(userId: string, worldId: string): Promise<boolean> {
   const membership = await prisma.worldMember.findFirst({

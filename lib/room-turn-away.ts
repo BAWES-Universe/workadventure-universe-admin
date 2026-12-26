@@ -8,7 +8,7 @@ import { memberWorldIdsOf } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { SHARING_KEYS, shareRoomFromRows } from '@/lib/people-settings';
 import { brickIsHereFor } from '@/lib/brick-visit';
-import { openToKeys, roomsOpenByRoleFor } from '@/lib/room-entry';
+import { roomRuleOf, roomsOpenByRoleFor } from '@/lib/room-entry';
 import { canSeeRoom, isRestricted, type VisibleRoomRecord } from '@/lib/room-visibility';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { buildPlayUri, parsePlayUri } from '@/lib/utils';
@@ -262,17 +262,26 @@ export async function hiddenFrom(viewerId: string | null, userIds: string[]): Pr
   );
 }
 
-/** Asks the game to send these out of the room at this address, with this screen. */
+/**
+ * Asks the game to send these out of the room at this address, with this screen. A batch it fails does not stop the
+ * ones after it; the first failure is thrown at the end.
+ */
 async function sendOut(game: Game, roomUrl: string, userUuids: string[], screen: Awaited<ReturnType<typeof closedRoomScreen>>): Promise<void> {
+  const failed: unknown[] = [];
   for (let from = 0; from < userUuids.length; from += BATCH) {
-    const response = await fetch(new URL('/room/turn-away', game.playUrl), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: game.token },
-      body: JSON.stringify({ roomUrl, userUuids: userUuids.slice(from, from + BATCH), screen }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (!response.ok) throw new Error(`The game answered ${response.status} to turning people away`);
+    try {
+      const response = await fetch(new URL('/room/turn-away', game.playUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: game.token },
+        body: JSON.stringify({ roomUrl, userUuids: userUuids.slice(from, from + BATCH), screen }),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      if (!response.ok) throw new Error(`The game answered ${response.status} to turning people away`);
+    } catch (error) {
+      failed.push(error);
+    }
   }
+  if (failed.length > 0) throw failed[0];
 }
 
 /**
@@ -292,12 +301,12 @@ async function bricksIn(rooms: ClosedRoom[]): Promise<Map<string, string[]>> {
   return placed;
 }
 
-/** Tells the game which roles the room at this address is open to, so those who stay are shown accordingly. */
+/** Tells the game who may now be named the room at this address, so those who stay are shown accordingly. */
 async function tellRule(game: Game, room: ClosedRoom, roomUrl: string): Promise<void> {
   const response = await fetch(new URL('/room/rule', game.playUrl), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: game.token },
-    body: JSON.stringify({ roomUrl, openTo: await openToKeys(room) }),
+    body: JSON.stringify({ roomUrl, ...(await roomRuleOf(room)) }),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`The game answered ${response.status} to a room's new rule`);
@@ -309,10 +318,18 @@ async function tellRule(game: Game, room: ClosedRoom, roomUrl: string): Promise<
  */
 async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, inside: string[], bricks: string[]): Promise<void> {
   const leaving = await whoCannotStay(room, inside);
+  // The game may fail one of these (a back server it could not reach): the others are still sent, then it is reported
+  const failed: unknown[] = [];
+  const send = async (userUuids: string[], member: boolean) => {
+    try {
+      await sendOut(game, roomUrl, userUuids, await closedRoomScreen(room, true, member));
+    } catch (error) {
+      failed.push(error);
+    }
+  };
   for (const member of [true, false]) {
     const people = leaving.filter((person) => person.member === member);
-    if (people.length === 0) continue;
-    await sendOut(game, roomUrl, people.map((person) => person.userUuid), await closedRoomScreen(room, true, member));
+    if (people.length > 0) await send(people.map((person) => person.userUuid), member);
   }
   // Asked as the door asks it, by the room's address today, so a Brick that may be here is never sent out
   const address = roomUrlOf(game.playUrl, room);
@@ -325,14 +342,15 @@ async function turnAwayFrom(game: Game, room: ClosedRoom, roomUrl: string, insid
       return answer.status === 'fulfilled' && !answer.value;
     })
     .map((botId) => `bot-${botId}`);
-  if (out.length > 0) await sendOut(game, roomUrl, out, await closedRoomScreen(room, true, false));
+  if (out.length > 0) await send(out, false);
   // Last, so a game that cannot take it still sends people out
   await tellRule(game, room, roomUrl);
+  if (failed.length > 0) throw failed[0];
 }
 
 /**
- * After a room kept to chosen roles is opened to everyone: tells the game its rule as it now stands, so those inside
- * are shown by the room's name again. It never fails the change.
+ * After a change that opens a room, or the place around a private one: tells the game its rule as it now stands, so
+ * those inside are shown accordingly. It never fails the change.
  */
 export async function tellGameRoomRule(roomId: string): Promise<void> {
   const game = gameAddress();
@@ -375,6 +393,34 @@ async function onePass(rooms: ClosedRoom[]): Promise<void> {
       }
     }
   }
+}
+
+/**
+ * After a world or universe turns public: who may be named the rooms in it has changed, those that stay private now
+ * having visitors around them. The game is told about every room there with somebody in it, and again shortly after.
+ * It never fails the change.
+ */
+export async function tellGameRoomsInside(where: Prisma.RoomWhereInput): Promise<void> {
+  const game = gameAddress();
+  if (!game) return;
+  const tell = async () => {
+    try {
+      const rooms = await prisma.room.findMany({ where, select: CLOSED_ROOM_SELECT });
+      if (rooms.length === 0) return;
+      const addresses = await addressesOf(game.playUrl, rooms);
+      const inside = await peopleAt(game, [...addresses.values()].flat());
+      const occupied = rooms.flatMap((room) =>
+        (addresses.get(room.id) ?? []).filter((url) => inside.get(url)?.length).map((url) => ({ room, url })));
+      for (let from = 0; from < occupied.length; from += ROOMS_AT_ONCE) {
+        await Promise.all(occupied.slice(from, from + ROOMS_AT_ONCE).map(({ room, url }) => tellRule(game, room, url)));
+      }
+    } catch (error) {
+      console.error('Could not tell the game about the rooms of a place turned public:', error);
+      Sentry.captureException(error);
+    }
+  };
+  setTimeout(() => void tell(), LOOK_AGAIN_MS).unref?.();
+  await tell();
 }
 
 /** Not open to just anyone: the room itself, or its world or universe, is private. */

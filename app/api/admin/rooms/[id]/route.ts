@@ -202,7 +202,7 @@ export async function PATCH(
   let listSaved = false;
   // Set once a change that can close the room is about to be saved
   let closingRoomId: string | null = null;
-  // Set when a room kept to chosen roles is about to be opened to everyone
+  // Set when a private room, or one kept to chosen roles, is about to be opened
   let openedRoomId: string | null = null;
   try {
     // Check if using admin token or session
@@ -373,7 +373,7 @@ export async function PATCH(
     }
     
     if (updateData.isPublic === false || updateData.enterRoleIds !== undefined) closingRoomId = id;
-    if ((data.isPublic ?? existing.isPublic) && existing.enterRoleIds?.length) openedRoomId = id;
+    if ((data.isPublic ?? existing.isPublic) && (!existing.isPublic || existing.enterRoleIds?.length)) openedRoomId = id;
 
     const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
     const play = configuredPlayUrl();

@@ -10,7 +10,7 @@ import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom, canSeeWorld, isRestricted } from '@/lib/room-visibility';
 import { editsRoomsIn, roomsOpenByRole } from '@/lib/room-entry';
-import { turnAwayThoseInside } from '@/lib/room-turn-away';
+import { tellGameRoomsInside, turnAwayThoseInside } from '@/lib/room-turn-away';
 
 const updateWorldSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -264,6 +264,7 @@ export async function PATCH(
     });
     // Closing the world closes its rooms to whoever is not a member of it
     if (existing.isPublic && data.isPublic === false) await turnAwayThoseInside({ worldId: id });
+    if (!existing.isPublic && data.isPublic === true) await tellGameRoomsInside({ worldId: id });
     
     return NextResponse.json(world);
   } catch (error) {

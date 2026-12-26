@@ -32,6 +32,8 @@ export interface FetchMemberDataByUuidSuccessResponse {
   chatID?: string;
   /** Role keys that open this room, joined by commas; only for a room open to chosen roles. */
   roomOpenTo?: string;
+  /** The room, its world or its universe is private. */
+  roomPrivate?: boolean;
 }
 
 export type FetchMemberDataByUuidResponse = 
