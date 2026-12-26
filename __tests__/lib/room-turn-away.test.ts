@@ -230,6 +230,17 @@ describe('turning away the people inside', () => {
     expect(fetchMock.mock.calls.filter(([url]) => (url as URL).pathname === '/room/rule')).toHaveLength(12);
   });
 
+  it('tells every room of a newly public place when who is inside cannot be read', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    db.room.findMany.mockResolvedValue([room, { ...room, id: 'lobby', slug: 'lobby' }]);
+    gameWith(() => ['u-ali']);
+    const game = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: URL, init: RequestInit) =>
+      url.pathname === '/room/people' ? new Response('Back is away', { status: 503 }) : game(url, init));
+    await tellGameRoomsInside({ worldId: 'w' });
+    expect(fetchMock.mock.calls.filter(([url]) => (url as URL).pathname === '/room/rule')).toHaveLength(2);
+  });
+
   it('tells the game again about every occupied room of a place that turned public, and no empty one', async () => {
     const around = { ...room.world, isPublic: true, universe: { ...room.world.universe, isPublic: true } };
     db.room.findMany.mockResolvedValue([
