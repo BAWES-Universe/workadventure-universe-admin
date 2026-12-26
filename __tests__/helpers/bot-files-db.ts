@@ -130,6 +130,8 @@ const client: Row = {
       return { count: data.length };
     },
   },
+  // No Brick of these tests is purged
+  brickPurge: { count: async () => 0 },
   nearbySharedItem: {
     findMany: async ({ where }: Row) => db.shared.filter((fileId) => where.fileId.in.includes(fileId)).map((fileId) => ({ fileId })),
   },
@@ -151,11 +153,7 @@ const client: Row = {
     // And which of them are already on their way out of the uploader (goingCopies)
     if ((_strings as TemplateStringsArray).join('').includes('handed_at')) return db.removals.filter((row) => (row.handedAt || row.removedAt) && ids.values.includes(row.fileId)).map((row) => ({ id: row.fileId }));
     const last = (value: unknown) => String(value).split('?')[0].replace(/^.*\//, '');
-    const named = [
-      ...db.files.filter((file) => file.url).map((file) => ({ id: last(file.url), user_id: null })),
-      ...db.shared.map((fileId) => ({ id: last(fileId), user_id: 'someone-else' })),
-    ];
-    return named.filter((one) => ids.values.includes(one.id));
+    return db.files.filter((file) => file.url && ids.values.includes(last(file.url))).map((file) => ({ id: last(file.url) }));
   },
   $transaction: async (steps: Promise<unknown>[] | ((tx: Row) => Promise<unknown>)) => (typeof steps === 'function' ? steps(client) : Promise.all(steps)),
 };

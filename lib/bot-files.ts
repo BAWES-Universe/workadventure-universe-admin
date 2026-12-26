@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { purgedUnderLock } from '@/lib/brick-purge-lock';
 import type { Prisma } from '@prisma/client';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
@@ -371,7 +372,9 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   const who = await resolvePerson(input.person);
   const row = await prisma.$transaction(
     async (tx) => {
-      // The Brick before its counter, the order a purge takes them in
+      // The purge's lock, then the Brick, then its counter: the order a purge takes them in. A file is added before the purge
+      // reads what it has to take out of the uploader, or not at all
+      if (await purgedUnderLock(tx, input.botId)) throw new BotFileError('bot_not_found', 404, 'No such Brick.');
       await tx.$executeRaw`SELECT 1 FROM "bots" WHERE "id" = ${input.botId} FOR KEY SHARE`;
       // Before the counter: a Forget takes its turn with the deletes first, then the counter
       const stored = 'fileId' in store ? store.fileId : linkedFileId(store.url);

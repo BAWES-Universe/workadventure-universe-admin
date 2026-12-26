@@ -398,7 +398,9 @@ describe('files in bot chats (game #1508)', () => {
       await stored(guest, 'sent-nearby');
       db.files[db.files.length - 1].chatKind = 'nearby';
       expect(await pruneGoneFiles({ now: later })).toBe(4);
-      expect(db.removals.map((row) => row.fileId)).toEqual(['alone']);
+      // One a shared list names is listed too: the handout holds it back while the list does (pendingFileRemovals)
+      expect(db.removals.map((row) => row.fileId).sort()).toEqual(['alone', 'on-a-shared-list']);
+      expect(db.removals.every((row) => row.waitsForLists)).toBe(true);
     });
 
     it('takes a signed-in file after the days files can be found, and a guest\'s only on their own day', async () => {
