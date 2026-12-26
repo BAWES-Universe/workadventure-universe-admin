@@ -99,7 +99,7 @@ describe('keyModels', () => {
     db.findUnique.mockResolvedValue({ settings: { kind: 'claude', caps: { vision: true } }, endpoint: key.endpoint, model: key.model });
     await keyModels(key);
     expect(db.updateMany).toHaveBeenCalledWith({
-      where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: key.model },
+      where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: key.model, settings: { equals: expect.anything() } },
       data: { settings: { kind: 'claude', caps: { vision: true }, modelFacts: { 'claude-haiku-5-5': { vision: true, tools: true, context: 200000 } }, modelCount: LIST.models.length } },
     });
     db.updateMany.mockClear();

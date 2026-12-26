@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
-import { cleanFacts, lendModels, modelFactsOf, servedModel } from '@/lib/ai-key-model-list';
+import { cleanFacts, isRefusedModel, lendModels, modelFactsOf, noModelWorks, refusedModels, servedModel } from '@/lib/ai-key-model-list';
 import { readReplyLimits, type ReplyLimits } from '@/lib/bot-limit-values';
 
 export type { AiKeyKind };
@@ -53,6 +53,8 @@ export interface AiKeySummary {
   refusedReplies: number;
   /** The owner's own Bricks on this key whose replies the model refused (none unless the key is refusing), with the model each replies with: the only ones its buttons act on. */
   bricks: { id: string; name: string; model: string | null }[];
+  /** Models its provider refuses on this key: offered to nobody and served to no Brick until each answers again. */
+  notWorking: string[];
   /** What its bots do while it is down. */
   ifDown: 'universe-ai' | 'stop';
   /** The reply limits of bots on this key (#666), the recommended value for any its owner never changed. */
@@ -134,8 +136,9 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     const settings = (row.settings ?? {}) as { kind?: unknown; modelCount?: unknown };
     // Each of the owner's Bricks on this key has its own run, shown from its third refusal: one refused once is not shown with another's
     const runs = row.downSince ? {} : readRefusedBricks(row.refusedBricks);
+    // ...and only while it still replies on the model it picked: on one marked Not working it is served another, so "nothing moves" would not be so
     const refused = bricks
-      .filter((brick) => brick.aiProviderRef === row.providerId && (runs[brick.id] ?? 0) >= REFUSED_REPLIES_TO_SHOW)
+      .filter((brick) => brick.aiProviderRef === row.providerId && (runs[brick.id] ?? 0) >= REFUSED_REPLIES_TO_SHOW && !isRefusedModel(row.settings, brick.aiModel ?? row.model ?? ''))
       .map((brick) => ({ id: brick.id, name: brick.name, model: brick.aiModel ?? row.model, count: runs[brick.id] }));
     const refusedBricks = refused.map((brick) => ({ id: brick.id, name: brick.name, model: brick.model }));
     const info = kindInfo(settings.kind);
@@ -163,7 +166,8 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
             bots: bots
               .filter((bot) => bot.aiProviderRef === row.providerId && bot.room?.world.universeId === lend.universe.id)
               .map((bot) => {
-                const model = servedModel(bot, row, models);
+                // With every model it may use refused it replies on none of this key's, so none is named
+                const model = noModelWorks(bot, row, models) ? null : servedModel(bot, row, models);
                 return { id: bot.id, name: bot.name, replies: repliesOf.get(`${row.providerId}:${bot.id}`) ?? 0, model, output: model ? modelFactsOf(row, model).output ?? null : null };
               }),
           };
@@ -174,6 +178,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       // Refusing only while a Brick of the owner's that was refused is still on this key: one moved off it (or deleted) leaves nothing to fix here
       refusedReplies: refused.length > 0 ? Math.max(...refused.map((brick) => brick.count)) : 0,
       bricks: refusedBricks,
+      notWorking: Object.keys(refusedModels(row.settings)).sort(),
       ifDown: isIfDown(row.ifDown) ? row.ifDown : 'universe-ai',
       limits: readReplyLimits(row.replyLimits),
       createdAt: row.createdAt.toISOString(),

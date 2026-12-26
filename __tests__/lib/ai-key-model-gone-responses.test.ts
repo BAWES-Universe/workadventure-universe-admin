@@ -21,6 +21,7 @@ jest.mock('@/lib/db', () => ({
   },
 }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn() }));
+jest.mock('@/lib/ai-key-model-marks', () => ({ markModels: jest.fn(), tellStillMarked: jest.fn() }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn() }));
 jest.mock('@/lib/ai-key-model-list', () => ({ ...jest.requireActual('@/lib/ai-key-model-list'), keyModels: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn() }));
@@ -132,7 +133,7 @@ describe('the shared default is never changed on proof from an earlier configura
     onlyThroughResponses();
     provider.updateMany.mockResolvedValue({ count: 1 });
     await moveBotOffGoneModel(row, `brick-${count}`);
-    expect(provider.updateMany.mock.calls[0][0].data).toMatchObject({ model: 'other' });
+    expect(provider.updateMany.mock.calls.some(([args]) => args.data.model === 'other')).toBe(true);
     expect(db.bot.findMany).toHaveBeenCalled();
   });
 
