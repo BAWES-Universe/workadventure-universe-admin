@@ -41,10 +41,21 @@ it('saves a key the app accepts, under the header chosen, and records it', async
   expect(body).toMatchObject({ saved: true, check: 'accepted' });
   expect(check).toHaveBeenCalledWith(expect.objectContaining({ authConfig: 'enc:new', keyHeader: null }));
   // Google's own name is not stored: it keeps following the address
-  expect(db.updateMany.mock.calls[0][0].data).toEqual({ authConfig: 'enc:new', keyHeader: null });
+  expect(db.updateMany.mock.calls[0][0].data).toEqual({ authConfig: 'enc:new', keyHeader: null, reconnectedAt: expect.any(Date), lastWorkedAt: null });
   expect(db.updateMany.mock.calls[0][0].where).toMatchObject({ authConfig: 'enc:old', keyHeader: 'X-API-Key' });
-  expect(markToolReconnected).toHaveBeenCalledWith('s1', null);
-  expect(recordCheck).toHaveBeenCalled();
+  const savedAt = db.updateMany.mock.calls[0][0].data.reconnectedAt as Date;
+  expect(markToolReconnected).toHaveBeenCalledWith('s1', null, savedAt);
+  expect((recordCheck as jest.Mock).mock.calls[0][3].getTime()).toBe(savedAt.getTime() + 1);
+  // The Test is kept only while this key is still the one saved
+  expect(db.updateMany.mock.calls[1][0].where).toMatchObject({ authConfig: 'enc:new', keyHeader: null });
+});
+
+it('sends no key to an address without https', async () => {
+  db.findUnique.mockResolvedValue({ ...ROW, serverUrl: 'http://mcp.example.com/mcp' });
+  const { status, body } = await call({ key: 'new' });
+  expect(status).toBe(400);
+  expect(body).toMatchObject({ code: 'needs-https' });
+  expect(check).not.toHaveBeenCalled();
 });
 
 it('does not save a key the app refuses: the one in use stays', async () => {
@@ -58,7 +69,7 @@ it('does not save a key the app refuses: the one in use stays', async () => {
 
 it('keeps the saved key when only the header name changes', async () => {
   await call({ header: 'X-Goog-Api-Key' });
-  expect(db.updateMany.mock.calls[0][0].data).toEqual({ authConfig: 'enc:old', keyHeader: null });
+  expect(db.updateMany.mock.calls[0][0].data).toEqual({ authConfig: 'enc:old', keyHeader: null, reconnectedAt: expect.any(Date), lastWorkedAt: null });
 });
 
 it('saves a key that cannot be checked and says so', async () => {

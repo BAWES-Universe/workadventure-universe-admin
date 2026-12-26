@@ -178,5 +178,47 @@ describe('checkMcpApp', () => {
     expect(result.errorBody).not.toContain(late);
     expect(didNotAnswer(result)).toBe(down);
   });
-});
 
+  const rpc = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  /** The pretend app, with one request answered another way. */
+  function but(instead: (method: string, keyed: boolean, seen: number) => Response | null) {
+    app({ header: 'X-Goog-Api-Key' });
+    const usual = global.fetch;
+    const seen: Record<string, number> = {};
+    const sent: string[] = [];
+    global.fetch = (async (url: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE') return usual(url, init);
+      const method = JSON.parse(String(init?.body)).method as string;
+      const keyed = !!(init?.headers as Record<string, string>)['X-Goog-Api-Key'];
+      const id = `${method}:${keyed}`;
+      seen[id] = (seen[id] ?? 0) + 1;
+      sent.push(id);
+      return instead(method, keyed, seen[id]) ?? usual(url, init);
+    }) as unknown as typeof fetch;
+    return sent;
+  }
+
+  it('reads a refusal in words from the look without the key too', async () => {
+    but((method, keyed) => (method === 'initialize' && !keyed ? rpc({ jsonrpc: '2.0', id: 'init', error: { code: -32000, message: 'Invalid API key' } }) : null));
+    expect(await checkMcpApp(STITCH)).toMatchObject({ check: 'accepted', proof: 'call' });
+  });
+
+  it('says refused when the key is turned away as the app is opened for the call', async () => {
+    but((method, keyed, seen) => (method === 'initialize' && keyed && seen > 1 ? rpc({ error: 'no' }, 401) : null));
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: false, check: 'refused', status: 401 });
+  });
+
+  it('does not call a tool that stopped being read-only since it was picked', async () => {
+    const sent = but((method, keyed, seen) =>
+      method === 'tools/list' && keyed && seen > 1 ? rpc({ jsonrpc: '2.0', id: '1', result: { tools: [{ name: 'list_projects', annotations: { destructiveHint: true } }] } }) : null,
+    );
+    await checkMcpApp(STITCH);
+    expect(sent.filter((one) => one === 'tools/call:true')).toEqual([]);
+  });
+
+  it('never takes an answer it could not read to the end for a plain outage', async () => {
+    const page = `Service Unavailable ${' '.repeat(9000)} Invalid API key`;
+    global.fetch = (async () => new Response(page, { status: 503 })) as unknown as typeof fetch;
+    expect(didNotAnswer(await checkMcpApp(STITCH))).toBe(false);
+  });
+});

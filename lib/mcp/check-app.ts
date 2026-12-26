@@ -33,6 +33,13 @@ export function didNotAnswer(result: CheckedResult): boolean {
   return result.error === 'Connection timed out after 10 seconds' || result.error === NOT_AN_MCP_SERVER.notReached;
 }
 
+// Some say a key is wrong in words only: with another status (400, 500), or inside an answer that is otherwise fine (200)
+function turnedAway(result: CheckedResult): boolean {
+  if (result.status === 401 || result.status === 403) return true;
+  const nothingThere = [404, 405, 410].includes(result.status ?? 0);
+  return !nothingThere && [result.error, result.errorBody].some((words) => refusedAtTheDoor(words ?? '', result.status));
+}
+
 /**
  * Asks an app's link whether it accepts what this App sends. A list of tools proves nothing when the app shows it to anyone (some do),
  * so it is also asked for without the sign-in, and when it answers the same, one tool that only reads and needs nothing typed in is
@@ -42,10 +49,7 @@ export async function checkMcpApp(server: Server): Promise<CheckedResult> {
   const sends = (server.authType !== 'none' && !!server.authConfig) || Object.keys(server.headers ?? {}).length > 0;
   const result = await testMcpConnection(server);
   if (!result.success) {
-    // Some say a key is wrong in words only: with another status (400, 500), or inside an answer that is otherwise fine (200)
-    const nothingThere = [404, 405, 410].includes(result.status ?? 0);
-    const turnedAway = result.status === 401 || result.status === 403 || (!nothingThere && [result.error, result.errorBody].some((words) => refusedAtTheDoor(words ?? '', result.status)));
-    return sends && turnedAway ? { ...result, check: 'refused' } : result;
+    return sends && turnedAway(result) ? { ...result, check: 'refused' } : result;
   }
   if (!sends) return { ...result, check: 'not-needed' };
 
@@ -60,11 +64,13 @@ export async function checkMcpApp(server: Server): Promise<CheckedResult> {
   };
   const anyone = await testMcpConnection(anonymous);
   // Turned away without the key. That alone is as far as an app with nothing safe to call can be checked
-  const closed = !anyone.success && (anyone.status === 401 || anyone.status === 403);
+  const closed = !anyone.success && turnedAway(anyone);
   const atTheDoor = closed ? ({ ...result, check: 'accepted', proof: 'list' } as const) : ({ ...result, check: 'unchecked' } as const);
   if (!result.probe) return atTheDoor;
 
-  const mine = (await testMcpConnection(server, { call: result.probe })).called;
+  // The call opens the app again, and it can be turned away there before anything is called
+  const probed = await testMcpConnection(server, { call: result.probe });
+  const mine: typeof probed.called = !probed.success && turnedAway(probed) ? { result: 'refused', status: probed.status ?? null, errorBody: probed.errorBody ?? null } : probed.called;
   if (mine?.result === 'refused') {
     return {
       ...result,

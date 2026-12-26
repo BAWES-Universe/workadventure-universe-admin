@@ -60,6 +60,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (row.connectionId) return json(request, { error: 'This app is changed on its own page in Apps, for every Brick that uses it' }, 409);
     if (row.authType !== 'api-key' && row.authType !== 'bearer') return json(request, { error: 'This app has no key to replace' }, 400);
 
+    // A key is not sent over a connection that others on the way can read
+    if (!URL.canParse(row.serverUrl) || new URL(row.serverUrl).protocol !== 'https:') {
+      return json(request, { error: 'This app’s address doesn’t start with https://, so a key can’t be sent to it.', code: 'needs-https' }, 400);
+    }
+
     const key = parsed.data.key || null;
     if (key) {
       const bad = unsendableCharacter(key);
@@ -108,15 +113,19 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // Only an app that did not answer at all has a new key saved unchecked.
     if (changed && (result.check === 'refused' || (!result.success && !didNotAnswer(result)))) return json(request, { saved: false, ...answer });
 
+    // Written with the key itself: from here on, what was seen of the one before it is old news, even if the rest below is cut off
+    const savedAt = new Date();
     const written = await prisma.botMcpServer.updateMany({
       // Extra headers saved while the key was being checked were not part of the check
       where: { id: serverId, botId, serverUrl: row.serverUrl, authType: row.authType, authConfig: row.authConfig, keyHeader: row.keyHeader, headers: { equals: saved ?? Prisma.AnyNull } },
-      data: { authConfig, keyHeader, ...(removed ? { headers: headers ?? {} } : {}) },
+      data: { authConfig, keyHeader, ...(removed ? { headers: headers ?? {} } : {}), ...(changed ? { reconnectedAt: savedAt, lastWorkedAt: null } : {}) },
     });
     if (written.count !== 1) return json(request, { error: 'This app was changed while it was being saved. Reload it and try again.' }, 409);
-    if (changed) await markToolReconnected(serverId, userId);
-    await recordCheck(botId, serverId, result, new Date());
-    await prisma.botMcpServer.update({ where: { id: serverId }, data: { lastTestedAt: new Date(), lastTestResult: storedResult(result) } });
+    if (changed) await markToolReconnected(serverId, userId, savedAt);
+    // Dated just after this key was saved, so a key saved after it is newer than all of this
+    await recordCheck(botId, serverId, result, new Date(savedAt.getTime() + 1));
+    // Kept only while this key is still the one saved
+    await prisma.botMcpServer.updateMany({ where: { id: serverId, botId, serverUrl: row.serverUrl, authConfig, keyHeader }, data: { lastTestedAt: new Date(), lastTestResult: storedResult(result) } });
 
     return json(request, { saved: true, ...answer });
   } catch (error) {

@@ -71,4 +71,10 @@ describe('words that read as a refusal', () => {
     for (const words of ['API keys are not supported by this API', 'Request is missing required authentication credential', 'invalid_token', 'Invalid API key', 'Unauthorized']) expect(readsAsRefusal(words)).toBe(true);
     for (const words of ['PERMISSION_DENIED: you cannot delete this project', 'Invalid page token', 'Project not found', 'Rate limit exceeded']) expect(readsAsRefusal(words)).toBe(false);
   });
+
+  it('takes a plain "too many requests" as a moment to wait out, not one about the caller', () => {
+    const busy = (errorBody: string) => appStatus({ ...key, lastTestedAt: T1, lastTestResult: { success: false, toolCount: 0, toolNames: [], status: 429, error: 'HTTP 429: Too Many Requests', errorBody } }).kind;
+    expect(busy('')).toBe('not-answering');
+    expect(busy('Your plan does not include this')).toBe('failed');
+  });
 });

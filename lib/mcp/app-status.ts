@@ -1,5 +1,6 @@
 import type { McpTestResult } from '@/lib/mcp/test-result';
 import type { AppCheck } from '@/lib/mcp/check-app';
+import { saysOnlyDown } from '@/lib/mcp/refusal';
 
 /**
  * The one thing a custom App's card says about it. Pure: the card only draws it.
@@ -64,7 +65,9 @@ export function appStatus(app: AppFacts): AppStatus {
 
   if (test && !test.success && testedAt >= workedAt) {
     if (test.check === 'refused' || test.status === 401 || test.status === 403) return lost(app.lastTestedAt ?? null);
-    const silent = (test.status ?? 0) >= 500 || /timed out|couldn’t reach/i.test(test.error ?? '');
+    // "Too many requests" with nothing about the caller is a moment to wait out, like a gateway's answer
+    const busy = test.status === 429 && saysOnlyDown(test.error ?? '', test.errorBody ?? '');
+    const silent = busy || (test.status ?? 0) >= 500 || /timed out|couldn’t reach/i.test(test.error ?? '');
     return { kind: silent ? 'not-answering' : 'failed', at: app.lastTestedAt ?? null };
   }
   if (app.lastWorkedAt) return { kind: 'working', at: app.lastWorkedAt };

@@ -33,6 +33,8 @@ export interface McpServer {
   oauthExpiresAt?: string | null;
   enabled: boolean;
   headers?: Record<string, string> | null;
+  /** Sent with the list, also where `headers` itself is not shown. */
+  hasHeaders?: boolean;
   /** The header an API key is sent under */
   keyHeader?: string;
   /** Set for an app lent to this Brick: its key is changed on the app's own page */
@@ -166,13 +168,14 @@ export function AppCard({
 }) {
   const status = appStatus({
     ...server,
-    hasHeaders: Object.keys(server.headers ?? {}).length > 0,
+    hasHeaders: server.hasHeaders ?? Object.keys(server.headers ?? {}).length > 0,
   });
   const [pill, dot] = PILL[TONE[status.kind]];
   const test = server.lastTestResult;
   const ownKey = hasOwnKey(server);
   const refused = status.kind === 'refused';
-  const needsSignIn = server.authType === 'oauth' && (status.kind === 'signin-expired' || status.kind === 'not-signed-in');
+  // Also under another status: an app that did not answer can be signed out too, and only signing in again mends that
+  const needsSignIn = server.authType === 'oauth' && (status.kind === 'signin-expired' || status.kind === 'not-signed-in' || server.oauthConnected === false);
   const header = server.keyHeader;
   const said = test && !test.success ? test.errorBody || test.error : null;
   const names = test?.toolNames ?? [];
@@ -222,7 +225,7 @@ export function AppCard({
         <div>
           <Button className="h-11 px-5 max-sm:w-full" onClick={onSignIn} disabled={signingIn}>
             {signingIn ? <Loader2 className="animate-spin" aria-hidden="true" /> : <LogIn aria-hidden="true" />}
-            {status.kind === 'signin-expired' ? words.reconnect : words.connect}
+            {status.kind === 'signin-expired' || server.oauthReconnectRequired ? words.reconnect : words.connect}
           </Button>
         </div>
       )}

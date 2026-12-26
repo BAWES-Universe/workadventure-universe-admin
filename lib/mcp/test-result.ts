@@ -128,7 +128,9 @@ export const MAX_ERROR_BODY_BYTES = 8 * 1024;
  */
 export async function readBodyWithLimit(
   response: Response,
-  maxBytes: number = MAX_ERROR_BODY_BYTES
+  maxBytes: number = MAX_ERROR_BODY_BYTES,
+  /** Told when what is returned may not be all of it: the limit was reached, or the stream broke. */
+  onCutShort?: () => void
 ): Promise<string> {
   const stream = response.body;
   if (!stream) return '';
@@ -145,9 +147,11 @@ export async function readBodyWithLimit(
       chunks.push(value.length > remaining ? value.subarray(0, remaining) : value);
       total += Math.min(value.length, remaining);
     }
+    if (total >= maxBytes) onCutShort?.();
   } catch {
     // A stream that dies mid-read still yields what arrived before it did; the caller
     // redacts and truncates whatever comes back.
+    onCutShort?.();
   } finally {
     // Stop the transfer rather than letting the rest of the body drain.
     await reader.cancel().catch(() => {});

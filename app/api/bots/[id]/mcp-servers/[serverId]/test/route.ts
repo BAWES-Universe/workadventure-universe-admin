@@ -152,7 +152,11 @@ export async function POST(
         });
 
     // A key or address saved while this ran was not what was tested: nothing of it is kept
-    const now = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { serverUrl: true, authType: true, authConfig: true, keyHeader: true, headers: true } });
+    // When it can't be read again, nothing is kept: the Test's answer is still given
+    const now = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { serverUrl: true, authType: true, authConfig: true, keyHeader: true, headers: true } }).catch((dbError) => {
+      console.error('Failed to read the app again after its test:', dbError);
+      return null;
+    });
     const sorted = (headers: unknown) => JSON.stringify(Object.entries((headers as Record<string, string> | null) ?? {}).sort());
     const stale = !now || sorted(now.headers) !== sorted(row.headers) || now.serverUrl !== row.serverUrl || now.authType !== row.authType || now.keyHeader !== row.keyHeader || (row.authType !== 'oauth' && now.authConfig !== row.authConfig);
     if (!stale) {

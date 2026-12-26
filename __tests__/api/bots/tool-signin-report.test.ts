@@ -100,9 +100,10 @@ describe('when it was seen', () => {
     report.mockResolvedValue({ changed: true });
     const before = Date.now();
     await call({ state: 'expired', ageMs: 0, status: 401 }, 'bot-server-token');
-    const sent = report.mock.calls[report.mock.calls.length - 1][2] as { at: Date };
-    expect(sent.at.getTime()).toBeLessThanOrEqual(Date.now() - 1000);
-    expect(sent.at.getTime()).toBeGreaterThanOrEqual(before - 1000);
+    const sent = report.mock.calls[report.mock.calls.length - 1][2] as { at: Date; keyAt: Date };
+    // Only the comparison with a newly saved key is moved; the order of calls is what was seen
+    expect(sent.at.getTime()).toBeGreaterThanOrEqual(before);
+    expect(sent.keyAt.getTime()).toBe(sent.at.getTime() - 1000);
   });
 });
 

@@ -189,6 +189,8 @@ export async function GET(
             notCheckedYet: s.legacyText === true,
             policyRevision: s.policyRevision ?? 1,
             headers: seesWay(s) ? s.headers : null,
+            // Whether extra headers are sent, also for someone who may not see them: it decides what the page says about a refusal
+            hasHeaders: Object.keys((s.headers as Record<string, string> | null) ?? {}).length > 0,
             lastTestedAt: s.lastTestedAt,
             lastTestResult: s.lastTestResult,
             // What the bot server saw when it really used the server, not only the last Test (game #1819)

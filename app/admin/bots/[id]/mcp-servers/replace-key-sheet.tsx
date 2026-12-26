@@ -102,7 +102,7 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
           </Label>
           <div className="relative">
             <KeyRound className="absolute start-4 top-[17px] h-[18px] w-[18px] text-muted-foreground" aria-hidden="true" />
-            <Input id="replace-key" type="password" autoComplete="off" dir="ltr" className={cn(FIELD, 'ps-11')} placeholder={words.pasteKey} value={key} onChange={(event) => edit(setKey)(event.target.value)} />
+            <Input id="replace-key" type="password" autoComplete="off" dir="ltr" className={cn(FIELD, 'ps-11')} placeholder={words.pasteKey} value={key} disabled={busy} onChange={(event) => edit(setKey)(event.target.value)} />
           </div>
           <p className="mt-2 text-sm leading-snug text-muted-foreground">{words.findKey}</p>
 
@@ -111,13 +111,13 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
               <Label htmlFor="replace-header" className="mb-2 mt-5 text-[15px] font-semibold">
                 {words.headerName}
               </Label>
-              <Input id="replace-header" autoComplete="off" spellCheck={false} dir="ltr" className={FIELD} value={header} onChange={(event) => edit(setHeader)(event.target.value)} />
+              <Input id="replace-header" autoComplete="off" spellCheck={false} dir="ltr" className={FIELD} value={header} disabled={busy} onChange={(event) => edit(setHeader)(event.target.value)} />
               {suggest ? (
                 <div className="mt-2.5 flex items-center justify-between gap-3 rounded-2xl border border-[#8629fc]/40 bg-[#8629fc]/10 py-2.5 dark:border-[#a78bfa]/40 dark:bg-[#8629fc]/15 pe-2.5 ps-4 text-sm leading-snug">
                   <span>
                     {words.googleUses} <b className="whitespace-nowrap">{GOOGLE_KEY_HEADER}</b>.
                   </span>
-                  <Button type="button" variant="outline" size="sm" className="h-11 shrink-0" onClick={() => edit(setHeader)(GOOGLE_KEY_HEADER)}>
+                  <Button type="button" variant="outline" size="sm" className="h-11 shrink-0" onClick={() => edit(setHeader)(GOOGLE_KEY_HEADER)} disabled={busy}>
                     {words.useIt}
                   </Button>
                 </div>

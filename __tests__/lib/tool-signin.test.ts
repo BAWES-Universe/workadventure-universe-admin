@@ -82,6 +82,14 @@ describe('a real call', () => {
     expect(db.botMcpServer.updateMany.mock.calls).toEqual([[{ where, data: { lastWorkedAt: T2 } }]]);
   });
 
+  it('clears a refusal saved between its first look and its own write', async () => {
+    const up = { connectionId: null, signInLostAt: null, noAnswerAt: null, connection: null };
+    db.botMcpServer.findFirst.mockResolvedValueOnce(up).mockResolvedValueOnce({ ...up, signInLostAt: T1 }).mockResolvedValue({ id: 's1', connectionId: null });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 1 });
+    expect(await noteToolWorked('bot-1', 's1', T2)).toEqual({ changed: true });
+    expect(db.botMcpServer.updateMany.mock.calls.some(([args]) => args.data.signInLostAt === null)).toBe(true);
+  });
+
   it('is a 404 for a bot with no such server', async () => {
     db.botMcpServer.findFirst.mockResolvedValue(null);
     expect(await noteToolWorked('bot-1', 'nope')).toBeNull();

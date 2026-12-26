@@ -293,7 +293,9 @@ async function describeFailure(
   // control, and a failing endpoint that streams megabytes would otherwise be buffered
   // in full before truncateDetail ever sees it. Covers both failure call sites, the
   // direct response and the followed redirect, which both land here without a body.
-  const rawBody = withoutSecrets(responseBody ?? (await readBodyWithLimit(response)), secrets);
+  let whole = true;
+  const read = responseBody ?? (await readBodyWithLimit(response, undefined, () => (whole = false)));
+  const rawBody = withoutSecrets(read, secrets);
   // What is read out of the body is cleaned again: a secret written in JSON's own spelling is plain text once it is read out
   const readCode = extractErrorCode(rawBody);
   const errorCode = readCode === null ? null : withoutSecrets(readCode, secrets);
@@ -307,7 +309,8 @@ async function describeFailure(
     success: false,
     error,
     // Judged here, before the body is cut to what is kept
-    ...(DOWN.has(response.status) ? { downOnly: saysOnlyDown(error, rawBody) } : {}),
+    // Never for an answer that was not read to its end: what was left out may be about the caller
+    ...(DOWN.has(response.status) ? { downOnly: whole && saysOnlyDown(error, rawBody) } : {}),
     status: response.status,
     statusText,
     errorCode,
@@ -751,7 +754,9 @@ export async function testMcpConnection(
     }
     // One real call, when asked: what the list alone cannot show is whether the app accepts who is asking
     let called: McpCallOutcome | undefined;
-    if (options.call) {
+    // Only a tool that still only reads is called: the list is read anew, and the tool may have changed since it was picked
+    if (options.call && !readers.includes(options.call)) called = { result: 'other' };
+    else if (options.call) {
       try {
         const answer = await sendMcpRequest(JSON.stringify({ jsonrpc: '2.0', id: 'call', method: 'tools/call', params: { name: options.call, arguments: {} } }), 'call');
         called = outcomeOfCall(answer, secrets);

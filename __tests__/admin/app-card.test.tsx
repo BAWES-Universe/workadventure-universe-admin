@@ -83,3 +83,13 @@ it('says it could not save, not that the key was refused, when the app answered 
   expect(await screen.findByText('Couldn’t save it. Try again. The key you had is still saved.')).toBeInTheDocument();
   expect(screen.queryByText('Key refused')).not.toBeInTheDocument();
 });
+
+it('keeps Reconnect for a signed-out app that did not answer', () => {
+  card({ ...STITCH, authType: 'oauth', oauthConnected: false, oauthReconnectRequired: true, noAnswerAt: '2026-12-25T10:00:00Z' });
+  expect(screen.getByRole('button', { name: en.reconnect })).toBeTruthy();
+});
+
+it('takes hidden extra headers into account when it says what was refused', () => {
+  card({ ...STITCH, authType: 'none', headers: null, hasHeaders: true, signInLostAt: '2026-12-25T10:00:00Z' });
+  expect(screen.getByTestId('app-status').textContent).toContain(en.status.refused);
+});

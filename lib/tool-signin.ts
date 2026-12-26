@@ -22,6 +22,8 @@ export interface ToolSignInReport {
   state: ToolSignInState;
   /** When the bot server saw it. A time in the future is taken as now. */
   at?: Date;
+  /** For a failure: the latest it can have been met with the key, to compare with when the key was last saved. `at` when not given. */
+  keyAt?: Date;
   /** 401 or 403, for "expired". */
   status?: number | null;
   /** For "expired": seen on a real call, not only when the app was opened. A list that opens later says nothing about it. */
@@ -188,10 +190,12 @@ export async function reportToolSignIn(botId: string, serverId: string, report: 
   const server = await prisma.botMcpServer.findFirst({ where: { id: serverId, botId }, select: { id: true, connectionId: true } });
   if (!server) return null;
   const at = clampAt(report.at);
+  // What is compared with when the key was last saved: a failure may have been met with the key before it
+  const keyAt = report.keyAt ? clampAt(report.keyAt) : at;
   // A grant on a person's connection reports on the connection, so one Reconnect fixes every Brick that uses it (game #2001)
   if (server.connectionId) return reportConnectionSignIn(server.connectionId, report, at);
   // A failure is old news when the tool was connected again, or a call with it worked, after it was seen
-  const afterLastReconnect = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: at } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }] };
+  const afterLastReconnect = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: keyAt } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }] };
 
   if (report.state === 'expired') {
     const result = await prisma.botMcpServer.updateMany({
@@ -232,7 +236,7 @@ export async function reportToolSignIn(botId: string, serverId: string, report: 
  * Someone connected the tool again (a new sign-in, key or token): remember who, and when something was down, clear it at
  * once and take its card down. Never throws: the sign-in or the save has already gone through.
  */
-export async function markToolReconnected(serverId: string, personId: string | null): Promise<void> {
+export async function markToolReconnected(serverId: string, personId: string | null, at: Date = new Date()): Promise<void> {
   try {
     const server = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { botId: true, signInLostAt: true, noAnswerAt: true } });
     if (!server) return;
@@ -243,7 +247,7 @@ export async function markToolReconnected(serverId: string, personId: string | n
     await prisma.botMcpServer.update({
       where: { id: serverId },
       // What the one before it did says nothing about this one: it is not known to work until it is used
-      data: wasDown ? { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: new Date(), ...(server.signInLostAt ? { noticesPendingAt: new Date() } : {}) } : { lastWorkedAt: null, reconnectedAt: new Date() },
+      data: wasDown ? { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: at, ...(server.signInLostAt ? { noticesPendingAt: new Date() } : {}) } : { lastWorkedAt: null, reconnectedAt: at },
     });
     if (personId) {
       await prisma.botMcpServer.update({ where: { id: serverId }, data: { connectedById: personId } }).catch((error) => {
@@ -341,17 +345,21 @@ export async function reportKeyNoAnswer(connectionId: string, at: Date): Promise
  * down is not marked as connected again. Null when the bot has no such server.
  */
 export async function noteToolWorked(botId: string, serverId: string, at?: Date): Promise<{ changed: boolean } | null> {
-  const server = await prisma.botMcpServer.findFirst({
-    where: { id: serverId, botId },
-    select: { connectionId: true, signInLostAt: true, noAnswerAt: true, connection: { select: { signInLostAt: true, noAnswerAt: true } } },
-  });
+  const read = () =>
+    prisma.botMcpServer.findFirst({
+      where: { id: serverId, botId },
+      select: { connectionId: true, signInLostAt: true, noAnswerAt: true, connection: { select: { signInLostAt: true, noAnswerAt: true } } },
+    });
+  const server = await read();
   if (!server) return null;
   const when = clampAt(at);
   // Newer than the last one seen, and not from before a new key or sign-in: a call made with the old one says nothing about the new
   const older = { AND: [{ OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: when } }] }, { OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: when } }] }] };
   if (server.connectionId) await prisma.appConnection.updateMany({ where: { id: server.connectionId, ...older }, data: { lastWorkedAt: when } });
   else await prisma.botMcpServer.updateMany({ where: { id: serverId, botId, ...older }, data: { lastWorkedAt: when } });
-  const state = server.connectionId ? server.connection : server;
+  // Read again after that write: a refusal saved between the first read and it is older than this success, and is cleared too
+  const now = (await read()) ?? server;
+  const state = now.connectionId ? now.connection : now;
   if (!state?.signInLostAt && !state?.noAnswerAt) return { changed: false };
   return reportToolSignIn(botId, serverId, { state: 'ok', at: when, proven: true });
 }
@@ -367,7 +375,8 @@ export async function reportConnectionSignIn(connectionId: string, report: ToolS
 
 async function applyConnectionReport(connectionId: string, report: ToolSignInReport, at: Date, onlyKeyVersion?: number): Promise<{ changed: boolean }> {
   // A failure is old news when the tool was connected again, or a call with the current key worked, after it was seen
-  const afterLastReconnect = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: at } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }] };
+  const keyAt = report.keyAt ? clampAt(report.keyAt) : at;
+  const afterLastReconnect = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: keyAt } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }] };
 
   if (report.state === 'expired') {
     const result = await prisma.appConnection.updateMany({
