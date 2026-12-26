@@ -852,9 +852,9 @@ db('Pages on Discover private cases', () => {
     const row = (action: string, at: Date) =>
       prisma.artifactFact.create({ data: { artifactId: tag, version: 1, action, occurredAt: at, ...(action === 'open' ? { surface: 'public', viewer: 'guest' } : {}) } });
     try {
-      const gone = [await row('impression', old), await row('template_impression', old), await row('discover_open', old), await row('template_open', old)];
-      // a recent row, a kind of row the older sweeper already expires (and this query leaves to it), and a row that is a record
-      const kept = [await row('impression', new Date()), await row('open', old), await row('share', old)];
+      const gone = [await row('open', old), await row('impression', old), await row('template_impression', old), await row('discover_open', old), await row('template_open', old)];
+      // a recent row, and a row that is a record. An Orbit from before the release has no sweeper at all, so `open` is in the query too
+      const kept = [await row('impression', new Date()), await row('open', new Date()), await row('share', old)];
       await prisma.$executeRawUnsafe(query);
       expect(await prisma.artifactFact.count({ where: { id: { in: gone.map((one) => one.id) } } })).toBe(0);
       expect(await prisma.artifactFact.count({ where: { id: { in: kept.map((one) => one.id) } } })).toBe(3);
