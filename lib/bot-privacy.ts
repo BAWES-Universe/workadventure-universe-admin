@@ -101,21 +101,22 @@ export async function hiddenBotIds(): Promise<string[]> {
 export const BOT_FILES_DELETE_LOCK = Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0))`;
 
 /**
- * The stored files people sent these bots that they have in no other row, so they can leave the uploader with the bots:
- * sent in a direct message, and in no row of the same sender that stays. One that somebody's list of what was shared in a
- * nearby chat names (game #1424) is asked for too, but waits on the removal list while a list names it, for
- * LISTS_HOLD_DAYS at most: looked at when it is handed out, not now, so an entry that arrives later still holds it and one
- * that goes later frees it. A stored file is known by the uploader's id, in its own column or at the end of a kept link to
- * the uploader, as the removal list reads it (pendingFileRemovals). A file sent in a nearby chat was seen by the others
- * there, so it stays. For room bots only, whose files stayed in storage before: deleting a Brick, or one file sent to it,
- * asks for every copy (lib/brick-purge.ts, lib/brick-files.ts).
+ * The stored files people sent these bots that no other row names, so they can leave the uploader with the bots: sent in a
+ * direct message (the bot server uploads a copy of its own for each), and in no row that stays, whoever's it is: the
+ * release before never removed a room bot's files, so anything that may still be opened is kept. One that somebody's list
+ * of what was shared in a nearby chat names (game #1424) is asked for too, but waits on the removal list while a list names
+ * it, for LISTS_HOLD_DAYS at most: looked at when it is handed out, not now, so an entry that arrives later still holds it
+ * and one that goes later frees it. A stored file is known by the uploader's id, in its own column or at the end of a kept
+ * link to the uploader, as the removal list reads it (pendingFileRemovals). A file sent in a nearby chat was seen by the
+ * others there, so it stays. For room bots only, whose files stayed in storage before: deleting a Brick, or one file sent
+ * to it, asks for what was sent (lib/brick-purge.ts, lib/brick-files.ts).
  */
 export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
   const ids = Prisma.join(botIds);
   return Prisma.sql`FROM ${fileRowsWithCopy()} f
     WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."file_id" IS NOT NULL
-      AND (f."file_id", f."sender") NOT IN (
-        SELECT k."file_id", k."sender" FROM ${fileRowsWithCopy()} k
+      AND f."file_id" NOT IN (
+        SELECT k."file_id" FROM ${fileRowsWithCopy()} k
         WHERE k."file_id" IS NOT NULL AND NOT (k."bot_id" IN (${ids}) AND k."chat_kind" = 'dm'))`;
 }
 

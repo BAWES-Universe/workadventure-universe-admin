@@ -247,8 +247,8 @@ export async function deleteSentFile(botId: string, userId: string, fileId: stri
     const copies = await copiesOfFiles(tx, Prisma.sql`f."id" = ${row.id}`);
     const deleted = await tx.botFile.deleteMany({ where: { id: row.id } });
     if (deleted.count === 0) return false;
-    // Written down even while another row of theirs still opens the same stored file: it waits there until none does
-    await askForSentCopies(tx, copies);
+    // Written down even while another row still opens the same stored file: it waits there until none does
+    await askForSentCopies(tx, copies, { oneFile: true });
     return true;
   });
 }
@@ -321,17 +321,18 @@ export const LISTS_HOLD_DAYS = 30;
 /**
  * Lists what a person deletes (a file they sent, or their Brick) for the bot server to take out of the uploader. It leaves
  * whatever lists of nearby chats still name it, also when deleting a room bot had asked for the same copy to wait for them.
+ * `oneFile`: they deleted one file, not a Brick, so it also waits while anyone's row opens the same copy.
  */
-export async function askForSentCopies(tx: Prisma.TransactionClient, files: AskedCopy[]): Promise<void> {
+export async function askForSentCopies(tx: Prisma.TransactionClient, files: AskedCopy[], { oneFile = false } = {}): Promise<void> {
   if (files.length === 0) return;
   await tx.botFileRemoval.createMany({
-    data: files.map(({ botId, bucket, fileId, sender }) => ({ botId, bucket, fileId, heldFor: sender })),
+    data: files.map(({ botId, bucket, fileId, sender }) => ({ botId, bucket, fileId, heldFor: sender, sameCopyHolds: oneFile })),
     skipDuplicates: true,
   });
   // In parts: one statement takes only so many values, and a Brick can have any number of files
   for (let from = 0; from < files.length; from += 1000) {
     const named = files.slice(from, from + 1000).map(({ bucket, fileId, sender }) => ({ bucket, fileId, heldFor: sender }));
-    await tx.botFileRemoval.updateMany({ where: { waitsForLists: true, OR: named }, data: { waitsForLists: false, listsHoldUntil: null } });
+    await tx.botFileRemoval.updateMany({ where: { waitsForLists: true, OR: named }, data: { waitsForLists: false, listsHoldUntil: null, sameCopyHolds: oneFile } });
   }
 }
 
@@ -344,12 +345,15 @@ export interface FileRemoval {
 /**
  * What the bot server still has to take out of the uploader, the oldest first. The uploader takes a file out by its id
  * alone, so what may hold one back is:
- * - a row of whoever sent it that still names it (their other Brick, or another Brick that heard it from them): it waits
- *   until they have none. Nobody else's row holds it, so passing a link on can never stop someone's delete;
- * - for one asked for by deleting a room bot, a list of what was shared nearby, for LISTS_HOLD_DAYS at most;
- * - for a copy kept only as a link (the release before never removed those), anybody's row or list, so it never leaves
- *   from under someone who still opens it.
- * However the last thing holding it goes (deleted, its bot or room deleted, a Forget, its days up), it is handed out then.
+ * - a file sent by the same person that another row still has (their other Brick, or another Brick that heard it from
+ *   them);
+ * - for one deleted file, anyone's row opening the same bucket and id, which the release before never removed from under
+ *   them;
+ * - for one asked for by deleting a room bot, anyone's row naming it, and a list of what was shared nearby for
+ *   LISTS_HOLD_DAYS at most;
+ * - for a copy kept only as a link (the release before never removed those), anyone's row or list.
+ * A Brick's delete asks for what was sent to it whoever else has it, as before, save the sender's other copies.
+ * However the last thing holding one goes (deleted, its bot or room deleted, a Forget, its days up), it is handed out then.
  * A row names a file by its stored id or by a link to the uploader, never by a link somewhere else. A full batch goes to
  * the back of the list once read, so ones the uploader keeps refusing never hold up the rest.
  *
@@ -359,26 +363,28 @@ export interface FileRemoval {
  * as JSON, so this works whether it is there or not.
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
-  // Joined, not looked up row by row: both sets of names can be large
+  // Joined, not looked up row by row: the sets of names can be large
   const removals = await prisma.$queryRaw<FileRemoval[]>`
     WITH "asked" AS (
-        SELECT "id", "bot_id", "bucket", "file_id", "created_at", "held_for", true AS "queued",
-          "bucket" = 'link' AS "any_row",
+        SELECT "id", "bot_id", "bucket", "file_id", "created_at", "held_for", true AS "queued", "same_copy_holds" AS "same_copy",
+          "bucket" = 'link' OR "waits_for_lists" AS "any_row",
           "bucket" = 'link' OR ("waits_for_lists" AND ("lists_hold_until" IS NULL OR "lists_hold_until" > (now() AT TIME ZONE 'utc'))) AS "lists"
         FROM "bot_file_removal_queue"
-        UNION ALL SELECT e."id", e."bot_id", e."bucket", e."file_id", e."created_at", '', false,
+        UNION ALL SELECT e."id", e."bot_id", e."bucket", e."file_id", e."created_at", '', false, false,
           jsonb_exists(to_jsonb(e), 'waits_for_lists'),
           COALESCE((to_jsonb(e) ->> 'waits_for_lists')::boolean, false)
         FROM "bot_file_removals" e),
-      "copies" AS (SELECT "file_id" AS "id", "sender" FROM ${fileRowsWithCopy()} f WHERE "file_id" IS NOT NULL),
-      "of_sender" AS (SELECT DISTINCT "id", "sender" FROM "copies"),
+      "copies" AS (SELECT "file_id" AS "id", "sender", "source" FROM ${fileRowsWithCopy()} f WHERE "file_id" IS NOT NULL),
+      "of_sender" AS (SELECT DISTINCT "id", "sender" FROM "copies" WHERE "source" = 'person'),
       "of_anyone" AS (SELECT DISTINCT "id" FROM "copies"),
+      "stored" AS (SELECT DISTINCT "bucket", "file_id" FROM "bot_files" WHERE "bucket" <> '' AND "file_id" <> ''),
       "listed" AS (SELECT DISTINCT "id" FROM (${listedFileIds()}) AS "items")
     SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "asked" r
     LEFT JOIN "of_sender" s ON r."queued" AND s."id" = r."file_id" AND s."sender" = r."held_for"
     LEFT JOIN "of_anyone" a ON r."any_row" AND a."id" = r."file_id"
+    LEFT JOIN "stored" c ON r."same_copy" AND c."bucket" = r."bucket" AND c."file_id" = r."file_id"
     LEFT JOIN "listed" l ON r."lists" AND l."id" = r."file_id"
-    WHERE s."id" IS NULL AND a."id" IS NULL AND l."id" IS NULL
+    WHERE s."id" IS NULL AND a."id" IS NULL AND c."file_id" IS NULL AND l."id" IS NULL
     ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
     ORDER BY r."created_at" LIMIT ${take}`;
   if (removals.length === take) {

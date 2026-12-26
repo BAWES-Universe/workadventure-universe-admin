@@ -3257,8 +3257,10 @@ model BotFileRemoval {
   createdAt DateTime @default(now()) @map("created_at")
   // Who sent the file that asked for this: while a row of theirs still names the upload, it waits (lib/brick-files.ts)
   heldFor   String   @default("") @map("held_for") @db.VarChar(320)
-  // Not asked for by a person (a room bot was deleted): it also waits while a list of what was shared nearby names it,
-  // until listsHoldUntil at most when that is set
+  // One file was deleted: it also waits while any row, of anyone, opens the same bucket and id
+  sameCopyHolds  Boolean   @default(false) @map("same_copy_holds")
+  // Not asked for by a person (a room bot was deleted): it waits while any row names it, and while a list of what was
+  // shared nearby does, until listsHoldUntil at most when that is set
   waitsForLists  Boolean   @default(false) @map("waits_for_lists")
   listsHoldUntil DateTime? @map("lists_hold_until")
 

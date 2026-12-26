@@ -246,14 +246,13 @@ run('bot data goes for good (real database)', () => {
     await prisma.botFileRemoval.deleteMany({ where: { fileId: id } });
   };
 
-  // Anyone who knows an upload's id can have their Brick keep it, or a link ending in it on any host
-  it('never holds a delete up for a row of someone else, however it names the file', async () => {
+  // Anyone who knows an upload's id can have their Brick keep a link ending in it, on any host, or name it under a bucket of their own
+  it('is not held up by a row of someone else that only looks like it', async () => {
     const other = await someoneElse();
     const mine = await brickOf(ownerId);
     const theirs = await brickOf(other);
     const wanted = `${randomUUID()}.pdf`;
-    // Theirs first: who came first says nothing about who sent it
-    await rowFor(theirs, other, { bucket: 'chat', fileId: wanted, createdAt: new Date(Date.now() - DAY) });
+    await rowFor(theirs, other, { bucket: 'x', fileId: wanted, createdAt: new Date(Date.now() - DAY) });
     await rowFor(theirs, other, { url: `https://play.example/uploader/upload-file/${wanted}` });
     await rowFor(theirs, other, { url: `https://elsewhere.example/a/${wanted}` });
     const own = await rowFor(mine, ownerId, { bucket: 'chat', fileId: wanted });
@@ -263,6 +262,49 @@ run('bot data goes for good (real database)', () => {
     expect(await deleteSentFile(mine, ownerId, own.id)).toBe(true);
 
     expect(await handedOut(mine)).toEqual([wanted]);
+    await clearFile(wanted);
+  });
+
+  // As the release before: one file's delete never takes the copy from under a row that opens it
+  it('keeps a copy somebody passed on while the other still has it, whoever deletes', async () => {
+    const other = await someoneElse();
+    const mine = await brickOf(ownerId);
+    const theirs = await brickOf(other);
+    const wanted = `${randomUUID()}.pdf`;
+    const own = await rowFor(mine, ownerId, { bucket: 'chat', fileId: wanted });
+    const passedOn = await rowFor(theirs, other, { bucket: 'chat', fileId: wanted });
+
+    expect(await deleteSentFile(theirs, other, passedOn.id)).toBe(true);
+    expect(await handedOut(theirs)).toEqual([]);
+    expect(await deleteSentFile(mine, ownerId, own.id)).toBe(true);
+    expect([...(await handedOut(theirs)), ...(await handedOut(mine))]).toEqual([wanted, wanted]);
+    await clearFile(wanted);
+  });
+
+  it('is not held up, for a deleted Brick, by what a Brick made and sent', async () => {
+    const mine = await brickOf(ownerId);
+    const second = await brickOf(ownerId);
+    const wanted = `${randomUUID()}.pdf`;
+    await rowFor(mine, ownerId, { bucket: 'chat', fileId: wanted });
+    await rowFor(second, ownerId, { bucket: 'chat', fileId: wanted, source: 'bot' });
+
+    await dropBrick(mine, ownerId);
+
+    expect(await handedOut(mine)).toEqual([wanted]);
+    await clearFile(wanted);
+  });
+
+  it('asks for nothing of a room bot that someone else\'s row still names', async () => {
+    const other = await someoneElse();
+    const theirs = await brickOf(other);
+    const gone = await newBot();
+    const wanted = `${randomUUID()}.pdf`;
+    await rowFor(theirs, other, { bucket: 'chat', fileId: wanted });
+    await rowFor(gone, ownerId, { bucket: 'chat', fileId: wanted, chatKind: 'dm', chatRef: 'dm-1' });
+
+    await deleteWithBotData({ id: gone }, (tx) => tx.bot.deleteMany({ where: { id: gone } }));
+
+    expect(await queuedFor([gone])).toEqual([]);
     await clearFile(wanted);
   });
 
@@ -295,22 +337,6 @@ run('bot data goes for good (real database)', () => {
     // One removal for one sender, listed under the Brick that asked first
     expect([...(await handedOut(mine)), ...(await handedOut(theirs))]).toEqual([heard]);
     await clearFile(heard);
-  });
-
-  it('does not let one person asking first stop another person\'s delete', async () => {
-    const other = await someoneElse();
-    const mine = await brickOf(ownerId);
-    const theirs = await brickOf(other);
-    const wanted = `${randomUUID()}.pdf`;
-    const passedOn = await rowFor(theirs, other, { bucket: 'chat', fileId: wanted });
-    await rowFor(theirs, other, { bucket: 'chat', fileId: wanted });
-    const own = await rowFor(mine, ownerId, { bucket: 'chat', fileId: wanted });
-    expect(await deleteSentFile(theirs, other, passedOn.id)).toBe(true);
-
-    expect(await deleteSentFile(mine, ownerId, own.id)).toBe(true);
-
-    expect(await handedOut(mine)).toEqual([wanted]);
-    await clearFile(wanted);
   });
 
   it('takes a file kept only as a link from under nobody who still opens or lists it', async () => {
