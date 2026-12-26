@@ -615,6 +615,21 @@ async function nameRefusalRun(key: KeyRow): Promise<string | null> {
 }
 
 /**
+ * Marks a key tested by a real reply. The reply names the Brick's choice number and model, and both must still be the Brick's: a change of
+ * the key's address or of the model gives the number anew, so a late reply about what the key was before marks nothing. The key's row is
+ * held first, as an edit holds it, so the Brick is read after any edit that was saving.
+ */
+async function markTested(providerId: string, botId: string, model: string, assignment: number): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const key = await tx.$queryRaw<{ model: string | null }[]>`SELECT "model" FROM "bots_ai_providers" WHERE "provider_id" = ${providerId} AND "tested" = false AND "down_since" IS NULL FOR UPDATE`;
+    if (key.length === 0) return;
+    const bot = await tx.bot.findFirst({ where: { id: botId, aiProviderRef: providerId, aiAssignmentRev: assignment, deletedAt: null }, select: { aiModel: true } });
+    if (!bot || (bot.aiModel ?? key[0].model) !== model) return;
+    await tx.botsAiProvider.updateMany({ where: { providerId, tested: false }, data: { tested: true, testedAt: new Date() } });
+  });
+}
+
+/**
  * A provider also answers 403 for one message it will not take (OpenRouter does for a message its moderation flags), and 402 for one
  * that costs more than the credit left. Whoever talks to the Brick writes that message, so either one on a reply only asks for a check,
  * with our own fixed words, and the check decides. At most one in RECHECK_MS for a key: the time is claimed in one statement, so many
@@ -711,7 +726,7 @@ export async function recordReply(
   { sentModel, keyVersion }: { sentModel?: string; keyVersion?: string } = {},
 ): Promise<void> {
   const sent = sentModel ?? model;
-  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true, refusedInARow: true } });
+  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null } }, select: { ...KEY_SELECT, failedReplies: true, refusedInARow: true, tested: true } });
   if (!key) return;
   // A reply that went out before the key's address or secret was edited says nothing about the key as it is now
   if (keyVersion !== undefined && keyVersion !== keyVersionOf(key)) return;
@@ -724,6 +739,8 @@ export async function recordReply(
       where: { providerId, downSince: null, ...keyConfigWhere(key), OR: [{ failedReplies: { gt: 0 } }, { refusedInARow: { gt: 0 } }, { checkClaim: { not: null } }] },
       data: { failedReplies: 0, refusedInARow: 0, checkClaim: null },
     });
+    // A real reply is the test a key saved without one was waiting for, only when it went out on the key as it is now
+    if (key.tested === false && botId && model !== undefined && assignment !== undefined) await markTested(providerId, botId, model, assignment);
     // A reply that works on a marked model may have begun before it broke: the model is asked again before the mark comes off
     if (sent && isRefusedModel(key.settings, sent)) await askModelNow(key, sent);
     // ...and what was remembered of its failures goes once its mark is off (it stays while the model is still refused)

@@ -81,8 +81,10 @@ describe('/api/admin/users/[id]/connect', () => {
 
   it('hides the chat address once either of you has blocked the other', async () => {
     db.friendships.push({ id: 'f1', user1Id: 'a', user2Id: 'b', status: 'blocked', requestedById: 'b', createdAt: new Date(), acceptedAt: null });
-    expect((await read('b')).body).toEqual({ available: true, relationship: 'blocked_by_them', chatId: null });
-    expect((await act('b', 'request')).body).toEqual({ error: 'blocked' });
+    // The blocked side is not told: the page shows Add friend, and the request looks sent
+    expect((await read('b')).body).toEqual({ available: true, relationship: 'none', chatId: null });
+    expect((await act('b', 'request')).body).toEqual({ relationship: 'request_sent' });
+    expect((await read('b')).body).toEqual({ available: true, relationship: 'request_sent', chatId: null });
   });
 
   it('only does the four steps the profile shows', async () => {

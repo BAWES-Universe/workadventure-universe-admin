@@ -570,6 +570,23 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await runOf(providerId)).toEqual({ [stays.id]: 1 });
   });
 
+  it('marks a key tested only by a reply sent on the key as it is now', async () => {
+    const maker = await person('tested');
+    const providerId = await keyOf(maker.id);
+    await prisma.botsAiProvider.update({ where: { providerId }, data: { tested: false } });
+    const brick = await createBrick({ ownerId: maker.id, name: 'Tester' });
+    await putOn(providerId, brick.id);
+    const { aiAssignmentRev: rev } = await prisma.bot.findUniqueOrThrow({ where: { id: brick.id } });
+    const tested = async () => (await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId } })).tested;
+    // Sent before the key's address changed (an older choice number), on another model, or naming neither: no proof
+    await recordReply(providerId, { ok: true }, brick.id, 'gpt-x', rev - 1);
+    await recordReply(providerId, { ok: true }, brick.id, 'gpt-old', rev);
+    await recordReply(providerId, { ok: true }, brick.id);
+    expect(await tested()).toBe(false);
+    await recordReply(providerId, { ok: true }, brick.id, 'gpt-x', rev);
+    expect(await tested()).toBe(true);
+  });
+
   it('keeps health for each model: a refused one is marked beside the other settings, however many checks land at once, and clears when it answers', async () => {
     const sara = await person('sara');
     const providerId = await keyOf(sara.id);
