@@ -198,6 +198,6 @@ describe('what it shows', () => {
     db.$queryRaw.mockRejectedValue(new Error('boom'));
     const response = await get();
     expect(response.status).toBe(500);
-    expect(await response.json()).toEqual({ error: 'Failed to read bot usage' });
+    expect(await response.json()).toEqual({ error: 'Failed to read Brick usage' });
   });
 });

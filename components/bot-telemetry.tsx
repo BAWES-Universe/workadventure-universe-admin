@@ -29,16 +29,16 @@ export function TelemetryInfo({ open, onOpenChange }: { open: boolean; onOpenCha
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Bot chat telemetry</DialogTitle>
+          <DialogTitle>Brick chat telemetry</DialogTitle>
           <DialogDescription>
-            Bots always save their chats and remember people the same way. This only decides where the chat text goes.
+            Bricks always save their chats and remember people the same way. This only decides where the chat text goes.
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-4 text-sm">
           <div className="grid gap-1">
             <strong className="font-semibold">On (default)</strong>
             <ul className="grid list-disc gap-1 pl-5 text-muted-foreground">
-              <li>Bot chats go to our analytics and error reports, so we can find and fix bots that misbehave.</li>
+              <li>Brick chats go to our analytics and error reports, so we can find and fix Bricks that misbehave.</li>
               <li>The Universe team can read them on the admin pages.</li>
             </ul>
           </div>
@@ -82,7 +82,7 @@ export function TurnOnConfirm({
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Turn bot chat telemetry on?</AlertDialogTitle>
+          <AlertDialogTitle>Turn Brick chat telemetry on?</AlertDialogTitle>
           <AlertDialogDescription>
             Chats with {scope} go to analytics and error reports again. The Universe team can read saved chats on the admin pages, including ones from while it was off.
           </AlertDialogDescription>
@@ -116,7 +116,7 @@ export function TelemetryRow({
     <div className="flex min-h-16 items-center gap-4 rounded-[14px] border bg-card px-[14px] py-3">
       <span className="grid min-w-0 flex-1 gap-0.5">
         <strong id={`${id}-label`} className="text-sm font-semibold">
-          Bot chat telemetry
+          Brick chat telemetry
         </strong>
         <span id={`${id}-hint`} className="text-xs leading-snug text-muted-foreground">
           {hint}{' '}
@@ -175,7 +175,7 @@ export function UniverseAdvanced({
             id="botChatTelemetry"
             checked={telemetryOn}
             onCheckedChange={(on) => (on && confirmTurnOn ? setConfirm(true) : onChange(on))}
-            hint="Helps us find and fix bots that misbehave. Bots work the same either way."
+            hint="Helps us find and fix Bricks that misbehave. Bricks work the same either way."
             onInfo={() => setInfo(true)}
           />
         </div>
@@ -188,7 +188,7 @@ export function UniverseAdvanced({
           setConfirm(false);
           onChange(true);
         }}
-        scope={`every bot in ${universeName}`}
+        scope={`every Brick in ${universeName}`}
       />
     </section>
   );

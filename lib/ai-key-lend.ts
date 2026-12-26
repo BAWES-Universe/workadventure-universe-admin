@@ -114,10 +114,12 @@ export async function moveBotsOffKey(
   if (bots.length === 0) return { count: 0, universes: [] };
 
   // Only rows still on the key move, one by one in a single transaction, so a second request that ran at the same time can't be told about or counted twice
-  const results = await prisma.$transaction(
-    bots.map((bot) => prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: providerId }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, aiAssignmentRev: { increment: 1 } } })),
-  );
-  const movedBots = bots.filter((_, index) => results[index].count > 0);
+  // The key's row is taken first, the order an edit of the key takes it in, so the two never wait on each other's bots
+  const [, ...results] = await prisma.$transaction([
+    prisma.$executeRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${providerId} FOR UPDATE`,
+    ...bots.map((bot) => prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: providerId }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, aiAssignmentRev: { increment: 1 } } })),
+  ]);
+  const movedBots = bots.filter((_, index) => (results[index] as { count: number }).count > 0);
   if (movedBots.length === 0) return { count: 0, universes: [] };
 
   const byUniverse = new Map<string, MovedBots['universes'][number]>();
@@ -147,13 +149,13 @@ export async function moveBotsOffKey(
         userId: universe.ownerId,
         kind: 'ai-key-moved',
         dedupeKey: `moved:${providerId}:${universe.id}:${names.length === 1 ? universe.botIds[0] : 'many'}:${moment}`,
-        title: names.length === 1 ? `${names[0]} moved to Universe AI` : `${names.length} bots moved to Universe AI`,
+        title: names.length === 1 ? `${names[0]} moved to Universe AI` : `${names.length} Bricks moved to Universe AI`,
         body: `${
           options.why === 'models-gone'
             ? `${who} no longer has any of the models an AI key was allowed to use in ${universe.name}`
             : `${who} ${options.why === 'revoked' ? 'revoked their AI key' : `pulled their AI key from ${universe.name}`}`
         }. ${
-          names.length === 1 ? 'The bot now replies' : `The ${names.length} bots now reply`
+          names.length === 1 ? 'The Brick now replies' : `The ${names.length} Bricks now reply`
         } on Universe AI.${
           universeAiMissing ? ' Universe AI has no provider switched on yet, so they stay quiet until a super admin enables one.' : ''
         }`,
@@ -227,9 +229,9 @@ export async function moveBotsToAllowedModel(
         userId: universe.ownerId,
         kind: 'ai-key-moved',
         dedupeKey: `models:${key.providerId}:${universe.id}:${moved.length === 1 ? moved[0].id : 'many'}:${new Date().toISOString()}`,
-        title: names.length === 1 ? `${names[0]} now replies with ${options.firstAllowed}` : `${names.length} bots now reply with ${options.firstAllowed}`,
-        body: `${options.actor.name || 'Someone'} changed which models of their AI key bots in ${universe.name} may use. ${
-          names.length === 1 ? 'The bot was on one they took out, so it now replies' : `The ${names.length} bots were on ones they took out, so they now reply`
+        title: names.length === 1 ? `${names[0]} now replies with ${options.firstAllowed}` : `${names.length} Bricks now reply with ${options.firstAllowed}`,
+        body: `${options.actor.name || 'Someone'} changed which models of their AI key Bricks in ${universe.name} may use. ${
+          names.length === 1 ? 'The Brick was on one they took out, so it now replies' : `The ${names.length} Bricks were on ones they took out, so they now reply`
         } with ${options.firstAllowed}.`,
         href: `/admin/universes/${universe.id}`,
       });

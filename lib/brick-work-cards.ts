@@ -172,7 +172,8 @@ async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'brick-runs:' + row.ownerId}))`;
     const { bricks, fairUsage } = await getServerLimitsOrThrow(tx);
     const settings = { goalsShare: bricks.goalsShare, signedIn: fairUsage.signedIn, windowHours: FAIR_USAGE_WINDOW_HOURS };
-    const room = await goalsRoom(row.ownerId, now, tx, settings);
+    // As for a goal or task: the calls this job already made never hold its next try back from the share
+    const room = await goalsRoom(row.ownerId, now, tx, settings, row.id);
     if (!room.ok) return 'usage';
     await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
   }

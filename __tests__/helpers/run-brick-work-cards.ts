@@ -274,6 +274,18 @@ async function main() {
       await mustPass({ ...end(own), route: askRoute });
       await receipt(null);
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
+      // The calls a job already made never hold its own next try back from the share, as for a goal or task
+      const { getBrickLimits } = await import('@/lib/bot-limits');
+      const share = Math.max(1, Math.floor((fairUsage.signedIn * (await getBrickLimits()).goalsShare) / 100));
+      assert(share < fairUsage.signedIn, 'the share is smaller than the window');
+      const again = await start();
+      await prisma.botsAiUsage.createMany({ data: Array.from({ length: share }, () => ({
+        botId: toId, providerId: route.provider, talkedPersonId: ownerId, channel: 'task', brickRunId: again.id,
+      })) });
+      await mustPass(model(again));
+      await mustPass(end(again));
+      await receipt(null);
+      await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
 
       // A lent key, or another person's key, can never start a job as the owner's own key, and a
       // server key can never be named by a provider that belongs to a person.
