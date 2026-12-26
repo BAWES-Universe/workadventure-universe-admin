@@ -14,6 +14,8 @@ const s3Client = new S3Client({
 const BUCKET = process.env.AWS_BUCKET || '';
 const AWS_URL = process.env.AWS_URL || '';
 
+type S3ErrorFields = { Code?: string; message?: string };
+
 /**
  * Upload an image file to S3
  * @param file - File buffer or Buffer
@@ -51,14 +53,15 @@ export async function uploadImageToS3(
     
     try {
       await s3Client.send(verifyCommand);
-    } catch (verifyError: any) {
+    } catch (verifyError) {
       // If verification fails, log but don't fail the upload
       // The file might still be propagating (eventual consistency)
       console.warn(`File uploaded but not immediately readable: ${key}`, verifyError);
       // Wait a brief moment for eventual consistency
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-  } catch (error: any) {
+  } catch (cause) {
+    const error = cause as S3ErrorFields;
     // Better error handling for S3 errors
     if (error.Code === 'NoSuchBucket') {
       throw new Error(`S3 bucket "${BUCKET}" does not exist. Please verify the bucket name in your .env file.`);
@@ -265,7 +268,8 @@ export async function moveTempPreviewImage(tempUrl: string, mapId: string): Prom
     const cleanKey = newKey.startsWith('/') ? newKey.slice(1) : newKey;
     const timestamp = Date.now();
     return `${baseUrl}/${BUCKET}/${cleanKey}?t=${timestamp}`;
-  } catch (error: any) {
+  } catch (cause) {
+    const error = cause as S3ErrorFields;
     console.error('Error moving temp preview image:', error);
     
     // Try to delete the temp file even if move failed
