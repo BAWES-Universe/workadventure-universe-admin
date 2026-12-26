@@ -114,13 +114,14 @@ export function artifactRoute<B extends z.ZodType>(
   handler: (body: z.infer<B>, params: Record<string, string>, media: MediaUpload[]) => Promise<unknown>,
   options: { media?: boolean; bodyBytes?: number } = {},
 ) {
-  return async (request: NextRequest, context?: { params: Params }) => {
+  return async (request: NextRequest, context?: { params?: Params }) => {
     try {
       if (!authorised(request, caller)) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
       const body = await readBody(request, options.media === true, options.bodyBytes);
       const parsed = bodySchema.safeParse(body.json);
       if (!parsed.success) return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues.map((issue) => ({ path: issue.path, message: issue.message })) }, { status: 400 });
-      const answer = await handler(parsed.data, context ? await context.params : {}, body.media);
+      // A built app passes `params: undefined` for an address with no [id] in it
+      const answer = await handler(parsed.data, (await context?.params) ?? {}, body.media);
       return NextResponse.json(answer, { headers: { 'Cache-Control': 'no-store' } });
     } catch (error) {
       if (error instanceof ArtifactError) {

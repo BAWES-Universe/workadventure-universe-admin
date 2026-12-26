@@ -77,7 +77,6 @@ UPLOADER_URL=https://uploader.example.com
 S3_CDN_USER_REFS_PUBLIC_URL=
 S3_CDN_BOT_GENS_PUBLIC_URL=
 START_ROOM_URL=https://example.com/start.tmj
-DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 
 # Ready-made Apps run through Composio: they are on as soon as this is set, and absent without it (their routes answer 404).
 # The key stays in Orbit; nothing else (bot server, computers, browser) ever holds it.
