@@ -248,23 +248,24 @@ describe('the real adapter speaks the provider as its docs say, against a preten
     expect(await make([answer({ event_count: 0, groups: [] })]).usage!({ fromMs: 1, toMs: 2 })).toEqual({ toolCalls: 0, groups: [] });
   });
 
-  it('reads which of an App’s events arrive at once and need nothing typed', async () => {
+  it('reads which of an App’s events are looked for, take a search, or need something typed', async () => {
     const adapter = make([
-      answer({ items: [{ slug: 'GMAIL_NEW', name: 'New message', type: 'webhook', config: { properties: { label: { type: 'string' } } } }, { slug: 'GMAIL_POLL', type: 'poll' }], next_cursor: 'c1' }),
+      answer({ items: [{ slug: 'GMAIL_NEW', name: 'New message', type: 'webhook', config: { properties: { label: { type: 'string' } } } }, { slug: 'GMAIL_POLL', type: 'poll', config: { properties: { query: { type: 'string' } } } }], next_cursor: 'c1' }),
       answer({ items: [{ slug: 'GMAIL_ROOM', name: 'In a room', type: 'webhook', config: { properties: { room: {} }, required: ['room'] } }] }),
     ]);
     expect(await adapter.triggers!.types('gmail')).toEqual([
-      { slug: 'GMAIL_NEW', name: 'New message', atOnce: true, needsSettings: false },
-      { slug: 'GMAIL_POLL', name: 'GMAIL_POLL', atOnce: false, needsSettings: false },
-      { slug: 'GMAIL_ROOM', name: 'In a room', atOnce: true, needsSettings: true },
+      { slug: 'GMAIL_NEW', name: 'New message', polled: false, searchable: false, needsSettings: false },
+      { slug: 'GMAIL_POLL', name: 'GMAIL_POLL', polled: true, searchable: true, needsSettings: false },
+      { slug: 'GMAIL_ROOM', name: 'In a room', polled: false, searchable: false, needsSettings: true },
     ]);
     expect(calls[1].url).toBe('https://backend.composio.dev/api/v3.1/triggers_types?toolkit_slugs=gmail&limit=50&cursor=c1');
   });
 
   it('subscribes one account to one event and ends it, one already gone included', async () => {
     const adapter = make([answer({ trigger_id: 'ti_1', type: 'webhook' }), answer({}), answer({}, 404)]);
-    expect(await adapter.triggers!.create({ event: 'GMAIL_NEW', person: 'person-1', providerAccountId: 'ca_1' })).toEqual({ triggerId: 'ti_1', atOnce: true });
-    expect(sent()).toEqual({ connected_account_id: 'ca_1', user_id: 'person-1', type: 'webhook', trigger_config: {} });
+    // No type is sent: the provider picks being told over looking where it can
+    expect(await adapter.triggers!.create({ event: 'GMAIL_NEW', person: 'person-1', providerAccountId: 'ca_1', config: { query: 'refund' } })).toEqual({ triggerId: 'ti_1', polled: false });
+    expect(sent()).toEqual({ connected_account_id: 'ca_1', user_id: 'person-1', trigger_config: { query: 'refund' } });
     await adapter.triggers!.remove('ti_1');
     await adapter.triggers!.remove('ti_1');
     expect([calls[1].init.method, calls[1].url]).toEqual(['DELETE', 'https://backend.composio.dev/api/v3.1/trigger_instances/manage/ti_1']);

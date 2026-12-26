@@ -1522,6 +1522,19 @@ model BrickWake {
   // look and is never pushed back; `windowStep` says how long the next one is (lib/brick-wake-run.ts GROUP_MINUTES)
   windowUntil  DateTime? @map("window_until")
   windowStep   Int       @default(0) @map("window_step")
+  // How often it looks, picked by the Brick or changed by the person: 0 as it comes, else the fewest minutes between two looks.
+  // Null on a watch set up by the person's own most a day (lib/brick-wake-pace.ts)
+  paceMinutes  Int?      @map("pace_minutes")
+  // The provider looks for this event on a schedule of its own rather than being told; each one delivered costs more
+  polled       Boolean   @default(false)
+  // The App's own search for what wakes it, and the same said in the person's words. Null: everything new does
+  search       String?   @db.VarChar(500)
+  looksFor     String?   @map("looks_for") @db.VarChar(300)
+  // The weekdays it looks on (0 is Sunday); empty is every day
+  days         Int[]     @default([])
+  // When what the search left out was last looked for, and how many the run now owed is to check
+  leftOutAt    DateTime? @map("left_out_at")
+  leftOut      Int?      @map("left_out")
   createdAt    DateTime  @default(now()) @map("created_at")
 
   item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)

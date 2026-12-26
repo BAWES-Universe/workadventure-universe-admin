@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { monthOf } from '@/lib/meter-values';
+import { firstDue, localParts } from '@/lib/brick-item-time';
 
 /**
  * The scheduler's part of a watch on an App (approved item 44): what a run of it is told it was woken by, and the owner's
@@ -13,6 +14,13 @@ const DAY = 24 * 60 * 60 * 1000;
  * looked at together, then 10, 20 and up to 30 while more keeps coming. After a quiet spell, at once again.
  */
 export const GROUP_MINUTES = [5, 10, 20, 30];
+/** Whether a watch looks on this day of the person's week (0 is Sunday). No days kept is every day. */
+export function allowedDay(days: number[], timeZone: string, now: Date): boolean {
+  if (days.length === 0) return true;
+  const { year, month, day } = localParts(now.getTime(), timeZone);
+  return days.includes(new Date(Date.UTC(year, month - 1, day)).getUTCDay());
+}
+
 /** How long after its time a look may start and still be "a few minutes after the one before". */
 const LATE_LOOK = 10 * 60 * 1000;
 
@@ -33,6 +41,11 @@ export interface RunWake {
   /** This is the last wake of the day's most: when it can be woken again, and the most. */
   restsUntil: string | null;
   maxPerDay: number | null;
+  /** The App's search this watch is on, and the same in the person's words; absent when everything new wakes it. */
+  search?: string;
+  looksFor?: string;
+  /** This look is the daily one at what the search left out: how many there are to check. */
+  leftOut?: number;
 }
 
 /**
@@ -40,9 +53,20 @@ export interface RunWake {
  * oldest of them is a day old, and the item keeps nothing due). `wake` is what to keep on the run; null for any other item.
  * A run the owner asked for (Run now) is extra: it neither counts nor waits.
  */
-export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now: Date, manual: boolean): Promise<{ hold: boolean; wake: RunWake | null }> {
+export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now: Date, manual: boolean): Promise<{ hold: boolean; wake: RunWake | null; until?: Date }> {
   const wake = await tx.brickWake.findUnique({ where: { itemId } });
   if (!wake) return { hold: false, wake: null };
+  if (!manual && wake.days.length) {
+    const { timeZone } = await tx.brickItem.findUniqueOrThrow({ where: { id: itemId }, select: { timeZone: true } });
+    if (!allowedDay(wake.days, timeZone, now)) {
+      // Not one of the person's days: it waits for the next one, and looks once then if something arrived
+      const next = firstDue({ type: 'daily', time: '00:00', days: wake.days }, timeZone, now)!;
+      // A watch on a timer goes on from that day; one that is told of things rests until then
+      if (!wake.event) return { hold: true, wake: null, until: next };
+      await tx.brickWake.update({ where: { itemId }, data: { restingUntil: next } });
+      return { hold: true, wake: null };
+    }
+  }
   const rest: Prisma.BrickWakeUpdateInput = {};
   let restsUntil: Date | null = null;
   if (!manual && wake.event && wake.maxPerDay !== null) {
@@ -63,7 +87,11 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
     }
   }
   let more = false;
-  if (!manual && wake.event) {
+  if (!manual && wake.event && wake.paceMinutes) {
+    // At a pace, what arrives waits until that long after this look (lib/brick-wake-pace.ts)
+    rest.windowStep = 0;
+    rest.windowUntil = new Date(now.getTime() + wake.paceMinutes * 60 * 1000);
+  } else if (!manual && wake.event) {
     // Only while the look before was minutes ago: after a long wait (usage used up) this one is a first look again
     more = !wake.catchUp && wake.arrivedAt !== null && wake.windowUntil !== null && wake.arrivedAt <= wake.windowUntil && now.getTime() - wake.windowUntil.getTime() <= LATE_LOOK;
     const step = more ? Math.min(wake.windowStep + 1, GROUP_MINUTES.length - 1) : 0;
@@ -71,7 +99,7 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
     rest.windowUntil = new Date(now.getTime() + GROUP_MINUTES[step] * 60 * 1000);
   }
   const away = wake.awaySince && wake.awayUntil ? { from: wake.awaySince.toISOString(), to: wake.awayUntil.toISOString() } : null;
-  await tx.brickWake.update({ where: { itemId }, data: { ...rest, arrivedAt: null, catchUp: false, ...(away ? { awaySince: null, awayUntil: null } : {}) } });
+  await tx.brickWake.update({ where: { itemId }, data: { ...rest, arrivedAt: null, catchUp: false, leftOut: null, ...(away ? { awaySince: null, awayUntil: null } : {}) } });
   const owedSince = wake.arrivedAt?.toISOString() ?? null;
   return {
     hold: false,
@@ -85,6 +113,8 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
       away,
       restsUntil: restsUntil?.toISOString() ?? null,
       maxPerDay: wake.maxPerDay,
+      ...(wake.search ? { search: wake.search, ...(wake.looksFor ? { looksFor: wake.looksFor } : {}) } : {}),
+      ...(wake.leftOut ? { leftOut: wake.leftOut } : {}),
     },
   };
 }
@@ -109,6 +139,7 @@ export async function owedAgain(tx: Prisma.TransactionClient, itemId: string, ru
       // A first look that did not happen is tried again as a first one: nothing "more" came in since a look nobody saw
       ...(run.more ? {} : { windowUntil: null }),
       ...(run.away && !wake.awaySince ? { awaySince: new Date(run.away.from), awayUntil: new Date(run.away.to) } : {}),
+      ...(run.leftOut ? { leftOut: run.leftOut } : {}),
     },
   });
   if (retryAt) await tx.brickItem.updateMany({ where: { id: itemId, state: 'on' }, data: { nextDueAt: retryAt } });

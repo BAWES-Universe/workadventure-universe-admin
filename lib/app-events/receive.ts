@@ -6,7 +6,7 @@ import { getAdapter } from '@/lib/app-adapter';
 import type { MeterEventInput } from '@/lib/meter-values';
 import { recordMeterEvent } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
-import { TRIGGER_EVENT_MICROS, tierOf } from '@/lib/composio-rates';
+import { POLLED_EVENT_MICROS, TRIGGER_EVENT_MICROS, tierOf } from '@/lib/composio-rates';
 import { capExemptConnection, pricedOwn, resolveApp, resolveOnApp } from '@/lib/provider-apps/resolve';
 import { personKeyOf } from '@/lib/meter-values';
 import { AccountBusy, WITH_APP, callUnderWay, dueNow, markCall, paidOut, reconcileWake, tryAccountLock, unmarkCall, usable } from '@/lib/brick-wake';
@@ -52,13 +52,15 @@ interface Priced {
   exempt: boolean;
   event: string | null;
   botId: string | null;
+  /** The provider looks for this event itself: each one delivered costs more. */
+  polled?: boolean;
 }
 
 async function pricing(wake: Held): Promise<Priced> {
   const grant = await prisma.botMcpServer.findFirst({ where: { id: wake.serverId, botId: wake.item.botId }, include: WITH_APP });
   const connectKind = grant?.connection?.connectKind ?? null;
   const toolkit = grant?.connection?.providerToolkit ?? '';
-  return { toolkit, own: toolkit ? pricedOwn(await resolveApp(toolkit), connectKind) : false, exempt: capExemptConnection(connectKind), event: wake.event, botId: wake.item.botId };
+  return { toolkit, own: toolkit ? pricedOwn(await resolveApp(toolkit), connectKind) : false, exempt: capExemptConnection(connectKind), event: wake.event, botId: wake.item.botId, polled: wake.polled };
 }
 
 /**
@@ -68,6 +70,7 @@ async function pricing(wake: Held): Promise<Priced> {
  */
 function line(deliveryId: string, priced: Priced, member: string | null, woke: boolean): MeterEventInput {
   const { toolkit, own, exempt } = priced;
+  const price = priced.polled ? POLLED_EVENT_MICROS : TRIGGER_EVENT_MICROS;
   return {
     // Hashed so any delivery id fits the column; the same delivery again is the same line
     eventId: `wake:${createHash('sha256').update(deliveryId).digest('hex')}`,
@@ -85,10 +88,10 @@ function line(deliveryId: string, priced: Priced, member: string | null, woke: b
     // Not an app step: the cost counts, the number of uses does not
     quantity: 0,
     unit: 'use',
-    costMicros: TRIGGER_EVENT_MICROS,
+    costMicros: price,
     basis: 'estimated',
     sourceRef: null,
-    detail: { toolkit, tool: priced.event, kind: 'trigger', provider: 'composio', listMicros: TRIGGER_EVENT_MICROS, tier: tierOf(toolkit, own).tier, executions: 0, sandboxRuns: 0, zdrCalls: 0, directCalls: 0, ...(exempt ? { capExempt: true } : {}), ...(woke ? {} : { woke: false }) },
+    detail: { toolkit, tool: priced.event, kind: 'trigger', provider: 'composio', listMicros: price, tier: tierOf(toolkit, own).tier, executions: 0, sandboxRuns: 0, zdrCalls: 0, directCalls: 0, ...(exempt ? { capExempt: true } : {}), ...(woke ? {} : { woke: false }) },
   };
 }
 

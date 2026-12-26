@@ -421,6 +421,7 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261223180000_app_wakes`
 253. `20261224120000_brick_item_held_no_usage`
 254. `20261224170000_player_blocks`
+255. `20261227110000_brick_wake_pace`
 <!-- migrations:end -->
 
 `20261223180000_app_wakes` (an App can wake a Brick) only adds five tables and one nullable column on `brick_item_runs`; nothing existing changes.

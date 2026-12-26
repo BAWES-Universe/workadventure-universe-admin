@@ -382,7 +382,8 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
           // Either shape of a config: a JSON schema (properties, required) or a map of fields that each say whether they are required
           const needsSettings =
             (Array.isArray(config.required) && config.required.length > 0) || Object.values(isObject(config.properties) ? config.properties : config).some((field) => isObject(field) && field.required === true);
-          out.push({ slug, name: str(item.name) ?? slug, atOnce: item.type === 'webhook', needsSettings });
+          const searchable = isObject(config.properties) ? 'query' in config.properties : 'query' in config;
+          out.push({ slug, name: str(item.name) ?? slug, polled: item.type === 'poll', searchable, needsSettings });
         }
         cursor = str(json.next_cursor);
         if (!cursor) return out;
@@ -390,11 +391,12 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       return out;
     },
 
-    async create({ event, person, providerAccountId }) {
-      const json = await call(`/trigger_instances/${encodeURIComponent(event)}/upsert`, { connected_account_id: providerAccountId, user_id: person, type: 'webhook', trigger_config: {} });
+    // No `type` is sent, so the provider picks being told over looking where it can (asking for the one an instance is not answers 409)
+    async create({ event, person, providerAccountId, config }) {
+      const json = await call(`/trigger_instances/${encodeURIComponent(event)}/upsert`, { connected_account_id: providerAccountId, user_id: person, trigger_config: config ?? {} });
       const triggerId = str(json.trigger_id);
       if (!triggerId) throw new AdapterError('provider', 'Provider gave no id for the event subscription');
-      return { triggerId, atOnce: json.type !== 'poll' };
+      return { triggerId, polled: json.type === 'poll' };
     },
 
     async remove(triggerId) {
