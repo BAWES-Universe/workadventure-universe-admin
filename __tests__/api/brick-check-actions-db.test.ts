@@ -482,6 +482,17 @@ run('owner check items, actions and on-demand delivery history', () => {
       data: { ...occurrence(itemId, new Date(past.getTime() - 30_000)), itemReminder: true, deliveredEventId: '$sent', deliveredAt: past },
     });
 
+    // Two picked for one time, and a reminder sent late that carried only one of them: the other is still to be sent
+    const picked = new Date(past.getTime() - 120_000);
+    const carried = await make('late-carried', { settlement: 'remind', settledAt: picked, remindAt: new Date(past.getTime() + 60_000) });
+    const omitted = await make('late-omitted', { settlement: 'remind', settledAt: picked, remindAt: new Date(past.getTime() + 60_000) });
+    await prisma.brickItemRun.create({
+      data: {
+        ...occurrence(itemId, picked), itemReminder: true, deliveredEventId: '$late', deliveredAt: new Date(past.getTime() + 120_000),
+        deliveredReport: { outcome: 'spoke', result: 'Reminder', raised: [{ source: 'mail', ref: 'late-carried' }] },
+      },
+    });
+
     const client = new Client({ connectionString: process.env.DATABASE_URL });
     await client.connect();
     try {
@@ -506,6 +517,9 @@ run('owner check items, actions and on-demand delivery history', () => {
       expect(await now(told.id)).toMatchObject({ settlement: 'open', remindAt: null });
       expect(await now(chosen.id)).toMatchObject({ settlement: 'done', lastActionId: 'action-3' });
       expect(await now(sentOnly.id)).toMatchObject({ settlement: 'open', remindAt: null });
+      // Judged by when the message went out, not the time its run was due
+      expect(await now(carried.id)).toMatchObject({ settlement: 'open', remindAt: null });
+      expect(await now(omitted.id)).toMatchObject({ settlement: 'remind', remindAt: new Date(past.getTime() + 60_000) });
     } finally {
       await client.query('ROLLBACK').catch(() => undefined);
       await client.query('DROP TABLE IF EXISTS "brick_check_choices_backup_yyyymmdd"');

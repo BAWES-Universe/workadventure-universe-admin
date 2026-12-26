@@ -47,6 +47,7 @@ run('the work identity of versions made before it was kept', () => {
     return { id, rows };
   };
   // What a delete does first: it looks, and closes what cannot be compared once the page is gone
+  const lost = () => Object.assign(new Error('The specified key does not exist.'), { name: 'NoSuchKey' });
   const lastLook = (userId: string, with_: unknown, leaving: string) => reconcileWork(userId, with_ as ArtifactFiles, leaving, true);
   const remove = async (userId: string, artifactId: string, with_: unknown = files) => {
     const identifier = (await prisma.user.findUniqueOrThrow({ where: { id: userId } })).uuid;
@@ -205,7 +206,7 @@ run('the work identity of versions made before it was kept', () => {
 
   it('keeps what was seen on both sides of a page deleted while a file cannot be read', async () => {
     const owner = await person();
-    const unreadable = { ...files, get: async () => { throw new Error('bucket down'); } };
+    const unreadable = { ...files, get: async () => { throw lost(); } };
     // A public page, a copy of it, and a copy of that copy made by this release while the middle one was still blank
     const a = await page(owner, null, [{ content: 'first' }]);
     const b = await page(owner, a.id, [{ summary: 'Copy of version 1', content: 'first' }]);
@@ -234,7 +235,7 @@ run('the work identity of versions made before it was kept', () => {
     const other = await page(owner, source.id, [{ summary: 'Copy of version 1', content: 'first' }]);
     await prisma.artifactVersion.update({ where: { id: source.rows[1] }, data: { publishedAt: new Date() } });
     // Only the restored version's own file fails: the other copy is compared as usual
-    const get = jest.fn(async (key: string) => (key === `t/${source.id}/1` ? Promise.reject(new Error('gone')) : files.get(key)));
+    const get = jest.fn(async (key: string) => (key === `t/${source.id}/1` ? Promise.reject(lost()) : files.get(key)));
     const failing = { ...files, get };
 
     await lastLook(owner, failing, source.id);
@@ -251,7 +252,7 @@ run('the work identity of versions made before it was kept', () => {
       { summary: 'Restored version 1', content: 'first' },
       { summary: 'Restored version 2', content: 'something quite different' },
     ]);
-    const unreadable = { ...files, get: async () => { throw new Error('bucket down'); } };
+    const unreadable = { ...files, get: async () => { throw lost(); } };
 
     await reconcileWork(owner, unreadable);
 
@@ -276,6 +277,18 @@ run('the work identity of versions made before it was kept', () => {
     expect(await works(original.rows.slice(1))).toEqual([original.rows[0], original.rows[2], null]);
   });
 
+  it('finds a difference in a later batch although an earlier file cannot be looked at', async () => {
+    const owner = await person();
+    const nine = (kept: string) => Array.from({ length: 9 }, (_, index) => ({ name: `${index}.png`, contentType: 'image/png', sizeBytes: 3, key: `${kept}/${index}` }));
+    const original = await page(owner, null, [{ content: 'first', media: nine('n/one') }, { summary: 'Restored version 1', content: 'first', media: nine('n/two') }]);
+    for (let index = 0; index < 9; index += 1) stored.set(`n/one/${index}`, 'red').set(`n/two/${index}`, index === 8 ? 'tan' : 'red');
+    stored.delete('n/two/0');
+
+    await reconcileWork(owner, files);
+
+    expect(await works(original.rows.slice(1))).toEqual([original.rows[1]]);
+  });
+
   // A public page published long ago, and a restore of it that reads as the same: what the restore is, the files say
   const restoreOfPublished = async (restored = 'first') => {
     const owner = await person();
@@ -287,7 +300,9 @@ run('the work identity of versions made before it was kept', () => {
     const publish = (with_: unknown = files) => publishArtifact(source.id, who, { version: 2 }, { files: with_ as ArtifactFiles, now: new Date() });
     return { owner, identifier, source, publish };
   };
-  const down = () => ({ ...files, get: async () => { throw new Error('bucket down'); } });
+  const down = () => ({ ...files, get: async () => { throw lost(); } });
+  // Storage that is not answering, against a file that is gone (`down`): only the second can never be read
+  const silent = () => ({ ...files, get: async () => { throw new Error('bucket down'); } });
   const credit = async (userId: string) => (await prisma.dailyPublication.findMany({ where: { userId }, orderBy: { succeededAt: 'asc' } }))
     .map((row) => ({ personal: row.personal, dayEarned: row.dayEarned, team: row.team, teamDayEarned: row.teamDayEarned, waits: [...row.personalWaits, ...row.teamWaits] }));
   const none = { personal: false, dayEarned: false, team: false, teamDayEarned: false };
@@ -372,6 +387,21 @@ run('the work identity of versions made before it was kept', () => {
     await reconcileWork(owner, files);
 
     expect(await credit(owner)).toEqual([{ ...none, waits: [] }]);
+  });
+
+  it('keeps a page while storage does not answer for a file it must be compared by, and calls nothing the same work unread', async () => {
+    const { owner, source, publish } = await restoreOfPublished('other');
+    await publish(silent());
+
+    await expect(remove(owner, source.id, silent())).rejects.toMatchObject({ code: 'busy', status: 503 });
+    expect(await prisma.artifact.count({ where: { id: source.id } })).toBe(1);
+
+    // Asked again once it answers: the two differ, so the work earns, and the page goes
+    await remove(owner, source.id);
+    await reconcileWork(owner, files);
+    expect(await prisma.artifact.count({ where: { id: source.id } })).toBe(0);
+    // The publish has its credit (the second row is the delete taking the page back)
+    expect((await credit(owner))[0]).toMatchObject({ personal: true, waits: [] });
   });
 
   it('keeps waiting when the page deleted is not one the comparison needs', async () => {
@@ -731,7 +761,7 @@ run('the work identity of versions made before it was kept', () => {
     const source = await page(owner, null, [{ content: 'first' }, { summary: 'Restored version 1', content: 'first' }]);
     const copy = await page(owner, source.id, [{ summary: 'Copy of version 2', content: 'first' }]);
     await prisma.artifactVersion.update({ where: { id: source.rows[0] }, data: { publishedAt: new Date() } });
-    const unreadable = { ...files, get: async () => { throw new Error('bucket down'); } };
+    const unreadable = { ...files, get: async () => { throw lost(); } };
 
     await lastLook(owner, unreadable, source.id);
 
@@ -743,7 +773,7 @@ run('the work identity of versions made before it was kept', () => {
     const source = await page(owner, null, [{ content: 'first' }]);
     const copy = await page(owner, source.id, [{ summary: 'Copy of version 1', content: 'first' }]);
     await prisma.artifactVersion.update({ where: { id: source.rows[0] }, data: { publishedAt: new Date() } });
-    const unreadable = { ...files, get: async () => { throw new Error('bucket down'); } };
+    const unreadable = { ...files, get: async () => { throw lost(); } };
 
     await reconcileWork(owner, unreadable);
     expect(await shown(copy.rows)).toEqual([false]);

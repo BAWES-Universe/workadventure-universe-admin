@@ -36,6 +36,13 @@ describe('the daily record of publishing', () => {
     expect(db.publications[0]).toMatchObject({ localDate: '2026-12-21', timeZone: 'Asia/Kuwait', trigger: 'person' });
   });
 
+  it('counts the day a publish succeeded, not the day its request began', async () => {
+    const id = await shared();
+    const begun = at('2026-12-20T23:59:59Z');
+    await publishArtifact(id, viewer, {}, { ...begun, clock: () => new Date('2026-12-21T00:00:04Z') });
+    expect(db.publications[0]).toMatchObject({ localDate: '2026-12-21', succeededAt: new Date('2026-12-21T00:00:04Z') });
+  });
+
   it('publishes without a record of the zone when the zone cannot be used', async () => {
     const id = await shared();
     await publishArtifact(id, viewer, { timeZone: 'Nowhere/Place' }, at('2026-12-20T22:00:00Z'));

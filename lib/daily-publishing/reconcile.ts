@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { Prisma } from '@prisma/client';
+import { ArtifactError } from '@/lib/artifacts';
 import { prisma } from '@/lib/db';
 
 /**
@@ -172,6 +173,8 @@ export async function lineage(db: Prisma.TransactionClient, userId: string, ...s
 async function sameCarried(row: Candidate, files: Files): Promise<boolean | null> {
   const from = new Map(listed(row.sourceMedia).map((file) => [file.name, file.key]));
   const moved = listed(row.media).filter((file) => from.get(file.name) !== file.key);
+  // A file that cannot be read says nothing; a later one that differs still settles it
+  let untold = false;
   for (let start = 0; start < moved.length; start += AT_A_TIME) {
     const compared = await Promise.all(
       moved.slice(start, start + AT_A_TIME).map(async (file) => {
@@ -184,9 +187,24 @@ async function sameCarried(row: Candidate, files: Files): Promise<boolean | null
       }),
     );
     if (compared.includes(false)) return false;
-    if (compared.includes(null)) return null;
+    if (compared.includes(null)) untold = true;
   }
-  return true;
+  return untold ? null : true;
+}
+
+/** Whether storage answered that the file is not there, as against not answering: it will never be read then. */
+function gone(error: unknown): boolean {
+  const { name, code, $metadata } = (error ?? {}) as { name?: string; code?: string; $metadata?: { httpStatusCode?: number } };
+  return name === 'NoSuchKey' || name === 'NotFound' || code === 'file_missing' || $metadata?.httpStatusCode === 404;
+}
+
+/** The same files, noting each one storage did not answer for. */
+function noting(files: Files, unanswered: Set<string>): Files {
+  const note = (key: string) => (error: unknown): never => {
+    if (!gone(error)) unanswered.add(key);
+    throw error;
+  };
+  return { get: (key) => files.get(key).catch(note(key)), etag: (key) => files.etag(key).catch(note(key)) };
 }
 
 /**
@@ -313,11 +331,12 @@ async function settleCredit(userId: string): Promise<void> {
 
 /**
  * The last look at a page that is going. A restore or a copy that could not be compared, where one of the two is on this page,
- * never can be once it has gone: it is recorded as the work it reads as a repeat of, so whatever was seen of either counts for
- * both, a team's Library included. A transaction of its own, just before the delete, that takes only the rows it writes and not
+ * never can be once it has gone. While storage is not answering for one of its files the page stays, so it can still be
+ * compared: nothing is called the same work unread. Where a file is gone for good, it is recorded as the work it reads as a
+ * repeat of, so whatever was seen of either counts for both, a team's Library included. A transaction of its own, just before the delete, that takes only the rows it writes and not
  * the publisher's lock, which publishing and sharing hold in different orders.
  */
-async function closeComparisons(tx: Prisma.TransactionClient, userId: string, leaving: string): Promise<void> {
+async function closeComparisons(tx: Prisma.TransactionClient, userId: string, leaving: string, unanswered: Set<string>): Promise<void> {
   const rows = (await candidatesOf(tx, userId)).filter(alike);
   const blank = new Map(rows.map((row) => [row.id, row]));
   // How far up its chain of blank versions each one is. A restore of a restore of a copy: each step names an earlier version,
@@ -329,6 +348,10 @@ async function closeComparisons(tx: Prisma.TransactionClient, userId: string, le
   };
   const closing = rows.filter((row) => row.artifactId === leaving || row.sourceArtifactId === leaving).sort((a, b) => steps(a) - steps(b));
   if (!closing.length) return;
+  const keys = (row: Candidate) => [row.fileKey, row.sourceFileKey, ...[...listed(row.media), ...listed(row.sourceMedia)].map((file) => file.key!)];
+  if (closing.some((row) => keys(row).some((key) => unanswered.has(key)))) {
+    throw new ArtifactError('busy', 503, 'Its files cannot be read right now. Try deleting it again in a moment.');
+  }
   // What it came from first, so that the whole chain lands on one identity
   for (const row of closing) {
     await tx.$executeRaw`
@@ -342,17 +365,18 @@ async function closeComparisons(tx: Prisma.TransactionClient, userId: string, le
 
 /**
  * A publish, restore or copy is never refused because this bookkeeping could not be done. `page` is the one being acted on.
- * `leaving` says it is about to be deleted: if a database step fails then, this throws, so the page stays and the delete can
- * be asked for again.
+ * `leaving` says it is about to be deleted: if a database step fails then, or a file it still has to be compared by is not
+ * answered for, this throws, so the page stays and the delete can be asked for again.
  */
 export async function reconcileWork(userId: string, files: Files, page?: string, leaving = false): Promise<void> {
+  const unanswered = new Set<string>();
   try {
-    const unsettled = await settleRestoresAndCopies(userId, bounded(files), page);
+    const unsettled = await settleRestoresAndCopies(userId, noting(bounded(files), unanswered), page);
     await follow(prisma, userId);
     await nameRevisions(prisma, userId, unsettled.map((row) => row.id));
     await keepSeen(prisma, userId);
     await settleCredit(userId);
-    if (leaving && page !== undefined) await prisma.$transaction((tx) => closeComparisons(tx, userId, page));
+    if (leaving && page !== undefined) await prisma.$transaction((tx) => closeComparisons(tx, userId, page, unanswered));
   } catch (error) {
     console.error('[DailyPublishing] Could not look at earlier versions:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error instanceof Error ? error.name : 'unknown');
     if (leaving) throw error;

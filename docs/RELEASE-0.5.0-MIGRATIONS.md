@@ -156,7 +156,9 @@ UPDATE "brick_check_records" r
  WHERE r."id" = b."id" AND r."version" = b."version"
    AND r."settlement" = 'open' AND r."remind_at" IS NULL AND r."last_action_id" IS NULL
    AND NOT (b."settlement" = 'remind' AND COALESCE(r."told_at" >= b."remind_at", false))
-   AND NOT (b."settlement" = 'remind' AND EXISTS (SELECT 1 FROM "brick_item_runs" x WHERE x."item_id" = r."item_id" AND x."item_reminder" AND x."delivered_event_id" IS NOT NULL AND x."due_at" >= b."remind_at"));
+   AND NOT (b."settlement" = 'remind' AND EXISTS (SELECT 1 FROM "brick_item_runs" x WHERE x."item_id" = r."item_id" AND x."item_reminder" AND x."delivered_event_id" IS NOT NULL AND x."delivered_at" >= b."remind_at"
+     -- Only what that message carried. One that kept no list of what it carried counts for every thing of the item
+     AND COALESCE(x."delivered_report"->'raised' @> jsonb_build_array(jsonb_build_object('source', r."source", 'ref', r."ref")), true)));
 ```
 <!-- check-choices-restore:end -->
 

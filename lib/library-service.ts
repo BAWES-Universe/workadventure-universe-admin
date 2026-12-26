@@ -78,7 +78,7 @@ import {
  * Nothing in this file reads a Discover setting, so a paused or failing Discover check cannot reach a Library.
  */
 
-const defaultContext = (): Context => ({ files: artifactFiles, now: new Date() });
+const defaultContext = (): Context => ({ files: artifactFiles, now: new Date(), clock: () => new Date() });
 
 const notFound = () => new ArtifactError('not_found', 404, 'No such Library item.');
 
@@ -542,7 +542,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
         await recordPublish(tx, {
           userId: who.id, requestId: `library:${itemId}:1`, artifactId: source.id, version: row.number, workId: row.workId ?? row.id, trigger: 'person', action: 'publish',
           destination: 'library', teamId: input.universeId, teamCopyId: itemId, teamCopyVersion: 1,
-          previouslyPublished, unsureOf: seen.unsureOf, succeededAt: now, timeZone: zoneOf(input.timeZone),
+          previouslyPublished, unsureOf: seen.unsureOf, succeededAt: ctx.clock?.() ?? now, timeZone: zoneOf(input.timeZone),
         });
         return item;
       }),
@@ -639,7 +639,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
       await recordPublish(tx, {
         userId: who.id, requestId: `library:${item.id}:${next}`, artifactId: source.id, version: row.number, workId: row.workId ?? row.id, trigger: 'person', action: 'publish',
         destination: 'library', teamId: item.universeId, teamCopyId: item.id, teamCopyVersion: next,
-        previouslyPublished, unsureOf: seen.unsureOf, succeededAt: now, timeZone: zoneOf(input.timeZone),
+        previouslyPublished, unsureOf: seen.unsureOf, succeededAt: ctx.clock?.() ?? now, timeZone: zoneOf(input.timeZone),
       });
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
       return { version, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };

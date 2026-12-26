@@ -94,6 +94,8 @@ export interface Chat {
 export interface Context {
   files: ArtifactFiles;
   now: Date;
+  /** The time it is by now, for a receipt written after slow work; `now` stands when not given. */
+  clock?: () => Date;
   /** The artifact limits to apply (#666); read from the super admin's settings when not given. */
   limits?: ArtifactLimits;
 }
@@ -107,7 +109,7 @@ async function limitsOf(ctx: Context): Promise<{ maxBytes: number; maxVersions: 
 /** Most artifacts a bot is told about at once. */
 const LIST_IN_CHAT_LIMIT = 20;
 
-const defaultContext = (): Context => ({ files: artifactFiles, now: new Date() });
+const defaultContext = (): Context => ({ files: artifactFiles, now: new Date(), clock: () => new Date() });
 
 interface Who extends Asker {
   /** The name to show for the version they asked for. */
@@ -1098,7 +1100,7 @@ export async function publishArtifact(id: string, viewer: Viewer, input: Publish
       });
       const since = earlier.filter((one) => !(one.action === 'publish' && one.version === row.number && one.destination === destination)).length;
       await recordOwnerAction(tx, who.userId, {
-        artifactId: artifact.id, version: row.number, action: 'publish', destination, previouslyPublished, unsureOf: seen.unsureOf, succeededAt: now,
+        artifactId: artifact.id, version: row.number, action: 'publish', destination, previouslyPublished, unsureOf: seen.unsureOf, succeededAt: ctx.clock?.() ?? now,
         requestId: `publish:${artifact.id}:${row.number}:${destination}${since ? `:${since}` : ''}`, timeZone: zoneOf(input.timeZone),
       });
     };
