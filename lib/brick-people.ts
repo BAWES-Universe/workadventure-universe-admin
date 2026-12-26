@@ -6,6 +6,7 @@ import {
   listFriends,
   loadPeopleSettingsFor,
   orderedPair,
+  requestersOf,
   searchPeople,
   sharedWorldNames,
   STAMPS_READ,
@@ -20,8 +21,8 @@ import { visibleStamps } from '@/lib/passport';
  * What a Brick may tell the person it is talking to about someone ("Who is Lina?").
  *
  * The one rule: a Brick only repeats what that person shows on their own profile to the one asking. So who can be found
- * comes from the two lists the person already has (their own friends, and Find me by name, which leaves out blocks in
- * both directions), and nothing is read about anyone else. Private places, friends and chat addresses are never read.
+ * comes from what the person already has (their own friends, people who asked them, and Find me by name, which leaves
+ * out blocks in both directions), and nothing is read about anyone else. Private places, friends and chat addresses are never read.
  * Someone private, blocked or missing is the same empty answer.
  */
 export interface FoundPerson {
@@ -59,8 +60,9 @@ async function matches(me: Account, query: string, uuid?: string): Promise<Match
   const wanted = query.toLocaleLowerCase();
   // The exact name and names that start with it are asked for on their own: a common part of a name can fill the
   // search, which is alphabetical, before they are reached
-  const [friends, found] = await Promise.all([
+  const [friends, asked, found] = await Promise.all([
     listFriends(me),
+    requestersOf(me),
     uuid
       ? searchPeople(me, query, { uuid })
       : Promise.all([
@@ -70,10 +72,15 @@ async function matches(me: Account, query: string, uuid?: string): Promise<Match
         ]).then((lists) => lists.flat()),
   ]);
   const all = new Map<string, Match>();
-  // Your own friends are found even with Find me by name off.
-  for (const friend of friends.friends) {
-    if (uuid ? friend.uuid !== uuid : !(friend.name ?? '').toLocaleLowerCase().includes(wanted)) continue;
+  const isWanted = (person: { uuid: string; name: string | null }) =>
+    uuid ? person.uuid === uuid : (person.name ?? '').toLocaleLowerCase().includes(wanted);
+  // Your own friends, and whoever asked you, are found even with Find me by name off.
+  for (const friend of friends.friends.filter(isWanted)) {
     all.set(friend.uuid, { uuid: friend.uuid, name: friend.name ?? '', look: friend.characterTextures, relationship: 'friends' });
+  }
+  for (const person of asked.filter(isWanted)) {
+    if (all.has(person.uuid)) continue;
+    all.set(person.uuid, { uuid: person.uuid, name: person.name ?? '', look: person.characterTextures, relationship: 'request_received' });
   }
   for (const person of found) {
     if (all.has(person.uuid)) continue;

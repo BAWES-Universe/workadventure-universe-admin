@@ -542,6 +542,33 @@ async function hasBlock(blockerId: string, blockedId: string, kind?: BlockKind, 
   return !!(await db.playerBlock.findFirst({ where: { blockerId, blockedId, ...(kind ? { kind } : {}) }, select: { kind: true } }));
 }
 
+/** Why their choice of who may send requests refuses `me`; null when it takes yours. */
+async function requestRefusal(db: Db, me: Account, target: Account): Promise<'not_accepting_requests' | 'no_shared_world' | null> {
+  const settings = (await loadPeopleSettingsFor([target.id], db)).get(target.id)!;
+  if (settings.friendRequestsFrom === 'nobody') return 'not_accepting_requests';
+  if (settings.friendRequestsFrom === 'shared_world' && !(await sharedWorldNames(me.id, [target.id], db)).has(target.id)) {
+    return 'no_shared_world';
+  }
+  return null;
+}
+
+/** Makes friends on a request of theirs that was held, with their words as the first ones. */
+async function befriendHeld(
+  db: Db,
+  me: Account,
+  target: Account,
+  reason: string | null,
+  notices: (() => void)[],
+): Promise<Relationship> {
+  await db.friendship.create({
+    data: { ...orderedPair(me.id, target.id), status: 'accepted', requestedById: target.id, acceptedAt: new Date(), reason },
+  });
+  // Yours too, where you had both asked while blocked
+  await db.heldFriendRequest.deleteMany({ where: { OR: [{ fromId: target.id, toId: me.id }, { fromId: me.id, toId: target.id }] } });
+  notices.push(() => notifyFriendAccepted(target, me));
+  return 'friends';
+}
+
 async function runAction(
   db: Db,
   me: Account,
@@ -573,37 +600,34 @@ async function runAction(
 
       const blocked =
         current === 'blocked_by_them' || (await hasBlock(target.id, me.id, undefined, db));
-      // They asked while you blocked them and you ask now: that makes you friends. Never with words of your own: a
-      // send says yes to no one
-      if (!blocked && !reason) {
-        const waiting = await heldRequest(target.id, me.id, db);
-        if (waiting) {
-          await db.friendship.create({
-            data: { ...pair, status: 'accepted', requestedById: target.id, acceptedAt: new Date(), reason: waiting.reason },
-          });
-          // Yours too, where you had both asked while blocked
-          await db.heldFriendRequest.deleteMany({ where: { OR: [{ fromId: target.id, toId: me.id }, { fromId: me.id, toId: target.id }] } });
-          notices.push(() => notifyFriendAccepted(target, me));
-          return 'friends';
-        }
+      // Theirs is held because you blocked them when they sent it
+      const waiting = blocked ? null : await heldRequest(target.id, me.id, db);
+      if (waiting) {
+        // You ask now, so you are friends. Never with words of your own: as for any request of theirs that is waiting,
+        // a send says yes to no one
+        if (!reason) return befriendHeld(db, me, target, waiting.reason, notices);
+        const mine = await hasBlock(me.id, target.id, undefined, db);
+        throw mine ? new FriendsError('blocked', 403) : new FriendsError('they_asked_first', 409);
       }
       // Your own held request answers as a waiting one does, words and all
       const held = await heldRequest(me.id, target.id, db);
       if (held) {
-        if (reason && !held.reason) {
-          await db.heldFriendRequest.updateMany({ where: { fromId: me.id, toId: target.id }, data: { reason } });
-        } else if (reason && held.reason !== reason) {
-          throw new FriendsError('already_asked', 409);
+        if (reason && held.reason && held.reason !== reason) throw new FriendsError('already_asked', 409);
+        const words = held.reason ?? reason;
+        // Their Block is lifted: asking again is what sends it, where they still take requests from you
+        if (!blocked && !(await requestRefusal(db, me, target))) {
+          await db.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
+          await db.friendship.create({ data: { ...pair, status: 'pending', requestedById: me.id, reason: words } });
+          notices.push(() => notifyFriendRequest(target, me));
+        } else if (words !== held.reason) {
+          await db.heldFriendRequest.updateMany({ where: { fromId: me.id, toId: target.id }, data: { reason: words } });
         }
         return 'request_sent';
       }
 
       // A blocked sender meets the same rules as anyone, so no answer gives the block away
-      const settings = (await loadPeopleSettingsFor([target.id], db)).get(target.id)!;
-      if (settings.friendRequestsFrom === 'nobody') throw new FriendsError('not_accepting_requests', 403);
-      if (settings.friendRequestsFrom === 'shared_world' && !(await sharedWorldNames(me.id, [target.id], db)).has(target.id)) {
-        throw new FriendsError('no_shared_world', 403);
-      }
+      const refusal = await requestRefusal(db, me, target);
+      if (refusal) throw new FriendsError(refusal, 403);
       const [open, heldOpen] = await Promise.all([
         db.friendship.count({ where: { requestedById: me.id, status: { in: OPEN_REQUEST } } }),
         db.heldFriendRequest.count({ where: { fromId: me.id } }),
@@ -614,15 +638,22 @@ async function runAction(
         await db.heldFriendRequest.create({ data: { fromId: me.id, toId: target.id, reason } });
         return 'request_sent';
       }
-      // Words of your own to someone whose request is held: theirs gives way to yours, which they can say yes to
-      await db.heldFriendRequest.deleteMany({ where: { fromId: target.id, toId: me.id } });
       await db.friendship.create({ data: { ...pair, status: 'pending', requestedById: me.id, reason } });
       notices.push(() => notifyFriendRequest(target, me));
       return 'request_sent';
     }
     case 'accept':
       if (current === 'friends') return current;
-      if (current !== 'request_received') throw new FriendsError('no_request', 409);
+      if (current !== 'request_received') {
+        // Theirs may be held, from when you blocked them: with that Block lifted, your "Say yes" is for it
+        const unblocked =
+          current === 'none' &&
+          !(await hasBlock(me.id, target.id, undefined, db)) &&
+          !(await hasBlock(target.id, me.id, undefined, db));
+        const waiting = unblocked ? await heldRequest(target.id, me.id, db) : null;
+        if (!waiting) throw new FriendsError('no_request', 409);
+        return befriendHeld(db, me, target, waiting.reason, notices);
+      }
       return accept(db, me, target, notices);
     case 'ignore': {
       const { count } = await db.friendship.updateMany({
@@ -731,6 +762,30 @@ export async function shownRelationship(me: Account, target: Account): Promise<R
   if (relationship === 'friends' || relationship === 'blocked_by_me') return relationship;
   if (await heldRequest(me.id, target.id)) return 'request_sent';
   return relationship === 'blocked_by_them' ? 'none' : relationship;
+}
+
+/**
+ * Who has a request waiting for `me` to say yes to, "Not now" and held ones included. They asked you, so you may
+ * find them whatever their Find me by name says. Never anyone blocked, either way.
+ */
+export async function requestersOf(me: Account): Promise<{ uuid: string; name: string | null; characterTextures: WokaLayers }[]> {
+  const [rows, held, blocks] = await Promise.all([
+    prisma.friendship.findMany({
+      where: { status: { in: OPEN_REQUEST }, OR: [{ user1Id: me.id }, { user2Id: me.id }] },
+      select: { user1Id: true, user2Id: true, status: true, requestedById: true },
+    }),
+    prisma.heldFriendRequest.findMany({ where: { toId: me.id }, select: { fromId: true } }),
+    prisma.playerBlock.findMany({ where: { OR: [{ blockerId: me.id }, { blockedId: me.id }] }, select: { blockerId: true, blockedId: true } }),
+  ]);
+  const blocked = new Set(blocks.flatMap((one) => [one.blockerId, one.blockedId]));
+  const ids = [...new Set([
+    ...rows.filter((row) => row.requestedById !== me.id).map((row) => otherId(me.id, row)),
+    ...held.map((one) => one.fromId),
+  ])].filter((id) => !blocked.has(id));
+  if (ids.length === 0) return [];
+  const users = await prisma.user.findMany({ where: { id: { in: ids }, isGuest: false }, select: { id: true, uuid: true, name: true } });
+  const wokas = await wokaTexturesForMany(users.map((user) => user.id)).catch(() => new Map<string, WokaLayers>());
+  return users.map((user) => ({ uuid: user.uuid, name: user.name, characterTextures: wokas.get(user.id) ?? [] }));
 }
 
 export interface SearchResult {
