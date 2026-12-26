@@ -396,18 +396,31 @@ async function onePass(rooms: ClosedRoom[]): Promise<void> {
 }
 
 /**
- * After a world or universe turns public: a room in it that is still private now has visitors around it, so the game is
- * told again who may be named it.
+ * After a world or universe turns public: who may be named the rooms in it has changed, those that stay private now
+ * having visitors around them. The game is told about every room there with somebody in it, and again shortly after.
+ * It never fails the change.
  */
-export async function tellGamePrivateRooms(where: Prisma.RoomWhereInput): Promise<void> {
-  if (!gameAddress()) return;
-  try {
-    const rooms = await prisma.room.findMany({ where: { AND: [where, { isPublic: false }] }, select: { id: true } });
-    await Promise.all(rooms.map((room) => tellGameRoomRule(room.id)));
-  } catch (error) {
-    console.error('Could not tell the game about private rooms:', error);
-    Sentry.captureException(error);
-  }
+export async function tellGameRoomsInside(where: Prisma.RoomWhereInput): Promise<void> {
+  const game = gameAddress();
+  if (!game) return;
+  const tell = async () => {
+    try {
+      const rooms = await prisma.room.findMany({ where, select: CLOSED_ROOM_SELECT });
+      if (rooms.length === 0) return;
+      const addresses = await addressesOf(game.playUrl, rooms);
+      const inside = await peopleAt(game, [...addresses.values()].flat());
+      const occupied = rooms.flatMap((room) =>
+        (addresses.get(room.id) ?? []).filter((url) => inside.get(url)?.length).map((url) => ({ room, url })));
+      for (let from = 0; from < occupied.length; from += ROOMS_AT_ONCE) {
+        await Promise.all(occupied.slice(from, from + ROOMS_AT_ONCE).map(({ room, url }) => tellRule(game, room, url)));
+      }
+    } catch (error) {
+      console.error('Could not tell the game about the rooms of a place turned public:', error);
+      Sentry.captureException(error);
+    }
+  };
+  setTimeout(() => void tell(), LOOK_AGAIN_MS).unref?.();
+  await tell();
 }
 
 /** Not open to just anyone: the room itself, or its world or universe, is private. */

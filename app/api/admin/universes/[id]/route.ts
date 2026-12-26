@@ -11,7 +11,7 @@ import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
-import { tellGamePrivateRooms, turnAwayThoseInside } from '@/lib/room-turn-away';
+import { tellGameRoomsInside, turnAwayThoseInside } from '@/lib/room-turn-away';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { lockedRoomCounts } from '@/lib/room-entry';
 
@@ -308,7 +308,7 @@ export async function PATCH(
     if ((existing.isPublic && data.isPublic === false) || (data.ownerId && data.ownerId !== existing.ownerId)) {
       await turnAwayThoseInside({ world: { universeId: id } });
     }
-    if (!existing.isPublic && data.isPublic === true) await tellGamePrivateRooms({ world: { universeId: id } });
+    if (!existing.isPublic && data.isPublic === true) await tellGameRoomsInside({ world: { universeId: id } });
     
     return NextResponse.json(universe);
   } catch (error) {
