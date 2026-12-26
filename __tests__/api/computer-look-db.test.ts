@@ -51,6 +51,7 @@ async function ask(brickId: string, userId: string, query = '') {
   const given: Record<string, unknown> = Object.fromEntries(new URLSearchParams(query));
   if ('isGuest' in given) given.isGuest = given.isGuest === 'true';
   if ('offset' in given) given.offset = Number(given.offset);
+  if (typeof given.allow === 'string') given.allow = JSON.parse(given.allow);
   const request = new NextRequest(`http://orbit.test/api/bots/${brickId}/computer-look`, { method: 'POST', body: JSON.stringify({ userId, ...given }) });
   const response = await POST(request, { params: Promise.resolve({ id: brickId }) });
   return { status: response.status, body: await response.json() };
@@ -103,7 +104,7 @@ run('a Brick looks at its own computer, in a real database', () => {
     await prisma.$disconnect();
   });
 
-  it('while a job has it awake: the files as they are now, what is installed, and what a file says, with a password line and every hidden file left out', async () => {
+  it('while a job has it awake: the files as they are now, what is installed, and what a file says, with a password file asked about first and every hidden file left out', async () => {
     const khalid = await person('live');
     await working(khalid);
     const overview = await look(khalid);
@@ -113,13 +114,23 @@ run('a Brick looks at its own computer, in a real database', () => {
     expect(overview.inventory).toMatchObject({ homeFiles: 2 });
     expect(overview.jobs).toMatchObject([{ title: 'Make a remix', status: 'running' }]);
 
-    const file = await look(khalid, `&view=read&path=${encodeURIComponent('Outputs/notes.txt')}`);
+    // The notes mention a password: nothing of them is read or quoted until the person says yes
+    const closed = await look(khalid, `&view=read&path=${encodeURIComponent('Outputs/notes.txt')}`);
+    expect(closed.file).toMatchObject({ path: 'Outputs/notes.txt', needsYes: true });
+    expect(closed.closed).toEqual([{ path: 'Outputs/notes.txt', sha256: closed.file.sha256 }]);
+    expect(JSON.stringify(closed)).not.toContain('tempo is');
+    const unasked = await look(khalid, '&view=search&query=tempo');
+    expect(unasked).toMatchObject({ matches: [], closed: closed.closed });
+    const allow = `&allow=${encodeURIComponent(JSON.stringify(closed.closed))}`;
+    const file = await look(khalid, `&view=read&path=${encodeURIComponent('Outputs/notes.txt')}${allow}`);
     expect(file.file.text).toBe('the tempo is 92\n[a line with a password or key is not shown]\n');
+    expect(file.closed).toBeUndefined();
+    expect((await ask(khalid.brickId, khalid.uuid, `&view=read&path=notes&allow=${encodeURIComponent('[{"path":"Outputs/notes.txt","sha256":"yes"}]')}`)).status).toBe(400);
     const hidden = await look(khalid, `&view=read&path=${encodeURIComponent('.universe/relay.json')}`);
     expect(hidden.file).toEqual({ path: '.universe/relay.json', missing: true });
     expect(JSON.stringify([overview, file, hidden])).not.toContain('cjt_');
 
-    const found = await look(khalid, '&view=search&query=tempo');
+    const found = await look(khalid, `&view=search&query=tempo${allow}`);
     expect(found.matches).toEqual([{ path: 'Outputs/notes.txt', line: 1, text: 'the tempo is 92' }]);
     const jobs = await look(khalid, '&view=jobs&query=remix');
     expect(jobs.jobs[0].details.asked).toBe('Remix my song at 92 bpm');

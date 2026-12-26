@@ -8,15 +8,28 @@
  *
  * Passwords and keys are taken out HERE, on whole lines of the whole file, before anything is cut into a page or a match: a filter that only sees the cut piece can
  * miss the words that mark a secret. A file that is a key by its name is never opened. Orbit filters what comes back once more (lib/computer-redact).
+ *
+ * A text file that mentions a password or key anywhere (Khalid, 26 Dec: ask once) is not read or quoted until the person says yes on a card: the look names it and
+ * its fingerprint instead. The yes comes back as `allow`, and opens that file only while it holds exactly what it held. What is shown is read from a copy taken
+ * with the fingerprint, so it is the very content that was asked about. A file too large to fingerprint stays closed.
  */
 
 export type LookAsk =
   | { verb: 'system' }
   | { verb: 'files'; path?: string; query?: string }
-  | { verb: 'read'; path: string; offset?: number }
-  | { verb: 'search'; query: string; path?: string };
+  | { verb: 'read'; path: string; offset?: number; allow?: ClosedFile[] }
+  | { verb: 'search'; query: string; path?: string; allow?: ClosedFile[] };
 
-export const LOOK_SCRIPT = String.raw`import base64, bisect, glob, hashlib, json, os, re, shutil, stat, subprocess, sys, time, wave
+/** A file as the person was asked about it, and as they said yes to it: where it is and the fingerprint of what was in it then. */
+export interface ClosedFile {
+  path: string;
+  sha256: string;
+}
+
+/** The most files one look keeps closed, and one yes opens. */
+export const CLOSED_FILES_MAX = 40;
+
+export const LOOK_SCRIPT = String.raw`import base64, bisect, glob, hashlib, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time, wave
 
 ask = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))
 HOME = os.path.realpath(os.environ.get('HOME') or '/home/node')
@@ -27,6 +40,10 @@ READ_CHARS = 12000
 MATCHES = 40
 LINE_BYTES = 1000000
 HIDDEN = '[a line with a password or key is not shown]'
+# The files the person said yes to, each as it was then
+ALLOWED = frozenset((str(one.get('path')), str(one.get('sha256'))) for one in (ask.get('allow') or []) if isinstance(one, dict))
+CLOSED_MAX = 40
+CHECKED_BYTES = 100000000
 TOO_LONG = '[a very long line is not shown]'
 
 # Files whose whole content is a secret: named and sized, never opened
@@ -641,6 +658,93 @@ def judged(handle):
         if number == 0 and worth and (',' in raw or ';' in raw or '\t' in raw) and PASSWORD_LIST.match(raw):
             withheld = True
 
+# Whether a file mentions a password or key at all, whether or not a line of it would be hidden: each sign is looked for as plain bytes first (quick on a very large file),
+# then judged where it stands
+def said(shape):
+    return lambda text: bool(shape.search(text) or shape.search(CAMEL.sub('_', text)))
+
+def shaped(word):
+    shapes = [shape for words, shape in SECRETS if word in words]
+    return lambda text: any(shape.search(text) for shape in shapes)
+
+NAMED = said(SECRET_WORD)
+SIGNS = [(word, NAMED) for word in ('password', 'passwd', 'passphrase', 'passcode', 'secret', 'credential', 'key', 'token', 'authorization', 'auth_config', 'auth-config', 'authconfig', 'docker', 'pass', 'pwd', 'pin', 'pw')]
+SIGNS += [(word, shaped(word)) for word in sorted({word for words, _ in SECRETS for word in words})]
+SIGNS += [(word, basic_credential) for word in ('basic', 'auth')]
+SIGNS += [('-----begin', lambda text: bool(KEY_BEGIN.search(text)))]
+# A login header written as a name and a value on their own lines or entries
+SIGNS += [('cookie', lambda text: any(secret_pair(line) for line in text.split('\n')))]
+# Said in words rather than as a setting's name, also in Arabic
+IN_WORDS = ('api key', 'access key', 'private key', 'signing key', 'encryption key', 'master key', 'pin code', 'pass code',
+            'كلمة المرور', 'كلمة مرور', 'كلمة السر', 'كلمة سر', 'الرقم السري', 'الرمز السري', 'باسورد', 'باسوورد')
+SIGNS += [(word, lambda text: True) for word in IN_WORDS]
+SPOKEN = len(IN_WORDS)
+MENTION_SECONDS = 5
+# How much of the piece before is read again, so a sign across two pieces is still whole: longer than the longest shape
+CARRIED = 4500
+
+def whole_word(piece, at, step):
+    """Moves a cut on until it splits no word, so a cut never makes a word look as if it ended there."""
+    left = 200
+    while left and 0 < at < len(piece) and (piece[at - 1:at + 1].isalnum()):
+        at += step
+        left -= 1
+    return at
+
+def mentions(handle, relative):
+    """True when the file's name or content speaks of a password or key. Also true when that could not be checked in time: it then stays closed."""
+    until = time.time() + MENTION_SECONDS
+    handle.seek(0)
+    if any(judge(relative) for _, judge in SIGNS if judge is NAMED) or any(word in relative.lower() for word, judge in SIGNS[-SPOKEN:]):
+        return True
+    piece = handle.read(1048576)
+    begun = 0
+    tried = 0
+    # Stretches already judged harmless: a large file says the same things over and over
+    harmless = set()
+    while True:
+        more = handle.read(1048576)
+        # What stands near the end of a piece is judged with the next one, which carries it over whole
+        ends = len(piece) - CARRIED + 200 if more else len(piece)
+        low = piece.lower()
+        for number, (word, judge) in enumerate(SIGNS):
+            sign = word.encode('utf-8')
+            # A name is told by the few letters around it; a shape needs what follows it
+            before, after = (60, 40) if judge is NAMED else (120, 4200 if word == 'eyj' else 200)
+            at = low.find(sign, begun)
+            while 0 <= at < ends:
+                window = piece[whole_word(piece, max(0, at - before), -1):whole_word(piece, min(len(piece), at + len(sign) + after), 1)]
+                if (number, window) not in harmless:
+                    if judge(window.decode('utf-8', 'replace')):
+                        return True
+                    if len(harmless) < 4000:
+                        harmless.add((number, window))
+                tried += 1
+                if tried % 2000 == 0 and time.time() > until:
+                    return True
+                at = low.find(sign, at + len(sign))
+        if not more:
+            return False
+        if time.time() > until:
+            return True
+        piece = piece[-CARRIED:] + more
+        begun = 200
+
+def snapshot(handle):
+    """A copy of a file and the fingerprint of that very copy, so what is shown is what the fingerprint names. None when it grew past what is checked."""
+    copy = tempfile.SpooledTemporaryFile(max_size=8388608)
+    total = hashlib.sha256()
+    size = 0
+    handle.seek(0)
+    for piece in iter(lambda: handle.read(1048576), b''):
+        size += len(piece)
+        if size > CHECKED_BYTES:
+            return None, None
+        total.update(piece)
+        copy.write(piece)
+    copy.seek(0)
+    return copy, total.hexdigest()
+
 def open_folder(real):
     """Opens a folder the way it was checked: one step at a time from home, following no link that was put in the way since."""
     folder = os.open(HOME, os.O_RDONLY | os.O_DIRECTORY)
@@ -791,20 +895,29 @@ def read(path, offset):
             out['seconds'] = length
         handle.seek(0)
         head = handle.read(8192)
-        if info.st_size <= 100000000:
-            out['sha256'] = sha_of(handle)
         if b'\0' in head or real.lower().endswith(MEDIA):
+            if info.st_size <= CHECKED_BYTES:
+                out['sha256'] = sha_of(handle)
             out['binary'] = True
+            return out
+        copy, digest = snapshot(handle) if info.st_size <= CHECKED_BYTES else (None, None)
+        if copy is None:
+            out['tooBig'] = True
+            return out
+        out['sha256'] = digest
+        relative = clean(os.path.relpath(real, HOME))
+        if (relative, digest) not in ALLOWED and mentions(copy, relative):
+            out['needsYes'] = True
+            out['canonical'] = relative
             return out
         # Positions are counted in the text as it may be shown, and a page ends where a line does
         start = max(0, int(offset or 0))
-        handle.seek(0)
         at = 0
         took = 0
         page = []
         following = None
         last = ''
-        for shown, _ in judged(handle):
+        for shown, _ in judged(copy):
             if shown.startswith(HIDDEN) and last.startswith(HIDDEN):
                 continue
             last = shown
@@ -833,28 +946,39 @@ def search(query, path):
         return {'missing': True}
     state = {'cut': False}
     matches = []
+    closed = []
     for full, relative, info in walk(base, state):
         if info.st_size > 2000000 or KEY_FILE.search(os.path.basename(full)):
             continue
         try:
             with os.fdopen(open_inside(full), 'rb') as handle:
                 opened_as = os.fstat(handle.fileno())
-                if not stat.S_ISREG(opened_as.st_mode) or opened_as.st_size > 2000000 or b'\0' in handle.read(8192):
+                if not stat.S_ISREG(opened_as.st_mode) or opened_as.st_size > 2000000:
                     continue
-                handle.seek(0)
-                for number, (shown, findable) in enumerate(judged(handle), 1):
-                    found = findable.lower().find(want)
-                    if found < 0:
-                        continue
-                    text = shown.rstrip('\n')
-                    if text != HIDDEN:
-                        text = text[max(0, found - 100):found + 140]
-                    matches.append({'path': clean(relative), 'line': number, 'text': text})
-                    if len(matches) >= MATCHES:
-                        return {'matches': matches, 'more': True}
+                data = handle.read(2000001)
         except OSError:
             continue
-    return {'matches': matches, 'more': state['cut']}
+        if len(data) > 2000000 or b'\0' in data[:8192]:
+            continue
+        copy = io.BytesIO(data)
+        digest = hashlib.sha256(data).hexdigest()
+        name = clean(relative)
+        if (name, digest) not in ALLOWED and mentions(copy, name):
+            # Not quoted. It is named only when what the search could have shown of it holds the words, so hidden lines answer nothing
+            if len(closed) < CLOSED_MAX and any(want in findable.lower() for _, findable in judged(copy)):
+                closed.append({'path': name, 'sha256': digest})
+            continue
+        for number, (shown, findable) in enumerate(judged(copy), 1):
+            found = findable.lower().find(want)
+            if found < 0:
+                continue
+            text = shown.rstrip('\n')
+            if text != HIDDEN:
+                text = text[max(0, found - 100):found + 140]
+            matches.append({'path': name, 'line': number, 'text': text})
+            if len(matches) >= MATCHES:
+                return {'matches': matches, 'more': True, 'closed': closed}
+    return {'matches': matches, 'more': state['cut'], 'closed': closed}
 
 def text_of(path):
     try:

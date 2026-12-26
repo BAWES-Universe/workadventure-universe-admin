@@ -10,11 +10,13 @@
  *    is still answered for, with the jobs (what was asked, the steps, the files given and made, the sites opened, what went out).
  *
  * Only the Brick's owner, and only their own jobs. No price and nothing about their month. Text read off the computer has lines with passwords or keys left out.
+ * A file that mentions a password or key is not read or quoted until the person says yes on a card (Khalid, 26 Dec): the look answers `closed`, and the game
+ * sends the yes back as `allow` for that one answer.
  */
 import { prisma } from '@/lib/db';
 import { brickOf, providerFor } from '@/lib/computer';
 import { readFilesList } from '@/lib/computer-files';
-import { inventoryFrom, keptInventory, lookCommand, parseLookAnswer, type Inventory, type LookAsk } from '@/lib/computer-look-script';
+import { CLOSED_FILES_MAX, inventoryFrom, keptInventory, lookCommand, parseLookAnswer, type ClosedFile, type Inventory, type LookAsk } from '@/lib/computer-look-script';
 import { redactFileText } from '@/lib/computer-redact';
 import { effectsOf, endingFacts, fileNameOf, filesMadeBy, type ReportEffect } from '@/lib/computer-report';
 import { handedPathsOf } from '@/lib/computer-file-cards';
@@ -34,6 +36,8 @@ export interface LookInput {
   query?: string;
   /** Where to read on from, for a long file. */
   offset?: number;
+  /** Files that mention a password which the person said yes to reading, for this answer, each as it was then. */
+  allow?: ClosedFile[];
 }
 
 /** Why the computer was not looked at just now: it is asleep, control is changing hands, it did not answer, or it was looked at too often in the last minute. */
@@ -92,7 +96,10 @@ export interface Look {
   notNow: NotNow | null;
   inventory?: Inventory | null;
   files?: LookedFiles;
-  file?: { path: string; missing?: boolean; folder?: boolean; binary?: boolean; withheld?: boolean; bytes?: number; modifiedAt?: string; seconds?: number; sha256?: string; text?: string; offset?: number; next?: number | null };
+  /** `needsYes`: it mentions a password, so it stays closed until the person says yes (it is in `closed`). `tooBig`: too large to check, so it stays closed. */
+  file?: { path: string; missing?: boolean; folder?: boolean; binary?: boolean; withheld?: boolean; needsYes?: boolean; tooBig?: boolean; bytes?: number; modifiedAt?: string; seconds?: number; sha256?: string; text?: string; offset?: number; next?: number | null };
+  /** Files left closed because they mention a password, named by path and fingerprint: what a yes would open. */
+  closed?: ClosedFile[];
   matches?: { path: string; line: number; text: string }[];
   matchesMore?: boolean;
   jobs?: LookedJob[];
@@ -207,6 +214,16 @@ const shownPath = (path: unknown): path is string =>
   typeof path === 'string' && path.length > 0 && path.length <= 300 && !path.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(path) && !path.split('/').some((part) => part.startsWith('.'));
 
 const iso = (seconds: unknown): string => new Date((typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : 0) * 1000).toISOString();
+
+const FINGERPRINT = /^[0-9a-f]{64}$/;
+
+/** The files the computer left closed, checked one by one. */
+function closedNow(value: unknown): ClosedFile[] {
+  return (Array.isArray(value) ? (value as Record<string, unknown>[]) : [])
+    .filter((one) => shownPath(one?.path) && typeof one.sha256 === 'string' && FINGERPRINT.test(one.sha256))
+    .slice(0, CLOSED_FILES_MAX)
+    .map((one) => ({ path: one.path as string, sha256: one.sha256 as string }));
+}
 
 /** The list the computer just gave, checked line by line. */
 function filesNow(answer: Record<string, unknown>, now: Date, limit: number): LookedFiles {
@@ -341,8 +358,15 @@ export async function lookAtComputer(botId: string, personId: string, input: Loo
     look.jobsOnRecord = found.onRecord;
     return look;
   }
+  const allow = input.allow?.length ? input.allow : undefined;
   const ask: LookAsk =
-    view === 'read' ? { verb: 'read', path: path ?? '', offset } : view === 'search' ? { verb: 'search', query: query ?? '', path } : view === 'files' ? { verb: 'files', path, query } : { verb: 'files' };
+    view === 'read'
+      ? { verb: 'read', path: path ?? '', offset, allow }
+      : view === 'search'
+        ? { verb: 'search', query: query ?? '', path, allow }
+        : view === 'files'
+          ? { verb: 'files', path, query }
+          : { verb: 'files' };
   const answer = await lookNow(botId, ask);
   if (typeof answer === 'string') look.notNow = answer;
   else look.now = true;
@@ -355,6 +379,8 @@ export async function lookAtComputer(botId: string, personId: string, input: Loo
         look.files = filesNow((live.listing ?? {}) as Record<string, unknown>, now, FILES_SHOWN);
       } else if (live.missing === true) look.file = { ...file, missing: true };
       else {
+        const needsYes = live.needsYes === true;
+        if (needsYes) look.closed = closedNow([{ path: live.canonical, sha256: live.sha256 }]);
         look.file = {
           ...file,
           bytes: typeof live.bytes === 'number' ? live.bytes : 0,
@@ -363,7 +389,9 @@ export async function lookAtComputer(botId: string, personId: string, input: Loo
           ...(typeof live.sha256 === 'string' && /^[0-9a-f]{64}$/.test(live.sha256) ? { sha256: live.sha256 } : {}),
           ...(live.binary === true ? { binary: true } : {}),
           ...(live.withheld === true ? { withheld: true } : {}),
-          ...(typeof live.text === 'string' ? { text: redactFileText(live.text), offset: typeof live.offset === 'number' ? live.offset : 0, next: typeof live.next === 'number' ? live.next : null } : {}),
+          ...(needsYes ? { needsYes: true } : {}),
+          ...(live.tooBig === true ? { tooBig: true } : {}),
+          ...(!needsYes && typeof live.text === 'string' ? { text: redactFileText(live.text), offset: typeof live.offset === 'number' ? live.offset : 0, next: typeof live.next === 'number' ? live.next : null } : {}),
         };
       }
     } else {
@@ -380,6 +408,8 @@ export async function lookAtComputer(botId: string, personId: string, input: Loo
         .filter((match) => shownPath(match?.path) && typeof match.text === 'string')
         .map((match) => ({ path: match.path as string, line: typeof match.line === 'number' ? match.line : 0, text: redactFileText(match.text as string) }));
       look.matchesMore = live.more === true;
+      const closed = closedNow(live.closed);
+      if (closed.length) look.closed = closed;
     } else look.files = timed(filesKept(row?.filesList, path, query, FILES_SHOWN), keptInventory(row?.filesList));
     return look;
   }

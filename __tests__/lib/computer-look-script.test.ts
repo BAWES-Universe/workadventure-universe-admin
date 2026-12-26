@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { inventoryFrom, lookCommand, parseLookAnswer, type LookAsk } from '@/lib/computer-look-script';
+import { inventoryFrom, lookCommand, parseLookAnswer, type ClosedFile, type LookAsk } from '@/lib/computer-look-script';
 import { HIDDEN_LINE, redactFileText } from '@/lib/computer-redact';
 
 let home: string;
@@ -19,9 +19,20 @@ interface Answer {
   more: boolean;
   text: string;
   matches: unknown[];
+  needsYes?: boolean;
+  canonical?: string;
+  sha256?: string;
+  closed?: ClosedFile[];
 }
 
-const run = (ask: LookAsk) => parseLookAnswer(execFileSync('sh', ['-c', lookCommand(ask)], { env: { ...process.env, HOME: home }, encoding: 'utf8' })) as unknown as Answer;
+const look = (ask: LookAsk) => parseLookAnswer(execFileSync('sh', ['-c', lookCommand(ask)], { env: { ...process.env, HOME: home }, encoding: 'utf8' })) as unknown as Answer;
+/** As a look goes once the person has said yes to every file it named: what most of these tests are about is what is shown then. */
+const run = (ask: LookAsk): Answer => {
+  const first = look(ask);
+  if (ask.verb === 'read' && first.needsYes) return look({ ...ask, allow: [{ path: first.canonical!, sha256: first.sha256! }] });
+  if (ask.verb === 'search' && first.closed?.length) return look({ ...ask, allow: first.closed });
+  return first;
+};
 const paths = (answer: Answer) => answer.items.map((item) => item.path).sort();
 
 beforeAll(() => {
@@ -696,4 +707,70 @@ describe('secrets written on one line, in records with asides, and in page words
     for (const shown of show(`${'key: password\n'.repeat(50)}${values}\n${'"key": "x", '.repeat(15_000)}\n`)) expect(typeof shown).toBe('string');
     expect(Date.now() - began).toBeLessThan(6_000);
   }, 60_000);
+});
+
+describe('a file that mentions a password is asked about first', () => {
+  const put = (name: string, text: string) => {
+    mkdirSync(join(home, 'Asked'), { recursive: true });
+    writeFileSync(join(home, 'Asked', name), text);
+    return `Asked/${name}`;
+  };
+  afterAll(() => rmSync(join(home, 'Asked'), { recursive: true, force: true }));
+
+  it.each([
+    ['settings.txt', 'port=5432\nThe password is on the sticky note\n'],
+    ['code.js', 'const userPassword = form.value;\nconst port = 5432;\n'],
+    ['notes.txt', 'port 5432\nthe API key lives in the portal\n'],
+    ['passwords-of-the-shop.txt', 'port 5432\nhunter2\n'],
+    ['arabic.txt', 'port 5432\nكلمة السر: قهوة\n'],
+    ['address.txt', 'port 5432\npostgres://shop:hunter2@localhost/db\n'],
+    ['token.txt', 'port 5432\nghp_abcdefgh12345678\n'],
+    ['request.json', '{"port": 5432,\n "headers": [{"name": "Cookie", "value": "sid=abcdef123456"}]}\n'],
+  ])('keeps %s closed, without a word of it', (name, text) => {
+    const path = put(name, text);
+    const answer = look({ verb: 'read', path });
+    expect(answer).toMatchObject({ needsYes: true, canonical: path, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(answer).not.toHaveProperty('text');
+    const found = look({ verb: 'search', query: '5432', path: 'Asked' });
+    expect(found.closed).toEqual(expect.arrayContaining([{ path, sha256: answer.sha256 }]));
+    expect(found.matches).not.toEqual(expect.arrayContaining([expect.objectContaining({ path })]));
+  });
+
+  it('reads it after the yes, still without the password lines, and asks again once it changed', () => {
+    const path = put('shop.txt', 'port=5432\nPASSWORD=hunter2\n');
+    const asked = look({ verb: 'read', path });
+    const allow = [{ path, sha256: asked.sha256! }];
+    const read = look({ verb: 'read', path, allow });
+    expect(read.text).toBe(`port=5432\n${HIDDEN_LINE}\n`);
+    expect(read.sha256).toBe(asked.sha256);
+    expect(look({ verb: 'search', query: '5432', path: 'Asked', allow }).matches).toEqual(expect.arrayContaining([{ path, line: 1, text: 'port=5432' }]));
+
+    put('shop.txt', 'port=5433\nPASSWORD=hunter3\n');
+    const again = look({ verb: 'read', path, allow });
+    expect(again).toMatchObject({ needsYes: true });
+    expect(again.sha256).not.toBe(asked.sha256);
+    expect(again).not.toHaveProperty('text');
+  });
+
+  it('opens only the file the yes named, not another with the same words', () => {
+    const first = put('one.txt', 'password: see the safe\nalpha\n');
+    const second = put('two.txt', 'password: see the safe\nalpha\n');
+    const asked = look({ verb: 'read', path: first });
+    expect(look({ verb: 'read', path: second, allow: [{ path: first, sha256: asked.sha256! }] })).toMatchObject({ needsYes: true });
+  });
+
+  it('does not name a closed file for words only its hidden lines hold', () => {
+    put('hidden.txt', 'PASSWORD=zebracorn42\nport 80\n');
+    expect(look({ verb: 'search', query: 'zebracorn42', path: 'Asked' })).toMatchObject({ matches: [], closed: [] });
+  });
+
+  it('asks about a mention far into a very large file, across the pieces it is read in', () => {
+    const path = put('big.log', `${'all quiet here\n'.repeat(60_000)}${'x'.repeat(1_048_576 - 15 * 60_000 - 4)}password\n`);
+    expect(look({ verb: 'read', path })).toMatchObject({ needsYes: true });
+  });
+
+  it('reads a file that mentions none, and a harmless word that only holds the letters', () => {
+    const path = put('plain.txt', 'port 5432\nthe spinning compass passed the keyboard\n');
+    expect(look({ verb: 'read', path })).toMatchObject({ text: 'port 5432\nthe spinning compass passed the keyboard\n' });
+  });
 });
