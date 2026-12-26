@@ -221,6 +221,7 @@ export async function saveMemoryRow<T>(
   onNewer?: (stored: number) => void,
   emotions?: unknown,
   heard?: ForgetsHeard,
+  sent?: string | null,
 ): Promise<T | null | false | 'same'> {
   return prisma.$transaction(async (tx) => {
     // Under the lock a purge takes, after looking for its marker again: nothing is written for a Brick that was purged while this save ran, and a
@@ -240,7 +241,15 @@ export async function saveMemoryRow<T>(
     const clean = keys.length > 0 ? withoutForgotten(memories, keys) : memories;
     // Compared and written under the one lock, so of two saves at once the newer one is what stays
     const stands = await against(tx, botId, userUuid, clean, emotions);
-    if (stands === 'same') return stands;
+    if (stands === 'same') {
+      // Nothing to write, but whose the row is follows the address as it does on a write
+      const account = await accountForSave(tx, botId, userUuid, sent ?? null);
+      if (account !== undefined) {
+        const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { userId: true } });
+        if (row && row.userId !== account) await tx.botsMemory.update({ where: { botId_userUuid: { botId, userUuid } }, data: { userId: account } });
+      }
+      return stands;
+    }
     if (stands) {
       onNewer?.(stands.stored);
       return false;

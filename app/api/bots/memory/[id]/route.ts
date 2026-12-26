@@ -247,8 +247,22 @@ export async function POST(
       const revision = (data as { revision?: unknown } | null | undefined)?.revision;
       if (typeof revision === 'number') rows.push({ userUuid: String(userUuid), revision, committed, ...(stored !== undefined ? { stored } : {}) });
     };
+    // An immediate save says how one person feels at the top and may carry their numbered copy in the list too: the two are
+    // written together, or the second write is refused as a different copy under the same number
+    const urgent = saveType === 'immediate' && body.emotions && body.userUuid ? body : undefined;
     try {
-      for (const memory of memoryEntries) {
+      for (const entry of memoryEntries) {
+        const memory =
+          urgent && entry.sentAs === urgent.userUuid && typeof entry.memories?.revision === 'number'
+            ? {
+                ...entry,
+                emotions: urgent.emotions,
+                lastEmotionUpdate: Date.now(),
+                userId: entry.userId || urgent.userId,
+                userName: entry.userName || urgent.userName,
+                isGuest: entry.isGuest ?? urgent.isGuest,
+              }
+            : entry;
         const {
           userUuid,      // REQUIRED - WorkAdventure UUID
           sentAs,        // The id as the bot server sent it
@@ -370,7 +384,7 @@ export async function POST(
             },
           });
           return row;
-        }, arrived, (stored) => (newer = stored), emotions, from);
+        }, arrived, (stored) => (newer = stored), emotions, from, finalUserId);
         // Purged while this save was running: nothing was written, and nothing more is
         if (saved === null) break;
         if (saved !== false) written.push(userUuid);
@@ -502,7 +516,7 @@ export async function POST(
             },
           });
           return row;
-        }, arrived, (stored) => (newer = stored), body.emotions, from);
+        }, arrived, (stored) => (newer = stored), body.emotions, from, finalUserId);
         if (savedNow !== null && savedNow !== false) written.push(storedUuid);
         if (savedNow !== null) report(body.userUuid, fullMemoryData, savedNow !== false, newer);
       }

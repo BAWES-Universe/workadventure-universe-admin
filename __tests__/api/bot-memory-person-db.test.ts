@@ -173,6 +173,25 @@ run('what a bot remembers about a person (real database)', () => {
       expect((await again.json()).rows[0]).toEqual(expect.objectContaining({ committed: true }));
     });
 
+    it('writes a mood save that also lists the numbered copy once, with the mood', async () => {
+      const copy = at(9000, 'said once');
+      const answer = await save(
+        asCurrentBotServer(`/api/bots/memory/${melodyId}`, {
+          saveType: 'immediate',
+          userUuid: people.sara.uuid,
+          emotions: { mood: 3 },
+          memories: [{ userUuid: people.sara.uuid, isGuest: false, memories: { ...copy, revision: 5000 } }],
+        }),
+        params(melodyId),
+      );
+      expect((await answer.json()).rows).toEqual([
+        { userUuid: people.sara.uuid, revision: 5000, committed: true },
+        { userUuid: people.sara.uuid, revision: 5000, committed: true },
+      ]);
+      expect((await rows(melodyId, people.sara.uuid))?.emotions).toEqual({ mood: 3 });
+      expect(await lines()).toEqual(['said once']);
+    });
+
     it('keeps the higher number of two saves that arrive at once', async () => {
       for (let round = 0; round < 5; round++) {
         const low = 3000 + round * 10;
@@ -671,6 +690,31 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await rows(melodyId, saved)).not.toBeNull();
   });
 
+  it('keeps a saved id’s Forget put down after the address one, whatever the times say', async () => {
+    const email = `after-${tag}@example.test`;
+    const address = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: email, createdAt: new Date('2026-12-02') } });
+    const later = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: storedPlayerId(email), createdAt: new Date('2026-12-01') } });
+    expect(await acknowledgeForgets(melodyId, [address.id])).toBe(1);
+    expect((await prisma.botMemoryForget.findMany({ where: { botId: melodyId }, select: { id: true } })).map((one) => one.id)).toEqual([later.id]);
+  });
+
+  it('never counts a bot server as having heard a Forget it cannot be told', async () => {
+    const email = `unnamed-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const before = (await askNumbered('forgetsHeldMs=0')).forgetsHeard!;
+    const unnamed = await forgetAndReport(saved);
+    const named = await forgetAndReport(people.sara.uuid);
+    // It matches no saved ids and sent no address: the first notice is left out, and stays ahead of it
+    const ask = async (from: number) => (await (await privacy(asBotServer(`/api/bots/${melodyId}/privacy?forgetsHeard=${from}`), params(melodyId))).json()) as Told;
+    const told = await ask(before);
+    expect(told.forget!.rows).toEqual([named]);
+    expect(told.forgetsHeard).toBe(unnamed.number - 1);
+    expect((await ask(told.forgetsHeard!)).forgetsHeard).toBe(unnamed.number - 1);
+    const current = await askNumbered(`forgetsHeard=${told.forgetsHeard}`);
+    expect(current.forget!.rows).toEqual(expect.arrayContaining([unnamed, named]));
+    expect(current.forgetsHeard).toBe(named.number);
+  });
+
   it('tells a bot server that saves nothing about a reported Forget, with its check and with what it reads', async () => {
     const heard = (await askNumbered('forgetsHeldMs=0')).forgetsHeard!;
     const note = await forgetAndReport(people.sara.uuid);
@@ -914,8 +958,8 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
     expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
     expect(await prisma.botsMemory.count({ where: { botId: melodyId, OR: [{ userUuid: { in: [email, saved] } }, { userUuid: { startsWith: saved.replace('unverified-', 'earlier-') } }] } })).toBe(0);
-    // Named both ways, for whichever bot server hears it
-    expect((await prisma.botMemoryForget.findMany({ where: { botId: melodyId }, select: { userUuid: true } })).map((one) => one.userUuid).sort()).toEqual([email, saved].sort());
+    // Named both ways, for whichever bot server hears it, the address last: its report takes the saved id's notice too
+    expect((await prisma.botMemoryForget.findMany({ where: { botId: melodyId }, select: { userUuid: true }, orderBy: { number: 'asc' } })).map((one) => one.userUuid)).toEqual([saved, email]);
   });
 
   it('a manager’s Forget of one person takes the row kept as history too', async () => {
@@ -1109,8 +1153,9 @@ run('what a bot remembers about a person (real database)', () => {
     const email = `twice-${tag}@example.test`;
     const saved = storedPlayerId(email);
     const createdAt = new Date('2026-12-20');
-    const byEmail = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: email, createdAt } });
+    // As a press puts them down: the saved id first, an address last
     const bySaved = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: saved, createdAt } });
+    const byEmail = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: email, createdAt } });
     const told = await poll();
     expect(told?.userUuids).toEqual([email]);
     expect(told?.rows.map((one) => one.id).sort()).toEqual([byEmail.id, bySaved.id].sort());
@@ -1121,6 +1166,25 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await answer.json()).toEqual({ acknowledged: 1 });
     // One asked for later is a Forget of its own and still waits
     expect((await prisma.botMemoryForget.findMany({ where: { botId: melodyId }, select: { id: true } })).map((one) => one.id)).toEqual([later.id]);
+  });
+
+  it('takes a row off the account that lost its address also when the same numbered copy is sent again', async () => {
+    const email = `handed-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const first = await prisma.user.create({ data: { uuid: `first-holder-${tag}`, email, name: 'First' } });
+    const copy = { ...memoryOf(), revision: 7000 };
+    const send = () => save(asCurrentBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: email, isGuest: true, memories: copy }] }), params(melodyId));
+    await send();
+    expect((await rows(melodyId, saved))?.userId).toBe(first.id);
+    await prisma.user.update({ where: { id: first.id }, data: { email: `moved-${tag}@example.test` } });
+    const second = await prisma.user.create({ data: { uuid: `second-holder-${tag}`, email, name: 'Second' } });
+    const written = (await rows(melodyId, saved))!.memories;
+    expect(((await (await send()).json()) as { rows: { committed: boolean }[] }).rows).toEqual([expect.objectContaining({ committed: true })]);
+    const after = await rows(melodyId, saved);
+    expect(after?.userId).not.toBe(first.id);
+    expect(after?.memories).toEqual(written);
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
+    await prisma.user.deleteMany({ where: { id: { in: [first.id, second.id] } } });
   });
 
   it('holds a Forget written under an email for the saved id too, and tells a current bot server the saved id', async () => {
@@ -2157,8 +2221,8 @@ run('what a bot remembers about a person (real database)', () => {
 
   it('counts every report it was sent, where the twin of an address went with an earlier part', async () => {
     const email = `twin-${tag}@example.test`;
-    const address = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: email, createdAt: new Date('2026-12-02') } });
-    const twin = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: storedPlayerId(email), createdAt: new Date('2026-12-01') } });
+    const twin = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: storedPlayerId(email) } });
+    const address = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: email } });
     const filler = Array.from({ length: 499 }, () => randomUUID());
     await prisma.botMemoryForget.createMany({ data: filler.map((id) => ({ id, botId: melodyId, userUuid: `filler-${id}` })) });
     expect(await acknowledgeForgets(melodyId, [address.id, ...filler, twin.id])).toBe(501);

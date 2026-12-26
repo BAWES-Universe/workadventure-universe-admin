@@ -6,7 +6,7 @@ import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
 import { accountOfSaved, addressesStillKept, adoptEmailRows, idsOfAccount, lockPeople, lockForgetNumbers, lockRowMoves } from '@/lib/bot-memory-person';
-import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
+import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId, isEmailId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { corsHeaders } from '@/lib/cors';
 
@@ -136,7 +136,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       // But an id one of their own rows is kept under is theirs to drop, or the bot server would save what it holds back
       const ownIds = new Set(family.flatMap((row) => (row.id === person.id || (ownerId && row.userId === ownerId) ? [row.userUuid] : [])));
       const tell = (name: string) => !isSetAsideId(name) && (ownIds.has(storedPlayerId(name)) || !othersIds.has(storedPlayerId(name)));
-      for (const userUuid of names) if (tell(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
+      // An address goes in last, so its number is the higher: a report of it then takes the saved id's notice too (acknowledgeForgets)
+      for (const userUuid of [...names].sort((a, b) => Number(isEmailId(a)) - Number(isEmailId(b)))) if (tell(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
       for (const name of names) {

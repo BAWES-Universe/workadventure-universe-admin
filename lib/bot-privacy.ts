@@ -217,10 +217,11 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
       // In parts: one report can carry every Forget a bot was sent, more than one statement takes
       for (let from = 0; from < ids.length; from += 500) {
         const part = ids.slice(from, from + 500);
-        const told = (await tx.botMemoryForget.findMany({ where: { botId, id: { in: part } }, select: { userUuid: true, createdAt: true } })) ?? [];
+        const told = (await tx.botMemoryForget.findMany({ where: { botId, id: { in: part } }, select: { userUuid: true, number: true } })) ?? [];
         const { count } = await tx.botMemoryForget.deleteMany({ where: { botId, id: { in: part } } });
         removed += count;
-        const twins = told.flatMap(({ userUuid, createdAt }) => (userUuid && isEmailId(userUuid) ? [{ userUuid: storedPlayerId(userUuid), createdAt: { lte: createdAt } }] : []));
+        // By their numbers, the order they were put down in: a time is read before the insert, so it can say otherwise
+        const twins = told.flatMap(({ userUuid, number }) => (userUuid && isEmailId(userUuid) && number != null ? [{ userUuid: storedPlayerId(userUuid), number: { lte: number } }] : []));
         if (twins.length === 0) continue;
         // A twin that was reported too, and would have gone with a later part, is counted here: by what this delete took, as
         // another report at the same moment may take the same one
@@ -285,7 +286,12 @@ export async function forgetsNotHeard(botId: string, asker: BotServerAsker, from
     { isolationLevel: 'RepeatableRead' },
   );
   const rows = [...waiting, ...reported];
-  const heard = Math.max('number' in from ? from.number : 0, top._max.number ?? 0, ...waiting.map((row) => row.number ?? 0));
+  const had = 'number' in from ? from.number : 0;
+  let heard = Math.max(had, top._max.number ?? 0, ...waiting.map((row) => row.number ?? 0));
+  // Never past a notice this bot server cannot be told (forgetNotice leaves it out): a later request that can name the person gets it
+  for (const { userUuid, number } of rows) {
+    if (userUuid !== null && number != null && nameForBotServer(userUuid, asker) === undefined) heard = Math.max(had, Math.min(heard, number - 1));
+  }
   const forget = forgetNotice({ everyone: rows.some((row) => row.userUuid === null), userUuids: namedBy(rows), rows }, asker);
   return { ...(forget ? { forget } : {}), heard };
 }
