@@ -460,7 +460,7 @@ run('a Brick looks at its own computer, in a real database', () => {
     expect(rest).toHaveBeenCalledTimes(1);
   });
 
-  it('a job ends without waiting for the inventory; the computer rests only after it, and it is kept', async () => {
+  it('a job ends while the inventory is still being read; the computer rests only after it, and it is kept', async () => {
     const khalid = await person('later');
     const job = await working(khalid);
     let release: () => void = () => undefined;
@@ -477,12 +477,13 @@ run('a Brick looks at its own computer, in a real database', () => {
     };
     const rest = jest.spyOn(provider, 'rest');
     const ending = finishJob(job.id, 'done', minutes(1));
-    for (let i = 0; i < 100 && !asked; i++) await new Promise((resolve) => setTimeout(resolve, 20));
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    // The ending is over (the person may be told, the line may move) with the read still held
+    await ending;
     expect(asked).toBe(true);
+    expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: job.id } })).toMatchObject({ status: 'done', endClosedAt: expect.any(Date) });
     expect(rest).not.toHaveBeenCalled();
     release();
-    await ending;
+    for (let i = 0; i < 200 && rest.mock.calls.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
     expect(rest).toHaveBeenCalledTimes(1);
     const row = await prisma.brickComputer.findUniqueOrThrow({ where: { botId: khalid.brickId } });
     expect(row.filesList).toMatchObject({ inventory: { homeFiles: 2 } });

@@ -3118,7 +3118,7 @@ async function untilBricks(botId: string): Promise<boolean> {
  * effort and quick: a machine that is not awake is left alone (a command would wake it), and a step that fails never holds up the end of
  * the job (it is logged for the one who looks; the list from the last job stays).
  */
-async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
+async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = []): Promise<FilesList | null> {
   let claimedAt: Date | null = null;
   let taken: FilesList | null = null;
   try {
@@ -3157,7 +3157,7 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
         // The inventory is carried over from the row as it is at this write, not as it was read above: an earlier job's read may have landed since
         await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${JSON.stringify(taken)}::jsonb ELSE jsonb_set(${JSON.stringify(taken)}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${ref}`;
         // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
-        if (!(await underTurnHold(botId))) void keepInventory(botId, ref, provider);
+        if (!(await underTurnHold(botId))) reading.push(keepInventory(botId, ref, provider));
       }
     } catch (error) {
       console.error('[Computer] Could not list the files after a job:', error instanceof Error ? error.message : 'unknown');
@@ -3201,6 +3201,22 @@ async function keepInventory(botId: string, providerRef: string, provider: Provi
     // Only the inventory is written, so a list taken since stands, and never over one that was read later
     await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = jsonb_set("files_list"::jsonb, '{inventory}', ${JSON.stringify(inventory)}::jsonb) WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND "files_list" IS NOT NULL AND COALESCE("files_list"::jsonb -> 'inventory' ->> 'takenAt', '') <= ${inventory.takenAt}`;
   }).catch((error) => console.error('[Computer] Could not keep the inventory of a computer:', error instanceof Error ? error.message : 'unknown'));
+}
+
+/** How long a job's end waits for what is still reading the computer, before it leaves the rest to follow on the side. */
+const READ_GRACE_MS = 1_000;
+
+/**
+ * Rests a computer a job has left, once nothing is reading it. A slow read holds up neither the person nor the next job in line: the rest then follows it on the side, and
+ * finds the machine taken if a job started meanwhile (the sweep rests one this never gets to).
+ */
+async function restAfterReads(botId: string, now: Date, jobId: string, reading: Promise<unknown>[]): Promise<void> {
+  const read = Promise.all([...reading, untilLooked(botId)]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const quick = await Promise.race([read.then(() => true), new Promise<boolean>((resolve) => { timer = setTimeout(resolve, READ_GRACE_MS, false); })]);
+  clearTimeout(timer);
+  if (quick) await restIfUnheld(botId, now, jobId);
+  else void read.then(() => restIfUnheld(botId, now, jobId)).catch((error) => console.error('[Computer] Could not rest a computer after it was read:', error instanceof Error ? error.message : 'unknown'));
 }
 
 /** How long a claim for handing over files is believed: the hand-over ends within its own time budget, so one older than this was left by a server that stopped. */
@@ -3609,10 +3625,11 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       if (pending) await finishParkOf(job.botId, pending, guard.startNextAt ?? now).catch((error) => console.error('[Computer] Could not finish a paused job’s browser after a job ended:', error instanceof Error ? error.message : 'unknown'));
     }
     if (outside) {
-      endFiles = await closeOutIfUnheld(job.botId);
+      const reading: Promise<unknown>[] = [];
+      endFiles = await closeOutIfUnheld(job.botId, reading);
       // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
       if (await underTurnHold(job.botId)) await settleTurnHold(job.botId);
-      else await restIfUnheld(job.botId, now, job.id);
+      else await restAfterReads(job.botId, now, job.id, reading);
     }
   }
   // Everything this ending does is finished: only now may Brick tell the person how it went (its time is in the books, its files are listed)
