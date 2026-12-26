@@ -20,6 +20,7 @@ import { DELETE as deleteFile } from '@/app/api/bricks/[id]/files/[fileId]/route
 import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/route';
 import { FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
+import { emptyTrash } from '@/lib/drive-trash';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const session = getSessionUser as jest.Mock;
@@ -90,6 +91,7 @@ run('a Brick’s files (real database)', () => {
 
   beforeEach(async () => {
     await prisma.botFile.deleteMany({ where: { botId: { in: [brickId, otherBrickId] } } });
+    await prisma.driveTrash.deleteMany({ where: { botId: { in: [brickId, otherBrickId] } } });
     await prisma.botFileRemoval.deleteMany({ where: { botId: { in: [brickId, otherBrickId] } } });
     await prisma.artifact.deleteMany({ where: { makerBotId: { in: [brickId, otherBrickId] } } });
   });
@@ -198,13 +200,16 @@ run('a Brick’s files (real database)', () => {
     expect(await prisma.botFile.count({ where: { id: mine.id } })).toBe(1);
   });
 
-  it('deletes a file they sent: gone from the list, its text with it, and its uploader copy queued for removal by place only', async () => {
+  it('deletes a file they sent: gone from the list, its text with it, and its uploader copy queued for removal by place only once its 30 days in Deleted files end', async () => {
     const sent = await file(brickId, people.sara.id, { name: 'passport.pdf' });
     await prisma.botFilePart.create({ data: { botFileId: sent.id, number: 1, start: 0, text: 'passport number 12345' } });
     const answer = await deleteFile(as('sara', `/api/bricks/${brickId}/files/${sent.id}`, 'DELETE'), fileParams(brickId, sent.id));
     expect(answer.status).toBe(200);
     expect(await prisma.botFile.count({ where: { id: sent.id } })).toBe(0);
     expect(await prisma.botFilePart.count({ where: { botFileId: sent.id } })).toBe(0);
+    // It waits in Deleted files, so nothing is removed from the uploader yet
+    expect(await prisma.botFileRemoval.count({ where: { botId: brickId } })).toBe(0);
+    expect(await emptyTrash(people.sara.id)).toBe(1);
     const removals = await prisma.botFileRemoval.findMany({ where: { botId: brickId } });
     expect(removals).toHaveLength(1);
     expect(removals[0]).toMatchObject({ bucket: 'refs', fileId: sent.fileId });
@@ -233,12 +238,14 @@ run('a Brick’s files (real database)', () => {
     expect((await del(one.id)).status).toBe(200);
     expect(await prisma.botFileRemoval.count({ where: { botId: brickId, fileId: 'shared-copy.pdf' } })).toBe(0);
     expect((await del(two.id)).status).toBe(200);
+    await emptyTrash(people.sara.id);
     expect(await prisma.botFileRemoval.count({ where: { botId: brickId, fileId: 'shared-copy.pdf' } })).toBe(1);
     // Both at the same moment: the file is not left behind
     const three = await file(brickId, people.sara.id, { fileId: 'shared-race.pdf' });
     const four = await file(brickId, people.sara.id, { fileId: 'shared-race.pdf' });
     const both = await Promise.all([del(three.id), del(four.id)]);
     expect(both.map((answer) => answer.status)).toEqual([200, 200]);
+    await emptyTrash(people.sara.id);
     expect(await prisma.botFileRemoval.count({ where: { botId: brickId, fileId: 'shared-race.pdf' } })).toBe(1);
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   });
@@ -252,6 +259,7 @@ run('a Brick’s files (real database)', () => {
   it('hands the bot server what to remove, and forgets it only when told it is done', async () => {
     const sent = await file(brickId, people.sara.id);
     await deleteFile(as('sara', `/api/bricks/${brickId}/files/${sent.id}`, 'DELETE'), fileParams(brickId, sent.id));
+    await emptyTrash(people.sara.id);
     expect((await pending(new NextRequest('http://localhost/api/bot-files/removals'))).status).toBe(401);
     const asked = await pending(botServer('/api/bot-files/removals'));
     const { removals } = (await asked.json()) as { removals: { id: string; bucket: string; fileId: string }[] };

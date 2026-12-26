@@ -51,7 +51,7 @@ describe('the values', () => {
       artifacts: { size: 2, versions: 0, save: 30, media: 50, mediaFiles: 50 },
       guard: true,
       fairUsage: { signedIn: 30, guest: 10, guestPool: 200 },
-      files: { text: 2_000_000, findable: 0, guestDays: 1 },
+      files: { text: 2_000_000, findable: 0, guestDays: 1, drive: 0 },
       bricks: { undoDays: 7, offerAfter: 3, guestReplies: 10, universePool: 200, visitEndsMinutes: 10, metExpiresDays: 30, itemsPerPerson: 20, shortestRepeat: 30, runsPerDay: 24, longestRun: 10, computerWait: 60, scheduledCardWait: 1440, snooze: 60, failuresBeforeTelling: 3, goalsShare: 30, appsPerBot: 5, keyFormMinutes: 30, keyTries: 5, keyCallSeconds: 20, keyAnswerKb: 256, keyCallsPlatform: 20000, checkoutsPerVisitor: 10, checkoutsPerPage: 100, checkoutsPerOwner: 300, checkoutOpenHours: 24, latePaymentHours: 72, paymentCheckSeconds: 5, paymentLooksPerOwner: 2000, sharedUsesEveryone: 20, sharedUsesPerPerson: 3, sharedTriesPerHour: 60, sharedRetries: 2, sharedJobsAtOnce: 3, sharedJobMinutes: 10, templateList: 10, computerFiles: 5, computerFileMb: 25, coldStorageDays: 14, pausedSignInsHours: 24, computerSteps: 200, newPerHour: 30 },
     });
   });
@@ -155,7 +155,7 @@ describe('/api/admin/bot-limits', () => {
   it('saves what bots keep of the files in their chats (#1508)', async () => {
     const response = await PATCH(request('/api/admin/bot-limits', 'PATCH', { files: { guestDays: 7, findable: 365 } }));
     expect(response.status).toBe(200);
-    expect((await response.json()).limits.files).toEqual({ text: 2_000_000, findable: 365, guestDays: 7 });
+    expect((await response.json()).limits.files).toEqual({ text: 2_000_000, findable: 365, guestDays: 7, drive: 0 });
     expect((await PATCH(request('/api/admin/bot-limits', 'PATCH', { files: { guestDays: 0 } }))).status).toBe(400);
   });
 

@@ -101,6 +101,8 @@ model User {
   botFiles         BotFile[]         @relation("BotFileOwner")
 
   @@map("users")
+  // Drive space given to this person above the server's amount, in GB. Null: the server's.
+  driveGb Int? @map("drive_gb")
 }
 
 // Per-user Orbit preferences (intro seen, dismissed guidance, declined invitations).
@@ -1158,6 +1160,7 @@ model Bot {
   // When this Brick first delivered the line about working while its owner chats. Independent of devices and computer replacement.
   sideBySideToldAt DateTime? @map("side_by_side_told_at")
 
+  driveTrash    DriveTrash[]
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
   @@index([ownerId])
@@ -3232,6 +3235,8 @@ model BotFile {
   // How long a song, voice note or video is, and how many pages a document has, when known
   lengthSeconds Int?  @map("length_seconds")
   pages     Int?
+  // The content's fingerprint, when the bot server read it: how two copies of one file are told apart from two files
+  sha256    String?   @db.VarChar(64)
   // The chat it came in: nearby | dm, and the id the bot server uses for it
   chatKind  String    @map("chat_kind") @db.VarChar(20)
   chatRef   String    @map("chat_ref") @db.VarChar(255)
@@ -3829,6 +3834,8 @@ model BrickComputer {
   restoredFrom  DateTime? @map("restored_from")
   // What was on the computer's home folder when the last job ended (names, sizes, days; newest first), for the Files list. Null until a job has ended.
   filesList     Json?     @map("files_list")
+  // Its owner pressed Clear for building leftovers while it was off: they go the next time it is on (it is never turned on for this)
+  clearLeftoversAt DateTime? @map("clear_leftovers_at")
   // Set while a rest is claimed and not finished, empty once it is done: a rest a stopped server left half way is told apart from a finished one
   restClaimedAt DateTime? @map("rest_claimed_at")
   // Set while the browser is being cleared after a job: a job that starts meanwhile waits for it, so it is never cleared under it
@@ -5464,4 +5471,25 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// A file a person deleted from a Brick's Files, kept 30 days (the Drive's "Deleted files"). The Brick no longer has it: the
+// row in bot_files is gone, and `row` holds what is needed to put it back. The stored file goes when this does.
+model DriveTrash {
+  id        String   @id
+  ownerId   String   @map("owner_id")
+  botId     String   @map("bot_id")
+  name      String   @db.VarChar(255)
+  kind      String   @db.VarChar(20)
+  sizeBytes Int?     @map("size_bytes")
+  bucket    String?  @db.VarChar(255)
+  fileId    String?  @map("file_id") @db.VarChar(255)
+  row       Json
+  deletedAt DateTime @default(now()) @map("deleted_at")
+
+  bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, deletedAt])
+  @@index([deletedAt])
+  @@map("drive_trash")
 }
