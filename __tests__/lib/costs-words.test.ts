@@ -1,5 +1,5 @@
 /** The plain words of the Costs page (game #1999): what a figure is called, never more than the books say. */
-import { amountWords, computerTime, didLine, dollars, givenDates, givenPill, goesLines } from '@/lib/costs-words';
+import { amountWords, askedForLine, computerTime, didLine, dollars, givenDates, givenPill, goesLines } from '@/lib/costs-words';
 import { sureOf } from '@/lib/meter-costs';
 
 // A day at midday where the reader is: it shows as that day in any time zone (the page shows days in the reader's own time)
@@ -80,5 +80,14 @@ describe('our count and theirs', () => {
     expect(goesLines(row({ key: 'instant', uses: 3, ourMicros: 7_000, releasedUnconfirmed: 0 }))).toEqual(['3 uses', 'Our count $0.01']);
     expect(goesLines(row({ key: 'files', bytes: 3_100_000_000, ourMicros: null }))).toEqual(['3.1 GB kept', 'no price set yet']);
     expect(goesLines(row({ key: 'files', bytes: 0, ourMicros: null }))[0]).toBe('Nothing kept yet');
+  });
+});
+
+describe('what was asked for', () => {
+  it('names only what the answer says, and never takes an unnamed ask to be computer time', () => {
+    expect(askedForLine('computer')).toBe('Computer time is used up for this month');
+    expect(askedForLine('apps', 'Pip')).toBe('Instant Apps credit is used up · Asked by Pip');
+    expect(askedForLine(undefined, 'Pip')).toBe('Asked by Pip');
+    expect(askedForLine(undefined)).toBe('');
   });
 });
