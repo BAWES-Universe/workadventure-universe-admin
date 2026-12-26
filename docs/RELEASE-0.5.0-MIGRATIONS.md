@@ -418,12 +418,15 @@ the statements it sends keep working against the new columns, which are all null
 249. `20261217110000_discover_browse`
 250. `20261217111000_discover_facts_actions`
 251. `20261217112000_discover_facts_actions_validate`
-252. `20261223120000_room_enter_roles`
-253. `20261224120000_brick_item_held_no_usage`
-254. `20261224170000_player_blocks`
+252. `20261222170000_friend_request_reason`
+253. `20261223120000_room_enter_roles`
+254. `20261224120000_brick_item_held_no_usage`
+255. `20261224170000_player_blocks`
+256. `20261226160000_held_friend_request_reason`
+257. `20261226160100_held_friend_request_ignored`
 <!-- migrations:end -->
 
-**"Who can enter" (252) and an older Orbit: rolling back reopens those rooms.** `20261223120000_room_enter_roles` adds `rooms.enter_role_ids`. An Orbit from before it does not read the column, so there a room opened to chosen roles only is a plain private room again: every member of its world can see and enter it, place a Brick in it and be told its address. That holds after a rollback, and during a rolling deploy for requests the old container still answers (about two minutes with one container). Nothing is lost: the choice stays saved and applies again on the new Orbit. Before rolling back, list the rooms that would open with `SELECT id, name, slug FROM rooms WHERE is_public = false AND cardinality(enter_role_ids) > 0;` and roll forward instead if any of them must stay closed. Choose roles only once the new Orbit is the only one serving.
+**"Who can enter" (253) and an older Orbit: rolling back reopens those rooms.** `20261223120000_room_enter_roles` adds `rooms.enter_role_ids`. An Orbit from before it does not read the column, so there a room opened to chosen roles only is a plain private room again: every member of its world can see and enter it, place a Brick in it and be told its address. That holds after a rollback, and during a rolling deploy for requests the old container still answers (about two minutes with one container). Nothing is lost: the choice stays saved and applies again on the new Orbit. Before rolling back, list the rooms that would open with `SELECT id, name, slug FROM rooms WHERE is_public = false AND cardinality(enter_role_ids) > 0;` and roll forward instead if any of them must stay closed. Choose roles only once the new Orbit is the only one serving.
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
 
