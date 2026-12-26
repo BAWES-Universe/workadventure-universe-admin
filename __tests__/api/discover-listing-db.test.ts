@@ -4407,7 +4407,7 @@ async function scratchPerson(name: string): Promise<Person> {
 
 /** Sara shares her Brick as a template, as the maker does: read the look, then share what was read. Returns the template's id. */
 async function share(botId: string, owner: Person, choices: Partial<ShareChoices> = {}): Promise<string> {
-  const full: ShareChoices = { leaveOutLook: false, optionalNeeds: [], routines: [], audience: 'everyone', ...choices };
+  const full: ShareChoices = { leaveOutLook: false, optionalNeeds: [], examples: {}, routines: [], audience: 'everyone', ...choices };
   const looked = await lookAtTemplate(botId, owner.id, full);
   if (!looked.ok) throw new Error(looked.error);
   const shared = await shareTemplate(botId, owner.id, { ...full, token: looked.look.token });
