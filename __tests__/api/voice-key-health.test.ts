@@ -48,6 +48,8 @@ const row = (changes: ProviderRow = {}): ProviderRow => ({
   downReason: null,
   downPart: null,
   downEachSince: null,
+  downReasonRecognition: null,
+  downReasonSpeech: null,
   failedRecognition: 0,
   failedSpeech: 0,
   refusedRecognition: 0,
@@ -307,6 +309,38 @@ describe('what the bot server reports', () => {
       rows[0] = row({ recognition: true, refusedSpeech: REFUSED_IN_A_ROW_TO_DOWN - 1 });
       await reportVoiceKeyCall('k1', 'recognition', { ok: false, status: 404 }, at(1));
       expect(rows[0]).toMatchObject({ downPart: 'recognition', refusedSpeech: REFUSED_IN_A_ROW_TO_DOWN - 1 });
+    });
+
+    /** Changes the row right after the report has read it, as another request would. */
+    const meanwhile = (changes: ProviderRow) => {
+      const table = (prisma as unknown as { voiceProvider: { findFirst: (args: unknown) => Promise<unknown> } }).voiceProvider;
+      const find = table.findFirst.bind(table);
+      jest.spyOn(table, 'findFirst').mockImplementationOnce(async (args: unknown) => {
+        const read = await find(args);
+        const copy = read ? { ...(read as object) } : read;
+        Object.assign(rows[0], changes);
+        return copy;
+      });
+    };
+
+    it('leaves a key replaced meanwhile as it is when an old 402 about a Down key lands', async () => {
+      rows[0] = row({ downSince: at(0), downReason: 'errors', downPart: 'speech' });
+      meanwhile({ apiKeyEncrypted: 'new', downSince: at(2), downReason: 'rejected', healthCheckedAt: at(2) });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 402 }, at(3));
+      expect(rows[0]).toMatchObject({ downReason: 'rejected', healthCheckedAt: at(2) });
+    });
+
+    it('counts a failure once when the other job comes back while it is being counted', async () => {
+      rows[0] = row({ recognition: true, downSince: at(0), downReason: 'model', downPart: 'recognition' });
+      Object.assign(prisma, {
+        $transaction: async (work: (tx: unknown) => unknown) => {
+          const done = await work(prisma);
+          Object.assign(rows[0], { downSince: null, downReason: null, downPart: null });
+          return done;
+        },
+      });
+      await reportVoiceKeyCall('k1', 'speech', { ok: false, status: 503 }, at(1));
+      expect(rows[0]).toMatchObject({ downSince: null, failedSpeech: 1 });
     });
 
     it('ends a turned away key’s outage on either job', async () => {

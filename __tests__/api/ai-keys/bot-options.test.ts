@@ -195,6 +195,8 @@ describe('GET /api/me/bot-ai', () => {
     const body = await (await get('botId=guide')).json();
     expect(body.currentKey.refusedReplies).toBe(0);
     expect(body.keys[0].refusedReplies).toBe(0);
+    // Its only model is marked: it replies on none of this key's, so none is named
+    expect(body.currentKey).toMatchObject({ model: null, output: null, supportsVision: null });
   });
 
   it('lists the key’s check model among its Vision models for a bot on another model, as the server uses it for images (#575)', async () => {

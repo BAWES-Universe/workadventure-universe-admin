@@ -11,7 +11,7 @@ import { addNotice, clearNotices } from '@/lib/notices';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
 import { ANSWER_TRIES, answeringBeforeDown, oneModels } from '@/lib/ai-key-answering';
 import { botModels } from '@/lib/ai-key-bot-models';
-import { cleanFacts, forgetKeyModels, isRefusedModel, modelFactsOf, refusedModels } from '@/lib/ai-key-model-list';
+import { cleanFacts, forgetKeyModels, isRefusedModel, modelFactsOf, refusedModels, lendModels } from '@/lib/ai-key-model-list';
 import { answers, askModelNow, askSentModelIfDue, claimAsk, forgetTripped, markModels, modelNoticePrefix, timesTripped } from '@/lib/ai-key-model-marks';
 
 /**
@@ -317,7 +317,9 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
     return { ok: false, reason: 'rejected', message: 'The saved key can’t be read. Add it again.' };
   }
   const address = key.endpoint ?? undefined;
-  const models = await probeModels({ kind: info.kind, address, apiKey });
+  // With a person waiting, the list (several pages for some providers) gets only the time that is left, like the models after it
+  const models = await inTime(probeModels({ kind: info.kind, address, apiKey }), until);
+  if (!models) return { ok: false, busy: true, message: `${info.label} didn’t answer. Try again in a moment.` };
   // An empty list leaves a key with no saved model one thing to ask: the models its owner's Bricks are on
   const askBricks = !key.model && (askChat || !!key.downSince);
   if (!models.ok && !models.noList && !(models.empty && askBricks)) return failed(models);
@@ -423,6 +425,20 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
   /** A pass, saying the model answered when it was kept as refused. */
   function working(model: string): KeyCheck {
     return isRefusedModel(key.settings, model) ? { ok: true, answered: [model] } : { ok: true };
+  }
+}
+
+/** What `work` came to, or null when `until` passed first (what it does after that is dropped). */
+async function inTime<T>(work: Promise<T>, until: number | undefined): Promise<T | null> {
+  if (until === undefined) return work;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.max(0, until - Date.now()));
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -658,6 +674,17 @@ async function mayRunOn(key: Pick<KeyRow, 'providerId' | 'ownerId'>, botId: stri
   return (await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot })).ok;
 }
 
+/** Whether this Brick can be served this model on this key: the check model, its own pick, or one a lend of the key names. */
+async function canBeServed(key: Pick<KeyRow, 'providerId' | 'model' | 'settings'>, botId: string, sent: string): Promise<boolean> {
+  const [bot, lends] = await Promise.all([
+    prisma.bot.findUnique({ where: { id: botId }, select: { aiModel: true } }),
+    prisma.aiKeyLend.findMany({ where: { providerId: key.providerId }, select: { models: true } }),
+  ]);
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  const clean = (model: string) => (kind ? cleanModelId(model, kind) : model);
+  return [key.model, bot?.aiModel, ...lends.flatMap((lend) => lendModels(lend.models) ?? [])].some((model) => !!model && clean(model) === clean(sent));
+}
+
 /**
  * A reply on a personal key worked or failed (the bot server tells us, by bot id, only for replies it really sent
  * through the key). A success clears a run of failures; two failures in a row, or a rejection, mark the key Down (a 402 or 403 only
@@ -714,9 +741,14 @@ export async function recordReply(
     }
     return;
   }
-  // A model already known to be refused: its replies are served on another one by now, and this says nothing new
-  // (a 401 is the key's, whatever model it came from)
-  if (outcome.status !== undefined && outcome.status !== 401 && sent && isRefusedModel(key.settings, sent)) return;
+  // A 401, or a rejection that came with no status, is about the key, whatever model it came from
+  const aboutTheKey = outcome.status === 401 || (outcome.status === undefined && outcome.rejected === true);
+  // A model already known to be refused: its replies are served on another one by now, and this says nothing new (a timeout
+  // that was still on its way included)
+  if (!aboutTheKey && sent && isRefusedModel(key.settings, sent)) return;
+  // These can end with this model asked on the owner's key and marked, so they take more than a report's word that the Brick uses it
+  const mayAsk = outcome.status === 402 || outcome.status === 403 || judgeFailedReply(outcome.status, outcome.rejected === true).counts;
+  if (mayAsk && !aboutTheKey && sent && botId && !(await canBeServed(key, botId, sent))) return;
   // Whatever the reporter made of it: a bot server calls every 403 a rejection
   if (outcome.status === 402 || outcome.status === 403) {
     // What this reply adds to a run is added before the check is waited for, so a reply that works meanwhile clears it with the rest

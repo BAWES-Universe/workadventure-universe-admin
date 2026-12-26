@@ -5,7 +5,7 @@ import { moveBotsOffKey } from '@/lib/ai-key-lend';
 import { probeChat } from '@/lib/ai-key-models';
 import { decryptApiKey } from '@/lib/encryption';
 import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
-import { markModels } from '@/lib/ai-key-model-marks';
+import { markModels, tellStillMarked } from '@/lib/ai-key-model-marks';
 
 /** A provider drops the model one bot uses (#575): that bot moves, the key stays Working. */
 
@@ -77,6 +77,17 @@ describe('moveBotOffGoneModel', () => {
     await moveBotOffGoneModel(marked, guide.id);
     expect(markModels).toHaveBeenCalledWith(marked, { refused: ['meta-llama/llama-4-maverick'] }, { quiet: true });
     expect(db.bot.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { aiModel: 'deepseek/deepseek-v4-flash', aiAssignmentRev: { increment: 1 } } }));
+  });
+
+  it('keeps the Brick on the key while the others it may use are only marked Not working', async () => {
+    const at = '2026-12-25T00:00:00.000Z';
+    const marked = { ...key, settings: { kind: 'openrouter', refusedModels: { 'deepseek/deepseek-v4-flash': at, 'openai/gpt-5-mini': at } } };
+    expect(await moveBotOffGoneModel(marked, guide.id)).toBe(true);
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
+    expect(moveBotsOffKey).not.toHaveBeenCalled();
+    // The model that is gone is marked, and with no move to tell of it the owner is told of the mark
+    expect(markModels).toHaveBeenCalledWith(marked, { refused: ['meta-llama/llama-4-maverick'] }, { quiet: true });
+    expect(tellStillMarked).toHaveBeenCalledWith(marked, 'meta-llama/llama-4-maverick');
   });
 
   it('keeps to the lend: the first model it allows that the provider still lists', async () => {

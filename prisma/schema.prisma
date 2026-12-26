@@ -3706,6 +3706,9 @@ model VoiceProvider {
   refusedSpeechAt      DateTime? @map("refused_speech_at")
   // Each job failed by itself (downPart is null then, as for a key turned away whole): the downSince of that outage
   downEachSince        DateTime? @map("down_each_since")
+  // ...and why each of the two failed, so the one that comes back last keeps its own reason
+  downReasonRecognition String?  @map("down_reason_recognition") @db.VarChar(20)
+  downReasonSpeech      String?  @map("down_reason_speech") @db.VarChar(20)
   // Names the check a refused call has out with the company. A call that works, or a change of state, clears it, so that check's answer no longer counts
   checkClaim         String?   @map("check_claim")
   healthCheckedAt    DateTime? @map("health_checked_at")

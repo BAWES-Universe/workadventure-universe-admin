@@ -1106,4 +1106,42 @@ run('a key\'s refused replies, in a real database', () => {
     await recordReply(key.providerId, { ok: false, status: 404 }, botId, undefined, undefined, { sentModel: 'mine' });
     expect(await key.read()).toMatchObject({ downSince: null });
   });
+
+  it('a late timeout from a model already marked says nothing about the key', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'mine'], () => ok);
+    const botId = await brickOn(key.providerId, 'mine');
+    await markModels(await key.read(), { refused: ['mine'] });
+    (probeModels as jest.Mock).mockResolvedValue({ ok: false, reason: 'busy', message: 'busy' });
+    for (let n = 0; n < 3; n += 1) await recordReply(key.providerId, { ok: false }, botId, undefined, undefined, { sentModel: 'mine' });
+    expect(await key.read()).toMatchObject({ downSince: null, failedReplies: 0 });
+  });
+
+  it('asks and marks nothing on a report naming a model the Brick can’t be served on the key', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'other'], () => gone);
+    const botId = await brickOn(key.providerId, 'mine');
+    (probeChat as jest.Mock).mockClear();
+    for (const status of [402, 403, 404, 503, 503]) await recordReply(key.providerId, { ok: false, status }, botId, undefined, undefined, { sentModel: 'other' });
+    expect(probeChat).not.toHaveBeenCalled();
+    expect(await key.marks()).toEqual([]);
+    expect(await key.read()).toMatchObject({ downSince: null, failedReplies: 0, refusedInARow: 0 });
+  });
+
+  it('stops waiting for the model list when the person’s wait is over', async () => {
+    const key = await listedKey('sara', ['gpt-x'], () => ok);
+    (probeModels as jest.Mock).mockImplementation(() => new Promise(() => undefined));
+    expect(await checkKey(await key.read(), { until: Date.now() + 50 })).toMatchObject({ ok: false, busy: true });
+    expect(await key.read()).toMatchObject({ downSince: null });
+  });
+
+  it('a voice job that stays Down keeps its own reason', async () => {
+    const sara = await person('sara');
+    const made = await prisma.voiceProvider.create({ data: { ownerId: sara.id, adapter: 'elevenlabs', name: `Voice reasons ${tag}`, apiKeyEncrypted: 'x', recognition: true, speech: true, models: [] } });
+    const state = () => prisma.voiceProvider.findUniqueOrThrow({ where: { id: made.id }, select: { downPart: true, downReason: true } });
+    await reportVoiceKeyCall(made.id, 'recognition', { ok: false, status: 404 });
+    for (let n = 0; n < 5; n += 1) await reportVoiceKeyCall(made.id, 'speech', { ok: false, status: 402 });
+    expect(await state()).toEqual({ downPart: null, downReason: 'credit' });
+    await reportVoiceKeyCall(made.id, 'speech', { ok: true });
+    expect(await state()).toEqual({ downPart: 'recognition', downReason: 'model' });
+    await prisma.voiceProvider.delete({ where: { id: made.id } });
+  });
 });

@@ -3,7 +3,7 @@ import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks } from '@/lib/ai-key-health';
 import { resolveUniverseAiProvider, UNIVERSE_AI_REF } from '@/lib/universe-ai';
-import { allowedModels, canCallTools, isRefusedModel, keyModels, lendModels, modelFactsOf, modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
+import { allowedModels, canCallTools, isRefusedModel, keyModels, lendModels, modelFactsOf, modelSupportsVision, servedModel, noModelWorks } from '@/lib/ai-key-model-list';
 import { getServerLimits, keyReplyLimits } from '@/lib/bot-limits';
 import { brickHasNoRoomText, isBrick, ownsBrick } from '@/lib/brick';
 import type { ReplyLimits } from '@/lib/bot-limit-values';
@@ -145,7 +145,9 @@ export async function botAiOptions(input: {
     }),
   );
   const currentLend = current ? lendModels(current.lends[0]?.models) : null;
-  const currentModel = current && bot ? servedModel(bot, current, currentLend) : null;
+  // With every model the Brick may use refused it replies on none of this key's, so none is named
+  const noneWorks = !!current && !!bot && noModelWorks(bot, current, currentLend);
+  const currentModel = current && bot && !noneWorks ? servedModel(bot, current, currentLend) : null;
 
   const saved = readVisionPick(bot?.behaviorConfig);
   const savedKey = saved?.choice === 'another' && bot ? await savedVisionKey(saved, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, current?.ownerId ?? null, input.viewer.id) : null;
@@ -166,7 +168,7 @@ export async function botAiOptions(input: {
       // The model the bot is served, and the key's own Vision models, as the server reads them when it picks one for images
       currentKey:
         current && current.ownerId
-          ? { id: current.providerId, name: keyNameFor(current, input.viewer.id), ownerName: current.owner?.name ?? null, mine: current.ownerId === input.viewer.id, status: current.downSince ? 'down' : 'working', refusedReplies: refusedFor(current, bot), ifDown: isIfDown(current.ifDown) ? current.ifDown : 'universe-ai', ...currentIcon(current.settings), group: kindInfo((current.settings as { kind?: unknown } | null)?.kind)?.group ?? null, addressTyped: isTypedEndpoint(kindInfo((current.settings as { kind?: unknown } | null)?.kind), current.endpoint), model: currentModel ?? current.model, output: (currentModel ?? current.model) ? modelFactsOf(current, (currentModel ?? current.model) as string).output ?? null : null, supportsVision: currentModel ? modelSupportsVision(current, currentModel) : current.supportsVision, visionModels: keyVisionModels(current).filter((model) => !currentLend || currentLend.includes(model)), limits: ceilingOf(keyReplyLimits(current)) }
+          ? { id: current.providerId, name: keyNameFor(current, input.viewer.id), ownerName: current.owner?.name ?? null, mine: current.ownerId === input.viewer.id, status: current.downSince ? 'down' : 'working', refusedReplies: refusedFor(current, bot), ifDown: isIfDown(current.ifDown) ? current.ifDown : 'universe-ai', ...currentIcon(current.settings), group: kindInfo((current.settings as { kind?: unknown } | null)?.kind)?.group ?? null, addressTyped: isTypedEndpoint(kindInfo((current.settings as { kind?: unknown } | null)?.kind), current.endpoint), model: noneWorks ? null : currentModel ?? current.model, output: !noneWorks && (currentModel ?? current.model) ? modelFactsOf(current, (currentModel ?? current.model) as string).output ?? null : null, supportsVision: noneWorks ? null : currentModel ? modelSupportsVision(current, currentModel) : current.supportsVision, visionModels: keyVisionModels(current).filter((model) => !currentLend || currentLend.includes(model)), limits: ceilingOf(keyReplyLimits(current)) }
           : null,
       vision: { saved, savedKey },
       providers: null,

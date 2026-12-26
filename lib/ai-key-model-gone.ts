@@ -176,10 +176,18 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     if (elses) return true;
 
     // A bot is never moved to a model the provider says calls no tools: its replies there would fail the same way
-    const allowed = allowedModels(list.models, lend).filter((model) => model !== gone && list.facts[model]?.tools !== false && !isRefusedModel(key.settings, model));
+    const offered = allowedModels(list.models, lend).filter((model) => model !== gone && list.facts[model]?.tools !== false);
+    const allowed = offered.filter((model) => !isRefusedModel(key.settings, model));
     const found = allowed.length > 0 ? await pick(allowed) : null;
     // Every other model allowed here was asked and the provider says it has none of them to answer with: as good as none left
     const noneAnswer = found !== null && !found.answered && found.why === 'gone' && allowed.length <= ANSWER_TRIES;
+    // Others allowed here are only marked Not working, which passes: nothing leaves the key on that. The Brick keeps its
+    // place, and the owner's choice for a model that isn't working applies until one answers
+    if ((!found || noneAnswer) && offered.length > allowed.length) {
+      // One the list says calls no tools was not marked above: without the mark it would still be the one served
+      if (!marked) await markModels(key, { refused: [gone] });
+      return true;
+    }
     if (!found || noneAnswer) {
       // The owner changed the lend while the provider was asked: the lend change already moved these bots where it allows,
       // so nobody is pulled off the key on the old lend's say, and a later report is decided on the new one

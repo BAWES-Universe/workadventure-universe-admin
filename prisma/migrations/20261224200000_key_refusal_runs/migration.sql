@@ -12,6 +12,8 @@ ALTER TABLE "voice_providers"
   ADD COLUMN "refused_recognition_at" TIMESTAMP(3),
   ADD COLUMN "refused_speech_at" TIMESTAMP(3),
   ADD COLUMN "down_each_since" TIMESTAMP(3),
+  ADD COLUMN "down_reason_recognition" VARCHAR(20),
+  ADD COLUMN "down_reason_speech" VARCHAR(20),
   ADD COLUMN "check_claim" TEXT;
 
 RESET lock_timeout;
