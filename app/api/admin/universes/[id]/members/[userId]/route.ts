@@ -120,7 +120,7 @@ export async function GET(request: NextRequest, { params }: Params) {
 export async function DELETE(request: NextRequest, { params }: Params) {
   try {
     const { id, userId } = await params;
-    const context = await universeContext(request, id);
+    const context = await universeContext(request, id, { leaving: userId });
     if (!context.ok) return context.response;
     const { access, universe, user } = context;
 

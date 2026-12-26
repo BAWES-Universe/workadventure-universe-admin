@@ -19,6 +19,10 @@ import { POST as invite } from '@/app/api/admin/universes/[id]/invitations/route
 import { GET as worldsToInviteInto } from '@/app/api/admin/users/[id]/worlds/route';
 import { accessFor, accessForMany, worldsAllowing } from '@/lib/role-access';
 import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
+import { POST as gameBan } from '@/app/api/ban/route';
+import { POST as safety } from '@/app/api/admin/worlds/[id]/safety/route';
+import { lendAccess, lendAccessMany } from '@/lib/ai-key-lend';
+import { dropHomesWithoutAccess, homedBricksForRoom } from '@/lib/brick-home';
 import { ADMIN_KEY, ensureBuiltInRoles } from '@/lib/roles';
 import { joinUniverse } from '@/lib/universe-members';
 
@@ -97,5 +101,74 @@ run('a banned admin on PostgreSQL', () => {
     await prisma.ban.create({ data: { userId: users.admin, universeId: reach === 'everywhere' ? null : universeId } });
     expect(await holds()).toEqual({ invites: [], bricks: false, ownBrick: false });
     expect(await tries()).toEqual({ remove: 403, invite: 403, seesEmails: false, worldA: false });
+  });
+
+  it('lends nothing from a world they are banned from', async () => {
+    const lends = async () => [await lendAccess(users.admin, universeId), [...(await lendAccessMany([users.admin, users.owner], universeId))].length];
+    expect(await lends()).toEqual(['manage', 2]);
+
+    // Banned from one world, their roles still work in the other; from the universe, nowhere
+    await prisma.ban.create({ data: { userId: users.admin, worldId: worlds.a } });
+    expect(await lends()).toEqual(['manage', 2]);
+    await prisma.ban.create({ data: { userId: users.admin, worldId: worlds.b } });
+    expect(await lends()).toEqual([null, 1]);
+    await prisma.ban.deleteMany({ where: { userId: users.admin } });
+    await prisma.ban.create({ data: { userId: users.admin, universeId } });
+    expect(await lends()).toEqual([null, 1]);
+  });
+
+  it('keeps a Brick’s home through a ban, and the Brick out of the room meanwhile', async () => {
+    const bot = await prisma.bot.create({ data: { name: 'Homed', ownerId: users.admin, behaviorConfig: {} } });
+    await prisma.brickHome.create({ data: { botId: bot.id, roomId, placedById: users.admin, behaviorType: 'idle', behaviorConfig: {} } });
+    const there = async () => (await homedBricksForRoom(`http://play.test/@/ban-u-${tag}/a/room`)).length;
+    expect(await there()).toBe(1);
+
+    const ban = await prisma.ban.create({ data: { userId: users.admin, worldId: worlds.a, expiresAt: new Date(Date.now() + 3_600_000) } });
+    expect([await there(), await dropHomesWithoutAccess(roomId), await prisma.brickHome.count({ where: { botId: bot.id } })]).toEqual([0, 0, 1]);
+
+    await prisma.ban.delete({ where: { id: ban.id } });
+    expect(await there()).toBe(1);
+    await prisma.bot.delete({ where: { id: bot.id } });
+  });
+
+  it('lets a role be banned only from above it', async () => {
+    const lower = (await prisma.user.create({ data: { uuid: `ban-lower-${tag}`, name: 'lower' } })).id;
+    const role = await prisma.role.create({ data: { universeId, key: 'bouncer', name: 'Bouncer', position: 5 } });
+    const everywhere = { allWorlds: true, worldIds: [] };
+    await joinUniverse(prisma, { universeId, userId: lower, worlds: everywhere, roles: [{ roleId: role.id, scope: everywhere }] });
+    process.env.ADMIN_API_TOKEN = 'game-token';
+    const fromGame = async (banner: string, target: string) =>
+      (
+        await gameBan(
+          new NextRequest('http://orbit.test/api/ban', {
+            method: 'POST',
+            headers: { Authorization: 'game-token' },
+            body: JSON.stringify({ uuidToBan: `ban-${target}-${tag}`, byUserUuid: `ban-${banner}-${tag}`, playUri: `http://play.test/@/ban-u-${tag}/b/room` }),
+          }),
+        )
+      ).status;
+    const banned = (userId: string) => prisma.ban.count({ where: { userId } });
+
+    expect([await fromGame('lower', 'admin'), await fromGame('lower', 'owner'), await banned(users.admin)]).toEqual([403, 403, 0]);
+    // Somebody with no role of their own is anybody's to ban, and an Admin outranks the Bouncer
+    expect([await fromGame('lower', 'second'), await fromGame('admin', 'lower')]).toEqual([200, 200]);
+    await prisma.ban.deleteMany({ where: { userId: { in: [users.second, lower] } } });
+
+    // Orbit's own ban button follows the same rule between two admins
+    const other = (await prisma.user.create({ data: { uuid: `ban-other-${tag}`, name: 'other' } })).id;
+    const admin = await prisma.role.findUniqueOrThrow({ where: { universeId_key: { universeId, key: ADMIN_KEY } } });
+    await joinUniverse(prisma, { universeId, userId: other, worlds: everywhere, roles: [{ roleId: admin.id, scope: everywhere }] });
+    const fromOrbit = (await safety(request({ action: 'ban', person: other, duration: '1d' }), params({ id: worlds.b }))).status;
+    expect([fromOrbit, await banned(other)]).toEqual([403, 0]);
+    await prisma.user.deleteMany({ where: { id: { in: [lower, other] } } });
+  });
+
+  it('lets somebody banned from a private universe take themselves out of it', async () => {
+    await prisma.universe.update({ where: { id: universeId }, data: { isPublic: false } });
+    await prisma.ban.create({ data: { userId: users.admin, universeId } });
+    expect((await members(request(), params({ id: universeId }))).status).toBe(404);
+    expect((await removeMember(request(), params({ id: universeId, userId: users.victim }))).status).toBe(404);
+    expect((await removeMember(request(), params({ id: universeId, userId: users.admin }))).status).toBe(200);
+    expect(await prisma.universeMember.count({ where: { universeId, userId: users.admin } })).toBe(0);
   });
 });

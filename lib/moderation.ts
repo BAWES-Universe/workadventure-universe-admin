@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { buildPlayUri } from '@/lib/utils';
 import { canManageWorldMembers } from '@/lib/access-scope';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { ADMIN_KEY, ADMIN_POSITION, EDITOR_KEY, EDITOR_POSITION } from '@/lib/roles';
 
 /**
  * Self-moderation: each world's admins and its universe's owner handle reports and bans for that world.
@@ -119,6 +120,37 @@ export async function canModerateWorld(user: { id: string; isSuperAdmin?: boolea
     return (await prisma.world.count({ where: { id: worldId } })) > 0;
   }
   return canManageWorldMembers(user.id, worldId);
+}
+
+/**
+ * Whether this person may ban that one from a world of the universe. A ban takes away what somebody manages there, so
+ * one who holds a role above Member is banned only by somebody ranked above them; the owner is above everyone and is
+ * never banned. Ranks are the universe's: somebody's highest role, or what their world tags stand for.
+ */
+export async function mayBan(universeId: string, bannerId: string | null, targetId: string): Promise<boolean> {
+  const universe = await prisma.universe.findUnique({ where: { id: universeId }, select: { ownerId: true } });
+  if (universe?.ownerId === targetId) return false;
+  if (bannerId && universe?.ownerId === bannerId) return true;
+  const userIds = [targetId, ...(bannerId ? [bannerId] : [])];
+  const [members, tagged] = await Promise.all([
+    prisma.universeMember.findMany({
+      where: { universeId, userId: { in: userIds } },
+      select: { userId: true, roles: { select: { role: { select: { position: true } } } } },
+    }),
+    prisma.worldMember.findMany({ where: { userId: { in: userIds }, world: { universeId } }, select: { userId: true, tags: true } }),
+  ]);
+  const rankOf = (userId: string) => {
+    const tags = tagged.filter((row) => row.userId === userId).flatMap((row) => row.tags);
+    return Math.max(
+      0,
+      ...members.filter((row) => row.userId === userId).flatMap((row) => row.roles.map((given) => given.role.position)),
+      tags.includes(ADMIN_KEY) ? ADMIN_POSITION : 0,
+      tags.includes(EDITOR_KEY) ? EDITOR_POSITION : 0,
+    );
+  };
+  const theirs = rankOf(targetId);
+  // Members and strangers hold nothing a ban could take from them
+  return theirs === 0 || (!!bannerId && rankOf(bannerId) > theirs);
 }
 
 /** The worlds whose reports reach this person: worlds in universes they own, and worlds they're an admin of. */

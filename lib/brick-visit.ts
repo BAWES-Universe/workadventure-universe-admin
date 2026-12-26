@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { mayReadRoomBots, whoMayReadRoomBots } from '@/lib/bot-room-access';
 import { canManageBots } from '@/lib/bot-permissions';
+import { isBannedFromRoom } from '@/lib/banned';
 import { isLockedOut } from '@/lib/room-entry';
 import { ownsBrick } from '@/lib/brick';
 import { parsePlayUri } from '@/lib/utils';
@@ -155,10 +156,11 @@ export async function startVisit(brickId: string, ownerId: string, roomUrl: stri
   // A home whose placer can no longer manage bots there has already ended (it goes on every read and in the sweep): it does
   // not keep the Brick from a visit. Asked here, before the transaction, so no second connection is needed inside it.
   const standing = await prisma.brickHome.findUnique({ where: { botId: brickId }, select: { roomId: true, placedById: true } });
-  if (standing && !(await canManageBots(standing.placedById, standing.roomId))) {
+  const barred = !!standing && (await isBannedFromRoom(standing.placedById, standing.roomId));
+  if (standing && !barred && !(await canManageBots(standing.placedById, standing.roomId))) {
     await prisma.brickHome.deleteMany({ where: { botId: brickId, placedById: standing.placedById, roomId: standing.roomId } });
   }
-  const closed = !!standing && (await isLockedOut(standing.placedById, standing.roomId));
+  const closed = barred || (!!standing && (await isLockedOut(standing.placedById, standing.roomId)));
   // Two taps together can both clear the old row before either adds the new one; the one that loses the race to add it
   // tries once more, so it ends as the one visit the person has instead of failing
   for (let attempt = 0; ; attempt++) {

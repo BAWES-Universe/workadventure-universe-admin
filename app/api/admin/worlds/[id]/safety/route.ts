@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { withWokas } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
-import { BAN_DURATIONS, banEndsAt, canModerateWorld, playerNames, sendOutOfWorld, type BanDuration } from '@/lib/moderation';
+import { BAN_DURATIONS, banEndsAt, canModerateWorld, mayBan, playerNames, sendOutOfWorld, type BanDuration } from '@/lib/moderation';
 
 /** The longest reason an admin can give a banned player. */
 const MAX_REASON = 200;
@@ -182,6 +182,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       if (user.id === sessionUser.id) return NextResponse.json({ error: 'You can’t ban yourself' }, { status: 400 });
       const owner = await prisma.world.findFirst({ where: { id, universe: { ownerId: user.id } }, select: { id: true } });
       if (owner) return NextResponse.json({ error: 'The universe’s owner can’t be banned from its worlds' }, { status: 400 });
+      // Somebody with a role is banned only from above it; super admins act for the platform
+      const world = await prisma.world.findUniqueOrThrow({ where: { id }, select: { universeId: true } });
+      if (!sessionUser.isSuperAdmin && !(await mayBan(world.universeId, sessionUser.id, user.id))) {
+        return NextResponse.json({ error: 'You can only ban people whose role is below yours' }, { status: 403 });
+      }
 
       await prisma.$transaction([
         // A new ban replaces any ban they already have from this world

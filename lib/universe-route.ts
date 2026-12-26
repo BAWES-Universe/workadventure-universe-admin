@@ -15,7 +15,11 @@ export type UniverseContext =
   | { ok: true; user: SessionUser; access: Access; universe: { id: string; name: string; ownerId: string } }
   | { ok: false; response: NextResponse };
 
-export async function universeContext(request: NextRequest, universeId: string): Promise<UniverseContext> {
+export async function universeContext(
+  request: NextRequest,
+  universeId: string,
+  options: { leaving?: string } = {},
+): Promise<UniverseContext> {
   const user = await getSessionUser(request);
   if (!user) return { ok: false, response: NextResponse.json({ error: 'Unauthorized' }, { status: 401 }) };
   const universe = await prisma.universe.findUnique({
@@ -23,7 +27,11 @@ export async function universeContext(request: NextRequest, universeId: string):
     select: { id: true, name: true, ownerId: true, isPublic: true },
   });
   const access = universe ? await accessFor(prisma, universeId, user) : null;
-  if (!universe || !access || !canSeeUniverse(universe, user, access.inUniverse)) {
+  // A member banned from a private universe no longer sees it, but may still take themselves out of it
+  const leaving = async () =>
+    options.leaving === user.id &&
+    !!(await prisma.universeMember.findUnique({ where: { universeId_userId: { universeId, userId: user.id } }, select: { id: true } }));
+  if (!universe || !access || (!canSeeUniverse(universe, user, access.inUniverse) && !(await leaving()))) {
     return { ok: false, response: NextResponse.json({ error: 'Universe not found' }, { status: 404 }) };
   }
   return { ok: true, user, access, universe: { id: universe.id, name: universe.name, ownerId: universe.ownerId } };

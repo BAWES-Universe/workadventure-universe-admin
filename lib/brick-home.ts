@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { canManageBots } from '@/lib/bot-permissions';
+import { isBannedFromRoom } from '@/lib/banned';
 import { isLockedOut } from '@/lib/room-entry';
 import { checkKeyForOthers } from '@/lib/ai-key-pay';
 import { ownsBrick } from '@/lib/brick';
@@ -22,7 +23,8 @@ import { homeBehaviorForPlacement, type HomeBehavior } from '@/lib/brick-home-be
  *     them; they cannot read its owner's chat, change its personality or see its apps.
  *   - Taking it out, or deleting the room, returns it to its owner and deletes nothing of theirs: only the row goes.
  *   - It holds while the person who placed it can still manage bots in that room. One whose owner lost that is gone from
- *     the room (dropHomesWithoutAccess, also on every read).
+ *     the room (dropHomesWithoutAccess, also on every read). A ban, which can run out, ends no home: the Brick is out of
+ *     the room for as long as it lasts.
  *   - For other people it follows the visit's rules (lib/brick-visit.ts, F4.1): they may chat with it by the room's roles
  *     and for nothing else, nothing of the owner's is used for them, and on the owner's own key they are served only
  *     where that key is lent to the room's universe. Where it is not lent, `placeBrick` says so with `keyNote`, so the
@@ -50,6 +52,19 @@ async function homeCardOf(roomId: string): Promise<HomeCard | null> {
   ]);
   if (!place || !room) return null;
   return { roomUrl: await resolvePlayUriFromRoomId(roomId), roomName: room.name, universeName: place.name };
+}
+
+/**
+ * Whether their home there has ended: they can no longer manage bots in the room, and not only because of a ban, which
+ * can run out. While one lasts the home is kept (see keptOut); what is otherwise lost is looked at again after it.
+ */
+async function lostAccess(userId: string, roomId: string): Promise<boolean> {
+  return !(await canManageBots(userId, roomId)) && !(await isBannedFromRoom(userId, roomId));
+}
+
+/** Whether the room is closed to whoever placed a Brick there, by its roles or by a ban: the home stays, empty. */
+async function keptOut(userId: string, roomId: string): Promise<boolean> {
+  return (await isLockedOut(userId, roomId)) || (await isBannedFromRoom(userId, roomId));
 }
 
 /**
@@ -92,14 +107,14 @@ export async function homeOfBrick(brickId: string, ownerId: string): Promise<Hom
   if (!brick || !ownsBrick(brick, ownerId)) return null;
   const home = await prisma.brickHome.findUnique({ where: { botId: brickId } });
   if (!home) return null;
-  if (!(await canManageBots(home.placedById, home.roomId))) {
+  if (await lostAccess(home.placedById, home.roomId)) {
     // Only the row that failed the check: a home placed again since, in any room, has a newer `updatedAt` and stays
     await prisma.brickHome.deleteMany({ where: { botId: brickId, roomId: home.roomId, placedById: home.placedById, updatedAt: home.updatedAt } });
     return null;
   }
   const card = await homeCardOf(home.roomId);
   // The home is kept while the room is closed to them, without saying what it is called now
-  return card && (await isLockedOut(home.placedById, home.roomId)) ? { ...card, roomName: 'A private room' } : card;
+  return card && (await keptOut(home.placedById, home.roomId)) ? { ...card, roomName: 'A private room' } : card;
 }
 
 export type TakeOutAnswer = 'taken_out' | 'not_found';
@@ -221,8 +236,8 @@ export async function dropHomesWithoutAccess(roomId?: string, pageSize = 200): P
     });
     for (const home of homes) {
       const key = `${home.placedById}:${home.roomId}`;
-      if (!memo.has(key)) memo.set(key, await canManageBots(home.placedById, home.roomId));
-      if (!memo.get(key)) gone.push({ botId: home.botId, roomId: home.roomId, placedById: home.placedById, updatedAt: home.updatedAt });
+      if (!memo.has(key)) memo.set(key, await lostAccess(home.placedById, home.roomId));
+      if (memo.get(key)) gone.push({ botId: home.botId, roomId: home.roomId, placedById: home.placedById, updatedAt: home.updatedAt });
     }
     if (homes.length < pageSize) break;
     after = homes[homes.length - 1].botId;
@@ -235,7 +250,7 @@ export async function dropHomesWithoutAccess(roomId?: string, pageSize = 200): P
   const confirmed: typeof gone = [];
   for (const row of gone) {
     const key = `${row.placedById}:${row.roomId}`;
-    if (!still.has(key)) still.set(key, !(await canManageBots(row.placedById, row.roomId)));
+    if (!still.has(key)) still.set(key, await lostAccess(row.placedById, row.roomId));
     if (still.get(key)) confirmed.push(row);
   }
   let dropped = 0;
@@ -269,7 +284,7 @@ export async function homedBricksForRoom(roomUrl: string) {
   // A Brick whose person the room is closed to stays theirs to place there again, but is not in it meanwhile
   const out = new Map<string, boolean>();
   for (const { placedById } of homes) {
-    if (!out.has(placedById)) out.set(placedById, await isLockedOut(placedById, place.roomId));
+    if (!out.has(placedById)) out.set(placedById, await keptOut(placedById, place.roomId));
   }
   return homes.filter((home) => !out.get(home.placedById)).map(({ placedById: _placedById, ...home }) => home);
 }
