@@ -11,7 +11,7 @@ import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
  * why, and one line for each run of this window. Reading only: nothing here changes a limit, a count, a run or a window.
  */
 
-/** More than a page shows; a person has a handful waiting, and one window holds no more runs than the runs a day. */
+/** As many as a page shows. A window can hold more runs than this: the rest are counted and said, never dropped in silence. */
 const LISTED = 50;
 
 export interface WaitingItem {
@@ -56,7 +56,12 @@ export interface GoalUsage {
   waiting: WaitingItem[];
   /** Bricks on the person's own key: nothing they do is counted here. */
   ownKeyBricks: { id: string; name: string }[];
+  /** The newest runs, up to what a page shows. */
   runs: GoalRun[];
+  /** Runs of this stretch that are not in `runs`, and the steps they counted. */
+  moreRuns: { runs: number; steps: number };
+  /** Steps counted as goals and tasks that no run line can show: the call named no run, or one that is gone. */
+  stepsWithoutRun: number;
 }
 
 export async function goalUsage(personId: string, now: Date = new Date()): Promise<GoalUsage> {
@@ -65,7 +70,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   // Their own keys only: a Brick pinned to one of the server's providers is paid for by nobody of theirs and is counted like any other
   const ownKeys = (await prisma.botsAiProvider.findMany({ where: { ownerId: personId }, select: { providerId: true } })).map((key) => key.providerId);
   // The figures and the lines of the runs are read from ONE snapshot, so they add up: a step written while this reads is in both or in neither
-  const { standing, since, split, runs } = await prisma.$transaction(
+  const { standing, since, split, listed } = await prisma.$transaction(
     async (tx) => {
       const standing = await goalsStanding(personId, now, tx, { signedIn: limits.signedIn, windowHours: limits.windowHours, goalsShare: brickLimits.goalsShare });
       // With no personal limit nothing is held, and the runs are still theirs to see: those of the running window, or of the last window's length
@@ -79,7 +84,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
           FROM "bots_ai_usage" a WHERE ${countedUsage(personId, since)}`);
         split = { chat: Number(counted.counted) - Number(counted.tasks), tasks: Number(counted.tasks), inFlight: Number(counted.in_flight) };
       }
-      return { standing, since, split, runs: since ? await windowRuns(tx, personId, since, now) : [] };
+      return { standing, since, split, listed: since ? await windowRuns(tx, personId, since, now) : { runs: [], allRuns: 0, allSteps: 0 } };
     },
     // Room for a heavy account: the default 5 s would fail the page where separate reads only took longer
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 10_000, timeout: 30_000 },
@@ -127,14 +132,20 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     runsToday: { used: today, max: brickLimits.runsPerDay },
     waiting,
     ownKeyBricks,
-    runs,
+    runs: listed.runs,
+    moreRuns: { runs: listed.allRuns - listed.runs.length, steps: listed.allSteps - listed.runs.reduce((sum, run) => sum + run.steps, 0) },
+    stepsWithoutRun: Math.max(0, split.tasks - listed.allSteps),
   };
 }
 
-/** One line for each run that has counted a step in this window, or still holds a place in it, newest first. A retried run is one line. */
-async function windowRuns(db: Prisma.TransactionClient, personId: string, since: Date, now: Date): Promise<GoalRun[]> {
+/**
+ * One line for each run that has counted a step in this window, or still holds a place in it, newest first. A retried run is one line.
+ * `allRuns` and `allSteps` are over every such run, the ones past the listed ones included.
+ */
+async function windowRuns(db: Prisma.TransactionClient, personId: string, since: Date, now: Date): Promise<{ runs: GoalRun[]; allRuns: number; allSteps: number }> {
   // Running means what holds a place: a claimed run whose lease is over (it crashed) is neither running nor holding one
-  const rows = await db.$queryRaw<{ id: string; bot_id: string; name: string; kind: string; claimed_at: Date; manual: boolean; running: boolean; steps: bigint }[]>(Prisma.sql`
+  const rows = await db.$queryRaw<{ id: string; bot_id: string; name: string; kind: string; claimed_at: Date; manual: boolean; running: boolean; steps: bigint; all_runs: bigint; all_steps: bigint }[]>(Prisma.sql`
+    SELECT listed.*, count(*) OVER () AS all_runs, COALESCE(sum(listed."steps") OVER (), 0)::bigint AS all_steps FROM (
     SELECT r."id", b."id" AS bot_id, b."name", i."kind", r."claimed_at", r."manual", (r."state" = 'claimed' AND r."lease_until" > ${now}) AS running,
       (SELECT count(*) FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(personId, since)}) AS steps
     FROM "brick_item_runs" r
@@ -142,9 +153,10 @@ async function windowRuns(db: Prisma.TransactionClient, personId: string, since:
     JOIN "bots" b ON b."id" = i."bot_id"
     WHERE i."owner_id" = ${personId} AND i."kind" <> 'reminder' AND r."universe_ai"
       AND ((r."state" = 'claimed' AND r."lease_until" > ${now}) OR EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(personId, since)}))
-    ORDER BY r."claimed_at" DESC, r."id" DESC
+    ) AS listed
+    ORDER BY listed."claimed_at" DESC, listed."id" DESC
     LIMIT ${LISTED}`);
-  return rows.map((row) => ({
+  const runs = rows.map((row) => ({
     id: row.id,
     brickId: row.bot_id,
     brickName: row.name,
@@ -154,4 +166,5 @@ async function windowRuns(db: Prisma.TransactionClient, personId: string, since:
     running: row.running,
     steps: Number(row.steps),
   }));
+  return { runs, allRuns: Number(rows[0]?.all_runs ?? 0), allSteps: Number(rows[0]?.all_steps ?? 0) };
 }

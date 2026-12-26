@@ -245,6 +245,24 @@ run('goals and tasks on the Usage page', () => {
     }
   });
 
+  it('says what the list leaves out: runs past what a page shows, and steps no run can carry', async () => {
+    const noor = await person('noor');
+    await openWindow(noor);
+    await recordGrant({ personId: noor.id, settlement: 'gift', startsAt: new Date(Date.now() - 1000), endsAt: new Date(Date.now() + 3_600_000), givenById: noor.id, grantKey: `goalusage-many-${randomUUID()}`, noLimit: true });
+    const watched = await item(noor);
+    for (let n = 0; n < 51; n += 1) {
+      const one = await ran(watched.id, { claimedAt: new Date(Date.now() - (60 - n) * 1000) });
+      await replies(noor, 1, { channel: 'task', brickRunId: one.id });
+    }
+    await replies(noor, 1, { channel: 'task' });
+    const now = await goalUsage(noor.id);
+    expect(now.split.tasks).toBe(52);
+    expect(now.runs).toHaveLength(50);
+    expect(now.moreRuns).toEqual({ runs: 1, steps: 1 });
+    expect(now.stepsWithoutRun).toBe(1);
+    expect(now.runs.reduce((sum, one) => sum + one.steps, 0) + now.moreRuns.steps + now.stepsWithoutRun).toBe(now.split.tasks);
+  });
+
   it('says it cannot be read, rather than show a made-up bar, and leaves the rest of the page', async () => {
     const zed = await person('zed');
     const broken = jest.spyOn(prisma.brickItemRun, 'count').mockRejectedValueOnce(new Error('down'));
