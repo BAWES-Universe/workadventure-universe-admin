@@ -54,7 +54,7 @@ import { GET as roomAccess } from '@/app/api/room/access/route';
 import { GET as bootstrap } from '@/app/api/admin/bootstrap/route';
 import { GET as myAccount } from '@/app/api/me/account/route';
 import { POST as askToLeave } from '@/app/api/me/account/deletion/route';
-import { GET as stuck } from '@/app/api/admin/account-deletions/route';
+import { DELETE as endStuck, GET as stuck } from '@/app/api/admin/account-deletions/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const stored = (storage as unknown as { stored: Map<string, Uint8Array> }).stored;
@@ -827,6 +827,29 @@ run('a person’s data file and account deletion', () => {
     expect(left).toMatchObject({ doneAt: null, attempts: 6, lastError: 'A chat account could not be checked as theirs, so it was not read or changed' });
     game('done');
     await runCleanups(new Date(at));
+    expect(await chatRows(s.leaver.id)).toEqual([]);
+  });
+
+  it('lets an admin end a refused chat removal once it was looked at, and nothing else', async () => {
+    const s = await seed();
+    game();
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    await prisma.accountCleanup.deleteMany({ where: { code: accountCode(s.leaver.id) } });
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    const [{ id }] = await chatRows(s.leaver.id);
+    const at = (token = 'admin-token', query = `?cleanup=${id}`) =>
+      new NextRequest(`http://localhost:3333/api/admin/account-deletions${query}`, { headers: { authorization: `Bearer ${token}` } });
+    // Not refused (yet): it is still to be done
+    expect((await endStuck(at())).status).toBe(404);
+    refuseChat();
+    await runCleanups(new Date(Date.now() + 1000));
+    const { cleanups } = await (await stuck(at('admin-token', ''))).json();
+    expect(cleanups.find((row: { id: string }) => row.id === id)).toMatchObject({ lookedFor: { signIn: s.leaver.uuid, chatId: s.chat } });
+    expect(cleanups.every((row: object) => !('payload' in row))).toBe(true);
+    expect((await endStuck(at('someone'))).status).toBe(401);
+    expect((await endStuck(at('admin-token', ''))).status).toBe(400);
+    expect(await chatRows(s.leaver.id)).toHaveLength(1);
+    expect((await endStuck(at())).status).toBe(200);
     expect(await chatRows(s.leaver.id)).toEqual([]);
   });
 

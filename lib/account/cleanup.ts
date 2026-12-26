@@ -121,7 +121,7 @@ export async function runCleanups(now: Date = new Date(), batch = 50, only?: { c
       if (error instanceof ChatNotTheirs && row.attempts + 1 >= LOUD_AFTER) {
         const { action } = row.payload as unknown as ChatTask;
         // A removal is not done, so it stays on the admin's list and is asked again daily: somebody who runs the chat server
-        // can tie the person's sign-in to the account. A lock or unlock of it has nothing left to do
+        // can tie the person's sign-in to the account, or an admin says it is not theirs (DELETE there). A lock or unlock of it has nothing left to do
         if (action === 'keep' || action === 'erase') {
           await prisma.accountCleanup.updateMany({ where: { id: row.id }, data: { lastError: error.message, nextTryAt: new Date(now.getTime() + LONGEST_WAIT) } });
         } else {
