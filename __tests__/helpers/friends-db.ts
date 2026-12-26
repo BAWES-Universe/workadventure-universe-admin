@@ -9,12 +9,13 @@ export type FakeFriendship = {
   user2Id: string;
   status: string;
   requestedById: string | null;
+  reason?: string | null;
   createdAt: Date;
   acceptedAt: Date | null;
 };
 
 type BlockRow = { blockerId: string; blockedId: string; kind: string; createdAt: Date };
-type HeldRow = { fromId: string; toId: string; createdAt: Date };
+type HeldRow = { fromId: string; toId: string; createdAt: Date; reason?: string | null; ignored?: boolean };
 
 export const db = {
   playerBlocks: [] as BlockRow[],
@@ -87,10 +88,12 @@ export const fakePrisma = {
       const { preferences, NOT, name, ...rest } = where as Where & {
         preferences?: { some: { key: string; value: { equals: unknown } } };
         NOT?: { preferences: { some: { key: string; value: { equals: unknown } } } };
-        name?: { contains: string };
+        name?: { contains?: string; equals?: string; startsWith?: string };
       };
       let users = db.users.filter((u) => matches(u, rest));
-      if (name) users = users.filter((u) => (u.name ?? '').toLowerCase().includes(name.contains.toLowerCase()));
+      if (name?.contains !== undefined) users = users.filter((u) => (u.name ?? '').toLowerCase().includes(name.contains!.toLowerCase()));
+      if (name?.equals !== undefined) users = users.filter((u) => (u.name ?? '').toLowerCase() === name.equals!.toLowerCase());
+      if (name?.startsWith !== undefined) users = users.filter((u) => (u.name ?? '').toLowerCase().startsWith(name.startsWith!.toLowerCase()));
       if (preferences) {
         const { key, value } = preferences.some;
         users = users.filter((u) => db.preferences.some((p) => p.userId === u.id && p.key === key && p.value === value.equals));
@@ -160,7 +163,7 @@ export const fakePrisma = {
       if (db.friendships.some((f) => f.user1Id === data.user1Id && f.user2Id === data.user2Id)) {
         throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'test' });
       }
-      const row = { id: `f${++nextId}`, createdAt: new Date(Date.now() + nextId), acceptedAt: null, ...data };
+      const row = { id: `f${++nextId}`, createdAt: new Date(Date.now() + nextId), acceptedAt: null, reason: null, ...data };
       db.friendships.push(row);
       return { ...row };
     }),
@@ -199,7 +202,7 @@ export const fakePrisma = {
     findMany: jest.fn(async ({ where }: { where: Where }) => db.held.filter((h) => matches(h, where)).map((h) => ({ ...h }))),
     count: jest.fn(async ({ where }: { where: Where }) => db.held.filter((h) => matches(h, where)).length),
     create: jest.fn(async ({ data }: { data: Omit<HeldRow, 'createdAt'> }) => {
-      const row = { createdAt: new Date(), ...data };
+      const row = { createdAt: new Date(), reason: null, ...data };
       db.held.push(row);
       return row;
     }),
