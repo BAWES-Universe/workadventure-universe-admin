@@ -22,6 +22,7 @@ import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { controlInternals, finishJob, giveComputer, runnableJobs, startJob, startedJobFor } from '@/lib/computer';
 import { bringJobFiles } from '@/lib/computer-broker';
+import { jobsNow } from '@/lib/computer-jobs-now';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList } from '@/lib/computer-files';
 import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, removeOneCommand, strayListCommand, strayRemoveCommand, JOB_FOLDER_MARK } from '@/lib/computer-job-files';
@@ -2072,9 +2073,67 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await bringJobFiles(jobId, {})).toEqual({ ok: false, reason: 'not_running' });
       expect(fake.commands.some((entry) => entry.command === removeOneCommand(jobId, 'old.mp3'))).toBe(true);
       expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(false);
-      expect(await prisma.computerJobInput.findFirstOrThrow({ where: { jobId, name: 'old.mp3' } })).toMatchObject({ state: 'failed', failWhy: 'gone', copiedAt: null });
+      expect(await prisma.computerJobInput.findFirstOrThrow({ where: { jobId, name: 'old.mp3' } })).toMatchObject({ state: 'dropped', failWhy: 'gone', copiedAt: expect.any(Date) });
       // every later ask: the other file is ready, the removed one is named as not there
       expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: 'new.mp3' }], skipped: ['old.mp3'] });
+      // ...and the finished job's record still says it arrived: it was on the computer
+      const { botId, personId } = await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } });
+      await finishJob(jobId, 'done');
+      const ended = (await jobsNow(botId, personId)).ended.find((job) => job.id === jobId);
+      expect(ended).toMatchObject({ brought: expect.arrayContaining(['old.mp3', 'new.mp3']), missed: [] });
+    });
+
+    /** The server stopped after the file was marked as taken back and before the computer answered the removal. */
+    async function stoppedMidRemoval(name: string) {
+      const { jobId, old } = await carriedOn(name);
+      await prisma.botFile.delete({ where: { id: old.id } });
+      await prisma.computerJobInput.updateMany({ where: { jobId, name: 'old.mp3' }, data: { state: 'removing', failWhy: 'gone' } });
+      fake.commands.length = 0;
+      return jobId;
+    }
+    const stateOf = async (jobId: string) => (await prisma.computerJobInput.findFirstOrThrow({ where: { jobId, name: 'old.mp3' } })).state;
+
+    it('a removal that was never confirmed is asked again by the next ask, before any path is given', async () => {
+      const jobId = await stoppedMidRemoval('midremoval');
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: 'new.mp3' }], skipped: ['old.mp3'] });
+      expect(fake.commands.filter((entry) => entry.command === removeOneCommand(jobId, 'old.mp3'))).toHaveLength(1);
+      expect(await stateOf(jobId)).toBe('dropped');
+    });
+
+    it('...and one that still cannot be made sure of takes the whole folder off, on this ask and every later one', async () => {
+      const jobId = await stoppedMidRemoval('midremoval-unsure');
+      fake.execAnswer = async (command) => (command === removeOneCommand(jobId, 'old.mp3') ? { exitCode: 3 } : {});
+      const gone = { ok: false, reason: 'file_failed', file: 'old.mp3', why: 'gone' };
+      expect(await bringJobFiles(jobId, {})).toEqual(gone);
+      expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(true);
+      expect(await stateOf(jobId)).toBe('failed');
+      expect(await bringJobFiles(jobId, {})).toEqual(gone);
+    });
+
+    it('...and a job that ends first takes its folder off with that file in it', async () => {
+      const jobId = await stoppedMidRemoval('midremoval-ended');
+      await finishJob(jobId, 'failed', new Date(), null, 'ours');
+      expect(fake.commands.some((entry) => entry.command === removeCommand(jobId))).toBe(true);
+      expect(await stateOf(jobId)).toBe('removed');
+    });
+
+    it('a job that ends while its files are asked about sends no more commands: its computer may be resting by then', async () => {
+      const sara = await owner('endsmidway');
+      const jobId = (await post(sara, {})).job.id as string;
+      for (let at = 0; at < 10; at++) {
+        const file = await fileOf(sara, { name: `n${at}.txt` });
+        await prisma.computerJobInput.create({ data: { jobId, botFileId: file.id, name: `n${at}.txt`, bytes: 5, added: true, state: 'copying', claimId: `c${at}`, copyingAt: new Date(Date.now() - (60 - at) * 1000) } });
+      }
+      const asked: string[] = [];
+      fake.execAnswer = async (command) => {
+        if (!command.includes('wc -c')) return {};
+        asked.push(/n\d+\.txt/.exec(command)![0]);
+        await prisma.computerJob.updateMany({ where: { id: jobId }, data: { status: 'done', endedAt: new Date() } });
+        return { exitCode: 1 };
+      };
+      expect(await bringJobFiles(jobId, {})).toEqual({ ok: false, reason: 'not_running' });
+      // only the group that was already on its way
+      expect([...asked].sort()).toEqual(['n0.txt', 'n1.txt', 'n2.txt', 'n3.txt']);
     });
 
     it('...and when that one file cannot be made sure of as gone, the whole folder is taken off and the job cannot go on', async () => {

@@ -3605,12 +3605,12 @@ async function removeJobInputs(jobId: string, botId: string): Promise<void> {
     const row = await prisma.brickComputer.findUnique({ where: { botId } });
     const provider = providerFor(row);
     if (!row?.providerRef || !provider || row.machine !== 'working') return;
-    const own = await prisma.computerJobInput.count({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } } });
+    const own = await prisma.computerJobInput.count({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed', 'removing', 'dropped'] } } });
     if (own > 0) {
       // A removal that fails or cannot be asked leaves this job's rows on the list (the next job's end takes them); it never keeps the older folders from being tried
       try {
         const answer = await provider.exec(row.providerRef, removeCommand(jobId), { timeoutMs: 30_000 });
-        if (answer.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } }, data: { state: 'removed' } });
+        if (answer.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed', 'removing', 'dropped'] } }, data: { state: 'removed' } });
       } catch (error) {
         console.error('[Computer] Could not remove the copied files of a job:', error instanceof Error ? error.message : 'unknown');
       }
@@ -5469,7 +5469,7 @@ export async function runnableJobsPage(limit = 50, cursor?: string | null): Prom
     orderBy: [{ startedAt: 'asc' }, { id: 'asc' }],
     take: size + 1,
     select: { id: true, botId: true, title: true, brief: true, writes: true, agentResponseId: true, startedAt: true, continuesJobId: true, // Every file the job was started with that is not taken off yet (a copy under way and a failed one too): the runner asks to bring them before its first turn, and a failed one is answered by that ask with its reason (never dropped from the list)
-    inputs: { where: { state: { in: ['pending', 'copying', 'copied', 'failed'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
+    inputs: { where: { state: { in: ['pending', 'copying', 'copied', 'failed', 'removing', 'dropped'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
   });
   const page = rows.slice(0, size);
   const last = page[page.length - 1];
