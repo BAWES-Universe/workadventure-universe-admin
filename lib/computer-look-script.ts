@@ -34,12 +34,19 @@ KEY_FILE = re.compile(r'(?i)(\.(pem|key|p12|pfx|ppk|jks|keystore|kdbx|env)$|^id_
 KEY_BEGIN = re.compile(r'-----BEGIN[A-Z0-9 ]{0,100}PRIVATE KEY[A-Z0-9 ]{0,100}-----')
 KEY_END = re.compile(r'-----END[A-Z0-9 ]{0,100}PRIVATE KEY[A-Z0-9 ]{0,100}-----')
 # A secret's name, one definition for every rule below (lib/computer-redact says the same). Every repeat has a limit, so one very long line cannot stall a look
-NAMES = r'(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key)s?|token|authorization|x-auth-token|(?<![a-z])auth_config|(?:docker|registry)[_-]?auth[_-]?config|dockerconfigjson|dockercfg)\d{0,4}(?![a-z0-9])[\w-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))'
+NAMES = r'(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key|(?:encryption|signing|master|session|jwt|stripe|client)[_-]?key)s?|token|authorization|x-auth-token|(?<![a-z])auth_config|(?:docker|registry)[_-]?auth[_-]?config|dockerconfigjson|dockercfg)\d{0,4}(?![a-z0-9])[\w-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))'
 # Every name for a secret holds one of these (lower-cased)
 NAME_HINTS = ('pass', 'secret', 'credential', 'key', 'token', 'auth', 'pwd', 'pin', 'pw', 'docker')
 # The shapes of a secret on one line, each with the words one of which it cannot do without: a line is tried only against those it could match, which spares most lines of a large file
 SECRETS = [(words, re.compile(shape)) for words, shape in (
-    (NAME_HINTS, r'(?i)' + NAMES + r'["\']?\s*(:|=>|=)\s*["\']?[^\s"\']'),
+    # A name and its value, also a quoted name with its value after a comma, as define('DB_PASSWORD', 'x')
+    (NAME_HINTS, r'(?i)' + NAMES + r'(?:["\']?(?:\s{0,20}\])?\s*(?::|=>|=)\s*["\']?[^\s"\']|["\']\s{0,20},\s{0,20}["\'][^\s"\'])'),
+    # A setting of a Dockerfile, written with a space
+    (('env', 'arg'), r'(?i)^\s{0,20}(?:ENV|ARG)\s+[\w.-]{0,80}?(?:' + NAMES + r'|_key)\s+[^\s=]'),
+    # A variable written as settings of the environment are, as STRIPE_KEY=x
+    (('_key',), r'[A-Z0-9]_KEY["\']?(?:\s{0,20}\])?\s{0,20}[:=]\s{0,20}["\']?[^\s"\'=]'),
+    # A netrc login
+    (('password',), r'(?i)^\s*password\s+\S+\s*$|\b(?:machine|login)\s+\S{1,200}\s+password\s+\S'),
     (('cjt_',), r'\bcjt_[A-Za-z0-9_-]+'),
     (('k-',), r'\b(sk|pk|rk)-[A-Za-z0-9_-]{8,}'),
     (('k_',), r'\b(sk|rk)_(live|test)_[A-Za-z0-9]{8,}'),
@@ -58,7 +65,7 @@ SECRETS = [(words, re.compile(shape)) for words, shape in (
     (('password', 'passwd', 'token', 'secret', 'api-key', 'apikey', 'auth'), r'(?i)(?<![a-z0-9_])--?(password|passwd|token|secret|api-key|apikey|auth)\b[=\s]+\S'),
     (('--user', '-u'), r'(?i)(--user|-u)\s+\S+:\S'),
     # Looked for from the "://", so a very long line is not read again from every letter of it
-    (('://',), r'(?i)(?<=[a-z0-9+.-])://[^\s/@:]+(:[^\s/@]*)?@'),
+    (('://',), r'(?i)(?<=[a-z0-9+.-])://(?:[^\s/@:]+(?::[^\s/@]*)?|:[^\s/@]+)@'),
 )]
 # A line with none of these is tried against no rule at all
 TRIGGERS = tuple(sorted({word for words, _ in SECRETS for word in words} | set(NAME_HINTS)))
@@ -109,7 +116,7 @@ def basic_credential(text):
 
 # A secret written over several lines: after a line that names one, what its value leaves open is hidden to its end
 ASSIGNED = re.compile(r'(?i)' + NAMES + r'["\']?\]?\s*(?::=|=>|=(?!=))')
-MAPPED_AT = re.compile(r'(?i)' + NAMES + r'["\']?\s*:(?!=)')
+MAPPED_AT = re.compile(r'(?i)' + NAMES + r'["\']?(?:\s{0,20}\])?\s*:(?!=)')
 FLAG_AT = re.compile(r'(?i)(?<![a-z0-9_])--?(?:password|passwd|token|secret|api-key|apikey|auth)\b(?:\s*=|\s)')
 CODE_LINE = re.compile(r'\s*(?:if|elif|while|for|with|else|def|class|return|except|match|case)\b')
 # A value that starts on a later line: nothing, or only what opens one (asked of a value with no space around it)
@@ -212,13 +219,15 @@ def name_on(raw):
     return '\n'.join(found.group(0) for found in KEYWORD.finditer(raw, 0, ends[0])) if ends else ''
 
 # A setting written as two entries of one record, as "- name: DB_PASSWORD" then "value: x", or in JSON: the value is hidden, whichever of the two comes first
-PAIR_NAME = re.compile(r'(?i)(?:^\s*(?:-\s+)?|[{,]\s*)["\']?(name|key)["\']?\s*[:=]\s*["\']?([^"\'\n,{}]{1,200})')
-PAIR_VALUE = re.compile(r'(?i)(?:^\s*(?:-\s+)?|[{,]\s*)["\']?value["\']?\s*[:=]')
+PAIR_NAME = re.compile(r'(?i)(?:^\s*(?:-\s+)?|[{,]\s*)["\']?[\w-]{0,40}?(name|key|label)["\']?\s*[:=]\s*["\']?([^"\'\n,{}]{1,200})')
+PAIR_VALUE = re.compile(r'(?i)(?:^\s*(?:-\s+)?|[{,]\s*)["\']?[\w-]{0,40}?value["\']?\s*[:=]')
+# Lines that say nothing about where a record ends: comments, and the lines of a template
+ASIDE = re.compile(r'\s*(?:#|//|/\*|\*|<!--|--(?!\S)|;|\{\{)')
+# A line that opens a record of its own with a bracket
+OPENS = re.compile(r'\s*(?:\},?\s*)?\{')
 # Request headers that carry a login, written as such a pair
 HEADER_NAME = re.compile(r'(?i)(?:(?:set-)?cookie2?|(?:proxy-)?authorization)$')
 PAIR_HINTS = NAME_HINTS + ('cookie',)
-# Quoted stretches are passed over whole (one left open runs to the end of its line), so only real brackets are counted
-BRACKETS = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?$)|(?<!\w)\'(?:[^\'\\]|\\.)*(?:\'|\\?$)|([{\[])|([}\]])')
 # How far a record is followed from its name, each way, and how many lines are walked that way in all: past that, every value written as a pair is hidden
 RECORD_LINES = 200
 WALKED_LINES = 200000
@@ -229,7 +238,7 @@ def secret_named(word):
 
 def secret_pair(raw):
     low = raw.casefold()
-    return ('name' in low or 'key' in low) and any(secret_named(found.group(2)) for found in PAIR_NAME.finditer(raw))
+    return ('name' in low or 'key' in low or 'label' in low) and any(secret_named(found.group(2)) for found in PAIR_NAME.finditer(raw))
 
 def pair_lines(lines):
     hidden, seen = set(), {}
@@ -261,89 +270,43 @@ def pair_lines(lines):
             after += 1
 
     def read(at):
-        # A line's brackets, where its content starts, and the names and values written on it
+        # A line's indent, whether it is aside, the kinds of name and the first value written on it, and how many more brackets it opens than it closes
         if at not in seen:
             line = lines[at]
             low = line.casefold()
-            marks = [(found.start(), 1 if found.group(1) else -1) for found in BRACKETS.finditer(line) if found.lastindex]
-            names = [(found.group(1).lower(), found.start(1), found.end()) for found in PAIR_NAME.finditer(line)] if 'name' in low or 'key' in low else []
-            values = [found.end() for found in PAIR_VALUE.finditer(line)] if 'value' in low else []
-            seen[at] = (marks, len(line) - len(line.lstrip(' \t-')), names, values)
+            names = {found.group(1).lower() for found in PAIR_NAME.finditer(line)} if 'name' in low or 'key' in low or 'label' in low else ()
+            value = PAIR_VALUE.search(line) if 'value' in low else None
+            seen[at] = (indent_of(line), bool(ASIDE.match(line)), names, value.end() if value else None, line.count('{') - line.count('}'))
         return seen[at]
 
-    def forward(at, word, start, end):
+    def walk(at, word, step, depth):
+        # From a name, through the lines of its record one way. Brackets only ever make a record longer: while more are open than closed, a name of the same kind is one inside it
         nonlocal walked
-        marks, column, _, _ = read(at)
-        opened_here = sum(step for place, step in marks if place < start) > 0
-        depth = 0
-        for place, step in marks:
-            if place >= end:
-                depth += step
-                if depth < 0:
-                    return
-        for other in range(at + 1, min(len(lines), at + RECORD_LINES + 1)):
+        column = len(lines[at]) - len(lines[at].lstrip(' \t-'))
+        for other in range(at + step, at + step * (RECORD_LINES + 1), step):
+            if not 0 <= other < len(lines):
+                return
             walked += 1
             text = lines[other].strip()
             if not text:
                 continue
-            marks, content, names, values = read(other)
-
-            def level(place):
-                return depth + sum(step for one, step in marks if one < place)
-
-            if depth == 0:
-                if not opened_here and content < column and not text.startswith(('}', ']')):
+            indent, aside, names, value, braces = read(other)
+            # Going back, the item's own first line is the last of it
+            first = step < 0 and text.startswith('-') and len(lines[other]) - len(lines[other].lstrip(' \t-')) == column
+            if not aside:
+                if indent < column and not first:
                     return
-                if text.startswith('-') and indent_of(lines[other]) <= indent_of(lines[at]):
+                if depth <= 0 and indent <= column and word in names and not first:
                     return
-            # The same word again, no deeper than the first, begins the next record
-            if content <= column and any(one == word and level(place) == 0 for one, place, _ in names):
+            if value is not None:
+                value_at(other, value)
+            if first:
                 return
-            if any(level(place) == 0 for place in values):
-                value_at(other, next(place for place in values if level(place) == 0))
-            for _, step in marks:
-                depth += step
-                if depth < 0:
-                    return
-
-    def backward(at, word, start):
-        nonlocal walked
-        marks, column, _, _ = read(at)
-        depth = 0
-        for place, step in reversed(marks):
-            if place < start:
-                depth -= step
-                if depth < 0:
-                    return
-        for other in range(at - 1, max(-1, at - RECORD_LINES - 1), -1):
-            walked += 1
-            text = lines[other].strip()
-            if not text:
-                continue
-            marks, content, names, values = read(other)
-
-            def level(place):
-                return depth - sum(step for one, step in marks if one >= place)
-
-            if depth == 0 and content < column and not text.startswith(('{', '[', '}', ']')) and not any(step > 0 for _, step in marks):
-                return
-            # The same word again, no deeper than the first, begins the next record
-            if content <= column and any(one == word and level(place) == 0 for one, place, _ in names):
-                return
-            for place in values:
-                if level(place) == 0:
-                    value_at(other, place)
-                    break
-            for _, step in reversed(marks):
-                depth -= step
-                if depth < 0:
-                    return
-            if depth == 0 and text.startswith('-'):
-                return
+            depth = max(0, depth + step * braces)
 
     for at, line in enumerate(lines):
         low = line.casefold()
-        if 'name' not in low and 'key' not in low:
+        if 'name' not in low and 'key' not in low and 'label' not in low:
             continue
         named = [found for found in PAIR_NAME.finditer(line) if secret_named(found.group(2))]
         if not named:
@@ -351,16 +314,17 @@ def pair_lines(lines):
         beside = PAIR_VALUE.search(line)
         if beside:
             value_at(at, beside.end())
+        for found in (named[0], named[-1]) if len(named) > 1 else named:
+            word, before, after = found.group(1).lower(), line[:found.start(1)], line[found.end():]
+            walk(at, word, 1, max(0, after.count('{') - after.count('}')))
+            if not line.lstrip().startswith('-') and not OPENS.match(line):
+                walk(at, word, -1, max(0, before.count('}') - before.count('{')))
         if walked > WALKED_LINES:
             for other, one in enumerate(lines):
                 found = PAIR_VALUE.search(one) if 'value' in one.casefold() else None
                 if found:
                     value_at(other, found.end())
             break
-        for found in (named[0], named[-1]) if len(named) > 1 else named:
-            forward(at, found.group(1).lower(), found.start(1), found.end())
-            if not line.lstrip().startswith('-'):
-                backward(at, found.group(1).lower(), found.start(1))
     return hidden
 
 # Secrets written as markup are found in the file as a whole, never line by line: a tag or an element is one unit, and an element reaches past its line only to its own closing tag (lib/computer-redact says the same)
@@ -389,12 +353,12 @@ CARRIERS = ('constructor-arg', 'string', 'value')
 PAGE_TAGS = ('a', 'article', 'aside', 'body', 'br', 'button', 'dialog', 'div', 'fieldset', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'html', 'img', 'input', 'label', 'li', 'link', 'main', 'meta',
              'nav', 'ol', 'p', 'section', 'select', 'span', 'svg', 'table', 'tbody', 'td', 'textarea', 'tr', 'ul')
 # What an id can name without what is inside being a setting's value: parts of a page, of a drawing or of a written work
-PAGE_PARTS = frozenset(PAGE_TAGS + ('abbr', 'blockquote', 'canvas', 'caption', 'chapter', 'circle', 'code', 'defs', 'desc', 'details', 'em', 'figcaption', 'figure', 'g', 'head', 'iframe', 'legend', 'line', 'marker',
-                                    'mask', 'menu', 'meter', 'noscript', 'optgroup', 'option', 'output', 'path', 'pattern', 'pre', 'progress', 'rect', 'small', 'strong', 'summary', 'symbol', 'tbody', 'template', 'text',
+PAGE_PARTS = frozenset(PAGE_TAGS + ('abbr', 'blockquote', 'canvas', 'caption', 'chapter', 'circle', 'defs', 'desc', 'details', 'em', 'figcaption', 'figure', 'g', 'head', 'iframe', 'legend', 'line', 'marker',
+                                    'mask', 'menu', 'meter', 'noscript', 'optgroup', 'output', 'path', 'pattern', 'progress', 'rect', 'small', 'strong', 'summary', 'symbol', 'tbody', 'template',
                                     'tfoot', 'th', 'thead', 'title', 'tspan', 'use', 'video', 'audio'))
 REFERENCE = re.compile(r'@\+?(?:[\w.]+:)?[a-z]+/[\w.]+|\{\{\s*[\w.]*\s*\}\}|\$\{[A-Za-z_][\w.]*\}')
 EXPRESSION = re.compile(r'\{[A-Za-z_$][\w$.?]*\}')
-EXPRESSIONS = re.compile(r'\{[^{}]*\}')
+EXPRESSIONS = re.compile(r'\{\s*[A-Za-z_$][\w$.?]*\s*\}')
 
 def names_secret(word):
     # Also when the word is joined on in camel case, as passwordHash
@@ -511,7 +475,7 @@ def tag_spans(flat, ends, unclosed=None):
         if called or (named and carries):
             spans.append((start, end))
         # A part of a page or of a picture, and a component that holds no words of its own, stay readable
-        part = local in PAGE_PARTS or (name[:1].isupper() and at in partner and words[partner[at]] == words[at])
+        part = (local in PAGE_PARTS and not (local == 'template' and leaf and inner.strip())) or (name[:1].isupper() and at in partner and words[partner[at]] == words[at])
         if last and ((called and (local not in PAGE_TAGS or one_word)) or (known and (one_word or not part))):
             spans.append((start, last))
         if unclosed is not None and kind == 'open' and last is None and (names_secret(name) or (called and local not in PAGE_TAGS) or (known and local not in PAGE_PARTS)):
@@ -586,6 +550,9 @@ def crossing_lines(handle, opened_at):
         if data.endswith(b'\n'):
             number += 1
 
+# The header of an exported list of passwords: every line under it holds one
+PASSWORD_LIST = re.compile(r'(?i)^\ufeff?(?:"?[\w .-]{0,40}"?[,;\t]){0,30}"?(?:login[_ ]?)?password"?(?:[,;\t]"?[\w .-]{0,40}"?){0,30}\s*$')
+
 def judged(handle):
     """Each line of a file as it may be shown, with what a search may match in it: (shown, findable). A private key block is hidden from its first line to its last, and so is a secret written over several lines."""
     in_key = False
@@ -613,13 +580,13 @@ def judged(handle):
             if not long:
                 long = True
                 tail = piece[-300:]
-                named = bool(named_ends(piece))
+                named = bool(named_ends(CAMEL.sub('-', piece)))
                 for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
                     in_key = found.re is KEY_BEGIN
             data = more
             piece = tail + more.decode('utf-8', 'replace')
             tail = piece[-300:]
-            named = named or bool(named_ends(piece))
+            named = named or bool(named_ends(CAMEL.sub('-', piece)))
             for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
                 in_key = found.re is KEY_BEGIN
         number += 1
@@ -653,8 +620,10 @@ def judged(handle):
         carried = False
         if held:
             carried, held = carried_on(held, raw)
+        # A name joined on in camel case, as secretKey, is read as its words as well
+        words = CAMEL.sub('-', raw) if worth and not raw.islower() else raw
         if worth and (':' in raw or '=' in raw or '-' in raw) and not (held and (held['quote'] or held['depth'])):
-            runs_on, found = opened(raw)
+            runs_on, found = opened(words)
             if found:
                 carried = carried or runs_on
                 if held:
@@ -665,10 +634,12 @@ def judged(handle):
             yield HIDDEN + end, ''
         elif carried or crossed or number in markup:
             yield HIDDEN + end, ''
-        elif worth and (basic_credential(raw) or secret_shape(raw)):
-            yield HIDDEN + end, name_on(raw)
+        elif worth and (basic_credential(raw) or secret_shape(raw) or (words != raw and secret_shape(words))):
+            yield HIDDEN + end, name_on(words)
         else:
             yield raw + end, raw
+        if number == 0 and worth and (',' in raw or ';' in raw or '\t' in raw) and PASSWORD_LIST.match(raw):
+            withheld = True
 
 def open_folder(real):
     """Opens a folder the way it was checked: one step at a time from home, following no link that was put in the way since."""

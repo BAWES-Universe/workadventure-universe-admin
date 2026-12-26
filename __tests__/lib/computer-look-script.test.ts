@@ -640,3 +640,60 @@ describe('what an id names, and records written as pairs', () => {
     }
   }, 120_000);
 });
+
+describe('secrets written on one line, in records with asides, and in page words', () => {
+  const show = (content: string) => {
+    writeFileSync(join(home, 'Outputs/forms.txt'), content);
+    const shown = run({ verb: 'read', path: 'Outputs/forms.txt' }).text;
+    rmSync(join(home, 'Outputs/forms.txt'), { force: true });
+    return [shown, redactFileText(content)];
+  };
+
+  it.each([
+    "const a = { secretKey: 'hunter22' };",
+    'passwordHash: hunter22',
+    "$config['password'] = 'hunter22';",
+    'os.environ["DB_PASSWORD"] = "hunter22"',
+    "define('DB_PASSWORD', 'hunter22');",
+    'url: redis://:hunter22@cache.local:6379',
+    'ENCRYPTION_KEY=hunter22',
+    'STRIPE_KEY=hunter22',
+    'encryption_key: hunter22',
+    'ENV DB_PASSWORD hunter22',
+    'password hunter22',
+    'machine api.example.com login bob password hunter22',
+  ])('hides %j', (line) => {
+    for (const shown of show(`${line}\nplain words\n`)) {
+      expect(shown).not.toContain('hunter22');
+      expect(shown).toContain('plain words');
+    }
+  });
+
+  it.each(['name,url,username,password\nsite,https://a.example,bob,hunter22\nshop,https://b.example,amy,hunter23\n', '"url";"username";"password"\n"a";"bob";"hunter22"\n'])(
+    'hides every line of an exported password list: %j', (content) => {
+      for (const shown of show(content)) expect(shown).not.toMatch(/hunter/);
+    });
+
+  it.each([
+    ['an unmatched bracket in a description', '- name: DB_PASSWORD\n  description: ends with } sometimes\n  value: hunter22\n'],
+    ['an opening bracket in a comment', '- name: DB_PASSWORD\n  # was { before\n  value: hunter22\n'],
+    ['a comment at the left edge', '  - name: DB_PASSWORD\n# set in May\n    value: hunter22\n'],
+    ['a template line at the left edge', '  - name: DB_PASSWORD\n{{- if .Values.db }}\n    value: hunter22\n{{- end }}\n'],
+    ['a list at the same indent', 'name: DB_PASSWORD\ntags:\n- one\n- two\nvalue: hunter22\n'],
+    ['names with a longer key', '{\n  "ParameterKey": "DbPassword",\n  "ParameterValue": "hunter22"\n}\n'],
+    ['a label and its value', '{\n  "label": "Password",\n  "value": "hunter22"\n}\n'],
+    ['words in an option named for a password', '<option id="password">correct hunter22</option>\n'],
+    ['words in a code block named for a password', '<pre id="password">\ncorrect hunter22\n</pre>\n'],
+    ['words in a template named for a password', '<template id="password">correct hunter22</template>\n'],
+    ['a written string inside a component', '<Card id="api-key"><Text>{"hunter22"}</Text></Card>\n'],
+  ])('hides %s', (_, content) => {
+    for (const shown of show(content)) expect(shown).not.toContain('hunter22');
+  });
+
+  it('reads a very long line beside a record in good time', () => {
+    const values = `{${'"value": 1, '.repeat(20_000)}}`;
+    const began = Date.now();
+    for (const shown of show(`${'key: password\n'.repeat(50)}${values}\n${'"key": "x", '.repeat(15_000)}\n`)) expect(typeof shown).toBe('string');
+    expect(Date.now() - began).toBeLessThan(6_000);
+  }, 60_000);
+});

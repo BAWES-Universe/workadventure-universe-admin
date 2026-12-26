@@ -40,7 +40,7 @@ const SECRET_SHAPES: readonly RegExp[] = [
   // curl -u name:password
   /(?:--user|-u)\s+\S+:\S/i,
   // A login in an address: scheme://user:password@host. Read from where the scheme's run of characters begins only, so a long word is walked once, not once from each of its letters
-  /(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+(?::[^\s/@]*)?@/i,
+  /(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/(?:[^\s/@:]+(?::[^\s/@]*)?|:[^\s/@]+)@/i,
 ];
 
 /** A long unbroken run of letters and digits with both: what keys and tokens look like, and also some file names, so only the run is hidden, never the whole label. */
@@ -114,17 +114,26 @@ export function cleanStepLabel(label: string | null | undefined): string | null 
 }
 
 /** A secret's name, one definition for every rule here (lib/computer-look-script says the same). Every repeat has a limit, so a very long line stays quick. */
-const NAMES_SOURCE = String.raw`(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key)s?|token|authorization|x-auth-token|(?<![a-z])auth_config|(?:docker|registry)[_-]?auth[_-]?config|dockerconfigjson|dockercfg)\d{0,4}(?![a-z0-9])[A-Za-z0-9_-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))`;
+const NAMES_SOURCE = String.raw`(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key|(?:encryption|signing|master|session|jwt|stripe|client)[_-]?key)s?|token|authorization|x-auth-token|(?<![a-z])auth_config|(?:docker|registry)[_-]?auth[_-]?config|dockerconfigjson|dockercfg)\d{0,4}(?![a-z0-9])[A-Za-z0-9_-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))`;
 
 /** A password or key written as a setting in a file (`password: x`, `API_KEY = "x"`, `"token": "x"`, `PIN: 4821`), which the shapes above do not catch outside a command. */
-const NAMED_SECRET = new RegExp(NAMES_SOURCE + String.raw`["']?\s*(?::|=>|=)\s*["']?[^\s"']`, 'i');
+const NAMED_SECRET = new RegExp(NAMES_SOURCE + String.raw`["']?(?:\s{0,20}\])?\s*(?::|=>|=)\s*["']?[^\s"']`, 'i');
+/** Other ways a file writes one: a quoted name with its value after a comma, a Dockerfile setting, an environment variable such as STRIPE_KEY, a netrc login (lib/computer-look-script says the same). */
+const OTHER_SHAPES: readonly RegExp[] = [
+  new RegExp(NAMES_SOURCE + String.raw`["']\s{0,20},\s{0,20}["'][^\s"']`, 'i'),
+  new RegExp(String.raw`^\s{0,20}(?:ENV|ARG)\s+[A-Za-z0-9_.-]{0,80}?(?:` + NAMES_SOURCE + String.raw`|_key)\s+[^\s=]`, 'i'),
+  /[A-Z0-9]_KEY["']?(?:\s{0,20}\])?\s{0,20}[:=]\s{0,20}["']?[^\s"'=]/,
+  /^\s*password\s+\S+\s*$|\b(?:machine|login)\s+\S{1,200}\s+password\s+\S/i,
+];
+/** The header of an exported list of passwords: every line under it holds one. */
+const PASSWORD_LIST = /^\ufeff?(?:"?[A-Za-z0-9_ .-]{0,40}"?[,;\t]){0,30}"?(?:login[_ ]?)?password"?(?:[,;\t]"?[A-Za-z0-9_ .-]{0,40}"?){0,30}\s*$/i;
 /** Keys of services the label shapes above do not name. */
 const MORE_KEYS = /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|\bwhsec_[A-Za-z0-9]{8,}|\bglpat-[A-Za-z0-9_-]{8,}|\bAIza[A-Za-z0-9_-]{20,}|\bnpm_[A-Za-z0-9]{20,}/;
 const PRIVATE_KEY_BLOCK = /-----BEGIN[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]*?(?:-----END[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|$)/g;
 
 /** A secret written over several lines: after a line that names one, what its value leaves open is hidden to its end. */
 const ASSIGNED = new RegExp(NAMES_SOURCE + String.raw`["']?\]?\s*(?::=|=>|=(?!=))`, 'gi');
-const MAPPED_AT = new RegExp(NAMES_SOURCE + String.raw`["']?\s*:(?!=)`, 'gi');
+const MAPPED_AT = new RegExp(NAMES_SOURCE + String.raw`["']?(?:\s{0,20}\])?\s*:(?!=)`, 'gi');
 const FLAG_AT = /(?<![a-z0-9_])--?(?:password|passwd|token|secret|api-key|apikey|auth)\b(?:\s*=|\s)/gi;
 const CODE_LINE = /^\s*(?:if|elif|while|for|with|else|def|class|return|except|match|case)\b/;
 /** A value that starts on a later line: nothing, or only what opens one (asked of a value with no space around it). */
@@ -237,19 +246,24 @@ function opened(line: string): { part: boolean; held: Held | null } {
 }
 
 /** A setting written as two entries of one record, as `- name: DB_PASSWORD` then `value: x`, or in JSON: the value is hidden, whichever of the two comes first. */
-const PAIR_NAME = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?(name|key)["']?\s*[:=]\s*["']?([^"'\n,{}]{1,200})/gi;
-const PAIR_VALUE = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?value["']?\s*[:=]/gi;
+const PAIR_NAME = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?[A-Za-z0-9_-]{0,40}?(name|key|label)["']?\s*[:=]\s*["']?([^"'\n,{}]{1,200})/gi;
+const PAIR_VALUE = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?[A-Za-z0-9_-]{0,40}?value["']?\s*[:=]/gi;
+/** Lines that say nothing about where a record ends: comments, and the lines of a template. */
+const ASIDE = /^\s*(?:#|\/\/|\/\*|\*|<!--|--(?!\S)|;|\{\{)/;
+/** A line that opens a record of its own with a bracket. */
+const OPENS = /^\s*(?:\},?\s*)?\{/;
 /** Request headers that carry a login, written as such a pair. */
 const HEADER_NAME = /^(?:(?:set-)?cookie2?|(?:proxy-)?authorization)$/i;
-/** Quoted stretches are passed over whole (one left open runs to the end of its line), so only real brackets are counted. */
-const BRACKETS = /"(?:[^"\\]|\\.)*(?:"|\\?$)|(?<![\p{L}\p{N}_])'(?:[^'\\]|\\.)*(?:'|\\?$)|([{[])|([}\]])/gu;
 /** How far a record is followed from its name, each way, and how many lines are walked that way in all: past that, every value written as a pair is hidden. */
 const RECORD_LINES = 200;
 const WALKED_LINES = 200_000;
 
 const secretNamed = (word: string): boolean => namesSecret(word.trim()) || HEADER_NAME.test(word.trim());
 
-type Line = { marks: [number, number][]; content: number; names: { word: string; at: number; end: number }[]; values: number[] };
+type Line = { indent: number; aside: boolean; names: Set<string>; value: number | null; braces: number };
+
+const braces = (text: string): number => text.split('{').length - text.split('}').length;
+const contentOf = (line: string): number => line.length - line.replace(/^[ \t-]+/, '').length;
 
 function pairLines(lines: string[]): Set<number> {
   const hidden = new Set<number>();
@@ -278,90 +292,54 @@ function pairLines(lines: string[]): Set<number> {
       hidden.add(after);
     }
   };
-  // A line's brackets, where its content starts, and the names and values written on it
+  // A line's indent, whether it is aside, the kinds of name and the first value written on it, and how many more brackets it opens than it closes
   const read = (at: number): Line => {
     let found = seen.get(at);
     if (!found) {
       const line = lines[at];
+      const value = /value/i.test(line) ? line.matchAll(PAIR_VALUE).next().value : undefined;
       found = {
-        marks: [...line.matchAll(BRACKETS)].filter((mark) => mark[1] || mark[2]).map((mark): [number, number] => [mark.index, mark[1] ? 1 : -1]),
-        content: line.length - line.replace(/^[ \t-]+/, '').length,
-        names: /name|key/i.test(line) ? [...line.matchAll(PAIR_NAME)].map((one) => ({ word: one[1].toLowerCase(), at: one.index + one[0].toLowerCase().indexOf(one[1].toLowerCase()), end: one.index + one[0].length })) : [],
-        values: /value/i.test(line) ? [...line.matchAll(PAIR_VALUE)].map((one) => one.index + one[0].length) : [],
+        indent: indentOf(line),
+        aside: ASIDE.test(line),
+        names: new Set(/name|key|label/i.test(line) ? [...line.matchAll(PAIR_NAME)].map((one) => one[1].toLowerCase()) : []),
+        value: value ? value.index + value[0].length : null,
+        braces: braces(line),
       };
       seen.set(at, found);
     }
     return found;
   };
-  const forward = (at: number, word: string, start: number, end: number) => {
-    const { marks, content: column } = read(at);
-    const openedHere = marks.reduce((sum, [place, step]) => (place < start ? sum + step : sum), 0) > 0;
-    let depth = 0;
-    for (const [place, step] of marks) {
-      if (place >= end) {
-        depth += step;
-        if (depth < 0) return;
-      }
-    }
-    for (let other = at + 1; other < Math.min(lines.length, at + RECORD_LINES + 1); other++) {
+  // From a name, through the lines of its record one way. Brackets only ever make a record longer: while more are open than closed, a name of the same kind is one inside it
+  const walk = (at: number, word: string, step: 1 | -1, open: number) => {
+    const column = contentOf(lines[at]);
+    let depth = open;
+    for (let other = at + step, walkedBack = 0; walkedBack < RECORD_LINES && other >= 0 && other < lines.length; other += step, walkedBack++) {
       walked++;
       const text = lines[other].trim();
       if (!text) continue;
       const line = read(other);
-      const level = (place: number) => line.marks.reduce((sum, [one, step]) => (one < place ? sum + step : sum), depth);
-      if (depth === 0) {
-        if (!openedHere && line.content < column && !/^[}\]]/.test(text)) return;
-        if (text.startsWith('-') && indentOf(lines[other]) <= indentOf(lines[at])) return;
+      // Going back, the item's own first line is the last of it
+      const first = step < 0 && text.startsWith('-') && contentOf(lines[other]) === column;
+      if (!line.aside && !first) {
+        if (line.indent < column) return;
+        if (depth <= 0 && line.indent <= column && line.names.has(word)) return;
       }
-      // The same word again, no deeper than the first, begins the next record
-      if (line.content <= column && line.names.some((one) => one.word === word && level(one.at) === 0)) return;
-      const value = line.values.find((place) => level(place) === 0);
-      if (value !== undefined) valueAt(other, value);
-      for (const [, step] of line.marks) {
-        depth += step;
-        if (depth < 0) return;
-      }
-    }
-  };
-  const backward = (at: number, word: string, start: number) => {
-    const { marks, content: column } = read(at);
-    let depth = 0;
-    for (let mark = marks.length - 1; mark >= 0; mark--) {
-      const [place, step] = marks[mark];
-      if (place < start) {
-        depth -= step;
-        if (depth < 0) return;
-      }
-    }
-    for (let other = at - 1; other > Math.max(-1, at - RECORD_LINES - 1); other--) {
-      walked++;
-      const text = lines[other].trim();
-      if (!text) continue;
-      const line = read(other);
-      const level = (place: number) => line.marks.reduce((sum, [one, step]) => (one >= place ? sum - step : sum), depth);
-      if (depth === 0 && line.content < column && !/^[{[}\]]/.test(text) && !line.marks.some(([, step]) => step > 0)) return;
-      // The same word again, no deeper than the first, begins the next record
-      if (line.content <= column && line.names.some((one) => one.word === word && level(one.at) === 0)) return;
-      const value = line.values.find((place) => level(place) === 0);
-      if (value !== undefined) valueAt(other, value);
-      for (let mark = line.marks.length - 1; mark >= 0; mark--) {
-        depth -= line.marks[mark][1];
-        if (depth < 0) return;
-      }
-      if (depth === 0 && text.startsWith('-')) return;
+      if (line.value !== null) valueAt(other, line.value);
+      if (first) return;
+      depth = Math.max(0, depth + step * line.braces);
     }
   };
   for (const [at, line] of lines.entries()) {
-    if (!/name|key/i.test(line)) continue;
+    if (!/name|key|label/i.test(line)) continue;
     const named = [...line.matchAll(PAIR_NAME)].filter((found) => secretNamed(found[2]));
     if (!named.length) continue;
     const beside = line.matchAll(PAIR_VALUE).next().value;
     if (beside) valueAt(at, beside.index + beside[0].length);
     for (const found of named.length > 1 ? [named[0], named[named.length - 1]] : named) {
       const word = found[1].toLowerCase();
-      const start = found.index + found[0].toLowerCase().indexOf(word);
-      forward(at, word, start, found.index + found[0].length);
-      if (!line.trimStart().startsWith('-')) backward(at, word, start);
+      const before = line.slice(0, found.index + found[0].toLowerCase().indexOf(word));
+      walk(at, word, 1, Math.max(0, braces(line.slice(found.index + found[0].length))));
+      if (!line.trimStart().startsWith('-') && !OPENS.test(line)) walk(at, word, -1, Math.max(0, -braces(before)));
     }
     if (walked > WALKED_LINES) {
       lines.forEach((one, other) => {
@@ -403,8 +381,8 @@ interface Tag {
 }
 
 /** What an id can name without what is inside being a setting's value: parts of a page, of a drawing or of a written work. */
-const PAGE_PARTS = new Set([...PAGE_TAGS, ...('abbr blockquote canvas caption chapter circle code defs desc details em figcaption figure g head iframe legend line marker mask menu meter noscript optgroup option output path pattern pre progress rect '
-  + 'small strong summary symbol tbody template text tfoot th thead title tspan use video audio').split(' ')]);
+const PAGE_PARTS = new Set([...PAGE_TAGS, ...('abbr blockquote canvas caption chapter circle defs desc details em figcaption figure g head iframe legend line marker mask menu meter noscript optgroup output path pattern progress rect '
+  + 'small strong summary symbol tbody template tfoot th thead title tspan use video audio').split(' ')]);
 /** A value that only names another: a resource or a template's variable; unquoted, an expression in page code. */
 const REFERENCE = /^(?:@\+?(?:[\w.]+:)?[a-z]+\/[\w.]+|\{\{\s*[\w.]*\s*\}\}|\$\{[A-Za-z_][\w.]*\})$/;
 const EXPRESSION = /^\{[A-Za-z_$][\w$.?]*\}$/;
@@ -504,7 +482,7 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
   const words = [0];
   tags.forEach((tag, at) => {
     const gap = at + 1 < tags.length ? flat.slice(tag.end, tags[at + 1].start) : '';
-    words.push(words[at] + (gap.trim() && gap.replace(COMMENT, '').replace(/\{[^{}]*\}/g, '').trim() ? 1 : 0));
+    words.push(words[at] + (gap.trim() && gap.replace(COMMENT, '').replace(/\{\s*[A-Za-z_$][\w$.?]*\s*\}/g, '').trim() ? 1 : 0));
   });
   const spans: [number, number][] = [];
   const seen = new Set<number>();
@@ -551,7 +529,7 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
     if (known) byId.add(at);
     if (called || (named && carries)) spans.push([start, end]);
     // A part of a page or of a picture, and a component that holds no words of its own, stay readable
-    const part = PAGE_PARTS.has(local) || (/^\p{Lu}/u.test(name) && closing !== undefined && words[closing] === words[at]);
+    const part = (PAGE_PARTS.has(local) && !(local === 'template' && leaf && inner.trim())) || (/^\p{Lu}/u.test(name) && closing !== undefined && words[closing] === words[at]);
     if (last !== null && ((called && (!PAGE_TAGS.includes(local) || oneWord)) || (known && (oneWord || !part)))) spans.push([start, last]);
     // A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
     if ((local === 'key' || local === 'name') && leaf && last !== null && namesSecret(inner)) {
@@ -604,6 +582,7 @@ export function redactFileText(text: string): string {
   for (const number of pairLines(readable.split('\n'))) markup.add(number);
   // The line after an "auth": that holds its login
   let authOpen = false;
+  let listed = false;
   return readable
     .split('\n')
     .map((line, number) => {
@@ -622,13 +601,18 @@ export function redactFileText(text: string): string {
         held = on.held;
       }
       if (!held?.quote && !held?.depth) {
-        const start = opened(bare);
+        const start = opened(bare.replace(CAMEL, '-'));
         if (start.held) {
           carried ||= start.part;
           held = held ? { ...start.held, indent: Math.min(start.held.indent, held.indent), next: start.held.next || held.next, deeper: start.held.deeper || held.deeper, items: held.items } : start.held;
         }
       }
-      return markup.has(number) || carried || SECRET_SHAPES.slice(1).some((shape) => shape.test(bare)) || NAMED_SECRET.test(bare) || MORE_KEYS.test(bare) || basicCredential(bare) ? HIDDEN_LINE + ending : line;
+      // A name joined on in camel case, as secretKey, is read as its words as well
+      const words = bare.replace(CAMEL, '-');
+      const shaped = SECRET_SHAPES.slice(1).some((shape) => shape.test(bare)) || [bare, words].some((one) => NAMED_SECRET.test(one) || OTHER_SHAPES.some((shape) => shape.test(one))) || MORE_KEYS.test(bare) || basicCredential(bare);
+      const hide = listed || markup.has(number) || carried || shaped;
+      if (number === 0 && /[,;\t]/.test(bare) && PASSWORD_LIST.test(bare)) listed = true;
+      return hide ? HIDDEN_LINE + ending : line;
     })
     .join('\n');
 }
