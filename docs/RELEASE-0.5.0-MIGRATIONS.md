@@ -427,7 +427,7 @@ the statements it sends keep working against the new columns, which are all null
 258. `20261226160100_held_friend_request_ignored`
 <!-- migrations:end -->
 
-**Migration 253** (`20261222120500_bot_memory_forgets_done`) creates one empty table, `bot_memory_forgets_done`, and a trigger on `bot_memory_forgets` that writes a note there whenever a waiting Forget's row goes. Making the trigger holds writes to that table for an instant. An older Orbit still serving during the deploy knows nothing of the table, and a Forget reported through it is noted all the same.
+**Migration 253** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. After restoring a database backup, restart the bot servers: they remember the highest number they heard.
 
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
 

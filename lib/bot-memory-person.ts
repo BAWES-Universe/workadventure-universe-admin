@@ -125,17 +125,6 @@ async function reportedSince(tx: MemoryTx, botId: string, userUuid: string, sinc
 }
 
 /**
- * A reported whole Forget asked for after the bot server first met them in what it sends: that copy is from before the
- * Forget, held by a server that never heard of it. Its id, or undefined.
- */
-async function forgottenSinceMet(tx: MemoryTx, botId: string, userUuid: string, memories: unknown): Promise<string | undefined> {
-  const met = (memories as { relationship?: { firstMet?: unknown } } | null | undefined)?.relationship?.firstMet;
-  if (typeof met !== 'number' || !Number.isFinite(new Date(met).getTime())) return undefined;
-  const note = await tx.botMemoryForgetDone.findFirst({ where: { botId, askedAt: { gt: new Date(met) }, OR: [{ userUuid }, { userUuid: null }] }, orderBy: { askedAt: 'desc' }, select: { id: true } });
-  return note?.id;
-}
-
-/**
  * A moment this process saw (performance.now()), as the database's clock has it: a note's time is written by the database.
  * Only the time gone by is taken from this server, from a clock that is never set back or forward, and the answer errs
  * early, which holds a save and keeps a note.
@@ -144,6 +133,30 @@ export async function onDatabaseClock(tx: MemoryTx, moment: number): Promise<Dat
   const [{ now }] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AT TIME ZONE 'UTC' AS "now"`;
   // The stored times are whole milliseconds, so one more is allowed for rounding
   return new Date(now.getTime() - (performance.now() - moment) - 1);
+}
+
+/**
+ * Taken by every Forget before any person's or row's lock (after lockRowMoves), and by the database when it numbers one
+ * (bot_memory_forgets' trigger): a Brick's numbers then show in order, and two Forgets never wait on each other.
+ */
+export const lockForgetNumbers = (tx: Pick<MemoryTx, '$executeRaw'>, botId: string) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bot_forgets:${botId}`}))`;
+
+/** How far a bot server has heard the Forgets of a Brick: the highest number it has, or, before it has one, since when (performance.now()) it has held anything of the Brick's. */
+export type ForgetsHeard = { number: number } | { since: number };
+
+/** What a bot server that numbers Forgets sends with a save or a read; undefined from one that does not. Durations only: no clock of its is compared. */
+export function forgetsHeardOf(number: unknown, heldMs: unknown, arrived: number): ForgetsHeard | undefined {
+  const read = (value: unknown): number => (typeof value === 'number' ? value : typeof value === 'string' && value !== '' ? Number(value) : NaN);
+  const heard = read(number);
+  if (Number.isInteger(heard) && heard >= 0 && heard < 2 ** 31) return { number: heard };
+  const held = read(heldMs);
+  return Number.isFinite(held) && held >= 0 ? { since: arrived - held } : undefined;
+}
+
+/** A reported whole Forget of this person that the bot server had not heard of when it sent what it sends. */
+async function unheard(tx: MemoryTx, botId: string, userUuid: string, from: ForgetsHeard): Promise<boolean> {
+  const later = 'number' in from ? { number: { gt: from.number } } : { doneAt: { gte: await onDatabaseClock(tx, from.since) } };
+  return !!(await tx.botMemoryForgetDone.findFirst({ where: { botId, ...later, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }));
 }
 
 /** A save that has waited half as long as reports are noted: the note that would stop it may be gone, so nothing is written from it. */
@@ -196,7 +209,7 @@ async function against(tx: MemoryTx, botId: string, userUuid: string, memories: 
  * the lock was given is read here; whatever comes after waits until the save is written, and then takes it out.
  * `since` is when the save arrived (performance.now()): a whole Forget the bot server has reported since then holds too, as the save was made
  * from what it held before it dropped the person. Nor is one written that has waited so long that the note of such a report
- * may be gone, or one made from what was held before a Forget (`onForgotten` is then given its id), or one that does not come after what is stored (`onNewer` is then given the stored one's number). 'same':
+ * may be gone, or one from a bot server that had not heard of a Forget of theirs (`heard`: what it sent), or one that does not come after what is stored (`onNewer` is then given the stored one's number). 'same':
  * it is stored already, so there is nothing to write.
  */
 export async function saveMemoryRow<T>(
@@ -207,7 +220,7 @@ export async function saveMemoryRow<T>(
   since?: number,
   onNewer?: (stored: number) => void,
   emotions?: unknown,
-  onForgotten?: (forgetId: string) => void,
+  heard?: ForgetsHeard,
 ): Promise<T | null | false | 'same'> {
   return prisma.$transaction(async (tx) => {
     // Under the lock a purge takes, after looking for its marker again: nothing is written for a Brick that was purged while this save ran, and a
@@ -218,12 +231,7 @@ export async function saveMemoryRow<T>(
     const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
     if (waiting) return false;
     // After the look above: a report takes the Forget away and notes it in one go, so one of the two looks sees it
-    // First, so a bot server that never heard of that Forget is told
-    const forgotten = await forgottenSinceMet(tx, botId, userUuid, memories);
-    if (forgotten) {
-      onForgotten?.(forgotten);
-      return false;
-    }
+    if (heard && (await unheard(tx, botId, userUuid, heard))) return false;
     if (since !== undefined && (await reportedSince(tx, botId, userUuid, since))) return false;
     // Its age is looked at after the notes were read, so none of this save's could have been dropped before that read
     if (since !== undefined && waitedTooLong(since)) return false;
@@ -318,6 +326,7 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
   await adoptEmailRows(botId);
   const found = await prisma.botsMemory.findMany({ where: rowsWhere(botId, who), select: { id: true, userUuid: true } });
   return prisma.$transaction(async (tx) => {
+    await lockForgetNumbers(tx, botId);
     // Locked (with every save of theirs) and read again here, so what a save wrote a moment ago is forgotten too
     await lockPeople(tx, botId, [...who.refs, ...found.map((row) => row.userUuid)]);
     // Taken once the lock is held, and never older than a Forget another one wrote first

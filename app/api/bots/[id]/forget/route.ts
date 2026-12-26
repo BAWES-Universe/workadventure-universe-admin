@@ -5,7 +5,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
-import { accountOfSaved, addressesStillKept, adoptEmailRows, idsOfAccount, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
+import { accountOfSaved, addressesStillKept, adoptEmailRows, idsOfAccount, lockPeople, lockForgetNumbers, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
 import { corsHeaders } from '@/lib/cors';
@@ -57,8 +57,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     if ('everyone' in parsed.data) {
-      const [, , deleted] = await prisma.$transaction([
+      const [, , , deleted] = await prisma.$transaction([
         lockRowMoves(prisma, id),
+        lockForgetNumbers(prisma, id),
         prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } }),
         prisma.botsMemory.deleteMany({ where: { botId: id } }),
         prisma.botFile.deleteMany({ where: forgetFilesWhere(id, 'everyone') }),
@@ -96,6 +97,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     };
     const forget = () => prisma.$transaction(async (tx) => {
       await lockRowMoves(tx, id);
+      await lockForgetNumbers(tx, id);
       const before = await identify(tx);
       // Taken before anything is deleted: a save waits, so the picked row is not set aside for a successor in between
       await lockPeople(tx, id, before.names);

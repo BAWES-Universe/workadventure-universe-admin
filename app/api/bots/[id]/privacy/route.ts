@@ -3,8 +3,8 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
-import { botServerAsker, takeItemForgets } from '@/lib/bot-memory-person';
-import { BOT_PRIVACY_CHOICES, forgetNotice, loadBotPrivacy, memoryTally, storedFor, takeForgets, type BotPrivacyChoice } from '@/lib/bot-privacy';
+import { botServerAsker, forgetsHeardOf, takeItemForgets } from '@/lib/bot-memory-person';
+import { BOT_PRIVACY_CHOICES, forgetNotice, forgetsNotHeard, loadBotPrivacy, memoryTally, storedFor, takeForgets, type BotPrivacyChoice } from '@/lib/bot-privacy';
 import { validateServiceToken } from '@/lib/service-tokens';
 import { matchesSavedIds } from '@/lib/player-id';
 import { corsHeaders } from '@/lib/cors';
@@ -34,9 +34,11 @@ export async function OPTIONS(request: NextRequest) {
  * so one of them can be forgotten; a guest is a guest, and nobody's email or player id is sent.
  *
  * Auth: the bot server (service token, or the admin token it falls back to) gets the answer, plus the people it must
- * forget when a manager asked (`forget`, see POST /api/bots/:id/forget); whoever manages the bot gets it all.
+ * forget when a manager asked (`forget`, see POST /api/bots/:id/forget); whoever manages the bot gets it all. A bot server
+ * that numbers Forgets sends `forgetsHeard` (or `forgetsHeldMs`, see forgetsHeardOf) and is also told the reported ones it has not heard.
  */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const arrived = performance.now();
   try {
     const { id } = await params;
     const fromBotServer = validateServiceToken(request) || hasAdminToken(request);
@@ -48,12 +50,15 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     if (!privacy) return json(request, { error: 'Brick not found' }, 404);
     if (fromBotServer) {
       // The bot server asks every 30 seconds, so a Forget reaches it even while nobody is talking to the bot
-      const forgetting = await takeForgets(id);
+      const { searchParams } = new URL(request.url);
+      const from = forgetsHeardOf(searchParams.get('forgetsHeard'), searchParams.get('forgetsHeldMs'), arrived);
+      const forgetting = from ? undefined : await takeForgets(id);
       const asker = await botServerAsker(id, matchesSavedIds(request));
-      const forget = forgetNotice(forgetting, asker);
+      const numbered = from ? await forgetsNotHeard(id, asker, from) : undefined;
+      const forget = forgetting ? forgetNotice(forgetting, asker) : numbered?.forget;
       // Things a person forgot one at a time (game #2003), until the bot server says it dropped them
       const forgetItems = await takeItemForgets(id, asker);
-      return json(request, { botId: id, ...privacy, ...(forget ? { forget } : {}), ...(forgetItems.length > 0 ? { forgetItems } : {}) });
+      return json(request, { botId: id, ...privacy, ...(forget ? { forget } : {}), ...(numbered ? { forgetsHeard: numbered.heard } : {}), ...(forgetItems.length > 0 ? { forgetItems } : {}) });
     }
 
     const [tally, replies, people] = await Promise.all([

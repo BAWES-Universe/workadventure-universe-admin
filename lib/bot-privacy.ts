@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { FORGET_NOTE_KEPT_MS, lockPeople, onDatabaseClock } from '@/lib/bot-memory-person';
+import { FORGET_NOTE_KEPT_MS, lockPeople, onDatabaseClock, type ForgetsHeard } from '@/lib/bot-memory-person';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
 import { isEmailId, nameForBotServer, storedPlayerId, type BotServerAsker } from './player-id';
 
@@ -133,7 +133,7 @@ export async function memoryTally(botId: string): Promise<{ people: number; last
 export interface Forgetting {
   everyone: boolean;
   userUuids: Set<string>;
-  rows: { id: string; userUuid: string | null }[];
+  rows: { id: string; userUuid: string | null; number?: number | null }[];
 }
 
 /**
@@ -264,6 +264,30 @@ async function forgottenAmong(db: Pick<Prisma.TransactionClient, 'botMemoryForge
   const everyone = live.some((row) => row.userUuid === null);
   const forgotten = namedBy(live);
   return userUuids.filter((userUuid) => everyone || forgotten.has(userUuid));
+}
+
+/**
+ * For a bot server that numbers Forgets (`from`: what it sent): the waiting ones, and the reported ones it has not heard, so
+ * that one another bot server reported still reaches it. `heard` is the highest number it has once it applied them, read in
+ * the same look as the rows (numbers of one Brick show in order, see lockForgetNumbers).
+ */
+export async function forgetsNotHeard(botId: string, asker: BotServerAsker, from: ForgetsHeard): Promise<{ forget?: ReturnType<typeof forgetNotice>; heard: number }> {
+  // Drops what is stale among the old kind, as every other look does
+  await takeForgets(botId);
+  const later = 'number' in from ? { number: { gt: from.number } } : { doneAt: { gte: await onDatabaseClock(prisma, from.since) } };
+  const select = { id: true, userUuid: true, number: true };
+  const [waiting, reported, top] = await prisma.$transaction(
+    [
+      prisma.botMemoryForget.findMany({ where: { botId }, select }),
+      prisma.botMemoryForgetDone.findMany({ where: { botId, ...later }, select }),
+      prisma.botMemoryForgetDone.aggregate({ where: { botId }, _max: { number: true } }),
+    ],
+    { isolationLevel: 'RepeatableRead' },
+  );
+  const rows = [...waiting, ...reported];
+  const heard = Math.max('number' in from ? from.number : 0, top._max.number ?? 0, ...waiting.map((row) => row.number ?? 0));
+  const forget = forgetNotice({ everyone: rows.some((row) => row.userUuid === null), userUuids: namedBy(rows), rows }, asker);
+  return { ...(forget ? { forget } : {}), heard };
 }
 
 /**

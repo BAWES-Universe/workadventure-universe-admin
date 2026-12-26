@@ -3,8 +3,8 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { accountForSave, adoptEmailRows, botServerAsker, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
-import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
+import { accountForSave, adoptEmailRows, botServerAsker, forgetsHeardOf, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { dropForgottenFrom, forgetNotice, forgetsNotHeard, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
 import { storable } from '@/lib/storable-text';
 import { isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
@@ -36,6 +36,7 @@ export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const arrived = performance.now();
   try {
     const isServiceToken = validateServiceToken(request);
     const { id: botId } = await params;
@@ -58,6 +59,10 @@ export async function GET(
       const stored = storedPlayerId(userUuidFilter);
       where.userUuid = stored === userUuidFilter ? userUuidFilter : { in: [userUuidFilter, stored] };
     }
+    // Before the rows are read, so what they hold is as of `heard`: a Forget after this look is told the next time
+    const from = isServiceToken ? forgetsHeardOf(searchParams.get('forgetsHeard'), searchParams.get('forgetsHeldMs'), arrived) : undefined;
+    const numbered = from ? await forgetsNotHeard(botId, await botServerAsker(botId, matchesSavedIds(request)), from) : undefined;
+
     // A restore that fails would have the bot server start everybody afresh, so this one answers from what is there
     if (isServiceToken) await adoptEmailRows(botId).catch((error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown'));
 
@@ -120,7 +125,7 @@ export async function GET(
     const memories = isServiceToken && !matchesSavedIds(request) ? kept.map((memory) => ({ ...memory, userUuid: named.get(memory.userUuid) ?? memory.userUuid })) : kept;
 
     return NextResponse.json(
-      { memories },
+      { memories, ...(numbered ? { forgetsHeard: numbered.heard, ...(numbered.forget ? { forget: numbered.forget } : {}) } : {}) },
       { status: 200, headers: corsHeaders(request) }
     );
   } catch (error: unknown) {
@@ -236,10 +241,8 @@ export async function POST(
     const written: string[] = [];
     // What became of each numbered save, under the id the bot server sent: `stored` is the newer number it lost to
     const rows: Array<{ userUuid: string; revision: number; committed: boolean; stored?: number }> = [];
-    // People whose copy here is from before a Forget this bot server never heard of: it is told now. One note can be of
-    // everyone, so each person's row has its own id, and the bot server applies each once
-    const unheard = new Map<string, { id: string; userUuid: string }>();
-    const tellOf = (note: string, userUuid: string) => unheard.set(userUuid, { id: `${note}:${userUuid}`.slice(0, 100), userUuid });
+    // What it had heard of the Forgets when it made what it sends: one reported since holds against this save
+    const from = forgetsHeardOf(body.forgetsHeard, body.forgetsHeldMs, arrived);
     const report = (userUuid: unknown, data: unknown, committed: boolean, stored?: number) => {
       const revision = (data as { revision?: unknown } | null | undefined)?.revision;
       if (typeof revision === 'number') rows.push({ userUuid: String(userUuid), revision, committed, ...(stored !== undefined ? { stored } : {}) });
@@ -367,7 +370,7 @@ export async function POST(
             },
           });
           return row;
-        }, arrived, (stored) => (newer = stored), emotions, (note) => tellOf(note, userUuid));
+        }, arrived, (stored) => (newer = stored), emotions, from);
         // Purged while this save was running: nothing was written, and nothing more is
         if (saved === null) break;
         if (saved !== false) written.push(userUuid);
@@ -499,7 +502,7 @@ export async function POST(
             },
           });
           return row;
-        }, arrived, (stored) => (newer = stored), body.emotions, (note) => tellOf(note, storedUuid));
+        }, arrived, (stored) => (newer = stored), body.emotions, from);
         if (savedNow !== null && savedNow !== false) written.push(storedUuid);
         if (savedNow !== null) report(body.userUuid, fullMemoryData, savedNow !== false, newer);
       }
@@ -520,10 +523,9 @@ export async function POST(
     const named = [...sent.map((memory) => String(memory.sentAs)), ...(body.userUuid ? [String(body.userUuid)] : [])];
     const emails = new Map(named.filter((id) => storedPlayerId(id) !== id).map((id) => [storedPlayerId(id), id]));
     const asker = await botServerAsker(botId, matchesSavedIds(request), emails);
-    const forget = forgetNotice(
-      unheard.size === 0 ? forgetting : { everyone: forgetting.everyone, userUuids: new Set([...forgetting.userUuids, ...unheard.keys()]), rows: [...forgetting.rows, ...unheard.values()] },
-      asker,
-    );
+    // Looked at after the writes, so whatever refused one of them is in it
+    const numbered = from ? await forgetsNotHeard(botId, asker, from) : undefined;
+    const forget = numbered ? numbered.forget : forgetNotice(forgetting, asker);
     const forgetItems = await takeItemForgets(botId, asker);
     return NextResponse.json(
       {
@@ -532,6 +534,7 @@ export async function POST(
         // Also empty: a bot server counts a numbered save as taken only when its row here says so
         ...(rows.length > 0 || sent.some((memory) => typeof memory.memories?.revision === 'number') ? { rows } : {}),
         ...(forget ? { forget } : {}),
+        ...(numbered ? { forgetsHeard: numbered.heard } : {}),
         ...(forgetItems.length > 0 ? { forgetItems } : {}),
       },
       { headers: corsHeaders(request) }

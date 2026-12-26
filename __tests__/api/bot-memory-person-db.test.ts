@@ -20,7 +20,7 @@ import { memoryItemKey } from '@/lib/bot-memory-items';
 import { storedPlayerId } from '@/lib/player-id';
 import { passBotGate, seenByAll } from '@/lib/bot-files';
 import { dropForgottenFrom, sweepForgetNotes } from '@/lib/bot-privacy';
-import { adoptEmailRows, forgetKeys, forgetMyEverything, ITEM_FORGET_BATCH, lockPeople, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
+import { adoptEmailRows, forgetKeys, forgetMyEverything, ITEM_FORGET_BATCH, lockForgetNumbers, lockPeople, lockRowMoves, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
 import { findFiles } from '@/lib/bot-file-search';
 import { acknowledgeForgets, takeForgets } from '@/lib/bot-privacy';
 import { GET as listMine } from '@/app/api/bots/[id]/my-memory/route';
@@ -635,32 +635,109 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await saveMemoryRow(melodyId, people.sara.uuid, null, write, performance.now() - 29 * 60 * 1000)).toBe('written');
   });
 
-  it('refuses a copy from before a Forget that this bot server never heard of, tells it, and takes what it learns after', async () => {
-    const saved = storedPlayerId(`unheard-${tag}@example.test`);
-    const met = (firstMet: number) => ({ ...memoryOf(), relationship: { firstMet, lastMet: firstMet, totalConversations: 1, totalMessages: 1, importantEvents: [] } });
-    const before = Date.now() - 60_000;
-    // Another bot server heard the Forget and reported it
-    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: saved } });
+  type Told = { forget?: { everyone: boolean; userUuids: string[]; rows: { id: string; userUuid: string | null; number: number }[] }; forgetsHeard?: number; memories?: { userUuid: string }[] };
+
+  /** A save as a bot server that numbers Forgets sends it: what it had heard when it made it. */
+  const sendHeard = async (saved: string, heard: Record<string, number>, how: 'list' | 'immediate' = 'list') => {
+    const entry = { userUuid: saved, isGuest: false, memories: memoryOf() };
+    const body = how === 'list' ? { memories: [entry], ...heard } : { saveType: 'immediate', ...entry, emotions: { mood: 1 }, memories: [entry], ...heard };
+    const answer = await save(asCurrentBotServer(`/api/bots/memory/${melodyId}`, body), params(melodyId));
+    await settle();
+    return (await answer.json()) as Told;
+  };
+  const askNumbered = async (query: string) => (await (await privacy(asCurrentBotServer(`/api/bots/${melodyId}/privacy?${query}`), params(melodyId))).json()) as Told;
+  /** Another bot server heard the Forget and reported it. */
+  async function forgetAndReport(userUuid: string | null) {
+    const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid } });
     await acknowledgeForgets(melodyId, [forget.id]);
-    const note = await prisma.botMemoryForgetDone.findFirstOrThrow({ where: { botId: melodyId, userUuid: saved } });
-    const send = async (memories: object, how: 'list' | 'immediate') => {
-      const entry = { userUuid: saved, isGuest: false, memories };
-      const body = how === 'list' ? { memories: [entry] } : { saveType: 'immediate', ...entry, emotions: { mood: 1 }, memories: [entry] };
-      const answer = await save(asCurrentBotServer(`/api/bots/memory/${melodyId}`, body), params(melodyId));
-      await settle();
-      return (await answer.json()) as { forget?: { everyone: boolean; userUuids: string[]; rows: { id: string; userUuid: string }[] } };
-    };
+    return { id: forget.id, userUuid, number: forget.number! };
+  }
+
+  it('refuses a copy from a bot server that has not heard of a Forget another one reported, tells it, and takes what it learns after', async () => {
+    const saved = storedPlayerId(`unheard-${tag}@example.test`);
+    const before = (await askNumbered('forgetsHeldMs=0')).forgetsHeard!;
+    const note = await forgetAndReport(saved);
+    expect(note.number).toBeGreaterThan(before);
     for (const how of ['list', 'immediate'] as const) {
-      const told = await send(met(before), how);
+      const told = await sendHeard(saved, { forgetsHeard: before }, how);
       expect(await rows(melodyId, saved)).toBeNull();
-      expect(told.forget).toEqual({ everyone: false, userUuids: [saved], rows: [{ id: `${note.id}:${saved}`, userUuid: saved }] });
+      expect(told.forget).toEqual({ everyone: false, userUuids: [saved], rows: [note] });
+      expect(told.forgetsHeard).toBe(note.number);
     }
-    // It dropped them and reports the id it was given, which removes nothing; what it learns from here on is kept
-    await acknowledgeForgets(melodyId, [`${note.id}:${saved}`]);
-    expect((await send(met(Date.now() + 1_000), 'list')).forget).toBeUndefined();
+    // It applied the notice, so what it sends from here on was made after the Forget, whatever any clock says
+    const after = await sendHeard(saved, { forgetsHeard: note.number });
+    expect(after.forget).toBeUndefined();
+    expect(after.forgetsHeard).toBe(note.number);
+    expect(await rows(melodyId, saved)).not.toBeNull();
+  });
+
+  it('tells a bot server that saves nothing about a reported Forget, with its check and with what it reads', async () => {
+    const heard = (await askNumbered('forgetsHeldMs=0')).forgetsHeard!;
+    const note = await forgetAndReport(people.sara.uuid);
+    const everyone = await forgetAndReport(null);
+    const told = await askNumbered(`forgetsHeard=${heard}`);
+    expect(told.forget!.everyone).toBe(true);
+    expect(told.forget!.rows).toEqual(expect.arrayContaining([note, everyone]));
+    expect(told.forgetsHeard).toBe(everyone.number);
+    expect((await askNumbered(`forgetsHeard=${everyone.number}`)).forget).toBeUndefined();
+    const read = (await (await readSaved(asCurrentBotServer(`/api/bots/memory/${melodyId}?forgetsHeard=${note.number}`), params(melodyId))).json()) as Told;
+    expect(read.forget!.rows).toEqual([everyone]);
+    expect(read.forgetsHeard).toBe(everyone.number);
+    // A bot server from before the numbers is told what still waits, as before
+    expect(await askNumbered('')).not.toHaveProperty('forgetsHeard');
+    expect((await askNumbered('')).forget).toBeUndefined();
+  });
+
+  it('before its first number, goes by how long the bot server has held anything', async () => {
+    const saved = storedPlayerId(`first-${tag}@example.test`);
+    await forgetAndReport(saved);
+    await settle();
+    // Held only since after the Forget: nothing it has is from before it
+    const fresh = await sendHeard(saved, { forgetsHeldMs: 50 });
+    expect(fresh.forget).toBeUndefined();
     expect(await rows(melodyId, saved)).not.toBeNull();
     await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: saved } });
-    await prisma.botMemoryForgetDone.deleteMany({ where: { botId: melodyId } });
+    const old = await sendHeard(saved, { forgetsHeldMs: 60_000 });
+    expect(await rows(melodyId, saved)).toBeNull();
+    expect(old.forget!.userUuids).toEqual([saved]);
+  });
+
+  it('shows the numbers of one Brick in order, also where the first is written last', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let first = 0;
+    const slow = prisma.$transaction(async (tx) => {
+      first = (await tx.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } })).number!;
+      await gate;
+    }, { timeout: 20_000 });
+    await settle();
+    let second = 0;
+    const fast = prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.omar.uuid } }).then((row) => (second = row.number!));
+    await settle();
+    // It waits for the first, so no look can see it alone and pass the first over for good
+    expect(second).toBe(0);
+    expect((await askNumbered('forgetsHeard=0')).forget).toBeUndefined();
+    release();
+    await Promise.all([slow, fast]);
+    expect(second).toBeGreaterThan(first);
+    expect((await askNumbered('forgetsHeard=0')).forgetsHeard).toBe(second);
+  });
+
+  it("runs a 'forget everyone' beside a person's own Forget without the two waiting on each other", async () => {
+    for (let round = 0; round < 5; round++) {
+      await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: people.sara.uuid } });
+      await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: people.sara.uuid, userId: people.sara.id, isGuest: false, memories: memoryOf() } });
+      const own = forgetMyEverything(melodyId, { userId: people.sara.id, refs: [people.sara.uuid] });
+      const everyone = prisma.$transaction([
+        lockRowMoves(prisma, melodyId),
+        lockForgetNumbers(prisma, melodyId),
+        prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: null } }),
+        prisma.botsMemory.deleteMany({ where: { botId: melodyId } }),
+      ]);
+      await Promise.all([own, everyone]);
+    }
   });
 
   it('drops the note of a reported Forget once nothing can still hold what it was about, with no later report', async () => {
@@ -1194,14 +1271,14 @@ run('what a bot remembers about a person (real database)', () => {
   });
 
   /** Runs `act` and lets a report land after its first look: the Forgets cannot be read until the report's own two writes are in. */
-  async function whileReported<T>(forget: { id: string; botId: string; userUuid: string }, act: () => Promise<T>): Promise<T> {
+  async function whileReported<T>(forget: { id: string }, act: () => Promise<T>): Promise<T> {
     let running: Promise<T> | undefined;
     await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`LOCK TABLE "bot_memory_forgets" IN ACCESS EXCLUSIVE MODE`;
       running = act();
       await settle();
+      // The database notes it as it goes
       await tx.botMemoryForget.deleteMany({ where: { id: forget.id } });
-      await tx.botMemoryForgetDone.createMany({ data: [{ botId: forget.botId, userUuid: forget.userUuid, doneAt: new Date(), askedAt: new Date() }] });
     }, { timeout: 20_000 });
     return running!;
   }
@@ -1211,7 +1288,7 @@ run('what a bot remembers about a person (real database)', () => {
     const forget = await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
     const arrived = performance.now();
     await settle();
-    expect(await whileReported({ id: forget.id, botId: melodyId, userUuid: people.sara.uuid }, () => saveMemoryRow(melodyId, people.sara.uuid, null, write, arrived))).toBe(false);
+    expect(await whileReported(forget, () => saveMemoryRow(melodyId, people.sara.uuid, null, write, arrived))).toBe(false);
     expect(write).not.toHaveBeenCalled();
   });
 
