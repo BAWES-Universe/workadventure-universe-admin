@@ -25,5 +25,8 @@ jobs:
           cache: 'npm'
       - run: npm ci --ignore-scripts
       - run: npx prisma generate --schema=prisma/schema.prisma
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps chromium firefox webkit
       - run: npx jest __tests__/browser
+      # A browser has to say when it stopped a page, or its reader gets an empty frame: Firefox, and Safari's engine
+      - run: BROWSER_ENGINE=firefox npx jest __tests__/browser/stopped-page
+      - run: BROWSER_ENGINE=webkit npx jest __tests__/browser/stopped-page

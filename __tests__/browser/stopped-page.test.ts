@@ -2,7 +2,8 @@
  * @jest-environment node
  *
  * A page that tries to go to another website, in a real browser: on the shared link page (framed directly) and on Orbit's
- * own pages (held). Skipped unless BROWSER_TEST=yes, as held-page.test.tsx.
+ * own pages (held). Skipped unless BROWSER_TEST=yes, as held-page.test.tsx. BROWSER_ENGINE picks another browser than
+ * Chromium (`firefox`, or `webkit`, which is Safari's engine).
  */
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -63,8 +64,9 @@ inBrowser('a page that tries to go to another website', () => {
 
   beforeAll(async () => {
     script = await bundle();
-    const elsewhere = await serve(() => {
-      asked++;
+    const elsewhere = await serve((url) => {
+      // A browser may ask for a tab's icon after the test that opened the tab is over
+      if (url !== '/favicon.ico') asked++;
       return { body: 'Another website' };
     });
     const bucket = await serve(() => ({ policy: `sandbox ${PAGE_SANDBOX.replace('allow-forms ', '')}; default-src 'none'; script-src 'unsafe-inline'`, body: withLinkOpener(body) }));
@@ -85,8 +87,8 @@ inBrowser('a page that tries to go to another website', () => {
     files = bucket.origin;
     orbit = site.origin;
     servers.push(elsewhere.server, bucket.server, site.server);
-    const { chromium } = await import('playwright');
-    browser = await chromium.launch();
+    const engines = await import('playwright');
+    browser = await engines[(process.env.BROWSER_ENGINE || 'chromium') as 'chromium' | 'firefox' | 'webkit'].launch();
   }, 60_000);
 
   afterAll(async () => {
@@ -197,12 +199,8 @@ addEventListener("DOMContentLoaded", () => {
   });
 
   describe.each(['/held', '/shared'] as const)('on %s, further', (where) => {
-    it('keeps the page for a mail or phone address, from a link or its script, and for what it made itself', async () => {
-      const tab = await open(
-        where,
-        `<a href="mailto:a@example.test">Mail</a> <a href="">Again</a><p>Dinner</p><button onclick="location.href='tel:+100'">Call</button>` +
-          `<button onclick="location.href=window.URL.createObjectURL(new Blob(['<p>Made here</p><img src=${other}/x.png>'],{type:'text/html'}))">Make</button>`
-      );
+    it('keeps the page for a mail or phone address, from a link or its script', async () => {
+      const tab = await open(where, `<a href="mailto:a@example.test">Mail</a> <a href="">Again</a><p>Dinner</p><button onclick="location.href='tel:+100'">Call</button>`);
       const shown = artifact(tab, where);
       await shown.getByRole('button', { name: 'Call' }).click();
       await shown.getByRole('link', { name: 'Again' }).click();
@@ -210,7 +208,16 @@ addEventListener("DOMContentLoaded", () => {
       expect(tab.context().pages()).toHaveLength(1);
       await shown.getByRole('link', { name: 'Mail' }).click();
       await tab.waitForTimeout(500);
+      await shown.getByText('Dinner').waitFor();
       expect(await tab.getByTestId('artifactLeft').count()).toBe(0);
+      expect(asked).toBe(0);
+      await tab.context().close();
+    }, 30_000);
+
+    // Apart from the mail link: with no mail app, Firefox goes nowhere else after one, whatever policy is around it
+    it('keeps what the page made itself', async () => {
+      const tab = await open(where, `<button onclick="location.href=window.URL.createObjectURL(new Blob(['<p>Made here</p><img src=${other}/x.png>'],{type:'text/html'}))">Make</button>`);
+      const shown = artifact(tab, where);
       await shown.getByRole('button', { name: 'Make' }).click();
       await shown.getByText('Made here').waitFor();
       expect(asked).toBe(0);
