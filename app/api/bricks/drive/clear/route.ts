@@ -24,8 +24,10 @@ export async function GET(request: NextRequest) {
 }
 
 /**
- * POST /api/bricks/drive/clear { trash?, leftovers?, copies? } - clears what is ticked, for good. Leftovers go the next time
- * each computer is on (none is turned on for this); `waiting` names those Bricks.
+ * POST /api/bricks/drive/clear { trash?, leftovers?, copies? } - clears what is ticked. Deleted files and leftovers go for
+ * good; leftovers the next time each computer is on (none is turned on for this; `waiting` names those Bricks). Extra copies
+ * only move to Deleted files, so their links in chat keep working and they still take room, unless `trash` is ticked with them.
+ * The screen says so before the tap ("Move copies to Deleted files").
  */
 export async function POST(request: NextRequest) {
   try {
