@@ -865,6 +865,8 @@ model Friendship {
   requestedById String? @map("requested_by")
   createdAt  DateTime  @default(now()) @map("created_at")
   acceptedAt DateTime? @map("accepted_at")
+  // The requester's own words with the request ("Ask to meet"); shown to the two of them only.
+  reason     String?   @db.VarChar(300)
 
   // Relations
   user1       User   @relation("User1", fields: [user1Id], references: [id], onDelete: Cascade)

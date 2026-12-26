@@ -3,6 +3,7 @@ import { prisma } from './db';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
 import { parsePlayUri } from './utils';
 import { wokaTexturesForMany } from './woka-avatar';
+import { visibleStamps } from './passport';
 import {
   PEOPLE_PREFERENCE_KEYS,
   SHARE_ROOM_KEY,
@@ -40,6 +41,38 @@ export const FRIEND_ACTIONS: readonly FriendAction[] = ['request', 'accept', 'ig
 
 /** Most requests one person can have waiting at once, so nobody can spray requests. */
 export const MAX_OPEN_REQUESTS = 50;
+
+/**
+ * The most words a friend request carries ("Ask to meet"): the length of a LinkedIn invitation note. Counted in code
+ * points, as the column counts them.
+ */
+export const REASON_MAX_LENGTH = 300;
+
+/**
+ * Invisible marks (controls, direction marks, breaks, word joiners and tag characters): they can make words read
+ * differently from what was approved. A flag emoji spelled with tags stays, and so do the joiners Arabic and emoji
+ * need (U+200C, U+200D).
+ */
+const FLAG_OR_UNSAFE =
+  /(\u{1f3f4}[\u{e0030}-\u{e0039}\u{e0061}-\u{e007a}]{2,6}\u{e007f})|[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff\u{e0000}-\u{e007f}]/gu;
+
+/**
+ * The words sent with a friend request, as one line, or null for none. Too long is refused rather than cut: the person
+ * approved exactly these words.
+ */
+export function cleanReason(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new FriendsError('invalid_reason', 400);
+  // Spaces are folded again after the marks go, so cleaning the words twice gives the same words
+  const text = value
+    .replace(/\s+/g, ' ')
+    .replace(FLAG_OR_UNSAFE, (_mark, flag: string | undefined) => flag ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return null;
+  if ([...text].length > REASON_MAX_LENGTH) throw new FriendsError('reason_too_long', 400);
+  return text;
+}
 
 /** A visit this recent to the same world counts as sharing it. */
 export const SHARED_WORLD_VISIT_DAYS = 30;
@@ -185,6 +218,33 @@ export async function sharedWorldNames(meId: string, otherIds: string[]): Promis
   return result;
 }
 
+/** The most stamps read to find a shared world: the whole passport's cap. */
+export const STAMPS_READ = 60;
+
+/** Every world `userId` is a member of or has visited. */
+export async function worldsBeenIn(userId: string): Promise<Set<string>> {
+  const [memberships, visits] = await Promise.all([
+    prisma.worldMember.findMany({ where: { userId }, select: { worldId: true } }),
+    prisma.roomAccess.findMany({ where: { userId }, select: { worldId: true }, distinct: ['worldId'] }),
+  ]);
+  return new Set([...memberships, ...visits].map((row) => row.worldId));
+}
+
+/**
+ * The world to name beside someone's request: one they show `meId` on their passport and `meId` has been in too.
+ * Never a private world, or one they show to nobody.
+ */
+async function shownSharedWorlds(meId: string, senderIds: string[]): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (senderIds.length === 0) return result;
+  const mine = await worldsBeenIn(meId);
+  for (const id of senderIds) {
+    const stamp = (await visibleStamps(meId, id, STAMPS_READ)).find((one) => mine.has(one.worldId));
+    if (stamp) result.set(id, stamp.world);
+  }
+  return result;
+}
+
 /** Whether both accounts are members of one world. Unlike sharedWorldNames, recent visits do not count. */
 export async function sharesMemberWorld(meId: string, otherId: string): Promise<boolean> {
   const rows = await prisma.worldMember.findMany({
@@ -230,9 +290,19 @@ export interface FriendsList {
     since: string | null;
     /** When they last entered a room, or null when they hide where they are. */
     lastSeenAt: string | null;
+    /** The words that came with the request that made you friends, and whose they were; null without any. */
+    hello: { text: string; fromMe: boolean } | null;
   }[];
   /** Requests carry the person's Woka layers and never their chat ID, which is built from their email. */
-  incoming: { uuid: string; name: string | null; characterTextures: WokaLayers; sharedWorld: string | null; requestedAt: string }[];
+  incoming: {
+    uuid: string;
+    name: string | null;
+    characterTextures: WokaLayers;
+    sharedWorld: string | null;
+    requestedAt: string;
+    /** What they wrote with the request, in their own words; null without any. */
+    reason: string | null;
+  }[];
   outgoing: { uuid: string; name: string | null; characterTextures: WokaLayers; sentAt: string }[];
   blocked: { uuid: string; name: string | null }[];
 }
@@ -241,7 +311,7 @@ export interface FriendsList {
 export async function listFriends(me: Account): Promise<FriendsList> {
   const rows = await prisma.friendship.findMany({
     where: { OR: [{ user1Id: me.id }, { user2Id: me.id }] },
-    select: { user1Id: true, user2Id: true, status: true, requestedById: true, createdAt: true, acceptedAt: true },
+    select: { user1Id: true, user2Id: true, status: true, requestedById: true, createdAt: true, acceptedAt: true, reason: true },
   });
   const otherIds = rows.map((row) => otherId(me.id, row));
   const users = otherIds.length === 0 ? [] : await prisma.user.findMany({
@@ -255,7 +325,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   const friendIds = friendRows.map((row) => otherId(me.id, row));
   const settings = await loadPeopleSettingsFor(friendIds);
   const lastSeen = await lastRoomEntries(friendIds.filter((id) => settings.get(id)?.friendsSeeLocation !== false));
-  const shared = await sharedWorldNames(me.id, incomingRows.map((row) => otherId(me.id, row)));
+  const shared = await shownSharedWorlds(me.id, incomingRows.map((row) => otherId(me.id, row)));
   // Never fails the list: someone without a Woka here is drawn with the game's default one.
   const drawn = rows.filter((row) => relationshipFor(me.id, row) !== 'blocked_by_me' && relationshipFor(me.id, row) !== 'blocked_by_them');
   const wokas = await wokaTexturesForMany(drawn.map((row) => otherId(me.id, row))).catch(() => new Map<string, WokaLayers>());
@@ -275,6 +345,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
         shareLocation: settings.get(id)?.friendsSeeLocation ?? true,
         since: row.acceptedAt?.toISOString() ?? null,
         lastSeenAt: lastSeen.get(id)?.toISOString() ?? null,
+        hello: row.reason ? { text: row.reason, fromMe: row.requestedById === me.id } : null,
       });
     } else if (relationship === 'request_received' && row.status === 'pending') {
       list.incoming.push({
@@ -283,6 +354,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
         characterTextures: wokas.get(id) ?? [],
         sharedWorld: shared.get(id) ?? null,
         requestedAt: row.createdAt.toISOString(),
+        reason: row.reason ?? null,
       });
     } else if (relationship === 'request_sent') {
       list.outgoing.push({ uuid: user.uuid, name: user.name, characterTextures: wokas.get(id) ?? [], sentAt: row.createdAt.toISOString() });
@@ -353,29 +425,45 @@ export async function placeNames(playUris: string[]): Promise<Record<string, Pla
 }
 
 /** Applies `action` from `me` towards `target` and returns how the pair looks afterwards. */
-export async function applyFriendAction(me: Account, target: Account, action: FriendAction): Promise<Relationship> {
+export async function applyFriendAction(
+  me: Account,
+  target: Account,
+  action: FriendAction,
+  reason: string | null = null,
+): Promise<Relationship> {
   if (me.id === target.id) throw new FriendsError('cannot_friend_yourself', 400);
   try {
-    return await runAction(me, target, action);
+    return await runAction(me, target, action, reason);
   } catch (error) {
     // Both sides sent a request at the same moment: the other row won, so act on it instead.
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      return runAction(me, target, action);
+      return runAction(me, target, action, reason);
     }
     throw error;
   }
 }
 
-async function runAction(me: Account, target: Account, action: FriendAction): Promise<Relationship> {
+async function runAction(me: Account, target: Account, action: FriendAction, reason: string | null): Promise<Relationship> {
   const pair = orderedPair(me.id, target.id);
   const row = await findPair(me.id, target.id);
   const current = relationshipFor(me.id, row);
 
   switch (action) {
     case 'request': {
-      if (current === 'friends' || current === 'request_sent') return current;
+      // Words travel only on a new request (or one of yours still waiting): anything else would drop them
+      if (current === 'friends') {
+        if (reason) throw new FriendsError('already_friends', 409);
+        return current;
+      }
+      if (current === 'request_sent') {
+        if (reason) await addReason(me, target, reason);
+        return current;
+      }
       if (current === 'blocked_by_me' || current === 'blocked_by_them') throw new FriendsError('blocked', 403);
-      if (current === 'request_received') return accept(me, target);
+      if (current === 'request_received') {
+        if (reason) throw new FriendsError('they_asked_first', 409);
+        return accept(me, target);
+      }
 
       const settings = await loadPeopleSettings(target.id);
       if (settings.friendRequestsFrom === 'nobody') throw new FriendsError('not_accepting_requests', 403);
@@ -385,7 +473,7 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       const open = await prisma.friendship.count({ where: { requestedById: me.id, status: { in: OPEN_REQUEST } } });
       if (open >= MAX_OPEN_REQUESTS) throw new FriendsError('too_many_open_requests', 429);
 
-      await prisma.friendship.create({ data: { ...pair, status: 'pending', requestedById: me.id } });
+      await prisma.friendship.create({ data: { ...pair, status: 'pending', requestedById: me.id, reason } });
       notifyFriendRequest(target, me);
       return 'request_sent';
     }
@@ -414,7 +502,7 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       if (row) {
         await prisma.friendship.update({
           where: { id: row.id },
-          data: { status: 'blocked', requestedById: me.id, acceptedAt: null },
+          data: { status: 'blocked', requestedById: me.id, acceptedAt: null, reason: null },
         });
       } else {
         await prisma.friendship.create({ data: { ...pair, status: 'blocked', requestedById: me.id } });
@@ -424,6 +512,24 @@ async function runAction(me: Account, target: Account, action: FriendAction): Pr
       if (current !== 'blocked_by_me') return current;
       await prisma.friendship.deleteMany({ where: { ...pair, status: 'blocked', requestedById: me.id } });
       return 'none';
+  }
+}
+
+/**
+ * Puts words on a request that is already waiting without any. One request carries one set of words: other words are
+ * refused, so nobody is told theirs were sent when they were not. A "Not now" row takes them too, which tells nothing.
+ */
+async function addReason(me: Account, target: Account, reason: string): Promise<void> {
+  const pair = orderedPair(me.id, target.id);
+  const { count } = await prisma.friendship.updateMany({
+    where: { ...pair, status: { in: OPEN_REQUEST }, requestedById: me.id, reason: null },
+    data: { reason },
+  });
+  if (count > 0) return;
+  const row = await prisma.friendship.findUnique({ where: { user1Id_user2Id: pair }, select: { reason: true, status: true } });
+  if (row?.reason !== reason) {
+    // They may have said yes a moment ago: that is why the words did not go
+    throw new FriendsError(row?.status === 'accepted' ? 'already_friends' : 'already_asked', 409);
   }
 }
 
@@ -465,16 +571,29 @@ export interface SearchResult {
  * passport rule (see visibleStamps): only public worlds in public universes, and only to the people the player shows
  * their passport to (everyone, or friends and the searcher is one).
  */
-export async function searchPeople(me: Account, rawQuery: string): Promise<SearchResult[]> {
+export async function searchPeople(
+  me: Account,
+  rawQuery: string,
+  /** Narrows to one account, to that exact name, or to names starting with it, under the same rules. */
+  only: { uuid?: string; exactName?: boolean; namePrefix?: boolean } = {},
+): Promise<SearchResult[]> {
   const query = rawQuery.trim();
-  if (query.length < SEARCH_MIN_LENGTH || query.length > SEARCH_MAX_LENGTH) {
+  // A picked account is found by its id: the name on the card may since have changed, or be written differently
+  if (!only.uuid && (query.length < SEARCH_MIN_LENGTH || query.length > SEARCH_MAX_LENGTH)) {
     throw new FriendsError('query_length', 400);
   }
   const users = await prisma.user.findMany({
     where: {
       isGuest: false,
       id: { not: me.id },
-      name: { contains: query, mode: 'insensitive' },
+      ...(only.uuid
+        ? { uuid: only.uuid }
+        : {
+            name: {
+              [only.exactName ? 'equals' : only.namePrefix ? 'startsWith' : 'contains']: query,
+              mode: 'insensitive' as const,
+            },
+          }),
       // Findable unless they switched it off: nothing is stored until someone changes the default.
       NOT: { preferences: { some: { key: PEOPLE_PREFERENCE_KEYS.findableByName, value: { equals: false } } } },
     },
