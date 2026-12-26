@@ -280,6 +280,19 @@ describe('room addresses', () => {
     expect(writes).not.toContain(`PUT ${at('r')}`);
   });
 
+  it('puts a map back aside when its current selection cannot be written, so the next visit tries again', async () => {
+    files.set(aside('r'), { ...furnished(), mapUrl: play + '/old.tmj' });
+    const storageFetch = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (input, init) =>
+      init?.method === 'PATCH' ? new Response(null, { status: 503 }) : storageFetch(input, init));
+    expect(await (await open()).json()).toMatchObject({ code: 'WAM_NOT_READY' });
+    expect([...files.keys()]).toEqual([aside('r')]);
+
+    jest.mocked(fetch).mockImplementation(storageFetch);
+    expect((await (await open()).json()).wamUrl).toBe(`${storage}/${at('r')}`);
+    expect(files.get(at('r'))).toMatchObject({ mapUrl, areas: [{ name: 'Exit' }] });
+  });
+
   it('never makes an empty map over one that cannot be put back', async () => {
     // Its own address: a failed visit is reported once per room.
     room.slug = 'stuck';

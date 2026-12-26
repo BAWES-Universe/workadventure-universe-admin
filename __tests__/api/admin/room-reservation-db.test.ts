@@ -460,6 +460,23 @@ run('room address reservations on PostgreSQL', () => {
     });
   }, 40_000);
 
+  it('does not hand out a stored link whose file the address change then took away', async () => {
+    await emptyRoomWorld(async ({ room, url, files, rename, visitRoom, hold }) => {
+      await prisma.room.update({ where: { id: room.id }, data: { wamUrl: url } });
+      const readingBack = hold((key, method) => method === 'GET' && key.includes('.left-'));
+      const renaming = rename();
+      await readingBack.inside;
+      // As a visit that looked a moment before the move would find it.
+      files.set(url, JSON.stringify({ areas: [], entities: {} }));
+      const visiting = visitRoom();
+      await new Promise(resolve => setTimeout(resolve, 500));
+      readingBack.release();
+      const answer = await (await visiting).json();
+      expect(answer.code).toBe('ROOM_CHANGED');
+      expect((await renaming).status).toBe(200);
+    });
+  }, 30_000);
+
   it.each(['world', 'universe'] as const)(
     'deletes a %s while a world in it changes address, without either request failing', async (kind) => {
       await emptyRoomWorld(async (at) => {

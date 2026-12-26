@@ -294,6 +294,20 @@ export async function bindWam(
   }, { timeout: 10_000 });
 }
 
+/** bindWam's check for a link the room already stores, without writing to the room. */
+export async function confirmWam(
+  db: PrismaClient, room: Pick<Room, 'id' | 'slug' | 'worldId'>, wamUrl: string, universe: string, world: string
+) {
+  await db.$transaction(async tx => {
+    // Waits for a rename that holds the room, then reads what it left.
+    const held = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM rooms
+      WHERE id = ${room.id} AND slug = ${room.slug} AND world_id = ${room.worldId} AND wam_url = ${wamUrl}
+      FOR SHARE`;
+    if (!held.length || !await lockRoomParents(tx, room.worldId, universe, world)) throw new WamAddressChanged();
+  }, { timeout: 10_000 });
+}
+
 // Called only after a direct 404. First visits and seed must both use the current
 // selection, including a switch committed while the check was in flight.
 export async function createWamFile(
@@ -336,8 +350,18 @@ export async function createWamFile(
       }
       if (aside) {
         await moveWam(publicMapStorageUrl, aside, wamPath, apiToken);
+        if (current.mapUrl) {
+          try {
+            // Ends early enough to move the file back if the store does not take the change.
+            await patchWamMapUrl(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, deadline - 2_000);
+          } catch (error) {
+            // Aside again, so that the next visit restores it and writes the selection again.
+            await moveWam(publicMapStorageUrl, wamPath, aside, apiToken).catch(moveError =>
+              console.error('A restored room map kept its old map link:', wamPath, moveError));
+            throw new WamCreationRejected(`Could not select the map of a restored room: ${String(error)}`);
+          }
+        }
         confirmed = true;
-        if (current.mapUrl) await patchWamMapUrl(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, deadline);
       } else if (current.mapUrl) {
         await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl, deadline);
         confirmed = true; // Created or already present (412).

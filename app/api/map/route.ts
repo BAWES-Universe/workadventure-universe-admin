@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { bindWam, createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
+import { bindWam, confirmWam, createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
@@ -233,7 +233,10 @@ export async function GET(request: NextRequest) {
           } else {
             wamUrl = existing.url;
           }
-          if (existing && roomData.wamUrl !== wamUrl) {
+          // A rename can have moved the file aside since the room was read, so a stored link is checked too.
+          if (existing && roomData.wamUrl === existing.url) {
+            await confirmWam(prisma, roomData, existing.url, universeSlug, worldSlug);
+          } else if (existing) {
             await bindWam(prisma, {
               where: discoveryBinding(roomData, existing.url, universeSlug, worldSlug, existing.url !== addresses[0].url),
               data: { wamUrl },
