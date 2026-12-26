@@ -2155,6 +2155,23 @@ run('a chat file on the computer for one job, in a real database', () => {
       }
     });
 
+    it('a copy from before the short id was kept is still known as given after its chat file is removed, and the migration fills the id in for those still there', async () => {
+      const sara = await owner('oldrows');
+      const file = await fileOf(sara);
+      const startKey = key();
+      expect(await post(sara, { files: [{ ref: file.number }] }, startKey)).toMatchObject({ ok: true });
+      const mine = { job: { personId: sara.id } };
+      await prisma.computerJobInput.updateMany({ where: mine, data: { fileNumber: null } });
+      // the migration's own statement
+      const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261226030000_computer_job_input_number/migration.sql'), 'utf8');
+      await prisma.$executeRawUnsafe(sql.split('\n').find((line) => line.startsWith('UPDATE'))!);
+      expect(await prisma.computerJobInput.findFirstOrThrow({ where: mine })).toMatchObject({ fileNumber: file.number });
+      // one it could not fill (the file went before it ran)
+      await prisma.computerJobInput.updateMany({ where: mine, data: { fileNumber: null } });
+      await prisma.botFile.delete({ where: { id: file.id } });
+      expect(await post(sara, { files: [{ ref: file.number }] }, startKey)).not.toHaveProperty('fileNotTaken');
+    });
+
     it('a file removed while the words waited for the job is not put on it: the words are refused with it, and the same again is answered the same', async () => {
       const sara = await owner('noterace');
       const started = await post(sara, {});

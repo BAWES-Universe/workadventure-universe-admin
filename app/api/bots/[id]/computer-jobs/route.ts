@@ -330,13 +330,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
 /**
  * Whether the job was given this chat file of the Brick's (`f12` or 12): by the short id kept with the job's copy, which says it also of a file removed from the chat since, and by
- * the file's own row for a job made before the short id was kept.
+ * the file's own row for a copy without one. A copy without a short id whose file is gone (made before the id was kept, and removed before it could be filled in) cannot be told apart
+ * from the one asked about, when that one is gone too: it is taken to be it.
  */
 async function jobHasFile(botId: string, jobId: string, ref: string | number): Promise<boolean> {
   const number = numberOfRef(ref);
   if (number === null) return false;
   const file = await prisma.botFile.findUnique({ where: { botId_number: { botId, number } }, select: { id: true } });
-  return (await prisma.computerJobInput.count({ where: { jobId, OR: [{ fileNumber: number }, ...(file ? [{ botFileId: file.id }] : [])] } })) > 0;
+  if ((await prisma.computerJobInput.count({ where: { jobId, OR: [{ fileNumber: number }, ...(file ? [{ botFileId: file.id }] : [])] } })) > 0) return true;
+  if (file) return false;
+  const unnamed = (await prisma.computerJobInput.findMany({ where: { jobId, fileNumber: null }, select: { botFileId: true } })).map((one) => one.botFileId);
+  return unnamed.length > (await prisma.botFile.count({ where: { id: { in: unnamed } } }));
 }
 
 /** A registered start that failed before its decision: its attempt is let go (state `expired`, so a retry of the key reopens it). Never throws. */
