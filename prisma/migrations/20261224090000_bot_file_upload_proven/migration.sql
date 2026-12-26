@@ -25,3 +25,5 @@ UPDATE "bot_files" SET "upload_proven" = true WHERE "chat_kind" = 'nearby' AND "
 ALTER TABLE "bot_file_removal_queue" ADD COLUMN IF NOT EXISTS "handed_at" TIMESTAMP(3);
 ALTER TABLE "bot_file_removal_queue" ADD COLUMN IF NOT EXISTS "removed_at" TIMESTAMP(3);
 CREATE INDEX IF NOT EXISTS "bot_file_removal_queue_file_id_idx" ON "bot_file_removal_queue"("file_id");
+-- Confirmed ones stay, so what is still to be handed out is found past them
+CREATE INDEX IF NOT EXISTS "bot_file_removal_queue_removed_at_created_at_idx" ON "bot_file_removal_queue"("removed_at", "created_at");

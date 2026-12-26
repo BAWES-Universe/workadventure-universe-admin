@@ -467,7 +467,7 @@ export interface FileRemoval {
 /**
  * What the bot server still has to take out of the uploader, the oldest first. Each is marked as handed out here, under the
  * same turn as the deletes: a reference that got in first keeps the copy, and after this none is taken (goingCopies). One
- * the bot server has confirmed stays marked for some days, so a late reference is still refused. One whose stored file a file row still names,
+ * the bot server has confirmed stays marked for good, so a link somebody saved is never taken again. One whose stored file a file row still names,
  * by its id or at the end of its link, waits: however that last row goes, the file is handed out then. One that was listed
  * by itself (a Forget, days up, a refused add) also waits while a list of what was shared nearby names it.
  *
@@ -478,7 +478,6 @@ export async function pendingFileRemovals(botId?: string, take = 100): Promise<F
   return prisma.$transaction(
     async (tx) => {
       await lockStoredDeletes(tx);
-      await tx.botFileRemoval.deleteMany({ where: { removedAt: { lt: new Date(Date.now() - REMOVED_KEPT_MS) } } });
       const asked = await tx.$queryRaw<FileRemoval[]>`
     WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS}),
       "listed" AS (${LISTED_IDS})
@@ -496,9 +495,6 @@ export async function pendingFileRemovals(botId?: string, take = 100): Promise<F
     { timeout: 120_000 },
   );
 }
-
-/** How long a confirmed removal still refuses a reference to the stored file. */
-const REMOVED_KEPT_MS = 8 * DAY;
 
 /**
  * Which of these uploader ids are on their way out of the uploader, or gone: nothing may come to name one. Asked inside the
@@ -518,9 +514,16 @@ export async function goingCopies(tx: Prisma.TransactionClient, ids: string[]): 
 export async function confirmFileRemovals(ids: string[]): Promise<number> {
   if (ids.length === 0) return 0;
   const where = { id: { in: ids } };
-  const [listed, earlier] = await prisma.$transaction([
-    prisma.botFileRemoval.updateMany({ where: { ...where, removedAt: null }, data: { removedAt: new Date() } }),
-    prisma.botFileRemovalEarlier.deleteMany({ where }),
-  ]);
-  return listed.count + earlier.count;
+  return prisma.$transaction(async (tx) => {
+    const removedAt = new Date();
+    const listed = await tx.botFileRemoval.updateMany({ where: { ...where, removedAt: null }, data: { removedAt } });
+    // One the older table listed leaves its mark with the others: it is as gone as they are
+    const earlier = await tx.botFileRemovalEarlier.findMany({ where, select: { botId: true, bucket: true, fileId: true } });
+    if (earlier.length > 0) {
+      await tx.botFileRemoval.createMany({ data: earlier.map((row) => ({ ...row, removedAt })), skipDuplicates: true });
+      await tx.botFileRemoval.updateMany({ where: { removedAt: null, OR: earlier.map(({ bucket, fileId }) => ({ bucket, fileId })) }, data: { removedAt } });
+    }
+    const dropped = await tx.botFileRemovalEarlier.deleteMany({ where });
+    return listed.count + dropped.count;
+  });
 }

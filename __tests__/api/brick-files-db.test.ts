@@ -315,10 +315,23 @@ run('a Brick’s files (real database)', () => {
       expect(await handedOut(fileId)).toBe(0);
       expect(await add(fileId, as_)).toBe('gone');
       expect(await prisma.botFile.count({ where: { botId: otherBrickId } })).toBe(0);
-      // The mark goes once its days are over
-      await prisma.botFileRemoval.update({ where: { id: removal.id }, data: { removedAt: new Date(Date.now() - 9 * DAY) } });
+      // However long ago that was: a link somebody saved is never taken again
+      await prisma.botFileRemoval.update({ where: { id: removal.id }, data: { removedAt: new Date(Date.now() - 400 * DAY) } });
       await pendingFileRemovals(brickId);
-      expect(await prisma.botFileRemoval.count({ where: { id: removal.id } })).toBe(0);
+      expect(await add(fileId, 'id')).toBe('gone');
+      expect(await add(fileId, 'link')).toBe('gone');
+    });
+
+    it('refuses a copy the older list asked for, also after the bot server confirmed it', async () => {
+      const fileId = `${uploaderId(950)}.pdf`;
+      const old = await prisma.botFileRemovalEarlier.create({ data: { botId: brickId, bucket: 'refs', fileId } });
+      expect(await add(fileId, 'id')).toBe('gone');
+      expect(await confirmFileRemovals([old.id])).toBe(1);
+      expect(await confirmFileRemovals([old.id])).toBe(0);
+      expect(await prisma.botFileRemovalEarlier.count({ where: { id: old.id } })).toBe(0);
+      expect(await add(fileId, 'id')).toBe('gone');
+      expect(await add(fileId, 'link')).toBe('gone');
+      expect(await handedOut(fileId)).toBe(0);
     });
 
     it('never ends with a row naming a copy that was handed out, when both happen at once', async () => {
