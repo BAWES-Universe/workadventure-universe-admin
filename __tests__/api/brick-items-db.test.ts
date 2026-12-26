@@ -395,6 +395,16 @@ run('goals and tasks, in a real database', () => {
     expect(await finishRun(first.runId, bare, at(HOUR + 21 * MIN))).toMatchObject({ ok: true, item: { state: 'on' } });
   });
 
+  it('ends a watch after a quiet look when only the report of its message said more was left', async () => {
+    const reed = await person('reed');
+    const watch = await set(reed, { kind: 'watch', words: 'My shipments', condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });
+    const [first] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === watch.id);
+    await markDelivered(first.runId, '$bare', at(HOUR + 2 * MIN));
+    expect(await finishRun(first.runId, runReportSchema.parse({ state: 'done', attempt: first.attempt, outcome: 'spoke', result: 'Four arrived', more: true }), at(HOUR + 2 * MIN))).toMatchObject({ item: { state: 'on' } });
+    const [next] = (await claimDueRuns(at(2 * HOUR + 3 * MIN))).filter((one) => one.itemId === watch.id);
+    expect(await finishRun(next.runId, runReportSchema.parse({ state: 'done', attempt: next.attempt, outcome: 'quiet', result: 'Nothing new', complete: true }), at(2 * HOUR + 4 * MIN))).toMatchObject({ item: { state: 'done', result: 'Four arrived' } });
+  });
+
   it('hands a run that was never reported out again with the same id, then gives it up as failed', async () => {
     const yara = await person('yara');
     const item = await set(yara, { kind: 'schedule', cadence: { type: 'every', minutes: 60 } });

@@ -385,6 +385,23 @@ run('owner check items, actions and on-demand delivery history', () => {
     expect(await checkRun(again[0].runId, again[0].attempt, new Date(after.getTime() + 61 * 60_000))).toEqual({ ok: true });
   });
 
+  it('never takes back a given-up reminder run from before a Forget or a disconnect', async () => {
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const { ctx, choice, itemId, runId } = await sample(owner);
+    await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', finishedAt: new Date() } });
+    const remindAt = later();
+    expect((await tap(request({ ...choice, action: 'remind', remindAt }), ctx)).status).toBe(200);
+    const after = new Date(new Date(remindAt).getTime() + 60_000);
+    expect((await claimWork(after, 1000)).runs.filter((one) => one.itemId === itemId && one.itemReminder)).toHaveLength(1);
+    await claimWork(new Date(after.getTime() + 60 * 60_000), 1000, undefined, undefined, OLD_SERVER);
+    const given = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId, itemReminder: true, state: 'dropped' } });
+    // Another source was forgotten since: this reminder is still due
+    await prisma.brickItem.update({ where: { id: itemId }, data: { recordsClearedAt: new Date(after.getTime() + 1000) } });
+    const again = (await claimWork(new Date(after.getTime() + 61 * 60_000), 1000)).runs.filter((one) => one.itemId === itemId && one.itemReminder);
+    expect(again).toHaveLength(1);
+    expect(again[0].runId).not.toBe(given.id);
+  });
+
   it('forgetting also drops what a kept report holds back beside what it raised', async () => {
     const held = [{ source: 'mail', ref: 'held-31', state: 'sent' }];
     const { ctx, target, runId } = await sample(owner, { ...message, held });

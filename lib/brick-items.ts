@@ -986,8 +986,9 @@ async function claimItemReminders(out: ClaimedRun[], now: Date, lease: Date, lim
         const collision = item.nextDueAt?.getTime() === due.remindAt.getTime() ||
           await tx.brickItemRun.findUnique({ where: { itemId_dueAt: { itemId: id, dueAt: due.remindAt } }, select: { id: true } });
         // One given up because the server holding it was rolled back is taken back as it was: its message may have gone out already,
-        // and the same run carries the same chat transaction, so it is never said twice
-        const before = await tx.brickItemRun.findFirst({ where: { itemId: id, revision: item.revision, itemReminder: true, state: 'dropped', error: NO_SENDER, dueAt: { gte: due.remindAt } }, select: { id: true } });
+        // and the same run carries the same chat transaction, so it is never said twice. One first handed out before a Forget or an
+        // App's disconnect is never taken back: a new one is made from what is still due
+        const before = await tx.brickItemRun.findFirst({ where: { itemId: id, revision: item.revision, itemReminder: true, state: 'dropped', error: NO_SENDER, dueAt: { gte: due.remindAt }, ...(item.recordsClearedAt ? { claimedAt: { gt: item.recordsClearedAt } } : {}) }, select: { id: true } });
         if (before) return tx.brickItemRun.update({ where: { id: before.id }, data: { state: 'claimed', error: null, finishedAt: null, claimedAt: now, leaseUntil: lease, attempts: { increment: 1 } }, include: RUN_INCLUDE });
         const dueAt = collision ? now : due.remindAt;
         if (dueAt.getTime() === item.nextDueAt?.getTime()) return null;
@@ -1639,9 +1640,13 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     if (report.result) report = { ...report, result: hiddenCheckResult(report.result) };
     // The delivery said more is left. A bot server from before that word drops it when it reports the run again, and the watch would end
     if (!report.more && run.deliveredMore) report = { ...report, more: true };
+    // Or only this report says so (the delivery came without its report): kept with the delivery, so a later quiet look can end the watch
+    const moreLeft = report.state === 'done' && report.more && !run.deliveredMore && run.deliveredEventId && (report.outcome === 'spoke' || report.outcome === 'waiting') && canKeep(item, run)
+      ? { deliveredMore: report.outcome, deliveredReport: run.deliveredReport ?? { outcome: 'waiting', result: report.result ?? 'Said in chat' } }
+      : {};
     await tx.brickItemRun.update({
       where: { id: runId },
-      data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: !run.itemReminder && report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
+      data: { ...moreLeft, state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: !run.itemReminder && report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
     });
     await keepCarried(tx, run, item);
     if (run.itemReminder) {
