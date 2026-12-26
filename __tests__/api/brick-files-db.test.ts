@@ -20,7 +20,7 @@ import { createBrick } from '@/lib/brick-create';
 import { GET as listFiles } from '@/app/api/bricks/[id]/files/route';
 import { DELETE as deleteFile } from '@/app/api/bricks/[id]/files/[fileId]/route';
 import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/route';
-import { confirmFileRemovals, deleteFileRows, dropRefusedCopy, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
+import { confirmFileRemovals, deleteFileRows, dropRefusedCopy, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
 import { pruneGoneFiles } from '@/lib/bot-files';
 
@@ -581,6 +581,21 @@ run('a Brick’s files (real database)', () => {
     for (const url of [`https://elsewhere.test/${elsewhere}`, `https://cdn.test.elsewhere.test/${lookalike}`, `https://elsewhere.test/https://cdn.test/${inPath}`, `https://cdn.test/${ours}`]) await press(await file(brickId, people.sara.id, asLink(url)));
     await dropRefusedCopy({ botId: brickId, bucket: null, fileId: null, url: `https://elsewhere.test/${elsewhere}`, source: 'person', chatKind: 'dm', uploadProven: true });
     expect(await listed()).toEqual([ours]);
+  });
+
+  it('reads the uploader address and the link the same way, however they are written', () => {
+    const id = `${uploaderId(925)}.pdf`;
+    const [uploader, cdn] = [process.env.UPLOADER_URL, process.env.S3_CDN_USER_REFS_PUBLIC_URL];
+    process.env.S3_CDN_USER_REFS_PUBLIC_URL = 'https://CDN.test:443/refs';
+    try {
+      expect(linkedFileId(`https://CDN.test:443/refs/${id}`)).toBe(id);
+      expect(linkedFileId(`https://cdn.test/refs/../other/${id}`)).toBeNull();
+      expect(linkedFileId(`https://play.test/uploader/upload-file/${id}`)).toBe(id);
+      expect(linkedFileId(`https://play.test/uploader-of-others/${id}`)).toBeNull();
+    } finally {
+      process.env.UPLOADER_URL = uploader;
+      process.env.S3_CDN_USER_REFS_PUBLIC_URL = cdn;
+    }
   });
 
   // The release before hands the bot server every row of its own table, so nothing that may have to wait is put there

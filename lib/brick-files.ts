@@ -281,13 +281,15 @@ export function linkedFileId(url: string | null): string | null {
   if (!url) return null;
   const ours = uploaderAddresses();
   if (ours.length === 0) console.warn('[bot-files] no uploader address is set (UPLOADER_URL): a file kept only as a link is not listed for removal');
-  if (!ours.some((address) => url.startsWith(address))) return null;
-  let path: string;
+  let link: URL;
   try {
-    path = new URL(url).pathname;
+    link = new URL(url);
   } catch {
     return null;
   }
+  // Both read as addresses, so how the host is written, a usual port or a ".." in the path makes no difference
+  if (!ours.some((address) => link.href.startsWith(address))) return null;
+  const path = link.pathname;
   const last = path.slice(path.lastIndexOf('/') + 1);
   return UPLOADER_FILE_ID.test(last) ? last : null;
 }
