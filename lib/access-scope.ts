@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { isBannedFrom, withoutBanned } from '@/lib/banned';
+import { withoutBanned } from '@/lib/banned';
 import { validateAdminToken } from '@/lib/auth';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { canManageThisBot } from '@/lib/bot-permissions';
@@ -74,7 +74,7 @@ export async function canManageWorld(userId: string, worldId: string): Promise<b
       tags: { hasSome: ['admin', 'editor'] },
     },
   });
-  return !!member && !(await isBannedFrom(userId, worldId));
+  return !!member;
 }
 
 /**
@@ -92,7 +92,7 @@ export async function canManageWorldMembers(userId: string, worldId: string): Pr
   const member = await prisma.worldMember.findFirst({
     where: { worldId, userId, tags: { has: 'admin' } },
   });
-  return !!member && !(await isBannedFrom(userId, worldId));
+  return !!member;
 }
 
 /**
@@ -111,7 +111,7 @@ export async function canManageRoom(userId: string, roomId: string): Promise<boo
     where: { worldId: room.worldId, userId, tags: { hasSome: ['admin', 'editor'] } },
     select: { id: true },
   });
-  return !!member && !(await isBannedFrom(userId, room.worldId));
+  return !!member;
 }
 
 /**

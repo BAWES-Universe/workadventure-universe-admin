@@ -1,8 +1,7 @@
 /**
- * A ban takes the sight of a world away with the door to it: a banned member is shown nothing of it that somebody who
- * is not a member would not be, and manages nothing in it.
+ * A ban takes the sight of a world away with the door to it: a banned member is told the name of nothing in it that
+ * somebody who is not a member would not be told.
  */
-import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
 interface Membership {
@@ -32,27 +31,4 @@ export async function withoutBanned<T extends Membership>(memberships: T[]): Pro
           (ban.worldId ? ban.worldId === membership.worldId : !ban.universeId || ban.universeId === membership.world?.universeId),
       ),
   );
-}
-
-/** Whether a ban is in force for this account in this world. It takes away what the account may manage there, too. */
-export async function isBannedFrom(userId: string, worldId: string): Promise<boolean> {
-  const bans = await currentBans([userId]);
-  if (bans.some((ban) => (ban.worldId ? ban.worldId === worldId : !ban.universeId))) return true;
-  const universes = bans.flatMap((ban) => (!ban.worldId && ban.universeId ? [ban.universeId] : []));
-  if (universes.length === 0) return false;
-  const world = await prisma.world.findUnique({ where: { id: worldId }, select: { universeId: true } });
-  return !!world && universes.includes(world.universeId);
-}
-
-/** The worlds this account is banned from, as a database filter; null when there are none. */
-export async function bannedWorlds(userId: string): Promise<Prisma.WorldWhereInput | null> {
-  const bans = await currentBans([userId]);
-  if (bans.length === 0) return null;
-  if (bans.some((ban) => !ban.worldId && !ban.universeId)) return { id: { not: '' } };
-  return {
-    OR: [
-      { id: { in: bans.flatMap((ban) => (ban.worldId ? [ban.worldId] : [])) } },
-      { universeId: { in: bans.flatMap((ban) => (!ban.worldId && ban.universeId ? [ban.universeId] : [])) } },
-    ],
-  };
 }

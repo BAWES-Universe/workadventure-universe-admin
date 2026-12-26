@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
-import { bannedWorlds } from '@/lib/banned';
 import { playerNames, worldsModeratedBy } from '@/lib/moderation';
 
 /**
@@ -13,11 +12,8 @@ export async function GET(request: NextRequest) {
     const sessionUser = await getSessionUser(request);
     if (!sessionUser) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-    // An admin banned from a world looks after nothing there for as long as the ban lasts
-    const banned = await bannedWorlds(sessionUser.id);
-    const moderated = worldsModeratedBy(sessionUser.id);
     const worlds = await prisma.world.findMany({
-      where: banned ? { AND: [moderated, { OR: [{ universe: { ownerId: sessionUser.id } }, { NOT: banned }] }] } : moderated,
+      where: worldsModeratedBy(sessionUser.id),
       select: { id: true, name: true, universe: { select: { name: true } } },
     });
     if (worlds.length === 0) return NextResponse.json({ total: 0, worlds: [], latest: null });

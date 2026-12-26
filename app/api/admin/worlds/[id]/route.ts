@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { isBannedFrom } from '@/lib/banned';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { validWamSegment } from '@/lib/map-storage';
@@ -108,7 +107,7 @@ export async function GET(
             },
           },
         });
-        manages = !!member && !(await isBannedFrom(userId, world.id));
+        manages = !!member;
       }
     } else if (isAdminToken) {
       manages = true;

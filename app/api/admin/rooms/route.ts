@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { isBannedFrom, withoutBanned } from '@/lib/banned';
+import { withoutBanned } from '@/lib/banned';
 import { reserveRoomAddress, RoomAddressError } from '@/lib/room-wam';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
@@ -366,7 +366,7 @@ export async function POST(request: NextRequest) {
         },
       });
       
-      if (!isUniverseOwner && (!isWorldAdmin || (await isBannedFrom(userId, data.worldId)))) {
+      if (!isUniverseOwner && !isWorldAdmin) {
         return NextResponse.json(
           { error: 'You can only create rooms in worlds where you are an admin or own the universe' },
           { status: 403 }
