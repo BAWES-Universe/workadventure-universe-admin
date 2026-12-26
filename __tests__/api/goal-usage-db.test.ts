@@ -245,6 +245,19 @@ run('goals and tasks on the Usage page', () => {
     }
   });
 
+  it('lists a run that counted steps on a server key even when it was not marked as Universe AI, and holds no place for a picked reminder', async () => {
+    const noor = await person('noor');
+    await openWindow(noor);
+    await prisma.bot.update({ where: { id: noor.brickId }, data: { aiProviderRef: provider } });
+    const watch = await item(noor, {});
+    const counted = await ran(watch.id, { universeAi: false });
+    await replies(noor, 1, { channel: 'task', brickRunId: counted.id });
+    await ran(watch.id, { state: 'claimed', itemReminder: true, universeAi: false, leaseUntil: new Date(Date.now() + 60_000) });
+    const now = await goalUsage(noor.id);
+    expect(now).toMatchObject({ split: { chat: 0, tasks: 1, inFlight: 0 }, stepsWithoutRun: 0 });
+    expect(now.runs).toEqual([expect.objectContaining({ id: counted.id, steps: 1, running: false })]);
+  });
+
   it('says what the list leaves out: runs past what a page shows, and steps no run can carry', async () => {
     const noor = await person('noor');
     await openWindow(noor);

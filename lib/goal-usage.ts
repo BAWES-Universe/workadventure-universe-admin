@@ -1,10 +1,9 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { countedDayRuns, countedUsage, placesHeld, dayRunFreeAt, goalsStanding, type GoalsHold } from '@/lib/brick-items';
+import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, type GoalsHold } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
-import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 
 /**
  * What a person's Usage page says about goals and tasks (universe-ux #71, step 1): how much of their share is used, what is waiting and
@@ -91,26 +90,35 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   );
   const [today, ownKeyBricks, held, extra] = await Promise.all([
     prisma.brickItemRun.count({ where: countedDayRuns(personId, now) }),
-    prisma.bot.findMany({ where: { ...liveBrick, aiProviderRef: { in: ownKeys } }, select: { id: true, name: true }, orderBy: { createdAt: 'asc' } }),
-    // What can wait at all: an item that is on, on a Brick that is on, on Universe AI, and not a reminder (fixed text, no AI)
+    prisma.bot.findMany({ where: { ...liveBrick, aiProviderRef: { in: ownKeys } }, select: { id: true, name: true, aiProviderRef: true }, orderBy: { createdAt: 'asc' } }),
+    // What can wait at all: an item that is on, on a Brick that is on, and not a reminder (fixed text, no AI). Which of them
+    // Universe AI pays for is asked below
     prisma.brickItem.findMany({
       where: {
         ownerId: personId,
         state: 'on',
         kind: { not: 'reminder' },
-        bot: { ...liveBrick, enabled: true, aiProviderRef: UNIVERSE_AI_REF },
+        bot: { ...liveBrick, enabled: true },
         OR: [{ heldSince: { not: null } }, { nextDueAt: { lte: now } }],
       },
-      select: { id: true, botId: true, kind: true, words: true, heldSince: true, nextDueAt: true, bot: { select: { name: true } } },
+      select: { id: true, botId: true, kind: true, words: true, heldSince: true, nextDueAt: true, bot: { select: { name: true, aiProviderRef: true } } },
       orderBy: { nextDueAt: 'asc' },
-      take: LISTED,
     }),
     runningExtra(personId, now),
   ]);
+  // Who pays is asked once for each provider a Brick of theirs is on
+  const payer = new Map<string, boolean>();
+  const onUniverse = async (ref: string | null) => {
+    if (!ref) return false;
+    if (!payer.has(ref)) payer.set(ref, await paidByUniverse(prisma, ref, personId));
+    return payer.get(ref) as boolean;
+  };
   const dailyFull = today >= brickLimits.runsPerDay;
   const freeDay = dailyFull ? await dayRunFreeAt(personId, now, brickLimits.runsPerDay) : null;
   const waiting: WaitingItem[] = [];
   for (const item of held) {
+    if (waiting.length === LISTED) break;
+    if (!(await onUniverse(item.bot.aiProviderRef))) continue;
     // The window or the share comes first, as it does when a run is handed out. A held item with room again is about to run: not waiting
     const reason = standing.hold ?? (dailyFull ? 'daily_runs' : null);
     if (!reason) continue;
@@ -118,6 +126,10 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     const eligible = reason === 'daily_runs' ? freeDay : freeDay && standing.resumesAt && freeDay > standing.resumesAt ? freeDay : standing.resumesAt;
     waiting.push({ itemId: item.id, brickId: item.botId, brickName: item.bot.name, kind: item.kind, words: item.words, reason, eligibleAt: eligible?.toISOString() ?? null });
   }
+
+  // A Brick whose own key is down and set to use Universe AI is counted here like any other
+  const onOwnKey: { id: string; name: string }[] = [];
+  for (const { aiProviderRef, ...brick } of ownKeyBricks) if (!(await onUniverse(aiProviderRef))) onOwnKey.push(brick);
 
   const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
   return {
@@ -131,7 +143,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     replies: { perWindow: perWindow * (extra?.multiplier ?? 1), exception: perWindow !== limits.signedIn, extra: extra !== null && (extra.noLimit || (extra.multiplier ?? 1) > 1), windowHours: limits.windowHours },
     runsToday: { used: today, max: brickLimits.runsPerDay },
     waiting,
-    ownKeyBricks,
+    ownKeyBricks: onOwnKey,
     runs: listed.runs,
     moreRuns: { runs: listed.allRuns - listed.runs.length, steps: listed.allSteps - listed.runs.reduce((sum, run) => sum + run.steps, 0) },
     stepsWithoutRun: Math.max(0, split.tasks - listed.allSteps),
@@ -151,8 +163,8 @@ async function windowRuns(db: Prisma.TransactionClient, personId: string, since:
     FROM "brick_item_runs" r
     JOIN "brick_items" i ON i."id" = r."item_id"
     JOIN "bots" b ON b."id" = i."bot_id"
-    WHERE i."owner_id" = ${personId} AND i."kind" <> 'reminder' AND r."universe_ai"
-      AND ((r."state" = 'claimed' AND r."lease_until" > ${now}) OR EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(personId, since)}))
+    WHERE i."owner_id" = ${personId} AND i."kind" <> 'reminder'
+      AND ((r."state" = 'claimed' AND r."lease_until" > ${now} AND ${holdsOnUniverse}) OR EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(personId, since)}))
     ) AS listed
     ORDER BY listed."claimed_at" DESC, listed."id" DESC
     LIMIT ${LISTED}`);
