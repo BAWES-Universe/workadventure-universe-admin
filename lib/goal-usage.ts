@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { countedDayRuns, countedUsage, dayRunFreeAt, goalsStanding, type GoalsHold } from '@/lib/brick-items';
+import { countedDayRuns, countedUsage, placesHeld, dayRunFreeAt, goalsStanding, type GoalsHold } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
@@ -101,9 +101,10 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   if (standing.noLimit && !since) {
     // No window is running: the figures are counted over the same stretch as the runs, so they add up
     since = new Date(now.getTime() - limits.windowHours * 60 * 60 * 1000);
-    const [counted] = await prisma.$queryRaw<{ counted: bigint; tasks: bigint }[]>(Prisma.sql`
-      SELECT count(*) AS counted, count(*) FILTER (WHERE a."channel" = 'task') AS tasks FROM "bots_ai_usage" a WHERE ${countedUsage(personId, since)}`);
-    split = { ...split, chat: Number(counted.counted) - Number(counted.tasks), tasks: Number(counted.tasks) };
+    const [counted] = await prisma.$queryRaw<{ counted: bigint; tasks: bigint; in_flight: bigint }[]>(Prisma.sql`
+      SELECT count(*) AS counted, count(*) FILTER (WHERE a."channel" = 'task') AS tasks, ${placesHeld(personId, since, now)} AS in_flight
+      FROM "bots_ai_usage" a WHERE ${countedUsage(personId, since)}`);
+    split = { chat: Number(counted.counted) - Number(counted.tasks), tasks: Number(counted.tasks), inFlight: Number(counted.in_flight) };
   }
   return {
     state: standing.noLimit ? 'no_limit' : standing.hold ?? 'ok',

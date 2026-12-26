@@ -717,6 +717,15 @@ export interface RoomSettings {
 /** Why a goal or check of a person can't use Universe AI now: the whole window is used up, or goals and tasks have used their share of it. */
 export type GoalsHold = 'window_full' | 'share_full';
 
+/** The runs that still hold a place: claimed, their time not over, and no call of their own counted yet since `since`. */
+export const placesHeld = (ownerId: string, since: Date, now: Date) => Prisma.sql`
+      (SELECT count(*) FROM "brick_item_runs" r
+        JOIN "brick_items" i ON i."id" = r."item_id"
+        JOIN "bots" b ON b."id" = i."bot_id"
+        WHERE r."state" = 'claimed' AND r."lease_until" > ${now}
+          AND i."owner_id" = ${ownerId} AND i."kind" <> 'reminder' AND b."ai_provider_ref" = ${UNIVERSE_AI_REF}
+          AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(ownerId, since)}))`;
+
 /** Where a person's goals and tasks stand in the running window: the one calculation that both holds a run and says why on the Usage page. */
 export interface GoalsStanding {
   /** A super admin gave extra usage with no personal limit: nothing is held, and no total or share applies. */
@@ -765,12 +774,7 @@ export async function goalsStanding(ownerId: string, now: Date = new Date(), db:
     SELECT
       (SELECT count(*) FROM "bots_ai_usage" a WHERE ${countedUsage(ownerId, window.startedAt)}) AS counted,
       (SELECT count(*) FROM "bots_ai_usage" a WHERE ${countedUsage(ownerId, window.startedAt)} AND a."channel" = 'task') AS counted_tasks,
-      (SELECT count(*) FROM "brick_item_runs" r
-        JOIN "brick_items" i ON i."id" = r."item_id"
-        JOIN "bots" b ON b."id" = i."bot_id"
-        WHERE r."state" = 'claimed' AND r."lease_until" > ${now}
-          AND i."owner_id" = ${ownerId} AND i."kind" <> 'reminder' AND b."ai_provider_ref" = ${UNIVERSE_AI_REF}
-          AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)})) AS in_flight`);
+      ${placesHeld(ownerId, window.startedAt, now)} AS in_flight`);
   const counted = Number(rows[0]?.counted ?? 0);
   const tasks = Number(rows[0]?.counted_tasks ?? 0);
   const inFlight = Number(rows[0]?.in_flight ?? 0);

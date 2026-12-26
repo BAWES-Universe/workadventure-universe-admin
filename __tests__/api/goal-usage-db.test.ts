@@ -162,6 +162,14 @@ run('goals and tasks on the Usage page', () => {
     expect(now.runs).toEqual([]);
   });
 
+  it('shows the place a going run holds with no limit, before any window has started', async () => {
+    const lina = await person('lina');
+    await recordGrant({ personId: lina.id, settlement: 'gift', startsAt: new Date(Date.now() - 1000), endsAt: new Date(Date.now() + 3_600_000), givenById: lina.id, grantKey: `goalusage-none-${randomUUID()}`, noLimit: true });
+    const going = await item(lina);
+    await ran(going.id, { state: 'claimed', leaseUntil: new Date(Date.now() + 60_000) });
+    expect((await goalUsage(lina.id)).split).toEqual({ chat: 0, tasks: 0, inFlight: 1 });
+  });
+
   it('gives the later time when the share and the day’s runs are both used up', async () => {
     const huda = await person('huda');
     await openWindow(huda);
