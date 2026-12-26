@@ -55,12 +55,10 @@ async function homeCardOf(roomId: string): Promise<HomeCard | null> {
 }
 
 /**
- * Whether their home there has ended: they can no longer manage bots in the room, and not only because of a ban, which
- * can run out. While one lasts the home is kept (see keptOut); what is otherwise lost is looked at again after it.
+ * A home ends when its placer's roles no longer let them manage bots in the room. A ban is left out of that question,
+ * asked once so that one starting or ending meanwhile changes nothing: while it lasts the home is kept (see keptOut).
  */
-async function lostAccess(userId: string, roomId: string): Promise<boolean> {
-  return !(await canManageBots(userId, roomId)) && !(await isBannedFromRoom(userId, roomId));
-}
+const ENDS_HOMES = { bansAside: true };
 
 /** Whether the room is closed to whoever placed a Brick there, by its roles or by a ban: the home stays, empty. */
 async function keptOut(userId: string, roomId: string): Promise<boolean> {
@@ -107,7 +105,7 @@ export async function homeOfBrick(brickId: string, ownerId: string): Promise<Hom
   if (!brick || !ownsBrick(brick, ownerId)) return null;
   const home = await prisma.brickHome.findUnique({ where: { botId: brickId } });
   if (!home) return null;
-  if (await lostAccess(home.placedById, home.roomId)) {
+  if (!(await canManageBots(home.placedById, home.roomId, ENDS_HOMES))) {
     // Only the row that failed the check: a home placed again since, in any room, has a newer `updatedAt` and stays
     await prisma.brickHome.deleteMany({ where: { botId: brickId, roomId: home.roomId, placedById: home.placedById, updatedAt: home.updatedAt } });
     return null;
@@ -197,7 +195,11 @@ export async function bricksOfRoom(roomUrl: string, viewerId: string): Promise<R
     select: { botId: true, placedById: true, behaviorType: true, behaviorConfig: true, createdAt: true, bot: { select: { name: true, characterTextureId: true, ownerId: true, owner: { select: { name: true } } } } },
     orderBy: { createdAt: 'asc' },
   });
-  const rows: RoomBrickRow[] = homes.map((home) => ({
+  const barred = new Set<string>();
+  for (const placedById of new Set(homes.map((home) => home.placedById))) {
+    if (await isBannedFromRoom(placedById, place.roomId)) barred.add(placedById);
+  }
+  const rows: RoomBrickRow[] = homes.filter((home) => !barred.has(home.placedById)).map((home) => ({
     id: home.botId,
     name: home.bot.name,
     characterTextureId: home.bot.characterTextureId,
@@ -236,8 +238,8 @@ export async function dropHomesWithoutAccess(roomId?: string, pageSize = 200): P
     });
     for (const home of homes) {
       const key = `${home.placedById}:${home.roomId}`;
-      if (!memo.has(key)) memo.set(key, await lostAccess(home.placedById, home.roomId));
-      if (memo.get(key)) gone.push({ botId: home.botId, roomId: home.roomId, placedById: home.placedById, updatedAt: home.updatedAt });
+      if (!memo.has(key)) memo.set(key, await canManageBots(home.placedById, home.roomId, ENDS_HOMES));
+      if (!memo.get(key)) gone.push({ botId: home.botId, roomId: home.roomId, placedById: home.placedById, updatedAt: home.updatedAt });
     }
     if (homes.length < pageSize) break;
     after = homes[homes.length - 1].botId;
@@ -250,7 +252,7 @@ export async function dropHomesWithoutAccess(roomId?: string, pageSize = 200): P
   const confirmed: typeof gone = [];
   for (const row of gone) {
     const key = `${row.placedById}:${row.roomId}`;
-    if (!still.has(key)) still.set(key, await lostAccess(row.placedById, row.roomId));
+    if (!still.has(key)) still.set(key, !(await canManageBots(row.placedById, row.roomId, ENDS_HOMES)));
     if (still.get(key)) confirmed.push(row);
   }
   let dropped = 0;

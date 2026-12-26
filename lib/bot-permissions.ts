@@ -14,9 +14,10 @@ import { isBannedFromRoom } from '@/lib/banned';
  * 2. User's permissions in the room's world include Manage bots: Everyone's, Member's, and every role of theirs that
  *    works in that world (the same number the game gets, see permissionsForWorld). A person with no universe
  *    membership is read from their world tags, so an admin or editor there keeps what the tags gave them.
- * Nobody but the owner manages anything in a world they are banned from.
+ * Nobody but the owner manages anything in a world they are banned from. `bansAside` asks what their roles alone say,
+ * for what a ban, which can run out, must not undo (a Brick's home).
  */
-export async function canManageBots(userId: string, roomId: string): Promise<boolean> {
+export async function canManageBots(userId: string, roomId: string, options: { bansAside?: boolean } = {}): Promise<boolean> {
   const room = await prisma.room.findUnique({
     where: { id: roomId },
     select: { world: { select: { id: true, universeId: true, universe: { select: { ownerId: true } } } } },
@@ -35,7 +36,7 @@ export async function canManageBots(userId: string, roomId: string): Promise<boo
     universeId: room.world.universeId,
     worldTags: member?.tags ?? [],
   });
-  return has(permissions, 'MANAGE_BOTS') && !(await isBannedFromRoom(userId, roomId));
+  return has(permissions, 'MANAGE_BOTS') && (!!options.bansAside || !(await isBannedFromRoom(userId, roomId)));
 }
 
 

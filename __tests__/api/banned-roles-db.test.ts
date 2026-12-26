@@ -22,7 +22,7 @@ import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
 import { POST as gameBan } from '@/app/api/ban/route';
 import { POST as safety } from '@/app/api/admin/worlds/[id]/safety/route';
 import { lendAccess, lendAccessMany } from '@/lib/ai-key-lend';
-import { dropHomesWithoutAccess, homedBricksForRoom } from '@/lib/brick-home';
+import { bricksOfRoom, dropHomesWithoutAccess, homedBricksForRoom } from '@/lib/brick-home';
 import { ADMIN_KEY, ensureBuiltInRoles } from '@/lib/roles';
 import { joinUniverse } from '@/lib/universe-members';
 
@@ -120,11 +120,13 @@ run('a banned admin on PostgreSQL', () => {
   it('keeps a Brick’s home through a ban, and the Brick out of the room meanwhile', async () => {
     const bot = await prisma.bot.create({ data: { name: 'Homed', ownerId: users.admin, behaviorConfig: {} } });
     await prisma.brickHome.create({ data: { botId: bot.id, roomId, placedById: users.admin, behaviorType: 'idle', behaviorConfig: {} } });
-    const there = async () => (await homedBricksForRoom(`http://play.test/@/ban-u-${tag}/a/room`)).length;
-    expect(await there()).toBe(1);
+    const url = `http://play.test/@/ban-u-${tag}/a/room`;
+    const there = async () => (await homedBricksForRoom(url)).length;
+    const listed = async () => (await bricksOfRoom(url, users.owner))!.here.length;
+    expect([await there(), await listed()]).toEqual([1, 1]);
 
     const ban = await prisma.ban.create({ data: { userId: users.admin, worldId: worlds.a, expiresAt: new Date(Date.now() + 3_600_000) } });
-    expect([await there(), await dropHomesWithoutAccess(roomId), await prisma.brickHome.count({ where: { botId: bot.id } })]).toEqual([0, 0, 1]);
+    expect([await there(), await listed(), await dropHomesWithoutAccess(roomId), await prisma.brickHome.count({ where: { botId: bot.id } })]).toEqual([0, 0, 0, 1]);
 
     await prisma.ban.delete({ where: { id: ban.id } });
     expect(await there()).toBe(1);
