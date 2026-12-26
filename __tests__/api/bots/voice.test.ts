@@ -309,7 +309,7 @@ describe('turning voice on and off', () => {
     universe.allowVoiceBots = false;
     const refused = await call(putVoice, 'PUT', { enabled: true });
     expect(refused.status).toBe(409);
-    expect((await refused.json()).error).toBe('This universe doesn\'t allow voice bots');
+    expect((await refused.json()).error).toBe('This universe doesn\'t allow voice Bricks');
     bot.voiceEnabled = true;
     expect((await call(putVoice, 'PUT', { enabled: false })).status).toBe(200);
     expect(bot.voiceEnabled).toBe(false);
@@ -404,9 +404,9 @@ describe('a bot that speaks on a key its maker lent', () => {
   it.each([
     ['isn\'t lent to this universe', () => { lends = []; }],
     ['was lent to another universe', () => { lends = [{ providerId: 'mouth', universeId: 'uni-2', models: null }]; }],
-    ['belongs to someone who didn\'t make the bot', () => { providers = [provider(), key({ ownerId: 'u-other' })]; }],
-    ['belongs to a bot with no maker', () => { bot.createdById = null; }],
-    ['is lent by a maker who can no longer manage bots there', () => { (lendAccess as jest.Mock).mockResolvedValue(null); }],
+    ['belongs to someone who didn\'t make the Brick', () => { providers = [provider(), key({ ownerId: 'u-other' })]; }],
+    ['belongs to a Brick with no maker', () => { bot.createdById = null; }],
+    ['is lent by a maker who can no longer manage Bricks there', () => { (lendAccess as jest.Mock).mockResolvedValue(null); }],
     ['is lent without the model the profile names', () => { lends = [lend(['speech:other'])]; }],
   ])('refuses to publish with a key that %s', async (_name, arrange) => {
     lentVoice();

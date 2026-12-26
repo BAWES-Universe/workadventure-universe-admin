@@ -105,7 +105,7 @@ export default function BotsPage() {
           replacePage('/admin');
           return;
         }
-        throw new Error('Failed to fetch bots');
+        throw new Error('Failed to fetch Bricks');
       }
 
       const data = await response.json();
@@ -135,14 +135,14 @@ export default function BotsPage() {
     <div className="grid min-w-0 gap-6">
       <PageHeader
         kind="bot"
-        title="Bots"
-        context={<span>Every bot, in every room. Open one to manage it.</span>}
+        title="Bricks"
+        context={<span>Every Brick, in every room. Open one to manage it.</span>}
         actions={
           <>
             <Button variant="outline" asChild>
               <Link href="/admin/bots/database">
                 <Database aria-hidden="true" />
-                Bot database
+                Brick database
               </Link>
             </Button>
             <Button variant="outline" asChild>
@@ -155,7 +155,7 @@ export default function BotsPage() {
         }
       />
 
-      <FilterRow label="Filter bots" className="lg:grid-cols-3">
+      <FilterRow label="Filter Bricks" className="lg:grid-cols-3">
         <FilterField id="search" label="Search">
           <Input
             id="search"
@@ -172,10 +172,10 @@ export default function BotsPage() {
             onValueChange={(value) => setFilters({ ...filters, enabled: value === 'all' ? '' : value, page: 1 })}
           >
             <SelectTrigger id="enabled" className="h-11">
-              <SelectValue placeholder="All bots" />
+              <SelectValue placeholder="All Bricks" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All bots</SelectItem>
+              <SelectItem value="all">All Bricks</SelectItem>
               <SelectItem value="true">Enabled only</SelectItem>
               <SelectItem value="false">Disabled only</SelectItem>
             </SelectContent>
@@ -183,18 +183,18 @@ export default function BotsPage() {
         </FilterField>
       </FilterRow>
 
-      {error && <LoadError label="bots" retry={fetchBots} />}
+      {error && <LoadError label="Bricks" retry={fetchBots} />}
 
       {loading && bots.length === 0 ? (
-        <LoadingRows label="bots" rows={4} />
+        <LoadingRows label="Bricks" rows={4} />
       ) : bots.length === 0 ? (
         !error &&
         (filtered ? (
           <p className="text-sm text-muted-foreground" role="status">
-            No bots match these filters.
+            No Bricks match these filters.
           </p>
         ) : (
-          <EmptyCard kind="bot" title="No bots yet." text="Bots appear here once someone adds one to a room." />
+          <EmptyCard kind="bot" title="No Bricks yet." text="Bricks appear here once someone adds one to a room." />
         ))
       ) : (
         <div className="grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -233,7 +233,7 @@ export default function BotsPage() {
         </div>
       )}
 
-      <ListPager pagination={pagination} noun={['bot', 'bots']} loading={loading} onChange={handlePageChange} />
+      <ListPager pagination={pagination} noun={['Brick', 'Bricks']} loading={loading} onChange={handlePageChange} />
     </div>
   );
 }

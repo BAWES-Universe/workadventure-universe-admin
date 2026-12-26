@@ -141,6 +141,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
     isPublic: true,
   });
   const [useCustomMap, setUseCustomMap] = useState(false);
+  const [typedMapUrl, setTypedMapUrl] = useState(false);
   const [selectedTemplateSlug, setSelectedTemplateSlug] = useState<string | null>(null);
   const [selectedMapId, setSelectedMapId] = useState<string | null>(null);
   const [selectedMapUrl, setSelectedMapUrl] = useState<string | null>(null);
@@ -188,6 +189,13 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
   }
 
   async function fetchRoom() {
+    // Cancel and Save both reload the room. A selection belongs only to the edit that made it.
+    setTypedMapUrl(false);
+    setSelectedMapId(null);
+    setSelectedMapUrl(null);
+    setSelectedMapPreviewImageUrl(null);
+    setSelectedTemplateName(null);
+    setSelectedMapName(null);
     try {
       setLoading(true);
       const { authenticatedFetch } = await import('@/lib/client-auth');
@@ -216,7 +224,6 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       setUseCustomMap(!data.templateMapId);
       // Preserve original templateMapId for restoration when switching back from custom map
       setOriginalTemplateMapId(data.templateMapId || null);
-      // Don't set selectedMapId on initial load - we'll use room.templateMapId to check if template exists
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load room');
     } finally {
@@ -313,24 +320,29 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       
-      // Build request body based on mode
-      const requestBody: any = {
-        slug: formData.slug,
-        name: formData.name,
-        description: formData.description || null,
-        isPublic: formData.isPublic,
-      };
-      
+      if (!room) return;
+      // A form left open while someone else switches maps must not put its old selection back.
+      const requestBody: Partial<Room> = {};
+      if (formData.slug !== room.slug) requestBody.slug = formData.slug;
+      if (formData.name !== room.name) requestBody.name = formData.name;
+      if ((formData.description || null) !== (room.description || null)) requestBody.description = formData.description || null;
+      if (formData.isPublic !== room.isPublic) requestBody.isPublic = formData.isPublic;
       if (useCustomMap) {
-        requestBody.mapUrl = formData.mapUrl.trim();
-        requestBody.templateMapId = null; // Clear template reference
-      } else {
+        const mapUrl = formData.mapUrl.trim();
+        // Typing the address again, even the same one, also asks Orbit to check the saved file.
+        if (mapUrl !== room.mapUrl || room.templateMapId || typedMapUrl) {
+          requestBody.mapUrl = mapUrl;
+          requestBody.templateMapId = null;
+        }
+      } else if (formData.templateMapId !== room.templateMapId || selectedMapId === formData.templateMapId) {
+        // A map chosen again is sent even when nothing looks different: Orbit then checks the saved file.
         requestBody.templateMapId = formData.templateMapId;
-        // Explicitly don't send mapUrl - API will set it from template
-        // This ensures the old mapUrl value doesn't interfere
-        requestBody.mapUrl = undefined;
       }
-      
+      if (Object.keys(requestBody).length === 0) {
+        setIsEditing(false);
+        return;
+      }
+
       const response = await authenticatedFetch(`/api/admin/rooms/${id}`, {
         method: 'PATCH',
         headers: {
@@ -938,7 +950,10 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
                       type="url"
                       required
                       value={formData.mapUrl}
-                      onChange={(e) => setFormData({ ...formData, mapUrl: e.target.value })}
+                      onChange={(e) => {
+                        setTypedMapUrl(true);
+                        setFormData({ ...formData, mapUrl: e.target.value });
+                      }}
                     />
                     {room?.templateMapId && (
                       <p className="text-xs text-muted-foreground mt-1">

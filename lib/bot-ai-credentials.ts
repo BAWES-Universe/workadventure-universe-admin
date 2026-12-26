@@ -5,7 +5,7 @@ import { checkKeyForBot, checkKeyForOthers, type KeyForBot } from '@/lib/ai-key-
 import { whereIsBrick } from '@/lib/brick-visit';
 import { isTakenOff, standingMeeting } from '@/lib/brick-met';
 import { addNotice } from '@/lib/notices';
-import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
+import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider, OWN_KEY_PREFIX } from '@/lib/universe-ai';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { RESTING_LINE, recheckIfDue } from '@/lib/ai-key-health';
 import { autoVision, keyVisionModels, readVisionPick, usableVisionKey, type VisionPick } from '@/lib/bot-vision';
@@ -91,9 +91,6 @@ const MOVED_BECAUSE: Record<Exclude<KeyForBot, { ok: true }>['reason'] | 'gone',
   gone: 'The key it ran on was removed.',
 };
 
-/** Every personal key's id starts with this (app/api/me/ai-keys/route.ts); a server provider's never does. */
-const OWN_KEY_PREFIX = 'key-';
-
 type BotForCredentials = NonNullable<Awaited<ReturnType<typeof loadBot>>>;
 
 const loadBot = (botId: string) =>
@@ -118,10 +115,10 @@ const loadBot = (botId: string) =>
 
 export async function credentialsForBot(botId: string, options: { asker?: string | null; roomUrl?: string | null } = {}): Promise<BotAiCredentials> {
   const bot = await loadBot(botId);
-  if (!bot) return { status: 404, error: 'Bot not found' };
+  if (!bot) return { status: 404, error: 'Brick not found' };
   // A Brick its owner deleted runs on nothing while it waits for Undo (game #1996): no key is served for it, Universe
   // AI's included, so a reply that was about to start for it cannot
-  if (bot.deletedAt !== null) return { status: 404, error: 'Bot not found' };
+  if (bot.deletedAt !== null) return { status: 404, error: 'Brick not found' };
   // A Brick asked for by someone other than its owner (game #2005): only while it walks beside its owner in a place
   // that takes visiting Bricks, and then on what it runs on there. `asker` is who is about to be answered, by their
   // WorkAdventure id, email or Orbit id; the bot server names the owner for the Brick's own small calls. While a visit is live a call
@@ -145,7 +142,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       // no room) and not visiting is the Brick's own business, as it always was. A call that names a room is not that: the Brick is not visiting that room, so it is
       // answered for nobody, and the owner's key is never served to a call from a room the Brick is not in. The room is judged by the one lookup above, never looked up
       // again (a visit that ran out between two lookups would read as "nowhere" and serve the key).
-      else if (options.asker || options.roomUrl) return { status: 404, error: 'Bot not found' };
+      else if (options.asker || options.roomUrl) return { status: 404, error: 'Brick not found' };
     }
   }
   const main = await mainCredentials(bot, others);
@@ -229,7 +226,7 @@ async function lentModelsHere(providerId: string, universeId: string): Promise<s
 
 async function mainCredentials(bot: BotForCredentials, others: Others | null = null): Promise<BotAiCredentials> {
   const ref = bot.aiProviderRef;
-  if (!ref) return { status: 404, error: 'This bot has no AI provider' };
+  if (!ref) return { status: 404, error: 'This Brick has no AI provider' };
 
   if (ref === UNIVERSE_AI_REF) return universeAi();
 

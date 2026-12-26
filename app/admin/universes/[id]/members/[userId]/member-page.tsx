@@ -534,7 +534,7 @@ export function MemberPage() {
           <li><strong className="text-foreground">The whole universe moves:</strong> all of {universe.name}, with {whatMoves(universe.worlds.map((world) => world.name))}. A world or room can’t be passed on its own.</li>
           <li><strong className="text-foreground">{name}</strong> gets every permission in {universe.name}, and Admin in every world so the game gives the same.</li>
           <li><strong className="text-foreground">{ownership.onBehalfOf ? `${ownership.onBehalfOf} stays` : 'You stay'} as Admin</strong> in every world. {name} will rank above {ownership.onBehalfOf ? 'them' : 'you'} and can change that.</li>
-          <li><strong className="text-foreground">Bots and AI keys stay with their people</strong> and keep running while {ownership.onBehalfOf ? 'the old owner is' : 'you’re'} Admin. Artifacts stay with the people who asked for them.</li>
+          <li><strong className="text-foreground">Bricks and AI keys stay with their people</strong> and keep running while {ownership.onBehalfOf ? 'the old owner is' : 'you’re'} Admin. Artifacts stay with the people who asked for them.</li>
           <li><strong className="text-foreground">{name} has to accept.</strong> Until then nothing changes, and the offer can be taken back.</li>
         </ul>
         <label className="grid gap-2 text-sm">

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import type { BotsTestResult } from '@prisma/client';
 import { useRouter } from 'next/navigation';
 import AuthLink from '@/app/admin/auth-link';
 import {
@@ -21,7 +22,7 @@ interface TestResult {
   testId: string;
   botId: string | null;
   testSuite: string | null;
-  results: any;
+  results: BotsTestResult['results'];
   passed: boolean;
   createdAt: Date;
 }
@@ -131,14 +132,14 @@ export default function TestResultsBrowsePage() {
       <PageHeader
         kind="bot"
         title="Test results"
-        context={<span>Automated checks run against bots, newest first.</span>}
+        context={<span>Automated checks run against Bricks, newest first.</span>}
       />
 
       <FilterRow label="Filter test results" className="lg:grid-cols-5">
         <ApplyFilter
           id="botId"
-          label="Bot ID"
-          placeholder="Bot ID"
+          label="Brick ID"
+          placeholder="Brick ID"
           value={botIdInput}
           onChange={setBotIdInput}
           onApply={() => setFilters({ ...filters, botId: botIdInput, page: 1 })}
@@ -189,7 +190,7 @@ export default function TestResultsBrowsePage() {
             No test results match these filters.
           </p>
         ) : (
-          <EmptyCard kind="bot" title="No test results yet." text="Results appear here once bot tests have run." />
+          <EmptyCard kind="bot" title="No test results yet." text="Results appear here once Brick tests have run." />
         ))
       ) : (
             <>
@@ -200,7 +201,7 @@ export default function TestResultsBrowsePage() {
                   <TableHeader>
                     <TableRow>
                       <TableHead>Test ID</TableHead>
-                      <TableHead>Bot ID</TableHead>
+                      <TableHead>Brick ID</TableHead>
                       <TableHead>Test Suite</TableHead>
                       <TableHead>Status</TableHead>
                       <TableHead>Created</TableHead>
@@ -266,7 +267,7 @@ export default function TestResultsBrowsePage() {
                         </div>
                         {result.botId && (
                           <div>
-                            <div className="text-sm font-medium text-muted-foreground mb-1">Bot ID</div>
+                            <div className="text-sm font-medium text-muted-foreground mb-1">Brick ID</div>
                             <AuthLink
                               href={`/admin/bots/${result.botId}`}
                               className="text-primary hover:underline font-mono text-sm font-semibold"

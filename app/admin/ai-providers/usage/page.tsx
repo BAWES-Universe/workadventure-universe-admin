@@ -159,7 +159,7 @@ export default function AiUsagePage() {
       <PageHeader
         kind="provider"
         title="AI usage"
-        context={<span className="text-sm text-muted-foreground">Calls, tokens and cost across AI providers and bots.</span>}
+        context={<span className="text-sm text-muted-foreground">Calls, tokens and cost across AI providers and Bricks.</span>}
         stats={
           stats && (
             <Figures>
@@ -226,13 +226,13 @@ export default function AiUsagePage() {
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="botId">Bot ID</Label>
+              <Label htmlFor="botId">Brick ID</Label>
               <Input
                 id="botId"
                 className="h-11 font-mono"
                 value={filters.botId}
                 onChange={(e) => setFilters({ ...filters, botId: e.target.value })}
-                placeholder="Filter by bot"
+                placeholder="Filter by Brick"
               />
             </div>
           </div>
@@ -276,9 +276,9 @@ export default function AiUsagePage() {
             </section>
 
             <section aria-labelledby="usage-bots" className="min-w-0">
-              <SectionHeader id="usage-bots" title="By bot" count={bots.length} />
+              <SectionHeader id="usage-bots" title="By Brick" count={bots.length} />
               {bots.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No bot usage in this range.</p>
+                <p className="text-sm text-muted-foreground">No Brick usage in this range.</p>
               ) : (
                 <div className="grid min-w-0 gap-0.5">
                   {bots.map(([botId, bot]) => (
