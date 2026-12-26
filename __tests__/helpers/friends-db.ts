@@ -13,7 +13,7 @@ export type FakeFriendship = {
   acceptedAt: Date | null;
 };
 
-type BlockRow = { blockerId: string; blockedId: string; kind: string; createdAt: Date };
+type BlockRow = { blockerId: string; blockedId: string; kind: string; createdAt: Date; device?: string | null; choiceSeq?: number | null; writtenAt?: Date };
 type HeldRow = { fromId: string; toId: string; createdAt: Date };
 
 export const db = {
@@ -189,7 +189,7 @@ export const fakePrisma = {
     upsert: jest.fn(async ({ where, create, update }: { where: { blockerId_blockedId_kind: Where }; create: Omit<BlockRow, 'createdAt'>; update?: Partial<BlockRow> }) => {
       const found = db.playerBlocks.find((b) => matches(b, where.blockerId_blockedId_kind));
       if (found) return Object.assign(found, update);
-      const row = { createdAt: new Date(), ...create };
+      const row = { createdAt: new Date(), device: null, choiceSeq: null, writtenAt: new Date(), ...create };
       db.playerBlocks.push(row);
       return row;
     }),

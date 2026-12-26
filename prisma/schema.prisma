@@ -889,6 +889,11 @@ model PlayerBlock {
   blockedId String   @map("blocked_id")
   kind      String   @default("requests")
   createdAt DateTime @default(now()) @map("created_at")
+  /// The browser the choice was made in and its count of choices there
+  device    String?
+  choiceSeq Float?   @map("choice_seq")
+  /// When Orbit stored the latest choice: an unblock lifts only a Block stored before the list its maker had was read
+  writtenAt DateTime @default(now()) @map("written_at")
 
   blocker User @relation("PlayerBlocker", fields: [blockerId], references: [id], onDelete: Cascade)
   blocked User @relation("PlayerBlocked", fields: [blockedId], references: [id], onDelete: Cascade)

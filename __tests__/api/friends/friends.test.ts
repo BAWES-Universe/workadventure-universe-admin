@@ -30,8 +30,12 @@ function send(handler: (r: NextRequest) => Promise<Response>, path: string, meth
   }));
 }
 
+/** As the game sends an everyday choice: from one browser, each counted higher than the last. */
+let counted = 0;
+const inBrowser = () => ({ device: 'tab', seq: ++counted });
+
 async function action(from: string, to: string, kind: string) {
-  const res = await send(act, '/action', 'POST', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}`, action: kind });
+  const res = await send(act, '/action', 'POST', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}`, action: kind, ...(kind.endsWith('_requests') ? inBrowser() : {}) });
   return { status: res.status, body: await res.json() };
 }
 
@@ -275,7 +279,7 @@ describe('/api/friends', () => {
       const omar = db.users.find((user) => user.uuid === 'uuid-b')!;
       omar.matrixChatId = '@omar:chat';
       const byChat = (kind: string) =>
-        send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@omar:chat', action: kind }).then((res) => res.status);
+        send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@omar:chat', action: kind, ...inBrowser() }).then((res) => res.status);
       expect(await byChat('block_requests')).toBe(200);
       expect((await friendsOf('a')).requestBlocked).toEqual(['uuid-b']);
       expect(await byChat('unblock_requests')).toBe(200);
@@ -286,8 +290,22 @@ describe('/api/friends', () => {
 
     describe('choices that arrive out of order', () => {
       const HOUR = 60 * 60 * 1000;
-      const choose = (targetUuid: string, kind: string, chosenAt?: number) =>
-        send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid, action: kind, chosenAt }).then(async (res) => ({ status: res.status, body: await res.json() }));
+      /** A list read after everything stored so far: what somebody looking at it now has seen. */
+      const readList = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        return (await friendsOf('a')).readAt as number;
+      };
+      const post = (body: Record<string, unknown>) =>
+        send(act, '/action', 'POST', { userUuid: 'uuid-a', ...body }).then(async (res) => ({ status: res.status, body: await res.json() }));
+      /** From one browser, which counts a choice by when it was made; one of unknown time says nothing about its place. */
+      const choose = async (targetUuid: string, kind: string, chosenAt?: number) =>
+        post({
+          targetUuid,
+          action: kind,
+          chosenAt,
+          ...(chosenAt === 0 ? {} : { device: 'tab', seq: chosenAt ?? Date.now() }),
+          ...(kind === 'unblock_requests' ? { seen: await readList() } : {}),
+        });
       const blocked = async () => (await friendsOf('a')).requestBlocked;
       const refused = { status: 409, body: { error: 'superseded' } };
       let now: number;
@@ -336,8 +354,59 @@ describe('/api/friends', () => {
       });
 
       it('takes a time ahead of its clock as now', async () => {
-        await choose('uuid-b', 'block_requests', now + 24 * HOUR);
-        expect((await choose('uuid-b', 'unblock_requests', Date.now() + 1000)).status).toBe(200);
+        await post({ targetUuid: 'uuid-b', action: 'block_requests', chosenAt: now + 24 * HOUR });
+        expect(db.playerBlocks[0].createdAt.getTime()).toBeLessThanOrEqual(Date.now());
+      });
+
+      const block = (extra: Record<string, unknown> = {}) => post({ targetUuid: 'uuid-b', action: 'block_requests', chosenAt: now - HOUR, ...extra });
+      const unblock = (extra: Record<string, unknown> = {}) => post({ targetUuid: '@omar:chat', action: 'unblock_requests', ...extra });
+
+      it('keeps a Block against an unblock that says nothing of what its maker had seen', async () => {
+        await block({ device: 'phone', seq: 1 });
+        // An older app, and a browser that had read no list: neither is told apart from a late one
+        expect(await unblock()).toEqual(refused);
+        expect(await unblock({ chosenAt: now })).toEqual(refused);
+        expect(await unblock({ chosenAt: now, device: 'tab', seq: 9 })).toEqual(refused);
+        expect(await blocked()).toEqual(['uuid-b']);
+      });
+
+      it('keeps a Block stored after the list its maker had was read, whatever the two times say', async () => {
+        const seen = await readList();
+        // Made on the phone before the unblock below by every clock, and stored after its maker last looked
+        await block({ device: 'phone', seq: 1 });
+        expect(await unblock({ chosenAt: now, device: 'tab', seq: 2, seen })).toEqual(refused);
+        expect(await blocked()).toEqual(['uuid-b']);
+        // Looked again, and chosen again
+        expect((await unblock({ chosenAt: now, device: 'tab', seq: 3, seen: await readList() })).status).toBe(200);
+        expect(await blocked()).toEqual([]);
+      });
+
+      it('leaves a tie with the Block', async () => {
+        await block({ device: 'phone', seq: 1 });
+        const stored = db.playerBlocks[0].writtenAt!.getTime();
+        expect(await unblock({ chosenAt: now, seen: stored })).toEqual(refused);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        expect((await unblock({ chosenAt: now, seen: stored + 1 })).status).toBe(200);
+      });
+
+      it('goes by one browser’s own count, also when the road makes the earlier choice look later', async () => {
+        await post({ targetUuid: 'uuid-b', action: 'block_requests', chosenAt: now, device: 'tab', seq: 1 });
+        expect((await unblock({ chosenAt: now - 500, device: 'tab', seq: 2 })).status).toBe(200);
+        expect(await blocked()).toEqual([]);
+        // Sent again, it is answered the same way
+        expect((await unblock({ chosenAt: now - 500, device: 'tab', seq: 2 })).status).toBe(200);
+        // And once it was blocked again, the old one lifts nothing: from this browser or from another one
+        await post({ targetUuid: 'uuid-b', action: 'block_requests', chosenAt: now - HOUR, device: 'tab', seq: 3 });
+        expect(await unblock({ chosenAt: now, device: 'tab', seq: 2, seen: await readList() })).toEqual(refused);
+        expect(await blocked()).toEqual(['uuid-b']);
+      });
+
+      it('takes a Block chosen since the list an unblock was made from', async () => {
+        const seen = now - 2 * HOUR;
+        expect((await unblock({ chosenAt: now, device: 'phone', seq: 1, seen })).status).toBe(200);
+        // Not known to be older than the unblock, so it holds
+        expect((await block({ device: 'tab', seq: 1 })).status).toBe(200);
+        expect(await blocked()).toEqual(['uuid-b']);
       });
 
       it('drops a note of a lift once no device sends a choice that old', async () => {
@@ -359,7 +428,7 @@ describe('/api/friends', () => {
     it('stops everyone holding a chat address that two accounts hold', async () => {
       db.users.find((user) => user.uuid === 'uuid-b')!.matrixChatId = '@twice:chat';
       addUser('t', 'Twin', { matrixChatId: '@twice:chat' });
-      const byChat = (kind: string) => send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@twice:chat', action: kind });
+      const byChat = (kind: string) => send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@twice:chat', action: kind, ...inBrowser() });
       expect((await byChat('block_requests')).status).toBe(200);
       expect((await friendsOf('a')).requestBlocked).toEqual(expect.arrayContaining(['uuid-b', 'uuid-t']));
       expect((await byChat('unblock_requests')).status).toBe(200);

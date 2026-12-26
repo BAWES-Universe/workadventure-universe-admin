@@ -4,7 +4,9 @@ import { friendsRoute, readJsonObject, stringField } from '@/lib/friends-http';
 
 // POST /api/friends/action { userUuid, targetUuid, action } - request, accept, ignore, cancel, remove, block, unblock.
 // The everyday Block and its undo may name the person by chat address ("@...") in targetUuid, and may say when the choice
-// was made (chosenAt, milliseconds; 0 when that is not known): one made before the opposite choice is refused as superseded.
+// was made (chosenAt, milliseconds; 0 when that is not known), in which browser (device) and as which of its choices (seq),
+// and for which list (seen: that list's readAt). One that cannot be the later of the two is refused as superseded, and an
+// undo takes off only a Block its maker had seen or made (lib/friends.ts chooseEveryday).
 export const POST = friendsRoute('/api/friends/action', async (request: NextRequest) => {
   const body = await readJsonObject(request);
   const action = body.action;
@@ -25,11 +27,16 @@ export const POST = friendsRoute('/api/friends/action', async (request: NextRequ
   const said = everyday && typeof body.chosenAt === 'number' && Number.isFinite(body.chosenAt) && body.chosenAt >= 0;
   // No later than now, so a device whose clock runs ahead does not outrank what is chosen next
   const chosenAt = said ? new Date(Math.min(body.chosenAt as number, Date.now())) : undefined;
+  const given = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0;
+  const from = {
+    ...(typeof body.device === 'string' && body.device && body.device.length <= 100 && given(body.seq) ? { device: body.device, seq: body.seq } : {}),
+    ...(given(body.seen) ? { seen: new Date(Math.min(body.seen, Date.now())) } : {}),
+  };
   let relationship: Relationship | undefined;
   let superseded: FriendsError | undefined;
   for (const target of targets) {
     try {
-      const after = await applyFriendAction(me, target, action as FriendAction, chosenAt);
+      const after = await applyFriendAction(me, target, action as FriendAction, chosenAt, from);
       relationship ??= after;
     } catch (error) {
       // An address can have two holders: the choice still reaches the one it is not too old for
