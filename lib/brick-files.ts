@@ -294,7 +294,11 @@ export const fileRowsWithCopy = (): Prisma.Sql => {
 export async function askForSentCopies(tx: Prisma.TransactionClient, files: { botId: string; bucket: string; fileId: string }[]): Promise<void> {
   if (files.length === 0) return;
   await tx.botFileRemoval.createMany({ data: files, skipDuplicates: true });
-  await tx.botFileRemoval.updateMany({ where: { waitsForLists: true, OR: files.map(({ bucket, fileId }) => ({ bucket, fileId })) }, data: { waitsForLists: false } });
+  // In parts: one statement takes only so many values, and a Brick can have any number of files
+  for (let from = 0; from < files.length; from += 1000) {
+    const named = files.slice(from, from + 1000).map(({ bucket, fileId }) => ({ bucket, fileId }));
+    await tx.botFileRemoval.updateMany({ where: { listsHoldUntil: { not: null }, OR: named }, data: { listsHoldUntil: null } });
+  }
 }
 
 export interface FileRemoval {
@@ -312,20 +316,28 @@ export interface FileRemoval {
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
   const removals = await prisma.$queryRaw<FileRemoval[]>`
-    WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS}),
+    WITH "asked" AS (
+        SELECT "id", "bot_id", "bucket", "file_id", "created_at", "lists_hold_until" FROM "bot_file_removal_queue"
+        UNION ALL SELECT "id", "bot_id", "bucket", "file_id", "created_at", NULL FROM "bot_file_removals"),
+      "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS}),
       "listed" AS (${listedFileIds()})
-    SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "bot_file_removals" r
+    SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "asked" r
     WHERE NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
-      AND NOT (r."waits_for_lists" AND r."file_id" IN (SELECT "id" FROM "listed" WHERE "id" IS NOT NULL))
+      AND NOT (r."lists_hold_until" IS NOT NULL AND r."lists_hold_until" > (now() AT TIME ZONE 'utc') AND r."file_id" IN (SELECT "id" FROM "listed" WHERE "id" IS NOT NULL))
     ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
     ORDER BY r."created_at" LIMIT ${take}`;
-  if (removals.length === take) await prisma.botFileRemoval.updateMany({ where: { id: { in: removals.map((removal) => removal.id) } }, data: { createdAt: new Date() } });
+  if (removals.length === take) {
+    const read = { where: { id: { in: removals.map((removal) => removal.id) } }, data: { createdAt: new Date() } };
+    await prisma.botFileRemoval.updateMany(read);
+    await prisma.botFileRemovalEarlier.updateMany(read);
+  }
   return removals;
 }
 
 /** The bot server confirms it removed these (or that they were gone already). Unknown ids are ignored. */
 export async function confirmFileRemovals(ids: string[]): Promise<number> {
   if (ids.length === 0) return 0;
-  const { count } = await prisma.botFileRemoval.deleteMany({ where: { id: { in: ids } } });
-  return count;
+  const where = { id: { in: ids } };
+  const [listed, earlier] = await prisma.$transaction([prisma.botFileRemoval.deleteMany({ where }), prisma.botFileRemovalEarlier.deleteMany({ where })]);
+  return listed.count + earlier.count;
 }

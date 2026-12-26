@@ -100,11 +100,14 @@ export async function hiddenBotIds(): Promise<string[]> {
  */
 export const BOT_FILES_DELETE_LOCK = Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0))`;
 
+/** How long a list of what was shared nearby can hold back a deleted bot's file: the usual month to carry out an erasure. */
+export const LISTS_HOLD_DAYS = 30;
+
 /**
  * The stored files people sent these bots that no other row still has, so they can leave the uploader with the bots:
  * sent in a direct message, and in no row that stays. One that somebody's list of what was shared in a nearby chat names
- * (game #1424) is asked for too, but waits on the removal list until no list names it: looked at when it is handed out,
- * not now, so an entry that arrives later still holds it and one that goes later frees it. A stored file is known by the uploader's id, in its own column or at the end of a kept link, as the removal list
+ * (game #1424) is asked for too, but waits on the removal list while a list names it, for LISTS_HOLD_DAYS at most: looked
+ * at when it is handed out, not now, so an entry that arrives later still holds it and one that goes later frees it. A stored file is known by the uploader's id, in its own column or at the end of a kept link, as the removal list
  * reads it (pendingFileRemovals). A file sent in a nearby chat was seen by the others there, so it stays. For room bots
  * only, whose files stayed in storage before: deleting a Brick, or one file sent to it, asks for every copy
  * (lib/brick-purge.ts, lib/brick-files.ts), and a copy asked for waits while any bot's list still names it.
@@ -172,8 +175,8 @@ export async function deleteWithBotData<T>(what: DeletedWithBots, remove: (tx: P
       // The bots' rows are locked: this also waits for any save that holds one (botStands), so what that save wrote is there to delete
       const ids = await lockBotsToDelete(tx, what);
       if (ids.length === 0) return remove(tx);
-      await tx.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id", "waits_for_lists")
-        SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id", true ${filesOnlyTheseBotsHold(ids)}
+      await tx.$executeRaw`INSERT INTO "bot_file_removal_queue" ("id", "bot_id", "bucket", "file_id", "lists_hold_until")
+        SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id", (now() AT TIME ZONE 'utc') + ${LISTS_HOLD_DAYS} * interval '1 day' ${filesOnlyTheseBotsHold(ids)}
         ORDER BY f."bucket", f."file_id"
         ON CONFLICT DO NOTHING`;
       const removed = await remove(tx);

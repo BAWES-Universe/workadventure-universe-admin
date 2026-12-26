@@ -3255,8 +3255,23 @@ model BotFileRemoval {
   bucket    String   @db.VarChar(255)
   fileId    String   @map("file_id") @db.VarChar(255)
   createdAt DateTime @default(now()) @map("created_at")
-  // Asked for by deleting a room bot, not by the person who sent the file: it waits while a list of what was shared nearby names it
-  waitsForLists Boolean @default(false) @map("waits_for_lists")
+  // Set when deleting a room bot asked for it, not the person who sent the file: until then it waits while a list of what was
+  // shared nearby names it
+  listsHoldUntil DateTime? @map("lists_hold_until")
+
+  @@unique([bucket, fileId])
+  @@index([createdAt])
+  @@map("bot_file_removal_queue")
+}
+
+// The removals the release before the table above listed. That release hands out every row of this table, also while an
+// old and a new server run side by side or after going back, so a row that may have to wait is never added here.
+model BotFileRemovalEarlier {
+  id        String   @id @default(uuid())
+  botId     String   @map("bot_id") @db.VarChar(255)
+  bucket    String   @db.VarChar(255)
+  fileId    String   @map("file_id") @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at")
 
   @@unique([bucket, fileId])
   @@index([createdAt])
