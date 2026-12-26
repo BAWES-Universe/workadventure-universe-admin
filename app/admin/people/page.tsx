@@ -153,6 +153,7 @@ function Panel({
     const result = await sendJson(
       `/api/admin/people/${encodeURIComponent(person.id)}/say-no`,
       "POST",
+      { ask: person.askId },
     );
     setSaying(false);
     if (!result.ok)

@@ -17,7 +17,7 @@ import { endOf } from '@/app/admin/people/give-extra';
 
 const at = new Date().toISOString();
 const list = { people: [{ id: 'lina', name: 'Lina H', woka: [], stop: { kind: 'replies', at }, askedAt: at, extraUntil: null }], counts: { stopped: 1, extra: 0 }, more: false };
-const person = { id: 'lina', name: 'Lina H', woka: [], joined: '2026-10-03T00:00:00.000Z', bricks: 2, stop: { kind: 'replies', at }, askedAt: at, used: { replies: 1, computer: 0.42, files: null, apps: 0.09 }, given: [], windowHours: 5 };
+const person = { id: 'lina', name: 'Lina H', woka: [], joined: '2026-10-03T00:00:00.000Z', bricks: 2, stop: { kind: 'replies', at }, askedAt: at, askId: 'ask-1', used: { replies: 1, computer: 0.42, files: null, apps: 0.09 }, given: [], windowHours: 5 };
 
 const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
 
@@ -50,7 +50,7 @@ describe('People page', () => {
   it('"Say no" answers the ask', async () => {
     await open();
     fireEvent.click(screen.getByRole('button', { name: 'Say no' }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/say-no', expect.objectContaining({ method: 'POST' })));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/say-no', expect.objectContaining({ method: 'POST', body: JSON.stringify({ ask: 'ask-1' }) })));
   });
 
   it('"Give extra" sends the typed amount, the limit that stopped them and the day it ends', async () => {

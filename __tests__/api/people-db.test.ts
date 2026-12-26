@@ -58,7 +58,8 @@ run('the People page', () => {
 
     const list = await listPeople('stopped', '', new Date());
     expect(list.people.map((person) => [person.name, person.stop?.kind, person.askedAt !== null])).toEqual([
-      ['Lina Test', 'replies', true],
+      // While she waits, the row says what she asked for, not the newer thing that stopped her
+      ['Lina Test', 'computer', true],
       ['Noor Test', 'apps', false],
     ]);
     expect(list.counts).toEqual({ stopped: 2, extra: 0 });
@@ -66,10 +67,43 @@ run('the People page', () => {
   });
 
   it('"Say no" closes what was asked and gives nothing', async () => {
-    await prisma.meterRequest.create({ data: { personId: lina, what: 'computer' } });
-    expect(await sayNo(lina, new Date())).toBe(1);
+    const ask = await prisma.meterRequest.create({ data: { personId: lina, what: 'computer' } });
+    expect(await sayNo(lina, ask.id, new Date())).toBe(1);
     expect((await listPeople('stopped', '', new Date())).people).toEqual([]);
     expect(await prisma.limitExtra.count()).toBe(0);
+  });
+
+  it('two asks are answered one at a time, the older one shown first', async () => {
+    const computer = await prisma.meterRequest.create({ data: { personId: lina, what: 'computer', createdAt: new Date(now.getTime() - 7_200_000) } });
+    const apps = await prisma.meterRequest.create({ data: { personId: lina, what: 'apps', createdAt: new Date(now.getTime() - 3_600_000) } });
+    const shown = async () => {
+      const detail = await personDetail(lina, admin.id, new Date());
+      return [detail?.stop?.kind, detail?.askId];
+    };
+    expect(await shown()).toEqual(['computer', computer.id]);
+    // Someone else's page cannot answer it
+    expect(await sayNo(noor, computer.id, new Date())).toBe(0);
+    expect(await sayNo(lina, computer.id, new Date())).toBe(1);
+    expect(await shown()).toEqual(['instant', apps.id]);
+    expect((await listPeople('stopped', '', new Date())).people.map((person) => [person.stop?.kind, person.askedAt])).toEqual([['instant', apps.createdAt.toISOString()]]);
+    // The same tap again closes nothing more
+    expect(await sayNo(lina, computer.id, new Date())).toBe(0);
+    expect((await prisma.meterRequest.findUniqueOrThrow({ where: { id: apps.id } })).answeredAt).toBeNull();
+  });
+
+  it('with more waiting than the list shows, the ones who waited longest are the ones listed', async () => {
+    const ids = Array.from({ length: 101 }, (_, index) => `people-queue-${String(index).padStart(3, '0')}-${randomUUID()}`);
+    await prisma.user.createMany({ data: ids.map((id) => ({ id, uuid: id, name: 'Queue Test', email: `${id}@example.test`, isGuest: false })) });
+    try {
+      // The first asked longest ago
+      await prisma.meterRequest.createMany({ data: ids.map((personId, index) => ({ personId, what: 'computer', createdAt: new Date(now.getTime() - (200 - index) * 60_000) })) });
+      const list = await listPeople('stopped', '', new Date());
+      expect(list.more).toBe(true);
+      expect(list.people.map((person) => person.id)).toEqual(ids.slice(0, 100));
+    } finally {
+      await prisma.meterRequest.deleteMany({ where: { personId: { in: ids } } });
+      await prisma.user.deleteMany({ where: { id: { in: ids } } });
+    }
   });
 
   it('extra App uses and voice raise only that person’s limit, once per key, and end by themselves', async () => {

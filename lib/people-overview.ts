@@ -71,9 +71,15 @@ async function withExtra(now: Date): Promise<Map<string, Date>> {
   return until;
 }
 
+/** What a person who waits is shown as stopped by: what they asked for, so "Say no" and "Give extra" are about that. */
+function askedStop(what: string, askedAt: Date, newest: Stop | undefined): { kind: StopKind; at: Date } {
+  const kind: StopKind = what === 'apps' ? 'instant' : 'computer';
+  return { kind, at: newest?.kind === kind ? newest.at : askedAt };
+}
+
 export async function listPeople(tab: PeopleTab, search: string, now: Date = new Date()): Promise<PeopleList> {
   const [stops, extra, asks] = await Promise.all([recentStops(now), withExtra(now), openRequests()]);
-  // Someone still waiting for an answer is listed however old the stop that made them ask
+  // Someone still waiting for an answer is listed however old the stop that made them ask. A person with two asks shows the older one
   const waiting = new Map<string, { at: Date; what: string }>();
   for (const ask of asks) if (!waiting.has(ask.personId)) waiting.set(ask.personId, { at: ask.createdAt, what: ask.what });
   const stopped = new Set<string>([...stops.keys(), ...waiting.keys()]);
@@ -83,21 +89,22 @@ export async function listPeople(tab: PeopleTab, search: string, now: Date = new
   const ids = tab === 'stopped' ? [...stopped] : tab === 'extra' ? [...extra.keys()] : null;
   const where: Prisma.UserWhereInput = { isGuest: false, ...matches, ...(ids ? { id: { in: ids } } : {}) };
   const users = await prisma.user.findMany({ where, select: { id: true, name: true, email: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...(ids ? {} : { take: PAGE }) });
-  // Waiting people first, then the newest stop; the whole list is in order of name otherwise
+  // Waiting people first, whoever has waited longest at the top, so more than one page of them never hides the oldest; then the newest
+  // stop. The whole list is in order of name otherwise
   const rank = (id: string) => (waiting.has(id) ? 0 : 1);
-  const when = (id: string) => stops.get(id)?.at.getTime() ?? waiting.get(id)?.at.getTime() ?? 0;
-  if (tab === 'stopped') users.sort((a, b) => rank(a.id) - rank(b.id) || when(b.id) - when(a.id));
+  const order = (id: string) => waiting.get(id)?.at.getTime() ?? -(stops.get(id)?.at.getTime() ?? 0);
+  if (tab === 'stopped') users.sort((a, b) => rank(a.id) - rank(b.id) || order(a.id) - order(b.id));
   const shown = users.slice(0, PAGE);
   const wokas = await wokaLayersForMany(shown.map((user) => user.id)).catch(() => new Map<string, string[]>());
 
   const people = shown.map((user): PersonRow => {
     const ask = waiting.get(user.id);
-    const stop = stops.get(user.id);
+    const stop = ask ? askedStop(ask.what, ask.at, stops.get(user.id)) : stops.get(user.id);
     return {
       id: user.id,
       name: user.name?.trim() || user.email || 'Someone',
       woka: wokas.get(user.id) ?? [],
-      stop: stop ? { kind: stop.kind, at: stop.at.toISOString() } : ask ? { kind: ask.what === 'apps' ? 'instant' : 'computer', at: ask.at.toISOString() } : null,
+      stop: stop ? { kind: stop.kind, at: stop.at.toISOString() } : null,
       askedAt: ask?.at.toISOString() ?? null,
       extraUntil: extra.get(user.id)?.toISOString() ?? null,
     };
@@ -144,7 +151,7 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
   const person = await prisma.user.findFirst({ where: { id, isGuest: false }, select: { id: true, name: true, email: true, createdAt: true } });
   if (!person) return null;
   const month = monthOf(now);
-  const [usage, limits, code, settings, kept, apps, bricks, given, stops, extra, asks, wokas] = await Promise.all([
+  const [usage, limits, code, settings, kept, apps, bricks, given, stops, extra, ask, wokas] = await Promise.all([
     personUsage(id, now, viewerId),
     getUniverseAiReplyLimits(),
     getCodeJobLimits(),
@@ -158,7 +165,8 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
     extrasGiven(id, now),
     recentStops(now),
     runningExtra(id, now),
-    openRequests(),
+    // The one that has waited longest, as in the list
+    prisma.meterRequest.findFirst({ where: { personId: id, answeredAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }),
     wokaLayersForMany([id]).catch(() => new Map<string, string[]>()),
   ]);
 
@@ -170,16 +178,16 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
   const [moreReplies, moreApps] = await Promise.all([extraFor(id, 'replies', now), extraFor(id, 'apps', now)]);
   const perWindow = (await repliesPerWindowFor(id, limits.signedIn, now)) * (extra?.multiplier ?? 1) + moreReplies;
 
-  const ask = asks.find((request) => request.personId === id);
-  const stop = stops.get(id);
+  const stop = ask ? askedStop(ask.what, ask.createdAt, stops.get(id)) : stops.get(id);
   return {
     id,
     name: person.name?.trim() || person.email || 'Someone',
     woka: wokas.get(id) ?? [],
     joined: person.createdAt.toISOString(),
     bricks,
-    stop: stop ? { kind: stop.kind, at: stop.at.toISOString() } : ask ? { kind: ask.what === 'apps' ? 'instant' : 'computer', at: ask.createdAt.toISOString() } : null,
+    stop: stop ? { kind: stop.kind, at: stop.at.toISOString() } : null,
     askedAt: ask?.createdAt.toISOString() ?? null,
+    askId: ask?.id ?? null,
     used: {
       replies: extra?.noLimit ? null : share(replies, perWindow),
       computer: usage.noLimit ? null : share(usage.computerMonthMicros, usage.allowanceMicros ?? settings.memberAllowanceMicros),
@@ -191,8 +199,8 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
   };
 }
 
-/** "Say no": closes what the person asked for, giving nothing. Answers how many asks it closed. */
-export async function sayNo(personId: string, now: Date = new Date()): Promise<number> {
-  const { count } = await prisma.meterRequest.updateMany({ where: { personId, answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now } });
+/** "Say no": closes the one ask on screen, giving nothing; any other they have stays waiting. Answers 0 when it was answered already. */
+export async function sayNo(personId: string, askId: string, now: Date = new Date()): Promise<number> {
+  const { count } = await prisma.meterRequest.updateMany({ where: { id: askId, personId, answeredAt: null }, data: { answeredAt: now } });
   return count;
 }
