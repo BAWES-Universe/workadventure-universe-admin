@@ -104,7 +104,7 @@ it('keeps the page as old as the form when the refresh after a save fails', asyn
 it('says under the address why it did not change, and keeps the form', async () => {
   await openEdit();
   const answer = fetchMock.getMockImplementation()!;
-  const why = "Rooms in this world already have areas or objects, so its address can't change. You can still change its name.";
+  const why = "A room in this world has already been opened, so its address can't change. You can still change its name.";
   fetchMock.mockImplementation(async (path: string, init?: { method?: string; body?: string }) =>
     init?.method === 'PATCH' ? { ok: false, status: 409, json: async () => ({ error: why, code: 'ADDRESS_BUILT' }) } : answer(path, init));
   fireEvent.change(screen.getByDisplayValue('hq'), { target: { value: 'head-office' } });

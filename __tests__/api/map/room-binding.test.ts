@@ -90,6 +90,9 @@ it.each(['../other', 'a/b', 'a?b', 'a#b', '%2e%2e'])('rejects an ambiguous room 
 });
 
 it('refuses to adopt an occupied address on a slug change', async () => {
+  // Nobody has opened this room, so only the address asked for has a file.
+  jest.mocked(fetch).mockImplementation(async (url) =>
+    elsewhere(url) || String(url).includes('/u/w/r/') ? notThere() : Response.json({ mapUrl }));
   (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(room).mockResolvedValueOnce(null);
   expect((await save({ slug: 'vacated' })).status).toBe(409);
   expect(fetch).toHaveBeenCalledWith(canonical.replace('/r/', '/vacated/'), expect.objectContaining({ method: 'HEAD' }));

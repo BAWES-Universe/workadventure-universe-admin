@@ -1,4 +1,4 @@
-/** A world or universe keeps its address while a room under it has something built there. */
+/** A world or universe keeps its address while a room under it has a map file, built in or not. */
 import { NextRequest } from 'next/server';
 import { PATCH as patchUniverse } from '@/app/api/admin/universes/[id]/route';
 import { PATCH as patchWorld } from '@/app/api/admin/worlds/[id]/route';
@@ -9,6 +9,8 @@ jest.mock('@/lib/db', () => ({
     universe: { findUnique: jest.fn(), update: jest.fn() },
     world: { findUnique: jest.fn(), update: jest.fn() },
     room: { findMany: jest.fn() },
+    $queryRaw: jest.fn(),
+    $transaction: jest.fn(),
   },
 }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
@@ -36,6 +38,8 @@ beforeEach(() => {
     ['empty', 'office'].map(slug => ({ slug, wamUrl: null, world: { slug: 'w' } })));
   (prisma.universe.update as jest.Mock).mockResolvedValue({});
   (prisma.world.update as jest.Mock).mockResolvedValue({});
+  (prisma.$transaction as jest.Mock).mockImplementation(async (run) => run(prisma));
+  (prisma.$queryRaw as jest.Mock).mockResolvedValue([{ id: 'locked' }]);
 });
 afterEach(() => jest.restoreAllMocks());
 
@@ -47,26 +51,47 @@ const save = (place: keyof typeof places, body: object) => places[place](
   { params: Promise.resolve({ id: `${place[0]}1` }) },
 );
 
+const kept = (place: string) =>
+  `A room in this ${place} has already been opened, so its address can't change. You can still change its name.`;
+
 describe.each(['universe', 'world'] as const)('the address of a %s', (place) => {
-  it('stays while one of its rooms has something built, and the name can still change', async () => {
-    files['play.example.test/u/w/office/map.wam'] = file([{ name: 'Exit' }]);
+  it.each([
+    ['has something built in it', file([{ name: 'Exit' }])],
+    ['was opened and left empty, where someone inside can still save', file([])],
+  ])('stays while one of its rooms %s, and the name can still change', async (_what, saved) => {
+    files['play.example.test/u/w/office/map.wam'] = saved;
     const response = await save(place, { slug: 'new' });
     expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({
-      code: 'ADDRESS_BUILT',
-      error: `Rooms in this ${place} already have areas or objects, so its address can't change. You can still change its name.`,
-    });
+    expect(await response.json()).toEqual({ code: 'ADDRESS_BUILT', error: kept(place) });
     expect(prisma[place].update).not.toHaveBeenCalled();
     expect((await save(place, { name: 'New name' })).status).toBe(200);
   });
 
-  it('changes while nothing is built', async () => {
-    files['play.example.test/u/w/office/map.wam'] = file([]);
+  it('changes while none of its rooms has a file, written only over the address that was checked', async () => {
     expect((await save(place, { slug: 'new' })).status).toBe(200);
-    expect(prisma[place].update).toHaveBeenCalled();
+    expect(prisma[place].update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: `${place[0]}1`, slug: place[0] },
+    }));
   });
 
-  it('stays when what is built cannot be checked, and says which room', async () => {
+  it('is locked before the rooms are looked at, so a first visit cannot add a file in between', async () => {
+    await save(place, { slug: 'new' });
+    const [query] = (prisma.$queryRaw as jest.Mock).mock.calls[0];
+    expect(query.join('?')).toContain('FOR UPDATE');
+    expect((prisma.$queryRaw as jest.Mock).mock.invocationCallOrder[0])
+      .toBeLessThan(jest.mocked(fetch).mock.invocationCallOrder[0]);
+  });
+
+  it('refuses an old page whose address was renamed while it was saving', async () => {
+    (prisma.$queryRaw as jest.Mock).mockResolvedValue([]);
+    const response = await save(place, { slug: 'new' });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe(
+      `Someone else changed this ${place}. What you typed is still here. Copy it first, then reload.`);
+    expect(prisma[place].update).not.toHaveBeenCalled();
+  });
+
+  it('stays when the rooms cannot be checked, and says which room', async () => {
     jest.mocked(fetch).mockRejectedValue(new Error('down'));
     const response = await save(place, { slug: 'new' });
     expect(response.status).toBe(503);
@@ -74,32 +99,20 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
     expect(prisma[place].update).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ['a megaphone that is on', { settings: { megaphone: { enabled: true } } }],
-    ['a map name', { metadata: { name: 'Town hall' } }],
-    ['a map description', { metadata: { description: 'Where we meet' } }],
-    ['a picture', { metadata: { thumbnail: 'https://pictures.example.test/a.png' } }],
-    ['tags', { vendor: { tags: ['work'] } }],
-  ])('stays while one of its rooms has %s, and says so', async (_what, set) => {
-    files['play.example.test/u/w/office/map.wam'] = { ...file([]), ...set };
-    const response = await save(place, { slug: 'new' });
-    expect(response.status).toBe(409);
-    expect((await response.json()).error).toBe(
-      `A room in this ${place} has its megaphone on or its own map details, so its address can't change. You can still change its name.`);
-  });
+  it.each(['MAP_STORAGE_API_TOKEN', 'PUBLIC_MAP_STORAGE_URL', 'PLAY_URL'])(
+    'stays when %s is missing, not taking unchecked rooms for empty ones', async (name) => {
+      delete process.env[name];
+      expect((await save(place, { slug: 'new' })).status).toBe(503);
+      expect(prisma[place].update).not.toHaveBeenCalled();
+    });
 
-  it('changes when the megaphone was switched off again and the details are empty', async () => {
-    files['play.example.test/u/w/office/map.wam'] = {
-      ...file([]), settings: { megaphone: { enabled: false, title: 'Talk' } },
-      metadata: { name: '', description: '' }, vendor: { tags: [] }, lastCommandId: 'last',
-    };
+  it('changes where there is no map storage at all, unless a room already had a map', async () => {
+    delete process.env.PUBLIC_MAP_STORAGE_URL;
+    delete process.env.MAP_STORAGE_API_TOKEN;
     expect((await save(place, { slug: 'new' })).status).toBe(200);
-  });
-
-  it('names areas or objects when a later room has them', async () => {
-    files['play.example.test/u/w/empty/map.wam'] = { ...file([]), settings: { megaphone: { enabled: true } } };
-    files['play.example.test/u/w/office/map.wam'] = file([{ name: 'Exit' }]);
-    expect((await (await save(place, { slug: 'new' })).json()).error).toContain('already have areas or objects');
+    (prisma.room.findMany as jest.Mock).mockResolvedValue(
+      [{ slug: 'office', wamUrl: 'https://storage.example.test/play.example.test/u/w/office/map.wam', world: { slug: 'w' } }]);
+    expect((await save(place, { slug: 'new' })).status).toBe(503);
   });
 
   it('stops checking after 45 seconds in all, though each batch is in time', async () => {
@@ -116,19 +129,5 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
     expect(await response.json()).toEqual({ error: 'Could not check this room address. Please try again.' });
     expect(prisma[place].update).not.toHaveBeenCalled();
     expect(jest.mocked(fetch).mock.calls.length).toBeLessThan(60);
-  });
-
-  it('stays for an object placed seconds ago, before the file is saved', async () => {
-    const stored = file([]);
-    jest.mocked(fetch).mockImplementation(async (input) => {
-      const url = new URL(String(input));
-      if (!url.pathname.includes('/office/')) {
-        return new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
-      }
-      return Response.json(url.searchParams.has('_wamCheck') ? stored : file([{ name: 'Exit' }]));
-    });
-    const response = await save(place, { slug: 'new' });
-    expect(response.status).toBe(409);
-    expect((await response.json()).error).toContain('already have areas or objects');
   });
 });

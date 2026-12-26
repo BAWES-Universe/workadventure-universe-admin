@@ -2,9 +2,10 @@ import * as Sentry from '@sentry/nextjs';
 import type { Prisma, PrismaClient, Room } from '@prisma/client';
 import {
   checkWamExistsDirect, getWamPath, getWamUrl, isBlankWam, listStoredMaps, lockRoomParents, moveWam,
-  patchWamMapUrl, readLiveWam, readStoredWam, stampWamOwner, validWamSegment, wamBelongsTo,
+  patchWamMapUrl, readStoredWam, validWamSegment, wamBelongsTo,
 } from './map-storage';
-import type { Built } from './built-address';
+import { ADDRESS_BUILT, addressKeptMessage, type PlaceKind } from './built-address';
+import { staleMessage } from './stale-save';
 
 // A switch or another discovery may have selected a different file while this read was in flight.
 type RoomBinding = Pick<Room, 'id' | 'worldId' | 'slug' | 'wamUrl' | 'mapUrl'>;
@@ -150,36 +151,20 @@ export async function findRoomWam(storage: string, token: string, addresses: Roo
 
 type AddressedRoom = { universe: string; world: string; slug: string; wamUrl?: string | null };
 
-// What a new address would leave behind. A megaphone switched off again, or details left empty, are nothing.
-function builtIn(wam: unknown): Built | undefined {
-  const { areas, entities, settings, metadata, vendor } = (wam ?? {}) as {
-    areas?: unknown; entities?: unknown; settings?: { megaphone?: { enabled?: boolean } } & Record<string, unknown>;
-    metadata?: Record<string, unknown> | null; vendor?: { tags?: unknown[] } | null;
-  };
-  // A room someone emptied has nothing left to lose, although it keeps the id of the last change.
-  if (!isBlankWam({ areas, entities })) return 'content';
-  const { megaphone, ...otherSettings } = settings ?? {};
-  const typed = [metadata?.name, metadata?.description, metadata?.thumbnail, metadata?.copyright, vendor?.tags?.length];
-  if (megaphone?.enabled || Object.keys(otherSettings).length || typed.some(Boolean)) return 'settings';
-}
-
-// The stored file and the editor's copy: a change made seconds ago is only in the second one.
-async function builtAt(storage: string, token: string, { path, url }: RoomWamAddress, deadline: number) {
-  if (!await checkWamExistsDirect(storage, path, token, deadline)) return;
-  const stored = builtIn(await readStoredWam(url, token, deadline));
-  if (stored === 'content') return stored;
-  const live = builtIn(await readLiveWam(url, token, deadline));
-  return live === 'content' ? live : stored ?? live;
-}
-
 /**
- * What one of these rooms has saved at its current address, which a new address would leave behind. Refuses the save
- * (503), naming the room, when that cannot be told.
+ * Whether one of these rooms has a map file at its current address, which a new address would leave behind. An empty
+ * one counts: someone inside can save into it at any moment. Refuses the save (503) when that cannot be told.
  */
-export async function hasBuiltRoom(rooms: AddressedRoom[]): Promise<Built | undefined> {
+async function hasRoomMap(rooms: AddressedRoom[]): Promise<boolean> {
+  if (!rooms.length) return false;
   const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
   const play = configuredPlayUrl();
-  if (!storage || !token || !play) return;
+  if (!storage || !token || !play) {
+    // With no map storage at all there are no files. Half of it set up, or a room that had one, cannot be told.
+    if (!storage && !token && !rooms.some(room => room.wamUrl)) return false;
+    console.warn('Could not check for room maps: map storage is not fully configured.');
+    throw new RoomAddressError(503, 'Could not check this room address. Please try again.');
+  }
   let unread: string | undefined;
   // The save must not still be checking after the person has been told it failed, so the whole check ends here.
   const end = Date.now() + 45_000;
@@ -189,27 +174,50 @@ export async function hasBuiltRoom(rooms: AddressedRoom[]): Promise<Built | unde
       .filter(room => [room.universe, room.world, room.slug].every(validWamSegment))
       .flatMap(room => roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl)
         .map(address => ({ ...address, room: `${room.universe}/${room.world}/${room.slug}` })));
-    let found: Built | undefined;
     for (let from = 0; from < addresses.length; from += 8) {
       // Each batch has its own time limit too, so one slow batch does not use up the whole time.
       if (Date.now() >= end) throw new DOMException('Checking the rooms took too long', 'TimeoutError');
       const deadline = Math.min(Date.now() + 10_000, end);
-      const built = await Promise.all(addresses.slice(from, from + 8).map(address =>
-        builtAt(storage, token, address, deadline).catch(error => {
-          unread ??= address.room;
+      const found = await Promise.all(addresses.slice(from, from + 8).map(({ path, room }) =>
+        checkWamExistsDirect(storage, path, token, deadline).catch(error => {
+          unread ??= room;
           throw error;
         })));
-      if (built.includes('content')) return 'content';
-      if (built.includes('settings')) found = 'settings';
+      if (found.includes(true)) return true;
     }
-    return found;
+    return false;
   } catch (error) {
-    console.warn('Could not check what is built under this address:', unread, error);
+    console.warn('Could not check for a room map under this address:', unread, error);
     // Out of time, the room being read is not the one at fault.
     throw new RoomAddressError(503, unread && Date.now() < end
       ? `Could not check the room at ${unread}. Please try again.`
       : 'Could not check this room address. Please try again.');
   }
+}
+
+/**
+ * Refuses a new address (409) while a room under it has a map file. Run it in the transaction that writes the new
+ * address: it first locks the row being renamed, which a first visit waits for before it creates a file, so no file
+ * can appear between this check and the write. The same lock refuses a page whose old address was renamed meanwhile.
+ */
+export async function keepMappedAddress(
+  tx: Prisma.TransactionClient,
+  place: { kind: PlaceKind; id: string; slug: string },
+  rooms: () => Promise<AddressedRoom[]>
+) {
+  if (!await lockAt(tx, place)) throw new RoomAddressError(409, staleMessage(place.kind, true));
+  if (await hasRoomMap(await rooms())) {
+    throw new RoomAddressError(409, addressKeptMessage(place.kind), ADDRESS_BUILT);
+  }
+}
+
+async function lockAt(tx: Prisma.TransactionClient, { kind, id, slug }: { kind: PlaceKind; id: string; slug: string }) {
+  const rows = await (kind === 'room'
+    ? tx.$queryRaw<{ id: string }[]>`SELECT id FROM rooms WHERE id = ${id} AND slug = ${slug} FOR UPDATE`
+    : kind === 'world'
+      ? tx.$queryRaw<{ id: string }[]>`SELECT id FROM worlds WHERE id = ${id} AND slug = ${slug} FOR UPDATE`
+      : tx.$queryRaw<{ id: string }[]>`SELECT id FROM universes WHERE id = ${id} AND slug = ${slug} FOR UPDATE`);
+  return rows.length > 0;
 }
 
 /** A deleted room's address can be used again: its file is renamed aside, never removed. */
@@ -249,7 +257,7 @@ function lockRoomAddress(tx: Prisma.TransactionClient, universe: string, world: 
 }
 
 export class RoomAddressError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly code?: string) {
     super(message);
   }
 }
@@ -281,13 +289,6 @@ export async function reserveRoomAddress<T extends { worldId: string; mapUrl?: s
           throw new RoomAddressError(409, 'This address already has a saved map. Choose another room address.');
         }
         returningTo.push(path);
-      }
-      // An old address that map storage cannot hold has no file to mark, and must not stop the rename.
-      if (moving && owner && validWamSegment(moving.slug)) {
-        // Mark the files being left behind, so that this room can come back to them.
-        for (const { path, url } of roomWamAddresses(storage, host, universe, world, moving.slug, moving.wamUrl)) {
-          if (await checkWamExistsDirect(storage, path, token, deadline)) await stampWamOwner(url, owner, token, deadline);
-        }
       }
       // The map may have been switched since the room was last at this address.
       if (saved.mapUrl) {

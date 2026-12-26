@@ -13,8 +13,7 @@ import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { isStaleSave, staleMessage } from '@/lib/stale-save';
-import { ADDRESS_BUILT, addressBuiltMessage } from '@/lib/built-address';
-import { hasBuiltRoom, RoomAddressError } from '@/lib/room-wam';
+import { keepMappedAddress, RoomAddressError } from '@/lib/room-wam';
 
 const updateUniverseSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -275,15 +274,6 @@ export async function PATCH(
           { status: 409 }
         );
       }
-      const rooms = await prisma.room.findMany({
-        where: { world: { universeId: id } },
-        select: { slug: true, wamUrl: true, world: { select: { slug: true } } },
-      });
-      const addressed = rooms.map(({ slug, wamUrl, world }) => ({ universe: existing.slug, world: world.slug, slug, wamUrl }));
-      const built = await hasBuiltRoom(addressed);
-      if (built) {
-        return NextResponse.json({ error: addressBuiltMessage('universe', built), code: ADDRESS_BUILT }, { status: 409 });
-      }
     }
     
     // Verify owner exists if being changed
@@ -316,8 +306,9 @@ export async function PATCH(
       updateData.thumbnailUrl = data.thumbnailUrl || null;
     }
     
-    const universe = await prisma.universe.update({
-      where: { id },
+    const save = (db: Prisma.TransactionClient) => db.universe.update({
+      // A new address is only ever written over the one it was checked against.
+      where: updateData.slug === undefined ? { id } : { id, slug: existing.slug },
       data: updateData,
       include: {
         owner: {
@@ -329,6 +320,14 @@ export async function PATCH(
         },
       },
     });
+    const universe = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
+      await keepMappedAddress(tx, { kind: 'universe', id, slug: existing.slug }, async () =>
+        (await tx.room.findMany({
+          where: { world: { universeId: id } },
+          select: { slug: true, wamUrl: true, world: { select: { slug: true } } },
+        })).map(({ slug, wamUrl, world }) => ({ universe: existing.slug, world: world.slug, slug, wamUrl })));
+      return save(tx);
+    }, { timeout: 50_000 });
     
     return NextResponse.json(universe);
   } catch (error) {
@@ -336,7 +335,7 @@ export async function PATCH(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     if (error instanceof RoomAddressError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
+      return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     }
     if (error instanceof z.ZodError) {
       const errorMessages = error.issues.map(issue => 

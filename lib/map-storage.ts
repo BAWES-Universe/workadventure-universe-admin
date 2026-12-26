@@ -128,20 +128,14 @@ export async function safeWamExists(
   return checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken);
 }
 
-async function readWam(url: string, param: string, apiToken: string, deadline?: number) {
+// Bypass CDN and editor memory: what is read is what is stored.
+export async function readStoredWam(url: string, apiToken: string, deadline?: number) {
   const check = new URL(url);
-  check.searchParams.set(param, crypto.randomUUID());
+  check.searchParams.set('_wamCheck', crypto.randomUUID());
   const readback = await storageFetch(check.href, apiToken, { method: 'GET' }, deadline);
   if (!readback.ok) throw new Error(`Map confirmation failed (HTTP ${readback.status})`);
   return readback.json();
 }
-
-// Bypass CDN and editor memory: what is read is what is stored.
-export const readStoredWam = (url: string, apiToken: string, deadline?: number) =>
-  readWam(url, '_wamCheck', apiToken, deadline);
-
-// As a visitor gets it: the editor's copy while a room is being edited, which can be seconds ahead of the stored file.
-export const readLiveWam = (url: string, apiToken: string, deadline?: number) => readWam(url, '_', apiToken, deadline);
 
 /**
  * Nobody has built in this file: no areas, objects or room settings, and no editor change. A room that someone
@@ -191,21 +185,6 @@ export async function patchWamMapUrl(
 }
 
 export interface WamOwner { roomId: string; worldId: string }
-
-/** Note in the file which room it belongs to. `vendor` is kept by map-storage and ignored by the game. */
-export async function stampWamOwner(url: string, owner: WamOwner, apiToken: string, deadline?: number) {
-  try {
-    const response = await storageFetch(url, apiToken, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json-patch+json' },
-      body: JSON.stringify([{ op: 'add', path: '/vendor/orbit', value: owner }]),
-    }, deadline);
-    if (!response.ok) throw new Error(`Map owner update failed (HTTP ${response.status})`);
-  } catch (error) {
-    // A lost reply can follow a committed PATCH.
-    if (!(await wamBelongsTo(url, owner, apiToken, deadline).catch(() => false))) throw error;
-  }
-}
 
 export async function wamBelongsTo(url: string, owner: WamOwner, apiToken: string, deadline?: number) {
   const stored = (await readStoredWam(url, apiToken, deadline))?.vendor?.orbit;

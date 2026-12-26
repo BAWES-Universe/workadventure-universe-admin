@@ -3,6 +3,8 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '@prisma/client';
 import { NextRequest } from 'next/server';
 import { PATCH as switchMap } from '@/app/api/admin/rooms/[id]/route';
+import { PATCH as patchUniverse } from '@/app/api/admin/universes/[id]/route';
+import { PATCH as patchWorld } from '@/app/api/admin/worlds/[id]/route';
 import { GET as visit } from '@/app/api/map/route';
 import { discoveryBinding, reserveRoomAddress, retireRoomWams } from '@/lib/room-wam';
 
@@ -101,18 +103,15 @@ run('room address reservations on PostgreSQL', () => {
     try {
       const universe = await prisma.universe.create({ data: { name: 'Test', slug: randomUUID(), ownerId: owner.id } });
       const world = await prisma.world.create({ data: { name: 'Office', slug: 'office', universeId: universe.id } });
+      // Renamed while that was still allowed: its file stayed at the old address, marked as its own.
       const room = await prisma.room.create({ data: {
-        name: 'Lounge', slug: 'lounge', worldId: world.id, mapUrl: play + '/office.tmj',
+        name: 'Lounge', slug: 'typo', worldId: world.id, mapUrl: play + '/office.tmj',
       } });
       const lounge = `${storage}/play.example.test/${universe.slug}/office/lounge/map.wam`;
-      const file = { mapUrl: room.mapUrl, vendor: {} as { orbit?: unknown } };
+      const file = { mapUrl: room.mapUrl, vendor: { orbit: { roomId: room.id, worldId: world.id } } };
       jest.spyOn(global, 'fetch').mockImplementation(async (url, request) => {
         const found = String(url).split('?')[0] === lounge;
         if (!found) return new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
-        if (request?.method === 'PATCH') {
-          const [{ path, value }] = JSON.parse(String(request.body));
-          if (path === '/vendor/orbit') file.vendor.orbit = value;
-        }
         return request?.method === 'GET' ? Response.json(file) : new Response(null);
       });
       const rename = (slug: string) => switchMap(new NextRequest(play + '/api/admin/rooms/' + room.id, {
@@ -120,8 +119,6 @@ run('room address reservations on PostgreSQL', () => {
         body: JSON.stringify({ slug }),
       }), { params: Promise.resolve({ id: room.id }) });
 
-      expect((await rename('typo')).status).toBe(200);
-      expect(file.vendor.orbit).toEqual({ roomId: room.id, worldId: world.id });
       expect((await rename('lounge')).status).toBe(200);
 
       const current = await prisma.room.findUniqueOrThrow({ where: { id: room.id } });
@@ -221,4 +218,95 @@ run('room address reservations on PostgreSQL', () => {
       await prisma.user.delete({ where: { id: owner.id } });
     }
   });
+
+  const renames = { universe: patchUniverse, world: patchWorld, room: switchMap } as const;
+
+  it.each(['universe', 'world', 'room'] as const)(
+    'never gives a %s a new address while a first visit creates a map under the old one', async (kind) => {
+      const storage = 'https://storage.example.test';
+      const play = 'https://play.example.test';
+      jest.replaceProperty(process, 'env', {
+        ...process.env, PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: 'test',
+        PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
+      });
+      const owner = await prisma.user.create({ data: { uuid: randomUUID(), name: 'Race test' } });
+      try {
+        const universe = await prisma.universe.create({ data: { name: 'Test', slug: randomUUID(), ownerId: owner.id } });
+        const world = await prisma.world.create({ data: { name: 'Office', slug: 'office', universeId: universe.id } });
+        const room = await prisma.room.create({ data: {
+          name: 'Lounge', slug: 'lounge', worldId: world.id, mapUrl: play + '/office.tmj',
+        } });
+        const id = { universe: universe.id, world: world.id, room: room.id }[kind];
+        const rename = () => renames[kind](new NextRequest(`${play}/api/admin/${kind}s/${id}`, {
+          method: 'PATCH', headers: { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN },
+          body: JSON.stringify({ slug: randomUUID() }),
+        }), { params: Promise.resolve({ id }) });
+        const visitRoom = (slug: string) => visit(new NextRequest(`${play}/api/map?playUri=${play}/@/${slug}`, {
+          headers: { authorization: `Bearer ${process.env.ADMIN_API_TOKEN}` },
+        }));
+
+        // One request is held inside storage while it keeps its database lock; the other must wait for it.
+        const hold = (method: 'HEAD' | 'PUT') => {
+          let release!: () => void;
+          const held = new Promise<void>(resolve => { release = resolve; });
+          let reached!: () => void;
+          const inside = new Promise<void>(resolve => { reached = resolve; });
+          const files = new Set<string>();
+          let waiting = true;
+          let heldNow = false;
+          jest.spyOn(global, 'fetch').mockImplementation(async (url, request) => {
+            if (String(url).endsWith('/maps')) return Response.json({ maps: {} });
+            // The visit's own look for a file comes before its lock, so only the renaming request's is held.
+            if (request?.method === method && waiting && (method === 'PUT' || heldNow)) {
+              waiting = false;
+              reached();
+              await held;
+            }
+            const key = String(url).split('?')[0];
+            if (request?.method === 'PUT') files.add(key);
+            return new Response(null, { status: files.has(key) ? 200 : 404, headers: { 'x-powered-by': 'Express' } });
+          });
+          return { release, inside, files, arm: () => { heldNow = true; } };
+        };
+        const settles = async (request: Promise<unknown>) => {
+          let done = false;
+          void request.then(() => { done = true; });
+          await new Promise(resolve => setTimeout(resolve, 500));
+          return done;
+        };
+        const address = `${universe.slug}/office/lounge`;
+
+        // The visit is first: the address must not change.
+        const creating = hold('PUT');
+        const visiting = visitRoom(address);
+        await creating.inside;
+        const late = rename();
+        expect(await settles(late)).toBe(false);
+        creating.release();
+        await visiting;
+        const refused = await late;
+        expect(refused.status).toBe(409);
+        expect((await refused.json()).code).toBe('ADDRESS_BUILT');
+        jest.restoreAllMocks();
+
+        // The rename is first: the visit creates nothing under the address that is being left.
+        jest.replaceProperty(process, 'env', {
+          ...process.env, PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: 'test',
+          PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
+        });
+        await prisma.room.update({ where: { id: room.id }, data: { wamUrl: null } });
+        const checking = hold('HEAD');
+        checking.arm();
+        const renaming = rename();
+        await checking.inside;
+        const visitor = visitRoom(address);
+        expect(await settles(visitor)).toBe(false);
+        checking.release();
+        expect((await renaming).status).toBe(200);
+        expect((await (await visitor).json()).code).toBe('ROOM_CHANGED');
+        expect(checking.files.size).toBe(0);
+      } finally {
+        await prisma.user.delete({ where: { id: owner.id } });
+      }
+    }, 30_000);
 });

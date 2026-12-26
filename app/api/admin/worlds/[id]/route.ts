@@ -9,8 +9,7 @@ import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
 import { isStaleSave, staleMessage } from '@/lib/stale-save';
-import { ADDRESS_BUILT, addressBuiltMessage } from '@/lib/built-address';
-import { hasBuiltRoom, RoomAddressError } from '@/lib/room-wam';
+import { keepMappedAddress, RoomAddressError } from '@/lib/room-wam';
 
 const updateWorldSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -236,11 +235,6 @@ export async function PATCH(
           { status: 409 }
         );
       }
-      const rooms = await prisma.room.findMany({ where: { worldId: id }, select: { slug: true, wamUrl: true } });
-      const built = await hasBuiltRoom(rooms.map(room => ({ ...room, universe: existing.universe.slug, world: existing.slug })));
-      if (built) {
-        return NextResponse.json({ error: addressBuiltMessage('world', built), code: ADDRESS_BUILT }, { status: 409 });
-      }
     }
     
     const updateData: Prisma.WorldUpdateInput = {};
@@ -255,8 +249,9 @@ export async function PATCH(
       updateData.thumbnailUrl = data.thumbnailUrl || null;
     }
     
-    const world = await prisma.world.update({
-      where: { id },
+    const save = (db: Prisma.TransactionClient) => db.world.update({
+      // A new address is only ever written over the one it was checked against.
+      where: updateData.slug === undefined ? { id } : { id, slug: existing.slug },
       data: updateData,
       include: {
         universe: {
@@ -268,6 +263,12 @@ export async function PATCH(
         },
       },
     });
+    const world = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
+      await keepMappedAddress(tx, { kind: 'world', id, slug: existing.slug }, async () =>
+        (await tx.room.findMany({ where: { worldId: id }, select: { slug: true, wamUrl: true } }))
+          .map(room => ({ ...room, universe: existing.universe.slug, world: existing.slug })));
+      return save(tx);
+    }, { timeout: 50_000 });
     
     return NextResponse.json(world);
   } catch (error) {
@@ -275,7 +276,7 @@ export async function PATCH(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     if (error instanceof RoomAddressError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
+      return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     }
     if (error instanceof z.ZodError) {
       const errorMessages = error.issues.map(issue => 

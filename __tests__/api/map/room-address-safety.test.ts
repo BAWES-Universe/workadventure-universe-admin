@@ -152,13 +152,16 @@ describe('switching a room with a file under two host names', () => {
 });
 
 describe('room addresses', () => {
-  it('refuses a new address for a room with something built in it, and still takes a new name', async () => {
-    files.set(at('r'), furnished());
+  it.each([
+    ['something built in it', furnished()],
+    ['a file nothing was built in, where someone inside can still save', blank()],
+  ])('refuses a new address for a room with %s, and still takes a new name', async (_what, file) => {
+    files.set(at('r'), file);
     const response = await save({ slug: 'typo' });
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({
       code: 'ADDRESS_BUILT',
-      error: "This room already has areas or objects, so its address can't change. You can still change its name.",
+      error: "This room has already been opened, so its address can't change. You can still change its name.",
     });
     expect(room.slug).toBe('r');
     expect(writes).toEqual([]);
@@ -166,16 +169,20 @@ describe('room addresses', () => {
     expect(room.name).toBe('Renamed');
   });
 
-  it.each([
-    ['nothing built', blank()],
-    ['only the trace of an edit since undone', { ...blank(), lastCommandId: 'edit' }],
-  ])('takes a new address for a room with %s, and marks the file left behind', async (_name, file) => {
-    files.set(at('r'), file);
+  it('takes a new address for a room nobody has opened', async () => {
     expect((await save({ slug: 'typo' })).status).toBe(200);
-    expect(files.get(at('r'))!.vendor.orbit).toEqual({ roomId: 'room', worldId: 'world' });
+    expect(room.slug).toBe('typo');
+    expect(writes).toEqual([]);
   });
 
-  it('keeps the address when what is built cannot be read', async () => {
+  it('keeps the address of an opened room while its storage cannot be checked', async () => {
+    delete process.env.MAP_STORAGE_API_TOKEN;
+    room.wamUrl = `${storage}/${at('r')}`;
+    expect((await save({ slug: 'typo' })).status).toBe(503);
+    expect(room.slug).toBe('r');
+  });
+
+  it('keeps the address when the room cannot be checked', async () => {
     jest.mocked(fetch).mockRejectedValue(new Error('down'));
     expect((await save({ slug: 'typo' })).status).toBe(503);
     expect(room.slug).toBe('r');
