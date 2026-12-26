@@ -12,6 +12,7 @@ jest.mock('@/lib/db', () => ({
     universeMember: { findMany: jest.fn() },
     bot: { findMany: jest.fn(), updateMany: jest.fn() },
     botsAiProvider: { findUnique: jest.fn() },
+    $executeRaw: jest.fn(async () => 1),
     $transaction: jest.fn(),
   },
 }));
