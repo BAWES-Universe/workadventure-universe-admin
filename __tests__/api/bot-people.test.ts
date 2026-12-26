@@ -243,6 +243,14 @@ describe('POST /api/bots/:id/people/ask', () => {
     expect(await ask({ ...hello, targetUuid: 'uuid-g' })).toEqual({ status: 403, body: { error: 'cannot_ask' } });
   });
 
+  it('never tells their choice of who may send requests apart either', async () => {
+    db.preferences.push({ userId: 'l', key: 'people.friendRequestsFrom', value: 'nobody' });
+    expect(await ask(hello)).toEqual({ status: 403, body: { error: 'cannot_ask' } });
+    db.preferences[0].value = 'shared_world';
+    expect(await ask(hello)).toEqual({ status: 403, body: { error: 'cannot_ask' } });
+    expect(db.friendships).toEqual([]);
+  });
+
   it('changes nothing when the words could not travel: friends already, or they asked first', async () => {
     row('a', 'l', 'accepted', 'l');
     expect(await ask(hello)).toEqual({ status: 409, body: { error: 'already_friends' } });

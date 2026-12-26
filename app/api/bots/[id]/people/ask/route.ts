@@ -17,7 +17,8 @@ export const runtime = 'nodejs';
  * It only ever sends a request: if they are friends already (`already_friends`) or the other one asked first
  * (`they_asked_first`), nothing is changed, so the words are never dropped and nothing is accepted from here.
  *
- * A block in either direction is `cannot_ask`, the same as anyone who cannot be asked, so nobody learns of it here.
+ * A block in either direction, or their choice of who may send requests, is `cannot_ask`, the same as anyone who
+ * cannot be asked, so nobody learns of it here.
  *
  * Auth: ADMIN_API_TOKEN, the same credential as the game's friend actions (POST /api/friends/action). Sending as a
  * player is that authority, so the narrower bot service token, which other services also hold, is not enough.
@@ -47,7 +48,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     if (error instanceof FriendsError) {
-      return NextResponse.json({ error: error.code === 'blocked' ? 'cannot_ask' : error.code }, { status: error.status });
+      // Which of these it was is theirs: the asker only learns they cannot be asked
+      const theirs = ['blocked', 'not_accepting_requests', 'no_shared_world'].includes(error.code);
+      return NextResponse.json({ error: theirs ? 'cannot_ask' : error.code }, { status: error.status });
     }
     Sentry.captureException(error);
     console.error('Error in /api/bots/[id]/people/ask:', error);
