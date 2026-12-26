@@ -179,6 +179,15 @@ run('the People page', () => {
     expect(await prisma.meterRequest.count({ where: { personId: lina, answeredAt: null } })).toBe(0);
   });
 
+  it('Instant Apps money that cannot be given leaves their ask open, though the gift’s own save had answered it', async () => {
+    const person = `people-instant-${randomUUID()}`;
+    await prisma.user.create({ data: { id: person, uuid: person, name: 'Instant Test', email: `${person}@example.test`, isGuest: false } });
+    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseCeilingMicros: 1_000_000 } } });
+    await prisma.meterRequest.create({ data: { personId: person, what: 'apps' } });
+    await expect(givePersonExtra({ grantKey: randomUUID(), personId: person, what: 'instant', amount: '3', endsAt: soon }, admin, new Date())).rejects.toBeInstanceOf(GiveRefused);
+    expect(await prisma.meterRequest.count({ where: { personId: person, answeredAt: null } })).toBe(1);
+  });
+
   it('saving “Gifts and extra” takes the place of a budget kept on the platform’s funding account', async () => {
     await platformAccount();
     await prisma.fundingAccount.update({ where: { id: PLATFORM_ACCOUNT_ID }, data: { budgetMicros: BigInt(5_000_000) } });
