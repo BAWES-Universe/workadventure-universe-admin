@@ -90,7 +90,7 @@ export function measuredRoute<B extends z.ZodType>(
   run: (input: z.infer<B>, params: Record<string, string>, media: MediaUpload[]) => Promise<Answer>,
   options: { media?: boolean } = {},
 ) {
-  return (request: NextRequest, context?: { params: Promise<Record<string, string>> }) => {
+  return (request: NextRequest, context?: { params?: Promise<Record<string, string>> }) => {
     const intent = request.headers.get('x-artifact-intent');
     return artifactRoute(name, caller, schema, async (input, params, media) => {
       // Polling, list lookups, renewals and retries are not openings.
