@@ -149,7 +149,7 @@ when a path that must share one writer stops sharing it. Adding a writer is allo
 | A refund of credit a failed job drew, owed until the books acknowledge it | `computer_refund_obligations` | `lib/computer-refunds.ts` | unique hold key; the amount and the refund key are fixed when it is written, so every retry is the same refund; it outlives the job and the Brick |
 | An effect a job planned outside | `computer_effects` | `lib/computer.ts` | unique (job, effect), planned before it is sent and never repeated |
 | A stored copy and the deletion of its object | `computer_archives` | `lib/computer-archives.ts` (and `lib/computer-cold.ts`, which marks a proof that failed inside its own claim) | state guards on every update; the copy is taken for deletion (and its wait written down) before its object is touched; the pack-away claim on the Brick's computer |
-| What is left to delete outside for a deleted Brick | `brick_purges`, `bot_file_removals` | `lib/brick-purge.ts`; `lib/brick-files.ts` | one row per Brick / per file (primary key, unique file); retried with a next-try time |
+| What is left to delete outside for a deleted Brick | `brick_purges`, `bot_file_removals` | `lib/brick-purge.ts`; `lib/brick-files.ts`; `lib/bot-privacy.ts` (files of a deleted bot) | one row per Brick / per file (primary key, unique file); retried with a next-try time |
 | A voice note's files at the provider | `voice_note_cleanups` | `lib/voice-note-cleanups.ts` | unique (provider, kind, object), a lease per row |
 | A usage report | `bots_ai_usage` | `app/api/bots/ai-usage/route.ts` | one `report_key` per report, written once |
 | Extra usage granted; an App use counted | `meter_grants`, `app_uses` | `lib/meter-grants.ts`; `lib/app-uses.ts` | unique grant key; advisory lock per connection and universe |
@@ -421,11 +421,12 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261223120000_computer_job_input_added`
 253. `20261223160000_page_sales`
 254. `20261223170000_page_items`
-255. `20261225120000_computer_turn_seen_and_copy_name`
-256. `20261226030000_computer_job_input_number`
-257. `20261227090000_page_sales_numbers`
-258. `20261227090100_page_sales_refunded_minor`
-259. `20261227090200_page_sales_number_index`
+255. `20261224120000_bot_files_file_id_index`
+256. `20261225120000_computer_turn_seen_and_copy_name`
+257. `20261226030000_computer_job_input_number`
+258. `20261227090000_page_sales_numbers`
+259. `20261227090100_page_sales_refunded_minor`
+260. `20261227090200_page_sales_number_index`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`

@@ -3255,6 +3255,7 @@ model BotFile {
   @@index([botId, chatKind, chatRef])
   @@index([botId, personRef])
   @@index([expiresAt])
+  @@index([fileId])
   @@map("bot_files")
 }
 
