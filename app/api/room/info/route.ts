@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { universeColour } from '@/lib/universe-colour';
+import { hasAdminToken } from '@/lib/access-scope';
 
 /**
  * GET /api/room/info

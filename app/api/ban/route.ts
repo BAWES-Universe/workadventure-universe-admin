@@ -161,7 +161,7 @@ export async function POST(request: NextRequest) {
     }
     
     // Somebody with a role is banned only from above it (the game checks only that the banner may ban at all)
-    if (!(bannedBy && isSuperAdmin(bannedBy.email)) && !(await mayBan(worldData.universeId, bannedBy?.id ?? null, userToBan.id))) {
+    if (!(await mayBan(worldData.universeId, bannedBy?.id ?? null, userToBan.id, !!bannedBy && isSuperAdmin(bannedBy.email)))) {
       return NextResponse.json({ error: 'You can only ban people whose role is below yours' }, { status: 403 });
     }
 

@@ -125,12 +125,13 @@ export async function canModerateWorld(user: { id: string; isSuperAdmin?: boolea
 /**
  * Whether this person may ban that one from a world of the universe. A ban takes away what somebody manages there, so
  * one who holds a role above Member is banned only by somebody ranked above them; the owner is above everyone and is
- * never banned. Ranks are the universe's: somebody's highest role, or what their world tags stand for.
+ * never banned. Ranks are the universe's: somebody's highest role, or what their world tags stand for. A super admin
+ * acts for the platform: no rank stops them, though the owner still can't be banned.
  */
-export async function mayBan(universeId: string, bannerId: string | null, targetId: string): Promise<boolean> {
+export async function mayBan(universeId: string, bannerId: string | null, targetId: string, asSuperAdmin = false): Promise<boolean> {
   const universe = await prisma.universe.findUnique({ where: { id: universeId }, select: { ownerId: true } });
   if (universe?.ownerId === targetId) return false;
-  if (bannerId && universe?.ownerId === bannerId) return true;
+  if (asSuperAdmin || (bannerId && universe?.ownerId === bannerId)) return true;
   const userIds = [targetId, ...(bannerId ? [bannerId] : [])];
   const [members, tagged] = await Promise.all([
     prisma.universeMember.findMany({

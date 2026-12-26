@@ -165,6 +165,28 @@ run('a banned admin on PostgreSQL', () => {
     await prisma.user.deleteMany({ where: { id: { in: [lower, other] } } });
   });
 
+  it('lets a super admin ban an Admin from the game, and never the owner', async () => {
+    const platform = (await prisma.user.create({ data: { uuid: `ban-platform-${tag}`, name: 'platform', email: `platform-${tag}@example.test` } })).id;
+    const before = process.env.SUPER_ADMINS;
+    process.env.SUPER_ADMINS = `platform-${tag}@example.test`;
+    process.env.ADMIN_API_TOKEN = 'game-token';
+    const ban = async (target: string) =>
+      (
+        await gameBan(
+          new NextRequest('http://orbit.test/api/ban', {
+            method: 'POST',
+            headers: { Authorization: 'game-token' },
+            body: JSON.stringify({ uuidToBan: `ban-${target}-${tag}`, byUserUuid: `ban-platform-${tag}`, playUri: `http://play.test/@/ban-u-${tag}/b/room` }),
+          }),
+        )
+      ).status;
+
+    expect([await ban('owner'), await prisma.ban.count({ where: { userId: users.owner } }), await ban('admin')]).toEqual([403, 0, 200]);
+    process.env.SUPER_ADMINS = before;
+    if (before === undefined) delete process.env.SUPER_ADMINS;
+    await prisma.user.delete({ where: { id: platform } });
+  });
+
   it('lets somebody banned from a private universe take themselves out of it', async () => {
     await prisma.universe.update({ where: { id: universeId }, data: { isPublic: false } });
     await prisma.ban.create({ data: { userId: users.admin, universeId } });

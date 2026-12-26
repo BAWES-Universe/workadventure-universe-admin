@@ -184,7 +184,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       if (owner) return NextResponse.json({ error: 'The universe’s owner can’t be banned from its worlds' }, { status: 400 });
       // Somebody with a role is banned only from above it; super admins act for the platform
       const world = await prisma.world.findUniqueOrThrow({ where: { id }, select: { universeId: true } });
-      if (!sessionUser.isSuperAdmin && !(await mayBan(world.universeId, sessionUser.id, user.id))) {
+      if (!(await mayBan(world.universeId, sessionUser.id, user.id, sessionUser.isSuperAdmin))) {
         return NextResponse.json({ error: 'You can only ban people whose role is below yours' }, { status: 403 });
       }
 
