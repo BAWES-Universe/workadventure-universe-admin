@@ -1,6 +1,7 @@
 'use client';
 
 import { useLayoutEffect, useRef, useState } from 'react';
+import { leftWords } from '@/lib/left-screen-words';
 import { ARTIFACT_LEFT } from '@/lib/shared-page-policy';
 
 declare global {
@@ -27,12 +28,18 @@ export function otherSite(to: string, own: string): { name: string; address: str
 
 const CHOICE = 'inline-flex min-h-12 w-full max-w-80 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-full border px-[18px] text-[15px] font-bold text-white no-underline';
 
-/** Shown in place of a page that tried to send its reader to another website, the same words as in the game's window. */
+/**
+ * Shown in place of a page that tried to send its reader to another website: the same words as in the game's window, in
+ * the reader's browser language. It only ever appears in a browser, after the page was stopped.
+ */
 export function ArtifactLeftScreen({ to, own, back }: { to: string; own: string; back: () => void }) {
   const site = otherSite(to, own);
+  const { lang, dir, words } = leftWords(navigator.languages ?? []);
   return (
     <div
       role="alert"
+      lang={lang}
+      dir={dir}
       data-testid="artifactLeft"
       className="flex size-full min-h-[inherit] flex-col items-center gap-3 overflow-auto p-6 text-center text-white [justify-content:safe_center] [background:radial-gradient(circle_at_50%_35%,#2a1d47_0%,#15121f_70%)] [font-family:var(--font-inter),system-ui,sans-serif]"
     >
@@ -41,7 +48,7 @@ export function ArtifactLeftScreen({ to, own, back }: { to: string; own: string;
           <path d="M15.04 19.745c-.942 .55 -1.964 .976 -3.04 1.255a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3a12 12 0 0 0 8.5 3a12 12 0 0 1 .195 6.015M19 16v3m0 3v.01" />
         </svg>
       </span>
-      <h2 className="m-0 mt-2 max-w-[22ch] text-balance text-[22px] font-bold leading-tight [font-family:var(--font-space-grotesk),system-ui,sans-serif]">This page tried to send you to another website</h2>
+      <h2 className="m-0 mt-2 max-w-[22ch] text-balance text-[22px] font-bold leading-tight [font-family:var(--font-space-grotesk),system-ui,sans-serif]">{words.title}</h2>
       {site ? (
         // A long name wraps: cut off, its end (the part that says whose it is) would be the part not seen
         <p dir="ltr" data-testid="artifactLeftSite" className="m-0 inline-flex max-w-full items-center gap-2.5 rounded-xl border border-white/[.12] bg-white/[.06] px-[18px] py-2.5 text-[15px] font-bold">
@@ -52,14 +59,14 @@ export function ArtifactLeftScreen({ to, own, back }: { to: string; own: string;
         </p>
       ) : null}
       <p className="m-0 mb-2 max-w-[34ch] text-[14px] leading-relaxed text-white/70">
-        It isn&apos;t part of this page. Don&apos;t type a password there unless you know it.
+        {words.notPart}
       </p>
       <button type="button" data-testid="artifactLeftBack" onClick={back} className={`${CHOICE} border-transparent bg-[linear-gradient(90deg,#8629fc,#4156f6)] shadow-[0_8px_24px_-8px_rgba(134,41,252,.7)]`}>
-        Back to the page
+        {words.back}
       </button>
       {site ? (
         <a data-testid="artifactLeftOpen" href={site.address} target="_blank" rel="noopener noreferrer" className={`${CHOICE} border-white/[.14] bg-white/[.06]`}>
-          Open in a new tab
+          {words.open}
           <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <path d="M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6M11 13l9 -9M15 4h5v5" />
           </svg>
