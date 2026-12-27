@@ -333,7 +333,7 @@ function RemoveEmojiSheet({ universeId, emoji, onClose, onRemoved }: { universeI
       open
       onOpenChange={(open) => !open && onClose()}
       title={`Remove :${emoji.name}:?`}
-      description="Messages that used it will show its name instead. This can’t be undone."
+      description="Here, messages that used it will show its name instead. Copies already sent can still show elsewhere. This can’t be undone."
     >
       <div className="grid grid-cols-2 gap-3">
         <Button type="button" variant="outline" className="h-11" onClick={onClose}>

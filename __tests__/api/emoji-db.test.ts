@@ -164,6 +164,16 @@ run('universe emojis', () => {
     expect(await prisma.universeEmoji.count({ where: { id: theirs.id } })).toBe(0);
   });
 
+  it('tells whoever added one when someone else removes it, and nobody when they remove their own', async () => {
+    const theirs = await add(universe, 'ben', 'told_one', await png());
+    const own = await add(universe, 'ben', 'own_one', await png());
+    await removeEmoji({ universeId: universe, emojiId: theirs.id, userId: people.ada.id });
+    await removeEmoji({ universeId: universe, emojiId: own.id, userId: people.ben.id });
+    const notices = await prisma.userNotice.findMany({ where: { userId: people.ben.id, kind: 'emoji-removed', dedupeKey: { in: [`emoji-removed:${theirs.id}`, `emoji-removed:${own.id}`] } } });
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ title: ':told_one: was removed', body: 'ada removed your emoji from Team main.', href: `/admin/universes/${universe}/emoji` });
+  });
+
   it('asks a member with nothing of their own there to see an admin when it is full', async () => {
     const full = await makeUniverse('ask-admin');
     await join(full, 'amy');

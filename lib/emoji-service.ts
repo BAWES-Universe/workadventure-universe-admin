@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { addNotice } from '@/lib/notices';
 import { UNKNOWN_OUTCOME_WAIT_MS, WRITE_ROOM_MS } from '@/lib/artifact-service';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import {
@@ -270,11 +271,31 @@ export async function addEmoji(
 }
 
 /** `superAdmin`: set by Orbit's own route alone, so that an abusive one can be taken out of any universe. */
+/** Tells whoever added an emoji that someone else removed it. A notice that cannot be written leaves the removal done. */
+async function tellWhoAdded(removed: { id: string; name: string; addedById: string }, universeId: string, removerId: string) {
+  try {
+    const [remover, universe] = await Promise.all([
+      prisma.user.findUnique({ where: { id: removerId }, select: { name: true } }),
+      prisma.universe.findUnique({ where: { id: universeId }, select: { name: true } }),
+    ]);
+    await addNotice({
+      userId: removed.addedById,
+      kind: 'emoji-removed',
+      dedupeKey: `emoji-removed:${removed.id}`,
+      title: `:${removed.name}: was removed`,
+      body: `${remover?.name || 'An admin'} removed your emoji from ${universe?.name ?? 'a universe'}.`,
+      href: `/admin/universes/${universeId}/emoji`,
+    });
+  } catch (error) {
+    console.error('[Emoji] Could not tell who added it:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
 export async function removeEmoji(input: { universeId: string; emojiId: string; userId: string; superAdmin?: boolean }): Promise<void> {
-  await prisma.$transaction(async (tx) => {
+  const tell = await prisma.$transaction(async (tx) => {
     const emoji = await tx.universeEmoji.findFirst({
       where: { id: input.emojiId, universeId: input.universeId },
-      select: { id: true, addedById: true },
+      select: { id: true, name: true, addedById: true },
     });
     if (!emoji) throw notFound();
     if (!input.superAdmin) {
@@ -284,6 +305,9 @@ export async function removeEmoji(input: { universeId: string; emojiId: string; 
       }
     }
     // Removed by someone else a moment ago is removed
-    await tx.universeEmoji.deleteMany({ where: { id: emoji.id } });
+    const { count } = await tx.universeEmoji.deleteMany({ where: { id: emoji.id } });
+    const { addedById } = emoji;
+    return count > 0 && addedById && addedById !== input.userId ? { ...emoji, addedById } : null;
   });
+  if (tell) await tellWhoAdded(tell, input.universeId, input.userId);
 }
