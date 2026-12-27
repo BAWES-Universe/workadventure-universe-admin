@@ -269,14 +269,57 @@ type Line = { indent: number; aside: boolean; names: Set<string>; value: number 
 const braces = (text: string): number => text.split('{').length - text.split('}').length;
 const contentOf = (line: string): number => line.length - line.replace(/^[ \t-]+/, '').length;
 
+// The kinds of name written at a record's own level. One inside what is the value of a field, as "meta": {"name": "x"}, is not the next record's
+function topNames(line: string): Set<string> {
+  const kinds = new Set<string>();
+  const stack: boolean[] = [];
+  let fields = 0;
+  let last = ' ';
+  let at = 0;
+  for (const found of line.matchAll(PAIR_NAME)) {
+    const start = found.index + found[0].toLowerCase().indexOf(found[1].toLowerCase());
+    for (; at < start; at++) {
+      const mark = line[at];
+      if (mark === '{' || mark === '[') {
+        const field = last === ':' || last === '=';
+        stack.push(field);
+        if (field) fields++;
+      } else if ((mark === '}' || mark === ']') && stack.length) {
+        if (stack.pop()) fields--;
+      }
+      if (mark.trim()) last = mark;
+    }
+    if (!fields) kinds.add(found[1].toLowerCase());
+  }
+  return kinds;
+}
+
+// Where the last value written on a line as such a pair begins: only that one can run on to later lines. One inside another's brackets is part of that one, and passed over
+function lastValue(line: string): number | null {
+  let end: number | null = null;
+  let stop = 0;
+  for (const found of line.matchAll(PAIR_VALUE)) {
+    if (found.index < stop) continue;
+    end = found.index + found[0].length;
+    stop = leftOpen(line, null, 0, end).at;
+    if (stop >= line.length) break;
+  }
+  return end;
+}
+
 function pairLines(lines: string[]): Set<number> {
   const hidden = new Set<number>();
   const seen = new Map<number, Line>();
+  const done = new Set<number>();
   let walked = 0;
   let lost = false;
-  // The line of the value, and the lines it runs on to
+  // Lines followed again that another value had hidden, and the line from which all is hidden once that has cost too much
+  let trodden = 0;
+  let restFrom = lines.length;
+  // The line of the value, and the lines it runs on to, also where the line is already hidden for another
   const valueAt = (at: number, end: number) => {
-    if (hidden.has(at)) return;
+    if (done.has(at)) return;
+    done.add(at);
     hidden.add(at);
     const rest = lines[at].slice(end);
     let { quote, depth } = leftOpen(rest, null, 0);
@@ -292,22 +335,26 @@ function pairLines(lines: string[]): Set<number> {
         for (; after <= next; after++) hidden.add(after);
       }
     }
-    for (; after < lines.length && !hidden.has(after) && (quote || depth || (deeper && (!lines[after].trim() || indentOf(lines[after]) > indent))); after++) {
+    for (; after < restFrom && (quote || depth || (deeper && (!lines[after].trim() || indentOf(lines[after]) > indent))); after++) {
+      if (hidden.has(after) && ++trodden > WALKED_LINES) {
+        for (let rest = after; rest < restFrom; rest++) hidden.add(rest);
+        restFrom = after;
+        break;
+      }
       if (quote || depth) ({ quote, depth } = leftOpen(lines[after], quote, depth));
       hidden.add(after);
     }
   };
-  // A line's indent, whether it is aside, the kinds of name and the first value written on it, and how many more brackets it opens than it closes
+  // A line's indent, whether it is aside, the kinds of name at its own level and the last value written on it, and how many more brackets it opens than it closes
   const read = (at: number): Line => {
     let found = seen.get(at);
     if (!found) {
       const line = lines[at];
-      const value = /value/i.test(line) ? line.matchAll(PAIR_VALUE).next().value : undefined;
       found = {
         indent: indentOf(line),
         aside: ASIDE.test(line),
-        names: new Set(/name|key|label/i.test(line) ? [...line.matchAll(PAIR_NAME)].map((one) => one[1].toLowerCase()) : []),
-        value: value ? value.index + value[0].length : null,
+        names: /name|key|label/i.test(line) ? topNames(line) : new Set<string>(),
+        value: /value/i.test(line) ? lastValue(line) : null,
         braces: braces(line),
       };
       seen.set(at, found);
@@ -341,8 +388,8 @@ function pairLines(lines: string[]): Set<number> {
     if (!/name|key|label/i.test(line)) continue;
     const named = [...line.matchAll(PAIR_NAME)].filter((found) => secretNamed(found[2]));
     if (!named.length) continue;
-    const beside = line.matchAll(PAIR_VALUE).next().value;
-    if (beside) valueAt(at, beside.index + beside[0].length);
+    const beside = lastValue(line);
+    if (beside !== null) valueAt(at, beside);
     for (const found of named.length > 1 ? [named[0], named[named.length - 1]] : named) {
       const word = found[1].toLowerCase();
       const before = line.slice(0, found.index + found[0].toLowerCase().indexOf(word));
@@ -351,8 +398,8 @@ function pairLines(lines: string[]): Set<number> {
     }
     if (lost || walked > WALKED_LINES) {
       lines.forEach((one, other) => {
-        const found = one.matchAll(PAIR_VALUE).next().value;
-        if (found) valueAt(other, found.index + found[0].length);
+        const end = lastValue(one);
+        if (end !== null) valueAt(other, end);
       });
       break;
     }

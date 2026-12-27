@@ -704,6 +704,21 @@ describe('what an id names, and records written as pairs', () => {
     rmSync(join(home, 'Outputs/long-record.txt'), { force: true });
   }, 60_000);
 
+  // In a file of settings, where no rule for notes hides a line after one that speaks of a password
+  it.each([
+    ['a nested name at the same depth', '{\n  "name": "DB_PASSWORD",\n  "meta": {"name": "display"},\n  "value": "hunter22"\n}\n'],
+    ['a nested name in a list on one line', '{\n  "name": "DB_PASSWORD",\n  "tags": [{"name": "display"}],\n  "value": "hunter22"\n}\n'],
+    ['a nested name between, the value first', '{\n  "value": "hunter22",\n  "meta": {"name": "display"},\n  "name": "DB_PASSWORD"\n}\n'],
+    ['the second of two records on one line, its value on the next', '[{"name":"HOST","value":"db"},{"name":"PASSWORD","value":\n"hunter22"}]\n'],
+    ['the second of two records on one line, its value opening there', '[{"name":"HOST","value":"db"},{"name":"PASSWORD","value": {\n"is":"hunter22"}}]\n'],
+    ['a second record that starts on the line a value ends', '[{"name":"DB_PASSWORD","value":\n"x"},{"name":"API_TOKEN","value":\n"hunter22"}]\n'],
+  ])('hides %s, in a file of settings, in reads and searches', (_, content) => {
+    writeFileSync(join(home, 'Outputs/pairs.json'), content);
+    for (const shown of [run({ verb: 'read', path: 'Outputs/pairs.json' }).text, redactFileText(content)]) expect(shown).not.toContain('hunter22');
+    expect(JSON.stringify(run({ verb: 'search', query: 'hunter22', path: 'Outputs' }).matches)).not.toContain('hunter22');
+    rmSync(join(home, 'Outputs/pairs.json'), { force: true });
+  });
+
   it.each(['auth: |\n  Ym9iOmh1bnRlcjIy\n', 'auth: >-\n  Ym9iOmh1bnRlcjIy\n', '"auth": # set in May\n  Ym9iOmh1bnRlcjIy\n'])('hides a registry login on the line after %j', (content) => {
     for (const shown of show(content)) expect(shown).not.toContain('Ym9iOmh1bnRlcjIy');
   });
@@ -952,6 +967,25 @@ describe('a file that mentions a password is asked about first', () => {
     const allow = [{ path, sha256: asked.sha256! }];
     expect(look({ verb: 'search', query: 'orchid', path: 'Asked', allow }).matches).not.toEqual(expect.arrayContaining([expect.objectContaining({ path })]));
     expect(look({ verb: 'search', query: 'password', path: 'Asked', allow }).matches).toEqual(expect.arrayContaining([expect.objectContaining({ path })]));
+  });
+
+  // What makes each of these a login comes after more than is read around its first sign
+  it.each([
+    ['an address', `port 5432\nhttps://u:${'a'.repeat(1000)}@example.test\n`],
+    ['a user option', `port 5432\ncurl --user ${'a'.repeat(1000)}:x example.test\n`],
+    ['a short user option', `port 5432\ncurl -u ${'a'.repeat(1000)}:x example.test\n`],
+    ['a Basic header', `port 5432\nBasic ${Buffer.from(`u:${'a'.repeat(1000)}`).toString('base64')}\n`],
+    ['a registry setting', `port 5432\nauth=${Buffer.from(`u:${'a'.repeat(1000)}`).toString('base64')}\n`],
+  ])('asks before reading a file with a very long login in %s', (_, content) => {
+    const path = put('long.txt', content);
+    const answer = look({ verb: 'read', path });
+    expect(answer).toMatchObject({ needsYes: true });
+    expect(answer).not.toHaveProperty('text');
+  });
+
+  it('asks nothing about long addresses that carry no login', () => {
+    const path = put('links.txt', `see https://example.test/${'a'.repeat(1000)}\nand https://example.test/b?x=1 then more words\n`);
+    expect(look({ verb: 'read', path })).not.toHaveProperty('needsYes');
   });
 
   it('reads it after the yes, still without the password lines, and asks again once it changed', () => {

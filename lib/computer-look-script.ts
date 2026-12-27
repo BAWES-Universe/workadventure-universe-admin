@@ -286,15 +286,47 @@ def secret_pair(raw):
     low = raw.casefold()
     return ('name' in low or 'key' in low or 'label' in low) and any(secret_named(found.group(2)) for found in PAIR_NAME.finditer(raw))
 
+def top_names(line):
+    # The kinds of name written at a record's own level. One inside what is the value of a field, as "meta": {"name": "x"}, is not the next record's
+    kinds, stack, fields, last, at = set(), [], 0, ' ', 0
+    for found in PAIR_NAME.finditer(line):
+        for mark in line[at:found.start(1)]:
+            if mark in '{[':
+                stack.append(last in ':=')
+                fields += stack[-1]
+            elif mark in '}]' and stack:
+                fields -= stack.pop()
+            if not mark.isspace():
+                last = mark
+        at = found.start(1)
+        if not fields:
+            kinds.add(found.group(1).lower())
+    return kinds
+
+def last_value(line):
+    # Where the last value written on a line as such a pair begins: only that one can run on to later lines. One inside another's brackets is part of that one, and passed over
+    end, stop = None, 0
+    for found in PAIR_VALUE.finditer(line):
+        if found.start() >= stop:
+            end = found.end()
+            stop = left_open(line, None, 0, end)[2]
+            if stop >= len(line):
+                break
+    return end
+
 def pair_lines(lines):
     # (the lines to hide, whether a record went on further than it is followed)
-    hidden, seen = set(), {}
+    hidden, seen, done = set(), {}, set()
     walked, lost = 0, False
+    # Lines followed again that another value had hidden, and the line from which all is hidden once that has cost too much
+    trodden, rest_from = 0, len(lines)
 
     def value_at(at, end):
-        # The line of the value, and the lines it runs on to
-        if at in hidden:
+        # The line of the value, and the lines it runs on to, also where the line is already hidden for another
+        nonlocal trodden, rest_from
+        if at in done:
             return
+        done.add(at)
         hidden.add(at)
         rest = lines[at][end:]
         quote, depth, _ = left_open(rest, None, 0)
@@ -310,20 +342,26 @@ def pair_lines(lines):
                 quote, depth, _ = left_open(lines[next_one].strip(), None, 0)
                 hidden.update(range(after, next_one + 1))
                 after = next_one + 1
-        while after < len(lines) and after not in hidden and (quote or depth or (deeper and (not lines[after].strip() or indent_of(lines[after]) > indent))):
+        while after < rest_from and (quote or depth or (deeper and (not lines[after].strip() or indent_of(lines[after]) > indent))):
+            if after in hidden:
+                trodden += 1
+                if trodden > WALKED_LINES:
+                    hidden.update(range(after, rest_from))
+                    rest_from = after
+                    break
             if quote or depth:
                 quote, depth, _ = left_open(lines[after], quote, depth)
             hidden.add(after)
             after += 1
 
     def read(at):
-        # A line's indent, whether it is aside, the kinds of name and the first value written on it, and how many more brackets it opens than it closes
+        # A line's indent, whether it is aside, the kinds of name at its own level and the last value written on it, and how many more brackets it opens than it closes
         if at not in seen:
             line = lines[at]
             low = line.casefold()
-            names = {found.group(1).lower() for found in PAIR_NAME.finditer(line)} if 'name' in low or 'key' in low or 'label' in low else ()
-            value = PAIR_VALUE.search(line) if 'value' in low else None
-            seen[at] = (indent_of(line), bool(ASIDE.match(line)), names, value.end() if value else None, line.count('{') - line.count('}'))
+            names = top_names(line) if 'name' in low or 'key' in low or 'label' in low else ()
+            value = last_value(line) if 'value' in low else None
+            seen[at] = (indent_of(line), bool(ASIDE.match(line)), names, value, line.count('{') - line.count('}'))
         return seen[at]
 
     def walk(at, word, step, depth):
@@ -361,9 +399,9 @@ def pair_lines(lines):
         named = [found for found in PAIR_NAME.finditer(line) if secret_named(found.group(2))]
         if not named:
             continue
-        beside = PAIR_VALUE.search(line)
-        if beside:
-            value_at(at, beside.end())
+        beside = last_value(line)
+        if beside is not None:
+            value_at(at, beside)
         for found in (named[0], named[-1]) if len(named) > 1 else named:
             word, before, after = found.group(1).lower(), line[:found.start(1)], line[found.end():]
             walk(at, word, 1, max(0, after.count('{') - after.count('}')))
@@ -372,9 +410,9 @@ def pair_lines(lines):
         if lost or walked > WALKED_LINES:
             lost = True
             for other, one in enumerate(lines):
-                found = PAIR_VALUE.search(one) if 'value' in one.casefold() else None
-                if found:
-                    value_at(other, found.end())
+                end = last_value(one) if 'value' in one.casefold() else None
+                if end is not None:
+                    value_at(other, end)
             break
     return hidden, lost
 
@@ -875,6 +913,15 @@ FOLDED = str.maketrans({'\u0130': 'i', '\u0131': 'i', '\u017f': 's', '\u212a': '
 def folded(text):
     return text.translate(FOLDED).lower()
 
+# What needs more after it than a window may hold, as a login before the "@" of an address: a window that ends inside one is taken to mention a password
+CUT_SHORT = {word: re.compile(shape) for word, shape in (
+    ('://', r'://[^\s/]*\Z'),
+    ('--user', r'(?i)--user\s+[^\s:]*\Z'),
+    ('-u', r'(?i)-u\s+[^\s:]*\Z'),
+    ('basic', r'(?i)\bbasic\s+[A-Za-z0-9+/_=-]*\Z'),
+    ('auth', r'(?i)(?<![A-Za-z0-9])_?auth["\']?\s*[:=]\s*["\']?[A-Za-z0-9+/_=-]*\Z'),
+)}
+
 def mentions(handle, relative):
     """True when the file's name or content speaks of a password or key. Also true when that could not be checked in time: it then stays closed."""
     until = time.time() + MENTION_SECONDS
@@ -899,7 +946,10 @@ def mentions(handle, relative):
             before, after = (60, 40) if judge is NAMED else (120, 4200 if word == 'eyj' or judge is split_login else 200)
             at = low.find(word, begun)
             while 0 <= at < ends:
-                window = piece[whole_word(piece, max(0, at - before), -1):whole_word(piece, min(len(piece), at + len(word) + after), 1)]
+                stop = whole_word(piece, min(len(piece), at + len(word) + after), 1)
+                window = piece[whole_word(piece, max(0, at - before), -1):stop]
+                if stop < len(piece) and word in CUT_SHORT and CUT_SHORT[word].search(window):
+                    return True
                 if (number, window) not in harmless:
                     if judge(window):
                         return True
