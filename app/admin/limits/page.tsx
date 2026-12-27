@@ -126,7 +126,6 @@ function TypedSheet({ row, onClose, onSaved }: { row: Typed | null; onClose: () 
             save();
           }}
         >
-          <p className="text-sm text-muted-foreground">{row.description}</p>
           <div className="flex items-center gap-3">
             <Input className="h-12" inputMode="decimal" aria-label={row.title} placeholder="Type an amount" value={text} onChange={(event) => setText(event.target.value)} />
             <span className="whitespace-nowrap text-sm text-muted-foreground">{row.unit}</span>
