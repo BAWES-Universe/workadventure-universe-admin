@@ -38,6 +38,7 @@ import { recordGrant } from '@/lib/meter-grants';
 import { STEP_LABEL_FALLBACK } from '@/lib/computer-redact';
 import { mintJobToken, TOKEN_LIFE_MS, TOKEN_RENEW_EVERY_SECONDS, verifyJobToken } from '@/lib/computer-token';
 import { startStateOf } from '@/lib/computer-values';
+import { monthOf } from '@/lib/meter-values';
 import { CLAIM_MS, dbImageStore } from '@/lib/agent37/image';
 import { checkScreen, openScreen, screenTicket } from '@/lib/computer-screen';
 import { CONTROL_TIMING } from '@/lib/computer-control';
@@ -61,6 +62,8 @@ import {
   liftWindDown,
   planEffect,
   recordFinishIntent,
+  completeFinishIntents,
+  FINISH_INTENT_GRACE_MS,
   renewJob,
   getJob,
   reportProgress,
@@ -2374,34 +2377,55 @@ run('a Brick’s computer, in a real database', () => {
         expect(await decision(unconfirmed.a)).toMatchObject({ state: 'pending', basis: 'effect_unresolved' });
       });
 
+      // A pair of readers side by side on one Brick, started at `at`
+      const pairOn = async (sara: { brickId: string; id: string }, at: Date) => {
+        const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A', writes: false }, at);
+        const b = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B', writes: false }, at);
+        if (!a.ok || !b.ok) throw new Error('no');
+        expect([a.job.status, b.job.status]).toEqual(['running', 'running']);
+        return { a: a.job.id, b: b.job.id };
+      };
+
       it('free only up to the give-back bound a month: past it the next one is judged as any failure of ours, and an earlier month does not count (Opus on #1057, M2)', async () => {
         await seedGiveBackLimits({ goodwillPerPersonPerMonth: 1 });
         const sara = await person('sara');
         await giveComputer(sara.brickId, sara.id);
-        const pair = async (at: Date) => {
-          const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A', writes: false }, at);
-          const b = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B', writes: false }, at);
-          if (!a.ok || !b.ok) throw new Error('no');
-          expect([a.job.status, b.job.status]).toEqual(['running', 'running']);
-          return { a: a.job.id, b: b.job.id };
-        };
-        const first = await pair(NOW);
-        await giveUp(first.a, minutes(11));
+        // A fixed time in the middle of next month (UTC, the meter's calendar): every ending below falls in that one month whatever day the test runs, and it is after the real clock the rows are stamped by
+        const mid = new Date(Date.UTC(NOW.getUTCFullYear(), NOW.getUTCMonth() + 1, 15, 12));
+        const at = (n: number) => new Date(mid.getTime() + n * 60_000);
+        const first = await pairOn(sara, at(0));
+        await giveUp(first.a, at(11));
         expect(await decision(first.a)).toMatchObject({ state: 'given', basis: 'orbit_fault', reason: 'browser_shared' });
         expect(await row(first.a)).toMatchObject({ runnerFault: false });
-        await finishJob(first.b, 'done', minutes(12));
+        await finishJob(first.b, 'done', at(12));
 
-        const second = await pair(minutes(13));
-        await giveUp(second.a, minutes(24));
+        const second = await pairOn(sara, at(13));
+        await giveUp(second.a, at(24));
         expect(await decision(second.a)).not.toMatchObject({ basis: 'orbit_fault' });
-        await finishJob(second.b, 'done', minutes(25));
+        await finishJob(second.b, 'done', at(25));
 
         // The free one counted is from another month: the bound starts again
-        const lastMonth = new Date(Date.UTC(NOW.getUTCFullYear(), NOW.getUTCMonth(), 1) - 60_000);
-        await prisma.computerJob.update({ where: { id: first.a }, data: { endedAt: lastMonth } });
-        const third = await pair(minutes(26));
-        await giveUp(third.a, minutes(37));
+        await prisma.computerJob.update({ where: { id: first.a }, data: { endedAt: new Date(monthOf(mid).start.getTime() - 60_000) } });
+        const third = await pairOn(sara, at(26));
+        await giveUp(third.a, at(37));
         expect(await decision(third.a)).toMatchObject({ state: 'given', basis: 'orbit_fault', reason: 'browser_shared' });
+      });
+
+      it('the bound starts again at the turn of the month: one free on the last evening of a month, the next free again just after midnight UTC', async () => {
+        await seedGiveBackLimits({ goodwillPerPersonPerMonth: 1 });
+        const sara = await person('sara');
+        await giveComputer(sara.brickId, sara.id);
+        // Explicit dates, after the real clock: 31 January 23:30 UTC next year, and the 1st of February just after
+        const turn = new Date(Date.UTC(NOW.getUTCFullYear() + 1, 1, 1));
+        const at = (n: number) => new Date(turn.getTime() + n * 60_000);
+        const late = await pairOn(sara, at(-30));
+        await giveUp(late.a, at(-19));
+        expect(await decision(late.a)).toMatchObject({ state: 'given', basis: 'orbit_fault', reason: 'browser_shared' });
+        await finishJob(late.b, 'done', at(-18));
+
+        const early = await pairOn(sara, at(-5));
+        await giveUp(early.a, at(6));
+        expect(await decision(early.a)).toMatchObject({ state: 'given', basis: 'orbit_fault', reason: 'browser_shared' });
       });
 
       it('with no give-back bound readable from Limits, nothing is free on this basis: it is judged as any failure of ours', async () => {
@@ -2434,6 +2458,68 @@ run('a Brick’s computer, in a real database', () => {
         const { a } = await twoReaders();
         await giveUp(a, minutes(11), 'agent');
         expect(await decision(a)).not.toMatchObject({ basis: 'orbit_fault' });
+      });
+
+      describe('committed first as a finish intent: the basis is kept with it, and the ending is judged the same however it is completed', () => {
+        const commit = (jobId: string, at: Date, basis: 'browser_shared' | 'pool' | null = 'browser_shared', outcome: 'failed' | 'done' = 'failed', cause: 'ours' | 'agent' = 'ours') =>
+          recordFinishIntent(jobId, { outcome, cause, why: busy, turns: null, run: 'run-1', generation: 0, epoch: 0, basis }, at);
+
+        it('the intent keeps the basis and shows it in the finish still to be sent', async () => {
+          const { a } = await twoReaders();
+          const kept = await commit(a, minutes(11));
+          expect(kept).toMatchObject({ ok: true, already: false, pending: { outcome: 'failed', cause: 'ours', basis: 'browser_shared' } });
+          expect(await prisma.computerFinishIntent.findUnique({ where: { jobId: a } })).toMatchObject({ basis: 'browser_shared' });
+          expect((await getJob(a))?.finishPending).toMatchObject({ basis: 'browser_shared' });
+        });
+
+        it('its finish, sent with no basis, ends as the intent said: given back free once the records bear it out', async () => {
+          const { a, b } = await twoReaders();
+          await commit(a, minutes(11));
+          await finishJobUnder(a, null, 'failed', minutes(11), busy, 'ours', null, 'run-1');
+          expect(await row(a)).toMatchObject({ status: 'failed', runnerFault: false });
+          expect(await decision(a)).toMatchObject({ state: 'given', basis: 'orbit_fault', reason: 'browser_shared', causeHint: 'ours' });
+          expect(await row(b)).toMatchObject({ status: 'running' });
+        });
+
+        it('the sweep that completes an intent whose finish never came gives it back free as well', async () => {
+          const { a } = await twoReaders();
+          await commit(a, minutes(11));
+          expect(await completeFinishIntents(new Date(minutes(11).getTime() + FINISH_INTENT_GRACE_MS + 1000), 50)).toBeGreaterThanOrEqual(1);
+          expect(await row(a)).toMatchObject({ status: 'failed', runnerFault: false });
+          expect(await decision(a)).toMatchObject({ state: 'given', basis: 'orbit_fault', reason: 'browser_shared' });
+        });
+
+        it('a kept basis is checked as a finish’s is: alone on the computer, it is judged as any failure of ours', async () => {
+          const { a } = await oneReader();
+          await commit(a, minutes(11));
+          await finishJobUnder(a, null, 'failed', minutes(11), busy, 'ours', null, 'run-1');
+          const lone = await decision(a);
+          expect(lone).not.toBeNull();
+          expect(lone).not.toMatchObject({ basis: 'orbit_fault' });
+        });
+
+        it('a basis the intent kept is never overridden by its finish, and a finish’s basis never rewrites an intent kept without one', async () => {
+          const plain = await twoReaders();
+          await commit(plain.a, minutes(11), null);
+          await finishJobUnder(plain.a, null, 'failed', minutes(11), busy, 'ours', null, 'run-1', undefined, 'browser_shared');
+          expect(await decision(plain.a)).not.toMatchObject({ basis: 'orbit_fault' });
+        });
+
+        it('kept only for a failure: a done intent, or the pool’s basis, keeps none', async () => {
+          const done = await twoReaders();
+          expect(await commit(done.a, minutes(11), 'browser_shared', 'done')).toMatchObject({ ok: true, pending: { basis: null } });
+          expect(await prisma.computerFinishIntent.findUnique({ where: { jobId: done.a } })).toMatchObject({ basis: null });
+          const pool = await twoReaders();
+          expect(await commit(pool.a, minutes(11), 'pool')).toMatchObject({ ok: true, pending: { basis: null } });
+          expect(await prisma.computerFinishIntent.findUnique({ where: { jobId: pool.a } })).toMatchObject({ basis: null });
+        });
+
+        it('an intent that calls the failure the agent’s is not made free by the basis it keeps', async () => {
+          const { a } = await twoReaders();
+          await commit(a, minutes(11), 'browser_shared', 'failed', 'agent');
+          await finishJobUnder(a, null, 'failed', minutes(11), busy, 'agent', null, 'run-1');
+          expect(await decision(a)).not.toMatchObject({ basis: 'orbit_fault' });
+        });
       });
     });
   });

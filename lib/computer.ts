@@ -80,6 +80,7 @@ import {
   type PausedWhy,
   CLEAN_CLAIM_STALE_MS,
   needsBrowserAlone,
+  FINISH_BASES,
   type FinishBasis,
 } from '@/lib/computer-values';
 import {
@@ -2857,6 +2858,9 @@ export async function finishJob(jobId: string, outcome: 'done' | 'failed', now: 
   return (await finishWith(jobId, { outcome, now, why, cause, turns, run }, owner ? { owner: { epoch: owner.epoch ?? null }, intentFirst: true } : {})).job;
 }
 
+/** The basis an intent keeps, read back: only one Orbit knows counts, anything else is none. */
+const intentBasis = (basis: string | null | undefined): FinishBasis | null => (FINISH_BASES as readonly string[]).includes(basis ?? '') ? (basis as FinishBasis) : null;
+
 /** What a runner said when it finished a job, or committed to doing so. */
 interface Said {
   outcome: 'done' | 'failed';
@@ -2870,13 +2874,15 @@ interface Said {
 }
 
 /** What the runner's kept intent says, as a finish says it. */
-const saidByIntent = (intent: { outcome: string; why: string | null; cause: string | null; turns: number[]; run: string | null }, now: Date): Said => ({
+const saidByIntent = (intent: { outcome: string; why: string | null; cause: string | null; turns: number[]; run: string | null; basis: string | null }, now: Date): Said => ({
   outcome: intent.outcome === 'done' ? 'done' : 'failed',
   now,
   why: intent.why,
   cause: intent.cause === 'ours' || intent.cause === 'agent' ? intent.cause : null,
   turns: intent.turns.length > 0 ? intent.turns : null,
   run: intent.run,
+  // The basis the runner committed with is judged as a finish's would be (an intent first, then its finish, a replacement's or the sweep's, all end the same way)
+  basis: intentBasis(intent.basis),
 });
 
 /**
@@ -5698,15 +5704,18 @@ export interface FinishPending {
   /** The turns the runner judged failed, and its one sentence about why: what a replacement sends with the finish, exactly. */
   turns: number[];
   why: string | null;
+  /** What the committed failure rests on (`browser_shared`), sent with the finish as it was with the intent. */
+  basis: FinishBasis | null;
   at: Date;
 }
-const pendingOf = (intent: { outcome: string; cause: string | null; run: string | null; generation: number | null; turns: number[]; why: string | null; createdAt: Date }): FinishPending => ({
+const pendingOf = (intent: { outcome: string; cause: string | null; run: string | null; generation: number | null; turns: number[]; why: string | null; basis: string | null; createdAt: Date }): FinishPending => ({
   outcome: intent.outcome === 'done' ? 'done' : 'failed',
   cause: intent.cause === 'ours' || intent.cause === 'agent' ? intent.cause : null,
   run: intent.run,
   generation: intent.generation,
   turns: intent.turns,
   why: intent.why,
+  basis: intentBasis(intent.basis),
   at: intent.createdAt,
 });
 
@@ -5720,8 +5729,9 @@ export interface FinishIntentInput {
   generation?: number | null;
   /** The ownership epoch the runner owns the job by (none = a runner that knows none, good only for a job nobody claimed): an intent from a worker that does not own the job is stale and superseded. */
   epoch?: EpochSaid;
-  /** What the stop rests on: `pool` = the runner gives up only because the pool refused its calls. Then a call admitted for its turn (or a later one) of the run answers it stale. */
-  basis?: 'pool' | null;
+  /** What the stop rests on: `pool` = the runner gives up only because the pool refused its calls. Then a call admitted for its turn (or a later one) of the run answers it stale. `browser_shared` = a failure as ours
+   * because another job held the computer (GPT audit finding 5): kept with the intent and checked by Orbit when the job ends (`sharedBasisHolds`), exactly as on a finish. */
+  basis?: 'pool' | FinishBasis | null;
 }
 
 /**
@@ -5754,7 +5764,7 @@ export async function recordFinishIntent(jobId: string, input: FinishIntentInput
       // A stop that rests on the pool alone, decided under the same lock as the admission of a call: if a call was admitted for this turn (or a later one) of the run, capacity came back and the work goes on. Nothing is written
       if (input.basis === 'pool' && (await hasTurnAdmitted(tx, jobId, { fromTurn: input.turns && input.turns.length > 0 ? Math.min(...input.turns) : null, run: input.run }))) return { ok: false as const, reason: 'stale' as const };
       const made = await tx.computerFinishIntent.create({
-        data: { jobId, outcome: input.outcome, cause: input.outcome === 'failed' ? (input.cause ?? null) : null, why: input.outcome === 'failed' ? (input.why ?? null)?.slice(0, 2000) ?? null : null, turns: input.turns ?? [], run: input.run ?? null, generation: input.generation ?? null, createdAt: now },
+        data: { jobId, outcome: input.outcome, cause: input.outcome === 'failed' ? (input.cause ?? null) : null, why: input.outcome === 'failed' ? (input.why ?? null)?.slice(0, 2000) ?? null : null, turns: input.turns ?? [], run: input.run ?? null, generation: input.generation ?? null, basis: input.outcome === 'failed' && input.basis === 'browser_shared' ? input.basis : null, createdAt: now },
       });
       // Every key ends in the same transaction: a call authorized after this commit finds its key dead, and a key made after it is refused
       await revokeJobTokens(jobId, now, undefined, tx);
@@ -5769,7 +5779,7 @@ export async function recordFinishIntent(jobId: string, input: FinishIntentInput
  * Ends a job as its kept intent said, only while Brick has it (checked in the very write that lands the ending: a take-over that wins leaves the intent pending, for a later pass after the hand-back), as of the moment the
  * runner committed (`at`: the wait for this pass is not the person's time). True only when THIS call wrote the ending (two passes that select the same intent never both count it). Safe to say twice.
  */
-async function completeIntent(intent: { jobId: string; outcome: string; why: string | null; cause: string | null; turns: number[]; run: string | null }, at: Date, startNextAt?: Date): Promise<boolean> {
+async function completeIntent(intent: { jobId: string; outcome: string; why: string | null; cause: string | null; turns: number[]; run: string | null; basis: string | null }, at: Date, startNextAt?: Date): Promise<boolean> {
   const done = await finishWith(intent.jobId, saidByIntent(intent, at), { brick: true, startNextAt });
   return done.ended;
 }

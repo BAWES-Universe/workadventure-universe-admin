@@ -993,6 +993,13 @@ describe('the bot server’s calls', () => {
     lib.recordFinishIntent.mockResolvedValueOnce({ ok: false, reason: 'stale' } as never);
     await jobAction(asBot('/x', { body: { action: 'finish-intent', outcome: 'failed', cause: 'ours', turns: [3], run: 'r1', basis: 'pool' } }), jobParams);
     expect(lib.recordFinishIntent).toHaveBeenLastCalledWith(JOB, expect.objectContaining({ turns: [3], run: 'r1', basis: 'pool' }));
+    // A stop because another job held the computer says so too: kept with the intent and checked when the job ends; any other basis is refused
+    lib.recordFinishIntent.mockResolvedValueOnce({ ok: true, already: false, pending: { ...pending, basis: 'browser_shared' } } as never);
+    await jobAction(asBot('/x', { body: { action: 'finish-intent', outcome: 'failed', cause: 'ours', run: 'r1', basis: 'browser_shared' } }), jobParams);
+    expect(lib.recordFinishIntent).toHaveBeenLastCalledWith(JOB, expect.objectContaining({ basis: 'browser_shared' }));
+    const calls = lib.recordFinishIntent.mock.calls.length;
+    expect((await jobAction(asBot('/x', { body: { action: 'finish-intent', outcome: 'failed', cause: 'ours', basis: 'trust_me' } }), jobParams)).status).toBe(400);
+    expect(lib.recordFinishIntent.mock.calls.length).toBe(calls);
     lib.recordFinishIntent.mockResolvedValueOnce({ ok: true, already: true, pending } as never);
     expect(await (await jobAction(asBot('/x', { body: { action: 'finish-intent', outcome: 'done' } }), jobParams)).json()).toMatchObject({ ok: true, already: true });
     for (const reason of ['stale', 'cutoff']) {
