@@ -496,6 +496,8 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
   if (key) {
     const same = await tx.brickItemRun.findFirst({ where: { itemId: row.id, requestKey: key }, select: { id: true, state: true } });
     if (same) return { ok: true, item: view, run: runInfo(same, true) };
+    // The same "Go on" again, also after what it let go on has run: it is answered, and nothing more is started
+    if (row.heldGoOnKey === key) return { ok: true, item: view };
   }
   if (row.state === 'paused') {
     if (row.pausedBy === 'brick_deleted') return { ok: false, status: 409, code: 'off', error: 'This Brick is switched off' };
@@ -549,7 +551,7 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
   // its work saved, and no second run is added beside it. The claim checks the room again. Asked twice it is the same. On their own account
   // this tap is what lets it go on: the claim never does that by itself.
   if (row.state === 'on' && row.heldSince !== null) {
-    return { ok: true, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data: { nextDueAt: now, ...(onUniverse ? {} : { heldGoOnRef: bot.aiProviderRef }) } })) };
+    return { ok: true, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data: { nextDueAt: now, ...(key ? { heldGoOnKey: key } : {}), ...(onUniverse ? {} : { heldGoOnRef: bot.aiProviderRef }) } })) };
   }
 
   // The run waits "queued" until the bot server asks for work: the claim makes it the person's run with its lease, after the same checks
@@ -2124,19 +2126,20 @@ export async function markAsked(runId: string): Promise<{ ok: true; asked: boole
   return { ok: true, asked: count > 0 };
 }
 
-export const heldToldSchema = z.object({ waitId: z.string().trim().min(1).max(64), eventId: z.string().trim().min(1).max(255).optional() }).strict();
+export const heldToldSchema = z.object({ waitId: z.string().trim().min(1).max(64), eventId: z.string().trim().min(1).max(255).optional(), delivery: z.string().trim().min(1).max(64).optional() }).strict();
 
 /**
  * The bot server said, to the person, that their goal or task is waiting (a `held` notice from the due call). Call it only after it was
  * said: a notice that is never confirmed is handed out again by a later due call. Only the wait it names is marked, so a late
- * confirm from an earlier wait, or for an item that has since carried on, marks nothing. Answers whether it was kept.
+ * confirm from an earlier wait, or for an item that has since carried on, marks nothing. One wait can be told more than once, so a
+ * confirm that names its message (`delivery`) marks only that telling. Answers whether it was kept.
  */
-export async function markHeldTold(itemId: string, waitId: string, eventId?: string): Promise<{ ok: true; told: boolean } | { ok: false; status: 404; error: string }> {
+export async function markHeldTold(itemId: string, waitId: string, eventId?: string, delivery?: string): Promise<{ ok: true; told: boolean } | { ok: false; status: 404; error: string }> {
   const since = new Date(waitId);
   const item = await prisma.brickItem.findUnique({ where: { id: itemId }, select: { id: true } });
   if (!item) return { ok: false, status: 404, error: 'Item not found' };
   if (Number.isNaN(since.getTime())) return { ok: true, told: false };
-  const { count } = await prisma.brickItem.updateMany({ where: { id: itemId, heldSince: since, heldToldAt: null }, data: { heldToldAt: new Date(), heldTimes: { increment: 1 }, ...(eventId ? { heldEventId: eventId } : {}) } });
+  const { count } = await prisma.brickItem.updateMany({ where: { id: itemId, heldSince: since, heldToldAt: null, ...(delivery ? { heldDelivery: delivery } : {}) }, data: { heldToldAt: new Date(), heldTimes: { increment: 1 }, ...(eventId ? { heldEventId: eventId } : {}) } });
   return { ok: true, told: count > 0 };
 }
 
