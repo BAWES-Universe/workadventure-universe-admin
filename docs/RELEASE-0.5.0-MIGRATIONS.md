@@ -104,14 +104,17 @@ A database that applied the earlier 246 (dev and local ones) keeps working: `mig
 ```sql
 BEGIN;
 SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0));
-WITH "moved" AS (
+WITH "named" AS (
+  SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL
+  UNION ALL SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') FROM "bot_files" WHERE "url" IS NOT NULL
+), "listed" AS (
+  SELECT regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
+  UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL
+), "moved" AS (
   UPDATE "bot_file_removal_queue" r SET "handed_at" = COALESCE(r."handed_at", now() AT TIME ZONE 'UTC')
   WHERE r."removed_at" IS NULL
-    AND NOT EXISTS (SELECT 1 FROM "bot_files" f WHERE f."file_id" = r."file_id"
-                    OR regexp_replace(split_part(split_part(f."url", '#', 1), '?', 1), '^.*/', '') = r."file_id")
-    AND NOT (r."waits_for_lists" AND EXISTS (SELECT 1 FROM "nearby_shared_items" n
-                    WHERE regexp_replace(replace(split_part(split_part(n."link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') = r."file_id"
-                    OR regexp_replace(n."file_id", '^.*/', '') = r."file_id"))
+    AND NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
+    AND NOT EXISTS (SELECT 1 FROM "listed" l WHERE r."waits_for_lists" AND l."id" = r."file_id")
   RETURNING r."id", r."bot_id", r."bucket", r."file_id", r."created_at"
 )
 INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id", "created_at")
