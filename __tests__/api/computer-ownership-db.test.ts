@@ -1185,9 +1185,10 @@ run('one owner per computer job: every write is decided in the write that lands 
       const { jobId } = await running('s-broker-after');
       const ea = await claimed(jobId, 'rA');
       let overtaken = false;
-      // After the key was written on the machine (the prepare reads the job once more), B claims
+      // As the key is written on the machine (the prepare reads the job once more), B claims. The command that writes it, not the first one to arrive: others, some
+      // sent behind an earlier step, reach the machine at times of their own
       const execSpy = jest.spyOn(fake, 'exec').mockImplementation(async (...args: Parameters<FakeComputerProvider['exec']>) => {
-        if (!overtaken) {
+        if (!overtaken && String(args[1]).includes('relay.json')) {
           overtaken = true;
           await claimed(jobId, 'rB', minutes(2));
         }
