@@ -16,7 +16,7 @@ const schema = z
     viewer: viewerSchema,
     order: z.string().trim().min(1).max(100).optional(),
     start: z.boolean().optional(),
-    /** With a start: the window told the buyer that the seller sees their name. Without it no name is kept. */
+    /** With a start: the window told the buyer that the seller sees their name and avatar. Without it, or for a guest, no name is kept. */
     named: z.boolean().optional(),
     /** The window's own id for this tap (never the page's): the same one again finds the order it made. */
     intentId: intentId.optional(),
@@ -96,7 +96,7 @@ export const POST = artifactRoute('POST /api/artifacts/:id/pay', 'game', schema,
   }
   if (body.intentId && !buyerKey) throw new ArtifactError('buyer_required', 400, 'Say who is asking.');
   const visitor = person.signedIn ? `game:${person.identifier}` : `game-guest:${person.name ?? ''}:${body.viewer.chat?.ref ?? ''}`;
-  const outcome = await startCheckout({ artifactId: params.id, visitor, intentId: body.intentId, buyerKey: body.intentId ? buyerKey : null, alsoBuyerKeys, seesLatest, shownVersion: body.shownVersion ?? null, basket: body.basket, buyerName: body.named ? person.name ?? null : null });
+  const outcome = await startCheckout({ artifactId: params.id, visitor, intentId: body.intentId, buyerKey: body.intentId ? buyerKey : null, alsoBuyerKeys, seesLatest, shownVersion: body.shownVersion ?? null, basket: body.basket, buyerName: body.named && accountId ? person.name ?? null : null });
   if (outcome.status === 'ok') return { orderId: outcome.orderId, checkoutUrl: outcome.checkoutUrl, amount: outcome.amount, currency: outcome.currency, app: outcome.app, reused: outcome.reused, buyer };
   if (outcome.status === 'sold_out') throw new ArtifactError('sold_out', 409, 'One of these is sold out now.');
   if (outcome.status === 'price_changed') throw new ArtifactError('price_changed', 409, 'The prices changed. Look at the order again.');

@@ -11,7 +11,7 @@ import { defaultWoka, wokaOutfitsFor } from '@/lib/woka-avatar';
 
 /**
  * The seller's side of a page's sales (item 46): what each page sold, test payments apart, refunds as the payment service shows them, what
- * the seller marked as sent, and who bought (only a buyer who was told the seller sees their name). Nothing here moves money: refunds are
+ * the seller marked as sent, and who bought (only an account that was told the seller sees their name and avatar; anyone else is shown as a buyer with an order number). Nothing here moves money: refunds are
  * made in the seller's own payment service.
  */
 
@@ -25,7 +25,7 @@ export type SaleState = 'paid' | 'sent' | 'partly_refunded' | 'refunded' | 'chec
 export const SALE_FILTERS = ['all', 'tosend', 'sent', 'refunded'] as const;
 export type SaleFilter = (typeof SALE_FILTERS)[number];
 
-/** Only for a buyer who was told, before paying, that the seller sees their name. */
+/** Only for an account that was told, before paying, that the seller sees their name and avatar. */
 export interface SaleBuyer {
   name: string;
   /** To message them in the game; null for a guest. */

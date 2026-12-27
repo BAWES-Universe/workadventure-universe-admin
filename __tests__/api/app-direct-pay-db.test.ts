@@ -260,13 +260,13 @@ run('payments for pages, in a real database', () => {
       expect((await salesList(request(`/api/me/apps/pages/${jobId}/sales`), params({ jobId }))).status).toBe(404);
     });
 
-    it('numbers each sale, names only a buyer who was told, and finds it by name, item or number', async () => {
+    it('numbers each sale, names only an account that was told, never a guest, and finds it by name, item or number', async () => {
       gateway({ record: (order) => paidRecord(order, { amount: 6 }) });
       const { artifactId, jobId } = await shop();
       expect((await sellOn(jobId)([{ name: 'Cedar lamp', amount: '3' }])).status).toBe(200);
       const [lamp] = await itemIds(jobId);
       await prisma.user.update({ where: { id: omar }, data: { matrixChatId: `@omar-${tag}:chat` } });
-      // The game's window makes these: the person it names, and whether it told them the seller sees their name
+      // The game's window makes these: the person it names, and whether it told them the seller sees their name and avatar
       const order = async (intentId: string, person: Record<string, unknown>, extra: Record<string, unknown>) => {
         mockUser.current = null;
         const viewer = { person, inChat: false };
@@ -287,13 +287,14 @@ run('payments for pages, in a real database', () => {
       expect(all.map((sale) => [sale.id, sale.number])).toEqual([[guest, 1003], [untold, 1002], [told, 1001]]);
       expect(all[2].buyer).toMatchObject({ name: 'Omar', chatId: `@omar-${tag}:chat` });
       expect(all[1].buyer).toBeNull();
-      expect(all[0].buyer).toEqual({ name: 'Dana', chatId: null, woka: [] });
+      // A guest has no account: the seller sees a buyer with an order number
+      expect(all[0].buyer).toBeNull();
       expect(all[0].lines).toEqual([{ name: 'Cedar lamp', qty: 2, amount: '6.000' }]);
       expect(all[0].ref).toBeTruthy();
 
       const found = async (query: string) => ((await list(jobId, query)).body.live.orders as { id: string }[]).map((sale) => sale.id);
       expect(await found('?q=omar')).toEqual([told]);
-      expect(await found('?q=dan')).toEqual([guest]);
+      expect(await found('?q=dan')).toEqual([]);
       expect(await found('?q=1002')).toEqual([untold]);
       expect(await found('?q=%231002')).toEqual([untold]);
       expect(await found('?q=cedar')).toEqual([guest, untold, told]);
