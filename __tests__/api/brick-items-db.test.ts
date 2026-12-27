@@ -1648,6 +1648,19 @@ run('goals and tasks, in a real database', () => {
       expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: null, heldNoUsage: false });
     });
 
+    it('does not carry a wait over to another of the owner’s accounts until they say go on', async () => {
+      const gsswap = await person('gsswap');
+      await ownNumber(gsswap, null);
+      await ownKey(gsswap, { downSince: NOW });
+      const watch = await set(gsswap, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await claimWork(at(HOUR + 2 * MIN));
+      await ownKey(gsswap, {}, `key2-${gsswap.id}`);
+      expect(mineIn(await claimWork(at(7 * DAY)), watch.id)).toEqual([]);
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: at(HOUR + 2 * MIN), heldGoOnRef: `key-${gsswap.id}` });
+      expect(await changeItem(gsswap.brickId, watch.id, { action: 'run', userId: gsswap.uuid, key: randomUUID() })).toMatchObject({ ok: true });
+      expect(mineIn(await claimWork(new Date(Date.now() + MIN)), watch.id)).toHaveLength(1);
+    });
+
     it('a wait that turns from used up to none is a new one, said again without a time', async () => {
       const gsturn = await person('gsturn');
       const watch = await set(gsturn, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
