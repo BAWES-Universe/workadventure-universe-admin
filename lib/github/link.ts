@@ -188,6 +188,13 @@ async function checkCall(
   return answer({ ask: plan.ask });
 }
 
+/** The words that stop an action by the Brick's settings: Off stops anyone, Asks first stops someone who isn't the owner. */
+function stoppedBy(judge: ActionJudge, tool: string, others: boolean, brick: string): string | null {
+  const verdict = judge.judge(tool);
+  if (verdict.setting === 'off') return offWords([verdict], brick, 'GitHub');
+  return others && verdict.setting === 'asksFirst' ? askedFirstWords([verdict], brick, 'GitHub') : null;
+}
+
 export async function linkGitHub(
   input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean; /** The Brick's server row the call goes through (a card's link). */ serverId?: string; /** Someone other than the owner is asking (a map Brick's share). */ others?: boolean; /** On a map Brick: asked again right before the call leaves. */ stillAllowed?: () => Promise<boolean> },
   fetchImpl: FetchLike = fetch,
@@ -263,6 +270,11 @@ export async function linkGitHub(
       if (token.status === 'reconnect') {
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
       }
+      // Getting the token can wait for a renewal, and the owner's choices can change meanwhile: judged again by what they say now
+      const judged = await gitHubJudgeFor(input.botId, input.connectionId);
+      if (!judged) return { status: 'gone' };
+      const stopped = stoppedBy(judged, params.name, input.others === true, bot.name);
+      if (stopped) return { status: 'done', answer: refusalAnswer(id, stopped) };
       // Who may use it can have been narrowed since this call was let in
       if (bot.roomId !== null && input.stillAllowed && !(await input.stillAllowed())) return { status: 'not_owner' };
       if (!(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, callId: input.callId, tool: params.name }))) {
@@ -270,13 +282,13 @@ export async function linkGitHub(
       }
       // Running again a run that was started by hand (a deploy) is starting it again: it follows Run a workflow's choice, so it is done
       // here only when that is Right away, and otherwise through Run a workflow, which the gate asks for first
-      const workflow = judge!.judge('github_run_workflow');
+      const workflow = judged.judge('github_run_workflow');
       const handStartedRerun =
         params.name === 'github_rerun_ci' && workflow.setting !== 'rightAway'
           ? `This run was started by hand, like a deploy, so running it again is the same as ${workflow.title}, which ${workflow.setting === 'off' ? `is off for ${bot.name} in GitHub` : 'asks first'}. Nothing was run.${workflow.setting === 'off' ? '' : ` Use ${workflow.title} for it instead.`}`
           : undefined;
       // Commit files onto a branch that is not there makes it: that is Make a branch, so it follows Make a branch's choice too
-      const branch = judge!.judge('github_create_branch');
+      const branch = judged.judge('github_create_branch');
       const newBranchStop =
         params.name === 'github_write_files' && branch.setting !== 'rightAway'
           ? `This branch is not there yet, and making it is ${branch.title}, which ${branch.setting === 'off' ? `is off for ${bot.name} in GitHub` : 'asks first'}. Nothing was committed.${branch.setting === 'off' ? ' Commit onto a branch that is already there instead.' : ` Use ${branch.title} first, then commit again.`}`
@@ -287,7 +299,7 @@ export async function linkGitHub(
       try {
         plan = WORKFLOW_TOOLS.has(tool)
           ? await workflowPlan(
-              { token: token.token, usesKey: token.repoKey === true, name: params.name, args, judge: judge!, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args) },
+              { token: token.token, usesKey: token.repoKey === true, name: params.name, args, judge: judged, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args) },
               fetchImpl,
             )
           : { pins: {}, ask: false };
@@ -304,12 +316,21 @@ export async function linkGitHub(
               ...(handStartedRerun ? { handStartedRerun } : {}),
               ...(newBranchStop ? { newBranchStop } : {}),
               pins: plan.pins,
+              // Asked once more right before anything changes on GitHub (the reads before it can take a while)
+              beforeChange: async () => {
+                if (bot.roomId !== null && input.stillAllowed && !(await input.stillAllowed())) return { notAllowed: true };
+                const now = await gitHubJudgeFor(input.botId, input.connectionId);
+                if (!now) return { notAllowed: true };
+                const words = stoppedBy(now, tool, input.others === true, bot.name);
+                return words ? { words } : null;
+              },
               // A workflow change was let through by a card: its approval is looked at once more right before the branch moves
               ...(plan.ask ? { stillApproved: async () => !!(await approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args))?.coversWorkflows } : {}),
             });
       // Certain that nothing changed on GitHub (only looked, answered or not, or GitHub turned the change down): the call is let
       // go, so the same call may be asked again. A change GitHub made or may have made stays asked, so it is never made twice.
       if (result.changedNothing) await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });
+      if (result.notAllowed) return { status: 'not_owner' };
       // A key for one repository that GitHub no longer takes is forgotten; the sign-in itself is left alone
       const cleanup = result.unauthorized ? await tokenRefused(input.connectionId, repo, token) : null;
       if (result.unauthorized && token.repoKey) {

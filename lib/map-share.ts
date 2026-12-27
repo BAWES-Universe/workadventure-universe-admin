@@ -182,6 +182,9 @@ export async function setShare(botId: string, userId: string, connectionId: stri
 export async function removeShare(botId: string, userId: string, connectionId: string): Promise<void> {
   await managedMapBot(botId, userId);
   await prisma.$transaction(async (tx) => {
+    // The Brick, then the share, then its cards: the order a save takes, so the two never wait on each other and no card is made in between
+    await lockBotForApps(tx, botId);
+    await tx.$queryRaw`SELECT 1 AS one FROM "bot_mcp_servers" WHERE "bot_id" = ${botId} AND "connection_id" = ${connectionId} FOR UPDATE`;
     const row = await tx.botMcpServer.findFirst({ where: { botId, connectionId, audience: { not: null } }, select: { id: true } });
     if (!row) return;
     await endApprovalsForServers(tx, [row.id]);

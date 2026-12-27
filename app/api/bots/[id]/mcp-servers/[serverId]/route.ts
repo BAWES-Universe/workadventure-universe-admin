@@ -11,6 +11,7 @@ import { corsHeaders } from '@/lib/cors';
 import { isAllowedServerUrl } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { endApprovalsForServers } from '@/lib/bot-actions';
+import { lockBotForApps } from '@/lib/bot-limits';
 import { assertOwnShare } from '@/lib/map-share';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 
@@ -593,6 +594,9 @@ export async function DELETE(
 
     // A direct App and a connection grant both have a server id that a check may have used.
     await prisma.$transaction(async (tx) => {
+      // The Brick, then the grant, then its cards (see removeShare, lib/map-share.ts)
+      await lockBotForApps(tx, botId);
+      await tx.$queryRaw`SELECT 1 AS one FROM "bot_mcp_servers" WHERE "id" = ${serverId} FOR UPDATE`;
       await clearAppCheckReferences(tx, [{ id: serverId, botId }]);
       if (existing.connectionId) await endApprovalsForServers(tx, [serverId]);
       await tx.botMcpServer.delete({ where: { id: serverId } });

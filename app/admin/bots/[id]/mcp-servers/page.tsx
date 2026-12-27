@@ -320,7 +320,7 @@ function CustomApp({ lang, botId, app, close, saved }: SetupProps) {
     let address: URL;
     try {
       address = new URL(url);
-      if (!['http:', 'https:'].includes(address.protocol) || address.username || address.password || !address.hostname.includes('.')) throw new Error('url');
+      if (!['http:', 'https:'].includes(address.protocol) || address.username || address.password || !(address.hostname.includes('.') || address.hostname.startsWith('['))) throw new Error('url');
     } catch { setError('invalid'); return; }
     setError(undefined);
     setStep('checking');

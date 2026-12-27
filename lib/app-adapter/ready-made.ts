@@ -475,6 +475,16 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     const connectKind = await connectKindFor(connection);
+    // On a map Brick the owner's choices can have changed while this call was on its way: an action now Off, or one that now asks first
+    // for someone else, does not leave
+    if (bot.roomId !== null) {
+      const now = await sharedJudgeFor(input.botId, input.connectionId);
+      if (!now) return { status: 'not_owner' };
+      const off = offActions(now, actionsOfCall(params.name, params.arguments));
+      if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)) };
+      const asks = input.others ? askedFirst(now, actionsOfCall(params.name, params.arguments)) : [];
+      if (asks.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, askedFirstWords(asks, bot.name, connection.name)) };
+    }
     // Who may use it can have been narrowed since this call was let in
     if (bot.roomId !== null && input.stillAllowed && !(await input.stillAllowed())) return { status: 'not_owner' };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind });
@@ -650,6 +660,15 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   }
 
   const connectKind = await connectKindFor(connection);
+  // On a map Brick the owner's choices can have changed while this call was on its way (see linkReadyMade)
+  if (bot.roomId !== null) {
+    const now = await sharedJudgeFor(input.botId, input.connectionId);
+    if (!now) return { status: 'not_owner' };
+    const off = offActions(now, actionsOfCall(input.tool, input.arguments));
+    if (off.length > 0) return { status: 'done', ok: false, data: { error: offWords(off, bot.name, connection.name), off: off.map((verdict) => verdict.slug) } };
+    const asks = input.others ? askedFirst(now, actionsOfCall(input.tool, input.arguments)) : [];
+    if (asks.length > 0) return { status: 'done', ok: false, data: { error: askedFirstWords(asks, bot.name, connection.name) } };
+  }
   // Who may use it can have been narrowed since this call was let in
   if (bot.roomId !== null && input.stillAllowed && !(await input.stillAllowed())) return { status: 'not_owner' };
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind });

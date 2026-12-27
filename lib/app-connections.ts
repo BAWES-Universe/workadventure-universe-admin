@@ -8,6 +8,7 @@ import { prisma } from '@/lib/db';
 import { lendAccess } from '@/lib/ai-key-lend';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { endApprovalsForServers } from '@/lib/bot-actions';
+import { lockBotForApps } from '@/lib/bot-limits';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
 import { botUniverseId, recordUse } from '@/lib/app-uses';
@@ -545,6 +546,9 @@ export async function removeGrant(ownerId: string, connectionId: string, botId: 
   const connection = await getManagedConnection(connectionId, ownerId);
   if (!connection) return false;
   const removed = await prisma.$transaction(async (tx) => {
+    // The Brick, then the grant, then its cards (see removeShare, lib/map-share.ts)
+    await lockBotForApps(tx, botId);
+    await tx.$queryRaw`SELECT 1 AS one FROM "bot_mcp_servers" WHERE "bot_id" = ${botId} AND "connection_id" = ${connectionId} FOR UPDATE`;
     const row = await tx.botMcpServer.findFirst({ where: { botId, connectionId }, select: { id: true } });
     if (!row) return false;
     await clearAppCheckReferences(tx, [{ id: row.id, botId }]);

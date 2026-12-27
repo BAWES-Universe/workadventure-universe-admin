@@ -5,6 +5,14 @@
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 
+import { connectKindFor } from '@/lib/provider-apps/connect-kind';
+
+// Real, and named so a test can change the owner's settings while a call is on its way
+jest.mock('@/lib/provider-apps/connect-kind', () => {
+  const real = jest.requireActual('@/lib/provider-apps/connect-kind');
+  return { ...real, connectKindFor: jest.fn(real.connectKindFor) };
+});
+
 const mockUser: { current: { id: string; email?: string | null; isGuest?: boolean } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test' }));
@@ -453,6 +461,17 @@ run('ready-made apps through the adapter, in a real database', () => {
       expect(await prisma.meterEvent.count({ where: { botId: bot.id } })).toBe(0);
       expect((await run(async () => true)).status).toBe('done');
       expect(adapter.use).toHaveBeenCalledTimes(1);
+      // Switched off while the call was on its way: it does not leave, and nothing is counted
+      const real = jest.requireActual('@/lib/provider-apps/connect-kind') as typeof import('@/lib/provider-apps/connect-kind');
+      jest.mocked(connectKindFor).mockImplementationOnce(async (connection) => {
+        await prisma.botMcpServer.updateMany({ where: { botId: bot.id }, data: { lookUpSetting: 'off', makeSetting: 'off', changeSetting: 'off', deleteSendSetting: 'off' } });
+        return real.connectKindFor(connection);
+      });
+      const late = await run(async () => true);
+      expect(late).toMatchObject({ status: 'done', ok: false });
+      expect((late as { data: { off: string[] } }).data.off).toEqual(['GMAIL_FETCH_EMAILS']);
+      expect(adapter.use).toHaveBeenCalledTimes(1);
+      expect(await prisma.meterEvent.count({ where: { botId: bot.id } })).toBe(1);
     } finally {
       await prisma.meterEvent.deleteMany({ where: { personId: sara } });
       await prisma.universe.delete({ where: { id: universe.id } });

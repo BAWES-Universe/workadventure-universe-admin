@@ -1,6 +1,8 @@
 -- Undo 20261218130000_map_app_connections, ONLY for rolling Orbit's code back past that migration.
 -- Old code refuses every custom map App (it reads a connection with no owner and no universe as a lend that does not exist) and
 -- hides its address, so run this BEFORE the old code starts. It also takes the migration out of Prisma's history.
+-- First stop every Orbit running the new code from taking requests, and let it finish: a sign-in being renewed while this copies would
+-- come back with a refresh token the App has already replaced, and that App would have to be connected again.
 -- Each map App goes back into its own grant row (same id, tools, confirmations, switches, policy revisions, encrypted access).
 -- Apps added after the migration come back the same way. What `open_to_visitors` said is lost: old code opens every map App to visitors.
 -- So a sign-in that was only for the person who signed in comes back switched off, for its owner to switch on again if they want that.
