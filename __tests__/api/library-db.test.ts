@@ -14,7 +14,7 @@ import { ensureBuiltInRoles } from '@/lib/roles';
 import { flag } from '@/lib/permissions';
 import { joinUniverse, leaveUniverse } from '@/lib/universe-members';
 import { ArtifactError } from '@/lib/artifacts';
-import { servePrivateFile, UNKNOWN_OUTCOME_WAIT_MS, WRITE_ROOM_MS } from '@/lib/artifact-service';
+import { copyArtifact, deleteArtifact, publishArtifact, restoreVersion, servePrivateFile, setSharing, UNKNOWN_OUTCOME_WAIT_MS, unpublishArtifact, WRITE_ROOM_MS } from '@/lib/artifact-service';
 import { artifactFiles } from '@/lib/artifact-storage';
 import {
   addTeamCopy,
@@ -705,6 +705,112 @@ run('the team Library (real database)', () => {
       expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
       expect(store.files.size).toBe(before + 1);
       expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: added.item.id } })).latestVersion).toBe(2);
+    });
+  });
+
+  describe('the daily record', () => {
+    const receipts = (artifactId: string) => prisma.dailyPublication.findMany({
+      where: { artifactId },
+      orderBy: [{ succeededAt: 'asc' }],
+      select: { action: true, destination: true, version: true, teamCopyVersion: true, teamId: true, personal: true, team: true, timeZone: true },
+    });
+
+    it('records a publish, a withdrawal, a team copy and its update, each with what it changed', async () => {
+      await makeUniverse('record', 'owner');
+      await join('record', 'maker');
+      const source = await makeArtifact('maker', { versions: 2, openScope: 'link' });
+      const viewer = { person: personOf('maker'), inChat: false, chat: { kind: 'nearby' as const, ref: 'bubble-1' } };
+      await publishArtifact(source.id, viewer, { version: 1, timeZone: 'Asia/Kuwait' }, ctx());
+      await publishArtifact(source.id, viewer, { version: 1, timeZone: 'Asia/Kuwait' }, ctx());
+      await unpublishArtifact(source.id, viewer, ctx());
+      const added = await addTeamCopy({ universeId: universes.record, person: personOf('maker'), artifactId: source.id, version: 1, timeZone: 'Not/AZone' }, ctx());
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 2 }, ctx());
+      await setSharing(source.id, viewer, { openScope: 'chat' }, ctx());
+      const team = universes.record;
+      expect(await receipts(source.id)).toEqual([
+        { action: 'publish', destination: 'link', version: 1, teamCopyVersion: null, teamId: null, personal: true, team: false, timeZone: 'Asia/Kuwait' },
+        { action: 'unpublish', destination: 'link', version: 1, teamCopyVersion: null, teamId: null, personal: false, team: false, timeZone: 'Asia/Kuwait' },
+        // Version 1 was already shown by its link, so it counts for the team only
+        { action: 'publish', destination: 'library', version: 1, teamCopyVersion: 1, teamId: team, personal: false, team: true, timeZone: 'Asia/Kuwait' },
+        { action: 'publish', destination: 'library', version: 2, teamCopyVersion: 2, teamId: team, personal: true, team: true, timeZone: 'Asia/Kuwait' },
+        // Nothing was published by then, so it names the latest version
+        { action: 'share', destination: 'link', version: 2, teamCopyVersion: null, teamId: null, personal: false, team: false, timeZone: 'Asia/Kuwait' },
+      ]);
+    });
+  });
+
+  describe('the daily record counts one piece of work once', () => {
+    const viewer = () => ({ person: personOf('maker'), inChat: false, chat: { kind: 'nearby' as const, ref: 'bubble-1' } });
+    const day = (moment: string) => ({ files: fakeFiles, now: new Date(moment) });
+    const credits = (ids: string[]) => prisma.dailyPublication.findMany({
+      where: { artifactId: { in: ids }, action: 'publish' },
+      orderBy: { succeededAt: 'asc' },
+      select: { artifactId: true, personal: true, team: true },
+    });
+    const published = async (id: string, moment: string) => {
+      await setSharing(id, viewer(), { openScope: 'link' }, day(moment));
+      await publishArtifact(id, viewer(), {}, day(moment));
+    };
+
+    it('gives a copy made before either was public no day of its own, also after the original is deleted', async () => {
+      await makeUniverse('copies', 'owner');
+      await join('copies', 'maker');
+      const original = await makeArtifact('maker', { openScope: 'link' });
+      const early = (await copyArtifact(original.id, viewer(), 1, day('2026-12-01T08:00:00Z'))).artifact.id;
+      const spare = (await copyArtifact(original.id, viewer(), 1, day('2026-12-01T08:00:00Z'))).artifact.id;
+      await published(original.id, '2026-12-01T09:00:00Z');
+      await published(early, '2026-12-02T09:00:00Z');
+      await deleteArtifact(original.id, viewer(), day('2026-12-02T10:00:00Z'));
+      await published(spare, '2026-12-03T09:00:00Z');
+      expect(await credits([original.id, early, spare])).toEqual([
+        { artifactId: original.id, personal: true, team: false },
+        { artifactId: early, personal: false, team: false },
+        { artifactId: spare, personal: false, team: false },
+      ]);
+    });
+
+    it('gives a team no second day after the copy it was given from is deleted', async () => {
+      await makeUniverse('gone', 'owner');
+      await join('gone', 'maker');
+      const source = await makeArtifact('maker', { openScope: 'link' });
+      const copy = (await copyArtifact(source.id, viewer(), 1, ctx())).artifact.id;
+      await addTeamCopy({ universeId: universes.gone, person: personOf('maker'), artifactId: copy, version: 1 }, ctx());
+      // From before the record: only the Library revision says the team has had this work
+      await prisma.dailyPublication.deleteMany({ where: { artifactId: copy } });
+      await deleteArtifact(copy, viewer(), ctx());
+      await addTeamCopy({ universeId: universes.gone, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      expect((await credits([source.id])).map((row) => [row.personal, row.team])).toEqual([[false, false]]);
+    });
+
+    it('still finds a team revision written without the identity, while the upgrade was rolling out', async () => {
+      await makeUniverse('rolling', 'owner');
+      await join('rolling', 'maker');
+      const source = await makeArtifact('maker', { versions: 2 });
+      const added = await addTeamCopy({ universeId: universes.rolling, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 2 }, ctx());
+      await prisma.libraryItemVersion.updateMany({ where: { itemId: added.item.id }, data: { workId: null } });
+      await prisma.dailyPublication.deleteMany({ where: { artifactId: source.id } });
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 1 }, ctx());
+      expect((await credits([source.id])).map((row) => [row.personal, row.team])).toEqual([[false, false]]);
+    });
+
+    it('gives a team one day for a page, its copy and its restored versions, also from before the record', async () => {
+      await makeUniverse('once', 'owner');
+      await join('once', 'maker');
+      const source = await makeArtifact('maker', { openScope: 'link' });
+      const added = await addTeamCopy({ universeId: universes.once, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      const copy = (await copyArtifact(source.id, viewer(), 1, ctx())).artifact.id;
+      await addTeamCopy({ universeId: universes.once, person: personOf('maker'), artifactId: copy, version: 1 }, ctx());
+      expect((await credits([source.id, copy])).map((row) => row.team)).toEqual([true, false]);
+      // A team copy from before the record: the Library still holds it, the record does not
+      await prisma.dailyPublication.deleteMany({ where: { artifactId: { in: [source.id, copy] } } });
+      await setSharing(source.id, viewer(), { openScope: 'link' }, ctx());
+      await prisma.artifact.update({ where: { id: source.id }, data: { latestVersion: 2 } });
+      const first = await prisma.artifactVersion.findUniqueOrThrow({ where: { artifactId_number: { artifactId: source.id, number: 1 } } });
+      await prisma.artifactVersion.create({ data: { artifactId: source.id, number: 2, title: 'Later', fileKey: first.fileKey, sizeBytes: first.sizeBytes, askedById: first.askedById } });
+      await restoreVersion(source.id, 1, viewer(), ctx());
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 3 }, ctx());
+      expect(await credits([source.id])).toEqual([{ artifactId: source.id, personal: false, team: false }]);
     });
   });
 
