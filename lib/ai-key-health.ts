@@ -345,8 +345,8 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
     return !chat.ok && spent() ? undecided : chat;
   };
   // Among the others, a model is asked the way a bot asks: with a tool
-  const firstOf = (next: { candidates: string[]; suggested: string | undefined; facts: ModelFacts | Record<string, ModelFacts> | undefined }, inUse: string[]) =>
-    answeringBeforeDown({ kind: info.kind, address, apiKey, withTool: true, ...size }, next.candidates, inUse, next.suggested, next.facts as Record<string, ModelFacts> | undefined, (model) => ask(model, { withTool: true }), (model) => isRefusedModel(key.settings, model));
+  const firstOf = (next: { candidates: string[]; suggested: string | undefined; facts: ModelFacts | Record<string, ModelFacts> | undefined }, inUse: string[], alreadyRefused = !!seen.refused) =>
+    answeringBeforeDown({ kind: info.kind, address, apiKey, withTool: true, ...size }, next.candidates, inUse, next.suggested, next.facts as Record<string, ModelFacts> | undefined, (model) => ask(model, { withTool: true }), (model) => isRefusedModel(key.settings, model), alreadyRefused);
   // A reply on a Working key was refused: the model it was sent on is asked itself first, as another model's answer says nothing about it
   const model = sent && !key.downSince ? cleanModelId(sent, info.kind) : null;
   if (model && model !== (key.model ? cleanModelId(key.model, info.kind) : null)) {
@@ -395,7 +395,7 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
     if (!chat.ok && unable) {
       const used = (await botModels(key, info.kind)).filter((model) => model !== asked && model !== seen.refused);
       const rest = await ownFirst(key, info, used, others, models.ok ? models.facts : {}, (model) => model !== asked && !isRefusedModel(key.settings, model));
-      const found = rest.candidates.length > 0 || used.length > 0 ? await firstOf(rest, used) : null;
+      const found = rest.candidates.length > 0 || used.length > 0 ? await firstOf(rest, used, true) : null;
       // Not every model could say: busy or no answer is no word on the account, so the key stays as it is
       if (found && !found.ok && (found.momentary || !oneModels(found)) && found.reason !== 'rejected') return { ok: false, busy: true, message: found.message };
       if (found?.ok) return { ok: true, refused: [asked], standIn: found.model, ...(chat.reason === 'credit' ? { unpaid: [asked] } : {}), ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}) };
@@ -411,7 +411,7 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
       let next = await ownFirst(key, info, used, others, known, (model) => model !== asked && model !== seen.refused && !isRefusedModel(key.settings, model));
       if (next.candidates.length === 0) next = await ownFirst(key, info, used, others, known, (model) => model !== asked);
       if (next.candidates.length > 0 || used.length > 0) {
-        const found = await firstOf(next, used);
+        const found = await firstOf(next, used, true);
         // The check model is marked whichever way it was refused: a lend may not include the one taking its place, and must not fall back to it
         const dropped = { refused: [asked] };
         // None answering says why; a refused call with a tool in it says less than the check model being gone
@@ -419,6 +419,8 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
         return { ok: true, checkModel: found.model, facts: (models.ok ? models.facts[found.model] : undefined) ?? {}, ...dropped, ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}) };
       }
     }
+    // The model a reply was sent on was refused and the check model didn't answer: that is no verdict on the key
+    if (!chat.ok && chat.reason === 'unreachable' && seen.refused) return { ok: false, busy: true, message: chat.message };
     if (!chat.ok && chat.reason !== 'request') return failed(chat);
     if (chat.ok) return working(asked);
   }

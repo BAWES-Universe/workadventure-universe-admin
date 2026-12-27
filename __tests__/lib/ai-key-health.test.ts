@@ -1496,6 +1496,51 @@ describe('health is kept for each model', () => {
     expect(none.refused).toBeUndefined();
   });
 
+  describe('a refusal with another model not answering is no verdict on the key', () => {
+    const two = { ...hosted, model: 'deepseek-v4-flash' };
+    const broke = { ok: false, reason: 'credit', status: 402, message: 'no credit' };
+    const forbidden = { ok: false, reason: 'rejected', status: 403, message: 'DeepSeek rejected it.' };
+    const failing = { ok: false, reason: 'unreachable', status: 500, message: 'server error' };
+    const gone = { ok: false, reason: 'gone', status: 404, message: 'gone' };
+    const timeout = { ok: false, reason: 'unreachable', message: 'no answer' };
+    const says = (flash: unknown, pro: unknown) => chat.mockImplementation(async ({ model }: { model: string }) => (model === 'deepseek-v4-flash' ? flash : pro));
+    beforeEach(() => probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} }));
+
+    it('no credit for the check model and a server error from the other leaves the key as it is', async () => {
+      says(broke, failing);
+      const result = await checkKey(two, { askChat: true });
+      expect(result).toMatchObject({ ok: false, busy: true });
+      expect(result.refused).toBeUndefined();
+    });
+
+    it.each([['refused', forbidden], ['gone', gone]])('a %s check model and a server error from the other marks it and leaves the key as it is', async (_name, first) => {
+      says(first, failing);
+      expect(await checkKey(two, { askChat: true })).toMatchObject({ ok: false, busy: true, refused: ['deepseek-v4-flash'] });
+    });
+
+    it.each([['server error', failing], ['timeout', timeout]])('a refused reply on one model and a %s from the check model leaves the key as it is', async (_name, check) => {
+      says(check, forbidden);
+      expect(await checkKey(two, { askChat: true, sent: 'deepseek-v4-pro' })).toMatchObject({ ok: false, busy: true, refused: ['deepseek-v4-pro'] });
+      says(check, broke);
+      const unpaid = await checkKey(two, { askChat: true, sent: 'deepseek-v4-pro' });
+      expect(unpaid).toMatchObject({ ok: false, busy: true });
+      expect(unpaid.refused).toBeUndefined();
+    });
+
+    it('the same with no check model saved', async () => {
+      says(failing, forbidden);
+      expect(await checkKey({ ...two, model: null }, { askChat: true, sent: 'deepseek-v4-pro' })).toMatchObject({ ok: false, busy: true, refused: ['deepseek-v4-pro'] });
+    });
+
+    it('a marked model that fails holds nothing up, and no credit on every model is still the account’s', async () => {
+      says(broke, failing);
+      const marked = { ...two, settings: { kind: 'deepseek', refusedModels: { 'deepseek-v4-pro': '2026-12-25T00:00:00.000Z' } } };
+      expect(await checkKey(marked, { askChat: true })).toMatchObject({ ok: false, reason: 'credit' });
+      says(broke, broke);
+      expect(await checkKey(two, { askChat: true })).toMatchObject({ ok: false, reason: 'credit' });
+    });
+  });
+
   it('a Down key whose check model turns the test down comes back when another replies, with the choice unchanged', async () => {
     probe.mockResolvedValue({ ok: true, models: ['deepseek-v4-flash', 'deepseek-v4-pro'], facts: {} });
     chat.mockResolvedValueOnce({ ok: false, reason: 'request', message: 'no' }).mockResolvedValue({ ok: true });

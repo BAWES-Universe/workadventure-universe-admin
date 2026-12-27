@@ -104,6 +104,8 @@ export async function answeringBeforeDown(
   ask?: (model: string) => Promise<ChatResult>,
   /** Already marked Not working: a busy or failing answer from it holds nothing up. */
   marked: (model: string) => boolean = () => false,
+  /** A model was already refused before this search (the check model, or the one a reply was sent on). */
+  alreadyRefused = false,
 ): Promise<Answering> {
   const asked = new Map<string, Promise<ChatResult>>();
   let first: Answering | null = null;
@@ -114,7 +116,7 @@ export async function answeringBeforeDown(
   const settled = async (verdict: Answering): Promise<Answering> => {
     if (verdict.ok) return verdict;
     let unanswered: string | null = null;
-    let refused = false;
+    let refused = alreadyRefused;
     for (const [model, answer] of asked) {
       const chat = await answer;
       if (chat.ok) continue;
