@@ -270,7 +270,6 @@ export async function addEmoji(
   }
 }
 
-/** `superAdmin`: set by Orbit's own route alone, so that an abusive one can be taken out of any universe. */
 /** Tells whoever added an emoji that someone else removed it. A notice that cannot be written leaves the removal done. */
 async function tellWhoAdded(removed: { id: string; name: string; addedById: string }, universeId: string, removerId: string) {
   try {
@@ -291,6 +290,7 @@ async function tellWhoAdded(removed: { id: string; name: string; addedById: stri
   }
 }
 
+/** `superAdmin`: set by Orbit's own route alone, so that an abusive one can be taken out of any universe. */
 export async function removeEmoji(input: { universeId: string; emojiId: string; userId: string; superAdmin?: boolean }): Promise<void> {
   const tell = await prisma.$transaction(async (tx) => {
     const emoji = await tx.universeEmoji.findFirst({
