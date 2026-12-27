@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { shellQuote } from '@/lib/computer-file-cards';
 import type { ComputerProvider } from '@/lib/computer-provider';
 import type { SkillFile } from '@/lib/brick-skills/format';
+import { asReleased } from '@/lib/brick-skills/universe';
 
 /**
  * A Brick's skills on its own computer, so a job there can follow them and run their programs. They sit in Orbit's own folder of the
@@ -58,10 +59,11 @@ const noteOf = (skills: OnMachine[]): string =>
 /** Puts the Brick's skills that are on onto its machine and returns what the turn is told about them ('' when there are none). */
 export async function skillsOnMachine(botId: string, provider: Pick<ComputerProvider, 'exec'>, ref: string): Promise<string> {
   try {
-    const [rows, computer] = await Promise.all([
+    const [saved, computer] = await Promise.all([
       prisma.brickSkill.findMany({ where: { botId, status: 'added', on: true }, orderBy: { createdAt: 'asc' }, select: { name: true, description: true, files: true, source: true } }),
       prisma.brickComputer.findUnique({ where: { botId }, select: { skillsOnComputer: true } }),
     ]);
+    const rows = saved.flatMap(asReleased);
     // A Brick that never had a skill on its computer: nothing to ask the machine
     if (!rows.length && !computer?.skillsOnComputer) return '';
     const deadline = Date.now() + BUDGET_MS;

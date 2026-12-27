@@ -198,6 +198,22 @@ run('a Brick’s skills', () => {
     expect(nameFor('فحص الفواتير')).toBe(nameFor('فحص الفواتير'));
   });
 
+  it('reads a Universe skill as this release has it, not as it was copied, and leaves out one we withdrew', async () => {
+    await addUniverseSkill(brick, 'make-a-clear-table', 'ar');
+    const current = (await readSkillFile(brick, 'make-a-clear-table'))!.text;
+    // What an earlier release copied, under the name it moved to when a taught one took its own
+    const old = { title: 'إعداد جدول', description: 'Old words.', files: [{ path: 'SKILL.md', text: 'Old steps.' }] };
+    await prisma.brickSkill.updateMany({ where: { botId: brick }, data: { ...old, name: 'make-a-clear-table-2' } });
+    await prisma.brickSkill.create({ data: { botId: brick, name: 'gone-from-universe', source: 'universe', status: 'added', ...old } });
+
+    const { skills } = await skillsOf(brick);
+    expect(skills.map((skill) => skill.title)).toEqual(['إعداد جدول واضح']);
+    expect((await skillOf(brick, skills[0].id))?.files[0].text).toBe(current);
+    expect((await readSkillFile(brick, 'make-a-clear-table-2'))?.text).toBe(current);
+    expect(await readSkillFile(brick, 'gone-from-universe')).toBeNull();
+    expect((await enabledSkills([brick])).get(brick)?.map((skill) => [skill.name, skill.description])).toEqual([['make-a-clear-table-2', expect.stringContaining('clear table')]]);
+  });
+
   it('teaching the same job again replaces it wherever its name went, and a full list is left as it was', async () => {
     await teachSkill(brick, 'pdf', 'First way.');
     await prisma.brickSkill.updateMany({ where: { botId: brick }, data: { name: 'pdf-2' } });

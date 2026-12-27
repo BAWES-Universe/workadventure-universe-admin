@@ -9,7 +9,7 @@ import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { readSkill, skillMd, type Checked, type RawFile, type ReadSkill, type SkillFile, type SkillProblem } from '@/lib/brick-skills/format';
 import { unzip } from '@/lib/brick-skills/zip';
 import { fetchFromGitHub, parseGitHubLink } from '@/lib/brick-skills/github';
-import { UNIVERSE_SKILLS, universeFiles, universeSkill } from '@/lib/brick-skills/universe';
+import { asReleased, UNIVERSE_SKILLS, universeFiles, universeSkill } from '@/lib/brick-skills/universe';
 
 /**
  * A Brick's skills (the approved redraw of item 21): the steps it follows for one kind of job, in the Agent Skills format. A skill is
@@ -84,7 +84,7 @@ export interface UniverseChoice {
 export async function skillsOf(botId: string): Promise<{ skills: SkillCard[]; universe: UniverseChoice[] }> {
   const rows = await prisma.brickSkill.findMany({ where: { botId, status: 'added' }, orderBy: { createdAt: 'desc' } });
   return {
-    skills: rows.map(cardOf),
+    skills: rows.flatMap(asReleased).map(cardOf),
     universe: UNIVERSE_SKILLS.map((skill) => ({ name: skill.name, title: skill.title, about: skill.about, added: rows.some((row) => row.name === skill.name && row.source === 'universe') })),
   };
 }
@@ -96,7 +96,7 @@ async function mayUse(bot: { ownerId: string | null; aiProviderRef: string | nul
 
 /** One skill or draft, with every file, so its owner can read all of it. */
 export async function skillOf(botId: string, id: string, now: Date = new Date()): Promise<SkillDetail | null> {
-  const row = await prisma.brickSkill.findFirst({ where: { id, botId } });
+  const [row] = (await prisma.brickSkill.findMany({ where: { id, botId }, take: 1 })).flatMap(asReleased);
   if (!row) return null;
   let waiting: SkillDetail['waiting'];
   if (row.status === 'checking') {
@@ -104,7 +104,7 @@ export async function skillOf(botId: string, id: string, now: Date = new Date())
     if ((await ownAiState(botId)) !== 'ready') waiting = 'ai';
     else if (!(await mayUse(bot, now))) waiting = 'usage';
   }
-  const same = row.status === 'added' ? null : await prisma.brickSkill.findFirst({ where: { botId, name: row.name, status: 'added' }, select: { title: true, source: true } });
+  const [same] = row.status === 'added' ? [] : (await prisma.brickSkill.findMany({ where: { botId, name: row.name, status: 'added' }, take: 1, select: { name: true, title: true, source: true } })).flatMap(asReleased);
   return {
     ...cardOf(row),
     status: row.status as SkillStatus,
@@ -257,7 +257,7 @@ export async function enabledSkills(botIds: string[]): Promise<Map<string, Enabl
       })
     : [];
   const byBot = new Map<string, EnabledSkill[]>();
-  for (const { botId, name, title, description, source } of rows) {
+  for (const { botId, name, title, description, source } of rows.flatMap(asReleased)) {
     byBot.set(botId, [...(byBot.get(botId) ?? []), { name, title, description, ...(byOthers(source) ? { third: true } : {}) }]);
   }
   return byBot;
@@ -265,7 +265,7 @@ export async function enabledSkills(botIds: string[]): Promise<Map<string, Enabl
 
 /** One file of a skill that is on, for the Brick to read; SKILL.md when no file is named. Who wrote it is said with the words themselves. */
 export async function readSkillFile(botId: string, name: string, path = 'SKILL.md'): Promise<{ text: string; files: string[]; third: boolean } | null> {
-  const row = await prisma.brickSkill.findFirst({ where: { botId, name, status: 'added', on: true }, select: { files: true, source: true } });
+  const [row] = (await prisma.brickSkill.findMany({ where: { botId, name, status: 'added', on: true }, take: 1, select: { name: true, files: true, source: true } })).flatMap(asReleased);
   if (!row) return null;
   const files = filesOf(row);
   const file = files.find((one) => one.path === path.replace(/^\.\//, ''));

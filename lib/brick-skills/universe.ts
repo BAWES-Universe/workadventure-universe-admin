@@ -45,3 +45,24 @@ export const UNIVERSE_SKILLS: UniverseSkill[] = [
 
 export const universeSkill = (name: string): UniverseSkill | undefined => UNIVERSE_SKILLS.find((skill) => skill.name === name);
 export const universeFiles = (skill: UniverseSkill) => [{ path: 'SKILL.md', text: skillMd(skill.name, skill.description, skill.body) }];
+
+/**
+ * A Brick's saved skill as it is read. One from Universe is read as this release has it, not as it was copied when it was taken, so a
+ * correction reaches every Brick that has it and one we withdrew is left out. Only what the row was read with is replaced.
+ * For `flatMap`: the row, or nothing.
+ */
+export function asReleased<T extends { source: string; name: string; title?: string; description?: string; files?: unknown }>(row: T): T[] {
+  if (row.source !== 'universe') return [row];
+  // A taught skill that takes its name moves it to the next free one (`-2`)
+  const skill = universeSkill(row.name) ?? universeSkill(row.name.replace(/-\d+$/, ''));
+  if (!skill) return [];
+  return [
+    {
+      ...row,
+      // The title stays in the language it was taken in
+      ...(row.title === undefined ? {} : { title: /\p{Script=Arabic}/u.test(row.title) ? skill.title.ar : skill.title.en }),
+      ...(row.description === undefined ? {} : { description: skill.description }),
+      ...(row.files === undefined ? {} : { files: universeFiles(skill) }),
+    },
+  ];
+}
