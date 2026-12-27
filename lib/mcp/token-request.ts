@@ -3,8 +3,9 @@
  * only in a Basic header (RFC 6749 2.3.1), which is also what a client is registered as when the app lists no method
  * (RFC 7591 2), so a refusal of the client is asked once more that way. The secret is never sent twice in one request.
  *
- * Only a refusal of the client (401, or `invalid_client`) is asked again: there the app has not looked at the code or the
- * refresh token yet, so sending it a second time cannot use it up.
+ * Only a refusal of the client (`invalid_client`, or a 401 that names no error) is asked again: there the app has not looked
+ * at the code or the refresh token yet, so sending it a second time cannot use it up. A 401 that names something else, such
+ * as `invalid_grant`, is the app's answer and is kept, so a dead sign-in still reads as one.
  */
 export async function postToTokenEndpoint(
   url: string,
@@ -31,13 +32,19 @@ export async function postToTokenEndpoint(
 }
 
 async function refusedTheClient(response: Response): Promise<boolean> {
-  if (response.status === 401) return true;
-  if (response.status !== 400) return false;
+  if (response.status !== 400 && response.status !== 401) return false;
+  const code = await errorCodeOf(response);
+  return code === 'invalid_client' || (response.status === 401 && !code);
+}
+
+/** The error the app named, also when it is written as `{ error: { code } }`. */
+async function errorCodeOf(response: Response): Promise<string | null> {
   try {
-    const body = (await response.clone().json()) as { error?: unknown } | null;
-    return body?.error === 'invalid_client';
+    const { error } = ((await response.clone().json()) ?? {}) as { error?: unknown };
+    const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : error;
+    return typeof code === 'string' && code.trim() ? code.trim() : null;
   } catch {
-    return false;
+    return null;
   }
 }
 

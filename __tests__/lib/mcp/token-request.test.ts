@@ -48,6 +48,9 @@ describe('the token call', () => {
   it.each([
     [400, { error: 'invalid_grant' }],
     [400, { error: 'invalid_request' }],
+    [401, { error: 'invalid_grant' }],
+    [401, { error: 'invalid_token' }],
+    [401, { error: { code: 'invalid_grant' } }],
     [403, {}],
     [500, {}],
   ])('does not ask again for any other refusal (%s %j), and the answer can still be read', async (status, body) => {
