@@ -40,5 +40,10 @@ const customJestConfig = {
 const withNextConfig = createJestConfig(customJestConfig)
 module.exports = async () => {
   const config = await withNextConfig()
-  return { ...config, ...(process.env.ROLES_DB_TEST && !process.env.DB_WORKER_PORT_BASE ? { maxWorkers: 1 } : {}) }
+  return {
+    ...config,
+    ...(process.env.ROLES_DB_TEST && !process.env.DB_WORKER_PORT_BASE ? { maxWorkers: 1 } : {}),
+    // Side by side on a small CI runner a database test that takes 4 s alone can pass 10 s
+    ...(process.env.DB_WORKER_PORT_BASE ? { testTimeout: 30000 } : {}),
+  }
 }
