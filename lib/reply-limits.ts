@@ -31,7 +31,8 @@ export type Asker = 'guest' | 'member' | 'maker';
 
 export type ReplyAllowance =
   | { allowed: true }
-  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker };
+  /** `noTime`: the person has no Universe AI replies at all, so the end of the window is not a time they come back. */
+  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker; noTime?: true };
 
 /** Where the reply would run, as the bot's AI credentials said: anything but the maker's own key is Universe AI. */
 export type ReplySource = 'universe-ai' | 'provider' | 'own-key';
@@ -192,7 +193,8 @@ export async function checkReplyAllowance(
         .createMany({ data: [{ botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: resetsAt }], skipDuplicates: true })
         .catch((error) => console.error('Error remembering a reached reply limit:', error));
     }
-    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who };
+    const none = check.kind === 'universe-ai' && check.limit <= 0;
+    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(none ? { noTime: true as const } : {}) };
   }
   return { allowed: true };
 }
