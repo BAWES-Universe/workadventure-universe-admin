@@ -98,6 +98,10 @@ run('universe emojis', () => {
     expect(await ids('owner')).toContain(universe);
     expect(await ids('outsider')).toEqual([]);
     expect(await ids('banned')).not.toContain(universe);
+    const everywhere = await prisma.ban.create({ data: { userId: people.ben.id, isActive: true, reason: 'test' } });
+    expect(await ids('ben')).toEqual([]);
+    await prisma.ban.delete({ where: { id: everywhere.id } });
+    expect(await ids('ben')).toContain(universe);
     expect(await memberUniverses(null)).toEqual([]);
     expect(await memberUniverses(people.amy.id)).toContainEqual({ id: universe, name: 'Team main' });
   });

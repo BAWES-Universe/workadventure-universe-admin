@@ -168,10 +168,14 @@ export async function listEmojis(
  */
 export async function memberUniverses(userId: string | null, now: Date = new Date()): Promise<{ id: string; name: string }[]> {
   if (!userId) return [];
+  const notExpired = [{ expiresAt: null }, { expiresAt: { gt: now } }];
+  // A ban from everywhere hangs off no universe, so the list's own filter would miss it
+  const everywhere = await prisma.ban.findFirst({ where: { userId, isActive: true, universeId: null, worldId: null, OR: notExpired }, select: { id: true } });
+  if (everywhere) return [];
   return prisma.universe.findMany({
     where: {
       OR: [{ ownerId: userId }, { members: { some: { userId } } }],
-      NOT: { bans: { some: { userId, isActive: true, worldId: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] } } },
+      NOT: { bans: { some: { userId, isActive: true, worldId: null, OR: notExpired } } },
     },
     select: { id: true, name: true },
   });
