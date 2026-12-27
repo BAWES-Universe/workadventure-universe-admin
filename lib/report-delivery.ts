@@ -1,0 +1,135 @@
+import { Prisma } from '@prisma/client';
+import { prisma } from './db';
+import { RECEIPT_WAIT_MS, type ReportEffect } from './brick-reports';
+import { EVENT_KEY, REPORT_TOOLS, VERSION, reportTool, reasonsFor, versionAtLeast } from './report-codes';
+
+const active = { takenBackAt: null, deliveredAt: { not: null } };
+
+/** One observation per accepted reference. Receipt delivery, words and status can race without adding jobs.
+ * The random event key remains stable over a lost response, independently of any receipt or grouping key. */
+export async function claimDiagnostic(now: Date) {
+  const eligible = {
+    ...active, sentryEventId: null, eventKey: { not: null },
+    OR: [{ eventLease: null }, { eventLease: { lte: now } }],
+  };
+  // Never offered first, then the longest since it was offered: ones a bot server has given up on go to the back and never
+  // keep newer ones from being sent.
+  const row = await prisma.brickReportNote.findFirst({
+    where: eligible, orderBy: [{ eventLease: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }],
+    select: { id: true, kind: true, area: true, operation: true, failure: true, retried: true, code: true, context: true, eventKey: true },
+  });
+  if (!row?.eventKey || !row.code || !EVENT_KEY.test(row.eventKey) || !reasonsFor(row.operation, row.failure).includes(row.code)) return null;
+  const lease = await prisma.brickReportNote.updateMany({
+    where: { ...eligible, id: row.id },
+    data: { eventLease: new Date(now.getTime() + RECEIPT_WAIT_MS) },
+  });
+  if (!lease.count) return null;
+  const version = (row.context as { gameVersion?: string } | null)?.gameVersion;
+  return {
+    key: row.eventKey, kind: row.kind, area: row.area, tool: reportTool(row.operation),
+    failure: row.failure, retried: row.retried, code: row.code,
+    ...(version && VERSION.test(version) ? { release: version } : {}),
+  };
+}
+
+export async function acknowledgeDiagnostic(key: string) {
+  await prisma.brickReportNote.updateMany({
+    where: { ...active, eventKey: key, eventLease: { not: null }, sentryEventId: null },
+    data: { sentryEventId: key, eventLease: null },
+  });
+}
+
+/** How many waiting fixes are read in one page, and how many pages one poll walks: bounded work, but never stuck on the first page. */
+const FIX_PAGE = 500;
+const FIX_PAGES = 20;
+
+/**
+ * The bot service says which release it is running; the notices that go are those of fixes that release has. The claim is for THAT release
+ * only: a later poll from an older release, or from one that says nothing, gets nothing, and a fix its release no longer has stops being marked
+ * live (a rollout that was reversed). Nothing here issues a grant, starts a job or looks up a sender from the words of the report.
+ */
+export async function claimFixNotice(release: string | undefined, now: Date) {
+  // A live release is named with its v (v1.44.5): anything else is not one, and gets no notice
+  if (!release || !release.startsWith('v') || !VERSION.test(release)) return null;
+  // The release that runs is the fix's, or a later one: a production that jumps from v1.44.3 to v1.44.5 still has the fix entered as v1.44.4.
+  // Every page is walked in order of id, so a page of fixes for releases that are not running yet never hides one that is.
+  const held: string[] = [];
+  const heldRelease: string[] = [];
+  let after: string | undefined;
+  for (let page = 0; page < FIX_PAGES; page++) {
+    const waiting = await prisma.brickReportProblem.findMany({
+      where: { state: 'fixed', release: { not: null }, ...(after ? { id: { gt: after } } : {}) },
+      select: { id: true, release: true, liveAt: true },
+      orderBy: { id: 'asc' },
+      take: FIX_PAGE,
+    });
+    for (const fix of waiting) {
+      const has = !!fix.release && VERSION.test(fix.release) && versionAtLeast(release, fix.release);
+      if (has) {
+        held.push(fix.id);
+        heldRelease.push(fix.release as string);
+      }
+      if (has && !fix.liveAt) await prisma.brickReportProblem.updateMany({ where: { id: fix.id, state: 'fixed', release: fix.release, liveAt: null }, data: { liveAt: now } });
+      // Marked live by a release that is not the one running now (it was rolled back): not live any more, and no notice goes for it
+      if (!has && fix.liveAt) await prisma.brickReportProblem.updateMany({ where: { id: fix.id, state: 'fixed', release: fix.release, liveAt: { not: null } }, data: { liveAt: null } });
+    }
+    if (waiting.length < FIX_PAGE) break;
+    after = waiting[waiting.length - 1].id;
+  }
+  if (held.length === 0) return null;
+  // Recheck withdrawal, deletion, ownership and live status as part of the claim itself, for the fixes THIS release has.
+  // The owner can have several Bricks, but only one transaction per problem and release.
+  const lease = new Date(now.getTime() + RECEIPT_WAIT_MS);
+  // `idea` picks the words: an idea that was built is not a problem that was fixed
+  const rows = await prisma.$queryRaw<Array<{ key: string; botId: string; address: string; release: string; idea: boolean }>>`
+    WITH eligible AS (
+      SELECT n.created_at, n.bot_id, u.matrix_chat_id, p.release, p.kind = 'idea' AS idea,
+             encode(sha256(convert_to(p.id || '|' || p.release || '|' || u.id,'UTF8')), 'hex') AS key
+      FROM brick_report_notes n
+      JOIN brick_report_problems p ON p.id = n.problem_id
+      JOIN bots b ON b.id = n.bot_id
+      JOIN users u ON b.owner_id = u.id
+      WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND p.release IS NOT NULL AND (p.id, p.release) IN (SELECT * FROM unnest(${held}::text[], ${heldRelease}::text[]))
+        AND n.delivered_at IS NOT NULL AND n.taken_back_at IS NULL
+        AND b.deleted_at IS NULL AND b.gone_at IS NULL AND u.matrix_chat_id IS NOT NULL
+        AND n.owner_hash = encode(sha256(convert_to(u.id,'UTF8')), 'hex')
+    ), candidate AS (
+      SELECT e.* FROM eligible e LEFT JOIN brick_report_notices h USING (key)
+      WHERE h.key IS NULL OR (h.sent_at IS NULL AND h.lease <= ${now})
+      ORDER BY e.created_at, e.bot_id LIMIT 1
+    ), claimed AS (
+      INSERT INTO brick_report_notices (key, lease) SELECT key, ${lease} FROM candidate
+      ON CONFLICT (key) DO UPDATE SET lease = EXCLUDED.lease
+      WHERE brick_report_notices.sent_at IS NULL AND brick_report_notices.lease <= ${now}
+      RETURNING key
+    )
+    SELECT key, bot_id AS "botId", matrix_chat_id AS address, release, idea
+    FROM candidate JOIN claimed USING (key)`;
+  return rows[0] ?? null;
+}
+
+export async function acknowledgeFix(key: string) {
+  await prisma.brickReportNotice.updateMany({ where: { key, sentAt: null }, data: { sentAt: new Date() } });
+}
+
+/** The stored operations that read as this tool: the same rule as intake and the diagnostic (reportTool), so a tool nobody listed is found as "other". */
+function stored(tool: string): Prisma.BrickReportNoteWhereInput {
+  const listed = REPORT_TOOLS.filter((one) => one !== 'other');
+  if (tool === 'app') return { OR: [{ operation: 'app' }, { operation: { startsWith: 'app:' } }] };
+  if (tool === 'other') return { operation: { notIn: listed }, NOT: { operation: { startsWith: 'app:' } } };
+  return { operation: tool };
+}
+
+/** Shared with a second Brick. No note rows, reference, identity, counts, free text, timestamps or destination. */
+export async function caseBySymptom(tool: string, code: string, effect: ReportEffect) {
+  const rows = await prisma.brickReportNote.findMany({
+    where: { ...active, code, effect, ...stored(tool) },
+    select: { operation: true, problem: { select: { state: true, cameBack: true } } },
+    orderBy: { createdAt: 'desc' },
+    take: 2, // Only distinguish one occurrence from more than one.
+  });
+  const matching = rows.filter((n) => reportTool(n.operation) === tool);
+  const problem = matching[0]?.problem;
+  if (!problem) return null;
+  return { tool, code, effect, status: problem.state, cameBack: problem.cameBack, frequency: matching.length > 1 ? 'recurring' : 'recorded' };
+}
