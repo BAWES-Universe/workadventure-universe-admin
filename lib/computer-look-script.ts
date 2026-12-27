@@ -114,7 +114,12 @@ def secret_shape(raw):
 BASIC_RUN = re.compile(r'(?i)\bbasic\s+([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])')
 # A registry login kept as "auth": "..." or _auth=..., also with its value on the next line
 AUTH_RUN = re.compile(r'(?i)(?<![A-Za-z0-9])_?auth["\']?\s*[:=]\s*["\']?([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])')
-AUTH_OPEN = re.compile(r'(?i)(?<![A-Za-z0-9])_?auth["\']?\s*[:=]\s*(?:(?:["\']|[|>][0-9+-]{0,4})\s*)?(?:#.*)?$')
+AUTH_OPEN = re.compile(r'(?i)(?<![A-Za-z0-9])_?auth["\']?\s*[:=]\s*(?:(?:["\']|[|>][0-9+-]{0,4})\s*)?(?:(?:#|//|/\*|<!--).*)?$')
+# Comment lines may stand between such a name and its value, so they do not end the wait for it; nor do a few other lines, as those inside a block comment
+AUTH_ASIDE = re.compile(r'\s*(?:#|//|/\*|\*|<!--|--|;)')
+# What may stand before the value on its own line: the end of a comment, a list's dash, a quote
+AUTH_LEAD = re.compile(r'(?:\s*(?:/\*.*?\*/|<!--.*?-->|\*/|-->|-(?=\s)))*\s*["\']?')
+AUTH_LINES = 12
 
 def login(run, unpadded):
     run = run.replace('-', '+').replace('_', '/')
@@ -135,6 +140,25 @@ def basic_credential(text):
     if 'basic' in low and any(login(found.group(1), False) for found in BASIC_RUN.finditer(text)):
         return True
     return 'auth' in low and any(login(found.group(1), True) for found in AUTH_RUN.finditer(text))
+
+def auth_value(line):
+    return basic_credential('auth: ' + line[AUTH_LEAD.match(line).end():])
+
+# The same, found in many lines at once: its blanks do not run on to the next line, or a comment there would be read as part of it
+AUTH_LEFT_OPEN = re.compile(AUTH_OPEN.pattern.replace(r'\s', r'[^\S\n]'), re.M)
+
+def split_login(text):
+    # An "auth": left open near the start of this stretch, with its login on a later line
+    for found in AUTH_LEFT_OPEN.finditer(text[:400]):
+        waiting = AUTH_LINES
+        for line in text[found.end():].split('\n')[1:]:
+            if not waiting:
+                break
+            if line.strip():
+                if auth_value(line.rstrip('\r')):
+                    return True
+                waiting -= not AUTH_ASIDE.match(line)
+    return False
 
 # A secret written over several lines: after a line that names one, what its value leaves open is hidden to its end
 ASSIGNED = re.compile(r'(?i)' + NAMES + r'["\']?\]?\s*(?::=|=>|=(?!=))')
@@ -452,6 +476,11 @@ def tag_spans(flat, ends, unclosed=None):
         gap = flat[tag[2]:tags[at + 1][1]] if at + 1 < len(tags) else ''
         words.append(words[-1] + bool(gap.strip() and EXPRESSIONS.sub('', COMMENT.sub('', gap)).strip()))
 
+    # How many parts of a page lie before each tag
+    pages = [0]
+    for tag in tags:
+        pages.append(pages[-1] + (tag[3].rsplit(':', 1)[-1].lower() in PAGE_PARTS))
+
     spans, seen = [], set()
     # The elements named by their id for a secret, and the tags inside one
     by_id, under = set(), set()
@@ -466,6 +495,8 @@ def tag_spans(flat, ends, unclosed=None):
         written_pairs = [(found.group(1), found.group(2).strip('"\''), found.group(2)[:1] in ('"', "'")) for found in ATTRIBUTE.finditer(attributes)]
         pairs = [(written.rsplit(':', 1)[-1].lower(), written, value) for written, value, _ in written_pairs]
         literal = [(written.rsplit(':', 1)[-1].lower(), value) for written, value, quoted in written_pairs if value and not points(value, quoted)]
+        # One named for a secret in camel case that holds others, as <dbPassword>: all of it is the value, unless it is a component made of parts of a page
+        secret_data = last and not leaf and local not in PAGE_PARTS and names_secret(name) and (name.rsplit(':', 1)[-1][:1].islower() or pages[partner[at]] == pages[at + 1])
         # An element named for a secret, as <password>...</password>
         if SECRET_WORD.search(name):
             if last:
@@ -478,7 +509,7 @@ def tag_spans(flat, ends, unclosed=None):
                     spans.append((start, word.end()))
             if pairs:
                 spans.append((start, end))
-        elif inner.strip() and names_secret(name):
+        elif secret_data or (inner.strip() and names_secret(name)):
             spans.append((start, last))
         # A tag that carries one: password="x", or a password box with its value
         holds = any(key == 'value' and value for key, _, value in pairs)
@@ -505,7 +536,11 @@ def tag_spans(flat, ends, unclosed=None):
         part = (local in PAGE_PARTS and not (local == 'template' and leaf and inner.strip())) or (name[:1].isupper() and at in partner and words[partner[at]] == words[at])
         if last and ((called and (local not in PAGE_TAGS or one_word)) or (known and (one_word or not part))):
             spans.append((start, last))
-        if unclosed is not None and kind == 'open' and last is None and (names_secret(name) or (called and local not in PAGE_TAGS) or (known and local not in PAGE_PARTS)):
+        # A text box named for a secret holds it as its own words, however many
+        text_box = local == 'textarea' and kind == 'open' and (called or named)
+        if text_box:
+            spans.append((start, last or len(flat)))
+        if unclosed is not None and kind == 'open' and last is None and (text_box or names_secret(name) or (called and local not in PAGE_TAGS) or (known and local not in PAGE_PARTS)):
             unclosed.add((start, name))
         # A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
         if local in ('key', 'name') and leaf and names_secret(inner):
@@ -663,7 +698,7 @@ def judged(handle, name):
     handle.seek(0)
     markup, alone, crossing, lost = markup_lines(handle.read(MARKUP_BYTES + 1))
     stretches = crossing_lines(handle, crossing) if crossing else []
-    next_stretch, hidden_to, auth_open = 0, -1, False
+    next_stretch, hidden_to, auth_open = 0, -1, 0
     notes, secrets_file = of_notes(name), bool(speaks(name))
     # A program read as notes for its name (login.py): there a line that only looks like code is left to the shapes
     code = os.path.splitext(name)[1].lower() in PROGRAMS
@@ -725,10 +760,10 @@ def judged(handle, name):
         crossed = number <= hidden_to
         # The line after an "auth": that holds its login
         if auth_open and raw.strip():
-            crossed = crossed or basic_credential('auth: ' + raw.strip().lstrip('"\''))
-            auth_open = False
+            crossed = crossed or auth_value(raw)
+            auth_open -= not AUTH_ASIDE.match(raw)
         if worth and AUTH_OPEN.search(raw):
-            auth_open = True
+            auth_open = AUTH_LINES
         carried = False
         if held:
             carried, held = carried_on(held, raw)
@@ -808,6 +843,7 @@ NAMED = said(SECRET_WORD)
 SIGNS = [(word, NAMED) for word in ('password', 'passwd', 'passphrase', 'passcode', 'secret', 'credential', 'key', 'token', 'authorization', 'auth_config', 'auth-config', 'authconfig', 'docker', 'pass', 'pwd', 'pin', 'pw')]
 SIGNS += [(word, shaped(word)) for word in sorted({word for words, _ in SECRETS for word in words})]
 SIGNS += [(word, basic_credential) for word in ('basic', 'auth')]
+SIGNS += [('auth', split_login)]
 SIGNS += [('-----begin', lambda text: bool(KEY_BEGIN.search(text)))]
 # A login header written as a name and a value on their own lines or entries
 SIGNS += [('cookie', lambda text: any(secret_pair(line) for line in text.split('\n')))]
@@ -860,7 +896,7 @@ def mentions(handle, relative):
         low = folded(piece)
         for number, (word, judge) in enumerate(SIGNS):
             # A name is told by the few letters around it; a shape needs what follows it
-            before, after = (60, 40) if judge is NAMED else (120, 4200 if word == 'eyj' else 200)
+            before, after = (60, 40) if judge is NAMED else (120, 4200 if word == 'eyj' or judge is split_login else 200)
             at = low.find(word, begun)
             while 0 <= at < ends:
                 window = piece[whole_word(piece, max(0, at - before), -1):whole_word(piece, min(len(piece), at + len(word) + after), 1)]

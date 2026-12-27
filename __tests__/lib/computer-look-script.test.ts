@@ -239,6 +239,54 @@ describe('secrets a page or a line break could let through', () => {
     expect(JSON.stringify(run({ verb: 'search', query: 'dTrk', path: 'Outputs' }))).not.toMatch(/"text": ?"[^"]*dTrk/);
   });
 
+  it.each([
+    ['one comment', 'auth:\n# registry login\ndTpw\n'],
+    ['several comments', 'auth:\n\n# one\n// two\n<!-- three -->\ndTpw\n'],
+    ['a comment over several lines', '"auth":\n/* the registry\n   login */\n"dTpw"\n'],
+    ['a comment after the name', 'auth: // registry\n"dTpw"\n'],
+    ['a comment closing on its line', 'auth:\n/* registry */ dTpw\n'],
+  ])('hides a registry login with %s before it, in both filters, and asks first', (_, content) => {
+    for (const shown of [read(content), redactFileText(content)]) expect(shown).not.toContain('dTpw');
+    expect(look({ verb: 'read', path: 'Outputs/shown.txt' })).toMatchObject({ needsYes: true });
+  });
+
+  it('keeps the comment before a registry login readable', () => {
+    expect(read('auth:\n# the registry\ndTpw\nname: chef\n')).toContain('# the registry');
+  });
+
+  it.each([
+    ['named', '<textarea name="password">\ncorrect horse battery staple\n</textarea>\n<p>Welcome</p>\n'],
+    ['given an id', '<textarea id="api_key">\ncorrect horse battery staple\n</textarea>\n<p>Welcome</p>\n'],
+    ['never closed', '<p>Welcome</p>\n<textarea name="privateKey" rows="4">\ncorrect horse battery staple\n'],
+  ])('hides all the words of a text box %s for a secret, in both filters', (_, content) => {
+    for (const shown of [read(content), redactFileText(content)]) {
+      expect(shown).not.toContain('correct horse');
+      expect(shown).toContain('Welcome');
+    }
+  });
+
+  it('keeps the words of a text box for something else', () => {
+    const content = '<textarea name="message">\nsee you on friday\n</textarea>\n';
+    for (const shown of [read(content), redactFileText(content)]) expect(shown).toContain('see you on friday');
+  });
+
+  it.each([
+    '<dbPassword>\n<inner>orchid</inner>\n</dbPassword>\n<city>Salmiya</city>\n',
+    '<DbPassword>\n  <Value>orchid</Value>\n</DbPassword>\n<city>Salmiya</city>\n',
+    '<adminPassword><ns:data><part>orchid</part></ns:data></adminPassword>\n<city>Salmiya</city>\n',
+    '<dbPassword><span>orchid</span></dbPassword>\n<city>Salmiya</city>\n',
+  ])('hides what an element named in camel case for a secret holds, however deep: %s', (content) => {
+    for (const shown of [read(content), redactFileText(content)]) {
+      expect(shown).not.toContain('orchid');
+      expect(shown).toContain('Salmiya');
+    }
+  });
+
+  it('keeps the words of a component whose name speaks of a password, made of parts of a page', () => {
+    const content = '<ResetPasswordPage>\n  <p>Check your email</p>\n</ResetPasswordPage>\n';
+    for (const shown of [read(content), redactFileText(content)]) expect(shown).toContain('Check your email');
+  });
+
   it('hides a short Basic login wherever a page starts', () => {
     const content = 'Basic dTpw\nBasic information\n';
     for (const offset of [0, 3, 6, 8]) expect(read(content, offset)).not.toContain('dTpw');

@@ -233,8 +233,19 @@ run('a Brick looks at its own computer, in a real database', () => {
     expect(await marks()).toBe(count);
   };
 
+  /** The marks once those let go of behind an earlier answer are gone: the count has to hold still. */
+  const baseline = async () => {
+    let count = await marks();
+    for (let since = Date.now(); Date.now() - since < 500;) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const now = await marks();
+      if (now !== count) [count, since] = [now, Date.now()];
+    }
+    return count;
+  };
+
   it('any number of fences and looks run at once, none waits for another, and nothing stays held', async () => {
-    const before = await marks();
+    const before = await baseline();
     let inside = 0;
     let open!: () => void;
     const gate = new Promise<void>((resolve) => { open = resolve; });
@@ -257,21 +268,21 @@ run('a Brick looks at its own computer, in a real database', () => {
 
   it('a fence that fails still says why, and runs once', async () => {
     let times = 0;
-    const before = await marks();
+    const before = await baseline();
     await expect(withLooksHeldOff('no-such-brick', async () => { times++; throw new Error('fence broke'); })).rejects.toThrow('fence broke');
     expect(times).toBe(1);
     await settled(before);
   });
 
   it('a look that a fence turned away leaves nothing behind', async () => {
-    const before = await marks();
+    const before = await baseline();
     await withLooksHeldOff('turned-brick', async () => expect(await underLookLock('turned-brick', async () => 'sent')).toBe('fenced'));
     await new Promise((resolve) => setTimeout(resolve, 500));
     await settled(before);
   });
 
   it('a lost connection takes its live marks again, and leaves none behind', async () => {
-    const before = await marks();
+    const before = await baseline();
     let open!: () => void;
     const gate = new Promise<void>((resolve) => { open = resolve; });
     let inside = false;
@@ -288,7 +299,7 @@ run('a Brick looks at its own computer, in a real database', () => {
   });
 
   it('a connection that stops answering delays nothing for ever, and leaves no mark behind', async () => {
-    const before = await marks();
+    const before = await baseline();
     const way = await quietable();
     try {
       expect(await underLookLock('quiet-brick', async () => 'sent')).toBe('sent');
@@ -505,7 +516,7 @@ run('a Brick looks at its own computer, in a real database', () => {
   }
 
   it('a connection that had died quietly does not leave a fence unmarked', async () => {
-    const before = await marks();
+    const before = await baseline();
     const way = await quietable();
     try {
       await underLookLock('dead-brick', async () => 'sent');

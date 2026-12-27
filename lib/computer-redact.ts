@@ -60,7 +60,12 @@ const LINE_BREAKS = /\r\n?|[\u000b\u000c\u0085\u2028\u2029\t]/g;
 const BASIC_RUN = /\bbasic\s+([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
 // A registry login kept as "auth": "..." or _auth=..., also with its value on the next line; often written without its padding
 const AUTH_RUN = /(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*["']?([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
-const AUTH_OPEN = /(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*(?:(?:["']|[|>][0-9+-]{0,4})\s*)?(?:#.*)?$/i;
+const AUTH_OPEN = /(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*(?:(?:["']|[|>][0-9+-]{0,4})\s*)?(?:(?:#|\/\/|\/\*|<!--).*)?$/i;
+// Comment lines may stand between such a name and its value, so they do not end the wait for it; nor do a few other lines, as those inside a block comment
+const AUTH_ASIDE = /^\s*(?:#|\/\/|\/\*|\*|<!--|--|;)/;
+// What may stand before the value on its own line: the end of a comment, a list's dash, a quote
+const AUTH_LEAD = /^(?:\s*(?:\/\*.*?\*\/|<!--.*?-->|\*\/|-->|-(?=\s)))*\s*["']?/;
+const AUTH_LINES = 12;
 
 function login(found: string, unpadded: boolean): boolean {
   let run = found.replace(/-/g, '+').replace(/_/g, '/');
@@ -487,6 +492,9 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
     const gap = at + 1 < tags.length ? flat.slice(tag.end, tags[at + 1].start) : '';
     words.push(words[at] + (gap.trim() && gap.replace(COMMENT, '').replace(/\{\s*[A-Za-z_$][\w$.?]*\s*\}/g, '').trim() ? 1 : 0));
   });
+  // How many parts of a page lie before each tag
+  const pages = [0];
+  tags.forEach((tag) => pages.push(pages[pages.length - 1] + (PAGE_PARTS.has(localName(tag.name)) ? 1 : 0)));
   const spans: [number, number][] = [];
   const seen = new Set<number>();
   // The elements named by their id for a secret, and the tags inside one
@@ -502,6 +510,8 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
     const local = localName(name);
     const pairs = [...attributes.matchAll(ATTRIBUTE)].map((found) => ({ key: localName(found[1]), written: found[1], value: found[2].replace(/^["']+|["']+$/g, ''), quoted: /^["']/.test(found[2]) }));
     const literal = pairs.filter((pair) => pair.value && !points(pair.value, pair.quoted));
+    // One named for a secret in camel case that holds others, as <dbPassword>: all of it is the value, unless it is a component made of parts of a page
+    const secretData = last !== null && !leaf && !PAGE_PARTS.has(local) && namesSecret(name) && (/^\p{Ll}/u.test(name.slice(name.lastIndexOf(':') + 1)) || pages[closing!] === pages[at + 1]);
     // An element named for a secret, as <password>...</password>
     if (SECRET_WORD.test(name)) {
       if (last !== null) spans.push([start, last]);
@@ -512,7 +522,7 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
         if (ONE_WORD_LINE.test(flat) && !flat.slice(line ? ends[line - 1] + 1 : 0, start).trim()) spans.push([start, ONE_WORD_LINE.lastIndex]);
       }
       if (pairs.length) spans.push([start, end]);
-    } else if (leaf && inner.trim() && last !== null && namesSecret(name)) spans.push([start, last]);
+    } else if (last !== null && (secretData || (leaf && inner.trim() && namesSecret(name)))) spans.push([start, last]);
     // A tag that carries one: password="x", or a password box with its value
     const holds = pairs.some((pair) => pair.key === 'value' && pair.value);
     const boxed = holds && pairs.some((pair) => pair.key === 'type' && pair.value.toLowerCase() === 'password');
@@ -534,6 +544,8 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
     // A part of a page or of a picture, and a component that holds no words of its own, stay readable
     const part = (PAGE_PARTS.has(local) && !(local === 'template' && leaf && inner.trim())) || (/^\p{Lu}/u.test(name) && closing !== undefined && words[closing] === words[at]);
     if (last !== null && ((called && (!PAGE_TAGS.includes(local) || oneWord)) || (known && (oneWord || !part)))) spans.push([start, last]);
+    // A text box named for a secret holds it as its own words, however many
+    if (local === 'textarea' && kind === 'open' && (called || named)) spans.push([start, last ?? flat.length]);
     // A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
     if ((local === 'key' || local === 'name') && leaf && last !== null && namesSecret(inner)) {
       spans.push([start, last]);
@@ -584,7 +596,7 @@ export function redactFileText(text: string): string {
   const markup = markupLines(readable);
   for (const number of pairLines(readable.split('\n'))) markup.add(number);
   // The line after an "auth": that holds its login
-  let authOpen = false;
+  let authOpen = 0;
   let listed = false;
   return readable
     .split('\n')
@@ -594,10 +606,10 @@ export function redactFileText(text: string): string {
       const bare = line.slice(0, line.length - ending.length);
       let carried = false;
       if (authOpen && bare.trim()) {
-        carried = basicCredential(`auth: ${bare.trim().replace(/^["']+/, '')}`);
-        authOpen = false;
+        carried = basicCredential(`auth: ${bare.replace(AUTH_LEAD, '')}`);
+        if (!AUTH_ASIDE.test(bare)) authOpen--;
       }
-      if (AUTH_OPEN.test(bare)) authOpen = true;
+      if (AUTH_OPEN.test(bare)) authOpen = AUTH_LINES;
       if (held) {
         const on = carriedOn(held, bare);
         carried ||= on.part;
