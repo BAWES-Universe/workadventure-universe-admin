@@ -29,7 +29,32 @@ export interface McpOAuthConfig {
    * re-authorize. Its presence is what stops us re-attempting on every poll.
    */
   reconnectRequired?: { at: string; reason: string } | null;
+  /** Set when the App takes the client's secret only as a Basic header. */
+  tokenAuthMethod?: string | null;
+  /** The client the stored tokens were issued to, while a new client waits for the person to sign in again. */
+  issuedTo?: ClientCredentials | null;
   [key: string]: unknown;
+}
+
+export interface ClientCredentials {
+  clientId?: string | null;
+  clientSecret?: string | null;
+  tokenAuthMethod?: string | null;
+}
+
+/**
+ * Says who the client is at a token address: the secret as a Basic header when the App takes only that (RFC 6749 2.3.1), else in the
+ * form. Never both. Returns the headers to add.
+ */
+export function addClientAuth(body: URLSearchParams, client: ClientCredentials): Record<string, string> {
+  const { clientId, clientSecret, tokenAuthMethod } = client;
+  if (clientId) body.set('client_id', clientId);
+  if (!clientSecret) return {};
+  if (tokenAuthMethod === 'client_secret_basic' && clientId) {
+    return { Authorization: `Basic ${Buffer.from(`${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`).toString('base64')}` };
+  }
+  body.set('client_secret', clientSecret);
+  return {};
 }
 
 /** Refresh this long before the access token actually expires. */

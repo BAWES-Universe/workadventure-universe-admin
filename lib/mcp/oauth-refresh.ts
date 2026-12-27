@@ -23,6 +23,7 @@
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import {
+  addClientAuth,
   applyRefreshResult,
   isAccessTokenStale,
   isReconnectRequired,
@@ -444,8 +445,9 @@ async function performRefresh(
   const body = new URLSearchParams();
   body.set('grant_type', 'refresh_token');
   body.set('refresh_token', refreshToken);
-  if (config.clientId) body.set('client_id', config.clientId);
-  if (config.clientSecret) body.set('client_secret', config.clientSecret);
+  // The client the refresh token was issued to
+  const client = config.issuedTo ?? config;
+  const clientHeaders = addClientAuth(body, client);
   // RFC 8707 applies to token requests as well as authorization requests, and a
   // refreshed token must stay addressed to the same MCP server — otherwise a
   // connection that works when authorized stops working an hour later.
@@ -458,6 +460,7 @@ async function performRefresh(
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json',
+        ...clientHeaders,
       },
       body: body.toString(),
       // A redirect would carry the refresh token and client secret to a destination the
@@ -482,7 +485,7 @@ async function performRefresh(
 
   if (!response.ok) {
     // The App no longer accepts the client itself: for codes a super admin typed in, they are told (once)
-    if (errorCode === 'invalid_client') await tellCodesEnded(config);
+    if (errorCode === 'invalid_client') await tellCodesEnded({ ...client, tokenUrl: config.tokenUrl });
     // Terminal means the refresh token itself is dead, and only a parsed error code can
     // say that: `invalid_grant` is the specified code for invalid/expired/revoked, and
     // `invalid_token` says the same. Everything else stays retryable, because a terminal

@@ -24,7 +24,7 @@ const KEY = /^[a-z0-9][a-z0-9-]{0,59}$/;
 export const KEY_NEEDED = 'key_needed';
 
 /** The only names a listed app's sign-in setup may carry: how to start a sign-in, never a token a sign-in produces. */
-const PROVIDER_SETUP_FIELDS = new Set(['clientId', 'clientSecret', 'authorizeUrl', 'tokenUrl', 'scopes', 'scopesSupported', 'revocationUrl']);
+const PROVIDER_SETUP_FIELDS = new Set(['clientId', 'clientSecret', 'tokenAuthMethod', 'authorizeUrl', 'tokenUrl', 'scopes', 'scopesSupported', 'revocationUrl']);
 
 function onlyProviderSetup(authConfig: string | null | undefined): boolean {
   if (!authConfig) return true;
@@ -210,16 +210,20 @@ export async function listCatalogForPerson(ownerId: string, query?: string): Pro
 
 /**
  * "Connect" on a listed app: a connection for this person, with the entry's link and sign-in, and no Brick using it yet. Asked
- * twice (or twice at once), the second answer is the first connection. Null when the app is not on the list or is off.
+ * twice (or twice at once), the second answer is the first connection. Null when the app is not on the list or is off, and for an App's own
+ * sign-in unless `ownSignIn` says the caller is its page.
  */
-export async function connectFromCatalog(ownerId: string, key: string, secret?: string): Promise<{ id: string; created: boolean } | null> {
+export async function connectFromCatalog(ownerId: string, key: string, options: { secret?: string; ownSignIn?: boolean } = {}): Promise<{ id: string; created: boolean } | null> {
+  const { secret } = options;
   // The GitHub row is Universe's own GitHub App once it is made (game #2041); the person signs in next
   if (key === GITHUB_ROW_KEY && (await getGitHubApp())) return connectGitHub(ownerId);
   try {
     // The entry is read and held shared while the connection is made, so removing it at the same moment either waits for this
     // or is waited for: a connection is never made from an entry that is already gone
     return await prisma.$transaction(async (tx) => {
-      const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "app_catalog_entries" WHERE "key" = ${key} AND "enabled" = true FOR SHARE`;
+      // An App's own sign-in is reached from the App's page alone, which checks the App is one the person may use (lib/app-own-sign-in.ts)
+      const own = !!options.ownSignIn;
+      const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "app_catalog_entries" WHERE "key" = ${key} AND "enabled" = true AND ("own_sign_in" = false OR ${own}) FOR SHARE`;
       if (rows.length === 0) return null;
       const entry = await tx.appCatalogEntry.findUniqueOrThrow({ where: { id: rows[0].id } });
       const existing = await tx.appConnection.findFirst({ where: { ownerId, catalogKey: key }, select: { id: true } });

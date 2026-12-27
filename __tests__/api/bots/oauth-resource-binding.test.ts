@@ -59,7 +59,9 @@ jest.mock('@/lib/encryption', () => ({
 jest.mock('@/lib/tool-signin', () => ({ markToolReconnected: jest.fn() }));
 jest.mock('@/lib/mcp/outbound-guard', () => ({
   checkOutboundUrl: jest.fn(),
+  pinnedFetch: (url: string) => mockPinned(url),
 }));
+const mockPinned = jest.fn<Promise<Response>, [string]>();
 
 const ADMIN_BASE = 'https://admin.example.com';
 const MCP_SERVER_URL = 'https://mcp.example.com/mcp';
@@ -687,5 +689,50 @@ describe('OAuth return names who signed the person in', () => {
     ['a company’s other domain, when nothing was kept', 'https://accounts.google.com', { ...providerConfig, tokenUrl: 'https://oauth2.googleapis.com/token' }],
   ])('completes a return that names %s', async (_what, iss, config) => {
     expect((await back(iss, config)).sent).toBe(1);
+  });
+});
+
+describe('the return names who it came from, and the secret is sent the way the App takes it', () => {
+  const state = `enc:${JSON.stringify({ botId: BOT_ID, serverId: SERVER_ID, redirectUrl: `${ADMIN_BASE}/admin`, redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`, exp: Math.floor(Date.now() / 1000) + 600 })}`;
+  const stored = (config: Record<string, unknown>) =>
+    findUnique.mockResolvedValue({ id: SERVER_ID, botId: BOT_ID, authType: 'oauth', signInGeneration: 0, authConfig: `enc:${JSON.stringify(config)}`, serverUrl: MCP_SERVER_URL });
+  const back = async (iss?: string) => {
+    const tokens = jest.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ access_token: 'a' }) });
+    global.fetch = tokens as unknown as typeof fetch;
+    update.mockResolvedValue({ count: 1 });
+    const response = await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?code=c&state=${encodeURIComponent(state)}${iss ? `&iss=${encodeURIComponent(iss)}` : ''}`));
+    return { response, tokens };
+  };
+  const issuerNames = (issuer: string, tokenUrl: string) => mockPinned.mockImplementation(async () => new Response(JSON.stringify({ issuer, token_endpoint: tokenUrl }), { status: 200 }));
+  const elsewhere = 'https://login.identity-host.test/tenant';
+
+  it('takes an issuer of another site, for a sign-in set up without one, when its own page names the token address', async () => {
+    stored(providerConfig);
+    issuerNames(elsewhere, TOKEN_URL);
+    const { response, tokens } = await back(elsewhere);
+    expect(tokens).toHaveBeenCalledTimes(1);
+    expect(response.headers.get('location')).toContain('oauth=success');
+  });
+
+  it.each([
+    ['whose page names another token address', providerConfig],
+    ['when another issuer was kept', { ...providerConfig, issuer: 'https://auth.example.com' }],
+  ])('refuses an issuer of another site %s', async (_what, config) => {
+    stored(config);
+    issuerNames(elsewhere, config === providerConfig ? 'https://login.identity-host.test/token' : TOKEN_URL);
+    const { response, tokens } = await back(elsewhere);
+    expect(tokens).not.toHaveBeenCalled();
+    expect(response.headers.get('location')).toContain('sign_in_mismatch');
+  });
+
+  it('sends the secret as a Basic header alone when the App takes only that, and drops the older client kept for the old tokens', async () => {
+    stored({ ...providerConfig, clientSecret: 's p', tokenAuthMethod: 'client_secret_basic', issuedTo: { clientId: 'older' } });
+    const { tokens } = await back();
+    const init = tokens.mock.calls[0][1] as { headers: Record<string, string>; body: string };
+    expect(init.headers.Authorization).toBe(`Basic ${Buffer.from('client-abc:s%20p').toString('base64')}`);
+    expect(new URLSearchParams(init.body).get('client_secret')).toBeNull();
+    const kept = JSON.parse((update.mock.calls[0][0].data.authConfig as string).replace(/^enc:/, ''));
+    expect(kept.tokenAuthMethod).toBe('client_secret_basic');
+    expect(kept.issuedTo).toBeUndefined();
   });
 });

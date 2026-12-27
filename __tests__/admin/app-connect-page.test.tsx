@@ -193,6 +193,51 @@ describe('How an App’s accounts connect', () => {
     await waitFor(() => expect(screen.queryByTestId('connect-register')).not.toBeInTheDocument());
   });
 
+  it('opens the steps when saving finds the App registers nobody, though its check said it would', async () => {
+    serve({ put: () => ({ status: 422, body: { code: 'register', developerUrl: null, help: 'from-the-save', message: 'Linear wants Universe to register first.' } }) });
+    await open();
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'https://mcp.linear.app/mcp' } });
+    await click('connect-use');
+    expect(screen.getByTestId('connect-register')).toBeInTheDocument();
+    expect(screen.getByTestId('connect-start')).toHaveAttribute('href', 'https://play.example/#connectHelp=from-the-save');
+    await click('connect-paste');
+    fireEvent.change(screen.getByTestId('connect-client-id'), { target: { value: 'the-id' } });
+    expect(screen.getByTestId('connect-save-codes')).toBeEnabled();
+  });
+
+  it('offers to use an address that is not secure from the register steps too', async () => {
+    serve({
+      check: { ...works, status: 'register', serverUrl: 'http://mcp.pearlcrm.example/mcp', tokenHost: 'auth.pearlcrm.example', developerUrl: null, help: 'sealed-token' },
+      put: (body) => (body.acceptInsecure ? { body: {} } : { status: 409, body: { code: 'insecure' } }),
+    });
+    await open();
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'http://mcp.pearlcrm.example/mcp' } });
+    await click('connect-use');
+    await click('connect-paste');
+    fireEvent.change(screen.getByTestId('connect-client-id'), { target: { value: 'the-id' } });
+    await click('connect-save-codes');
+    expect(screen.getByTestId('connect-error')).toHaveTextContent('isn’t secure');
+    await click('connect-anyway');
+    expect(sent('PUT')[1][1]).toEqual({ on: true, serverUrl: 'http://mcp.pearlcrm.example/mcp', clientId: 'the-id', tokenHost: 'auth.pearlcrm.example', acceptInsecure: true });
+  });
+
+  it('picks with the arrow keys, keeps one stop for Tab, and holds the address still while it is checked', async () => {
+    serve({ page: view({ on: true, address: 'https://mcp.linear.app/mcp' }) });
+    await open();
+    expect(screen.getByTestId('connect-straight')).toHaveAttribute('tabindex', '0');
+    expect(screen.getByTestId('connect-composio')).toHaveAttribute('tabindex', '-1');
+    await act(async () => {
+      fireEvent.keyDown(screen.getByTestId('connect-straight'), { key: 'ArrowRight' });
+    });
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: false }]]);
+
+    fetchMock.mockImplementation(() => new Promise(() => undefined));
+    await click('connect-change');
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'linear.app' } });
+    await click('connect-use');
+    expect(screen.getByTestId('connect-address')).toHaveAttribute('readonly');
+  });
+
   it('opens at the steps for new codes when the App stopped accepting the ones it had', async () => {
     serve({ page: view({ on: true, address: 'https://mcp.linear.app/mcp', codesEnded: { developerUrl: null, help: 'sealed-token' } }) });
     await open();

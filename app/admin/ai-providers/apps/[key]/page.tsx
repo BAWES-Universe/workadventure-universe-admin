@@ -103,12 +103,13 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
         return false;
       }
       if (response.status === 422) {
-        const said = (await response.json().catch(() => null)) as { code?: string; developerUrl?: string | null; message?: string } | null;
-        if (said?.code !== 'register') setError(said?.message ?? words.failed);
+        const said = (await response.json().catch(() => null)) as { code?: string; developerUrl?: string | null; help?: string; message?: string } | null;
+        if (said?.code !== 'register' || !said.help) setError(said?.message ?? words.failed);
         else {
-          const checked = await runCheck(String(body.serverUrl));
-          if (checked?.status === 'register') setRegister({ serverUrl: checked.serverUrl, developerUrl: checked.developerUrl, help: checked.help });
-          else setError(said.message ?? words.failed);
+          // The save is what tried to register, so its answer opens the steps; the check only says where the codes will go
+          const serverUrl = String(body.serverUrl);
+          setRegister({ serverUrl, developerUrl: said.developerUrl ?? null, help: said.help });
+          await runCheck(serverUrl);
         }
         return false;
       }
@@ -208,7 +209,8 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
           onCheckAgain={() => void runCheck(register.serverUrl)}
           saving={saving}
           error={error}
-          onSave={(clientId, clientSecret) => registerAt && void save({ on: true, serverUrl: register.serverUrl, clientId, clientSecret: clientSecret || undefined, tokenHost: registerAt.tokenHost })}
+          insecure={!!insecure}
+          onSave={(clientId, clientSecret, acceptInsecure) => registerAt && void save({ on: true, serverUrl: register.serverUrl, clientId, clientSecret: clientSecret || undefined, tokenHost: registerAt.tokenHost, acceptInsecure })}
           onKeep={() => {
             setError(null);
             // With codes that stopped working, going back to Composio is a choice to save, not only a screen to leave
@@ -239,9 +241,12 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
                     }}
                   >
                     <Label htmlFor="connect-address">{words.linkLabel(app)}</Label>
-                    <Input ref={addressBox} id="connect-address" data-testid="connect-address" dir="ltr" autoComplete="off" className="h-11" value={typed} onChange={(event) => {
+                    {/* Held still while a check or a save is under way: its answer is for the address it was given */}
+                    <Input ref={addressBox} id="connect-address" data-testid="connect-address" dir="ltr" autoComplete="off" className="h-11" value={typed} readOnly={checking || saving} onChange={(event) => {
                       setTyped(event.target.value);
                       setFound(null);
+                      setInsecure(null);
+                      setError(null);
                     }} />
                     {found && (
                       <div role="status" className="grid gap-1 text-sm" data-testid="connect-found">
@@ -342,8 +347,12 @@ function Choice({ picked, title, line, onPick, disabled, testId, children }: { p
           if (!['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft'].includes(event.key)) return;
           event.preventDefault();
           const radios = Array.from(event.currentTarget.closest('[role="radiogroup"]')?.querySelectorAll<HTMLButtonElement>('[role="radio"]') ?? []);
-          radios.find((radio) => radio !== event.currentTarget)?.focus();
+          const other = radios.find((radio) => radio !== event.currentTarget);
+          other?.focus();
+          // Moving to a radio picks it
+          other?.click();
         }}
+        tabIndex={picked ? 0 : -1}
         className="flex min-h-11 items-start gap-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         data-testid={testId}
       >
@@ -368,7 +377,7 @@ function Fact({ icon, children }: { icon?: React.ReactNode; children: React.Reac
 }
 
 /** An App that wants Universe registered first: with the admin's Brick, or by hand. The admin signs in there and presses Create. */
-function RegisterFirst({ view, register, at, checking, problem, onCheckAgain, saving, error, onSave, onKeep }: {
+function RegisterFirst({ view, register, at, checking, problem, onCheckAgain, saving, error, insecure, onSave, onKeep }: {
   view: View;
   register: Register;
   /** Where the sign-in of this link finishes; null until the link is checked */
@@ -378,7 +387,9 @@ function RegisterFirst({ view, register, at, checking, problem, onCheckAgain, sa
   onCheckAgain: () => void;
   saving: boolean;
   error: string | null;
-  onSave: (clientId: string, clientSecret: string) => void;
+  /** The save was held back: the address is not secure */
+  insecure: boolean;
+  onSave: (clientId: string, clientSecret: string, acceptInsecure?: boolean) => void;
   onKeep: () => void;
 }) {
   const app = view.name;
@@ -468,7 +479,16 @@ function RegisterFirst({ view, register, at, checking, problem, onCheckAgain, sa
         </form>
       )}
 
-      {error && <p role="alert" className="text-sm text-destructive" data-testid="connect-error">{error}</p>}
+      {error && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive" data-testid="connect-error">
+          <span>{error}</span>
+          {insecure && at && (
+            <Button type="button" variant="outline" className="h-11" disabled={saving} onClick={() => onSave(clientId.trim(), clientSecret.trim(), true)} data-testid="connect-anyway">
+              {words.useAnyway}
+            </Button>
+          )}
+        </div>
+      )}
       <div>
         <button type="button" className="min-h-11 text-sm font-semibold text-primary" onClick={onKeep} data-testid="connect-keep-composio">{words.keepReadyMade}</button>
       </div>

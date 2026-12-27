@@ -43,6 +43,19 @@ describe('testMcpConnection', () => {
     expect(sent[2].headers['Mcp-Session-Id']).toBe('sess-1');
   });
 
+  it('ends its requests with the caller’s own deadline', async () => {
+    const signals: AbortSignal[] = [];
+    global.fetch = jest.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      signals.push(init!.signal!);
+      return json({ jsonrpc: '2.0', id: 'init', result: {} });
+    }) as unknown as typeof fetch;
+    const caller = new AbortController();
+    await testMcpConnection(base, { signal: caller.signal });
+    expect(signals[0].aborted).toBe(false);
+    caller.abort();
+    expect(signals[0].aborted).toBe(true);
+  });
+
   it('still lists the tools when the app refuses the notice that the session is open', async () => {
     pretend(({ message }) => (message.method === 'initialize' ? json({ jsonrpc: '2.0', id: 'init', result: {} }) : message.method === 'tools/list' ? json({ jsonrpc: '2.0', id: '1', result: { tools: [{ name: 'a' }] } }) : new Response('no', { status: 405 })));
     expect(await testMcpConnection(base)).toMatchObject({ success: true, toolNames: ['a'] });

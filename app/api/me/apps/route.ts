@@ -53,7 +53,7 @@ export async function POST(request: NextRequest) {
         // 503 when the App could not be asked at all, so the person is not told their key is wrong
         if (failed) return respond({ error: failed.code, message: failed.message }, failed.code === 'not_reached' || failed.code === 'not_working' ? 503 : 422);
       }
-      const made = await connectFromCatalog(user.id, key, typeof secret === 'string' ? secret.trim() : undefined);
+      const made = await connectFromCatalog(user.id, key, typeof secret === 'string' ? { secret: secret.trim() } : {});
       if (!made) return respond({ error: NOT_FOUND }, 404);
       return respond({ id: made.id }, made.created ? 201 : 200);
     }

@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
-import { findSignIn } from '@/lib/mcp/oauth-discovery';
+import { signInOf } from '@/lib/mcp/sign-in-of';
 import { forgetCodesEnded } from '@/lib/app-codes-ended';
 import { sameSite } from '@/lib/mcp/sites';
 import { prepareSignIn, type PreparedSignIn } from '@/lib/app-own-sign-in';
@@ -180,7 +180,8 @@ export async function checkApp(input: z.infer<typeof checkSchema>): Promise<Chec
   if (input.access === 'signin') {
     let found = null;
     try {
-      found = await findSignIn(input.serverUrl, (url, init) => pinnedFetch(url, init));
+      // The same look saving takes, so what is checked is what can be saved
+      found = await signInOf(input.serverUrl, (url, init) => pinnedFetch(url, init));
     } catch {
       found = null;
     }

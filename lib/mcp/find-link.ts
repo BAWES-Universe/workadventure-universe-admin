@@ -135,13 +135,15 @@ async function within<T, F>(work: Promise<T>, signal: AbortSignal, otherwise: F)
 }
 
 async function authOf(url: string, answer: Answer, overall: AbortSignal): Promise<LinkAuth> {
+  let challenge: string | null = null;
   if (answer === 'open') {
     // Some answer the first message to anyone and ask for the sign-in at the next one
-    const tried = await within(testMcpConnection({ serverUrl: url, authType: 'none', authConfig: null }), overall, null);
+    const tried = await within(testMcpConnection({ serverUrl: url, authType: 'none', authConfig: null }, { signal: overall }), overall, null);
     if (!tried || (tried.status !== 401 && tried.status !== 403)) return 'none';
+    challenge = tried.wwwAuthenticate ?? null;
   }
   const fetcher: DiscoveryFetch = (address, init) => pinnedFetch(address, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, overall]) : limit(overall) });
-  const found = await within(findSignIn(url, fetcher).catch(() => null), overall, null);
+  const found = await within(findSignIn(url, fetcher, { challenge }).catch(() => null), overall, null);
   return found ? 'signIn' : 'key';
 }
 

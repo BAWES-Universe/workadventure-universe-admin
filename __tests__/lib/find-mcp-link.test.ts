@@ -62,6 +62,13 @@ describe('findMcpLink', () => {
     expect(await findMcpLink('https://open.acme.example/mcp')).toMatchObject({ status: 'found', auth: 'none' });
   });
 
+  it('knows a sign-in that is named only when the next message is refused', async () => {
+    const later = (init?: { body?: string }) =>
+      (JSON.parse(init?.body ?? '{}') as { method?: string }).method === 'tools/list' ? wantsSignIn() : opens(init);
+    web({ 'https://late.acme.example/mcp': later });
+    expect(await findMcpLink('https://late.acme.example/mcp')).toMatchObject({ status: 'found', auth: 'signIn' });
+  });
+
   it('asks about a link that does not answer as one', async () => {
     web({});
     expect(await findMcpLink('https://tools.acme.example/mcp')).toEqual({ status: 'unknown', serverUrl: 'https://tools.acme.example/mcp', name: 'Acme' });

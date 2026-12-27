@@ -3,7 +3,8 @@ import { getSessionUser } from '@/lib/auth-session';
 import { getOAuthCallbackUrl, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
 import { corsHeaders } from '@/lib/cors';
 import { nameFromAddress } from '@/lib/mcp/app-names';
-import { findSignIn, isExternalUrl, registerClient } from '@/lib/mcp/oauth-discovery';
+import { isExternalUrl, registerClient, type DiscoveryFetch } from '@/lib/mcp/oauth-discovery';
+import { signInOf } from '@/lib/mcp/sign-in-of';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { sameSite } from '@/lib/mcp/sites';
 
@@ -18,18 +19,10 @@ export async function OPTIONS(request: NextRequest) {
 }
 
 /**
- * Every request goes to an address that was checked, never to a second look-up of the name (`pinnedFetch`), and each redirect is checked
- * again before it is followed.
+ * Every request goes to an address that was checked, never to a second look-up of the name (`pinnedFetch`), and follows no redirect of its
+ * own: discovery checks each hop and follows it, and a registration is never redirected.
  */
-async function safeFetch(url: string, init: Parameters<typeof pinnedFetch>[1] = {}, depth = 0): Promise<Response> {
-  if (depth > 5) throw new Error('SSRF blocked: too many redirects');
-  if (!isExternalUrl(url)) throw new Error('SSRF blocked: URL points to a private/internal address');
-  const response = await pinnedFetch(url, init);
-  const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
-  if (!location) return response;
-  await response.body?.cancel().catch(() => undefined);
-  return safeFetch(new URL(location, url).toString(), init, depth + 1);
-}
+const fetcher: DiscoveryFetch = (url, init) => pinnedFetch(url, init);
 
 /**
  * GET /api/mcp/oauth-discover?serverUrl=<encoded>
@@ -106,7 +99,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const found = await findSignIn(serverUrl, safeFetch);
+    const found = await signInOf(serverUrl, fetcher);
     if (!found) {
       return NextResponse.json({ discovered: false }, { headers: corsHeaders(request) });
     }
@@ -131,7 +124,7 @@ export async function GET(request: NextRequest) {
     }
 
     // Step 4: Try dynamic client registration
-    const client = await registerClient(serverUrl, found, resolvedCallbackUrl, safeFetch);
+    const client = await registerClient(serverUrl, found, resolvedCallbackUrl, fetcher);
 
     return NextResponse.json({
       discovered: true,
