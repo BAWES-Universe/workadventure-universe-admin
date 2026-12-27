@@ -14,6 +14,8 @@
  * with the fingerprint, so it is the very content that was asked about. A file too large to fingerprint stays closed.
  */
 
+import { gzipSync } from 'node:zlib';
+
 export type LookAsk =
   | { verb: 'system' }
   | { verb: 'files'; path?: string; query?: string }
@@ -35,6 +37,9 @@ ask = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))
 HOME = os.path.realpath(os.environ.get('HOME') or '/home/node')
 SKIP = ('node_modules', '__pycache__')
 UNTIL = time.time() + 8
+# A look is ended on the machine at 15 seconds: a page or a search stops itself before that, and says so
+STOP_AT = time.time() + 11
+CUT = '[the rest could not be read in time]'
 LISTED = 200
 READ_CHARS = 12000
 MATCHES = 40
@@ -570,7 +575,50 @@ def crossing_lines(handle, opened_at):
 # The header of an exported list of passwords: every line under it holds one
 PASSWORD_LIST = re.compile(r'(?i)^\ufeff?(?:"?[\w .-]{0,40}"?[,;\t]){0,30}"?(?:login[_ ]?)?password"?(?:[,;\t]"?[\w .-]{0,40}"?){0,30}\s*$')
 
-def judged(handle):
+# In notes (not code or markup) a line that speaks of a password is hidden whole, however the value is written: the card says those lines are hidden, and no list of shapes
+# finds every way of writing one down. Code keeps to the shapes above, or nothing of a program about signing in could be read
+NOTES = ('', '.txt', '.text', '.md', '.markdown', '.csv', '.tsv', '.log', '.rtf', '.org', '.eml', '.note', '.notes')
+CODE_SHAPE = re.compile(r'^\s*(?:<|//|(?:const|let|var|import|from|export|function|public|private)\b)|[;{}]\s*$|\)\s*:?\s*$|\w\(')
+
+def of_notes(name):
+    return os.path.splitext(name)[1].lower() in NOTES or bool(speaks(name))
+
+SPEAK_HINTS = NAME_HINTS + ('otp', 'login', 'log-in')
+MENTION = re.compile(r'(?i)' + NAMES + r'|(?<![a-z])otp(?![a-z])|' + '|'.join(re.escape(word) for word in (
+    'api key', 'access key', 'private key', 'signing key', 'encryption key', 'master key', 'pin code', 'pass code', 'recovery code', 'backup code', 'seed phrase', 'recovery phrase',
+    'one-time code', 'contraseña', 'contrasena', 'mot de passe', 'passwort', 'senha', 'كلمة المرور', 'كلمة مرور', 'كلمة السر', 'كلمة سر', 'الرقم السري', 'الرمز السري', 'باسورد', 'باسوورد')))
+MENTION_HINTS = tuple(sorted(set(SPEAK_HINTS) | {'phrase', 'code', 'api key', 'contrase', 'mot de passe', 'passwort', 'senha', 'key', 'كلم', 'السري', 'باس'}))
+# What may stand after the word on a line that only announces what follows it
+ANNOUNCES = re.compile(r'(?i)\b(?:is|are)\b|[\s:=\-–—?.*_\x60"\'|()\[\]{}<>#]')
+
+def speaks(raw):
+    if not holds_any(raw, MENTION_HINTS):
+        return None
+    read = CAMEL.sub('_', raw)
+    found = None
+    for found in MENTION.finditer(read):
+        pass
+    if found is None and 'log' in read.lower():
+        found = LOGIN_PAIR.search(read)
+    return (read, found) if found else None
+
+def announces(raw, read, found):
+    """True when the value is not on this line: a heading, or a line that ends at the word, as "Password:" or "wifi password"."""
+    if raw.lstrip().startswith('#'):
+        return True
+    if CODE_LINE.match(raw) or raw.rstrip().endswith(('{', '(', '[')):
+        return False
+    return not ANNOUNCES.sub('', read[found.end():])
+
+def bare(raw):
+    """One word on its own that is not a plain word, as a password written under its name is."""
+    text = raw.strip()
+    return len(text) >= 4 and len(text.split()) == 1 and ':' not in text and '=' not in text and any(letter.isalnum() for letter in text) and not text.isalpha()
+
+def table_mark(raw):
+    return '|' if raw.count('|') >= 2 else '\t' if '\t' in raw else None
+
+def judged(handle, name):
     """Each line of a file as it may be shown, with what a search may match in it: (shown, findable). A private key block is hidden from its first line to its last, and so is a secret written over several lines."""
     in_key = False
     held = None
@@ -579,6 +627,9 @@ def judged(handle):
     markup, alone, crossing = markup_lines(handle.read(MARKUP_BYTES + 1))
     stretches = crossing_lines(handle, crossing) if crossing else []
     next_stretch, hidden_to, auth_open = 0, -1, False
+    notes, secrets_file = of_notes(name), bool(speaks(name))
+    # What a line that spoke of a password leaves to hide under it: the rows of its table, the lines it announced, or one word on its own
+    table, under = None, None
     handle.seek(0)
     number = -1
     while True:
@@ -646,6 +697,29 @@ def judged(handle):
                 if held:
                     found = dict(found, indent=min(found['indent'], held['indent']), next=found['next'] or held['next'], deeper=found['deeper'] or held['deeper'], items=held['items'])
                 held = found
+        follows = bool(table and table in raw)
+        if not follows:
+            table = None
+        if under == 'block' and not raw.strip():
+            under = None
+        elif under and raw.strip():
+            if under == 'bare':
+                follows = follows or bare(raw)
+                under = None
+            elif under == 'next':
+                follows = True
+                under = None
+            else:
+                follows = True
+                under = 'block'
+        # In a file named for passwords, a word on its own is one of them
+        follows = follows or (secrets_file and notes and bare(raw) and not CODE_SHAPE.search(raw))
+        spoke = speaks(raw) if notes and not (CODE_LINE.match(raw) or CODE_SHAPE.search(raw) or KEY_BEGIN.search(raw) or KEY_END.search(raw)) else None
+        if spoke:
+            table = table_mark(raw) or table
+            # Under a heading, everything up to a blank line; under a line that ends at the word, the line after it
+            if under != 'block':
+                under = ('heading' if raw.lstrip().startswith('#') else 'next') if announces(raw, *spoke) else 'bare'
         if begins or in_key:
             in_key = not KEY_END.search(raw, begins.end() if begins else 0)
             yield HIDDEN + end, ''
@@ -653,6 +727,12 @@ def judged(handle):
             yield HIDDEN + end, ''
         elif worth and (basic_credential(raw) or secret_shape(raw) or (words != raw and secret_shape(words))):
             yield HIDDEN + end, name_on(words)
+        elif spoke:
+            # Only the word itself can be searched for: nothing of what stands beside it
+            first = KEYWORD.search(raw)
+            yield HIDDEN + end, first.group(0) if first else ''
+        elif follows:
+            yield HIDDEN + end, ''
         else:
             yield raw + end, raw
         if number == 0 and worth and (',' in raw or ';' in raw or '\t' in raw) and PASSWORD_LIST.match(raw):
@@ -675,7 +755,12 @@ SIGNS += [('-----begin', lambda text: bool(KEY_BEGIN.search(text)))]
 # A login header written as a name and a value on their own lines or entries
 SIGNS += [('cookie', lambda text: any(secret_pair(line) for line in text.split('\n')))]
 # Said in words rather than as a setting's name, also in Arabic
+OTP = re.compile(r'(?i)(?<![a-z])otp(?![a-z])')
+# "login: name / x"
+LOGIN_PAIR = re.compile(r'(?i)(?<![a-z])log-?in["\']?\s{0,20}[:=]\s{0,20}[^\s/]{1,80}\s{0,5}/\s{0,5}\S')
+SIGNS += [('otp', said(OTP)), ('login', lambda text: bool(LOGIN_PAIR.search(text)))]
 IN_WORDS = ('api key', 'access key', 'private key', 'signing key', 'encryption key', 'master key', 'pin code', 'pass code',
+            'recovery code', 'backup code', 'seed phrase', 'recovery phrase', 'one-time code', 'contraseña', 'contrasena', 'mot de passe', 'passwort', 'senha',
             'كلمة المرور', 'كلمة مرور', 'كلمة السر', 'كلمة سر', 'الرقم السري', 'الرمز السري', 'باسورد', 'باسوورد')
 SIGNS += [(word, lambda text: True) for word in IN_WORDS]
 SPOKEN = len(IN_WORDS)
@@ -917,7 +1002,10 @@ def read(path, offset):
         page = []
         following = None
         last = ''
-        for shown, _ in judged(copy):
+        for count, (shown, _) in enumerate(judged(copy, relative)):
+            if not count % 1000 and time.time() > STOP_AT:
+                page.append(CUT + '\n')
+                break
             if shown.startswith(HIDDEN) and last.startswith(HIDDEN):
                 continue
             last = shown
@@ -948,6 +1036,9 @@ def search(query, path):
     matches = []
     closed = []
     for full, relative, info in walk(base, state):
+        if time.time() > STOP_AT:
+            state['cut'] = True
+            break
         if info.st_size > 2000000 or KEY_FILE.search(os.path.basename(full)):
             continue
         try:
@@ -965,10 +1056,10 @@ def search(query, path):
         name = clean(relative)
         if (name, digest) not in ALLOWED and mentions(copy, name):
             # Not quoted. It is named only when what the search could have shown of it holds the words, so hidden lines answer nothing
-            if len(closed) < CLOSED_MAX and any(want in findable.lower() for _, findable in judged(copy)):
+            if len(closed) < CLOSED_MAX and any(want in findable.lower() for _, findable in judged(copy, name)):
                 closed.append({'path': name, 'sha256': digest})
             continue
-        for number, (shown, findable) in enumerate(judged(copy), 1):
+        for number, (shown, findable) in enumerate(judged(copy, name), 1):
             found = findable.lower().find(want)
             if found < 0:
                 continue
@@ -1102,10 +1193,13 @@ print('universe-look ' + json.dumps(answer))
 `;
 
 /** The command for one look. Both the program and what is asked travel as base64, so no word of the person's or the model's ever reaches the shell as words. `timeout` ends a look that hangs on the machine itself. */
+let packed: string | null = null;
+
 export function lookCommand(ask: LookAsk): string {
-  const script = Buffer.from(LOOK_SCRIPT, 'utf8').toString('base64');
+  // Compressed: the whole command is one argument of a shell, which Linux limits to 128 KB
+  packed ??= gzipSync(Buffer.from(LOOK_SCRIPT, 'utf8')).toString('base64');
   const asked = Buffer.from(JSON.stringify(ask), 'utf8').toString('base64');
-  return `printf %s '${script}' | base64 -d | timeout 15 python3 -I - '${asked}'`;
+  return `printf %s '${packed}' | base64 -d | gzip -d | timeout 15 python3 -I - '${asked}'`;
 }
 
 /** The one line the program answers with; null for anything else (nothing from the machine is trusted as it comes). */

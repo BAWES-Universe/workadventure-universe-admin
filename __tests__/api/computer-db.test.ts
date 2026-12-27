@@ -512,6 +512,26 @@ run('a Brick’s computer, in a real database', () => {
       expect((await computerView(sara.brickId, sara.id))?.files.list?.items).toHaveLength(2);
     });
 
+    it('a list that has to wait because the person is still at the computer is taken once it is back, and kept as that job’s', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      provider.execAnswer = (command) => (command === FILES_LIST_COMMAND ? { stdout: '12\t1794679965.5\tvisa/form.pdf\n' } : command === 'universe-clean' ? { stdout: 'cleaned=1\n' } : {});
+      const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!job.ok) throw new Error('no');
+      // What they typed last is still on its way for longer than the job's end waits for it
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready', humanInputUntil: new Date(Date.now() + 8_000) } });
+      await finishJob(job.job.id, 'done', minutes(1));
+      expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: job.job.id } })).endFiles).toBeNull();
+      const until = Date.now() + 15_000;
+      let kept: unknown = null;
+      while (!kept && Date.now() < until) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        kept = (await prisma.computerJob.findUniqueOrThrow({ where: { id: job.job.id } })).endFiles;
+      }
+      expect(kept).toMatchObject({ items: [{ path: 'visa/form.pdf' }] });
+      expect((await computerView(sara.brickId, sara.id))?.files.list?.items).toHaveLength(1);
+    }, 30_000);
+
     it('a clean that fails never holds up the end of the job: the machine still rests', async () => {
       const sara = await person('sara');
       await giveComputer(sara.brickId, sara.id);

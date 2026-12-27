@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { inventoryFrom, lookCommand, parseLookAnswer, type ClosedFile, type LookAsk } from '@/lib/computer-look-script';
+import { gunzipSync } from 'node:zlib';
 import { HIDDEN_LINE, redactFileText } from '@/lib/computer-redact';
 
 let home: string;
@@ -471,7 +472,7 @@ describe('hidden lines, long lines and swapped files', () => {
   });
 
   it('opens no file through a folder that was swapped for a link', () => {
-    const script = Buffer.from(/printf %s '([^']+)'/.exec(lookCommand({ verb: 'files' }))![1], 'base64').toString('utf8');
+    const script = gunzipSync(Buffer.from(/printf %s '([^']+)'/.exec(lookCommand({ verb: 'files' }))![1], 'base64')).toString('utf8');
     const trial = `${script.slice(0, script.indexOf("verb = ask.get('verb')"))}
 os.makedirs(os.path.join(HOME, 'Outputs/swap'), exist_ok=True)
 open(os.path.join(HOME, 'Outputs/swap/relay.json'), 'w').write('fine')
@@ -707,6 +708,51 @@ describe('secrets written on one line, in records with asides, and in page words
     for (const shown of show(`${'key: password\n'.repeat(50)}${values}\n${'"key": "x", '.repeat(15_000)}\n`)) expect(typeof shown).toBe('string');
     expect(Date.now() - began).toBeLessThan(6_000);
   }, 60_000);
+});
+
+describe('a password written in plain words, in notes, is hidden after the yes', () => {
+  const open = (name: string, text: string) => {
+    mkdirSync(join(home, 'Plain'), { recursive: true });
+    writeFileSync(join(home, 'Plain', name), text);
+    return String(run({ verb: 'read', path: `Plain/${name}` }).text);
+  };
+  afterAll(() => rmSync(join(home, 'Plain'), { recursive: true, force: true }));
+
+  it.each([
+    'My password is hunter22',
+    'The password in notes.txt is hunter22',
+    'wifi pass - hunter22',
+    'كلمة المرور: hunter22',
+    'token\thunter22',
+    'recovery code hunter22',
+    'seed phrase: hunter22 apple river',
+    'otp hunter22',
+    'login: me / hunter22',
+    'La contraseña es hunter22',
+    'mot de passe hunter22',
+  ])('hides "%s", and a search gives nothing of it', (line) => {
+    expect(open('note.txt', `port 5432\n${line}\nchef Sara\n`)).toBe('port 5432\n[a line with a password or key is not shown]\nchef Sara\n');
+    expect(JSON.stringify(run({ verb: 'search', query: 'hunter', path: 'Plain' }))).not.toMatch(/"text": ?"[^"]*hunter/);
+  });
+
+  it.each([
+    ['under its name', 'Password\nhunter\n'],
+    ['under a heading', '# Wifi passwords\n\nhome hunter one\noffice hunter two\n'],
+    ['one word under a line about it', 'Wifi password for the shop\nhunter22\n'],
+    ['in a table with such a column', '| who | password |\n| --- | --- |\n| me | hunter22 |\n'],
+    ['in a table with tabs', 'who\tpassword\nme\thunter22\n'],
+  ])('hides one written %s', (_, text) => {
+    expect(open('note.md', text)).not.toContain('hunter');
+  });
+
+  it('hides a word on its own in a file named for passwords, and leaves the rest', () => {
+    expect(open('passwords.txt', 'the shop wifi\nhunter22\n')).toBe('the shop wifi\n[a line with a password or key is not shown]\n');
+  });
+
+  it('keeps a program about signing in readable', () => {
+    const code = 'def check(password):\n    return verify(password)\n# the password is checked above\n';
+    expect(open('auth.py', code)).toBe(code);
+  });
 });
 
 describe('a file that mentions a password is asked about first', () => {

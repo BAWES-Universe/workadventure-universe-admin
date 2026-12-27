@@ -3118,7 +3118,7 @@ async function untilBricks(botId: string): Promise<boolean> {
  * effort and quick: a machine that is not awake is left alone (a command would wake it), and a step that fails never holds up the end of
  * the job (it is logged for the one who looks; the list from the last job stays).
  */
-async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = []): Promise<FilesList | null> {
+async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [], jobId?: string): Promise<FilesList | null> {
   let claimedAt: Date | null = null;
   let taken: FilesList | null = null;
   try {
@@ -3148,14 +3148,16 @@ async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [])
     }
     try {
       const listed = bricks && (await agentMayAct(botId)) ? await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 }) : null;
-      if (!listed) console.error('[Computer] The files after a job were not listed: the computer was not the Brick’s again in time');
-      else if (listed.exitCode === 0 && !listed.truncated) {
+      if (!listed) {
+        console.error('[Computer] The files after a job are listed later: the computer was not the Brick’s again in time');
+        // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
+        if (jobId && !(await underTurnHold(botId))) reading.push(listOnceBricks(botId, jobId, row.providerRef, provider));
+      } else if (listed.exitCode === 0 && !listed.truncated) {
         taken = parseFilesList(listed.stdout, new Date());
         // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). The one before is kept with the new
         // list, and the new one is read on the side: the person is told their job is done without waiting for it, only the machine's rest does
         const ref = row.providerRef;
-        // The inventory is carried over from the row as it is at this write, not as it was read above: an earlier job's read may have landed since
-        await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${JSON.stringify(taken)}::jsonb ELSE jsonb_set(${JSON.stringify(taken)}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${ref}`;
+        await keepFilesList(botId, ref, taken);
         // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
         if (!(await underTurnHold(botId))) reading.push(keepInventory(botId, ref, provider));
       }
@@ -3181,6 +3183,36 @@ async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [])
     if (claimedAt) await prisma.brickComputer.updateMany({ where: { botId, cleanClaimedAt: claimedAt }, data: { cleanClaimedAt: null } }).catch(() => undefined);
   }
   return taken;
+}
+
+/** Keeps a list of files taken as a job ended. The inventory is carried over from the row as it is at this write, not as it was read before: an earlier job's read may have landed since. */
+async function keepFilesList(botId: string, providerRef: string, taken: FilesList): Promise<void> {
+  await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${JSON.stringify(taken)}::jsonb ELSE jsonb_set(${JSON.stringify(taken)}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef}`;
+}
+
+/** How many more times a list that had to wait for the person to leave the computer asks for it back, each as long as their input can run. */
+const LATE_LIST_TRIES = 4;
+
+/**
+ * The list a job's end could not take because the person was still at the computer: taken once it is the Brick's again and kept as that job's, so the files it made are on its
+ * record. It runs beside the ending (the machine's rest follows it); a job that starts meanwhile takes the machine, and then there is none. Best effort, never throws.
+ */
+async function listOnceBricks(botId: string, jobId: string, providerRef: string, provider: Provider): Promise<void> {
+  try {
+    let back = false;
+    for (let tries = 0; !back && tries < LATE_LIST_TRIES; tries += 1) back = await untilBricks(botId);
+    if (!back) return;
+    const row = await prisma.brickComputer.findUnique({ where: { botId } });
+    if (row?.providerRef !== providerRef || row.machine !== 'working' || !(await agentMayAct(botId))) return;
+    if ((await prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } })) > 0) return;
+    const listed = await provider.exec(providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
+    if (listed.exitCode !== 0 || listed.truncated) return;
+    const taken = parseFilesList(listed.stdout, new Date());
+    await keepFilesList(botId, providerRef, taken);
+    await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endFiles: taken as unknown as Prisma.InputJsonValue } });
+  } catch (error) {
+    console.error('[Computer] Could not list the files after a job, later:', error instanceof Error ? error.message : 'unknown');
+  }
 }
 
 /**
@@ -3626,7 +3658,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     }
     if (outside) {
       const reading: Promise<unknown>[] = [];
-      endFiles = await closeOutIfUnheld(job.botId, reading);
+      endFiles = await closeOutIfUnheld(job.botId, reading, job.id);
       // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
       if (await underTurnHold(job.botId)) await settleTurnHold(job.botId);
       else await restAfterReads(job.botId, now, job.id, reading);

@@ -23,7 +23,7 @@ import { holdScreenWrites, readBesideJob, resetScreenHomeForTests, untilScreenWr
 import { POST } from '@/app/api/bots/[id]/computer-look/route';
 import { LOOKS_A_MINUTE, resetLooksForTests } from '@/lib/computer-look';
 import { saveMeterSettings } from '@/lib/meter';
-import { resetLookMarksForTests, underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
+import { LOOK_TIMING, resetLookMarksForTests, underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
 import { connect, createServer, type Socket } from 'node:net';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -338,6 +338,25 @@ run('a Brick looks at its own computer, in a real database', () => {
       process.env.DATABASE_URL = direct;
     }
   }, 20_000);
+
+  it('the marking connection is closed once it has had nothing to hold for a while, and the next look opens another', async () => {
+    await resetLookMarksForTests();
+    const marking = async () => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'SELECT pg_advisory_unlock_shared(%'`)[0].n;
+    const marks = async () => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n;
+    const before = LOOK_TIMING.idleMs;
+    LOOK_TIMING.idleMs = 200;
+    try {
+      expect(await underLookLock('idle-brick', async () => 'sent')).toBe('sent');
+      for (let i = 0; i < 100 && (await marking()) > 0; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(await marking()).toBe(0);
+      let held = 0;
+      await underLookLock('idle-brick', async () => { held = await marks(); return 'again'; });
+      expect(held).toBe(1);
+      expect(await marks()).toBe(0);
+    } finally {
+      LOOK_TIMING.idleMs = before;
+    }
+  });
 
   /** Runs `run` while no new marking connection can be made (the pool's own connections go on). */
   async function cutOff(run: (marks: () => Promise<number>) => Promise<void>) {

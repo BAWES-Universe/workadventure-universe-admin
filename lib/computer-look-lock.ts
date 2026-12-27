@@ -23,8 +23,12 @@ export const LONGEST_COMMAND_MS = 20_000;
 export const SEND_WITHIN_MS = 4_000;
 const LOOK_WAIT_MS = LONGEST_COMMAND_MS + SEND_WITHIN_MS + 2_000;
 const LOOK_POLL_MS = 200;
-/** A mark that reads as gone may be one whose connection was lost, and which is being taken again: it counts as gone only after staying gone this long. */
-const CLEAR_MS = 600;
+/** A mark that reads as gone may be one whose connection was lost, and which is being taken again (the pool takes it within 100 ms): it counts as gone only after staying gone this long. */
+const CLEAR_MS = 250;
+/** How often a wait for looks asks again. A take over and a rest sit through at least one clear stretch, so it is kept short. */
+const CLEAR_POLL_MS = 100;
+/** A connection that has had no mark to hold for `idleMs` is closed: looks are rare, and it is opened again by the next one. */
+export const LOOK_TIMING = { idleMs: 60_000 };
 /** How long a wait for looks goes on while the database will not say: then it stops, so a rest or a fence is not held up for the whole of a look's time. */
 const UNKNOWN_MS = 5_000;
 const CONNECT_MS = 3_000;
@@ -126,6 +130,25 @@ async function agree(): Promise<void> {
     drop(on);
     throw error;
   }
+  if (wanted.size === 0 && stranded.length === 0) closeWhenIdle();
+}
+
+let idle: ReturnType<typeof setTimeout> | null = null;
+
+/** Closes the marking connection once nothing has been wanted of it for a while. It goes through the line of steps, so it is never closed under one. */
+function closeWhenIdle(): void {
+  if (idle) clearTimeout(idle);
+  idle = setTimeout(() => {
+    idle = null;
+    steps = steps.then(async () => {
+      if (wanted.size > 0 || stranded.length > 0 || !connection) return;
+      const done = connection;
+      // Let go of first, so its end is not read as a loss
+      connection = null;
+      await within(done.client.end(), ANSWER_MS).catch(() => cut(done.client));
+    });
+  }, LOOK_TIMING.idleMs);
+  idle.unref?.();
 }
 
 function sync(): Promise<void> {
@@ -237,7 +260,7 @@ export async function untilLookedElsewhere(botId: string, maxMs: number = LOOK_W
     }
     if (clearSince !== null && Date.now() - clearSince >= CLEAR_MS) return;
     if (Date.now() >= until) break;
-    await new Promise((resolve) => setTimeout(resolve, LOOK_POLL_MS));
+    await new Promise((resolve) => setTimeout(resolve, CLEAR_POLL_MS));
   }
   if (failed) console.error('[Computer] Could not wait for a look at a computer:', said(failed));
 }
@@ -312,6 +335,8 @@ export async function withLooksHeldOff<T>(botId: string, run: () => Promise<T>):
 export function resetLookMarksForTests(): void {
   if (again) clearTimeout(again.timer);
   again = null;
+  if (idle) clearTimeout(idle);
+  idle = null;
   if (connection) cut(connection.client);
   connection = null;
   stranded = [];
