@@ -979,13 +979,17 @@ run('a Brick’s files (real database)', () => {
     const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
     let letGo = () => undefined as void;
     const held = new Promise<void>((resolve) => (letGo = resolve));
+    let taken = () => undefined as void;
+    const locked = new Promise<void>((resolve) => (taken = resolve));
     // Something of this person's is under way: the lock every save of theirs takes is held
     const holder = prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bots_memory:${botId}:${people.sara.uuid}`}))`;
+      taken();
       await held;
     }, { timeout: 30_000 });
     try {
-      await pause(50);
+      // Nothing competes for the lock before it is held
+      await Promise.race([locked, holder]);
       session.mockResolvedValue({ id: people.sara.id, email: `sara-${tag}@example.test`, isSuperAdmin: false });
       const request = new NextRequest(`http://localhost/api/bots/${botId}/forget`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memoryId: memory.id }) });
       const press = forget(request, { params: Promise.resolve({ id: botId }) });
@@ -1105,12 +1109,16 @@ run('a Brick’s files (real database)', () => {
     await prisma.$executeRawUnsafe(`CREATE TRIGGER stand_still BEFORE ${step} ON "bot_files" FOR EACH ROW EXECUTE FUNCTION stand_still()`);
     let letGo = () => undefined as void;
     const held = new Promise<void>((resolve) => (letGo = resolve));
+    let taken = () => undefined as void;
+    const locked = new Promise<void>((resolve) => (taken = resolve));
     const holder = prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(424242)`;
+      taken();
       await held;
     }, { timeout: 30_000 });
     try {
-      await pause(50);
+      // Nothing competes for the lock before it is held
+      await Promise.race([locked, holder]);
       const [first, second] = step === 'INSERT' ? [add, press] : [press, add];
       const one = first();
       await waiting();

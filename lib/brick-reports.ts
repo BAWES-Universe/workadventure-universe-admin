@@ -58,7 +58,9 @@ const WEEK = 7 * DAY;
 // ---------------------------------------------------------------- cleaning
 
 /** `\p{M}` in the patterns below: the marks a letter is written with (the vowels of भारत), without which half an address would stay. */
-const EMAIL = /[\p{L}\p{M}\p{N}._%+-]+@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)+/gu;
+// The part after the @ may be missing from a match, so a long run with no @ is read once and not again from each of its
+// characters. Only a match that has it is an address
+const EMAIL = /[\p{L}\p{M}\p{N}._%+-]+(@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)+)?/gu;
 /** Any scheme with `//` (https, ftp, and written-around ones like hxxps). */
 const SCHEME = /\b[a-z][a-z0-9+.-]{1,20}:\/\/\S*/giu;
 /** Addresses that need no `//`. */
@@ -108,7 +110,7 @@ export function cleanReportText(raw: unknown, max: number): string {
     .replace(/\p{Cf}+/gu, '')
     .replace(/\p{Cc}+/gu, ' ');
   text = text
-    .replace(EMAIL, ' ')
+    .replace(EMAIL, (match: string, domain?: string) => (domain ? ' ' : match))
     .replace(SCHEME, ' ')
     .replace(URI, ' ')
     .replace(WWW, ' ')
