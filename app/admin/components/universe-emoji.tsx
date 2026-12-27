@@ -317,10 +317,11 @@ function RemoveEmojiSheet({ universeId, emoji, onClose, onRemoved }: { universeI
   const remove = async () => {
     setRemoving(true);
     const response = await authenticatedFetch(`${listPath(universeId)}/${emoji.id}`, { method: 'DELETE' }).catch(() => null);
-    // Gone already is gone
-    if (!response || (!response.ok && response.status !== 404)) {
-      const failed = 'That did not work. Try again.';
-      addToast({ description: response ? await problemOf(response, failed) : failed, variant: 'error' });
+    const problem = response && !response.ok ? await response.json().catch(() => null) : null;
+    // Gone already is gone. A universe that is no longer theirs answers 404 too, and nothing was removed then
+    const gone = response?.status === 404 && problem?.error === 'not_found';
+    if (!response || (!response.ok && !gone)) {
+      addToast({ description: typeof problem?.message === 'string' ? problem.message : 'That did not work. Try again.', variant: 'error' });
       setRemoving(false);
       return;
     }

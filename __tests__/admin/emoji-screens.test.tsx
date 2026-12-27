@@ -93,6 +93,20 @@ describe("a universe's emoji screen", () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/admin/universes/u1/emojis/karak', { method: 'DELETE' });
   });
 
+  it.each([
+    ['closes when the emoji is already gone', { error: 'not_found', message: 'Not found.' }, false],
+    ['stays open and says so when the universe is no longer theirs', { error: 'Universe not found' }, true],
+  ])('%s', async (_what, body, stays) => {
+    fetchMock.mockImplementation((_path: string, init?: RequestInit) => (init?.method === 'DELETE' ? json(body, 404) : json(list())));
+    render(<UniverseEmojiPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove :karak:' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Remove' }));
+
+    if (stays) await waitFor(() => expect(addToast).toHaveBeenCalledWith({ description: 'That did not work. Try again.', variant: 'error' }));
+    else await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByRole('dialog') !== null).toBe(stays);
+  });
+
   it('keeps the list and says so when it cannot be read again', async () => {
     let gone = false;
     fetchMock.mockImplementation((_path: string, init?: RequestInit) => {
