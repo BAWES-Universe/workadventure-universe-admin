@@ -162,6 +162,21 @@ export async function listEmojis(
   return { emojis: rows.map((row) => view(row, files, userId, rights, superAdmin)), canAdd: rights.add, limits };
 }
 
+/**
+ * The universes this person is a member of now, by name, so that the game may name the one an emoji is from. A universe
+ * that has banned them is not one.
+ */
+export async function memberUniverses(userId: string | null, now: Date = new Date()): Promise<{ id: string; name: string }[]> {
+  if (!userId) return [];
+  return prisma.universe.findMany({
+    where: {
+      OR: [{ ownerId: userId }, { members: { some: { userId } } }],
+      NOT: { bans: { some: { userId, isActive: true, worldId: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] } } },
+    },
+    select: { id: true, name: true },
+  });
+}
+
 /** What to do about a full universe: someone with nothing of that kind they may remove is not told to remove one. */
 async function makeRoom(
   db: Pick<Prisma.TransactionClient, 'universeEmoji'>,

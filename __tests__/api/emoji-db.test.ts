@@ -12,7 +12,7 @@ import { prisma } from '@/lib/db';
 import { ensureBuiltInRoles } from '@/lib/roles';
 import { joinUniverse } from '@/lib/universe-members';
 import { DEFAULT_EMOJI_LIMITS } from '@/lib/emoji';
-import { addEmoji, emojiRights, getEmojiLimits, listEmojis, removeEmoji, setEmojiLimits } from '@/lib/emoji-service';
+import { addEmoji, emojiRights, getEmojiLimits, listEmojis, memberUniverses, removeEmoji, setEmojiLimits } from '@/lib/emoji-service';
 import { POST as listRoute } from '@/app/api/emojis/list/route';
 import { POST as addRoute } from '@/app/api/emojis/route';
 import { DELETE as removeRoute } from '@/app/api/emojis/[id]/route';
@@ -90,6 +90,16 @@ run('universe emojis', () => {
       expect(await emojiRights(universe, people[who].id)).toEqual({ add: false, manage: false });
       await expect(add(universe, who, 'nope', await png())).rejects.toMatchObject({ code: 'forbidden', status: 403 });
     }
+  });
+
+  it('names only the universes a person is a member of now', async () => {
+    const ids = async (who: string) => (await memberUniverses(people[who].id)).map((entry) => entry.id);
+    expect(await ids('amy')).toContain(universe);
+    expect(await ids('owner')).toContain(universe);
+    expect(await ids('outsider')).toEqual([]);
+    expect(await ids('banned')).not.toContain(universe);
+    expect(await memberUniverses(null)).toEqual([]);
+    expect(await memberUniverses(people.amy.id)).toContainEqual({ id: universe, name: 'Team main' });
   });
 
   it('stops a member whose role lost Add emojis', async () => {
@@ -300,7 +310,7 @@ run('universe emojis', () => {
 
     it('know the universe by the room’s address, and nothing else', async () => {
       const listed = await listRoute(json({ roomUrl: here, person: { signedIn: false } }));
-      expect(await listed.json()).toMatchObject({ universeId: universe, universeName: expect.stringMatching(/^Team /) });
+      expect(await listed.json()).toMatchObject({ universeId: universe, universeName: expect.stringMatching(/^Team /), memberOf: expect.any(Array) });
       for (const roomUrl of [roomIn('no-such-universe'), 'https://play.example.test/_/global/map.json', 'not an address']) {
         expect((await listRoute(json({ roomUrl, person: { signedIn: false } }))).status).toBe(404);
       }
