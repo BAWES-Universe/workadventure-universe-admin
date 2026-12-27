@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 import { Moon, Sun, MonitorSmartphone } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { cn } from '@/lib/utils';
@@ -11,12 +11,13 @@ const CHOICES = [
   { value: 'system', label: 'Auto', icon: MonitorSmartphone },
 ] as const;
 
+// next-themes provides updates. Only the first hydration snapshot needs the server's dark fallback.
+const noChange = () => () => undefined;
+
 /** Light, dark or the device's choice, as a segmented control. */
 export function ThemeChoice({ className }: { className?: string }) {
   const { theme, setTheme } = useTheme();
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []);
-  const current = mounted ? (theme ?? 'dark') : 'dark';
+  const current = useSyncExternalStore(noChange, () => theme ?? 'dark', () => 'dark');
 
   return (
     <div

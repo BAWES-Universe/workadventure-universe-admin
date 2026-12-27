@@ -3,9 +3,10 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
-import { takeItemForgets } from '@/lib/bot-memory-person';
-import { BOT_PRIVACY_CHOICES, forgetNotice, loadBotPrivacy, memoryTally, storedFor, takeForgets, type BotPrivacyChoice } from '@/lib/bot-privacy';
+import { botServerAsker, forgetsHeardOf, takeItemForgets } from '@/lib/bot-memory-person';
+import { BOT_PRIVACY_CHOICES, forgetNotice, forgetsNotHeard, loadBotPrivacy, memoryTally, storedFor, takeForgets, type BotPrivacyChoice } from '@/lib/bot-privacy';
 import { validateServiceToken } from '@/lib/service-tokens';
+import { matchesSavedIds } from '@/lib/player-id';
 import { corsHeaders } from '@/lib/cors';
 
 export const runtime = 'nodejs';
@@ -33,9 +34,11 @@ export async function OPTIONS(request: NextRequest) {
  * so one of them can be forgotten; a guest is a guest, and nobody's email or player id is sent.
  *
  * Auth: the bot server (service token, or the admin token it falls back to) gets the answer, plus the people it must
- * forget when a manager asked (`forget`, see POST /api/bots/:id/forget); whoever manages the bot gets it all.
+ * forget when a manager asked (`forget`, see POST /api/bots/:id/forget); whoever manages the bot gets it all. A bot server
+ * that numbers Forgets sends `forgetsHeard` (or `forgetsHeldMs`, see forgetsHeardOf) and is also told the reported ones it has not heard.
  */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const arrived = performance.now();
   try {
     const { id } = await params;
     const fromBotServer = validateServiceToken(request) || hasAdminToken(request);
@@ -44,13 +47,18 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       if (auth.response) return auth.response;
     }
     const privacy = await loadBotPrivacy(id);
-    if (!privacy) return json(request, { error: 'Bot not found' }, 404);
+    if (!privacy) return json(request, { error: 'Brick not found' }, 404);
     if (fromBotServer) {
       // The bot server asks every 30 seconds, so a Forget reaches it even while nobody is talking to the bot
-      const forget = forgetNotice(await takeForgets(id));
+      const { searchParams } = new URL(request.url);
+      const from = forgetsHeardOf(searchParams.get('forgetsHeard'), searchParams.get('forgetsHeldMs'), arrived);
+      const forgetting = from ? undefined : await takeForgets(id);
+      const asker = await botServerAsker(id, matchesSavedIds(request));
+      const numbered = from ? await forgetsNotHeard(id, asker, from) : undefined;
+      const forget = forgetting ? forgetNotice(forgetting, asker) : numbered?.forget;
       // Things a person forgot one at a time (game #2003), until the bot server says it dropped them
-      const forgetItems = await takeItemForgets(id);
-      return json(request, { botId: id, ...privacy, ...(forget ? { forget } : {}), ...(forgetItems.length > 0 ? { forgetItems } : {}) });
+      const forgetItems = await takeItemForgets(id, asker);
+      return json(request, { botId: id, ...privacy, ...(forget ? { forget } : {}), ...(numbered ? { forgetsHeard: numbered.heard } : {}), ...(forgetItems.length > 0 ? { forgetItems } : {}) });
     }
 
     const [tally, replies, people] = await Promise.all([
@@ -84,7 +92,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
     console.error('Error reading bot privacy:', error);
-    return json(request, { error: 'Failed to read bot chat telemetry' }, 500);
+    return json(request, { error: 'Failed to read Brick chat telemetry' }, 500);
   }
 }
 
@@ -105,9 +113,9 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);
 
     const current = await loadBotPrivacy(id);
-    if (!current) return json(request, { error: 'Bot not found' }, 404);
+    if (!current) return json(request, { error: 'Brick not found' }, 404);
     if (current.universeHides && parsed.data.choice === 'normal') {
-      return json(request, { error: 'Bot chat telemetry is off for every bot in this universe, so it cannot be turned on for one bot. The universe owner can change that.' }, 409);
+      return json(request, { error: 'Brick chat telemetry is off for every Brick in this universe, so it cannot be turned on for one Brick. The universe owner can change that.' }, 409);
     }
 
     await prisma.bot.update({ where: { id }, data: { hideConversations: storedFor(parsed.data.choice) } });
@@ -116,6 +124,6 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bot-privacy' } });
     console.error('Error saving bot privacy:', error);
-    return json(request, { error: 'Failed to save bot chat telemetry' }, 500);
+    return json(request, { error: 'Failed to save Brick chat telemetry' }, 500);
   }
 }

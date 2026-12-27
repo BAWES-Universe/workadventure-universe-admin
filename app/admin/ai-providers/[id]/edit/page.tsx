@@ -309,7 +309,7 @@ export default function EditProviderPage({ params }: { params: Promise<{ id: str
                 value={formData.maxTokens}
                 onChange={(e) => setFormData({ ...formData, maxTokens: e.target.value })}
               />
-              <p className="text-xs text-muted-foreground">For image descriptions and checks. Bot replies follow Limits on the Universe AI page.</p>
+              <p className="text-xs text-muted-foreground">For image descriptions and checks. Brick replies follow Limits on the Universe AI page.</p>
             </div>
           </div>
 
@@ -324,7 +324,7 @@ export default function EditProviderPage({ params }: { params: Promise<{ id: str
             <SettingSwitch
               id="enabled"
               label="Enabled"
-              hint="Bots can use this provider. Off: it stays saved but no bot can use it."
+              hint="Bricks can use this provider. Off: it stays saved but no Brick can use it."
               checked={formData.enabled}
               onChange={(checked) => setFormData({ ...formData, enabled: checked })}
             />

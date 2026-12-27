@@ -42,6 +42,12 @@ model User {
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
+  playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
+  blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
+  playerBlockLifts   PlayerBlockLift[]   @relation("PlayerBlockLifter")
+  liftedByPlayers    PlayerBlockLift[]   @relation("PlayerBlockLifted")
+  heldRequestsSent   HeldFriendRequest[] @relation("HeldRequestFrom")
+  heldRequestsToMe   HeldFriendRequest[] @relation("HeldRequestTo")
   roomAccesses      RoomAccess[]
   visitCard         VisitCard?
   membershipInvitationsSent MembershipInvitation[] @relation("InvitedBy")
@@ -286,6 +292,10 @@ model ArtifactVersion {
   title        String?  @db.VarChar(120)
   // The last time this version was published (Publish round 2): "Was published <time>" in Version history. Null for one that never was.
   publishedAt  DateTime? @map("published_at")
+  // The version row this work first appeared in, on a restore or a copy of one's own page; null: this row (lib/daily-publishing)
+  workId       String?   @map("work_id")
+  // People could already see this work before this row: publishing it is not new work
+  shownBefore  Boolean   @default(false) @map("shown_before")
   // Who asked for this version: the person (null for a guest) and the name they had then
   askedById    String?  @map("asked_by_id")
   askedByName  String?  @map("asked_by_name") @db.VarChar(100)
@@ -302,6 +312,7 @@ model ArtifactVersion {
 
   @@unique([artifactId, number])
   @@index([askedById])
+  @@index([workId])
   @@map("artifact_versions")
 }
 
@@ -397,6 +408,8 @@ model LibraryItemVersion {
   summary       String?  @db.VarChar(300)
   // Which version of the personal artifact this was copied from
   sourceVersion Int?     @map("source_version")
+  // The work that version holds, kept here so it outlives the personal page (lib/daily-publishing)
+  workId        String?  @map("work_id")
   addedById     String?  @map("added_by_id")
   addedByName   String   @map("added_by_name") @db.VarChar(100)
   fileKey       String   @map("file_key") @db.VarChar(255)
@@ -865,6 +878,8 @@ model Friendship {
   requestedById String? @map("requested_by")
   createdAt  DateTime  @default(now()) @map("created_at")
   acceptedAt DateTime? @map("accepted_at")
+  // The requester's own words with the request ("Ask to meet"); shown to the two of them only.
+  reason     String?   @db.VarChar(300)
 
   // Relations
   user1       User   @relation("User1", fields: [user1Id], references: [id], onDelete: Cascade)
@@ -875,6 +890,64 @@ model Friendship {
   @@index([user1Id])
   @@index([user2Id])
   @@map("friendships")
+}
+
+// A Block kept beside the pair's one row. `kind` is `requests` for the everyday one (from a person's card or a chat: their
+// friend requests stop, nothing else changes here), or `person` for a People list Block of someone who blocked first.
+model PlayerBlock {
+  blockerId String   @map("blocker_id")
+  blockedId String   @map("blocked_id")
+  kind      String   @default("requests")
+  createdAt DateTime @default(now()) @map("created_at")
+  /// The one browser all of what stands here was chosen in; null when there were more, or one that does not say
+  device    String?
+  /// The highest count of choices taken in from each browser, Blocks and lifts alike: a choice at or below it was heard before
+  counts    Json     @default("{}")
+  /// When Orbit stored the latest choice: an unblock lifts only a Block stored before the list its maker had was read
+  writtenAt DateTime @default(now()) @map("written_at")
+
+  blocker User @relation("PlayerBlocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("PlayerBlocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId, kind])
+  @@index([blockedId])
+  @@map("player_blocks")
+}
+
+// When a person lifted their everyday Block of someone, so an older Block that arrives late does not put it back. It is no
+// Block, and is kept apart from them: an older Orbit reads every row of `player_blocks` as one.
+model PlayerBlockLift {
+  blockerId String   @map("blocker_id")
+  blockedId String   @map("blocked_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  device    String?
+  counts    Json     @default("{}")
+  writtenAt DateTime @default(now()) @map("written_at")
+
+  blocker User @relation("PlayerBlockLifter", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("PlayerBlockLifted", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("player_block_lifts")
+}
+
+// A friend request to someone who blocked its sender: the sender sees it as sent, the other person never gets it.
+model HeldFriendRequest {
+  fromId    String   @map("from_id")
+  toId      String   @map("to_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  // The sender's words with it, as on `Friendship`, so a held request answers like a waiting one.
+  reason    String?  @db.VarChar(300)
+  // They had said "Not now": sent after all, it stays ignored and notifies nobody.
+  ignored   Boolean  @default(false)
+
+  from User @relation("HeldRequestFrom", fields: [fromId], references: [id], onDelete: Cascade)
+  to   User @relation("HeldRequestTo", fields: [toId], references: [id], onDelete: Cascade)
+
+  @@id([fromId, toId])
+  @@index([toId])
+  @@map("held_friend_requests")
 }
 
 // Visit Cards
@@ -1365,6 +1438,8 @@ model BrickItem {
   heldSince   DateTime?   @map("held_since")
   heldToldAt  DateTime?   @map("held_told_at")
   heldNoticeAt  DateTime? @map("held_notice_at")
+  // The wait is for a person with no Universe AI usage at all: nothing says when it carries on
+  heldNoUsage   Boolean   @default(false) @map("held_no_usage")
   // When the bot server was last asked to tell the person about a run that was given up without a report (handed out again until it confirms with markTold)
   failureNoticeAt DateTime? @map("failure_notice_at")
   createdAt     DateTime  @default(now()) @map("created_at")
@@ -1411,6 +1486,8 @@ model BrickItemRun {
   requestKey String?   @map("request_key") @db.VarChar(64)
   /// Whether the run used Universe AI (set when it is made, or handed out): only those count in the runs a day, whatever key the Brick uses later.
   universeAi Boolean   @default(true) @map("universe_ai")
+  /// The try (`attempts`) that was checked against its owner's usage for Universe AI. `universeAi` says any try used it
+  universeAttempt Int?      @map("universe_attempt")
   // What it came to: quiet, spoke, waiting, or empty while it runs
   outcome    String?   @db.VarChar(10)
   // The result in a line, for "Everything Brick did"
@@ -1424,6 +1501,8 @@ model BrickItemRun {
   // How the run was to be reported, kept with the delivery (what a goal that reached its outcome said, its progress, whether it waits): a
   // run handed out again after a restart reports that, not a plain "said". Null for a reminder and for a run from before this.
   deliveredReport  Json?     @map("delivered_report")
+  /// Set when that message left news for the next one, to the report's own outcome. Kept beside the report, which an older Orbit reads strictly.
+  deliveredMore    String?   @map("delivered_more") @db.VarChar(10)
   /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.
   complete         Boolean   @default(false)
 
@@ -2344,6 +2423,12 @@ model BotsAiProvider {
   downSince         DateTime? @map("down_since")
   downReason        String?  @map("down_reason") @db.VarChar(20)
   failedReplies     Int      @default(0) @map("failed_replies")
+  // The name of the run failedReplies counts, given when the count starts
+  failedRun         String?  @map("failed_run")
+  // Replies in a row answered 402 that a passing check could not explain; five mark it Down. Here, not in a process's memory, so every
+  // copy of Orbit counts the same run. A reply that works, an edit and a change of state set it back to 0.
+  refusedInARow     Int      @default(0) @map("refused_in_a_row")
+  checkClaim        String?  @map("check_claim")
   healthCheckedAt   DateTime? @map("health_checked_at")
   // Replies in a row the provider turned down as a request it will not take (a 400, say), counted for each of the owner's
   // own Bricks: { "<brick id>": count }, for as many Bricks as the owner has. The key is not Down for it and nothing moves, but the key shows
@@ -3162,9 +3247,26 @@ model BotMemoryForget {
   userUuid   String?   @map("user_uuid") @db.VarChar(255)
   createdAt  DateTime  @default(now()) @map("created_at")
   reportedAt DateTime? @map("reported_at")
+  // Given by the database when the row is inserted (its migration's trigger), in order within a Brick
+  number     Int?
 
   @@index([botId])
   @@map("bot_memory_forgets")
+}
+
+// A whole Forget a bot server has reported, kept a while: a save made from what was held before it is not written (see
+// saveMemoryRow and forgetsNotHeard). No name or address: the saved id, or null for everyone, when it was reported, and
+// the Forget's own id and number
+model BotMemoryForgetDone {
+  id       String   @id @default(uuid())
+  botId    String   @map("bot_id") @db.VarChar(255)
+  userUuid String?  @map("user_uuid") @db.VarChar(255)
+  doneAt   DateTime @map("done_at")
+  number   Int
+
+  @@index([botId, doneAt])
+  @@index([botId, number])
+  @@map("bot_memory_forgets_done")
 }
 
 // One thing a person asked a bot to forget (game #2003), as the key of what it said (a hash: the words themselves are
@@ -3212,6 +3314,8 @@ model BotFile {
   bucket    String?   @db.VarChar(255)
   fileId    String?   @map("file_id") @db.VarChar(255)
   url       String?   @db.VarChar(2048)
+  // The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender
+  uploadProven Boolean @default(false) @map("upload_proven")
   // One line about it, for the bot's notes and for search
   line      String?   @db.VarChar(300)
   // For a file a bot made: the tool it used and what it asked that tool for, so it can make one like it again
@@ -3244,6 +3348,7 @@ model BotFile {
   @@index([botId, chatKind, chatRef])
   @@index([botId, personRef])
   @@index([expiresAt])
+  @@index([fileId])
   @@map("bot_files")
 }
 
@@ -3261,6 +3366,32 @@ model BrickRemoval {
 }
 
 model BotFileRemoval {
+  id        String   @id @default(uuid())
+  botId     String   @map("bot_id") @db.VarChar(255)
+  bucket    String   @db.VarChar(255)
+  fileId    String   @map("file_id") @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at")
+  // Listed by itself (a Forget, days up, a refused add) rather than asked for: it also waits while a list of what was
+  // shared nearby names it
+  waitsForLists Boolean @default(false) @map("waits_for_lists")
+  // First handed to the bot server: from then on nothing may come to name the stored file
+  handedAt      DateTime? @map("handed_at")
+  // Confirmed gone: the row stays, so nothing comes to name the stored file again
+  removedAt     DateTime? @map("removed_at")
+  // When a handout last looked at it, or when it was listed: the longest waiting is looked at first
+  turnAt        DateTime  @default(now()) @map("turn_at")
+
+  @@unique([bucket, fileId])
+  @@index([createdAt])
+  @@index([removedAt, createdAt])
+  @@index([fileId])
+  @@index([removedAt, turnAt])
+  @@map("bot_file_removal_queue")
+}
+
+// The removals the release before the table above listed. That release hands out every row of this table, also while an
+// old and a new server run side by side or after going back, so a row that may have to wait is never added here.
+model BotFileRemovalEarlier {
   id        String   @id @default(uuid())
   botId     String   @map("bot_id") @db.VarChar(255)
   bucket    String   @db.VarChar(255)
@@ -3699,13 +3830,29 @@ model VoiceProvider {
   // Health of a person's key (#749). downSince is set while the key is Down (null = Working); downReason is why ("credit",
   // "rejected", "errors", "model", "stopped"). failedRecognition and failedSpeech count the calls of each job that failed in a row (a call that works for one job
   // does not clear the other's); two mark the key Down, and downPart says which job ("recognition", "speech"; null when the
-  // provider turned the whole key away). A Down key is
+  // provider turned the whole key away, or each job failed by itself: see downEachSince). A Down key is
   // tried again at most every 5 minutes: healthCheckedAt is when it last was. Server providers have none of this.
   downSince          DateTime? @map("down_since")
   downReason         String?  @map("down_reason") @db.VarChar(20)
   downPart           String?  @map("down_part") @db.VarChar(12)
   failedRecognition  Int      @default(0) @map("failed_recognition")
   failedSpeech       Int      @default(0) @map("failed_speech")
+  // Calls of each job answered 402 or 403 in a row, which the company's free call may not explain; five mark the key Down.
+  refusedRecognition Int      @default(0) @map("refused_recognition")
+  refusedSpeech      Int      @default(0) @map("refused_speech")
+  // When each job was last refused: a run whose last refusal is a day old is over
+  refusedRecognitionAt DateTime? @map("refused_recognition_at")
+  refusedSpeechAt      DateTime? @map("refused_speech_at")
+  // Each job failed by itself (downPart is null then, as for a key turned away whole): the downSince of that outage
+  downEachSince        DateTime? @map("down_each_since")
+  // How often each job has come back while the other kept the key Down
+  recoveredRecognition Int @default(0) @map("recovered_recognition")
+  recoveredSpeech      Int @default(0) @map("recovered_speech")
+  // ...and why each of the two failed, so the one that comes back last keeps its own reason
+  downReasonRecognition String?  @map("down_reason_recognition") @db.VarChar(20)
+  downReasonSpeech      String?  @map("down_reason_speech") @db.VarChar(20)
+  // Names the check a refused call has out with the company. A call that works, or a change of state, clears it, so that check's answer no longer counts
+  checkClaim         String?   @map("check_claim")
   healthCheckedAt    DateTime? @map("health_checked_at")
   // The limits its owner changed for bots that use their key (#783): only the values they set (turnSeconds, replyCharacters, replySeconds,
   // listenMinutesPerDay); anything not there follows the server's voice limits. Null = none changed.
@@ -5293,8 +5440,21 @@ model DailyPublisher {
   history  DailyPublication[]
   notes    DailyLearningNote[]
   pins     DailyProfilePin[]
+  ties     DailyWorkTie[]
 
   @@map("daily_publishers")
+}
+
+// Which work a deleted version was, so what was recorded or left waiting under its id still finds it (lib/daily-publishing)
+model DailyWorkTie {
+  userId    String         @map("user_id")
+  name      String
+  workId    String         @map("work_id")
+  publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@id([userId, name])
+  @@index([userId, workId])
+  @@map("daily_work_ties")
 }
 
 // Receipt of a successful action. Deliberately no cascading FK to an artifact:
@@ -5304,6 +5464,8 @@ model DailyPublication {
   requestId   String @map("request_id")
   artifactId  String @map("artifact_id")
   version     Int
+  // The work that version holds (ArtifactVersion.workId or its own id), kept here so it outlives the page
+  workId      String? @map("work_id")
   trigger     String
   action      String
   destination String
@@ -5317,10 +5479,14 @@ model DailyPublication {
   team        Boolean
   dayEarned   Boolean @map("day_earned")
   teamDayEarned Boolean @map("team_day_earned")
+  // Credit not yet given or refused: earlier work this may repeat, while that cannot be told (lib/daily-publishing)
+  personalWaits String[] @default([]) @map("personal_waits")
+  teamWaits     String[] @default([]) @map("team_waits")
   publisher   DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@id([userId, requestId])
   @@index([userId, artifactId, version])
+  @@index([userId, workId])
   @@index([userId, localDate])
   @@index([teamId, localDate, userId])
   @@map("daily_publications")
