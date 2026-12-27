@@ -47,15 +47,16 @@ describe('markModels', () => {
     expect(clearNotices).toHaveBeenCalledWith('owner', 'ai-key-down', modelNoticePrefix('key-1', 'gpt-a'));
   });
 
+  const after = 'Universe keeps trying, and Bricks set to it go back once it answers.';
   it.each([
-    ['universe-ai', 'with Universe AI'],
-    ['stop', 'rest'],
-  ])('says what Bricks do meanwhile, as the owner set it (%s)', async (ifDown, otherwise) => {
+    ['universe-ai', [], `You don’t have to do anything. OpenAI isn’t answering with this model on your key, so Bricks that use it reply with another model on this key for now. If none can, they use Universe AI. ${after}`],
+    ['stop', [], `OpenAI isn’t answering with this model on your key, so Bricks that use it reply with another model on this key for now. If none can, they stop replying until one works again. ${after}`],
+    ['universe-ai', ['gpt-a'], `Add credit or raise your limit at OpenAI to fix this: it says there isn’t enough for this model on your key. Until then, Bricks that use it reply with another model on this key. If none can, they use Universe AI. ${after}`],
+    ['stop', ['gpt-a'], `Add credit or raise your limit at OpenAI to fix this: it says there isn’t enough for this model on your key. Until then, Bricks that use it reply with another model on this key. If none can, they stop replying until one works again. ${after}`],
+  ])('says whether there is anything to do and what Bricks do meanwhile (%s, unpaid %j)', async (ifDown, unpaid, body) => {
     db.findUnique.mockImplementation(async () => ({ settings: stored, ifDown }));
-    await markModels(key, { refused: ['gpt-a'] });
-    expect(notice.mock.calls[0][0].body).toBe(
-      `OpenAI doesn’t answer with this model on your key. Until it answers, Bricks that use it reply with another model on this key, or ${otherwise} if none can. Universe tries it again from time to time and switches back by itself.`,
-    );
+    await markModels(key, { refused: ['gpt-a'], unpaid });
+    expect(notice.mock.calls[0][0].body).toBe(body);
   });
 
   it('writes only on the key as it was read, and tells nobody when it was edited since', async () => {

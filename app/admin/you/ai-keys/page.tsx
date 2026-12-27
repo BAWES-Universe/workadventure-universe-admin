@@ -366,7 +366,7 @@ export default function AiKeysPage() {
           )}
           {key.status !== 'down' && (key.notWorking?.length ?? 0) > 0 && (
             <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
-              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key. Until {key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use {key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or {key.ifDown === 'stop' ? 'rest' : 'with Universe AI'} if none can.
+              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key. Until {key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use {key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or {key.ifDown === 'stop' ? 'stop replying' : 'with Universe AI'} if none can.
             </p>
           )}
           {isRefusing(key) && (
@@ -419,7 +419,7 @@ export default function AiKeysPage() {
                     <span className="block [overflow-wrap:anywhere]">{lent.models ? `Only ${withNotWorking(lent.models, key.notWorking)}` : 'All models'}</span>
                     {key.status !== 'down' && lent.models && lent.models.length > 0 && lent.models.every((model) => key.notWorking?.includes(model)) && (
                       <span className="block text-[#F5C451]" data-testid="lent-none-working">
-                        None of these works, so Bricks there {key.ifDown === 'stop' ? 'are resting' : 'reply on Universe AI'}.
+                        None of these works, so Bricks there {key.ifDown === 'stop' ? 'have stopped replying' : 'reply on Universe AI'}.
                       </span>
                     )}
                   </span>

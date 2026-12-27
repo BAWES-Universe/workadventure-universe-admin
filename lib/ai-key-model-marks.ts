@@ -127,6 +127,16 @@ export async function tellStillMarked(key: MarkedKey, model: string): Promise<vo
   }
 }
 
+/** What the owner is told about one model that isn't working: first whether there is anything for them to do. */
+function noticeBody(label: string, unpaid: boolean, stops: boolean): string {
+  const ifNone = stops ? 'they stop replying until one works again' : 'they use Universe AI';
+  const meanwhile = 'Bricks that use it reply with another model on this key';
+  const after = 'Universe keeps trying, and Bricks set to it go back once it answers.';
+  if (unpaid) return `Add credit or raise your limit at ${label} to fix this: it says there isn’t enough for this model on your key. Until then, ${meanwhile}. If none can, ${ifNone}. ${after}`;
+  // A key set to "Stop replying" can leave its Bricks quiet, so it isn't told there is nothing to do
+  return `${stops ? '' : 'You don’t have to do anything. '}${label} isn’t answering with this model on your key, so ${meanwhile} for now. If none can, ${ifNone}. ${after}`;
+}
+
 /** A notice that can't be written or cleared changes nothing about what is served. */
 async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back: string[], at: string, unpaid: string[] = []): Promise<void> {
   const label = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.label ?? 'The provider';
@@ -141,7 +151,7 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
         dedupeKey: `${modelNoticePrefix(key.providerId, model)}${stamp}`,
         title: `${model} isn’t working on ${key.name ?? 'your key'}`.slice(0, 200),
         badge: 'Not working',
-        body: `${unpaid.includes(model) ? `${label} says there isn’t enough credit for this model on your key.` : `${label} doesn’t answer with this model on your key.`} Until it answers, Bricks that use it reply with another model on this key, or ${stops ? 'rest' : 'with Universe AI'} if none can. Universe tries it again from time to time and switches back by itself.`,
+        body: noticeBody(label, unpaid.includes(model), stops),
         href: '/admin/you/ai-keys',
       });
     for (const model of added) await tell(model, at);
