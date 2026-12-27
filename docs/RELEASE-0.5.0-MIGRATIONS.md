@@ -468,6 +468,7 @@ the statements it sends keep working against the new columns, which are all null
 260. `20261224170000_player_blocks`
 261. `20261226160000_held_friend_request_reason`
 262. `20261226160100_held_friend_request_ignored`
+263. `20261226200000_player_block_order`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. After restoring a database backup, and before Orbit is up again, move the numbers above any a bot server has heard, or left with a copy in Redis: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), floor(extract(epoch FROM now()))::bigint - 1700000000));`. It takes the number from the clock, so it is above every number given before however old the backup is (only Forgets made faster than one a second, all along, could outrun it). A restart of the bot servers alone does not clear what is in Redis.
