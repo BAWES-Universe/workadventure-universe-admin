@@ -70,7 +70,7 @@ function typedRows(data: LimitsOverview): Partial<Record<Exclude<Open, null>, Ty
       after: 'A file that would take someone over this isn’t kept, and their Brick says so.',
     },
     apps: money('Apps, everyone together', 'The most Universe pays in a month for steps in Apps connected by sign-in.', shared('apps'), 'appUseCeilingMicros', 'When it is used up, those Apps wait for the 1st. 0 stops them.'),
-    computers: money('Computers, everyone together', 'The most all computer work may cost in a month.', shared('computers'), 'poolCeilingMicros', 'When it is used up, computer jobs wait.'),
+    computers: money('Computers, everyone together', 'The most free computer use may cost in a month.', shared('computers'), 'poolCeilingMicros', 'When it is used up, new free work waits and running free work stops. Work paid by credit goes on.'),
     voice: {
       title: 'Voice, everyone together',
       description: 'Audio heard and voice spoken on Universe AI in a month.',

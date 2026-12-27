@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
 import { allowanceNow, missingSettings, monthOf, type AllowanceState, type MeterSettings } from '@/lib/meter-values';
 import { checkSpend, exposureOf } from '@/lib/spend-rules';
-import { computerBase, computerCredit, computerDraws, issueComputerCredit } from '@/lib/computer-credit';
+import { computerBase, computerCredit, computerCreditMayExist, computerDraws, issueComputerCredit } from '@/lib/computer-credit';
 import type { Db } from '@/lib/credit-store';
 import { termsOf, type ChargeClass } from '@/lib/spend-rules-values';
 
@@ -17,6 +17,8 @@ import { termsOf, type ChargeClass } from '@/lib/spend-rules-values';
  *  - Room is reserved before a paid step, and a job that keeps running renews it. A reservation ends as settled or released, never gone.
  *  - What is committed, reserved and not yet settled, kept storage and a reserve are one envelope. Nothing new is admitted past it.
  *  - Chat's money is kept apart: this reads the computer pool only, so using it up never takes from what chat has.
+ *  - The ceiling is a limit for everyone: it counts, and stops, only use with no credit behind it. What a person's own credit pays for (given,
+ *    billed or bought) goes through a full ceiling and takes no room from free use.
  *  - Two different "out"s: the member's own allowance is used up ("allowance": they can ask for more), or our pool or every computer is
  *    taken ("pool", "busy": the job waits, and more for one person would not help).
  *  - Settings that are not set yet refuse room ("not_set"): a computer does not open before its controls do.
@@ -130,8 +132,12 @@ export interface Envelope {
   keptStorageMicros: number;
   /** Kept back, never given to new work. */
   reserveMicros: number;
-  /** All of those together; new work is admitted only while this plus the new step stays inside the pool's ceiling. */
+  /** All of those together: everything Universe pays for or has set aside, whoever's credit is behind it. */
   totalMicros: number;
+  /** The part of the sum above that people's own credit pays for. */
+  paidByCredit: PaidByCredit;
+  /** `totalMicros` without `paidByCredit`: what the pool's ceiling counts. New work with no credit behind it is admitted only while this plus the new step stays inside it. */
+  freeMicros: number;
   /** Computer events this month with no price known: counted here, never as 0. */
   unknownEvents: number;
   /** Chat's own spend this month, kept apart: the pool above never reads it and never takes from it. */
@@ -140,6 +146,16 @@ export interface Envelope {
   jobsRunning: number;
   /** The reservations that ran out and were never settled or released, read from the very rows `unsettledMicros` counts them from (so the two can never disagree, whatever settles or releases meanwhile). */
   lapsed: { count: number; micros: number; oldestLapsedAt: Date | null };
+}
+
+/** What people's own credit pays for, in the same three parts the sum is made of. */
+export interface PaidByCredit {
+  /** Recorded cost this month that credit was drawn for. */
+  spentMicros: number;
+  /** Held room that the person's credit covers. Credit is not held for computers, only drawn afterwards, so this is worked out here. */
+  heldMicros: number;
+  /** The same for room that lapsed and for paused stretches not in the books yet. */
+  awaitingMicros: number;
 }
 
 /**
@@ -158,8 +174,41 @@ export function storageMonthMicros(bytes: bigint | number, settings: Pick<MeterS
   return Number((BigInt(bytes) * BigInt(settings.storageMicrosPerGbMonth ?? 0) + giga - BigInt(1)) / giga);
 }
 
+/**
+ * What this month's recorded computer costs drew from credit. What was drawn when the step happened stays counted as paid by credit, also after a
+ * give-back for a fault of ours puts that credit back: the fault is ours, and free use for everyone does not move for it.
+ */
+async function spentFromCredit(tx: Pick<Tx, '$queryRaw'>, now: Date): Promise<number> {
+  const month = monthOf(now);
+  // At most one hold that was not released exists per event (a unique index), so no event is counted twice
+  const rows = await tx.$queryRaw<{ micros: bigint | null }[]>`
+    SELECT COALESCE(SUM(LEAST(COALESCE(e."cost_micros", 0), COALESCE(h."customer_micros", h."amount_micros"))), 0)::bigint AS micros
+    FROM "meter_events" e JOIN "credit_holds" h ON h."effect_key" = e."event_id" AND h."state" <> 'released' AND h."category" = 'computers'
+    WHERE e."pool" = 'computer' AND e."payer_kind" = 'universe' AND e."occurred_at" >= ${month.start} AND e."occurred_at" < ${month.end}`;
+  return asNumber(rows[0]?.micros ?? null);
+}
+
+/** Room a person's steps count on that nothing has been drawn for yet: held in time, and lapsed or paused and not in the books. */
+interface Waiting {
+  live: number;
+  other: number;
+}
+
+const waitingTotal = (waiting: Map<string, Waiting>, personId: string): number => {
+  const one = waiting.get(personId);
+  return one ? one.live + one.other : 0;
+};
+
 /** The computer pool's envelope at a moment. `settings` must have its money set (see `missingSettings`). */
 export async function envelopeIn(tx: Tx, now: Date, settings: MeterSettings): Promise<Envelope> {
+  return (await poolIn(tx, now, settings)).envelope;
+}
+
+/**
+ * The envelope, and how much of one person's credit is still free for a new step: what they can draw now less the room their other steps
+ * already count on, so two steps never both pass on the same credit. Read under the pool's lock when something is to be admitted on it.
+ */
+async function poolIn(tx: Tx, now: Date, settings: MeterSettings): Promise<{ envelope: Envelope; spareCredit: (personId: string) => Promise<{ spare: number; coversAll: boolean }> }> {
   const month = monthOf(now);
   const universeComputer: Prisma.MeterEventWhereInput = { pool: 'computer', payerKind: 'universe', occurredAt: { gte: month.start, lt: month.end } };
   const [settled, unsettled, unknown, chat, held, kept] = await Promise.all([
@@ -167,7 +216,7 @@ export async function envelopeIn(tx: Tx, now: Date, settings: MeterSettings): Pr
     tx.meterEvent.aggregate({ where: { ...universeComputer, settledAt: null }, _sum: { costMicros: true } }),
     tx.meterEvent.count({ where: { ...universeComputer, costMicros: null } }),
     tx.meterEvent.aggregate({ where: { pool: 'chat', payerKind: 'universe', occurredAt: { gte: month.start, lt: month.end } }, _sum: { costMicros: true } }),
-    tx.meterReservation.findMany({ where: stillCounts(now), select: { amountMicros: true, expiresAt: true, reservationKey: true } }),
+    tx.meterReservation.findMany({ where: stillCounts(now), select: { amountMicros: true, expiresAt: true, reservationKey: true, personId: true } }),
     // The newest size recorded for each bot: a disk is a level, not something that adds up
     tx.$queryRaw<{ bytes: bigint | null }[]>`
       SELECT COALESCE(SUM(latest.quantity), 0)::bigint AS bytes FROM (
@@ -180,7 +229,14 @@ export async function envelopeIn(tx: Tx, now: Date, settings: MeterSettings): Pr
   let lapsed = 0;
   let lapsedCount = 0;
   let oldestLapsedAt: Date | null = null;
+  const waiting = new Map<string, Waiting>();
+  const waitingOf = (personId: string): Waiting => {
+    const one = waiting.get(personId) ?? { live: 0, other: 0 };
+    waiting.set(personId, one);
+    return one;
+  };
   for (const row of held) {
+    if (row.personId) waitingOf(row.personId)[row.expiresAt > now ? 'live' : 'other'] += Number(row.amountMicros);
     if (row.expiresAt > now) reserved += Number(row.amountMicros);
     else {
       lapsed += Number(row.amountMicros);
@@ -192,20 +248,54 @@ export async function envelopeIn(tx: Tx, now: Date, settings: MeterSettings): Pr
   const keptStorageMicros = storageMonthMicros(kept[0]?.bytes ?? BigInt(0), settings);
   const committedMicros = asNumber(settled._sum.costMicros);
   // A paused stretch whose time is not in the books yet is spent and not settled with the provider: counted with the rest of that
-  const unsettledMicros = asNumber(unsettled._sum.costMicros) + lapsed + (await unbookedPauseMicros(tx, now));
+  const pauses = await unbookedPauses(tx, now);
+  const unsettledMicros = asNumber(unsettled._sum.costMicros) + lapsed + pauses.reduce((sum, pause) => sum + pause.micros, 0);
   const reserveMicros = settings.reserveMicros ?? 0;
+  const totalMicros = committedMicros + reserved + unsettledMicros + keptStorageMicros + reserveMicros;
+
+  // What credit pays for is taken out of what the ceiling counts. With no credit for computers anywhere there is nothing to look for
+  const anyCredit = await computerCreditMayExist(tx);
+  const paidByCredit: PaidByCredit = { spentMicros: anyCredit ? await spentFromCredit(tx, now) : 0, heldMicros: 0, awaitingMicros: 0 };
+  for (const pause of pauses) {
+    // What a paused stretch already drew is paid; the rest of it waits to be drawn, like held room
+    paidByCredit.awaitingMicros += Math.min(pause.micros, pause.drawn);
+    if (pause.personId) waitingOf(pause.personId).other += Math.max(0, pause.micros - pause.drawn);
+  }
+  const available = new Map<string, number>();
+  const availableTo = async (personId: string): Promise<number> => {
+    if (!anyCredit) return 0;
+    const known = available.get(personId) ?? (await computerCredit(tx, personId, now)).availableMicros;
+    available.set(personId, known);
+    return known;
+  };
+  for (const [personId, one] of waiting) {
+    const covered = Math.min(one.live + one.other, await availableTo(personId));
+    const live = Math.min(one.live, covered);
+    paidByCredit.heldMicros += live;
+    paidByCredit.awaitingMicros += covered - live;
+  }
+
   return {
-    committedMicros,
-    reservedMicros: reserved,
-    unsettledMicros,
-    keptStorageMicros,
-    reserveMicros,
-    totalMicros: committedMicros + reserved + unsettledMicros + keptStorageMicros + reserveMicros,
-    unknownEvents: unknown,
-    chatMicros: asNumber(chat._sum.costMicros),
-    // The room held for one model call inside a job is not another job running
-    jobsRunning: held.filter((row) => row.expiresAt > now && !isNoJob(row.reservationKey)).length,
-    lapsed: { count: lapsedCount, micros: lapsed, oldestLapsedAt },
+    envelope: {
+      committedMicros,
+      reservedMicros: reserved,
+      unsettledMicros,
+      keptStorageMicros,
+      reserveMicros,
+      totalMicros,
+      paidByCredit,
+      freeMicros: totalMicros - paidByCredit.spentMicros - paidByCredit.heldMicros - paidByCredit.awaitingMicros,
+      unknownEvents: unknown,
+      chatMicros: asNumber(chat._sum.costMicros),
+      // The room held for one model call inside a job is not another job running
+      jobsRunning: held.filter((row) => row.expiresAt > now && !isNoJob(row.reservationKey)).length,
+      lapsed: { count: lapsedCount, micros: lapsed, oldestLapsedAt },
+    },
+    spareCredit: async (personId) => {
+      const credit = await availableTo(personId);
+      const counted = waitingTotal(waiting, personId);
+      return { spare: Math.max(0, credit - counted), coversAll: credit > 0 && credit >= counted };
+    },
   };
 }
 
@@ -214,8 +304,12 @@ export const USUAL_CALL_ROOM_MICROS = 20_000;
 
 export interface PoolStatus {
   ceilingMicros: number;
-  /** committed + reserved + unsettled + keptStorage + reserve: what `fits` compares to the ceiling. */
+  /** committed + reserved + unsettled + keptStorage + reserve: everything, whoever's credit is behind it. */
   totalMicros: number;
+  /** The part of it people's own credit pays for. */
+  paidByCreditMicros: number;
+  /** `totalMicros` without that part: what `fits` compares to the ceiling for work with no credit behind it. */
+  freeMicros: number;
   committedMicros: number;
   reservedMicros: number;
   /** Spent and not settled yet, and the lapsed holds below (they are counted here too: it is the sum `fits` reads). */
@@ -227,7 +321,7 @@ export interface PoolStatus {
   lapsed: { count: number; micros: number; oldestLapsedAt: Date | null };
   /** What is left under the ceiling (never below 0). */
   leftMicros: number;
-  /** A new call of the usual size would be refused for the pool now. */
+  /** A new call of the usual size with no credit behind it would be refused for the pool now. */
   refusing: boolean;
 }
 
@@ -242,6 +336,8 @@ export async function poolStatusNow(now: Date = new Date()): Promise<PoolStatus 
   return {
     ceilingMicros,
     totalMicros: envelope.totalMicros,
+    paidByCreditMicros: envelope.totalMicros - envelope.freeMicros,
+    freeMicros: envelope.freeMicros,
     committedMicros: envelope.committedMicros,
     reservedMicros: envelope.reservedMicros,
     unsettledMicros: envelope.unsettledMicros,
@@ -249,9 +345,9 @@ export async function poolStatusNow(now: Date = new Date()): Promise<PoolStatus 
     reserveMicros: envelope.reserveMicros,
     chatMicros: envelope.chatMicros,
     lapsed: envelope.lapsed,
-    leftMicros: Math.max(0, ceilingMicros - envelope.totalMicros),
+    leftMicros: Math.max(0, ceilingMicros - envelope.freeMicros),
     // The same comparison `fits` makes for a call of the usual size
-    refusing: envelope.totalMicros + USUAL_CALL_ROOM_MICROS > ceilingMicros,
+    refusing: envelope.freeMicros + USUAL_CALL_ROOM_MICROS > ceilingMicros,
   };
 }
 
@@ -266,7 +362,6 @@ export async function lockPool(tx: Pick<Tx, '$executeRaw'>): Promise<void> {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${POOL_LOCK}))`;
 }
 
-/** Whether `extra` more fits for this member and the pool; the reason it does not, or null. The member's own allowance comes first: a member who used theirs up asks for more, whatever the pool holds. */
 /**
  * A paused computer job's stretch: its room is settled in the pause's own commit and its time is written to the books just after it (lib/computer-job-controls.ts).
  * Until that write is known done, the settled room is counted here, so the stretch is never counted nowhere: not by the person's month, not by the pool (a write
@@ -277,20 +372,26 @@ export async function lockPool(tx: Pick<Tx, '$executeRaw'>): Promise<void> {
  * refused a person who had the room). A stretch paid from credit is still counted here at its full price until its event is there (the event then counts only
  * what the allowance paid): on the safe side, and never free room.
  */
-async function unbookedPauseMicros(db: Pick<Tx, '$queryRaw'>, now: Date, personId?: string): Promise<number> {
+async function unbookedPauseMicros(db: Pick<Tx, '$queryRaw'>, now: Date, personId: string): Promise<number> {
   const month = monthOf(now);
-  const rows = personId
-    ? await db.$queryRaw<{ micros: bigint | null }[]>`
-        SELECT COALESCE(SUM(r."settled_micros"), 0)::bigint AS micros
-        FROM "computer_job_pauses" p JOIN "meter_reservations" r ON r."reservation_key" = p."room_key"
-        WHERE p."booked_at" IS NULL AND r."state" = 'settled' AND p."at" >= ${month.start} AND p."at" < ${month.end} AND r."person_key" = ${`person:${personId}`}
-          AND NOT EXISTS (SELECT 1 FROM "meter_events" e WHERE e."event_id" = 'computer:' || p."job_id" || ':time:' || p."n")`
-    : await db.$queryRaw<{ micros: bigint | null }[]>`
-        SELECT COALESCE(SUM(r."settled_micros"), 0)::bigint AS micros
-        FROM "computer_job_pauses" p JOIN "meter_reservations" r ON r."reservation_key" = p."room_key"
-        WHERE p."booked_at" IS NULL AND r."state" = 'settled' AND p."at" >= ${month.start} AND p."at" < ${month.end}
-          AND NOT EXISTS (SELECT 1 FROM "meter_events" e WHERE e."event_id" = 'computer:' || p."job_id" || ':time:' || p."n")`;
+  const rows = await db.$queryRaw<{ micros: bigint | null }[]>`
+    SELECT COALESCE(SUM(r."settled_micros"), 0)::bigint AS micros
+    FROM "computer_job_pauses" p JOIN "meter_reservations" r ON r."reservation_key" = p."room_key"
+    WHERE p."booked_at" IS NULL AND r."state" = 'settled' AND p."at" >= ${month.start} AND p."at" < ${month.end} AND r."person_key" = ${`person:${personId}`}
+      AND NOT EXISTS (SELECT 1 FROM "meter_events" e WHERE e."event_id" = 'computer:' || p."job_id" || ':time:' || p."n")`;
   return asNumber(rows[0]?.micros ?? null);
+}
+
+/** The same stretches, everyone's, each with what was already drawn from credit for it (a stretch is drawn just before it is written). */
+async function unbookedPauses(db: Pick<Tx, '$queryRaw'>, now: Date): Promise<{ personId: string | null; micros: number; drawn: number }[]> {
+  const month = monthOf(now);
+  const rows = await db.$queryRaw<{ person: string | null; micros: bigint | null; drawn: bigint | null }[]>`
+    SELECT r."person_id" AS person, r."settled_micros"::bigint AS micros, COALESCE(h."customer_micros", h."amount_micros", 0)::bigint AS drawn
+    FROM "computer_job_pauses" p JOIN "meter_reservations" r ON r."reservation_key" = p."room_key"
+    LEFT JOIN "credit_holds" h ON h."effect_key" = 'computer:' || p."job_id" || ':time:' || p."n" AND h."state" <> 'released' AND h."category" = 'computers'
+    WHERE p."booked_at" IS NULL AND r."state" = 'settled' AND p."at" >= ${month.start} AND p."at" < ${month.end}
+      AND NOT EXISTS (SELECT 1 FROM "meter_events" e WHERE e."event_id" = 'computer:' || p."job_id" || ':time:' || p."n")`;
+  return rows.map((row) => ({ personId: row.person, micros: asNumber(row.micros), drawn: asNumber(row.drawn) }));
 }
 
 /** Room held for a person's steps that still counts against what they can start: held and in time, or ran out and not yet settled or released; and a paused stretch not yet in the books. */
@@ -299,6 +400,7 @@ export async function heldRoom(personId: string, now: Date, db: Pick<Tx, 'meterR
   return asNumber(held._sum.amountMicros) + (await unbookedPauseMicros(db, now, personId));
 }
 
+/** Whether `extra` more fits for this member and the pool; the reason it does not, or null. The member's own allowance comes first: a member who used theirs up asks for more, whatever the pool holds. */
 async function fits(tx: Tx, personId: string, extraMicros: number, now: Date, settings: MeterSettings, opts: { newJob: boolean }): Promise<NoRoom | null> {
   const missing = missingSettings(settings);
   if (missing.length > 0) return { ok: false, reason: 'not_set', missing };
@@ -307,12 +409,14 @@ async function fits(tx: Tx, personId: string, extraMicros: number, now: Date, se
     const left = (allowance.leftMicros ?? 0) - (await heldRoom(personId, now, tx));
     if (left < extraMicros) return { ok: false, reason: 'allowance', leftMicros: Math.max(0, left) };
   }
-  const envelope = await envelopeIn(tx, now, settings);
+  const { envelope, spareCredit } = await poolIn(tx, now, settings);
   if (opts.newJob) {
     const mine = await tx.meterReservation.count({ where: { personKey: `person:${personId}`, state: 'held', expiresAt: { gt: now }, NOT: [{ reservationKey: { startsWith: CALL_ROOM_PREFIX } }, { reservationKey: { startsWith: DISK_ROOM_PREFIX } }] } });
     if (mine >= (settings.atOnceMember ?? 0) || envelope.jobsRunning >= (settings.atOnceAll ?? 0)) return { ok: false, reason: 'busy' };
   }
-  if (envelope.totalMicros + extraMicros > (settings.poolCeilingMicros ?? 0)) return { ok: false, reason: 'pool', full: envelope.totalMicros + 1 > (settings.poolCeilingMicros ?? 0) };
+  // The ceiling asks only about the part no credit covers, and a step credit covers whole passes a full pool
+  const uncovered = Math.max(0, extraMicros - (await spareCredit(personId)).spare);
+  if (uncovered > 0 && envelope.freeMicros + uncovered > (settings.poolCeilingMicros ?? 0)) return { ok: false, reason: 'pool', full: envelope.freeMicros + 1 > (settings.poolCeilingMicros ?? 0) };
   return null;
 }
 
@@ -336,7 +440,7 @@ export async function roomWouldFit(input: { personId: string; amountMicros: numb
       return fits(tx, input.personId, input.amountMicros, now, await getMeterSettings(tx), { newJob: true });
     });
   const first = await look();
-  if (first?.reason === 'allowance' && (await issueComputerCredit(input.personId, asked ?? new Date())) > 0) return look();
+  if ((first?.reason === 'allowance' || first?.reason === 'pool') && (await issueComputerCredit(input.personId, asked ?? new Date())) > 0) return look();
   return first;
 }
 
@@ -365,9 +469,9 @@ export async function reserveRoom(
   wholeMicros(input.amountMicros, 'amountMicros');
   if (!input.key || input.key.length > 255) throw new RangeError('key is required (up to 255 characters)');
   const room = await reserveRoomOnce(input, asked);
-  // The allowance is used up: credit given to this person that has not reached them yet (it is issued when it is first needed) may cover it. Looked for
-  // only now, so a step that has room never pays for the look, and asked once more, so a step is never refused for credit that was due
-  if (!room.ok && room.reason === 'allowance' && (await issueComputerCredit(input.personId, asked ?? new Date())) > 0) return reserveRoomOnce(input, asked);
+  // The allowance is used up, or the pool is full: credit given to this person that has not reached them yet (it is issued when it is first needed)
+  // may cover it. Looked for only now, so a step that has room never pays for the look, and asked once more, so a step is never refused for credit that was due
+  if (!room.ok && (room.reason === 'allowance' || room.reason === 'pool') && (await issueComputerCredit(input.personId, asked ?? new Date())) > 0) return reserveRoomOnce(input, asked);
   return room;
 }
 
@@ -417,9 +521,9 @@ async function reserveRoomOnce(
  * Takes room in the pool for the disk of a machine that is about to be made, before anything is made (a hard stop: a disk the pool cannot carry
  * is never bought). The disk is billed whole for as long as the machine exists, so what the pool must hold is one month of it at the storage
  * Limit. The room belongs to no person (a disk is Universe's, not a member's allowance) and is released once the machine is made and its disk is
- * in the books as kept storage, or when the making fails. Asked again for the same job it is the same room (two jobs of one Brick starting together each hold their own: the pool counts both for a moment, the safe way round). Never throws for "no room".
+ * in the books as kept storage, or when the making fails. A full pool does not refuse the disk of a job that `personId`'s own credit covers. Asked again for the same job it is the same room (two jobs of one Brick starting together each hold their own: the pool counts both for a moment, the safe way round). Never throws for "no room".
  */
-export async function reserveDiskRoom(input: { botId: string; jobId: string; bytes: number; attempt?: number }, now: Date = new Date()): Promise<{ ok: true } | NoRoom> {
+export async function reserveDiskRoom(input: { botId: string; jobId: string; personId?: string; bytes: number; attempt?: number }, now: Date = new Date()): Promise<{ ok: true } | NoRoom> {
   if (!Number.isSafeInteger(input.bytes) || input.bytes <= 0) return { ok: true };
   const key = diskRoomKey(input.botId, input.jobId, input.attempt);
   return prisma.$transaction(async (tx): Promise<{ ok: true } | NoRoom> => {
@@ -432,8 +536,8 @@ export async function reserveDiskRoom(input: { botId: string; jobId: string; byt
     // Room that is still held is this room; room that was released or lapsed is not, and is asked for anew
     if (already && already.state === 'held' && already.expiresAt > now) return { ok: true };
     // The pool is asked even for a price of 0, so a pool that is already over its ceiling takes no new machine
-    const envelope = await envelopeIn(tx, now, settings);
-    if (envelope.totalMicros + amountMicros > (settings.poolCeilingMicros ?? 0)) return { ok: false, reason: 'pool' };
+    const { envelope, spareCredit } = await poolIn(tx, now, settings);
+    if (envelope.freeMicros + amountMicros > (settings.poolCeilingMicros ?? 0) && !(input.personId && (await spareCredit(input.personId)).coversAll)) return { ok: false, reason: 'pool' };
     // A price of 0 has nothing to hold (a reservation is for a sum above 0): the pool was asked all the same
     if (amountMicros <= 0) return { ok: true };
     const data = { personKey: 'system:disk', personId: null, botId: input.botId, jobId: null, amountMicros: BigInt(amountMicros), state: 'held', expiresAt: new Date(now.getTime() + settings.renewMinutes * MINUTE), renewals: 0, settledMicros: null, closedAt: null, createdAt: now };
