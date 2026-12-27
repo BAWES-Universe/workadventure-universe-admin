@@ -149,7 +149,7 @@ export default function AiUsagePage() {
   function costItems(row: { cost: number; estimateCost: number; oldEstimateCost: number; unknownCalls: number }) {
     return [
       formatUsd(row.cost),
-      row.estimateCost > 0 && `${formatUsd(row.estimateCost)} estimate`,
+      row.estimateCost > 0 && `${formatUsd(row.estimateCost)} stopped replies (estimate)`,
       row.oldEstimateCost > 0 && `${formatUsd(row.oldEstimateCost)} old estimate`,
       row.unknownCalls > 0 && `${count(row.unknownCalls, 'call')} with no price`,
     ];
@@ -171,7 +171,7 @@ export default function AiUsagePage() {
               <Figure value={formatNumber(stats.totalCalls)} label="calls" />
               <Figure value={formatNumber(stats.totalTokens)} label="tokens" />
               <Figure value={formatUsd(stats.totalCost)} label="cost" />
-              {stats.estimateCost > 0 && <Figure value={formatUsd(stats.estimateCost)} label="estimate" />}
+              {stats.estimateCost > 0 && <Figure value={formatUsd(stats.estimateCost)} label="stopped replies (estimate)" />}
               {stats.oldEstimateCost > 0 && <Figure value={formatUsd(stats.oldEstimateCost)} label="old estimate" />}
               {stats.unknownCalls > 0 && <Figure value={formatNumber(stats.unknownCalls)} label="calls with no price" />}
               <Figure value={formatDuration(stats.totalDuration)} label="duration" />

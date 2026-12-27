@@ -522,9 +522,9 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
     return new Intl.NumberFormat().format(num);
   }
 
-  /** One reply's cost: its price, marked when it is an estimate, "No price" when nobody knows it, or the old flat-rate guess marked as one. */
+  /** One reply's cost: its price, marked when it is the estimate for a stopped reply, "No price" when nobody knows it, or the old flat-rate guess marked as one. */
   function entryCost(entry: UsageEntry): string {
-    if (entry.costMicros !== null) return `${formatUsd(entry.costMicros / 1e6)}${entry.costBasis === 'estimated' ? ' estimate' : ''}`;
+    if (entry.costMicros !== null) return `${formatUsd(entry.costMicros / 1e6)}${entry.costBasis === 'estimated' ? ' stopped reply (estimate)' : ''}`;
     if (entry.costBasis === 'unknown') return 'No price';
     return entry.cost ? `${formatUsd(entry.cost)} old estimate` : 'N/A';
   }
@@ -749,7 +749,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
               <Figure value={stats.totalCalls} label="API calls" />
               <Figure value={stats.totalTokens} label="tokens" />
               <Figure value={formatUsd(stats.totalCost)} label="cost" />
-              {stats.estimateCost > 0 && <Figure value={formatUsd(stats.estimateCost)} label="estimate" />}
+              {stats.estimateCost > 0 && <Figure value={formatUsd(stats.estimateCost)} label="stopped replies (estimate)" />}
               {stats.oldEstimateCost > 0 && <Figure value={formatUsd(stats.oldEstimateCost)} label="old estimate" />}
               {stats.unknownCalls > 0 && <Figure value={stats.unknownCalls} label="calls with no price" />}
               <Figure value={formatDuration(stats.totalDuration)} label="duration" />
@@ -783,7 +783,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
                     aside={
                       <span className="grid justify-items-end">
                         <strong className="text-sm">{formatUsd(provider.cost)}</strong>
-                        {provider.estimateCost > 0 && <span className="text-xs text-muted-foreground">{formatUsd(provider.estimateCost)} estimate</span>}
+                        {provider.estimateCost > 0 && <span className="text-xs text-muted-foreground">{formatUsd(provider.estimateCost)} stopped replies (estimate)</span>}
                         {provider.oldEstimateCost > 0 && <span className="text-xs text-muted-foreground">{formatUsd(provider.oldEstimateCost)} old estimate</span>}
                         {provider.unknownCalls > 0 && <span className="text-xs text-muted-foreground">{count(provider.unknownCalls, 'call')} with no price</span>}
                       </span>

@@ -89,7 +89,7 @@ export default function CostsPage() {
         stats={
           datesReady && report && (
             <Figures>
-              <Figure value={dollars(report.totals.costMicros)} label="cost to us" />
+              <Figure value={dollars(report.totals.costMicros)} label={report.totals.partEstimated ? 'cost to us · part estimated' : 'cost to us'} />
               <Figure value={report.totals.people} label="people" />
               <Figure value={report.totals.guests} label="guests" />
               <Figure value={report.totals.bricks} label="Bricks" />
