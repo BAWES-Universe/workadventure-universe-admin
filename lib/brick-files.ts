@@ -501,7 +501,8 @@ export async function inStoredDeletes<T>(
 }
 
 /** The database ended this one as the loser of a deadlock: all of it was undone, so all of it may be done again. */
-const lostDeadlock = (error: unknown) => /40P01|deadlock detected/i.test(JSON.stringify((error as { meta?: unknown })?.meta ?? '') + String((error as { message?: unknown })?.message ?? ''));
+const lostDeadlock = (error: unknown) =>
+  (error as { code?: unknown })?.code === 'P2034' || /40P01|deadlock detected/i.test(JSON.stringify((error as { meta?: unknown })?.meta ?? '') + String((error as { message?: unknown })?.message ?? ''));
 
 /** Takes one part of the matching rows that have a stored copy to list, and says how many that was. */
 async function deleteStoredPart(tx: Prisma.TransactionClient, where: Prisma.BotFileWhereInput): Promise<number> {
@@ -550,6 +551,30 @@ export async function sentCopiesOf(tx: Prisma.TransactionClient, botId: string):
   return () => queueSent(tx, files);
 }
 
+/** How long a list of what was shared nearby can hold back the stored file of a deleted room bot: the usual month to carry out an erasure. */
+export const LISTS_HOLD_DAYS = 30;
+
+/**
+ * The stored files people sent these bots in direct chats, for a delete of the bots themselves: read before the bots go, and
+ * listed once their rows are gone. What a bot made stays, and so does a file one of these bots also has from a nearby chat,
+ * for the others who were there.
+ * Nobody who sent them asked, so they also wait while a list of what was shared nearby names them, for LISTS_HOLD_DAYS at
+ * most. Each is written down even while a row still names it: that row may later go in a way that lists nothing.
+ * Call it inside `inStoredDeletes`, before any of the bots' rows go.
+ */
+export async function copiesSentTo(tx: Prisma.TransactionClient, botIds: string[]): Promise<() => Promise<void>> {
+  const rows = await tx.botFile.findMany({ where: { AND: [{ botId: { in: botIds }, source: 'person' }, STORED_IN_DM] }, select: STORED_SELECT });
+  const sent = rows.flatMap((row) => storedOf(row) ?? []);
+  const nearby = sent.length === 0 ? [] : await tx.botFile.findMany({ where: { botId: { in: botIds }, chatKind: { not: 'dm' } }, select: { fileId: true, url: true } });
+  const seen = new Set(nearby.flatMap((row) => [row.fileId, ...idsALinkHolds(row.url)]));
+  const files = sent.filter((file) => !seen.has(file.fileId));
+  return async () => {
+    if (files.length === 0) return;
+    const listsHoldUntil = new Date(Date.now() + LISTS_HOLD_DAYS * 86_400_000);
+    await tx.botFileRemoval.createMany({ data: files.map((file) => ({ ...file, waitsForLists: true, listsHoldUntil })), skipDuplicates: true });
+  };
+}
+
 export interface FileRemoval {
   id: string;
   bucket: string;
@@ -587,7 +612,7 @@ export async function pendingFileRemovals(botId?: string, take = 100): Promise<F
       const asked: FileRemoval[] = await tx.botFileRemovalEarlier.findMany({ where: of, select: { id: true, bucket: true, fileId: true }, orderBy: { createdAt: 'asc' }, take });
       const waiting = await tx.botFileRemoval.findMany({
         where: { ...of, removedAt: null },
-        select: { id: true, bucket: true, fileId: true, waitsForLists: true },
+        select: { id: true, bucket: true, fileId: true, waitsForLists: true, listsHoldUntil: true },
         orderBy: [{ turnAt: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
         take: LOOKED_AT,
       });
@@ -595,8 +620,10 @@ export async function pendingFileRemovals(botId?: string, take = 100): Promise<F
       const named = await namedAmong(tx, waiting.map((one) => one.fileId));
       const looked: string[] = [];
       const handed: string[] = [];
-      for (const { id, bucket, fileId, waitsForLists } of waiting) {
-        const waits = named.rows.has(fileId) || (waitsForLists && named.lists.has(fileId));
+      const now = new Date();
+      for (const { id, bucket, fileId, waitsForLists, listsHoldUntil } of waiting) {
+        const listed = waitsForLists && named.lists.has(fileId) && !(listsHoldUntil && listsHoldUntil <= now);
+        const waits = named.rows.has(fileId) || listed;
         // One that can go and has no room here keeps its place for the next handout
         if (!waits && asked.length >= take) continue;
         // One that waits goes to the back only when there are more to look at: with all of them seen each time, nothing is written
