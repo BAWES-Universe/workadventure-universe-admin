@@ -874,7 +874,7 @@ run('a key\'s refused replies, in a real database', () => {
     const key = await listedKey('sara', ['gpt-x', 'paid-1'], (model) => (model === 'gpt-x' ? ok : broke));
     await recordReply(key.providerId, { ok: false, status: 402 }, undefined, undefined, undefined, { sentModel: 'paid-1' });
     const notice = await prisma.userNotice.findFirstOrThrow({ where: { dedupeKey: { startsWith: modelNoticePrefix(key.providerId, 'paid-1') } } });
-    expect(notice.body).toContain('there isn’t enough credit for this model on your key.');
+    expect(notice.body).toContain('it says there isn’t enough for this model on your key.');
   });
 
   /** A room bot on a model of its own, on this key, lent to the universe its room is in. */
