@@ -86,6 +86,8 @@ run('map App upgrade', () => {
     `);
     const down = fs.readFileSync(path.join(root, 'docs/rollbacks', migration + '.down.sql'), 'utf8');
     await db.client.query(down);
+    // Out of Prisma's history too, so a later deploy applies it again
+    expect((await db.client.query('SELECT count(*)::int AS n FROM _prisma_migrations WHERE migration_name = $1', [migration])).rows[0].n).toBe(0);
     expect((await db.client.query("SELECT enabled FROM bot_mcp_servers WHERE id = 'mine'")).rows[0].enabled).toBe(false);
     await db.client.query("DELETE FROM bot_mcp_servers WHERE id = 'mine'");
     expect((await grants()).rows).toEqual(before);

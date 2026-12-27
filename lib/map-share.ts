@@ -138,6 +138,8 @@ export async function setShare(botId: string, userId: string, connectionId: stri
     // The place the owner chose for is the place it still stands in: a move holds the Brick too
     const stands = await tx.bot.findUnique({ where: { id: botId }, select: { roomId: true } });
     if (stands?.roomId !== bot.roomId) throw new ShareError(409, 'This Brick was moved. Open it again.');
+    // Held before it is read: taking a lend back deletes its grants, and must not delete one that is becoming a share
+    await tx.$queryRaw`SELECT 1 AS one FROM "bot_mcp_servers" WHERE "bot_id" = ${botId} AND "connection_id" = ${connectionId} FOR UPDATE`;
     const existing = await tx.botMcpServer.findFirst({ where: { botId, connectionId } });
     // Asked only when something is added here: a share that is there can always be narrowed, whatever else came to the Brick since
     const same = !existing || existing.audience === null ? await sameAppOnBrick(tx, botId, connection, { exceptConnectionId: connectionId }) : null;

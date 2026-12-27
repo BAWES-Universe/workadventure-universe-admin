@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { settingsOf, type Heading, type Setting } from '@/lib/mcp-tool-policy';
 import { getBrickLimits } from '@/lib/bot-limits';
@@ -69,12 +70,17 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
   if (!operation) return { status: 'unknown_operation' };
   // Shared on a map Brick: the owner's choice for this operation holds here too. Off never runs; what asks first (every operation not
   // confirmed yet does) never runs for anyone but the owner, whose card runs as the owner
+  const toolName = toolNameOf(definition, operation.id, connection.id);
+  const ownerRefuses = async (db: Prisma.TransactionClient, grant: typeof row): Promise<'off' | 'not_owner' | null> => {
+    const tool = await db.botMcpTool.findFirst({ where: { serverId: grant.id, name: toolName }, select: { heading: true, setting: true, confirmedAt: true } });
+    const setting = (tool?.setting as Setting | null) ?? settingsOf(grant)[(tool?.heading as Heading | null) ?? headingOf(operation)];
+    if (setting === 'off') return 'off';
+    return verdict.askOwner && (!tool?.confirmedAt || setting === 'asksFirst') ? 'not_owner' : null;
+  };
   if (row.audience !== null) {
     await ensureKeyAppTools(row.id);
-    const tool = await prisma.botMcpTool.findFirst({ where: { serverId: row.id, name: toolNameOf(definition, operation.id, connection.id) }, select: { heading: true, setting: true, confirmedAt: true } });
-    const setting = (tool?.setting as Setting | null) ?? settingsOf(row)[(tool?.heading as Heading | null) ?? headingOf(operation)];
-    if (setting === 'off') return { status: 'refused', reason: 'off' };
-    if (verdict.askOwner && (!tool?.confirmedAt || setting === 'asksFirst')) return { status: 'refused', reason: 'not_owner' };
+    const refused = await ownerRefuses(prisma, row);
+    if (refused) return { status: 'refused', reason: refused };
   }
 
   const key = readKey(connection);
@@ -98,6 +104,13 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     const stillThere = await tx.$queryRaw<{ id: string; enabled: boolean }[]>`SELECT "id", "enabled" FROM "bot_mcp_servers" WHERE "id" = ${row.id} AND "bot_id" = ${input.botId} FOR SHARE`;
     if (stillThere.length === 0) return 'gone' as const;
     if (!stillThere[0].enabled) return 'off' as const;
+    // Who it is shared with and what may run can have been saved since they were read: a save takes the grant's row, held here now
+    if (row.audience !== null) {
+      const grant = await tx.botMcpServer.findUniqueOrThrow({ where: { id: row.id }, include: { connection: true } });
+      if (grant.audience !== row.audience || JSON.stringify(grant.audienceRoles) !== JSON.stringify(row.audienceRoles)) return 'gone' as const;
+      const refused = await ownerRefuses(tx, grant);
+      if (refused) return refused;
+    }
     if (held[0].definitionHash !== connection.definitionHash) return 'changed' as const;
     if (held[0].keyVersion !== connection.keyVersion) return 'stale' as const;
     const already = await tx.appKeyCall.findUnique({ where: { botId_callId: { botId: input.botId, callId: input.callId } }, select: { id: true } });
@@ -109,7 +122,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     return 'ok' as const;
   });
   if (taken === 'gone') return { status: 'refused', reason: 'gone' };
-  if (taken === 'off') return { status: 'refused', reason: 'off' };
+  if (taken === 'off' || taken === 'not_owner') return { status: 'refused', reason: taken };
   if (taken === 'changed') return { status: 'changed' };
   // The key was replaced while this call was being set up: build it again once with the new key, never send the old one
   if (taken === 'stale') return again ? { status: 'refused', reason: 'gone' } : runKeyApp(input, deps, true);
@@ -240,7 +253,8 @@ export async function keyAppsOf(botId: string): Promise<KeyAppView[]> {
       definitionHash: connection.definitionHash as string,
       enabled: row.enabled,
       ...(row.audience ? { sharedByOwner: true as const } : {}),
-      payments: !!parsed.data.payment,
+      // Payment pages are set up only through the owner's own Brick (lib/app-direct/pay.ts)
+      payments: !row.audience && !!parsed.data.payment,
       working: !connection.signInLostAt,
       settings: { looksUp: row.lookUpSetting, makesNew: row.makeSetting, changesThings: row.changeSetting, deletesOrSends: row.deleteSendSetting },
       operations: operationViews(parsed.data).map((operation) => ({ ...operation, tool: toolNameOf(parsed.data, operation.id, connection.id), fingerprint: fingerprintOf(hash, operation.id) })),

@@ -207,6 +207,22 @@ run('Apps a map Brick owner lets it use', () => {
       expect(await prisma.botMcpTool.count({ where: { serverId: lent.id } })).toBe(0);
       expect(await takeBack(people.owner.id, calendar, universe)).toBe(true);
       expect(await prisma.botMcpServer.count({ where: { id: lent.id } })).toBe(1);
+
+      // Becoming the owner's share at the very moment the lend is taken back: the share stays
+      await take(calendar);
+      await prisma.appLend.create({ data: { connectionId: calendar, universeId: universe, lentById: people.owner.id } });
+      const again = await prisma.botMcpServer.create({ data: { botId, connectionId: calendar, name: 'Calendar', serverUrl: '' } });
+      let taken: Promise<boolean> | undefined;
+      await prisma.$transaction(
+        async (tx) => {
+          await tx.botMcpServer.update({ where: { id: again.id }, data: { audience: 'everyone' } });
+          taken = takeBack(people.owner.id, calendar, universe);
+          await new Promise((done) => setTimeout(done, 500));
+        },
+        { timeout: 10_000 },
+      );
+      expect(await taken).toBe(true);
+      expect(await prisma.botMcpServer.count({ where: { id: again.id } })).toBe(1);
     } finally {
       await prisma.appConnection.delete({ where: { id: calendar } });
     }
@@ -281,6 +297,18 @@ run('Apps a map Brick owner lets it use', () => {
     expect(await use(people.sara.uuid)).toMatchObject({ askOwner: { askerLabel: 'Sara Admin Approved' } });
     await prisma.user.update({ where: { id: people.sara.id }, data: { name: 'Sara' } });
     await prisma.botActionRequest.deleteMany({ where: { botId } });
+
+    // One person is one allowance, whether named by id or by email
+    const by = (askedByKey: string) => card({ requesterKey: people.owner.uuid, conversationKey: `owner:${askedByKey}`, askedByKey, askedIn: 'dm:!room' });
+    for (let i = 0; i < OWNER_CARDS_PER_PERSON; i++) expect((await by(people.visitor.uuid)).created).toBe(true);
+    await expect(by(`${people.visitor.uuid}@example.test`)).rejects.toMatchObject({ status: 429 });
+    await prisma.botActionRequest.deleteMany({ where: { botId } });
+    // An account with no name reads as "Someone" on the card and still takes nothing from the guests' allowance
+    await prisma.user.update({ where: { id: people.visitor.id }, data: { name: '' } });
+    for (let i = 0; i < OWNER_CARDS_PER_PERSON; i++) expect((await by(people.visitor.uuid)).created).toBe(true);
+    expect((await by('guest:passing')).created).toBe(true);
+    await prisma.user.update({ where: { id: people.visitor.id }, data: { name: 'visitor' } });
+    await prisma.botActionRequest.deleteMany({ where: { botId } });
   });
 
   it('takes one of each App on a map Brick, and shares one allowance between everyone with no account', async () => {
@@ -351,6 +379,11 @@ run('Apps a map Brick owner lets it use', () => {
     expect(first.action).toMatchObject({ requesterKey: people.owner.uuid, asked: { key: people.sara.uuid, in: 'dm:!room', label: 'Sara (Staff)', place: 'Headquarters' } });
     // The same thing asked again joins the card that waits
     expect((await card()).action.id).toBe(first.action.id);
+    // A reused key has to name the same chat too
+    const key = randomUUID();
+    const same = { proposalKey: key, arguments: { to: 'other@example.com' } };
+    await card(same);
+    await expect(card({ ...same, askedIn: 'dm:!elsewhere' })).rejects.toMatchObject({ status: 409 });
     await expect(card({ askedByKey: people.visitor.uuid, conversationKey: `owner:${people.visitor.uuid}` })).rejects.toMatchObject({ status: 403 });
     await expect(card({ requesterKey: people.sara.uuid })).rejects.toMatchObject({ status: 403 });
     await expect(card({ askedByKey: undefined, askedIn: undefined })).rejects.toMatchObject({ status: 403 });

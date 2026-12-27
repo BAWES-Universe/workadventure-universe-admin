@@ -211,11 +211,11 @@ export async function createPageJob(input: CreateJob): Promise<CreateJobOutcome>
   const verdict = await checkAppUse(input.botId, input.serverId, { requesterKey: input.requesterKey, forOwner: input.forOwner, callId: `page-job:${input.artifactId}` });
   if (!verdict) return { status: 'refused', reason: 'gone' };
   if (!verdict.allowed) return { status: 'refused', reason: verdict.reason === 'not_owner' || verdict.reason === 'off' || verdict.reason === 'incomplete' ? verdict.reason : 'gone' };
-  // A shared App whose owner has to be asked: the person asking is not its owner, and only the owner's own page takes money
-  if (verdict.askOwner) return { status: 'refused', reason: 'not_owner' };
   const row = await prisma.botMcpServer.findFirst({ where: { id: input.serverId, botId: input.botId }, include: { connection: true, bot: { select: { name: true } } } });
   const connection = row?.connection;
   if (!row || !connection || !connection.ownerId) return { status: 'refused', reason: 'gone' };
+  // Shared on a map Brick: money is set up only from the owner's own Brick, never from one other people talk to, whoever is asking
+  if (row.audience !== null) return { status: 'refused', reason: 'not_owner' };
   const definition = connection.kind === 'direct' ? definitionOf(connection) : null;
   if (!definition?.payment) return { status: 'no_payments' };
   const artifact = await prisma.artifact.findUnique({ where: { id: input.artifactId }, select: { id: true, ownerId: true, kind: true, expiresAt: true, latestVersion: true, publishedVersion: true } });
@@ -266,7 +266,7 @@ export function shownVersionFor(artifact: { latestVersion: number; publishedVers
 export async function readPageJob(input: { botId: string; serverId: string; artifactId: string }): Promise<{ status: 'ok'; job: JobView; waitsForPublish: boolean } | { status: 'not_found' }> {
   const row = await prisma.botMcpServer.findFirst({ where: { id: input.serverId, botId: input.botId }, include: { connection: { select: { id: true, name: true, ownerId: true } } } });
   const connection = row?.connection;
-  if (!row || !connection?.ownerId) return { status: 'not_found' };
+  if (!row || row.audience !== null || !connection?.ownerId) return { status: 'not_found' };
   const job = await prisma.appPageJob.findUnique({ where: { artifactId: input.artifactId }, include: { artifact: { select: { publishedVersion: true } } } });
   if (!job || job.connectionId !== connection.id || job.ownerId !== connection.ownerId) return { status: 'not_found' };
   return { status: 'ok', job: jobView(job, connection.name), waitsForPublish: waitsForPublish(job.artifactVersion, job.artifact.publishedVersion) };

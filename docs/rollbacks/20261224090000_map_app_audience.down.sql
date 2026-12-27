@@ -1,6 +1,5 @@
 -- Undo 20261224090000_map_app_audience, ONLY for rolling Orbit's code back past that migration.
--- Run this BEFORE the old code starts and before any other rollback script, then
--- `prisma migrate resolve --rolled-back 20261224090000_map_app_audience`, so that a later deploy applies the migration again.
+-- Run this BEFORE the old code starts and before any other rollback script. It also takes the migration out of Prisma's history.
 -- Apps that map Brick owners let their Bricks use are taken off those Bricks (old code could not serve them). The people's own
 -- connections stay, so the owners can add them again after the next upgrade.
 SET lock_timeout = '5s';
@@ -56,5 +55,7 @@ ALTER TABLE "bot_action_requests"
   DROP COLUMN "asked_by_label",
   DROP COLUMN "asked_place",
   DROP COLUMN "asked_in";
+-- A later deploy applies the migration again. `prisma migrate resolve --rolled-back` refuses one that was applied, so this does it
+DELETE FROM "_prisma_migrations" WHERE "migration_name" = '20261224090000_map_app_audience';
 COMMIT;
 RESET lock_timeout;

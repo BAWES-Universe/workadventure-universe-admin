@@ -417,6 +417,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   // What this Brick may do with each of the App's actions (lib/app-actions): read for a run and for what the App lists or looks up, so an
   // action that is Off never runs and is never shown. Opening a session needs none of it.
   const judge = method === 'tools/call' || method === 'tools/list' ? await (bot.roomId !== null ? sharedJudgeFor : actionJudgeFor)(input.botId, input.connectionId) : null;
+  // On a map Brick no judge means the share was taken off since it was looked up: without the owner's choices nothing is listed or run
+  if (!judge && bot.roomId !== null && (method === 'tools/call' || method === 'tools/list')) return { status: 'not_owner' };
   // One route for the whole message, read once (see runReadyMade); our own version answers the link itself, never a mix of the two
   const toolkit = connection.providerToolkit;
   const route = await routeForRun(toolkit);
@@ -611,6 +613,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   if (bot.roomId !== null && (toolsOfCall(input.tool, input.arguments).some(neverOnMapBrick) || linkToolInBatch(input.tool, input.arguments))) return { status: 'done', ok: false, data: { error: NOT_ON_MAP_BRICK_WORDS } };
   // An action that is Off for this Brick never runs, and nothing is counted
   const judge = await (bot.roomId !== null ? sharedJudgeFor : actionJudgeFor)(input.botId, input.connectionId);
+  if (!judge && bot.roomId !== null) return { status: 'not_owner' };
   if (judge) {
     const off = offActions(judge, actionsOfCall(input.tool, input.arguments));
     if (off.length > 0) return { status: 'done', ok: false, data: { error: offWords(off, bot.name, connection.name), off: off.map((verdict) => verdict.slug) } };

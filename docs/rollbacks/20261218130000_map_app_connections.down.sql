@@ -1,6 +1,6 @@
 -- Undo 20261218130000_map_app_connections, ONLY for rolling Orbit's code back past that migration.
 -- Old code refuses every custom map App (it reads a connection with no owner and no universe as a lend that does not exist) and
--- hides its address, so run this BEFORE the old code starts, then `prisma migrate resolve --rolled-back 20261218130000_map_app_connections`.
+-- hides its address, so run this BEFORE the old code starts. It also takes the migration out of Prisma's history.
 -- Each map App goes back into its own grant row (same id, tools, confirmations, switches, policy revisions, encrypted access).
 -- Apps added after the migration come back the same way. What `open_to_visitors` said is lost: old code opens every map App to visitors.
 -- So a sign-in that was only for the person who signed in comes back switched off, for its owner to switch on again if they want that.
@@ -56,5 +56,7 @@ BEGIN
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
+-- A later deploy applies the migration again. `prisma migrate resolve --rolled-back` refuses one that was applied, so this does it
+DELETE FROM "_prisma_migrations" WHERE "migration_name" = '20261218130000_map_app_connections';
 COMMIT;
 RESET lock_timeout;

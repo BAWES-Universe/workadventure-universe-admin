@@ -104,6 +104,8 @@ export async function takeBack(ownerId: string, connectionId: string, universeId
     const locked = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "app_lends" WHERE "connection_id" = ${connectionId} AND "universe_id" = ${universeId} FOR UPDATE`;
     const lend = locked[0];
     if (!lend) return null;
+    // Held before they are listed: one that becomes the owner's share while this waits is no longer the lend's
+    await tx.$queryRaw`SELECT "id" FROM "bot_mcp_servers" WHERE "connection_id" = ${connectionId} AND "audience" IS NULL ORDER BY "id" FOR UPDATE`;
     const rows = await tx.botMcpServer.findMany({
       // A map Brick the owner shares this App with themselves does not use the lend (lib/map-share.ts), so it stays
       where: { connectionId, audience: null, bot: { room: { world: { universeId } } } },

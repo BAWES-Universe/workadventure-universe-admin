@@ -435,6 +435,7 @@ function CustomApp({ lang, botId, app, close, saved }: SetupProps) {
             ))}
             <details>
               <summary className="cursor-pointer py-2">{t.advanced}</summary>
+              {step === 'auto' && <Button type="button" variant="outline" onClick={() => { setStep('choose'); setOauth({ ...oauth, clientId: '', clientSecret: '' }); }}>{t.signInHow}</Button>}
               {!!app && <label className="flex items-center gap-2"><input type="checkbox" checked={replaceHeaders} onChange={(e) => setReplaceHeaders(e.target.checked)} />{t.replaceHeaders}</label>}
               {replaceHeaders && <div className="grid gap-2 py-2">
                 {app && <p>{t.warn}</p>}

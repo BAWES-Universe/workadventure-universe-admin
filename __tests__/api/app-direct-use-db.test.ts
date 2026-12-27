@@ -59,6 +59,7 @@ import { GuardError } from '@/lib/app-direct/guard';
 import { KEY_NO_ANSWER_HOLDS_MS } from '@/lib/app-same';
 import { openKeyForm, submitKey, readKeyForm } from '@/lib/app-direct/connect';
 import { runKeyApp, keyAppsOf } from '@/lib/app-direct/use';
+import { createPageJob, readPageJob } from '@/lib/app-direct/pay';
 import { ensureKeyAppTools } from '@/lib/app-direct/policy';
 import { GET as listKeyApps } from '@/app/api/bots/[id]/key-apps/route';
 import { POST as callKeyApp } from '@/app/api/bots/[id]/key-apps/[serverId]/call/route';
@@ -637,6 +638,29 @@ run('using a key app, in a real database', () => {
     await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'off' } });
     const off = await as('omar');
     expect([off.status, await off.json()]).toEqual([403, { allowed: false, reason: 'off' }]);
+
+    // An Off saved while a call is being set up holds for that call: it is read again under the grant's lock
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'rightAway' } });
+    let sent = 0;
+    mockSend.current = () => ((sent += 1), { status: 200 });
+    let calling: ReturnType<typeof as> | undefined;
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'off' } });
+        calling = as('sara');
+        await new Promise((done) => setTimeout(done, 1_000));
+      },
+      { timeout: 10_000 },
+    );
+    const late = await calling!;
+    expect([late.status, await late.json(), sent]).toEqual([403, { allowed: false, reason: 'off' }, 0]);
+
+    // Money is set up only from the owner's own Brick, never through a share, even by the owner
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'rightAway' } });
+    const artifactId = randomUUID();
+    expect(await createPageJob({ botId: roomBot, serverId: grant.id, requesterKey: `omar-${tag}`, artifactId, amount: 5, currency: 'KWD' })).toEqual({ status: 'refused', reason: 'not_owner' });
+    expect(await readPageJob({ botId: roomBot, serverId: grant.id, artifactId })).toEqual({ status: 'not_found' });
+    expect((await keyAppsOf(roomBot))[0].payments).toBe(false);
   });
 
   it('calls straight through the library the same way, with no network in the check', async () => {

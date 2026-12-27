@@ -323,11 +323,14 @@ async function addOwnerCard(data: Prisma.BotActionRequestUncheckedCreateInput, n
       include: { attempts: true },
     });
     if (waiting) return { action: toView(waiting), created: false };
-    const [theirs, all] = await Promise.all([
-      tx.botActionRequest.count({ where: { ...open, ...(asker && !asker.isGuest ? { askedByKey: data.askedByKey } : { askedByLabel: 'Someone' }) } }),
-      tx.botActionRequest.count({ where: { ...open, askedByKey: { not: null } } }),
-    ]);
-    if (theirs >= OWNER_CARDS_PER_PERSON || all >= OWNER_CARDS_PER_BRICK) throw new BotActionError(429, 'too_many_waiting', 'Requests are already waiting for the owner');
+    // Counted by account, not by what was typed: a uuid and an email are one person, and a nameless account is not a guest
+    const held = await tx.botActionRequest.findMany({ where: { ...open, askedByKey: { not: null } }, select: { askedByKey: true } });
+    const keys = held.map((row) => row.askedByKey ?? '');
+    const people = await tx.user.findMany({ where: { isGuest: false, OR: [{ uuid: { in: keys } }, { email: { in: keys } }] }, select: { id: true, uuid: true, email: true } });
+    const accountOf = (key: string) => people.find((person) => person.uuid === key || person.email === key)?.id ?? null;
+    const mine = asker && !asker.isGuest ? asker.id : null;
+    const theirs = keys.filter((key) => accountOf(key) === mine).length;
+    if (theirs >= OWNER_CARDS_PER_PERSON || held.length >= OWNER_CARDS_PER_BRICK) throw new BotActionError(429, 'too_many_waiting', 'Requests are already waiting for the owner');
     const row = await tx.botActionRequest.create({ data, include: { attempts: true } });
     return { action: toView(row), created: true };
   });
@@ -367,7 +370,8 @@ export async function createRequest(
       row.policyRevision === input.policyRevision &&
       canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null) &&
       row.coversWorkflows === (input.coversWorkflows === true) &&
-      (row.askedByKey ?? null) === (input.askedByKey ?? null);
+      (row.askedByKey ?? null) === (input.askedByKey ?? null) &&
+      (row.askedIn ?? null) === (input.askedIn ?? null);
     if (!same) {
       throw new BotActionError(409, 'proposal_key_reused', 'That key was used for a different action');
     }
