@@ -254,7 +254,8 @@ the statements it sends keep working against the new columns, which are all null
   credit books have not yet confirmed. Let the rollout finish before relying on the rule. **Before rolling back**, read
   `SELECT id FROM instant_runs WHERE customer_state = 'held' AND detail->>'old' = 'true';` and, if it returns rows, call this version's `/api/instant/sweep` until it returns none.
 - **"Ran out last month" counts from migration 273.** The Limits page says how many people a limit turned away only for a month wholly after that migration wrote
-  `limitStopsSince`. An older Orbit records no App or voice stops, so after a rollback and a new upgrade, set that setting to the time of the new upgrade.
+  `limitStopsSince`. An older Orbit records no App or voice stops, and notes no change of the App amount each person gets, so after a rollback and a
+  new upgrade, set that setting to the time of the new upgrade.
 
 ## The list
 

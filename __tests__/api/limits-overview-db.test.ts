@@ -9,6 +9,7 @@ import { prisma } from '@/lib/db';
 import { getLimitsOverview } from '@/lib/limits-overview';
 import { ranOutWords } from '@/lib/limits-overview-view';
 import { recordLimitStop } from '@/lib/limit-stops';
+import { saveMeterSettings } from '@/lib/meter';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -20,6 +21,8 @@ run('the short Limits page’s figures', () => {
     // Their jobs and pauses go with them
     await prisma.bot.deleteMany({ where: { name: 'Limits overview brick' } });
     await prisma.limitStop.deleteMany();
+    await prisma.meterAllowanceChange.deleteMany();
+    await prisma.appSetting.deleteMany({ where: { key: 'appUseAmountSince' } });
     await prisma.meterEvent.deleteMany({ where: { kind: { in: ['app_use', 'speech'] } } });
     await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
   };
@@ -77,11 +80,38 @@ run('the short Limits page’s figures', () => {
     await recordLimitStop({ product: 'apps', personId: 'extra', botId: 'brick-1', reason: 'person' }, now);
     expect(await appWords()).toBe('2 of 3 people ran out last month. Most used more than half.');
 
-    // A new amount changes what spending is compared with, never who ran out
+    // Spending is compared with whatever is saved; who ran out stays what was recorded
     await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: settings(10_000) } });
     expect(await appWords()).toBe('2 of 3 people ran out last month. Most used less than a third.');
     await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: settings(0) } });
     expect(await appWords()).toBe('2 of 3 people ran out last month.');
+  });
+
+  it('gives no count when what each person gets has become another since that month began', async () => {
+    await prisma.appSetting.create({ data: { key: 'meter', value: { ...settings(1_000), memberAllowanceMicros: 500 } } });
+    await use('a', 100, lastMonth);
+    await stoppedLastMonth('a');
+    await recordLimitStop({ product: 'computer', personId: 'a', botId: 'brick-1', reason: 'person' }, lastMonth);
+    const stats = async () => (await getLimitsOverview(now)).stats;
+    expect((await stats()).appUses?.count).toBe(1);
+    expect((await stats()).computers?.count).toBe(1);
+
+    // Saving the same amount again changes nothing
+    await saveMeterSettings({ appUseMemberCeilingMicros: 1_000 }, 'admin');
+    expect((await stats()).appUses?.count).toBe(1);
+
+    await prisma.appSetting.upsert({ where: { key: 'appUseAmountSince' }, create: { key: 'appUseAmountSince', value: '2030-04-20T00:00:00Z' }, update: { value: '2030-04-20T00:00:00Z' } });
+    expect((await stats()).appUses).toEqual({ count: null, of: 1, period: 'last month', most: 'under_a_third' });
+
+    await prisma.meterAllowanceChange.create({ data: { effectiveFrom: new Date('2030-03-01T00:00:00Z'), allowanceMicros: BigInt(500) } });
+    expect((await stats()).computers?.count).toBe(1);
+    await prisma.meterAllowanceChange.create({ data: { effectiveFrom: new Date('2030-04-20T00:00:00Z'), allowanceMicros: BigInt(900) } });
+    expect((await stats()).computers).toBeUndefined();
+  });
+
+  it('notes when the App amount each person gets becomes another', async () => {
+    await saveMeterSettings({ appUseMemberCeilingMicros: 700 }, 'admin');
+    expect(await prisma.appSetting.findUnique({ where: { key: 'appUseAmountSince' } })).not.toBeNull();
   });
 
   it('gives no count for a month that is not wholly on record', async () => {

@@ -2,7 +2,7 @@ import { prisma } from '@/lib/db';
 import { overview as grantsOverview } from '@/lib/grants-admin';
 import { getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { stopsRecordedFrom } from '@/lib/limit-stops';
-import { getMeterSettingsStrict } from '@/lib/meter';
+import { APP_AMOUNT_SINCE_KEY, getMeterSettingsStrict } from '@/lib/meter';
 import { envelopeIn } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
 import { getCodeJobLimitsStrict } from '@/lib/workbench/state';
@@ -24,8 +24,8 @@ function mostUsed(totals: number[], limit: number): MostUsed | null {
 
 /**
  * Last month, per person. How many ran out is counted from what was recorded when a limit turned them away, never worked out from
- * what they spent: the amount may have been another then, they may have had extra, and a use can be turned away before it is all
- * used. With no record of the whole month (`stopped` is null) there is no count. "Most used" compares spending with the amount now.
+ * what they spent: they may have had extra, and a use can be turned away before it is all used. With no record of the whole month,
+ * or when the amount has changed since (`stopped` is null), there is no count. "Most used" compares spending with the amount now.
  */
 function lastMonth(spent: Spent[], stopped: { person: string }[] | null, limit: number | null): RanOut | undefined {
   const people = new Set([...spent.map((row) => row.person), ...(stopped ?? []).map((row) => row.person)]);
@@ -33,6 +33,21 @@ function lastMonth(spent: Spent[], stopped: { person: string }[] | null, limit: 
   const most = limit === null || limit <= 0 || spent.length === 0 ? null : mostUsed(spent.map((row) => Number(row.total)), limit);
   if (stopped === null && most === null) return undefined;
   return { count: stopped === null ? null : stopped.length, of: people.size, period: 'last month', most };
+}
+
+/** Whether what each person gets for App uses has been the amount saved now since `from`. */
+async function sameAppAmountSince(from: Date): Promise<boolean> {
+  const row = await prisma.appSetting.findUnique({ where: { key: APP_AMOUNT_SINCE_KEY } });
+  return typeof row?.value !== 'string' || new Date(row.value) <= from;
+}
+
+/** The same for computers, whose amounts are kept with the day each began. */
+async function sameComputerAmountSince(from: Date, now: Date, amount: number | null): Promise<boolean> {
+  const changes = await prisma.meterAllowanceChange.findMany({ where: { effectiveFrom: { lte: now } }, orderBy: [{ effectiveFrom: 'asc' }, { createdAt: 'asc' }], select: { effectiveFrom: true, allowanceMicros: true } });
+  if (changes.length === 0) return true;
+  const atStart = changes.filter((change) => change.effectiveFrom <= from).at(-1);
+  const since = changes.filter((change) => change.effectiveFrom > from);
+  return !!atStart && [atStart, ...since].every((change) => (change.allowanceMicros === null ? null : Number(change.allowanceMicros)) === amount);
 }
 
 export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsOverview> {
@@ -61,17 +76,18 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
     WHERE "pool" = 'computer' AND "payer_kind" = 'universe' AND "person_id" IS NOT NULL
       AND "occurred_at" >= ${last.start} AND "occurred_at" < ${last.end}
     GROUP BY "person_id"`;
-  // Who their own limit turned away last month. Kept only from when recording began, so an earlier month has no answer
+  // Who their own limit turned away last month. Kept only from when recording began, so an earlier month has no answer. The line sits
+  // under "With the amount you have now", so there is none either when that amount has become another since that month began
   const since = await stopsRecordedFrom();
   const recorded = since !== null && since <= last.start;
   const days = { from: last.start.toISOString().slice(0, 10), to: last.end.toISOString().slice(0, 10) };
-  const appsStopped = recorded
+  const appsStopped = recorded && (await sameAppAmountSince(last.start))
     ? await prisma.$queryRaw<{ person: string }[]>`
         SELECT DISTINCT "person_id" AS person FROM "limit_stops"
         WHERE "product" = 'apps' AND "reason" = 'person' AND "person_id" <> '' AND "day" >= ${days.from}::date AND "day" < ${days.to}::date`
     : null;
   // A computer job is turned away before it starts (limit_stops), paused while it runs, or ended
-  const computersStopped = recorded
+  const computersStopped = recorded && (await sameComputerAmountSince(last.start, now, settings.memberAllowanceMicros))
     ? await prisma.$queryRaw<{ person: string }[]>`
         SELECT "person_id" AS person FROM "limit_stops"
         WHERE "product" = 'computer' AND "reason" = 'person' AND "person_id" <> '' AND "day" >= ${days.from}::date AND "day" < ${days.to}::date
