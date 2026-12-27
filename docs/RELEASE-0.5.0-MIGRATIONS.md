@@ -97,6 +97,29 @@ A database that applied the earlier 246 (dev and local ones) keeps working: `mig
 
 **Migration 256** (`20261224090000_bot_file_upload_proven`) adds one column with a constant default to `bot_files` (no table rewrite, an ACCESS EXCLUSIVE lock for the moment it runs) under the same 5 s lock timeout, then sets it for the rows of files people sent in a nearby chat that have a stored file (a bucket and an id; a row that only keeps a link gets no mark); recover as above. It also creates the table `bot_file_removal_queue` (no existing table is touched by that part), with when each removal was first handed to the bot server and when it confirmed it: from the handout on, no new reference to that stored file is taken, also after it is confirmed: that row stays, holding a bucket, a random file id and a Brick id, and nothing about a person. **Running beside an older Orbit, or after a rollback:** an older Orbit hands the bot server every row of `bot_file_removals` at once, so no file removal that may have to wait is written there. This Orbit writes all of its removals to the new table, which an older Orbit does not read, and still hands out and finishes what is left in the old one. While only an older Orbit is running, the removals in the new table wait; they go on after rolling forward. An older Orbit does not set the new column, so a file sent nearby through it while both run is kept when its sender deletes it.
 
+**Start the bot servers only once no older Orbit is running.** Stop them before this Orbit deploys. An older Orbit does not look at the new table, so while it still takes requests it can add a file row or a nearby-list entry for a file this Orbit has handed out, and that entry then opens nothing. While no bot server asks, nothing is handed out; Bricks are away for that time. The same holds after a rollback for a file already removed: an older Orbit can still take an entry for it, which opens nothing.
+
+**Before going back to an older Orbit, hand the waiting removals over.** Otherwise they sit in the new table until this Orbit is back, and the files stay stored that long. Stop the bot servers, run this once, then switch Orbit. It moves only what nothing names now; what still waits for a row or a list stays and goes after rolling forward. A moved file that is handed out again later is answered as already gone.
+<!-- hand-removals-back:start -->
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0));
+WITH "moved" AS (
+  UPDATE "bot_file_removal_queue" r SET "handed_at" = COALESCE(r."handed_at", now() AT TIME ZONE 'UTC')
+  WHERE r."removed_at" IS NULL
+    AND NOT EXISTS (SELECT 1 FROM "bot_files" f WHERE f."file_id" = r."file_id"
+                    OR regexp_replace(split_part(split_part(f."url", '#', 1), '?', 1), '^.*/', '') = r."file_id")
+    AND NOT (r."waits_for_lists" AND EXISTS (SELECT 1 FROM "nearby_shared_items" n
+                    WHERE regexp_replace(replace(split_part(split_part(n."link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') = r."file_id"
+                    OR regexp_replace(n."file_id", '^.*/', '') = r."file_id"))
+  RETURNING r."id", r."bot_id", r."bucket", r."file_id", r."created_at"
+)
+INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id", "created_at")
+SELECT * FROM "moved" ON CONFLICT DO NOTHING;
+COMMIT;
+```
+<!-- hand-removals-back:end -->
+
 **Before this Orbit deploys, set `UPLOADER_URL` on it** (the uploader's own public address), and `S3_CDN_USER_REFS_PUBLIC_URL` / `S3_CDN_BOT_GENS_PUBLIC_URL` where the uploader's buckets are public, each exactly as the uploader has it. A file kept only as a link is listed for removal only when its link starts with one of these addresses; while none is set, deleting such a file leaves the copy in the uploader and nothing lists it later.
 
 **What covers a copy made while its parent is being deleted (old and new Orbit side by side).** A copy that an older Orbit inserts without a `copy_ancestors` list is refused by the `BEFORE INSERT` trigger `artifacts_copy_needs_source` when its source page is gone (error 23503) and, when the source still exists, locks the source `FOR SHARE`, so a delete of the source waits for it or is waited for. The `AFTER DELETE` trigger `artifacts_keep_copy_ancestors` then repairs the list of every heir that is present. A hold on a page's work follows the copy through that list; when a copy in the middle of a chain has no Discover item of its own, deleting it still passes every hold that reaches it on under its own id (so a copy that is committed later, naming it as its parent, still meets the hold). Limit that remains: a copy that an older Orbit commits **after** its parent AND the whole chain above it is gone (the insert is refused by the first trigger) never exists, so nothing is left to hold; a copy committed before the delete is found by the delete. Nothing else is open.

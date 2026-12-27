@@ -576,6 +576,63 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFile.deleteMany({ where: { botId: { in: [brickId, otherBrickId] } } });
   });
 
+  it('lists a file a row the Brick only sent on still points at, and hands it out once that row is gone', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const theirs = await file(brickId, people.sara.id);
+    const linkedId = `${uploaderId(941)}.png`;
+    await file(brickId, people.sara.id, asLink(`https://cdn.test/${linkedId}`));
+    const pointing = [
+      await file(brickId, people.sara.id, { source: 'bot', bucket: theirs.bucket, fileId: theirs.fileId }),
+      await file(brickId, people.sara.id, { source: 'bot', ...asLink(`https://cdn.test/${linkedId}`) }),
+    ];
+    // Their own rows go first, and the ones that point at the files later: in one delete they would go together
+    await deleteFileRows({ botId: brickId, source: 'person' });
+    expect(await listed()).toEqual([]);
+    await deleteFileRows({ id: { in: pointing.map((row) => row.id) } });
+    expect(await listed()).toEqual([theirs.fileId, linkedId].sort());
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+
+    const again = await file(brickId, people.sara.id);
+    await file(brickId, people.sara.id, { source: 'bot', bucket: again.bucket, fileId: again.fileId });
+    expect(await deleteFileRows({ botId: brickId })).toBe(2);
+    expect(await listed()).toEqual([again.fileId]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
+  it('reads a backslash in a link a nearby list keeps as a browser does', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const forgotten = await file(brickId, people.sara.id);
+    await prisma.nearbySharedItem.create({ data: { userId: people.omar.id, itemKey: `k-slash-${forgotten.fileId}`, kind: 'media', name: 'a.png', link: `https://cdn.test\\${forgotten.fileId}`, senderName: 'Sara', sentAt: new Date() } });
+    await deleteFileRows({ id: forgotten.id });
+    expect(await listed()).toEqual([]);
+    await prisma.nearbySharedItem.deleteMany({ where: { userId: people.omar.id } });
+    expect(await listed()).toEqual([forgotten.fileId]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
+  it('the release step for going back moves to the older table only what nothing names', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    await prisma.botFileRemovalEarlier.deleteMany({ where: { botId: brickId } });
+    const free = await file(brickId, people.sara.id);
+    const named = await file(brickId, people.sara.id);
+    const listedNearby = await file(brickId, people.sara.id);
+    for (const row of [free, named, listedNearby]) await deleteFileRows({ id: row.id });
+    await file(otherBrickId, people.omar.id, { bucket: named.bucket, fileId: named.fileId });
+    await keptNearby(people.omar.id, listedNearby.fileId!);
+    const doc = readFileSync(path.join(__dirname, '../../docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
+    const block = doc.slice(doc.indexOf('<!-- hand-removals-back:start -->'), doc.indexOf('<!-- hand-removals-back:end -->'));
+    const statements = block.slice(block.indexOf('```sql') + 6, block.lastIndexOf('```')).split(';').map((part) => part.trim()).filter((part) => part && part !== 'BEGIN' && part !== 'COMMIT');
+    await prisma.$transaction(async (tx) => {
+      for (const statement of statements) await tx.$executeRawUnsafe(statement);
+    });
+    expect((await prisma.botFileRemovalEarlier.findMany({ where: { botId: brickId } })).map((row) => row.fileId)).toEqual([free.fileId]);
+    // Moved is as good as handed out: nothing may come to name it
+    expect((await prisma.botFileRemoval.findFirstOrThrow({ where: { fileId: free.fileId! } })).handedAt).not.toBeNull();
+    await prisma.botFileRemovalEarlier.deleteMany({ where: { botId: brickId } });
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    await prisma.nearbySharedItem.deleteMany({ where: { userId: people.omar.id } });
+  });
+
   it('takes a linked copy when the person deletes it, and never one a nearby chat named by a link', async () => {
     const [mine, anybodys] = [911, 912].map((n) => `${uploaderId(n)}.pdf`);
     const direct = await file(brickId, people.sara.id, asLink(`https://cdn.test/${mine}`));

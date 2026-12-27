@@ -17,6 +17,7 @@ describe('cleaning a note', () => {
     ['an email whose name carries marks', 'Could not mail \u0938\u0941\u0928\u093f\u0932@\u0926\u0941\u0928\u093f\u092f\u093e.example today', 'Could not mail today'],
     ['a web address written with marks', 'Opened \u0926\u0941\u0928\u093f\u092f\u093e.\u092d\u093e\u0930\u0924 today', 'Opened today'],
     ['an @name written with marks', 'Asked @\u0938\u0941\u0928\u093f\u0932 today', 'Asked today'],
+    ['an @name right after a marked word', '\u0938\u0947@sara \u0928\u0947 \u0915\u0939\u093e', '\u0938\u0947 \u0928\u0947 \u0915\u0939\u093e'],
     ['a date with slashes', 'Born 25/12/1990, then 1990/12/25 and 3/4/90; step 2 of 3', 'Born, then and; step 2 of 3'],
     ['an @name', 'Asked @khalid_b about it, and @sara.', 'Asked about it, and.'],
     ['a phone number', 'Called +965 5555-1234 twice', 'Called twice'],

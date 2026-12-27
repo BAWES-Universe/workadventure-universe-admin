@@ -141,13 +141,29 @@ describe('/api/me/nearby-shared', () => {
     expect((await get('?cursor=nonsense')).status).toBe(400);
   });
 
-  it('leaves out one whose stored file is already being removed', async () => {
+  it('leaves out one whose stored file is already being removed, and never a link to somewhere else that ends the same', async () => {
     (getSessionUser as jest.Mock).mockResolvedValue(alice);
-    mockGoing.push('going');
-    const answer = await post({ items: [link('going', '2026-12-01T10:00:00.000Z'), link('staying', '2026-12-01T10:00:00.000Z')] });
-    mockGoing.length = 0;
-    expect(await answer.json()).toEqual({ saved: 1, skipped: 1 });
-    expect(rows.map((row) => row.itemKey)).toEqual(['staying']);
+    const uploader = process.env.UPLOADER_URL;
+    process.env.UPLOADER_URL = 'https://play.test/uploader';
+    const going = '00000000-0000-4000-8000-000000000001.pdf';
+    const at = (key: string, address: string) => ({ ...link(key, '2026-12-01T10:00:00.000Z'), link: address });
+    mockGoing.push(going);
+    try {
+      const answer = await post({
+        items: [
+          at('linked', `https://play.test/uploader/upload-file/${going}`),
+          // Read as "/", as a browser reads it
+          at('backslash', `https://play.test/uploader\\upload-file\\${going}`),
+          { ...at('stored', 'https://bawes.net/x'), fileId: `refs/${going}` },
+          at('elsewhere', `https://archive.example/${going}`),
+        ],
+      });
+      expect(await answer.json()).toEqual({ saved: 1, skipped: 3 });
+      expect(rows.map((row) => row.itemKey)).toEqual(['elsewhere']);
+    } finally {
+      mockGoing.length = 0;
+      process.env.UPLOADER_URL = uploader;
+    }
   });
 
   it('leaves out items that do not check out, and counts them', async () => {

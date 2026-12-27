@@ -297,14 +297,23 @@ export function linkedFileId(url: string | null): string | null {
 /** The id each file row's kept link ends in. */
 const ROW_LINK_IDS = Prisma.sql`SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') AS "id" FROM "bot_files" WHERE "url" IS NOT NULL`;
 
-/** The uploader ids that lists of what was shared in nearby chats name, whoever's list it is. */
-const LISTED_IDS = Prisma.sql`SELECT regexp_replace(split_part(split_part("link", '#', 1), '?', 1), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
+/**
+ * The uploader ids that lists of what was shared in nearby chats name, whoever's list it is. A list keeps a link as it was
+ * sent, so a backslash (chr 92) is read as the "/" an address takes it for; a file row's link is kept written out.
+ */
+const LISTED_IDS = Prisma.sql`SELECT regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
       UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL`;
 
-/** Which of these uploader ids a file row's kept link ends in. */
+/**
+ * A direct chat's row that nobody proved theirs (a file the Brick only sent on) takes nothing with it when it goes, so it is
+ * no reason to leave a file unlisted: the listing waits while the row is there (pendingFileRemovals).
+ */
+const ONLY_POINTS = { chatKind: 'dm', uploadProven: false, source: { not: 'person' } } satisfies Prisma.BotFileWhereInput;
+
+/** Which of these uploader ids a file row's kept link ends in, leaving out the rows that only point at it. */
 async function linksNaming(tx: Prisma.TransactionClient, ids: string[]): Promise<Set<string>> {
   const named = await tx.$queryRaw<{ id: string }[]>`
-    SELECT "id" FROM (${ROW_LINK_IDS}) AS "named" WHERE "id" IN (${Prisma.join(ids)})`;
+    SELECT "id" FROM (${ROW_LINK_IDS} AND NOT ("chat_kind" = 'dm' AND NOT "upload_proven" AND "source" <> 'person')) AS "named" WHERE "id" IN (${Prisma.join(ids)})`;
   return new Set(named.map((row) => row.id));
 }
 
@@ -320,15 +329,15 @@ interface StoredFile {
 }
 
 /**
- * Lists these stored files for the bot server to take out of the uploader, each only when no file row still names it. The
- * uploader removes a file by its id alone, so a row naming that id in any way keeps it: under this or another bucket, or at
- * the end of a link. One a list of what was shared nearby names is listed too and waits there (pendingFileRemovals), so it
+ * Lists these stored files for the bot server to take out of the uploader, each only when no other file row that could keep
+ * or list it names it (ONLY_POINTS rows do neither, and only make it wait). The uploader removes a file by its id alone, so a
+ * row names it in any way: under this or another bucket, or at the end of a link. One a list of what was shared nearby names is listed too and waits there (pendingFileRemovals), so it
  * still leaves once that list is gone. For what goes by itself (a Forget, days up, a refused add).
  */
 async function queueUnnamed(tx: Prisma.TransactionClient, files: StoredFile[]): Promise<void> {
   if (files.length === 0) return;
   const ids = files.map((file) => file.fileId);
-  const [rows, links] = await Promise.all([tx.botFile.findMany({ where: { fileId: { in: ids } }, select: { fileId: true } }), linksNaming(tx, ids)]);
+  const [rows, links] = await Promise.all([tx.botFile.findMany({ where: { fileId: { in: ids }, NOT: ONLY_POINTS }, select: { fileId: true } }), linksNaming(tx, ids)]);
   const inRows = new Set(rows.map((row) => row.fileId));
   // Marked: it waits while a list of what was shared nearby names it, one that does already or one that comes to
   const data = files.filter((file) => !inRows.has(file.fileId) && !links.has(file.fileId)).map((file) => ({ ...file, waitsForLists: true }));
