@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { getMeterSettings, saveMeterSettings, scheduleMemberAllowance } from '@/lib/meter';
-import { getServerLimits } from '@/lib/bot-limits';
+import { getServerLimits, type ServerLimits } from '@/lib/bot-limits';
 import { FAIR_USAGE_WINDOW_HOURS } from '@/lib/bot-limit-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
 import { answerFromSharedCredit } from '@/lib/credit-issue';
@@ -138,11 +138,15 @@ async function giftFigures(programIds: string[]): Promise<Map<string, { used: nu
 /** How many ended gifts stay listed under the running ones. */
 const RECENTLY_ENDED_GIFTS = 30;
 
-export async function overview(now: Date = new Date()): Promise<GrantsOverview> {
+export async function overview(
+  now: Date = new Date(),
+  /** Already read by a caller that must not show a recommended value for a saved one it could not read. */
+  read?: { limits: ServerLimits; settings: Awaited<ReturnType<typeof getMeterSettings>> },
+): Promise<GrantsOverview> {
   const [programs, limits, settings, people, exposure] = await Promise.all([
     listPrograms(undefined, { includeEnded: true }),
-    getServerLimits(),
-    getMeterSettings(),
+    read?.limits ?? getServerLimits(),
+    read?.settings ?? getMeterSettings(),
     prisma.user.count({ where: { isGuest: false } }),
     exposureOf(PLATFORM_ACCOUNT_ID, now),
   ]);

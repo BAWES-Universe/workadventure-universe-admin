@@ -108,7 +108,9 @@ async function giveMoney(input: GiveInput, gift: { key: string; amount: number; 
     await endGift(program.programId, issuer, now);
     if (!(await inTheirName())) throw new GiveRefused(notGiven(reason));
   }
-  await answerRequests(input.personId, gift.key, new Date(), now, input.what === 'computer' ? 'computer' : 'apps');
+  // What was asked before the gift was made is answered. The same form sent again answers no more than the first did: nothing new is given
+  const made = await prisma.grantProgram.findUnique({ where: { id: program.programId }, select: { createdAt: true } });
+  await answerRequests(input.personId, gift.key, new Date(), made?.createdAt ?? now, input.what === 'computer' ? 'computer' : 'apps');
 }
 
 /**

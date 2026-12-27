@@ -17,6 +17,12 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 
 type SettingsDb = Pick<typeof prisma, 'appSetting'>;
 
+/** The same, but a read that fails throws: for a page that would otherwise say "Not set" about a saved limit. */
+export async function getCodeJobLimitsStrict(db: SettingsDb = prisma): Promise<CodeJobLimits> {
+  const row = await db.appSetting.findUnique({ where: { key: LIMITS_KEY } });
+  return readCodeJobLimits(row?.value);
+}
+
 /** The Limits as saved. A read that fails reads as empty (so nothing starts): never a reason to run. */
 export async function getCodeJobLimits(db: SettingsDb = prisma): Promise<CodeJobLimits> {
   try {

@@ -16,6 +16,16 @@ export interface SharedLimit {
   used: number;
 }
 
+/** How much most people used of what each gets. */
+export type MostUsed = 'under_a_third' | 'under_half' | 'over_half' | 'all';
+
+const MOST_WORDS: Record<MostUsed, string> = {
+  under_a_third: 'Most used less than a third.',
+  under_half: 'Most used less than half.',
+  over_half: 'Most used more than half.',
+  all: 'Most used all of it.',
+};
+
 /**
  * How what each person gets compares with use. With `of`: of the people who used any of it, how many used the amount saved now or
  * more. Without: how many were turned away, as recorded.
@@ -25,8 +35,8 @@ export interface RanOut {
   /** People who used any of it; null when `count` is of those turned away. */
   of: number | null;
   period: 'last month' | 'this month';
-  /** The middle person's share of the limit, 0 to 1; null when not known. */
-  middleShare: number | null;
+  /** Said only when it holds for more than half of them; null otherwise or when not known. */
+  most: MostUsed | null;
 }
 
 export interface LimitsOverview {
@@ -73,7 +83,5 @@ export function ranOutWords(stat: RanOut): string {
     stat.of === null
       ? `${stat.count.toLocaleString('en')} ${stat.count === 1 ? 'person' : 'people'} ran out ${stat.period}.`
       : `${stat.count.toLocaleString('en')} of ${stat.of.toLocaleString('en')} people used this much or more ${stat.period}.`;
-  if (stat.middleShare === null) return first;
-  const most = stat.middleShare < 1 / 3 ? 'Most used less than a third.' : stat.middleShare < 1 / 2 ? 'Most used less than half.' : stat.middleShare < 1 ? 'Most used more than half.' : 'Most used all of it.';
-  return `${first} ${most}`;
+  return stat.most === null ? first : `${first} ${MOST_WORDS[stat.most]}`;
 }

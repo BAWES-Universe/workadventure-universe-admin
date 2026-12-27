@@ -353,6 +353,13 @@ run('usage for people, and cost for us, in a real database', () => {
       expect((await tap()).status).toBe(201);
       expect((await tap()).status).toBe(200);
       expect((await memberUsage(sara.id, new Date())).chat.asked).toBe(true);
+      // A look-up that fails is not told as "not asked"
+      jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const down = jest.spyOn(prisma.meterRequest, 'findFirst').mockRejectedValueOnce(new Error('down'));
+      const unsure = (await memberUsage(sara.id, new Date())).chat;
+      expect(unsure).toMatchObject({ words: 'out', canAskForMore: true });
+      expect(unsure).not.toHaveProperty('asked');
+      down.mockRestore();
       expect((await openRequests()).map((request) => [request.personId, request.what])).toEqual([[sara.id, 'replies']]);
       // Nothing is granted or owed by asking
       expect(await prisma.meterGrant.count({})).toBe(0);

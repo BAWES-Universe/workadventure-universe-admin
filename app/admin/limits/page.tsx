@@ -32,9 +32,10 @@ interface Typed {
   stat?: RanOut;
 }
 
+/** The figure as it is saved, or null when it is not one: a number too large once scaled would be sent as nothing, and clear the limit. */
 const wholeOf = (scale: number) => (text: string) => {
-  const value = Number(text.trim());
-  return text.trim() !== '' && Number.isFinite(value) && value >= 0 ? Math.round(value * scale) : null;
+  const value = Math.round(Number(text.trim()) * scale);
+  return text.trim() !== '' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 };
 
 /** Two decimals, and more for a limit so small it would read as 0. */

@@ -48,6 +48,41 @@ describe('People page', () => {
     expect(screen.getByText('No extra given yet')).toBeTruthy();
   });
 
+  it('says so, with a retry, when one person can’t be loaded', async () => {
+    let broken = true;
+    fetchMock.mockImplementation((url: string) => {
+      if (url === '/api/admin/people/lina' && broken) return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: 'Internal server error' }) });
+      return ok(url.startsWith('/api/admin/people?') ? list : url === '/api/admin/people/lina' ? person : {});
+    });
+    render(<PeoplePage />);
+    fireEvent.click(await screen.findByTestId('people-row'));
+    const retry = await screen.findByRole('button', { name: /try again|retry/i });
+    broken = false;
+    fireEvent.click(retry);
+    expect(await screen.findByTestId('people-panel')).toBeTruthy();
+  });
+
+  it('a finished "Say no" reads again whoever is open by then, not who was', async () => {
+    const omar = { ...person, id: 'omar', name: 'Omar K' };
+    let answer: (value: unknown) => void = () => undefined;
+    const two = { ...list, people: [...list.people, { ...list.people[0], id: 'omar', name: 'Omar K' }] };
+    fetchMock.mockImplementation((url: string) => {
+      if (url === '/api/admin/people/lina/say-no') return new Promise((resolve) => { answer = resolve; });
+      return ok(url.startsWith('/api/admin/people?') ? two : url === '/api/admin/people/lina' ? person : url === '/api/admin/people/omar' ? omar : {});
+    });
+    render(<PeoplePage />);
+    fireEvent.click((await screen.findAllByTestId('people-row'))[0]);
+    await screen.findByTestId('people-panel');
+    fireEvent.click(screen.getByRole('button', { name: 'Say no' }));
+    fireEvent.click(screen.getAllByTestId('people-row')[1]);
+    await waitFor(() => expect(screen.getByTestId('people-panel').textContent).toContain('Omar K'));
+    const before = fetchMock.mock.calls.filter(([url]) => url === '/api/admin/people/lina').length;
+    answer({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url === '/api/admin/people/omar').length).toBeGreaterThan(1));
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/admin/people/lina').length).toBe(before);
+    expect(screen.getByTestId('people-panel').textContent).toContain('Omar K');
+  });
+
   it('"Say no" answers the ask', async () => {
     await open();
     fireEvent.click(screen.getByRole('button', { name: 'Say no' }));

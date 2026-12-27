@@ -922,7 +922,8 @@ run('ready-made apps through the adapter, in a real database', () => {
         expect(await (await useIt({ serverId })).json()).toMatchObject({ data: { stopped: true, error: expect.stringContaining('aren’t set up yet') } });
       });
       await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 1_000_000 }, async () => {
-        expect(await (await useIt({ serverId })).json()).toMatchObject({ data: { stopped: true } });
+        // No date is promised: a limit of 0 does not come back next month
+        expect(await (await useIt({ serverId })).json()).toMatchObject({ data: { stopped: true, error: expect.stringMatching(/^Apps that Universe pays for are paused\. Nothing was done\./) } });
       });
       expect(adapter.use).not.toHaveBeenCalled();
       expect(await paidUses()).toBe(0);

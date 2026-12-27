@@ -345,6 +345,47 @@ run('the People page', () => {
     expect(await lotsOf(person)).toHaveLength(2);
   });
 
+  it('gift money all spent is no longer “Has extra”', async () => {
+    const person = await someone('spent');
+    await money(person, '2');
+    const has = async () => (await listPeople('extra', '', new Date())).people.some((row) => row.id === person);
+    expect(await has()).toBe(true);
+    await holdCredit({ holdKey: `spent-${person}`, personId: person, category: 'computers', amountMicros: 2_000_000, chargeClass: 'computer_job' }, new Date());
+    await settleHold({ holdKey: `spent-${person}`, customerMicros: 2_000_000 }, new Date());
+    expect(await has()).toBe(false);
+  });
+
+  it('the same money form sent again answers nothing asked since the gift', async () => {
+    const person = await someone('again');
+    const give = { grantKey: randomUUID(), personId: person, what: 'computer' as const, amount: '3', endsAt: soon };
+    await givePersonExtra(give, admin, new Date());
+    await prisma.meterRequest.create({ data: { personId: person, what: 'computer', createdAt: new Date(Date.now() + 1_000) } });
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await givePersonExtra(give, admin, new Date());
+    expect(await prisma.meterRequest.count({ where: { personId: person, answeredAt: null } })).toBe(1);
+  });
+
+  it('finds and counts someone waiting behind two hundred others', async () => {
+    const many = Array.from({ length: 201 }, (_, index) => `people-wait${index}-${randomUUID()}`);
+    await prisma.user.createMany({ data: many.map((id, index) => ({ id, uuid: id, name: `Waiter ${index}`, email: `${id}@example.test`, isGuest: false })) });
+    await prisma.meterRequest.createMany({ data: many.map((personId, index) => ({ personId, what: 'computer', createdAt: new Date(Date.now() - (300 - index) * 1_000) })) });
+    try {
+      const last = many[200];
+      const found = await listPeople('stopped', `${last}@example.test`, new Date());
+      expect(found.people.map((row) => row.id)).toEqual([last]);
+      expect(found.counts.stopped).toBeGreaterThanOrEqual(201);
+    } finally {
+      await prisma.meterRequest.deleteMany({ where: { personId: { in: many } } });
+      await prisma.user.deleteMany({ where: { id: { in: many } } });
+    }
+  });
+
+  it('an allowance of nothing shows as all used, not as no limit', async () => {
+    const person = await someone('none');
+    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseCeilingMicros: 1_000_000, appUseMemberCeilingMicros: 0 } } });
+    expect((await personDetail(person, admin.id, new Date()))!.used.apps).toBe(1);
+  });
+
   it('money given from the Grants screen is not ended from here', async () => {
     const person = await someone('grants');
     await createGiftFor({ what: 'gift', audience: { kind: 'people', userIds: [person] }, scope: 'computers', amountMicros: 1_000_000, shared: false, endsAt: soon, settlement: 'gift', note: null, grantKey: randomUUID() }, issuerFor(admin, true), new Date());

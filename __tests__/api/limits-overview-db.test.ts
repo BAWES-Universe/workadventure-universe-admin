@@ -52,8 +52,8 @@ run('the short Limits page’s figures', () => {
     const overview = await getLimitsOverview(now);
     expect(overview.each.appUses).toBe(1_000);
     expect(overview.together[0]).toEqual({ key: 'apps', limit: 10_000, used: 2_500 });
-    expect(overview.stats.appUses).toEqual({ count: 1, of: 3, period: 'last month', middleShare: 0.2 });
-    expect(overview.stats.aiReplies).toEqual({ count: 1, of: null, period: 'this month', middleShare: null });
+    expect(overview.stats.appUses).toEqual({ count: 1, of: 3, period: 'last month', most: 'under_a_third' });
+    expect(overview.stats.aiReplies).toEqual({ count: 1, of: null, period: 'this month', most: null });
   });
 
   it('compares last month with the amount saved now, and never calls that running out', async () => {
@@ -68,6 +68,13 @@ run('the short Limits page’s figures', () => {
     // A new amount is compared afresh, and the words are still true of it
     await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseCeilingMicros: 10_000, appUseMemberCeilingMicros: 900 } } });
     expect(await words()).toBe('2 of 2 people used this much or more last month. Most used all of it.');
+  });
+
+  it('says how much most used only when more than half of them did', async () => {
+    await prisma.appSetting.create({ data: { key: 'meter', value: { appUseCeilingMicros: 10_000, appUseMemberCeilingMicros: 1_000 } } });
+    await use('low', 200, lastMonth);
+    await use('high', 900, lastMonth);
+    expect(ranOutWords((await getLimitsOverview(now)).stats.appUses!)).toBe('0 of 2 people used this much or more last month.');
   });
 
   it('counts for replies only people their own limit turned away', async () => {

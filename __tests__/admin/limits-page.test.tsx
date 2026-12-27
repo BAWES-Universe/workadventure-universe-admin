@@ -23,7 +23,7 @@ const overview = {
     { key: 'voice', limit: 0, used: 0 },
     { key: 'gifts', limit: 1_000_000, used: 999_999 },
   ],
-  stats: { appUses: { count: 2, of: 140, period: 'last month', middleShare: 0.2 } },
+  stats: { appUses: { count: 2, of: 140, period: 'last month', most: 'under_a_third' } },
 };
 
 const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });

@@ -360,7 +360,10 @@ export default function PeoplePage() {
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [person, setPerson] = useState<PersonDetail | null>(null);
+  const [personFailed, setPersonFailed] = useState(false);
   const [giving, setGiving] = useState(false);
+  // Who is open now, for an answer or a finished action that began while someone else was
+  const openNow = useRef<string | null>(null);
   // Only the answer to the newest search is shown
   const asked = useRef(0);
   const askedPerson = useRef(0);
@@ -391,15 +394,18 @@ export default function PeoplePage() {
 
   const readPerson = useCallback(async (id: string) => {
     const turn = ++askedPerson.current;
+    setPersonFailed(false);
     const result = await sendJson(
       `/api/admin/people/${encodeURIComponent(id)}`,
       "GET",
     );
-    if (turn === askedPerson.current)
-      setPerson(result.ok ? (result.data as unknown as PersonDetail) : null);
+    if (turn !== askedPerson.current || id !== openNow.current) return;
+    setPersonFailed(!result.ok);
+    setPerson(result.ok ? (result.data as unknown as PersonDetail) : null);
   }, []);
 
   function show(id: string) {
+    openNow.current = id;
     setOpen(id);
     setPerson(null);
     readPerson(id);
@@ -407,7 +413,7 @@ export default function PeoplePage() {
 
   const changed = () => {
     readList().then(showList);
-    if (open) readPerson(open);
+    if (openNow.current) readPerson(openNow.current);
   };
 
   if (giving && person) {
@@ -536,7 +542,10 @@ export default function PeoplePage() {
               <Button
                 variant="ghost"
                 className="h-11 justify-self-start px-3 lg:hidden"
-                onClick={() => setOpen(null)}
+                onClick={() => {
+                  openNow.current = null;
+                  setOpen(null);
+                }}
               >
                 <ChevronLeft
                   className="me-1 h-4 w-4 rtl:rotate-180"
@@ -551,6 +560,8 @@ export default function PeoplePage() {
                   onGive={() => setGiving(true)}
                   onChanged={changed}
                 />
+              ) : personFailed ? (
+                <LoadError label="this person" retry={() => readPerson(open)} />
               ) : (
                 <LoadingRows label="Loading" rows={2} />
               )}

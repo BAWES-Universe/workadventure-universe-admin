@@ -4,7 +4,7 @@ import { personUsage } from '@/lib/meter-person';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { getCodeJobLimits } from '@/lib/workbench/state';
 import { getMeterSettingsStrict } from '@/lib/meter';
-import { openRequests } from '@/lib/meter-requests';
+import { everyoneWaiting } from '@/lib/meter-requests';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
 import { extraFor, peopleWithExtras, type ExtraKind } from '@/lib/limit-extras';
@@ -55,19 +55,26 @@ async function recentStops(now: Date): Promise<Map<string, Stop>> {
 async function withExtra(now: Date): Promise<Map<string, Date>> {
   const [grants, lots, counted, gifts] = await Promise.all([
     prisma.meterGrant.findMany({ where: { startsAt: { lte: now }, endsAt: { gt: now }, cancelledAt: null }, select: { personId: true, endsAt: true } }),
-    prisma.creditLot.findMany({ where: { source: 'gift', personId: { not: null }, startsAt: { lte: now }, expiresAt: { gt: now } }, select: { personId: true, expiresAt: true } }),
+    prisma.creditLot.findMany({ where: { source: 'gift', personId: { not: null }, startsAt: { lte: now }, expiresAt: { gt: now } }, select: { id: true, personId: true, amountMicros: true, expiresAt: true } }),
     peopleWithExtras(now),
     // A gift of money to picked people that isn't in their name yet (they haven't used anything since) is theirs all the same
-    prisma.grantRule.findMany({ where: { state: 'current', recipientType: 'people', claimStartsAt: { lte: now }, lotExpiresAt: { gt: now }, program: { kind: 'gift', status: 'active' } }, select: { lotExpiresAt: true, recipients: { select: { userId: true } } } }),
+    prisma.grantRule.findMany({ where: { state: 'current', recipientType: 'people', claimStartsAt: { lte: now }, lotExpiresAt: { gt: now }, program: { kind: 'gift', status: 'active' } }, select: { programId: true, lotExpiresAt: true, recipients: { select: { userId: true } } } }),
   ]);
+  // Gift money all spent is no longer extra, and a gift already in someone's name is judged by what is left of it there
+  const [spent, arrived] = await Promise.all([
+    lots.length ? prisma.creditAllocation.groupBy({ by: ['lotId'], where: { lotId: { in: lots.map((lot) => lot.id) }, state: 'settled' }, _sum: { settledMicros: true } }) : [],
+    gifts.length ? prisma.creditLot.findMany({ where: { programId: { in: gifts.map((gift) => gift.programId) }, personId: { not: null } }, select: { programId: true, personId: true } }) : [],
+  ]);
+  const used = new Map(spent.map((row) => [row.lotId, row._sum.settledMicros ?? BigInt(0)]));
+  const inName = new Set(arrived.map((lot) => `${lot.programId}:${lot.personId}`));
   const until = new Map<string, Date>();
   const add = (personId: string, end: Date) => {
     const held = until.get(personId);
     if (!held || held < end) until.set(personId, end);
   };
   for (const grant of [...grants, ...counted]) add(grant.personId, grant.endsAt);
-  for (const lot of lots) add(lot.personId as string, lot.expiresAt as Date);
-  for (const gift of gifts) for (const recipient of gift.recipients) add(recipient.userId, gift.lotExpiresAt as Date);
+  for (const lot of lots) if ((used.get(lot.id) ?? BigInt(0)) < lot.amountMicros) add(lot.personId as string, lot.expiresAt as Date);
+  for (const gift of gifts) for (const recipient of gift.recipients) if (!inName.has(`${gift.programId}:${recipient.userId}`)) add(recipient.userId, gift.lotExpiresAt as Date);
   return until;
 }
 
@@ -78,10 +85,9 @@ function askedStop(what: string, askedAt: Date, newest: Stop | undefined): { kin
 }
 
 export async function listPeople(tab: PeopleTab, search: string, now: Date = new Date()): Promise<PeopleList> {
-  const [stops, extra, asks] = await Promise.all([recentStops(now), withExtra(now), openRequests()]);
+  const [stops, extra, asks] = await Promise.all([recentStops(now), withExtra(now), everyoneWaiting()]);
   // Someone still waiting for an answer is listed however old the stop that made them ask. A person with two asks shows the older one
-  const waiting = new Map<string, { at: Date; what: string }>();
-  for (const ask of asks) if (!waiting.has(ask.personId)) waiting.set(ask.personId, { at: ask.createdAt, what: ask.what });
+  const waiting = new Map(asks.map((ask) => [ask.personId, { at: ask.createdAt, what: ask.what }]));
   const stopped = new Set<string>([...stops.keys(), ...waiting.keys()]);
 
   const term = search.trim().slice(0, 100);
@@ -116,8 +122,8 @@ export async function listPeople(tab: PeopleTab, search: string, now: Date = new
   return { people, counts: { stopped: stoppedCount, extra: extraCount }, more: users.length > shown.length || (!ids && shown.length === PAGE) };
 }
 
-/** A part of a limit used, 0 to 1; null when there is no limit to measure against. */
-const share = (used: number, limit: number | null | undefined) => (limit === null || limit === undefined || limit <= 0 ? null : Math.min(1, used / limit));
+/** A part of a limit used, 0 to 1; null when there is no limit to measure against. An allowance of 0 is all used: they have none. */
+const share = (used: number, limit: number | null | undefined) => (limit === null || limit === undefined || limit < 0 ? null : limit === 0 ? 1 : Math.min(1, used / limit));
 
 /** Every extra a person was ever given, newest end first: extra usage, extras on a counted limit and gifts of money. */
 async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['given']> {

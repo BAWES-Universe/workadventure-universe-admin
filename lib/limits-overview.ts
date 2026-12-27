@@ -1,20 +1,24 @@
 import { prisma } from '@/lib/db';
 import { overview as grantsOverview } from '@/lib/grants-admin';
+import { getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { getMeterSettingsStrict } from '@/lib/meter';
 import { envelopeIn } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
-import { getCodeJobLimits } from '@/lib/workbench/state';
-import type { LimitsOverview, RanOut } from '@/lib/limits-overview-view';
+import { getCodeJobLimitsStrict } from '@/lib/workbench/state';
+import type { LimitsOverview, MostUsed, RanOut } from '@/lib/limits-overview-view';
 
 /** What the short Limits page shows: what each person gets, what everyone shares, and how last month compares with it. Reads only. */
 
 type Spent = { total: bigint };
 
-/** The middle value of what people used, as a share of the limit; null when nobody used any. */
-function middleShare(totals: number[], limit: number): number | null {
-  if (totals.length === 0 || limit <= 0) return null;
-  const sorted = [...totals].sort((a, b) => a - b);
-  return sorted[Math.floor((sorted.length - 1) / 2)] / limit;
+/** How much more than half of the people used, of the limit; null when no one line holds for most of them. */
+function mostUsed(totals: number[], limit: number): MostUsed | null {
+  const most = (holds: (total: number) => boolean) => totals.filter(holds).length * 2 > totals.length;
+  if (most((total) => total < limit / 3)) return 'under_a_third';
+  if (most((total) => total < limit / 2)) return 'under_half';
+  if (most((total) => total >= limit)) return 'all';
+  if (most((total) => total > limit / 2)) return 'over_half';
+  return null;
 }
 
 /**
@@ -24,11 +28,13 @@ function middleShare(totals: number[], limit: number): number | null {
 function comparedWithNow(rows: Spent[], limit: number | null): RanOut | undefined {
   if (limit === null || limit <= 0 || rows.length === 0) return undefined;
   const totals = rows.map((row) => Number(row.total));
-  return { count: totals.filter((total) => total >= limit).length, of: totals.length, period: 'last month', middleShare: middleShare(totals, limit) };
+  return { count: totals.filter((total) => total >= limit).length, of: totals.length, period: 'last month', most: mostUsed(totals, limit) };
 }
 
 export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsOverview> {
-  const [grants, settings, code] = await Promise.all([grantsOverview(now), getMeterSettingsStrict(prisma), getCodeJobLimits()]);
+  // Every saved value is read strictly: a read that fails fails the page, so it never says "Not set" or a recommended number for a saved one
+  const [limits, settings, code] = await Promise.all([getServerLimitsOrThrow(), getMeterSettingsStrict(prisma), getCodeJobLimitsStrict()]);
+  const grants = await grantsOverview(now, { limits, settings });
   const month = monthOf(now);
   const last = monthOf(new Date(month.start.getTime() - 1));
 
@@ -74,7 +80,7 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
     ],
     stats: {
       // Only those turned away are known for replies; nothing is said when the records hold none
-      aiReplies: repliesOut > 0 ? { count: repliesOut, of: null, period: 'this month', middleShare: null } : undefined,
+      aiReplies: repliesOut > 0 ? { count: repliesOut, of: null, period: 'this month', most: null } : undefined,
       computers: comparedWithNow(computersLast, settings.memberAllowanceMicros),
       appUses: comparedWithNow(appsLast, settings.appUseMemberCeilingMicros),
     },

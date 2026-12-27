@@ -139,8 +139,12 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
   });
   // Used up: they can ask for more, and are told whether an ask of theirs already waits
   if (chat.words === 'out' && !chat.unavailable) {
-    const open = await openRequestFor(personId, 'replies').catch(() => null);
-    Object.assign(chat, { canAskForMore: true, asked: open !== null });
+    // An ask that could not be looked up is left out, never reported as not made. Asking twice keeps one
+    const open = await openRequestFor(personId, 'replies').catch((error) => {
+      console.error('[Usage] Could not read the open ask:', error instanceof Error ? error.message : 'unknown');
+      return undefined;
+    });
+    Object.assign(chat, { canAskForMore: true, ...(open !== undefined && { asked: open !== null }) });
   }
   const money = await creditUsage(personId, now);
   let computer: ComputerBar | null = null;
