@@ -188,7 +188,8 @@ run('what a bot remembers about a person (real database)', () => {
         { userUuid: people.sara.uuid, revision: 5000, committed: true },
         { userUuid: people.sara.uuid, revision: 5000, committed: true },
       ]);
-      expect((await rows(melodyId, people.sara.uuid))?.emotions).toEqual({ mood: 3 });
+      // The mood at the top does not say whether they are a guest: the row still names their account
+      expect(await rows(melodyId, people.sara.uuid)).toEqual(expect.objectContaining({ emotions: { mood: 3 }, isGuest: false, userId: people.sara.id }));
       expect(await lines()).toEqual(['said once']);
     });
 

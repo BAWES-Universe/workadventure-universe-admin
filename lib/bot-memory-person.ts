@@ -262,16 +262,18 @@ export async function saveMemoryRow<T>(
     const stands = await against(tx, botId, userUuid, clean, emotions);
     if (stands === 'same') {
       // Nothing remembered to write, but whose the row is follows the address as it does on a write, and so does what the save says
-      // about them: their name, whether they are a guest, and a later time for how they feel. The row keeps its time of change
+      // about them: their name, whether they are a guest (never of a row that names an account: a save that does not say reads as
+      // a guest's), and a later time for how they feel. The row keeps its time of change
       const account = await accountForSave(tx, botId, userUuid, sent ?? null);
       const where = { botId_userUuid: { botId, userUuid } };
       const row = await tx.botsMemory.findUnique({ where, select: { userId: true, userName: true, isGuest: true, lastEmotionUpdate: true, updatedAt: true } });
       if (row) {
         const felt = about?.lastEmotionUpdate;
+        const named = account === undefined ? row.userId : account;
         const change = {
           ...(account !== undefined && row.userId !== account ? { userId: account } : {}),
           ...(about?.userName && row.userName !== about.userName ? { userName: about.userName } : {}),
-          ...(about && row.isGuest !== about.isGuest ? { isGuest: about.isGuest } : {}),
+          ...(about && row.isGuest !== about.isGuest && !(about.isGuest && named) ? { isGuest: about.isGuest } : {}),
           ...(felt && (!row.lastEmotionUpdate || felt > row.lastEmotionUpdate) ? { lastEmotionUpdate: felt } : {}),
         };
         if (Object.keys(change).length > 0) await tx.botsMemory.update({ where, data: { ...change, updatedAt: row.updatedAt } });
