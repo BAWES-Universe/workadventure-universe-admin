@@ -630,6 +630,23 @@ run('a Brick’s files (real database)', () => {
     const listedOurs = await linkedNearby(people.omar.id, 'ours', `HTTPS://CDN.test:443/${id}`);
     expect(await listed()).toEqual([]);
     await prisma.nearbySharedItem.delete({ where: { id: listedOurs.id } });
+    // Other ways of writing it that still open the file
+    for (const link of [`http://cdn.test/${id}`, `https://cdn.test.//${id}`, `http://play.test:80//uploader/upload-file/${id}`]) {
+      const row = await linkedNearby(people.omar.id, 'written', link);
+      expect(await listed()).toEqual([]);
+      await prisma.nearbySharedItem.delete({ where: { id: row.id } });
+    }
+    // An address that is set but does not read as one: nobody can tell whose a link on it is
+    const gens = process.env.S3_CDN_BOT_GENS_PUBLIC_URL;
+    try {
+      for (const broken of ['gens.test', 'gens.test:443/files']) {
+        process.env.S3_CDN_BOT_GENS_PUBLIC_URL = broken;
+        expect(await listed()).toEqual([]);
+      }
+    } finally {
+      if (gens === undefined) delete process.env.S3_CDN_BOT_GENS_PUBLIC_URL;
+      else process.env.S3_CDN_BOT_GENS_PUBLIC_URL = gens;
+    }
     // Without the uploader's own address nobody can tell whose a link is: every one holds
     const uploader = process.env.UPLOADER_URL;
     delete process.env.UPLOADER_URL;
@@ -657,6 +674,10 @@ run('a Brick’s files (real database)', () => {
     await file(otherBrickId, people.omar.id, asLink(`https://cdn.test/${linked.fileId}`));
     await file(otherBrickId, people.omar.id, asLink(`https://elsewhere.test/${free.fileId}`));
     await linkedNearby(people.omar.id, 'elsewhere', `https://elsewhere.test/${free.fileId}`);
+    // The uploader's own host, written in a way that a search for it in the link does not see
+    const written = await file(brickId, people.sara.id);
+    await deleteFileRows({ id: written.id });
+    await linkedNearby(people.omar.id, 'written', `https://c%64n.test/${written.fileId}`);
     const doc = readFileSync(path.join(__dirname, '../../docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
     const block = doc.slice(doc.indexOf('<!-- hand-removals-back:start -->'), doc.indexOf('<!-- hand-removals-back:end -->'));
     const statements = block.slice(block.indexOf('```sql') + 6, block.lastIndexOf('```')).split(';').map((part) => part.trim()).filter((part) => part && part !== 'BEGIN' && part !== 'COMMIT');
@@ -667,7 +688,8 @@ run('a Brick’s files (real database)', () => {
     // With the hosts not written in, every link holds: the file another site's link also names waits
     await runStep();
     expect(await prisma.botFileRemovalEarlier.count({ where: { botId: brickId } })).toBe(0);
-    await runStep("'play.test', 'CDN.test'");
+    // Whole addresses do as well as hosts
+    await runStep("'play.test', ' https://CDN.test:443/refs/'");
     expect((await prisma.botFileRemovalEarlier.findMany({ where: { botId: brickId } })).map((row) => row.fileId)).toEqual([free.fileId]);
     // Moved is as good as handed out: nothing may come to name it
     expect((await prisma.botFileRemoval.findFirstOrThrow({ where: { fileId: free.fileId! } })).handedAt).not.toBeNull();

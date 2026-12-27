@@ -294,16 +294,30 @@ export function linkedFileId(url: string | null): string | null {
   return UPLOADER_FILE_ID.test(last) ? last : null;
 }
 
-/**
- * Whether a kept link is surely somebody else's, so that it holds no file of ours whatever it ends in. Without the
- * uploader's own address, or for what does not read as an address, nobody can tell: it holds.
- */
-function isElsewhere(url: string): boolean {
-  const ours = uploaderAddresses();
-  if (!process.env.UPLOADER_URL?.trim() || ours.length === 0) return false;
+/** A host as it is compared: "cdn.test." is cdn.test too. */
+const hostOf = (address: string) => new URL(address).hostname.replace(/\.$/, '');
+
+/** The hosts the uploader's links are on, or null when that is not known: its own address is not set, or one that is set does not read as an address. */
+function uploaderHosts(): Set<string> | null {
+  const set = [process.env.UPLOADER_URL, process.env.S3_CDN_USER_REFS_PUBLIC_URL, process.env.S3_CDN_BOT_GENS_PUBLIC_URL].flatMap((value) => value?.trim() || []);
+  if (!process.env.UPLOADER_URL?.trim()) return null;
   try {
-    const { href } = new URL(url);
-    return !ours.some((address) => href.startsWith(address));
+    const hosts = set.map(hostOf);
+    return hosts.includes('') ? null : new Set(hosts);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a kept link is surely somebody else's, so that it holds no file of ours whatever it ends in. By its host alone: a
+ * link to the uploader may be written with http, another port or a doubled slash and still open the file. Where the hosts are
+ * not known, or for what does not read as an address, nobody can tell: it holds.
+ */
+function isElsewhere(url: string, ours: Set<string> | null): boolean {
+  if (!ours) return false;
+  try {
+    return !ours.has(hostOf(url));
   } catch {
     return false;
   }
@@ -320,7 +334,8 @@ async function linksElsewhere(tx: Prisma.TransactionClient, wanted: Prisma.Sql):
       UNION ALL SELECT "link" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
     ) AS "kept"
     WHERE regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') IN (${wanted})`;
-  return kept.map((row) => row.link).filter(isElsewhere);
+  const ours = uploaderHosts();
+  return kept.map((row) => row.link).filter((link) => isElsewhere(link, ours));
 }
 
 /** The id each file row's kept link ends in, leaving out the links that are `elsewhere`. */
