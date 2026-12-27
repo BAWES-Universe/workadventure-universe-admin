@@ -866,12 +866,15 @@ export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
   // Tried now: the sweep goes oldest attempt first, so runs that cannot be settled never keep the rest from being tried
   await prisma.instantRun.updateMany({ where: { id: runId }, data: { checkedAt: ctx.now } });
   const late = awaitsLateEvidence(seen, ctx.now);
+  const askedAt = Date.now();
   const looked = instant && (late || needsLookup(seen, ctx.now, limits)) ? await lookUp(seen, instant, ctx.now) : null;
   await withRun(runId, async (run, tx) => {
     const now = ctx.now;
     const waitedPast = (from: Date | null, minutes: number) => !from || now.getTime() - from.getTime() >= minutes * MINUTE;
 
-    if (isOld(run, now)) {
+    // The age is looked at with the time asking took added: Composio's log can be slow, and a run that turned a day old meanwhile must be
+    // let go before its charge is booked (a charge over the top price would otherwise pause Instant for a run nobody is charged for)
+    if (isOld(run, new Date(now.getTime() + (Date.now() - askedAt)))) {
       await closeOld(run, looked?.line ?? null, limits, tx, now);
       return;
     }
