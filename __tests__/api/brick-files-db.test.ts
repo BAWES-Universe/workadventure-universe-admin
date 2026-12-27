@@ -22,7 +22,7 @@ import { GET as listFiles } from '@/app/api/bricks/[id]/files/route';
 import { DELETE as deleteFile } from '@/app/api/bricks/[id]/files/[fileId]/route';
 import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/route';
 import { POST as forget } from '@/app/api/bots/[id]/forget/route';
-import { confirmFileRemovals, deleteFileRows, deleteSentFile, dropRefusedCopy, goingCopies, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
+import { confirmFileRemovals, deleteFileRows, deleteSentFile, dropRefusedCopy, goingCopies, idsALinkHolds, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
 import { addFile, passBotGate, pruneGoneFiles } from '@/lib/bot-files';
 
@@ -341,6 +341,12 @@ run('a Brick’s files (real database)', () => {
       for (const url of [`https://cdn.test./${fileId}`, `http://cdn.test//${fileId}?x=1`]) expect(await add(fileId, { url })).toBe('gone');
       // Somebody else's file of the same name is theirs
       expect(await add(fileId, { url: `https://elsewhere.test/${fileId}` })).toBe('added');
+    });
+
+    it('can ask about a link of a shared list however long its end is, also one with an emoji in it', async () => {
+      const link = `https://cdn.test/${'a'.repeat(299)}\u{1F600}b`;
+      const going = await prisma.$transaction((tx) => goingCopies(tx, idsALinkHolds(link, true)));
+      expect(going.size).toBe(0);
     });
 
     it('refuses a copy the older list asked for, also after the bot server confirmed it', async () => {
@@ -730,15 +736,16 @@ run('a Brick’s files (real database)', () => {
     });
     await prisma.botFileRemoval.create({ data: { botId: brickId, bucket: 'refs', fileId, waitsForLists: true } });
     const returned: number[] = [];
-    const real = prisma.$transaction.bind(prisma) as unknown as (work: (tx: any) => Promise<unknown>, options?: unknown) => Promise<unknown>;
-    const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce(((work: (tx: any) => Promise<unknown>, options?: unknown) =>
+    type Asked = { $queryRaw: (...args: unknown[]) => Promise<unknown[]> };
+    const real = prisma.$transaction.bind(prisma) as unknown as (work: (tx: Asked) => Promise<unknown>, options?: unknown) => Promise<unknown>;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce(((work: (tx: Asked) => Promise<unknown>, options?: unknown) =>
       real(
         (tx) =>
           work(
             new Proxy(tx, {
               get: (of, key) =>
                 key !== '$queryRaw'
-                  ? of[key]
+                  ? Reflect.get(of, key)
                   : async (...args: unknown[]) => {
                       const rows = await of.$queryRaw(...args);
                       returned.push(rows.length);

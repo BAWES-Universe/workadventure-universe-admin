@@ -329,9 +329,9 @@ function isElsewhere(url: string, ours: Set<string> | null): boolean {
  */
 export function idsALinkHolds(url: string | null, listed = false): string[] {
   if (!url) return [];
-  // As ROW_LINK_ID and LISTED_LINK_ID read it
+  // As ROW_LINK_ID and LISTED_LINK_ID read it, but not cut: no id is that long, and a cut inside an emoji is no text to Postgres
   const kept = url.split('#')[0].split('?')[0];
-  const last = (listed ? kept.replace(/\\/g, '/') : kept).replace(/^[\s\S]*\//, '').slice(0, 300);
+  const last = (listed ? kept.replace(/\\/g, '/') : kept).replace(/^[\s\S]*\//, '');
   return [linkedFileId(url), isElsewhere(url, uploaderHosts()) ? null : last].flatMap((id) => (id ? [id] : []));
 }
 
