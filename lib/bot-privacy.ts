@@ -1,5 +1,8 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { FORGET_NOTE_KEPT_MS, lockPeople, onDatabaseClock, type ForgetsHeard } from '@/lib/bot-memory-person';
+import { purgedUnderLock } from '@/lib/brick-purge-lock';
+import { isEmailId, nameForBotServer, storedPlayerId, type BotServerAsker } from './player-id';
 
 /**
  * Bot chat telemetry (#435, stored as hide-conversations). A universe can switch its bots' chat telemetry off: Orbit
@@ -123,6 +126,7 @@ export async function deleteWithHiddenBotData<T>(
     prisma.botsConversation.deleteMany({ where: botIdIn }),
     prisma.botsMemory.deleteMany({ where: botIdIn }),
     prisma.botMemoryForget.deleteMany({ where: botIdIn }),
+    prisma.botMemoryForgetDone.deleteMany({ where: botIdIn }),
     prisma.botMemoryItemForget.deleteMany({ where: botIdIn }),
   ];
   const results = await prisma.$transaction([...locks, ...forgets, remove()]);
@@ -138,7 +142,7 @@ export async function memoryTally(botId: string): Promise<{ people: number; last
 export interface Forgetting {
   everyone: boolean;
   userUuids: Set<string>;
-  rows: { id: string; userUuid: string | null }[];
+  rows: { id: string; userUuid: string | null; number?: number | null }[];
 }
 
 /**
@@ -149,10 +153,36 @@ export interface Forgetting {
  */
 export const FORGET_GRACE_MS = 60_000;
 
+/** The notes of reported Forgets that have had their time go: run by a timer (lib/forget-notes-sweep.ts), never inside a report. */
+export async function sweepForgetNotes(asOf: number = performance.now()): Promise<number> {
+  await moveLateEmailChats();
+  const { count } = await prisma.botMemoryForgetDone.deleteMany({ where: { doneAt: { lt: await onDatabaseClock(prisma, asOf - FORGET_NOTE_KEPT_MS) } } });
+  return count;
+}
+
+/**
+ * A chat an Orbit from before the saved ids wrote under an email while this one was coming up moves to the saved id
+ * (#505), closed where it started if still open. A later save by that person does the same; this is for one who never returns.
+ * It moves what the move itself did: an id with a space the database does not count is no email to the routes, so it stays,
+ * and a chat that names no account gets the one with that address.
+ */
+async function moveLateEmailChats(): Promise<void> {
+  await prisma.$executeRaw`UPDATE "bots_conversations_recent" c
+    SET "user_uuid" = 'unverified-' || left(encode(sha256(convert_to(c."user_uuid", 'UTF8')), 'hex'), 32),
+        "user_id" = COALESCE(c."user_id", (SELECT u."id" FROM "users" u WHERE u."email" = c."user_uuid" OR u."uuid" = c."user_uuid" ORDER BY (u."email" = c."user_uuid") DESC NULLS LAST LIMIT 1)),
+        "ended_at" = CASE WHEN c."ended_at" = c."started_at" THEN c."started_at" + interval '1 millisecond' ELSE c."ended_at" END
+    WHERE c."user_uuid" ~ '^[^@[:space:]]+@[^@[:space:]]+$'
+      AND c."user_uuid" !~ U&'[\\00A0\\1680\\2000-\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF]'`;
+}
+
 /** A row stamped by an older Orbit whose minute is over. Rows without a stamp are never old. */
 function isStaleLegacyForget(row: { reportedAt: Date | null }, now: number): boolean {
   return !!row.reportedAt && now - row.reportedAt.getTime() > FORGET_GRACE_MS;
 }
+
+/** Who these rows name: as written, and by saved id, since the release before #505 may write one under an email. */
+const namedBy = (rows: { userUuid: string | null }[]): Set<string> =>
+  new Set(rows.flatMap(({ userUuid }) => (userUuid === null ? [] : [userUuid, storedPlayerId(userUuid)])));
 
 /**
  * The people this bot has been asked to forget (#435). The bot server asks every 30 seconds (the privacy answer) and
@@ -175,19 +205,49 @@ export async function takeForgets(botId: string): Promise<Forgetting> {
   const live = rows.filter((row) => !stale.includes(row));
   return {
     everyone: live.some((row) => row.userUuid === null),
-    userUuids: new Set(live.flatMap((row) => (row.userUuid === null ? [] : [row.userUuid]))),
+    userUuids: namedBy(live),
     rows: live.map((row) => ({ id: row.id, userUuid: row.userUuid })),
   };
 }
 
 /**
  * The bot server reports the Forgets it dropped from memory, by row id. Only then is a row removed. Ids of other bots
- * or rows that are already gone are ignored, so a repeated report is harmless. Returns how many rows it removed.
+ * or rows that are already gone are ignored, so a repeated report is harmless. Returns how many of those rows it removed.
+ * One Forget may be kept under an email and under the saved id made from it (#505). A bot server that reports the email one
+ * has done both, so the saved id's goes too, unless that one was asked for later.
+ * The database notes each row that goes (botMemoryForgetDone, its trigger's migration), so a save that was checked while it
+ * still waited is not written afterwards, whichever Orbit took the report.
  */
 export async function acknowledgeForgets(botId: string, ids: string[]): Promise<number> {
   if (ids.length === 0) return 0;
-  const { count } = await prisma.botMemoryForget.deleteMany({ where: { botId, id: { in: ids } } });
-  return count;
+  // Together: were the email one gone and its twin left, the same report sent again could no longer tell that they were one
+  return prisma.$transaction(
+    async (tx) => {
+      // A Brick that is being purged is waited for, so this and the purge never cross
+      await purgedUnderLock(tx, botId);
+      let removed = 0;
+      const reported = new Set(ids);
+      // In parts: one report can carry every Forget a bot was sent, more than one statement takes
+      for (let from = 0; from < ids.length; from += 500) {
+        const part = ids.slice(from, from + 500);
+        const told = (await tx.botMemoryForget.findMany({ where: { botId, id: { in: part } }, select: { userUuid: true, number: true } })) ?? [];
+        const { count } = await tx.botMemoryForget.deleteMany({ where: { botId, id: { in: part } } });
+        removed += count;
+        // By their numbers, the order they were put down in: a time is read before the insert, so it can say otherwise
+        const twins = told.flatMap(({ userUuid, number }) => (userUuid && isEmailId(userUuid) && number != null ? [{ userUuid: storedPlayerId(userUuid), number: { lte: number } }] : []));
+        if (twins.length === 0) continue;
+        // A twin that was reported too, and would have gone with a later part, is counted here: by what this delete took, as
+        // another report at the same moment may take the same one
+        const found = (await tx.botMemoryForget.findMany({ where: { botId, OR: twins }, select: { id: true } })) ?? [];
+        const doubles = found.map(({ id }) => id).filter((id) => reported.has(id));
+        if (doubles.length > 0) removed += (await tx.botMemoryForget.deleteMany({ where: { botId, id: { in: doubles } } })).count;
+        await tx.botMemoryForget.deleteMany({ where: { botId, OR: twins } });
+      }
+      return removed;
+    },
+    // It may have to wait for a purge that is running, which has up to a minute
+    { timeout: 70_000, maxWait: 10_000 },
+  );
 }
 
 /**
@@ -197,15 +257,56 @@ export async function acknowledgeForgets(botId: string, ids: string[]): Promise<
  */
 export async function dropForgottenFrom(botId: string, written: string[]): Promise<number> {
   if (written.length === 0) return 0;
+  if ((await forgottenAmong(prisma, botId, written)).length === 0) return 0;
+  // Looked at again under the lock a save takes: a Forget reported since, with a fresh save after it, leaves that row alone
+  return prisma.$transaction(
+    async (tx) => {
+      await lockPeople(tx, botId, written);
+      const drop = await forgottenAmong(tx, botId, written);
+      if (drop.length > 0) await tx.botsMemory.deleteMany({ where: { botId, userUuid: { in: drop } } });
+      return drop.length;
+    },
+    { timeout: 70_000, maxWait: 10_000 },
+  );
+}
+
+/** Which of these a Forget waits for right now. */
+async function forgottenAmong(db: Pick<Prisma.TransactionClient, 'botMemoryForget'>, botId: string, userUuids: string[]): Promise<string[]> {
   const now = Date.now();
-  const rows = await prisma.botMemoryForget.findMany({ where: { botId }, select: { userUuid: true, reportedAt: true } });
+  const rows = await db.botMemoryForget.findMany({ where: { botId }, select: { userUuid: true, reportedAt: true } });
   const live = rows.filter((row) => !isStaleLegacyForget(row, now));
   const everyone = live.some((row) => row.userUuid === null);
-  const forgotten = new Set(live.flatMap((row) => (row.userUuid === null ? [] : [row.userUuid])));
-  const drop = written.filter((userUuid) => everyone || forgotten.has(userUuid));
-  if (drop.length === 0) return 0;
-  await prisma.botsMemory.deleteMany({ where: { botId, userUuid: { in: drop } } });
-  return drop.length;
+  const forgotten = namedBy(live);
+  return userUuids.filter((userUuid) => everyone || forgotten.has(userUuid));
+}
+
+/**
+ * For a bot server that numbers Forgets (`from`: what it sent): the waiting ones, and the reported ones it has not heard, so
+ * that one another bot server reported still reaches it. `heard` is the highest number it has once it applied them, read in
+ * the same look as the rows (numbers of one Brick show in order, see lockForgetNumbers).
+ */
+export async function forgetsNotHeard(botId: string, asker: BotServerAsker, from: ForgetsHeard): Promise<{ forget?: ReturnType<typeof forgetNotice>; heard: number }> {
+  // Drops what is stale among the old kind, as every other look does
+  await takeForgets(botId);
+  const later = 'number' in from ? { number: { gt: from.number } } : { doneAt: { gte: await onDatabaseClock(prisma, from.since) } };
+  const select = { id: true, userUuid: true, number: true };
+  const [waiting, reported, top] = await prisma.$transaction(
+    [
+      prisma.botMemoryForget.findMany({ where: { botId }, select }),
+      prisma.botMemoryForgetDone.findMany({ where: { botId, ...later }, select }),
+      prisma.botMemoryForgetDone.aggregate({ where: { botId }, _max: { number: true } }),
+    ],
+    { isolationLevel: 'RepeatableRead' },
+  );
+  const rows = [...waiting, ...reported];
+  const had = 'number' in from ? from.number : 0;
+  let heard = Math.max(had, top._max.number ?? 0, ...waiting.map((row) => row.number ?? 0));
+  // Never past a notice this bot server cannot be told (forgetNotice leaves it out): a later request that can name the person gets it
+  for (const { userUuid, number } of rows) {
+    if (userUuid !== null && number != null && nameForBotServer(userUuid, asker) === undefined) heard = Math.max(had, Math.min(heard, number - 1));
+  }
+  const forget = forgetNotice({ everyone: rows.some((row) => row.userUuid === null), userUuids: namedBy(rows), rows }, asker);
+  return { ...(forget ? { forget } : {}), heard };
 }
 
 /**
@@ -213,7 +314,18 @@ export async function dropForgottenFrom(botId: string, written: string[]): Promi
  * repeated until the bot server reports it dropped (see acknowledgeForgets), so the bot server applies a row once by
  * its id, and a second Forget of the same person is a new row it still applies (`userUuid` null is everyone).
  */
-export function forgetNotice(forgetting: Forgetting): { everyone: boolean; userUuids: string[]; rows: Forgetting['rows'] } | undefined {
-  if (!forgetting.everyone && forgetting.userUuids.size === 0) return undefined;
-  return { everyone: forgetting.everyone, userUuids: [...forgetting.userUuids], rows: forgetting.rows };
+export function forgetNotice(
+  forgetting: Forgetting,
+  asker: BotServerAsker,
+): { everyone: boolean; userUuids: string[]; rows: Forgetting['rows'] } | undefined {
+  // A person who cannot be named to this bot server yet keeps their Forget, and their saves stay refused until then
+  const nameFor = (userUuid: string) => nameForBotServer(userUuid, asker);
+  const userUuids = [...new Set([...forgetting.userUuids].flatMap((userUuid) => nameFor(userUuid) ?? []))];
+  const rows = forgetting.rows.flatMap((row) => {
+    if (row.userUuid === null) return [row];
+    const userUuid = nameFor(row.userUuid);
+    return userUuid === undefined ? [] : [{ ...row, userUuid }];
+  });
+  if (!forgetting.everyone && userUuids.length === 0) return undefined;
+  return { everyone: forgetting.everyone, userUuids, rows };
 }

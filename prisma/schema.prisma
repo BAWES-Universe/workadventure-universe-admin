@@ -3239,9 +3239,26 @@ model BotMemoryForget {
   userUuid   String?   @map("user_uuid") @db.VarChar(255)
   createdAt  DateTime  @default(now()) @map("created_at")
   reportedAt DateTime? @map("reported_at")
+  // Given by the database when the row is inserted (its migration's trigger), in order within a Brick
+  number     Int?
 
   @@index([botId])
   @@map("bot_memory_forgets")
+}
+
+// A whole Forget a bot server has reported, kept a while: a save made from what was held before it is not written (see
+// saveMemoryRow and forgetsNotHeard). No name or address: the saved id, or null for everyone, when it was reported, and
+// the Forget's own id and number
+model BotMemoryForgetDone {
+  id       String   @id @default(uuid())
+  botId    String   @map("bot_id") @db.VarChar(255)
+  userUuid String?  @map("user_uuid") @db.VarChar(255)
+  doneAt   DateTime @map("done_at")
+  number   Int
+
+  @@index([botId, doneAt])
+  @@index([botId, number])
+  @@map("bot_memory_forgets_done")
 }
 
 // One thing a person asked a bot to forget (game #2003), as the key of what it said (a hash: the words themselves are
