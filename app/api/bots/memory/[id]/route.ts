@@ -546,7 +546,7 @@ export async function POST(
         status: 'saved',
         saveType,
         // Also empty: a bot server counts a numbered save as taken only when its row here says so
-        ...(rows.length > 0 || sent.some((memory) => typeof memory.memories?.revision === 'number') ? { rows } : {}),
+        ...(rows.length > 0 || [...sent.map((memory) => memory.memories), urgent?.memories || urgent?.memory || urgent?.memoryData].some((data) => typeof data?.revision === 'number') ? { rows } : {}),
         ...(forget ? { forget } : {}),
         ...(numbered ? { forgetsHeard: numbered.heard } : {}),
         ...(forgetItems.length > 0 ? { forgetItems } : {}),

@@ -193,6 +193,14 @@ run('what a bot remembers about a person (real database)', () => {
       expect(await lines()).toEqual(['said once']);
     });
 
+    it('lists no row, rather than saying nothing, when a Forget keeps a numbered save at the top from being written', async () => {
+      await prisma.botMemoryForget.create({ data: { botId: melodyId, userUuid: people.sara.uuid } });
+      for (const key of ['memories', 'memory', 'memoryData']) {
+        const answer = await save(asCurrentBotServer(`/api/bots/memory/${melodyId}`, { saveType: 'immediate', userUuid: people.sara.uuid, emotions: { mood: 1 }, [key]: { revision: 7 } }), params(melodyId));
+        expect((await answer.json()).rows).toEqual([]);
+      }
+    });
+
     it('keeps the higher number of two saves that arrive at once', async () => {
       for (let round = 0; round < 5; round++) {
         const low = 3000 + round * 10;
