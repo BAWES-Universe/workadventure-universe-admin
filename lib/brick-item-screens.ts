@@ -78,10 +78,11 @@ export function readDidCursor(value: string): { at: Date; id: string } | null {
  * Everything one Brick did for its owner by itself, newest first, failed runs and quiet checks included: nothing it did on its own is
  * hidden. `before` (the cursor from the last page) asks for the next page; `next` is the cursor for it, or null at the end.
  */
-export async function didByBrick(ownerId: string, brickId: string, before?: { at: Date; id: string }): Promise<{ runs: DidRun[]; next: string | null }> {
+export async function didByBrick(ownerId: string, brickId: string, before?: { at: Date; id: string }, itemId?: string): Promise<{ runs: DidRun[]; next: string | null }> {
   const rows = await prisma.brickItemRun.findMany({
     where: {
       item: { ownerId, botId: brickId },
+      ...(itemId ? { itemId } : {}),
       // A run that was asked for and has not been handed to the bot server yet has not started: it is not something Brick did
       state: { not: 'queued' },
       ...(before ? { OR: [{ claimedAt: { lt: before.at } }, { claimedAt: before.at, id: { lt: before.id } }] } : {}),

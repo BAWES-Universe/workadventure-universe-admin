@@ -20,6 +20,7 @@ CREATE TABLE "brick_wakes" (
     "arrived_at" TIMESTAMP(3),
     "away_since" TIMESTAMP(3),
     "away_until" TIMESTAMP(3),
+    "away_sign_in" BOOLEAN NOT NULL DEFAULT false,
     "resting_until" TIMESTAMP(3),
     "unheard" BOOLEAN NOT NULL DEFAULT false,
     "catch_up" BOOLEAN NOT NULL DEFAULT false,

@@ -36,8 +36,8 @@ export interface RunWake {
   more?: boolean;
   /** A catch-up look (nothing is known to have arrived): owed since when, so one that fails is owed again. */
   catchUpAt?: string;
-  /** The App could not tell us between these two times, and this run is the look after. */
-  away: { from: string; to: string } | null;
+  /** The App could not tell us between these two times, and this run is the look after. `signedOut`: its owner had to sign in again. */
+  away: { from: string; to: string; signedOut?: true } | null;
   /** This is the last wake of the day's most: when it can be woken again, and the most. */
   restsUntil: string | null;
   maxPerDay: number | null;
@@ -100,8 +100,8 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
     rest.windowStep = step;
     rest.windowUntil = new Date(now.getTime() + GROUP_MINUTES[step] * 60 * 1000);
   }
-  const away = wake.awaySince && wake.awayUntil ? { from: wake.awaySince.toISOString(), to: wake.awayUntil.toISOString() } : null;
-  await tx.brickWake.update({ where: { itemId }, data: { ...rest, arrivedAt: null, catchUp: false, leftOut: null, ...(away ? { awaySince: null, awayUntil: null } : {}) } });
+  const away: RunWake['away'] = wake.awaySince && wake.awayUntil ? { from: wake.awaySince.toISOString(), to: wake.awayUntil.toISOString(), ...(wake.awaySignIn ? { signedOut: true as const } : {}) } : null;
+  await tx.brickWake.update({ where: { itemId }, data: { ...rest, arrivedAt: null, catchUp: false, leftOut: null, ...(away ? { awaySince: null, awayUntil: null, awaySignIn: false } : {}) } });
   const owedSince = wake.arrivedAt?.toISOString() ?? null;
   return {
     hold: false,
@@ -140,7 +140,7 @@ export async function owedAgain(tx: Prisma.TransactionClient, itemId: string, ru
       catchUp: arrived === null,
       // A first look that did not happen is tried again as a first one: nothing "more" came in since a look nobody saw
       ...(run.more ? {} : { windowUntil: null }),
-      ...(run.away && !wake.awaySince ? { awaySince: new Date(run.away.from), awayUntil: new Date(run.away.to) } : {}),
+      ...(run.away && !wake.awaySince ? { awaySince: new Date(run.away.from), awayUntil: new Date(run.away.to), awaySignIn: run.away.signedOut === true } : {}),
       ...(run.leftOut ? { leftOut: run.leftOut } : {}),
     },
   });
