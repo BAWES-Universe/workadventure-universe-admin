@@ -20,6 +20,7 @@ import { saveMeterSettings } from '@/lib/meter';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { memberUsage } from '@/lib/meter-usage';
 import { requestExtraUsage } from '@/lib/meter-ask';
+import { checkReplyAllowance } from '@/lib/reply-limits';
 
 // The person's own number per window, so one test can make it 0, as a super admin's exception does
 jest.mock('@/lib/credit-replies', () => {
@@ -194,6 +195,22 @@ run('the People page', () => {
       // With a window that has ended
       await prisma.replyWindow.create({ data: { key: `ua:person:${lina}`, startedAt: new Date(Date.now() - 30 * 3_600_000) } });
       expect(await chat()).toMatchObject({ words: 'plenty', replies: { available: 5, total: 5, running: false } });
+      // The first reply is allowed, and once all five are used there is something to ask for
+      const brick = await prisma.bot.create({ data: { ownerId: lina, name: 'Nora', createdById: lina, behaviorConfig: {} } });
+      await prisma.botsAiProvider.create({ data: { providerId: `p-${brick.id}`.slice(0, 50), name: `Server ${brick.id}`, type: 'openai', enabled: true } });
+      const asked = { userId: lina, isGuest: false, source: 'universe-ai' };
+      try {
+        expect(await checkReplyAllowance(brick.id, asked)).toEqual({ allowed: true });
+        await prisma.botsAiUsage.createMany({ data: Array.from({ length: 5 }, () => ({ botId: brick.id, providerId: `p-${brick.id}`.slice(0, 50), talkedUserId: lina, talkedPersonId: lina, talkedGuest: false, keyOwnerId: null })) });
+        expect(await checkReplyAllowance(brick.id, asked)).toMatchObject({ allowed: false, limit: 'universe-ai' });
+        expect(await chat()).toMatchObject({ words: 'out', canAskForMore: true, replies: { available: 0, total: 5, running: true } });
+        expect(await requestExtraUsage(lina, 'replies')).toMatchObject({ status: 'asked', created: true });
+      } finally {
+        await prisma.botsAiUsage.deleteMany({ where: { botId: brick.id } });
+        await prisma.botReplyLimitHit.deleteMany({ where: { botId: brick.id } });
+        await prisma.botsAiProvider.deleteMany({ where: { providerId: `p-${brick.id}`.slice(0, 50) } });
+        await prisma.bot.delete({ where: { id: brick.id } });
+      }
     } finally {
       await prisma.replyWindow.deleteMany({ where: { key: `ua:person:${lina}` } });
       own.mockImplementation(usual);
