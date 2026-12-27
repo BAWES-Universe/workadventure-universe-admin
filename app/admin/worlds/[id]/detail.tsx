@@ -10,7 +10,10 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { useErrorInView } from '@/app/admin/hooks/use-error-in-view';
+import { SaveError } from '@/app/admin/components/save-error';
+import { AddressRefusal } from '@/app/admin/components/address-refusal';
+import { ADDRESS_BUILT } from '@/lib/built-address';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -21,7 +24,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { AlertCircle, Loader2, Pencil, Plus, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
+import { Loader2, Pencil, Plus, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
 import { activityStats } from '@/lib/analytics-peak';
 import { EmptyCard, EntityCard, Figure, Figures, InContext, LoadError, LoadingRows, PageHeader, RolePills, SectionHeader, SettingSwitch, Settings, StatusPill, VisitLine } from '../../components/ds';
 import InviteSheet from '../../components/invite-sheet';
@@ -99,6 +102,8 @@ function WorldDetail({ view }: { view: WorldView }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const errorRef = useErrorInView(error);
+  const [addressError, setAddressError] = useState<string | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [analytics, setAnalytics] = useState<{ totalAccesses: number } | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -218,28 +223,46 @@ function WorldDetail({ view }: { view: WorldView }) {
   async function handleSave() {
     setSaving(true);
     setError(null);
+    setAddressError(null);
 
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
+
+      if (!world) return;
+      // Only what was edited is sent: a form left open must not put someone else's change back.
+      const changes: Partial<World> = {};
+      if (formData.slug !== world.slug) changes.slug = formData.slug;
+      if (formData.name !== world.name) changes.name = formData.name;
+      if ((formData.description || null) !== (world.description || null)) changes.description = formData.description || null;
+      if ((formData.thumbnailUrl || null) !== (world.thumbnailUrl || null)) changes.thumbnailUrl = formData.thumbnailUrl || null;
+      if (formData.isPublic !== world.isPublic) changes.isPublic = formData.isPublic;
+      if (formData.featured !== world.featured) changes.featured = formData.featured;
+      if (Object.keys(changes).length === 0) {
+        setIsEditing(false);
+        // An earlier save may have landed without its answer: show what is saved now.
+        await fetchWorld();
+        return;
+      }
+
       const response = await authenticatedFetch(`/api/admin/worlds/${id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          ...formData,
-          description: formData.description || null,
-          thumbnailUrl: formData.thumbnailUrl || null,
-        }),
+        body: JSON.stringify({ ...changes, loaded: { slug: world.slug, isPublic: world.isPublic } }),
       });
 
       if (!response.ok) {
         const data = await response.json();
+        if (data.code === ADDRESS_BUILT) {
+          setAddressError(data.error);
+          return;
+        }
         throw new Error(data.error || 'Failed to update world');
       }
 
-      const updated = await response.json();
-      setWorld((current) => (current ? { ...current, ...updated } : updated));
+      // The page and its form are refreshed together. Taking only the answer here would leave the form older than
+      // what the page says it loaded, if the refresh then failed.
       setIsEditing(false);
       await fetchWorld();
     } catch (err) {
@@ -381,11 +404,9 @@ function WorldDetail({ view }: { view: WorldView }) {
       )}
 
       {error && (
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Error</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
+        <div ref={errorRef}>
+          <SaveError error={error} kind="world" />
+        </div>
       )}
 
       {isEditing ? (
@@ -422,8 +443,12 @@ function WorldDetail({ view }: { view: WorldView }) {
                 id="slug"
                 required
                 value={formData.slug}
-                onChange={(e) => setFormData({ ...formData, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') })}
+                onChange={(e) => {
+                  setAddressError(null);
+                  setFormData({ ...formData, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') });
+                }}
               />
+              <AddressRefusal message={addressError} />
             </div>
 
             <div className="space-y-2">
@@ -460,6 +485,7 @@ function WorldDetail({ view }: { view: WorldView }) {
                 variant="outline"
                 onClick={() => {
                   setIsEditing(false);
+                  setAddressError(null);
                   fetchWorld();
                 }}
               >
