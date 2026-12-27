@@ -792,6 +792,19 @@ describe('a password written in plain words, in notes, is hidden after the yes',
     for (const text of ['<p>the password is hunter22</p>\n', '<the password is hunter22>\n']) expect(open('note.txt', text)).not.toContain('hunter22');
   });
 
+  it.each([
+    ['on the line after a tag that names it', '<p>Password</p>\n<p>hunter22</p>\n'],
+    ['after tags that say nothing', '<p>Password</p>\n<div>\n\nhunter22\n</div>\n'],
+    ['under a heading written as a tag', '<h2>Passwords</h2>\nshop wifi\nit is hunter22 there\n'],
+    ['written as one word inside tags', '<b>The-password-is-hunter22</b>\n'],
+  ])('hides a value %s, in a note', (_, text) => {
+    expect(open('note.md', text)).not.toContain('hunter22');
+  });
+
+  it('hides a word on its own between tags in a file named for passwords', () => {
+    expect(open('passwords.md', 'the shop wifi\n<p>hunter22</p>\n')).not.toContain('hunter22');
+  });
+
   it('reads a long line of tags that ends in words in good time', () => {
     const began = Date.now();
     expect(open('note.txt', `${'<a b=c/>'.repeat(20_000)} the password is hunter22\n`)).not.toContain('hunter22');
