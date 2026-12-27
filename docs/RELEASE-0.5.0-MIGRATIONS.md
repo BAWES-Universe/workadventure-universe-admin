@@ -466,6 +466,7 @@ the statements it sends keep working against the new columns, which are all null
 258. `20261224170000_player_blocks`
 259. `20261226160000_held_friend_request_reason`
 260. `20261226160100_held_friend_request_ignored`
+261. `20261226200000_player_block_order`
 <!-- migrations:end -->
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
