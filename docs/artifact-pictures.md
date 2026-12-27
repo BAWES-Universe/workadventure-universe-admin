@@ -80,6 +80,9 @@ RestartSec=5
 WantedBy=multi-user.target docker.service
 ```
 
+Orbit draws two pictures at once, and one for any one owner, counted in each Orbit process: with several copies of Orbit
+those add up, and the service's own `--chromium-max-concurrency` and `--chromium-max-queue-size` are the real limits.
+
 ## 2. Orbit joins that network
 
 ```sh

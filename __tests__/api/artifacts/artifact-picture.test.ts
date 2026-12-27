@@ -1,11 +1,13 @@
 import { NextRequest } from 'next/server';
 import { POST as make } from '@/app/api/artifacts/route';
+import { POST as change } from '@/app/api/artifacts/[id]/change/route';
 import { POST as pictureRoute } from '@/app/api/artifacts/[id]/versions/[number]/picture/route';
 import { PUT as share } from '@/app/api/artifacts/[id]/share/route';
 import { DELETE as remove } from '@/app/api/artifacts/[id]/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { ensurePicture, forgetPictures, pictureDocument, pictureKeyFor, takePicture } from '@/lib/artifact-picture';
+import { drawingPolicy } from '@/lib/artifact-pass';
 import { resetPruneClock } from '@/lib/artifact-service';
 import { addBot, addUser, db, fakeFiles, fakePrisma } from '../../helpers/artifacts-db';
 
@@ -150,6 +152,32 @@ describe('the picture of a page', () => {
     const id = await makePage();
     expect((await ask(id)).body.picture).toBeNull();
     expect(service).not.toHaveBeenCalled();
+  });
+
+  it('is taken of a drawing, sent alone and under the limits it opens under', async () => {
+    const id = await makePage('svg');
+    expect((await ask(id)).body.picture).toMatch(PICTURE);
+    expect(sent().getAll('files').map((file) => (file as File).name)).toEqual(['index.html']);
+    const document = await (sent().getAll('files')[0] as File).text();
+    expect(document).toContain('<svg xmlns');
+    const opened = drawingPolicy().split('; ').filter((limit) => limit !== 'sandbox' && !limit.startsWith('frame-ancestors'));
+    const pictured = document.match(/Content-Security-Policy" content="([^"]*)"/)![1].split('; ');
+    // What it opens under, and nothing that lets it do more
+    expect(pictured).toEqual([...opened, "connect-src 'none'", "form-action 'none'", "base-uri 'none'"]);
+    expect(pictured).not.toContain('file:');
+    expect(pictured.join(' ')).not.toMatch(/script-src|https:|file:/);
+  });
+
+  it('is not found for a version the page does not have, even a number another page has', async () => {
+    const [one, two] = [await makePage(), await makePage()];
+    const changed = await call(change, { botId: 'bot1', person: person('owner'), chat: NEARBY, content: '<p>two</p>' }, { id: two }, 'POST', 'bot');
+    expect(changed.status).toBe(200);
+    const asked = (id: string) => call(pictureRoute, { viewer: viewer('owner') }, { id, number: '2' });
+    const missing = await asked(one);
+    expect(missing.status).toBe(404);
+    expect(missing.body.error).toBe('version_not_found');
+    expect(service).not.toHaveBeenCalled();
+    expect((await asked(two)).body.picture).toMatch(PICTURE);
   });
 
   it('is not taken of a document', async () => {

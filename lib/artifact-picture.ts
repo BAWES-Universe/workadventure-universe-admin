@@ -7,6 +7,7 @@
  * Without it cards have no picture and nothing else changes. docs/artifact-pictures.md says how it is to be run.
  */
 import { createHash } from 'node:crypto';
+import { drawingPolicy } from '@/lib/artifact-pass';
 import type { ArtifactKind, MediaFile } from '@/lib/artifacts';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
 import { prisma } from '@/lib/db';
@@ -72,17 +73,22 @@ function reach(service: string): { address: string; headers: Record<string, stri
 
 /** The page as the picture's browser is given it: under the same limits as where it opens for a reader. */
 export function pictureDocument(content: string, kind: ArtifactKind): string {
-  const policy = [
-    "default-src 'none'",
-    ...(kind === 'svg' ? [] : ["script-src 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com"]),
-    "style-src 'unsafe-inline' https://fonts.googleapis.com",
-    'font-src https://fonts.gstatic.com data:',
-    'img-src file: data: blob:',
-    'media-src file: data: blob:',
-    "connect-src 'none'",
-    "form-action 'none'",
-    "base-uri 'none'",
-  ].join('; ');
+  // A drawing has the limits it opens under, taken from there so its card never loads what the drawing itself would not
+  // (the two left out mean nothing inside a document). A page's own pictures lie beside it here, so they are `file:`
+  const limits =
+    kind === 'svg'
+      ? drawingPolicy()
+          .split('; ')
+          .filter((limit) => limit !== 'sandbox' && !limit.startsWith('frame-ancestors'))
+      : [
+          "default-src 'none'",
+          "script-src 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com",
+          "style-src 'unsafe-inline' https://fonts.googleapis.com",
+          'font-src https://fonts.gstatic.com data:',
+          'img-src file: data: blob:',
+          'media-src file: data: blob:',
+        ];
+  const policy = [...limits, "connect-src 'none'", "form-action 'none'", "base-uri 'none'"].join('; ');
   const style = kind === 'svg' ? '<style>body{margin:0}svg{max-width:100%;height:auto}</style>' : '';
   // The policy comes first, so nothing the page holds can get ahead of it
   return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}">${style}${content}`;
