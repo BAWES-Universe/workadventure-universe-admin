@@ -76,8 +76,9 @@ export async function markModels(
     const next = { ...marks };
     for (const model of back) delete next[model];
     for (const model of refused) next[model] = now;
-    // What Bricks with no lend reply with while the check model is marked (`standInOf`)
-    if (standIn && refused.length > 0) settings.standIn = ids([standIn])[0];
+    // What Bricks with no lend reply with while the check model is marked (`standInOf`): not one another check has marked meanwhile
+    const [other] = standIn && refused.length > 0 ? ids([standIn]) : [];
+    if (other && !next[other]) settings.standIn = other;
     return next;
   }, only);
   if (written && key.ownerId) await tellOwner(key.ownerId, key, quiet ? [] : added, cleared, now, unpaid);

@@ -716,6 +716,48 @@ run('a key\'s refused replies, in a real database', () => {
     expect((await key.read()).refusedInARow).toBe(3);
   });
 
+  it('a reply that works just after a check looked at its claim is heard before the model is marked', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'b'], () => ok);
+    const maker = (await key.read()).ownerId!;
+    const brick = await createBrick({ ownerId: maker, name: 'Racer' });
+    await putOn(key.providerId, brick.id);
+    let spy: jest.SpyInstance | undefined;
+    let asked = 0;
+    (probeChat as jest.Mock).mockImplementation(async ({ model }: { model: string }) => {
+      if (model !== 'gpt-x' || (asked += 1) > 1) return ok;
+      // The next transaction is the write of the marks: the reply that works lands just before it
+      const real = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+        await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { checkClaim: null, refusedInARow: 0 } });
+        return await real(...args);
+      }) as never);
+      return { ok: false, reason: 'gone', message: 'gone' };
+    });
+    await recordReply(key.providerId, { ok: false, status: 402 }, brick.id, undefined, undefined, { sentModel: 'gpt-x' });
+    spy?.mockRestore();
+    expect(asked).toBe(2);
+    expect(await key.marks()).toEqual([]);
+    expect((await key.read()).model).toBe('gpt-x');
+  });
+
+  it('does not keep as stand-in a model another check has marked meanwhile', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'b'], () => ok);
+    const before = await key.read();
+    await markModels(before, { refused: ['b'] });
+    await markModels(before, { refused: ['gpt-x'], standIn: 'b' });
+    expect((await key.read()).settings).not.toHaveProperty('standIn');
+  });
+
+  it('marking a model for failed replies leaves the count of refusals for credit', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'b'], (model) => (model === 'b' ? ok : busy));
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { refusedInARow: 3, checkClaim: 'refusals', healthCheckedAt: new Date() } });
+    const fail = () => recordReply(key.providerId, { ok: false, status: 503 }, undefined, undefined, undefined, { sentModel: 'gpt-x' });
+    await fail();
+    await fail();
+    expect(await key.marks()).toEqual(['gpt-x']);
+    expect(await key.read()).toMatchObject({ failedReplies: 0, refusedInARow: 3 });
+  });
+
   it('gives a run of failed replies a new name once a reply has worked', async () => {
     const key = await listedKey('sara', ['gpt-x'], () => ok);
     const fail = () => recordReply(key.providerId, { ok: false, status: 503 });

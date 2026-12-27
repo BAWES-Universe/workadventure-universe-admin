@@ -129,7 +129,7 @@ describe('moveBotOffGoneModel', () => {
     expect(await moveBotOffGoneModel(key, 'b1')).toBe(true);
     // The bot's own model was asked once more before anyone left the key
     expect(chat.mock.calls.map((call) => call[0].model)).toEqual(['meta-llama/llama-4-maverick']);
-    expect(moveBotsOffKey).toHaveBeenCalledWith('key-1', { universeId: 'uni-1', actor: { id: '', name: 'OpenRouter' }, why: 'models-gone', checked: key });
+    expect(moveBotsOffKey).toHaveBeenCalledWith('key-1', { universeId: 'uni-1', actor: { id: '', name: 'OpenRouter' }, why: 'models-gone', checked: key, lend: ['meta-llama/llama-4-maverick'] });
     expect(db.bot.updateMany).not.toHaveBeenCalled();
     // The universe is the key owner's own: the universe owner's notice is theirs, so nothing more
     expect(notice).not.toHaveBeenCalled();
@@ -268,7 +268,7 @@ describe('moveBotOffGoneModel', () => {
     list.mockResolvedValue({ ok: true, models: ['meta-llama/llama-4-maverick', 'openai/gpt-5-mini'], facts: {}, listed: true });
     chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'OpenRouter doesn’t have that model.' });
     expect(await moveBotOffGoneModel(key, 'b7')).toBe(true);
-    expect(moveBotsOffKey).toHaveBeenCalledWith('key-1', { universeId: 'uni-1', actor: { id: '', name: 'OpenRouter' }, why: 'models-gone', checked: key });
+    expect(moveBotsOffKey).toHaveBeenCalledWith('key-1', { universeId: 'uni-1', actor: { id: '', name: 'OpenRouter' }, why: 'models-gone', checked: key, lend: null });
     expect(db.bot.updateMany).not.toHaveBeenCalled();
   });
 
@@ -314,7 +314,7 @@ describe('moveBotOffGoneModel', () => {
     list.mockResolvedValue({ ok: true, models: ['meta-llama/llama-4-maverick', 'openai/gpt-5-mini'], facts: {}, listed: true });
     chat.mockResolvedValue({ ok: false, reason: 'gone', message: 'OpenRouter doesn’t have that model.' });
     expect(await moveBotOffGoneModel(key, 'b9')).toBe(true);
-    expect(moveBotsOffKey).toHaveBeenCalledWith('key-1', { universeId: 'uni-1', actor: { id: '', name: 'OpenRouter' }, why: 'models-gone', checked: key });
+    expect(moveBotsOffKey).toHaveBeenCalledWith('key-1', { universeId: 'uni-1', actor: { id: '', name: 'OpenRouter' }, why: 'models-gone', checked: key, lend: ['meta-llama/llama-4-maverick'] });
   });
 
   it('leaves it to the key’s own rules when the key is refused as the bot’s model is asked again', async () => {

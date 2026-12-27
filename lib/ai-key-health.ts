@@ -499,11 +499,18 @@ const KEY_SELECT = {
  * `claimedAt` (a reply's check): see `markDown`.
  */
 export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceOnly = false, claim, held = claim, sent, until }: { afterReply?: boolean; replaceOnly?: boolean; claim?: { at: Date; run: string }; held?: { at: Date }; sent?: string; until?: number } = {}): Promise<KeyCheck> {
+  // A reply worked while a reply's check was out: what it found refused is asked once more before it is written anywhere
+  let rechecked = false;
+  const lostClaim = async (found: KeyCheck) => !rechecked && !!claim && !!found.refused?.length && !(await claimStands(key, claim));
+  const recheck = async (found: KeyCheck) => {
+    rechecked = true;
+    return await askedAgain(key, found);
+  };
   const asking = async () => {
     const found = await checkKey(key, { askChat: afterReply || replaceOnly, sent, until });
-    return claim && found.refused?.length && !(await claimStands(key, claim)) ? await askedAgain(key, found) : found;
+    return (await lostClaim(found)) ? await recheck(found) : found;
   };
-  const result = held ? await whileHeld(held, (from, to) => moveCheckTime(key.providerId, from, to), asking) : await asking();
+  let result = held ? await whileHeld(held, (from, to) => moveCheckTime(key.providerId, from, to), asking) : await asking();
   // Every write below is on the key as it was checked (its address, secret and kind): an edit that lands meanwhile is never marked Down or Working for what the OLD address said
   const asChecked = { providerId: key.providerId, ...keyConfigWhere(key) };
   // A check claimed for a reply writes only while its claim stands: a reply that works, or newer state, ends it
@@ -511,9 +518,13 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceO
   // A recheck writes only while the time it holds is still the key's: once another check has taken over (this one's sign of life
   // was lost for too long), what this one found is old
   const ours: Prisma.BotsAiProviderWhereInput = held && !claim ? { healthCheckedAt: held.at } : {};
-  // What was seen of single models is kept whatever becomes of the key's claim: a reply that works on another model ends the
-  // claim, and says nothing about this one
-  await markModels(key, result, { seen: refusedModels(key.settings), only: ours });
+  // Refusals are written only while the claim stands, in the same statement: a reply can end it after it was looked at. What a
+  // reply ended is still evidence about each model, so those are asked again and then written without it
+  const standing = () => (rechecked || !result.refused?.length ? ours : { ...claimed, ...ours });
+  if (!(await markModels(key, result, { seen: refusedModels(key.settings), only: standing() })) && (await lostClaim(result))) {
+    result = await recheck(result);
+    await markModels(key, result, { seen: refusedModels(key.settings), only: ours });
+  }
   // A look for a model to take a gone check model's place saves one that answered, and decides nothing else about the key: a
   // timer finding none says nothing about the models its Bricks reply on. A reply that fails still takes a dead key Down
   if (replaceOnly) {
@@ -534,7 +545,16 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceO
   }
   if (result.ok) {
     // The new check model is saved first: a save that fails leaves a Down key Down, so the next due check tries again
-    if (result.checkModel && !(await saveCheckModel(key, result.checkModel, result.facts ?? {}, result.refused ? ours : { ...claimed, ...ours }))) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
+    let found = result;
+    let saved = !found.checkModel || (await saveCheckModel(key, found.checkModel, found.facts ?? {}, rechecked ? ours : { ...claimed, ...ours }));
+    // The claim ended between the marks and this save: the check model is asked again, and replaced only if it is still refused
+    if (!saved && (await lostClaim(found))) {
+      result = await recheck(found);
+      await markModels(key, result, { seen: refusedModels(key.settings), only: ours });
+      found = result as typeof found;
+      saved = !found.checkModel || (await saveCheckModel(key, found.checkModel, found.facts ?? {}, ours));
+    }
+    if (!saved) return { ok: false, busy: true, message: KEY_CHANGED_WHILE_CHECKED };
     if (key.downSince) await markWorking(key, new Date(), ours);
     await prisma.botsAiProvider.updateMany({ where: { ...asChecked, ...claimed, ...ours }, data: { healthCheckedAt: new Date() } });
     if (held) await moveCheckTime(key.providerId, held.at, new Date());
@@ -966,8 +986,9 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
   const stillTheRun = run && seen ? { [run]: { gte: Math.max(1, seen[run]) }, ...(runName ? (run === 'failedReplies' ? { failedRun: runName } : { checkClaim: runName }) : {}) } : {};
   const marked = await markModels(key, { refused: [failing], standIn: found.model, ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}), ...(credit ? { unpaid: [failing] } : {}) }, { onReplies: trustReplies && run === 'failedReplies', seen: refusedModels(key.settings), only: stillTheRun });
   if (!marked) return 'answers';
-  // The run that was judged is over; one begun since the mark was written keeps its count
-  await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, downSince: null, ...keyConfigWhere(key), ...stillTheRun }, data: { failedReplies: 0, refusedInARow: 0 } });
+  // The run that was judged is over; one begun since the mark was written keeps its count, and so does the run of the other
+  // kind of failure, which this did not judge
+  await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, downSince: null, ...keyConfigWhere(key), ...stillTheRun }, data: (run ?? (credit ? 'refusedInARow' : 'failedReplies')) === 'refusedInARow' ? { refusedInARow: 0 } : { failedReplies: 0 } });
   return 'alone';
 }
 

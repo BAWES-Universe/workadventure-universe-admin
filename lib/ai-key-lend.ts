@@ -3,7 +3,7 @@ import { has } from '@/lib/permissions';
 import { permissionsForWorld } from '@/lib/roles';
 import { addNotice } from '@/lib/notices';
 import { UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
-import { servedModel } from '@/lib/ai-key-model-list';
+import { lendModels, servedModel } from '@/lib/ai-key-model-list';
 import { keyConfigStillCurrent } from '@/lib/ai-key-refusals';
 
 type KeyAsChecked = Parameters<typeof keyConfigStillCurrent>[0];
@@ -105,7 +105,11 @@ export interface MovedBots {
  */
 export async function moveBotsOffKey(
   providerId: string,
-  options: { universeId?: string; actor: { id: string; name: string | null } } & ({ why: 'pulled' | 'revoked' } | { why: 'models-gone'; /** The key as it was when its provider was asked. */ checked: KeyAsChecked }),
+  options: { actor: { id: string; name: string | null } } & (
+    | { why: 'pulled' | 'revoked'; universeId?: string }
+    /** `checked` and `lend`: the key, and what the lend there allowed, when the provider was asked. */
+    | { why: 'models-gone'; universeId: string; checked: KeyAsChecked; lend: string[] | null }
+  ),
 ): Promise<MovedBots> {
   const bots = await prisma.bot.findMany({
     where: {
@@ -126,6 +130,9 @@ export async function moveBotsOffKey(
         if ((await tx.botsAiProvider.findUnique({ where: { providerId }, select: { ifDown: true } }))?.ifDown === 'stop') return [];
         // What the provider said was about the address, secret and kind the key had then: after an edit it says nothing
         if (!(await keyConfigStillCurrent(options.checked, tx))) return [];
+        // A lend changed since allows other models (a lend is saved with this row held): a later report is decided on it
+        const lend = await tx.aiKeyLend.findUnique({ where: { providerId_universeId: { providerId, universeId: options.universeId } }, select: { models: true } });
+        if (JSON.stringify(lendModels(lend?.models)) !== JSON.stringify(options.lend)) return [];
       }
       const done: { count: number }[] = [];
       for (const bot of bots) done.push(await tx.bot.updateMany({ where: { id: bot.id, aiProviderRef: providerId }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, aiAssignmentRev: { increment: 1 } } }));

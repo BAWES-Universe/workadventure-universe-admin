@@ -237,11 +237,11 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
         return true;
       }
       // Nothing allowed here is offered any more: the bots here can't run on this key, as if it were pulled
-      const moved = await moveBotsOffKey(key.providerId, { universeId: universe.id, actor: { id: '', name: label }, why: 'models-gone', checked: key });
-      // None moved because "Stop replying" was picked just now: the model is marked, and the owner still hears of the mark
-      const stopped = moved.count === 0 && (await stopsWhenDown(key.providerId));
-      if (stopped && !marked) await markModels(key, { refused: [gone] });
-      told = !stopped;
+      const moved = await moveBotsOffKey(key.providerId, { universeId: universe.id, actor: { id: '', name: label }, why: 'models-gone', checked: key, lend });
+      // None moved because "Stop replying" was picked just now: the model is marked all the same
+      if (moved.count === 0 && !marked && (await stopsWhenDown(key.providerId))) await markModels(key, { refused: [gone] });
+      // Where no move happened after all (that, or an edit of the key or the lend meanwhile), the owner still hears of the mark
+      told = moved.count > 0;
       // That tells the universe's owner. The key's owner made these bots, so they hear it too when it is someone else's universe.
       const elsewhere = moved.universes.find((entry) => entry.ownerId !== key.ownerId);
       if (elsewhere) {
