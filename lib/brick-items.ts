@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Prisma, type BotsAiProvider } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
+import { kindInfo } from '@/lib/ai-key-kinds';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { endTaskCards } from '@/lib/bot-actions';
 import { OWN_KEY_PREFIX, UNIVERSE_AI_REF } from '@/lib/universe-ai';
@@ -121,6 +122,8 @@ export const itemActionSchema = z
     change: itemChangeSchema.optional(),
     /** run (Run now): the owner's tap as its own idempotency key. Asking again with the same key finds the same run, whatever has happened since. */
     key: z.string().trim().min(1).max(64).optional(),
+    /** run, from the waiting card's "Go on": the account it named (`goOn.key`). Refused when the Brick is on another one by now. */
+    onKey: z.string().min(1).max(200).optional(),
   })
   .strict();
 
@@ -154,6 +157,11 @@ export interface ItemView {
   heldSince: string | null;
   /** It waits and the person has no Universe AI usage at all, so nothing says when it carries on. */
   noUsage?: true;
+  /**
+   * It waits for their word: the Brick is on an AI account of their own that they have not said go on for. `account` is its name on the
+   * card, and `key` goes back with "Go on" so the word is for that account.
+   */
+  goOn?: { account: string; key: string };
   /** The one question this goal has open for its person (close it, keep going, change it), or null. */
   asking: GoalAsk | null;
   createdAt: string;
@@ -202,7 +210,7 @@ export type Refused = {
   status: 400 | 404 | 409 | 422;
   error: string;
   /** What the bot server can say to the person, as a code: needs_time_zone, too_often, too_many, past, off. */
-  code?: 'needs_time_zone' | 'too_often' | 'too_many' | 'past' | 'off' | 'needs_wait' | 'needs_goal' | 'wrong_state' | 'needs_setup' | 'busy' | 'no_room' | 'no_usage' | 'runs_a_day';
+  code?: 'needs_time_zone' | 'too_often' | 'too_many' | 'past' | 'off' | 'needs_wait' | 'needs_goal' | 'wrong_state' | 'needs_setup' | 'busy' | 'no_room' | 'no_usage' | 'runs_a_day' | 'account_changed';
   /** The setting that decided it, when there is one. */
   limit?: number;
   /** no_room: when the usage that held it back is there again. */
@@ -237,6 +245,19 @@ export async function keepWorkweek(viaBrickId: string, userId: string, days: num
   return { ok: true, workdays };
 }
 
+/** The items as their owner sees them: one that waits for their word on an AI account of their own says which. */
+async function viewsForOwner(botId: string, rows: ItemRow[]): Promise<ItemView[]> {
+  const waits = (row: ItemRow) => row.state === 'on' && row.heldSince !== null;
+  const bot = rows.some(waits) ? await prisma.bot.findUnique({ where: { id: botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } }) : null;
+  const key = bot?.aiProviderRef;
+  const own = key && !(await paidByUniverse(prisma, bot)) ? await prisma.botsAiProvider.findFirst({ where: { providerId: key, ownerId: bot.ownerId }, select: { name: true, settings: true } }) : null;
+  if (!own) return rows.map(viewOf);
+  // A vendor's own name where there is one; an address of theirs goes by the name they gave the key
+  const kind = kindInfo((own.settings as { kind?: unknown } | null)?.kind);
+  const account = kind?.group === 'hosted' ? kind.label : own.name;
+  return rows.map((row) => ({ ...viewOf(row), ...(waits(row) && row.heldGoOnRef !== key ? { goOn: { account, key: key! } } : {}) }));
+}
+
 /** The owner's items for one of their Bricks, the ones still wanted (not deleted), the soonest due first. */
 export async function listItems(viaBrickId: string, userId: string): Promise<{ ok: true; items: ItemView[] } | Refused> {
   const ownerId = await ownerAskingThrough(viaBrickId, userId);
@@ -245,7 +266,7 @@ export async function listItems(viaBrickId: string, userId: string): Promise<{ o
     where: { ownerId, botId: viaBrickId, state: { not: 'deleted' } },
     orderBy: [{ nextDueAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }],
   });
-  return { ok: true, items: rows.map(viewOf) };
+  return { ok: true, items: await viewsForOwner(viaBrickId, rows) };
 }
 
 /** One item of the owner's, for the Brick it belongs to. */
@@ -253,7 +274,7 @@ export async function readItem(viaBrickId: string, itemId: string, userId: strin
   const ownerId = await ownerAskingThrough(viaBrickId, userId);
   if (!ownerId) return { ok: false, status: 404, error: 'Brick not found' };
   const row = await prisma.brickItem.findFirst({ where: { id: itemId, ownerId, botId: viaBrickId, state: { not: 'deleted' } } });
-  return row ? { ok: true, item: viewOf(row) } : { ok: false, status: 404, error: 'Not found' };
+  return row ? { ok: true, item: (await viewsForOwner(viaBrickId, [row]))[0] } : { ok: false, status: 404, error: 'Not found' };
 }
 
 /** Which cadences make sense for each kind: a reminder is a moment or a daily time; a watch or briefing repeats; a goal repeats or just waits, never a single moment. */
@@ -472,7 +493,7 @@ const manualMayRun = (item: { state: string; pausedBy: string | null }): boolean
  * a routine that came with a template and is not turned on, for a check whose goal is paused, for one that is done, and while a run of
  * this item is running (`busy`). Asked with the same `key`, or again while its run still waits, it is the same run: never two.
  */
-async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | null, now: Date, roomSettings: RoomSettings, limits: Awaited<ReturnType<typeof getBrickLimits>>): Promise<{ ok: true; item: ItemView; run?: RunNowInfo } | Refused> {
+async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | null, onKey: string | undefined, now: Date, roomSettings: RoomSettings, limits: Awaited<ReturnType<typeof getBrickLimits>>): Promise<{ ok: true; item: ItemView; run?: RunNowInfo } | Refused> {
   const view = viewOf(row);
   // The same tap again finds the run it made, whatever has happened to it or the item since
   if (key) {
@@ -491,6 +512,8 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
   // Only a Brick that is on and still its owner's runs anything
   const bot = await tx.bot.findUnique({ where: { id: row.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true, aiModel: true } });
   if (!bot?.enabled || bot.deletedAt || bot.roomId !== null || bot.ownerId !== row.ownerId) return { ok: false, status: 409, code: 'off', error: 'This Brick is switched off' };
+  // "Go on" names an account, and the word is for that one only
+  if (onKey !== undefined && bot.aiProviderRef !== onKey) return { ok: false, status: 409, code: 'account_changed', error: 'This Brick is on another AI account now' };
   // One run of an item at a time: while one is running it is busy, and while one that was asked for still waits, that is the answer
   let open = await tx.brickItemRun.findFirst({ where: { itemId: row.id, OR: [{ state: 'queued' }, { state: 'claimed', leaseUntil: { gt: now } }] }, orderBy: { claimedAt: 'desc' }, select: { id: true, state: true, claimedAt: true } });
   // One nobody took up in time (the bot server was away, or none asks for this kind) is dropped here as the claim would: it never ran, so it
@@ -555,7 +578,7 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
 export async function changeItem(viaBrickId: string, itemId: string, input: z.infer<typeof itemActionSchema>, now: Date = new Date()): Promise<{ ok: true; item: ItemView; run?: RunNowInfo } | Refused> {
   const ownerId = await ownerAskingThrough(viaBrickId, input.userId);
   if (!ownerId) return { ok: false, status: 404, error: 'Brick not found' };
-  if (input.key !== undefined && input.action !== 'run') return { ok: false, status: 400, error: 'key is only for run' };
+  if ((input.key !== undefined || input.onKey !== undefined) && input.action !== 'run') return { ok: false, status: 400, error: 'key and onKey are only for run' };
   const limits = await getBrickLimits();
   // Read before the transaction opens, so the usage check inside it never takes another connection from the pool
   const universe = input.action === 'run' ? await getUniverseAiReplyLimits() : null;
@@ -675,7 +698,7 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         return finish({ state: 'on', pausedBy: null, timeZone: zone, nextDueAt: plan.nextDueAt, regularDueAt: plan.regularDueAt, snoozedUntil: plan.nextDueAt });
       }
       case 'run': {
-        return requestRun(tx, row, ownerId, input.key ?? null, now, roomSettings!, limits);
+        return requestRun(tx, row, ownerId, input.key ?? null, input.onKey, now, roomSettings!, limits);
       }
       case 'change': {
         const change = input.change;

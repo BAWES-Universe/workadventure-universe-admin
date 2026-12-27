@@ -1661,6 +1661,29 @@ run('goals and tasks, in a real database', () => {
       expect(mineIn(await claimWork(new Date(Date.now() + MIN)), watch.id)).toHaveLength(1);
     });
 
+    it('says which account a waiting item waits for their word on, and takes “Go on” for that account only', async () => {
+      const gsword = await person('gsword');
+      const watch = await set(gsword, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(gsword, 9, 'task');
+      await claimWork(at(HOUR + 2 * MIN));
+      const shown = async () => {
+        const listed = await listItems(gsword.brickId, gsword.uuid);
+        return listed.ok ? listed.items.find((one) => one.id === watch.id)?.goOn : undefined;
+      };
+      // On Universe AI it goes on by itself when there is room: nothing is asked of them
+      expect(await shown()).toBeUndefined();
+      await ownKey(gsword, { settings: { kind: 'openai' } });
+      expect(await shown()).toEqual({ account: 'OpenAI', key: `key-${gsword.id}` });
+      await ownKey(gsword, {}, `key2-${gsword.id}`);
+      // The card still names the first account: nothing is taken for the second
+      const goOn = (onKey: string) => changeItem(gsword.brickId, watch.id, { action: 'run', userId: gsword.uuid, key: randomUUID(), onKey });
+      expect(await goOn(`key-${gsword.id}`)).toMatchObject({ ok: false, code: 'account_changed' });
+      expect(await shown()).toEqual({ account: 'Mine', key: `key2-${gsword.id}` });
+      expect(await goOn(`key2-${gsword.id}`)).toMatchObject({ ok: true });
+      // Said: it is about to run, so it no longer waits for them
+      expect(await shown()).toBeUndefined();
+    });
+
     it('a wait that turns from used up to none is a new one, said again without a time', async () => {
       const gsturn = await person('gsturn');
       const watch = await set(gsturn, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
