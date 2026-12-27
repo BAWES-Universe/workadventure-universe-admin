@@ -125,6 +125,15 @@ export const useCheckSchema = z
   .strict();
 
 /**
+ * For the last moment before a call leaves for an App shared on a map Brick: may this person still use it, as the same kind of
+ * asker (its owner, or someone else) as when the call was let in? Who may use it can have been narrowed since.
+ */
+export const stillAllowedUse = (botId: string, serverId: string, who: { requesterKey?: string; forOwner?: boolean }, others: boolean) => async (): Promise<boolean> => {
+  const now = await checkAppUse(botId, serverId, { requesterKey: who.requesterKey, forOwner: who.forOwner });
+  return !!now?.allowed && !!now.askOwner === others;
+};
+
+/**
  * May this app be used right now, for this request? Called by the bot server on EVERY use of an app, not once per chat, so a
  * grant that was taken away, an app that was disconnected, or a turned-off switch stops it at once, also in a chat that is
  * already open and in a goal that is already running.

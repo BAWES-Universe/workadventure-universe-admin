@@ -396,7 +396,7 @@ const LINK_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/
  * their own signed-in connection and Brick only. A `tools/call` is a use: it needs a call id and is written to the meter first, once
  * for each call id (this is also how the provider's code sandbox runs, as an action of the link). Nothing else is passed on.
  */
-export async function linkReadyMade(input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null; /** Someone other than the owner is asking (a map Brick's share). */ others?: boolean }): Promise<ReadyMadeLinkOutcome> {
+export async function linkReadyMade(input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null; /** Someone other than the owner is asking (a map Brick's share). */ others?: boolean; /** On a map Brick: asked again right before the call leaves. */ stillAllowed?: () => Promise<boolean> }): Promise<ReadyMadeLinkOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -474,7 +474,10 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       }
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
-    written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
+    const connectKind = await connectKindFor(connection);
+    // Who may use it can have been narrowed since this call was let in
+    if (bot.roomId !== null && input.stillAllowed && !(await input.stillAllowed())) return { status: 'not_owner' };
+    written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
     if (!written.recorded) return { status: 'already_asked' };
   }
@@ -595,7 +598,7 @@ async function notActionsOfApp(toolkit: string, tools: readonly string[]): Promi
  * not called again (an unclear outcome is looked up by the caller, never repeated). Paid by the universe: the cost is the super
  * admin's setting while it has one, else the built-in estimate (always `estimated`). Nothing is refused for the price.
  */
-export async function runReadyMade(input: { botId: string; connectionId: string; ownerId: string; tool: string; arguments: Record<string, unknown>; callId: string; others?: boolean }): Promise<ReadyMadeUseOutcome> {
+export async function runReadyMade(input: { botId: string; connectionId: string; ownerId: string; tool: string; arguments: Record<string, unknown>; callId: string; others?: boolean; /** On a map Brick: asked again right before the call leaves. */ stillAllowed?: () => Promise<boolean> }): Promise<ReadyMadeUseOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   // The team paused Apps: nothing is counted or sent
@@ -646,7 +649,10 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
     return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
   }
 
-  const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
+  const connectKind = await connectKindFor(connection);
+  // Who may use it can have been narrowed since this call was let in
+  if (bot.roomId !== null && input.stillAllowed && !(await input.stillAllowed())) return { status: 'not_owner' };
+  const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 

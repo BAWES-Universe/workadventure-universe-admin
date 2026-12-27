@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
-import { checkAppUse } from '@/lib/app-connections';
+import { checkAppUse, stillAllowedUse } from '@/lib/app-connections';
 import { prisma } from '@/lib/db';
 import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
 import { adapterIsOn } from '@/lib/app-adapter';
@@ -45,7 +45,7 @@ export async function POST(request: NextRequest) {
     if (!verdict.readyMade) return json(request, { error: 'Not found' }, 404);
     const row = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { connectionId: true, connection: { select: { ownerId: true } } } });
     if (!row?.connectionId || !row.connection?.ownerId) return json(request, { allowed: false, reason: 'gone' }, 404);
-    const outcome = await runReadyMade({ botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, tool, arguments: body.data.arguments, callId, others: !!verdict.askOwner });
+    const outcome = await runReadyMade({ botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, tool, arguments: body.data.arguments, callId, others: !!verdict.askOwner, stillAllowed: stillAllowedUse(botId, serverId, { requesterKey, forOwner }, !!verdict.askOwner) });
     switch (outcome.status) {
       case 'done':
         return json(request, { ok: outcome.ok, data: outcome.data });

@@ -13,6 +13,7 @@ import { buildRequest, pickFields, RequestError } from '@/lib/app-direct/request
 import { readKey } from '@/lib/app-direct/connect';
 import { scrubDeep } from '@/lib/app-direct/scrub';
 import { ensureKeyAppTools, fingerprintOf, toolNameOf } from '@/lib/app-direct/policy';
+import { checkShare } from '@/lib/map-share-check';
 
 /**
  * Using a key app (game #2044). The bot server asks Orbit to run ONE operation of an app's definition with arguments the model
@@ -77,7 +78,12 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     if (setting === 'off') return 'off';
     return verdict.askOwner && (!tool?.confirmedAt || setting === 'asksFirst') ? 'not_owner' : null;
   };
+  // Who may use it can have been narrowed since the use check above, and before this grant was read: asked again of what was read.
+  // A narrowing saved after that is caught under the grant's lock below
   if (row.audience !== null) {
+    const shared = await checkShare(row, ownerId, { requesterKey: input.requesterKey, forOwner: input.forOwner });
+    if (!shared.allowed) return { status: 'refused', reason: shared.reason };
+    if (!!shared.askOwner !== !!verdict.askOwner) return { status: 'refused', reason: 'not_owner' };
     await ensureKeyAppTools(row.id);
     const refused = await ownerRefuses(prisma, row);
     if (refused) return { status: 'refused', reason: refused };

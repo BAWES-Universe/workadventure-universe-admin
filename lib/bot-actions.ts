@@ -314,6 +314,8 @@ async function addOwnerCard(data: Prisma.BotActionRequestUncheckedCreateInput, n
         conversationKey: data.conversationKey,
         requesterKey: data.requesterKey,
         askedByKey: data.askedByKey,
+        // The card says where to tell them the outcome: the same ask from another chat is its own card
+        askedIn: data.askedIn,
         argumentsDigest: data.argumentsDigest,
         heading: data.heading,
         toolFingerprint: data.toolFingerprint,
@@ -636,7 +638,7 @@ export async function extendReview(
     if (used >= MAX_EXTENSIONS) throw new BotActionError(409, 'no_more_time', 'This card cannot wait any longer');
 
     // A card from a goal or task, or one that asks a shared App's owner, has the one wait a super admin set, here too
-    const more = TASK_KEY.test(row.conversationKey) || row.askedByKey ? (await getBrickLimits()).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
+    const more = TASK_KEY.test(row.conversationKey) || row.askedByKey ? (await getBrickLimits(tx)).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
     const wait = new Date(now.getTime() + minutes(more));
     const until = wait > row.reviewExpiresAt ? wait : row.reviewExpiresAt;
     const won = await move(tx, row, ['waiting'], { reviewExpiresAt: until }, 'extend', input.actorKey, { reviewExpiresAt: { gt: now } });
@@ -683,7 +685,7 @@ export async function claim(
   // a second connection taken inside it can leave the pool with none
   const held = await load(prisma, botId, id);
   const askEnded = !!held.askedByKey && !(held.connectionRef && (await askStands(botId, held.connectionRef, held.askedByKey, held.requesterKey)));
-  return prisma.$transaction(async (tx) => {
+  const result: ClaimResult = await prisma.$transaction(async (tx) => {
     const row = await load(tx, botId, id);
     if (await closeIfLapsed(tx, row, now)) return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     if (row.status !== 'approved') return { claimed: false as const, reason: row.status as ActionStatus, action: toView(row) };
@@ -707,6 +709,13 @@ export async function claim(
       data: { requestId: id, attemptNo, idempotencyKey: id, leaseExpiresAt: new Date(now.getTime() + seconds(input.leaseSeconds ?? DEFAULTS.leaseSeconds)) },
     });
     return { claimed: true as const, action: toView(await load(tx, botId, id)), attemptId: attempt.id, attemptNo, idempotencyKey: id };
+  });
+  // The claim can wait for a connection or a lock: a role taken away meanwhile still stops it, before anyone is told to run it
+  if (!result.claimed || !held.askedByKey || (held.connectionRef && (await askStands(botId, held.connectionRef, held.askedByKey, held.requesterKey)))) return result;
+  return prisma.$transaction(async (tx) => {
+    await tx.botActionAttempt.updateMany({ where: { id: result.attemptId, state: 'claimed' }, data: { state: 'notSent', finishedAt: now } });
+    await move(tx, await load(tx, botId, id), ['running'], { status: 'closed', closedReason: 'cancelled', finishedAt: now }, 'cancel', null);
+    return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
   });
 }
 

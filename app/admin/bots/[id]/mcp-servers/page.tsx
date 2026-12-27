@@ -295,6 +295,8 @@ function CustomApp({ lang, botId, app, close, saved }: SetupProps) {
   const [busy, setBusy] = useState(false);
   const discovery = useRef<AbortController | null>(null);
   const identity = useRef<string | undefined>(undefined);
+  // What was sent by an add whose answer never came: it may have been saved
+  const unanswered = useRef<string | undefined>(undefined);
   useEffect(() => () => { discovery.current?.abort(); discovery.current = null; }, []);
 
   function changeAddress(value: string) {
@@ -310,6 +312,7 @@ function CustomApp({ lang, botId, app, close, saved }: SetupProps) {
     setHeaders([]);
     setError(undefined);
     identity.current = undefined;
+    unanswered.current = undefined;
   }
 
   async function discover() {
@@ -374,9 +377,24 @@ function CustomApp({ lang, botId, app, close, saved }: SetupProps) {
         }),
         ...(replaceHeaders && (app || headers.length) ? { headers: Object.fromEntries(headers.filter((h) => h.key.trim()).map((h) => [h.key.trim(), h.value])) } : {}),
       };
-      const response = await api(app ? appPath(botId, app.id) : endpoint(botId), {
-        method: app ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      const send = (url: string, method: 'PATCH' | 'POST', text: string) => api(url, { method, headers: { 'Content-Type': 'application/json' }, body: text });
+      // Changed since an add that got no answer: ask for that one first (saved once, under the same key), then save the change onto it.
+      // Sending the new values under that key would answer the first one and quietly keep its old key or header
+      const text = JSON.stringify(body);
+      const first = !app && unanswered.current && unanswered.current !== text ? unanswered.current : undefined;
+      let response = await send(app ? appPath(botId, app.id) : endpoint(botId), app ? 'PATCH' : 'POST', first ?? text).catch((cause: unknown) => {
+        if (!app) unanswered.current = first ?? text;
+        throw cause;
       });
+      if (!app) unanswered.current = response.status >= 500 ? (first ?? text) : undefined;
+      if (first && response.ok) {
+        const made = await response.json();
+        const change: Record<string, unknown> = { ...body };
+        delete change.requestKey;
+        unanswered.current = first;
+        response = await send(appPath(botId, made.id), 'PATCH', JSON.stringify(change));
+        if (response.ok) unanswered.current = undefined;
+      }
       if (!response.ok) {
         setError(response.status === 422 ? 'full' : response.status === 409 ? 'conflict' : response.status === 400 ? 'invalid' : 'bad');
         return;

@@ -655,6 +655,16 @@ run('using a key app, in a real database', () => {
     const late = await calling!;
     expect([late.status, await late.json(), sent]).toEqual([403, { allowed: false, reason: 'off' }, 0]);
 
+    // Narrowed right after the use check, before the grant is read: nothing is sent for someone no longer let in
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'rightAway' } });
+    sent = 0;
+    mockAfterCheck.current = async () => {
+      await prisma.botMcpServer.update({ where: { id: grant.id }, data: { audience: 'onlyMe' } });
+    };
+    const narrowed = await as('sara');
+    expect([narrowed.status, sent]).toEqual([403, 0]);
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { audience: 'everyone' } });
+
     // Money is set up only from the owner's own Brick, never through a share, even by the owner
     await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'rightAway' } });
     const artifactId = randomUUID();

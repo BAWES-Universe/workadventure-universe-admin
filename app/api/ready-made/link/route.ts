@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
-import { checkAppUse } from '@/lib/app-connections';
+import { checkAppUse, stillAllowedUse } from '@/lib/app-connections';
 import { prisma } from '@/lib/db';
 import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
 import { adapterIsOn } from '@/lib/app-adapter';
@@ -63,7 +63,7 @@ export async function POST(request: NextRequest) {
     const github = row.connection.source === 'github';
     if (check && (!github || message.method !== 'tools/call')) return refusedCheck();
     if (!github && !adapterIsOn()) return json(request, { error: 'Not found' }, 404);
-    const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null, others: !!verdict.askOwner };
+    const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null, others: !!verdict.askOwner, stillAllowed: stillAllowedUse(botId, serverId, { requesterKey, forOwner }, !!verdict.askOwner) };
     const outcome = github ? await linkGitHub({ ...linkInput, serverId, ...(check ? { check: true } : {}) }) : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
     switch (outcome.status) {
       case 'done':

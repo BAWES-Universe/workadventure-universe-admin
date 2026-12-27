@@ -4,7 +4,7 @@ import { NextRequest } from 'next/server';
 const mockUser: { current: { id: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 import { prisma } from '@/lib/db';
-import { checkAppUse } from '@/lib/app-connections';
+import { checkAppUse, stillAllowedUse } from '@/lib/app-connections';
 import { claim, createRequest, decide, OWNER_CARDS_PER_PERSON } from '@/lib/bot-actions';
 import { takeBack } from '@/lib/app-sharing';
 import { sharedJudgeFor } from '@/lib/app-actions/share-guard';
@@ -433,6 +433,78 @@ run('Apps a map Brick owner lets it use', () => {
       await prisma.appActionCatalog.deleteMany({ where: { toolkit: `unread-${tag}` } });
       await take(app);
       await prisma.appConnection.delete({ where: { id: app } });
+    }
+  });
+
+  it('gives the same ask from another chat its own card, since each says where to answer', async () => {
+    as(people.owner.id);
+    expect((await put(gmail, { audience: 'everyone' })).ok).toBe(true);
+    const row = await grant();
+    const n = randomUUID();
+    const ask = (askedIn: string) =>
+      createRequest(botId, {
+        proposalKey: randomUUID(),
+        requesterKey: people.owner.uuid,
+        conversationKey: `owner:${people.visitor.uuid}`,
+        connectionRef: row.id,
+        toolName: 'send_email',
+        heading: 'deletesOrSends',
+        toolFingerprint: 'print',
+        policyRevision: row.policyRevision,
+        arguments: { n },
+        askedByKey: people.visitor.uuid,
+        askedIn,
+      });
+    const first = await ask('dm:!room');
+    expect((await ask('dm:!room')).action.id).toBe(first.action.id);
+    expect((await ask('dm:!other')).action.id).not.toBe(first.action.id);
+    await prisma.botActionRequest.deleteMany({ where: { botId } });
+  });
+
+  it('asks again right before a call leaves whether this person may still use it', async () => {
+    as(people.owner.id);
+    expect((await put(gmail, { audience: 'roles', roleIds: [staff] })).ok).toBe(true);
+    const row = await grant();
+    const sara = stillAllowedUse(botId, row.id, { requesterKey: people.sara.uuid }, true);
+    expect(await sara()).toBe(true);
+    // Let in as someone else: the owner's own call does not stand in for them
+    expect(await stillAllowedUse(botId, row.id, { requesterKey: people.sara.uuid }, false)()).toBe(false);
+    expect((await put(gmail, { audience: 'onlyMe' })).ok).toBe(true);
+    expect(await sara()).toBe(false);
+    expect(await stillAllowedUse(botId, row.id, { requesterKey: people.owner.uuid }, false)()).toBe(true);
+  });
+
+  it('stops a job whose asker loses the role while it is being started, and marks it not sent', async () => {
+    as(people.owner.id);
+    expect((await put(gmail, { audience: 'roles', roleIds: [staff], settings: { lookUp: 'asksFirst', make: 'asksFirst', change: 'asksFirst', deleteSend: 'asksFirst' } })).ok).toBe(true);
+    const row = await grant();
+    const { action } = await createRequest(botId, {
+      proposalKey: randomUUID(),
+      requesterKey: people.owner.uuid,
+      conversationKey: `owner:${people.sara.uuid}`,
+      connectionRef: row.id,
+      toolName: 'send_email',
+      heading: 'deletesOrSends',
+      toolFingerprint: 'print',
+      policyRevision: row.policyRevision,
+      arguments: { n: randomUUID() },
+      askedByKey: people.sara.uuid,
+      askedIn: 'dm:!room',
+    });
+    await decide(botId, action.id, { actorKey: people.owner.uuid, revision: 1, decision: 'approve', startWithinSeconds: 600 });
+    const original = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+      await prisma.universeMemberRole.deleteMany({ where: { member: { userId: people.sara.id, universeId: universe } } });
+      return original(...args);
+    }) as never);
+    try {
+      expect(await claim(botId, action.id)).toMatchObject({ claimed: false, reason: 'stale', action: { status: 'closed', closedReason: 'cancelled' } });
+      expect(await prisma.botActionAttempt.findMany({ where: { requestId: action.id }, select: { state: true } })).toEqual([{ state: 'notSent' }]);
+    } finally {
+      spy.mockRestore();
+      const membership = await prisma.universeMember.findFirstOrThrow({ where: { userId: people.sara.id, universeId: universe } });
+      await prisma.universeMemberRole.create({ data: { memberId: membership.id, roleId: staff, allWorlds: true } });
+      await prisma.botActionRequest.deleteMany({ where: { botId } });
     }
   });
 

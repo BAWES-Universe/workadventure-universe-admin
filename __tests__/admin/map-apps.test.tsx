@@ -61,3 +61,38 @@ it('discards a key when the URL changes and never sends a personal connection ID
   expect(body).not.toHaveProperty('connectionId');
   expect(JSON.stringify(body)).not.toContain('private-marker');
 });
+
+it('asks for the first add again when its answer never came, then saves what was changed since', async () => {
+  render(<BotApps params={Promise.resolve({ id: 'synthetic' })} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Add a custom App' }));
+  const dialog = within(screen.getByRole('dialog'));
+  fireEvent.change(dialog.getByLabelText('MCP server URL'), { target: { value: 'https://two.example.test' } });
+  fireEvent.click(dialog.getByRole('button', { name: 'Continue' }));
+  fireEvent.click(await dialog.findByRole('button', { name: 'Key or token' }));
+  fireEvent.change(dialog.getByLabelText('Key'), { target: { value: 'first-marker' } });
+  fireEvent.change(dialog.getByLabelText('Name'), { target: { value: 'New' } });
+
+  const usual = request.getMockImplementation()!;
+  let lost = false;
+  request.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST' && url === path && !lost) {
+      lost = true;
+      throw new Error('no answer');
+    }
+    return usual(url, init);
+  });
+  fireEvent.click(dialog.getByRole('button', { name: 'Add App' }));
+  await waitFor(() => expect(calls('POST')).toHaveLength(1));
+  await waitFor(() => expect(dialog.getByRole('button', { name: 'Add App' })).toBeEnabled());
+
+  fireEvent.change(dialog.getByLabelText('Key'), { target: { value: 'second-marker' } });
+  fireEvent.click(dialog.getByRole('button', { name: 'Add App' }));
+  await waitFor(() => expect(calls('PATCH')).toHaveLength(1));
+  // The same add as the first, so it is saved once; the new key goes onto it
+  expect(calls('POST')).toHaveLength(2);
+  expect(calls('POST')[1][1].body).toBe(calls('POST')[0][1].body);
+  expect(calls('PATCH')[0][0]).toBe(path + '/three');
+  const change = JSON.parse(calls('PATCH')[0][1].body);
+  expect(JSON.stringify(change)).toContain('second-marker');
+  expect(change).not.toHaveProperty('requestKey');
+});
