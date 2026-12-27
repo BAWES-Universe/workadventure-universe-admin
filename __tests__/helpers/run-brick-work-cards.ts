@@ -257,10 +257,10 @@ async function main() {
       assert.equal((await claim(fromId, cancelled.id, {})).claimed, false);
       await receipt('stopped');
       const onScreen = await start();
-      const asked = await propose(onScreen);
+      const onCard = await propose(onScreen);
       assert.deepEqual((await listOpenWork(ownerId)).map(row => row.status), ['waiting']);
       assert.equal(await stopWork(ownerId, onScreen.id), 'stopped');
-      assert.equal((await prisma.botActionRequest.findUniqueOrThrow({ where: { id: asked.id } })).status, 'closed');
+      assert.equal((await prisma.botActionRequest.findUniqueOrThrow({ where: { id: onCard.id } })).status, 'closed');
       await receipt('stopped');
       const stale = await start();
       const ignored = await propose(stale);
