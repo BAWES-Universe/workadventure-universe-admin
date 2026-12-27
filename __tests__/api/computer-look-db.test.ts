@@ -1,5 +1,5 @@
 /**
- * A Brick looks at its own computer to answer its owner (Khalid, 23 Dec; lib/computer-look), against a real database: GET /api/bots/:id/computer-look. The pretend provider
+ * A Brick looks at its own computer to answer its owner (Khalid, 23 Dec; lib/computer-look), against a real database: POST /api/bots/:id/computer-look. The pretend provider
  * runs Orbit's real commands with `sh` against a throwaway home folder. Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database:
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/computer-look-db.test.ts --runInBand
