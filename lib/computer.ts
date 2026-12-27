@@ -2871,10 +2871,12 @@ interface Said {
   run?: string | null;
   /** What a failure as ours rests on, checked by Orbit itself (see `sharedBasisHolds`). */
   basis?: FinishBasis | null;
+  /** When the basis is judged: the moment the runner committed, for a kept intent (so its finish, a replacement's and the sweep all judge it alike), else `now`. Only the judgment: the ending's own time stays `now`. */
+  judgedAt?: Date;
 }
 
 /** What the runner's kept intent says, as a finish says it. */
-const saidByIntent = (intent: { outcome: string; why: string | null; cause: string | null; turns: number[]; run: string | null; basis: string | null }, now: Date): Said => ({
+const saidByIntent = (intent: { outcome: string; why: string | null; cause: string | null; turns: number[]; run: string | null; basis: string | null; createdAt: Date }, now: Date): Said => ({
   outcome: intent.outcome === 'done' ? 'done' : 'failed',
   now,
   why: intent.why,
@@ -2883,6 +2885,7 @@ const saidByIntent = (intent: { outcome: string; why: string | null; cause: stri
   run: intent.run,
   // The basis the runner committed with is judged as a finish's would be (an intent first, then its finish, a replacement's or the sweep's, all end the same way)
   basis: intentBasis(intent.basis),
+  judgedAt: intent.createdAt,
 });
 
 /**
@@ -2912,7 +2915,7 @@ async function finishWith(
       // nothing, reads the turns the runner named (or the last turn with a row) and gives goodwill only for an unresolved row. A run is never made free by ending it "failed" with nothing recorded
       const ours = mine.outcome === 'failed' && mine.cause === 'ours';
       // The run the runner reported is carried whatever else it named: it is where the relay's arrival is looked for (never another run's). Which fault rows are read does not follow it (no turn named: every row of the job)
-      const runner = mine.outcome !== 'failed' ? null : { turns: mine.turns ?? null, run: mine.run ?? null, hint: ours ? ('ours' as const) : mine.cause === 'agent' ? ('agent' as const) : ('none' as const), basis: ours ? (mine.basis ?? null) : null };
+      const runner = mine.outcome !== 'failed' ? null : { turns: mine.turns ?? null, run: mine.run ?? null, hint: ours ? ('ours' as const) : mine.cause === 'agent' ? ('agent' as const) : ('none' as const), basis: ours ? (mine.basis ?? null) : null, judgedAt: mine.judgedAt ?? mine.now };
       // A finish honors a pool cutoff Orbit decided for this job (`finish`): such a job ends as `pool` (ours, given back), never as the outcome the runner reports after its keys were ended for our own capacity
       await endJob(jobId, mine.outcome, ours ? 'error' : null, mine.now, advance, undefined, true, runner, true, { generation: guard.generation, brick: guard.brick, intentFirst: guard.intentFirst && round === 0, owner: round === 0 ? guard.owner : undefined, note, startNextAt: guard.startNextAt }, report);
     }
@@ -3273,7 +3276,7 @@ const END_TRIES = 4;
  * `outside` false writes only our own tables (the Brick's purge ends its jobs this way, so a slow provider or backup never holds the purge):
  * the machine, its browser and the agent's turn are left to the purge's own removal of the machine.
  */
-async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', endedBy: EndedBy | null, now: Date, advance = true, only?: string, outside = true, runner: { turns: number[] | null; run?: string | null; /** What the runner said the cause was: `ours` is judged from the rows and bounded; any other is a hint read against the rows of the named turns. */ hint?: 'ours' | 'agent' | 'none'; /** What a failure as ours rests on, checked here before it counts (see `sharedBasisHolds`). */ basis?: FinishBasis | null } | null = null, finish = false, guard: EndGuard = {}, report: EndReport = {}): Promise<void> {
+async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', endedBy: EndedBy | null, now: Date, advance = true, only?: string, outside = true, runner: { turns: number[] | null; run?: string | null; /** What the runner said the cause was: `ours` is judged from the rows and bounded; any other is a hint read against the rows of the named turns. */ hint?: 'ours' | 'agent' | 'none'; /** What a failure as ours rests on, checked here before it counts (see `sharedBasisHolds`). */ basis?: FinishBasis | null; /** When that basis is judged (a kept intent's own moment); else `now`. */ judgedAt?: Date } | null = null, finish = false, guard: EndGuard = {}, report: EndReport = {}): Promise<void> {
   // A finish reported by the runner honors a committed pool cutoff (Orbit decided to end this job for its own capacity: its keys were ended and the runner's own failure, or "done", follows from that). It is ended as
   // `pool` instead (stopped, ours: its time given back, never counted, with the words the person is told). The decision is read first; and again under the cutoff lock in the very transaction that writes the ending,
   // because a cutoff that commits between the two would otherwise lose to a finish that has already read "not decided". A cutoff takes the same lock and only decides for a job that is still on
@@ -3450,7 +3453,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
         if (judging && (runnerJudged || hintJudged)) {
           await lockPerson(tx, ref.personId);
           // The runner gave up because Orbit kept the computer from the person (another job was on it): Orbit's own doing, given back and never counted, once Orbit's records confirm it. Otherwise judged as any failure of ours
-          verdict = runnerJudged && judging.basis === 'browser_shared' && (await sharedBasisHolds(tx, { id: jobId, botId, personId: ref.personId }, limits, now)) ? SHARED_VERDICT : await decideRunnerFinish(tx, limits, ref, judging.turns, now, { run: judging.run ?? null, hint: judging.hint });
+          verdict = runnerJudged && judging.basis === 'browser_shared' && (await sharedBasisHolds(tx, { id: jobId, botId, personId: ref.personId }, limits, judging.judgedAt ?? now)) ? SHARED_VERDICT : await decideRunnerFinish(tx, limits, ref, judging.turns, now, { run: judging.run ?? null, hint: judging.hint });
         }
         const given = !verdict || verdict.state === 'given';
         const counted = verdict?.state === 'given' && verdict.counted;
@@ -4295,6 +4298,8 @@ export async function requestHandoverAs(
       async (tx) => {
         const row = await lockJobRow(tx, jobId);
         if (!row) return null;
+        // Only a job that is on can wait for its person: one back in line, or over, lands nothing and takes no lock on the computer (CodeRabbit on #1057). Its row is locked, so this status is the one the write below would find
+        if (row.status !== 'running' && row.status !== 'waiting') return { landed: 0, shared: false };
         // A wait that needs the computer to itself also holds the computer's row (FOR SHARE) to the end of this write: the claim that puts a job on the machine holds it FOR UPDATE, so the two are one after the
         // other. A claim that came first is seen in the count below (this job is refused); one that comes after sees this job as a writer and waits in line. Job row first, then the computer's row: the order a pause
         // and an ending take them in (they lock the job, then write the computer's row), so this never waits in a cycle with them; the claim holds only the computer's row and its own queued job, never this one
@@ -4696,11 +4701,15 @@ async function leadFence(botId: string, epoch: number | null, now: Date, anyway 
   const mine = async () => epoch === null || (await renewTransition(botId, 'fencing', epoch));
   // The keyboard rule, before anything moves: more than one job on the computer and nobody's work becomes the person's. Control goes back to Brick in the write that ends the fence (only while this leader holds it)
   if ((await keyboardRule(botId)) === 'shared') {
+    // Control is Brick's again: Home gets what is true now (a final write the fence turned away, a change of language say, is made as the final one), as when nothing was the person's to take (CodeRabbit on #1057)
     if (epoch === null) {
       await setTakeOverCheck(botId, null);
+      showAfterHandsChanged(botId);
       return 'shared';
     }
-    return (await finishTransition(botId, 'fencing', epoch, 'agent', null)) ? 'shared' : 'lost';
+    if (!(await finishTransition(botId, 'fencing', epoch, 'agent', null))) return 'lost';
+    showAfterHandsChanged(botId);
+    return 'shared';
   }
   let rounds = 0;
   // The person chose to go on with a program still running (the fence could not stop it): said on the computer's row before they have the screen
@@ -5779,7 +5788,7 @@ export async function recordFinishIntent(jobId: string, input: FinishIntentInput
  * Ends a job as its kept intent said, only while Brick has it (checked in the very write that lands the ending: a take-over that wins leaves the intent pending, for a later pass after the hand-back), as of the moment the
  * runner committed (`at`: the wait for this pass is not the person's time). True only when THIS call wrote the ending (two passes that select the same intent never both count it). Safe to say twice.
  */
-async function completeIntent(intent: { jobId: string; outcome: string; why: string | null; cause: string | null; turns: number[]; run: string | null; basis: string | null }, at: Date, startNextAt?: Date): Promise<boolean> {
+async function completeIntent(intent: { jobId: string; outcome: string; why: string | null; cause: string | null; turns: number[]; run: string | null; basis: string | null; createdAt: Date }, at: Date, startNextAt?: Date): Promise<boolean> {
   const done = await finishWith(intent.jobId, saidByIntent(intent, at), { brick: true, startNextAt });
   return done.ended;
 }

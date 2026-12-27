@@ -2301,6 +2301,38 @@ run('a Brick’s computer, in a real database', () => {
       expect(await row(b.job.id)).toMatchObject({ status: 'queued', queuedFor: 'turn' });
     });
 
+    it('a job back in line (a delayed ask) lands nothing and takes no lock on the computer: it answers even while the computer’s row is held (CodeRabbit on #1057)', async () => {
+      const { sara, a } = await oneReader();
+      await prisma.computerJob.update({ where: { id: a }, data: { status: 'queued', startedAt: null, stretchStarted: null } });
+      const before = await row(a);
+      let free: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        free = resolve;
+      });
+      let locked: () => void = () => undefined;
+      const isLocked = new Promise<void>((resolve) => {
+        locked = resolve;
+      });
+      const holder = prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT 1 AS one FROM "brick_computers" WHERE "bot_id" = ${sara.brickId} FOR UPDATE`;
+          locked();
+          await held;
+        },
+        { timeout: 20_000 },
+      );
+      await isLocked;
+      try {
+        const answer = await Promise.race([requestHandoverAs(a, 'signin', minutes(1)), new Promise<'blocked'>((resolve) => setTimeout(() => resolve('blocked'), 3000))]);
+        expect(answer).not.toBe('blocked');
+        expect(answer).toMatchObject({ refused: null });
+      } finally {
+        free();
+        await holder;
+      }
+      expect(await row(a)).toEqual(before);
+    });
+
     it('a job whose ending is already decided is not told browser_shared (it is not to ask again): the hand-over is refused with nothing to say, as before', async () => {
       const { a } = await twoReaders();
       expect(await recordFinishIntent(a, { outcome: 'failed', cause: 'agent', why: null, turns: null, run: null, generation: 0, epoch: 0 })).toMatchObject({ ok: true });
@@ -2512,6 +2544,18 @@ run('a Brick’s computer, in a real database', () => {
           const pool = await twoReaders();
           expect(await commit(pool.a, minutes(11), 'pool')).toMatchObject({ ok: true, pending: { basis: null } });
           expect(await prisma.computerFinishIntent.findUnique({ where: { jobId: pool.a } })).toMatchObject({ basis: null });
+        });
+
+        it('the basis is judged at the moment the runner committed: its finish arriving later, and the sweep, judge it alike (CodeRabbit on #1057)', async () => {
+          for (const by of ['finish', 'sweep'] as const) {
+            const { a, b } = await twoReaders();
+            // The job beside ended at minute 1; the intent at minute 12 is inside the 12-minute window, a judgment at minute 15 would not be
+            await finishJob(b, 'done', minutes(1));
+            await commit(a, minutes(12));
+            if (by === 'finish') await finishJobUnder(a, null, 'failed', minutes(15), busy, 'ours', null, 'run-1');
+            else expect(await completeFinishIntents(new Date(minutes(12).getTime() + FINISH_INTENT_GRACE_MS + 1000), 50)).toBeGreaterThanOrEqual(1);
+            expect(await decision(a)).toMatchObject({ state: 'given', basis: 'orbit_fault', reason: 'browser_shared' });
+          }
         });
 
         it('an intent that calls the failure the agent’s is not made free by the basis it keeps', async () => {

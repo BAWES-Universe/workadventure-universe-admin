@@ -234,6 +234,18 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
       expect(await mintJobToken(jobId, 'model', NOW)).toMatchObject({ token: expect.any(String) });
     });
 
+    it('the Home page is told when a take over is refused as shared and control goes back to Brick (a final write the fence turned away is made)', async () => {
+      const shown = showAfterHandsChanged as jest.Mock;
+      const { sara, jobId } = await running('shared-home');
+      await prisma.computerJob.update({ where: { id: jobId }, data: { writes: false } });
+      const reader = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Read', writes: false }, NOW);
+      if (!reader.ok) throw new Error('no reader');
+      shown.mockClear();
+      expect(await takeOver(sara.brickId, sara.id, NOW)).toEqual({ ok: false, reason: 'shared' });
+      expect((await readControl(sara.brickId))?.state).toBe('agent');
+      expect(shown).toHaveBeenCalledWith(sara.brickId);
+    });
+
     it('a job asked for while the fence is pending waits in line, and runs once the job the person had ends', async () => {
       const { sara, jobId } = await running();
       await prisma.computerJob.update({ where: { id: jobId }, data: { writes: false } });
