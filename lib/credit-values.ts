@@ -187,6 +187,8 @@ export interface RuleFacts {
   lotExpiresAt: Date | null;
   lotExpiresInDays: number | null;
   settlement: Settlement;
+  /** What the admin typed for a bill to one person, in US cents. */
+  priceCents?: number | null;
 }
 
 /** Whether the rule's claim period is open at a moment. */

@@ -2698,6 +2698,8 @@ model MeterGrant {
   givenById   String    @map("given_by_id")
   // What was agreed, for extra usage to be billed
   note        String?   @db.VarChar(1000)
+  // The price the admin typed for extra usage to be billed, in US cents
+  priceCents  Int?      @map("price_cents")
   billedAt    DateTime? @map("billed_at")
   // Taken back before it started: it never ran, and its dates stay as they were given
   cancelledAt DateTime? @map("cancelled_at")
@@ -2961,6 +2963,8 @@ model GrantRule {
   // free (a gift, never owed) or to_bill (agreed with the person outside the product; the note and the reference say what)
   settlement          String    @default("free") @db.VarChar(10)
   agreementNote       String?   @map("agreement_note") @db.VarChar(1000)
+  // The price the admin typed, in US cents. Only for credit billed to one person
+  priceCents          Int?      @map("price_cents")
   agreementRef        String?   @map("agreement_ref") @db.VarChar(120)
   createdById         String    @map("created_by_id")
   createdAt           DateTime  @default(now()) @map("created_at")
@@ -3016,6 +3020,7 @@ model CreditLot {
   // free or to_bill, copied from the rule. billedAt can only be said of to_bill; a gift is never owed.
   settlement       String    @default("free") @db.VarChar(10)
   billedAt         DateTime? @map("billed_at")
+  priceCents       Int?      @map("price_cents")
   // Where a replacement lot came from
   refundOfHoldId   String?   @map("refund_of_hold_id")
   note             String?   @db.VarChar(1000)

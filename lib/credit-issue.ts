@@ -251,6 +251,7 @@ async function issueOne(tx: Tx, rule: RuleFacts, personId: string, now: Date, se
         startsAt: plan.startsAt,
         expiresAt: plan.expiresAt,
         settlement: rule.settlement,
+        priceCents: rule.priceCents ?? null,
       },
     ],
     skipDuplicates: true,

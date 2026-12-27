@@ -515,14 +515,26 @@ run('usage for people, and cost for us, in a real database', () => {
       expect((await memberUsage(sara.id, NOW)).chat.left).toBeCloseTo(1 - 30 / 150, 5);
     });
 
+    it('refuses extra usage to be billed without the price the admin typed, and gives nothing', async () => {
+      await setUp();
+      const sara = await person('sara');
+      asAdmin();
+      for (const priceCents of [undefined, 0, -5, 12.5, '20']) {
+        const refused = await personPost(body('POST', `/api/admin/users/${sara.id}/extra-usage`, { grantKey: randomUUID(), amount: 'five', endsAt: new Date(Date.now() + 10 * 86_400_000).toISOString(), settlement: 'to_bill', priceCents }), { params: Promise.resolve({ id: sara.id }) });
+        expect(refused.status).toBe(400);
+      }
+      expect(await prisma.meterGrant.count({ where: { personId: sara.id } })).toBe(0);
+    });
+
     it('answers an open request, and gives the person room in computer time too', async () => {
       await setUp();
       const sara = await person('sara');
       await spendComputer(sara, 1_000, new Date());
       await askForMore(sara.id);
       asAdmin();
-      const given = await personPost(body('POST', `/api/admin/users/${sara.id}/extra-usage`, { grantKey: randomUUID(), amount: 'five', endsAt: new Date(Date.now() + 10 * 86_400_000).toISOString(), settlement: 'to_bill', note: 'Agreed with Sara' }), { params: Promise.resolve({ id: sara.id }) });
+      const given = await personPost(body('POST', `/api/admin/users/${sara.id}/extra-usage`, { grantKey: randomUUID(), amount: 'five', endsAt: new Date(Date.now() + 10 * 86_400_000).toISOString(), settlement: 'to_bill', priceCents: 2_000, note: 'Agreed with Sara' }), { params: Promise.resolve({ id: sara.id }) });
       expect(given.status).toBe(201);
+      expect(await prisma.meterGrant.findFirst({ where: { personId: sara.id }, select: { priceCents: true } })).toEqual({ priceCents: 2_000 });
       expect(await openRequests()).toEqual([]);
       expect(await prisma.meterRequest.count({ where: { personId: sara.id, answeredAt: { not: null } } })).toBe(1);
       const usage = await memberUsage(sara.id, new Date());

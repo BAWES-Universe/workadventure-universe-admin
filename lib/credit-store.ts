@@ -73,6 +73,7 @@ export function ruleFacts(row: RuleRow): RuleFacts {
     lotExpiresAt: row.lotExpiresAt,
     lotExpiresInDays: row.lotExpiresInDays,
     settlement: row.settlement as Settlement,
+    priceCents: row.priceCents ?? null,
   };
 }
 

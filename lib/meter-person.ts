@@ -23,6 +23,7 @@ export interface PersonGrant {
   settlement: 'gift' | 'to_bill';
   billedAt: string | null;
   note: string | null;
+  priceCents: number | null;
 }
 
 export interface PersonUsage {
@@ -93,6 +94,7 @@ export async function personUsage(personId: string, now: Date = new Date(), view
       settlement: row.settlement === 'to_bill' ? 'to_bill' : 'gift',
       billedAt: row.billedAt?.toISOString() ?? null,
       note: row.note,
+      priceCents: row.priceCents ?? null,
     };
   }
   const base = settings.memberAllowanceMicros;

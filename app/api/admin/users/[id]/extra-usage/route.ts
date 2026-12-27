@@ -6,6 +6,7 @@ import { GrantKeyUsed, GrantRefused, changeGrant, endGrantNow, markGrantBilled, 
 import { answerRequests } from '@/lib/meter-requests';
 import { wakeWaitingItems } from '@/lib/brick-items';
 import { personUsage } from '@/lib/meter-person';
+import { isPriceCents } from '@/lib/bill-price';
 
 export const runtime = 'nodejs';
 
@@ -48,7 +49,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 }
 
 /**
- * POST /api/admin/users/:id/extra-usage { grantKey, amount: double | five | none, endsAt, settlement: gift | to_bill, note? } - gives
+ * POST /api/admin/users/:id/extra-usage { grantKey, amount: double | five | none, endsAt, settlement: gift | to_bill, note?, priceCents? } - gives
  * extra usage from now until `endsAt`. `grantKey` makes it once (the sheet makes one when it opens, so a double tap gives it once).
  * Giving it answers whatever the person asked for. Nothing is charged here: "to_bill" only records what was agreed outside.
  */
@@ -69,6 +70,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (body.settlement !== 'gift' && body.settlement !== 'to_bill') return NextResponse.json({ error: 'settlement must be gift or to_bill' }, { status: 400 });
   if (typeof body.grantKey !== 'string' || !body.grantKey) return NextResponse.json({ error: 'grantKey is required' }, { status: 400 });
   if (body.note !== undefined && body.note !== null && typeof body.note !== 'string') return NextResponse.json({ error: 'note must be text' }, { status: 400 });
+  // What is billed says its price, typed by the admin: the person is told it
+  if (body.settlement === 'to_bill' && !isPriceCents(body.priceCents)) return NextResponse.json({ error: 'Type the price in US dollars' }, { status: 400 });
+  const priceCents = body.settlement === 'to_bill' ? (body.priceCents as number) : null;
   // A grant key belongs to one person: the same key for someone else is a different grant, so it is refused rather than reused
   const key = `${id}:${body.grantKey}`;
   // Never cut short: two long keys sharing their first part would otherwise become one stored key
@@ -103,6 +107,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
             endsAt,
             givenById: admin.id,
             note: typeof body.note === 'string' ? body.note : null,
+            priceCents,
           },
           tx,
         );
@@ -135,7 +140,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 }
 
 /**
- * PATCH /api/admin/users/:id/extra-usage { grantKey, action: change | end | billed, amount?, endsAt?, note? } - "Change" a running
+ * PATCH /api/admin/users/:id/extra-usage { grantKey, action: change | end | billed, amount?, endsAt?, note?, priceCents? } - "Change" a running
  * extra usage's amount, end or note; "End it now"; or "Mark as billed" for extra usage that was to be billed (a gift is never owed).
  */
 export async function PATCH(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -162,7 +167,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     } else if (body.action === 'end') {
       await endGrantNow(body.grantKey, now);
     } else if (body.action === 'change') {
-      const change: { multiplier?: number | null; noLimit?: boolean; endsAt?: Date; note?: string | null } = {};
+      const change: { multiplier?: number | null; noLimit?: boolean; endsAt?: Date; note?: string | null; priceCents?: number } = {};
       if (body.amount !== undefined) {
         const amount = typeof body.amount === 'string' ? AMOUNTS[body.amount] : undefined;
         if (!amount) return NextResponse.json({ error: 'amount must be double, five or none' }, { status: 400 });
@@ -177,6 +182,10 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       if (body.note !== undefined) {
         if (body.note !== null && typeof body.note !== 'string') return NextResponse.json({ error: 'note must be text' }, { status: 400 });
         change.note = body.note as string | null;
+      }
+      if (body.priceCents !== undefined) {
+        if (!isPriceCents(body.priceCents)) return NextResponse.json({ error: 'Type the price in US dollars' }, { status: 400 });
+        change.priceCents = body.priceCents;
       }
       await changeGrant(body.grantKey, change, now);
     } else {
