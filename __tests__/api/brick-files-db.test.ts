@@ -714,6 +714,18 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   }, 60_000);
 
+  it('writes nothing for what still waits when one handout sees all of it', async () => {
+    const named = await file(otherBrickId, people.omar.id);
+    const turnAt = new Date(Date.now() - 60_000);
+    await prisma.botFileRemoval.create({ data: { botId: brickId, bucket: named.bucket!, fileId: named.fileId!, turnAt } });
+    expect(await listed()).toEqual([]);
+    expect((await prisma.botFileRemoval.findFirstOrThrow({ where: { botId: brickId } })).turnAt).toEqual(turnAt);
+    // Its place is kept, and it goes as soon as nothing names it
+    await prisma.botFile.delete({ where: { id: named.id } });
+    expect(await listed()).toEqual([named.fileId]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
   it('the release step for going back moves to the older table only what nothing names', async () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     await prisma.botFileRemovalEarlier.deleteMany({ where: { botId: brickId } });

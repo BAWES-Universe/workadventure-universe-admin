@@ -550,8 +550,8 @@ const LOOKED_AT = 500;
  * listed by itself (a Forget, days up, a refused add) also waits while a list of what was shared nearby names it. A link
  * holds a file only when it may be the uploader's (isElsewhere).
  *
- * One handout looks at those that have waited longest for a turn. What it looks at goes to the back, so what still waits
- * never stands in front of what can go.
+ * One handout looks at those that have waited longest for a turn. What it hands out goes to the back, and so does what still
+ * waits when there is more than one handout looks at, so neither stands in front of what can go.
  *
  * The older table holds what the release before listed. It is handed out as that release does, at once, and nothing is added
  * to it: that release hands out every row of it, also while an old and a new server run side by side or after going back.
@@ -582,7 +582,8 @@ export async function pendingFileRemovals(botId?: string, take = 100): Promise<F
         const waits = named.rows.has(fileId) || (waitsForLists && named.lists.has(fileId));
         // One that can go and has no room here keeps its place for the next handout
         if (!waits && asked.length >= take) continue;
-        looked.push(id);
+        // One that waits goes to the back only when there are more to look at: with all of them seen each time, nothing is written
+        if (!waits || waiting.length === LOOKED_AT) looked.push(id);
         if (waits) continue;
         asked.push({ id, bucket, fileId });
         handed.push(id);
