@@ -27,7 +27,7 @@ import { heldInstantTools, holdInstantTool } from '@/lib/instant/held';
 import { INSTANT_PRICE_VERSION, instantCallFeeMicros, instantListedPrices } from '@/lib/instant/values';
 import { createBrick } from '@/lib/brick-create';
 import { getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
-import { readStops } from '@/lib/stops';
+import { readStops, readWorking } from '@/lib/stops';
 import { announceStops } from '@/lib/stops/announce';
 import { noteStopped } from '@/lib/stops/noticed';
 import { codeJobPauseNow, getCodeJobPause, pauseCodeJobs } from '@/lib/workbench/state';
@@ -223,6 +223,12 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect(await tellings()).toHaveLength(1);
     await announceStops(later(25 + 24 * 60 + 1));
     expect((await tellings()).map((row) => row.text).pop()).toBe('Computer work is going again.');
+  });
+
+  it('calls nothing working that it does not check', async () => {
+    const keys = (await readWorking(await readStops())).map((row) => row.key);
+    expect(keys).not.toContain('ai');
+    expect(keys).not.toContain('apps');
   });
 
   it('two asks at once tell a stop with no time of its own once', async () => {

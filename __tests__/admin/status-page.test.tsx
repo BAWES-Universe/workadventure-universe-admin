@@ -24,7 +24,7 @@ const stop = {
   link: { label: 'Open the service’s account page', href: 'https://dashboard.composio.dev' },
   action: 'try-again',
 };
-const working = [{ key: 'ai', name: 'AI replies', detail: '1,204 answers in the last 24 hours' }];
+const working = [{ key: 'computers', name: 'Brick computers', detail: '3 are on' }];
 const answer = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body });
 
 beforeEach(() => {
@@ -46,7 +46,7 @@ it('says what broke, who notices, the fix and what happens next, with one link t
   expect(screen.getByText('4 people. Their Bricks can’t use it for now.')).toBeInTheDocument();
   expect(screen.getByText('Add credit at that service.')).toBeInTheDocument();
   expect(screen.getByRole('link', { name: /Open the service’s account page/ })).toHaveAttribute('href', 'https://dashboard.composio.dev');
-  expect(screen.getByTestId('working-ai')).toHaveTextContent('Working. 1,204 answers in the last 24 hours');
+  expect(screen.getByTestId('working-computers')).toHaveTextContent('Working. 3 are on');
   // Nothing here can stop anything
   expect(screen.queryByRole('button', { name: /pause|stop/i })).not.toBeInTheDocument();
 });

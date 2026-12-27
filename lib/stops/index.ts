@@ -249,7 +249,10 @@ export async function readStops(now: Date = new Date()): Promise<Stop[]> {
 
 const count = (n: number, one: string, many = `${one}s`): string => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
 
-/** The rest, each with one true fact about the last day. A thing that is not set up on this server has no line. */
+/**
+ * The rest, each with one true fact about the last day. Only what has a check behind it gets a line: AI replies and connected
+ * Apps have none yet, so calling them working would be a guess. A thing that is not set up on this server has no line either.
+ */
 export async function readWorking(stops: Stop[], now: Date = new Date(), today: Date | null = null): Promise<Working[]> {
   // The viewer's own "today" when it is one, else the last 24 hours
   const sinceTheirs = today !== null && today.getTime() <= now.getTime() && now.getTime() - today.getTime() <= 26 * 60 * 60_000;
@@ -257,15 +260,9 @@ export async function readWorking(stops: Stop[], now: Date = new Date(), today: 
   const period = sinceTheirs ? 'today' : 'in the last 24 hours';
   const stopped = new Set(stops.map((stop) => stop.key));
   const rows: Working[] = [];
-  const answers = await prisma.meterEvent.count({ where: { kind: 'model_call', pool: 'chat', occurredAt: day } });
-  rows.push({ key: 'ai', name: 'AI replies', detail: `${count(answers, 'answer')} ${period}` });
   if (getComputerProvider() && !stopped.has('computers') && !stopped.has('computer-route')) {
     const on = await prisma.brickComputer.count({ where: { machine: { in: ['waking', 'working', 'restoring'] } } });
     rows.push({ key: 'computers', name: 'Brick computers', detail: `${on} ${on === 1 ? 'is' : 'are'} on` });
-  }
-  if (getAdapter() && !stopped.has('apps')) {
-    const uses = await prisma.meterEvent.count({ where: { kind: 'app_use', occurredAt: day } });
-    rows.push({ key: 'apps', name: 'Connected Apps', detail: `${count(uses, 'use')} ${period}` });
   }
   if (getAdapter()?.instant && !stopped.has('instant')) {
     const runs = await prisma.instantRun.count({ where: { state: 'succeeded', finishedAt: day } });

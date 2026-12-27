@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { AppWindow, CircleCheck, ExternalLink, Loader2, Monitor, Plug, Sparkles, ZapOff, type LucideIcon } from 'lucide-react';
+import { AppWindow, CircleCheck, ExternalLink, Loader2, Monitor, ZapOff, type LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { LoadError, LoadingRows, PageHeader } from '../components/ds';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
@@ -23,7 +23,7 @@ interface Status {
 
 const REFRESH_MS = 30_000;
 const NUMBERS = ['one', 'two', 'three', 'four', 'five'];
-const WORKING_ICON: Record<string, LucideIcon> = { ai: Sparkles, computers: Monitor, apps: Plug, instant: AppWindow };
+const WORKING_ICON: Record<string, LucideIcon> = { computers: Monitor, instant: AppWindow };
 
 export function statusTitle(stops: number): string {
   if (stops === 0) return 'Everything works';
@@ -183,23 +183,25 @@ export default function StatusPage() {
           {status.stops.map((stop) => (
             <StopCard key={stop.key} stop={stop} busy={busy} run={(one, action) => void run(one, action)} />
           ))}
-          <ul className="grid min-w-0 rounded-[22px] border border-border bg-card px-4">
-            {status.working.map((row) => {
-              const Icon = WORKING_ICON[row.key] ?? Sparkles;
-              return (
-                <li key={row.key} className="flex min-w-0 items-center gap-3 border-b border-border py-3.5 last:border-0" data-testid={`working-${row.key}`}>
-                  <span aria-hidden="true" className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-green-500/10 text-green-500">
-                    <Icon className="h-4 w-4" />
-                  </span>
-                  <span className="grid min-w-0 flex-1 gap-0.5">
-                    <strong className="text-sm font-semibold leading-snug">{row.name}</strong>
-                    <span className="text-xs leading-snug text-muted-foreground">Working. {row.detail}</span>
-                  </span>
-                  <CircleCheck aria-hidden="true" className="h-5 w-5 shrink-0 text-green-500" />
-                </li>
-              );
-            })}
-          </ul>
+          {status.working.length > 0 && (
+            <ul className="grid min-w-0 rounded-[22px] border border-border bg-card px-4">
+              {status.working.map((row) => {
+                const Icon = WORKING_ICON[row.key] ?? AppWindow;
+                return (
+                  <li key={row.key} className="flex min-w-0 items-center gap-3 border-b border-border py-3.5 last:border-0" data-testid={`working-${row.key}`}>
+                    <span aria-hidden="true" className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-green-500/10 text-green-500">
+                      <Icon className="h-4 w-4" />
+                    </span>
+                    <span className="grid min-w-0 flex-1 gap-0.5">
+                      <strong className="text-sm font-semibold leading-snug">{row.name}</strong>
+                      <span className="text-xs leading-snug text-muted-foreground">Working. {row.detail}</span>
+                    </span>
+                    <CircleCheck aria-hidden="true" className="h-5 w-5 shrink-0 text-green-500" />
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </>
       )}
     </div>
