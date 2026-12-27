@@ -17,6 +17,15 @@ import { createGiftFor, issuerFor } from '@/lib/grants-admin';
 import { ensureIssued } from '@/lib/credit-issue';
 import { getFundingAccount, platformAccount, PLATFORM_ACCOUNT_ID } from '@/lib/credit-funding';
 import { saveMeterSettings } from '@/lib/meter';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { memberUsage } from '@/lib/meter-usage';
+import { requestExtraUsage } from '@/lib/meter-ask';
+
+// The person's own number per window, so one test can make it 0, as a super admin's exception does
+jest.mock('@/lib/credit-replies', () => {
+  const actual = jest.requireActual('@/lib/credit-replies');
+  return { ...actual, repliesPerWindowFor: jest.fn(actual.repliesPerWindowFor) };
+});
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -167,6 +176,28 @@ run('the People page', () => {
     // Ended, so the right figure can be given
     await give('a4', '5');
     expect(await extraFor(lina, 'replies', new Date())).toBe(5);
+  });
+
+  it('replies given to someone whose own number is 0 show as theirs, with nothing to ask for until they are used', async () => {
+    const own = jest.mocked(repliesPerWindowFor);
+    const usual = own.getMockImplementation()!;
+    own.mockResolvedValue(0);
+    try {
+      expect((await memberUsage(lina)).chat).toMatchObject({ words: 'out', canAskForMore: true });
+      await givePersonExtra({ grantKey: 'zero', personId: lina, what: 'replies', amount: '5', endsAt: soon }, admin, new Date());
+      const chat = async () => (await memberUsage(lina)).chat;
+      // Before there is a window
+      expect(await chat()).toMatchObject({ left: 1, words: 'plenty', replies: { available: 5, total: 5, running: false } });
+      expect((await chat()).canAskForMore).toBeUndefined();
+      expect(await requestExtraUsage(lina, 'replies')).toEqual({ status: 'not_used_up' });
+      expect(await prisma.meterRequest.count({ where: { personId: lina, answeredAt: null } })).toBe(0);
+      // With a window that has ended
+      await prisma.replyWindow.create({ data: { key: `ua:person:${lina}`, startedAt: new Date(Date.now() - 30 * 3_600_000) } });
+      expect(await chat()).toMatchObject({ words: 'plenty', replies: { available: 5, total: 5, running: false } });
+    } finally {
+      await prisma.replyWindow.deleteMany({ where: { key: `ua:person:${lina}` } });
+      own.mockImplementation(usual);
+    }
   });
 
   it('money that cannot be put in their name is not given, keeps their ask open, and never arrives later', async () => {
