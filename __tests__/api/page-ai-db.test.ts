@@ -22,6 +22,7 @@ import { readFileSync } from 'node:fs';
 import { safeGet, safeRequest } from '@/lib/ai-key-fetch';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { RECHECK_MS } from '@/lib/key-recheck';
+import { recordReply } from '@/lib/ai-key-health';
 import { checkReplyAllowance } from '@/lib/reply-limits';
 import { encryptApiKey } from '@/lib/encryption';
 import { runPageAiSweep } from '@/lib/page-ai/sweep';
@@ -486,6 +487,29 @@ run('AI inside pages, in a real database', () => {
       expect(checks()).toBe(1);
       expect(await keyRow(key)).toMatchObject({ downSince: null, failedReplies: 0 });
     } finally {
+      await prisma.botsAiProvider.delete({ where: { providerId: key } });
+    }
+  });
+
+  it('leaves the key Working when a reply works while the page’s check of it is out', async () => {
+    const key = await ownKey('openai', 'openai', 'https://api.openai.com/v1');
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    try {
+      const page = await pageOnKey(key);
+      keyProvider(403, 403);
+      (safeRequest as jest.Mock).mockImplementation(async (...call: unknown[]) => {
+        if (isCheck(call)) await held;
+        return { ok: true, status: 403, body: 'no' };
+      });
+      await useWithKey(page);
+      await until(async () => checks() === 1);
+      await recordReply(key, { ok: true });
+      release();
+      await pause(500);
+      expect(await keyRow(key)).toMatchObject({ downSince: null, downReason: null });
+    } finally {
+      release();
       await prisma.botsAiProvider.delete({ where: { providerId: key } });
     }
   });

@@ -742,25 +742,15 @@ async function canBeServed(key: Pick<KeyRow, 'providerId' | 'model' | 'settings'
 }
 
 /**
- * A use of AI inside a page was refused in a way that may be about the key or only about that one request: the key check, with its own
- * fixed chat request, decides, so the key is marked Down only when that says so too (an unanswered check leaves it as it is). At most one
- * such check every 5 minutes for a key, claimed on `healthCheckedAt`; a key that is Down already is `recheckIfDue`'s.
+ * A use of AI inside a page was refused in a way that may be about the key or only about that one request, so it is checked as a
+ * refused reply is (`checkAfterReply`): the check decides, at most one in RECHECK_MS for a key, and a reply that works meanwhile
+ * ends it, so a key that just answered is not marked Down. A key that is Down already is `recheckIfDue`'s.
  */
 export async function checkAfterRefusal(providerId: string, now = new Date()): Promise<void> {
-  const key = await prisma.botsAiProvider.findUnique({ where: { providerId }, select: KEY_SELECT });
+  const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null }, downSince: null }, select: KEY_SELECT });
   if (!key) return;
-  const claimed = await prisma.botsAiProvider.updateMany({
-    where: {
-      providerId,
-      ownerId: { not: null },
-      downSince: null,
-      // Only for the key as it was read: a late report about an edited key leaves the new one its check
-      ...keyConfigWhere(key),
-      OR: [{ healthCheckedAt: null }, { healthCheckedAt: { lt: new Date(now.getTime() - RECHECK_MS) } }],
-    },
-    data: { healthCheckedAt: now },
-  });
-  if (claimed.count > 0) await checkAndRecord(key, { afterReply: true });
+  const run = await nameRefusalRun(key);
+  if (run) await checkAfterReply(key, run, undefined, now);
 }
 
 /**
