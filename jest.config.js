@@ -35,10 +35,15 @@ const customJestConfig = {
 
 // createJestConfig is exported this way to ensure that next/jest can load the Next.js config which is async. The database suites (ROLES_DB_TEST) share ONE
 // database and its settings rows (the Instant limits, the meter, the bot limits): they run one at a time, whichever command starts jest, so one suite can never
-// delete or reseed what another is reading. The flag is read AFTER next/jest has loaded the .env files (a flag set in .env.test is not in the environment
+// delete or reseed what another is reading. The exception is DB_WORKER_PORT_BASE (jest.setup.js): there every worker has its own server. The flag is read AFTER next/jest has loaded the .env files (a flag set in .env.test is not in the environment
 // before that), so it is read inside the async config, never when this file is first evaluated
 const withNextConfig = createJestConfig(customJestConfig)
 module.exports = async () => {
   const config = await withNextConfig()
-  return { ...config, ...(process.env.ROLES_DB_TEST ? { maxWorkers: 1 } : {}) }
+  return {
+    ...config,
+    ...(process.env.ROLES_DB_TEST && !process.env.DB_WORKER_PORT_BASE ? { maxWorkers: 1 } : {}),
+    // Side by side on a small CI runner a database test that takes 4 s alone can pass 10 s
+    ...(process.env.DB_WORKER_PORT_BASE ? { testTimeout: 30000 } : {}),
+  }
 }

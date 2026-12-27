@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { Prisma } from '@prisma/client';
+import { Prisma, type BotsAiProvider } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { endTaskCards } from '@/lib/bot-actions';
 import { OWN_KEY_PREFIX, UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
-import { recheckIfDue } from '@/lib/ai-key-health';
+import { checkAndRecord, recheckIfDue } from '@/lib/ai-key-health';
+import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
+import { noModelWorks } from '@/lib/ai-key-model-list';
+import { AI_KEY_KINDS } from '@/lib/ai-key-kinds';
 import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
@@ -509,7 +512,7 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
   // A check runs only while its goal is on, even a check the owner paused itself (pausing a goal moves only the checks that are on)
   if (row.parentId && !(await goalIsOn(tx, row.parentId))) return { ok: false, status: 409, code: 'needs_goal', error: 'A check runs only while its goal is on' };
   // Only a Brick that is on and still its owner's runs anything
-  const bot = await tx.bot.findUnique({ where: { id: row.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true } });
+  const bot = await tx.bot.findUnique({ where: { id: row.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true, aiModel: true } });
   if (!bot?.enabled || bot.deletedAt || bot.roomId !== null || bot.ownerId !== row.ownerId) return { ok: false, status: 409, code: 'off', error: 'This Brick is switched off' };
   // One run of an item at a time: while one is running it is busy, and while one that was asked for still waits, that is the answer
   let open = await tx.brickItemRun.findFirst({ where: { itemId: row.id, OR: [{ state: 'queued' }, { state: 'claimed', leaseUntil: { gt: now } }] }, orderBy: { claimedAt: 'desc' }, select: { id: true, state: true, claimedAt: true } });
@@ -527,7 +530,7 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
   if (row.kind !== 'reminder') {
     // `limits` was read before the transaction opened: reading it here would take a second connection while this one is held
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${row.ownerId}`}))`;
-    onUniverse = await paidByUniverse(tx, bot.aiProviderRef, bot.ownerId);
+    onUniverse = await paidByUniverse(tx, bot);
     const room = onUniverse ? await goalsRoom(row.ownerId, now, tx, roomSettings) : ({ ok: true } as const);
     if (!room.ok && room.noUsage) return { ok: false, status: 409, code: 'no_usage', error: NO_USAGE };
     if (!room.ok) return { ok: false, status: 409, code: 'no_room', until: room.resumesAt.toISOString(), error: 'Your usage for goals and tasks is used up for now' };
@@ -789,22 +792,45 @@ export interface RoomSettings {
 /**
  * Whether the server pays for a run of a Brick on this provider now: it is Universe AI or another of the server's providers, or a
  * personal key that is not the Brick owner's or is gone (the Brick is moved to Universe AI when it next asks), or its owner's own key
- * while it is Down and set to use Universe AI. The same answer the bot server gets when the run starts (lib/bot-ai-credentials.ts),
+ * set to use Universe AI while it is Down, or while no model the Brick may use on it works. The same answer the bot server gets when the run starts (lib/bot-ai-credentials.ts),
  * so usage is checked for whoever will pay.
  */
-export async function paidByUniverse(db: Tx | typeof prisma, ref: string | null, brickOwnerId: string | null): Promise<boolean> {
+export async function paidByUniverse(db: Tx | typeof prisma, brick: { aiProviderRef: string | null; ownerId: string | null; aiModel: string | null }): Promise<boolean> {
+  const { aiProviderRef: ref, ownerId: brickOwnerId } = brick;
   if (ref === UNIVERSE_AI_REF) return true;
   if (!ref) return false;
-  const key = await db.botsAiProvider.findUnique({ where: { providerId: ref }, select: { ownerId: true, downSince: true, ifDown: true } });
+  const key = await db.botsAiProvider.findUnique({ where: { providerId: ref }, select: { ownerId: true, downSince: true, ifDown: true, model: true, settings: true } });
   if (!key) return ref.startsWith(OWN_KEY_PREFIX);
   if (!key.ownerId || key.ownerId !== brickOwnerId) return true;
-  return !!key.downSince && key.ifDown !== 'stop';
+  // A Brick is in no universe, so no lend narrows what it may use
+  return key.ifDown !== 'stop' && (!!key.downSince || noModelWorks(brick, key, null));
 }
 
-/** The same as `paidByUniverse`, in SQL, for the Brick joined as `b`. */
-const PAID_BY_UNIVERSE_SQL = Prisma.sql`(b."ai_provider_ref" = ${UNIVERSE_AI_REF}
-  OR EXISTS (SELECT 1 FROM "bots_ai_providers" p WHERE p."provider_id" = b."ai_provider_ref"
-    AND (p."owner_id" IS NULL OR p."owner_id" IS DISTINCT FROM b."owner_id" OR (p."down_since" IS NOT NULL AND p."if_down" <> 'stop')))
+/** The kinds whose long model ids ("models/…") name the same model as the short one (`writeModelId`). Elsewhere they are two models. */
+const LONG_ID_KINDS = AI_KEY_KINDS.filter((info) => info.modelId === 'strip-models-prefix').map((info) => info.kind);
+
+/** A model's name as it may be marked: the one held, and the id its provider is asked with (`isRefusedModel`). */
+const markNames = (column: Prisma.Sql) => Prisma.sql`ARRAY[${column}, CASE WHEN m."longIds" THEN regexp_replace(${column}, '^models/', '') ELSE ${column} END]`;
+
+/**
+ * The same as `paidByUniverse`, in SQL, for the Brick joined as `b`. `m` is for `noModelWorks` with no lend: the model the Brick wants is
+ * marked, and the key's check model, the only other one, is marked, missing or calls no tools. A mark is kept under the id the provider is
+ * asked with, so where a provider has a long name for a model too, a Brick holding it is looked for both ways.
+ */
+export const PAID_BY_UNIVERSE_SQL = Prisma.sql`(b."ai_provider_ref" = ${UNIVERSE_AI_REF}
+  OR EXISTS (SELECT 1 FROM "bots_ai_providers" p
+    CROSS JOIN LATERAL (SELECT COALESCE(b."ai_model", p."model") AS "wanted", COALESCE(p."settings"::jsonb -> 'refusedModels', '{}'::jsonb) AS "marks",
+      p."settings"::jsonb -> 'modelFacts' -> p."model" AS "listed", p."settings"::jsonb ->> 'standIn' AS "stand",
+      COALESCE(p."settings"::jsonb ->> 'kind' IN (${Prisma.join(LONG_ID_KINDS)}), false) AS "longIds") m
+    WHERE p."provider_id" = b."ai_provider_ref"
+      AND (p."owner_id" IS NULL OR p."owner_id" IS DISTINCT FROM b."owner_id" OR (p."if_down" <> 'stop' AND (p."down_since" IS NOT NULL
+        OR (jsonb_exists_any(m."marks", ${markNames(Prisma.sql`m."wanted"`)})
+          AND (p."model" IS NULL OR jsonb_exists_any(m."marks", ${markNames(Prisma.sql`p."model"`)})
+            OR COALESCE(CASE WHEN jsonb_typeof(m."listed") = 'object' THEN m."listed" ->> 'tools' ELSE p."settings"::jsonb -> 'caps' ->> 'tools' END, '') = 'false')
+          -- ...nor the model that answered in the check model's place (standInOf), looked at only while that one is marked or missing
+          AND (NOT (p."model" IS NULL OR jsonb_exists_any(m."marks", ${markNames(Prisma.sql`p."model"`)}))
+            OR m."stand" IS NULL OR jsonb_exists_any(m."marks", ${markNames(Prisma.sql`m."stand"`)})
+            OR COALESCE(p."settings"::jsonb -> 'modelFacts' -> m."stand" ->> 'tools', '') = 'false'))))))
   OR (starts_with(COALESCE(b."ai_provider_ref", ''), ${OWN_KEY_PREFIX}) AND NOT EXISTS (SELECT 1 FROM "bots_ai_providers" p WHERE p."provider_id" = b."ai_provider_ref")))`;
 
 const NO_USAGE = 'Your account has no Universe AI usage right now';
@@ -1057,10 +1083,16 @@ function endedOneOff(now: Date): Prisma.BrickItemUpdateInput {
   return { state: 'done', nextDueAt: null, ...NOT_SNOOZED, doneAt: now, ...NOT_HELD, revision: { increment: 1 } };
 }
 
+/** The models a Working key has marked are asked again, as they are when a Brick asks for the key (at most once in five minutes each). */
+const askMarked = (key: BotsAiProvider, now: Date) => askRefusedModelsIfDue(key, now, () => checkAndRecord(key, { replaceOnly: true }));
+
+/** Where the last look at the marked keys of waiting items got to: the next carries on after it, so every one is reached in turn. */
+let markedCursor = '';
+
 /**
- * A Down key is looked at again when its Brick next asks for it (lib/ai-key-health.ts). An item that waits, or is due and held back (the runs
- * a day), asks for nothing, so the keys of those are looked at here, the longest unchecked first; the check itself is at most one every
- * five minutes per key.
+ * A Down key, and a marked model, is looked at again when its Brick next asks for the key (lib/ai-key-health.ts). An item that waits, or is
+ * due and held back (the runs a day), asks for nothing, so the keys of those are looked at here, Down ones the longest unchecked first; a
+ * check is at most one every five minutes per key.
  */
 async function recheckWaitingKeys(now: Date): Promise<void> {
   try {
@@ -1070,9 +1102,22 @@ async function recheckWaitingKeys(now: Date): Promise<void> {
         AND EXISTS (SELECT 1 FROM "bots" b JOIN "brick_items" i ON i."bot_id" = b."id"
           WHERE b."ai_provider_ref" = p."provider_id" AND b."enabled" AND b."deleted_at" IS NULL AND i."state" = 'on' AND i."kind" <> 'reminder' AND (i."held_since" IS NOT NULL OR i."next_due_at" <= ${now}))
       ORDER BY p."health_checked_at" ASC NULLS FIRST LIMIT ${CLAIM_BATCH}`);
-    if (waiting.length === 0) return;
     // The checks themselves go on in the background: the poll does not wait for a provider
-    for (const key of await prisma.botsAiProvider.findMany({ where: { providerId: { in: waiting.map((one) => one.provider_id) } } })) await recheckIfDue(key, now);
+    if (waiting.length > 0) for (const key of await prisma.botsAiProvider.findMany({ where: { providerId: { in: waiting.map((one) => one.provider_id) } } })) await recheckIfDue(key, now);
+    // Nothing in a look at a marked model moves these keys in an order, so they are taken in pages by id, the next look after the last
+    const markedAfter = (range: Prisma.Sql, size: number) => prisma.$queryRaw<{ provider_id: string }[]>(Prisma.sql`
+      SELECT p."provider_id" FROM "bots_ai_providers" p
+      WHERE p."owner_id" IS NOT NULL AND p."down_since" IS NULL AND p."if_down" <> 'stop' AND ${range}
+        AND COALESCE(p."settings"::jsonb -> 'refusedModels', '{}'::jsonb) <> '{}'::jsonb
+        AND EXISTS (SELECT 1 FROM "bots" b JOIN "brick_items" i ON i."bot_id" = b."id"
+          WHERE b."ai_provider_ref" = p."provider_id" AND b."enabled" AND b."deleted_at" IS NULL AND i."state" = 'on' AND i."kind" <> 'reminder' AND (i."held_since" IS NOT NULL OR i."next_due_at" <= ${now}))
+      ORDER BY p."provider_id" LIMIT ${size}`);
+    const from = markedCursor;
+    const marked = await markedAfter(Prisma.sql`p."provider_id" > ${from}`, CLAIM_BATCH);
+    // Past the last one it starts over, so keys that fit one page are all looked at every time
+    if (from && marked.length < CLAIM_BATCH) marked.push(...(await markedAfter(Prisma.sql`p."provider_id" <= ${from}`, CLAIM_BATCH - marked.length)));
+    markedCursor = marked.length === CLAIM_BATCH ? (marked.at(-1)?.provider_id ?? '') : '';
+    if (marked.length > 0) for (const key of await prisma.botsAiProvider.findMany({ where: { providerId: { in: marked.map((one) => one.provider_id) } } })) void askMarked(key, now);
   } catch (error) {
     console.error('[BrickItems] Could not look at the keys of waiting items:', error instanceof Error ? error.message : 'unknown');
   }
@@ -1080,8 +1125,10 @@ async function recheckWaitingKeys(now: Date): Promise<void> {
 
 async function recheckKeyOf(ref: string | null, now: Date): Promise<void> {
   if (!ref) return;
-  const key = await prisma.botsAiProvider.findFirst({ where: { providerId: ref, ownerId: { not: null }, downSince: { not: null }, ifDown: { not: 'stop' } } });
-  if (key) await recheckIfDue(key, now);
+  const key = await prisma.botsAiProvider.findFirst({ where: { providerId: ref, ownerId: { not: null }, ifDown: { not: 'stop' } } });
+  if (!key) return;
+  if (key.downSince) await recheckIfDue(key, now);
+  else void askMarked(key, now);
 }
 
 /**
@@ -1158,7 +1205,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         }
         // And only while its Brick is on: a Brick that is off or deleted is not handed anything. A one-off that was claimed has no next
         // time, so it is due again now, and runs once when the Brick is back.
-        const bot = await tx.bot.findUnique({ where: { id: run.item.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true } });
+        const bot = await tx.bot.findUnique({ where: { id: run.item.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true, aiModel: true } });
         if (!bot?.enabled || bot.deletedAt || bot.roomId !== null || bot.ownerId !== item.ownerId) {
           await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', finishedAt: now } });
@@ -1187,7 +1234,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         let { universeAi, universeAttempt } = run;
         if (!run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
-          const onUniverse = await paidByUniverse(tx, bot.aiProviderRef, bot.ownerId);
+          const onUniverse = await paidByUniverse(tx, bot);
           if (onUniverse) {
             // Another try asks the model again, so the room is checked each time. The runs a day only for one that was not counted in them yet.
             const room = await goalsRoom(item.ownerId, now, tx, roomSettings, id);
@@ -1247,12 +1294,12 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // queued and is handed out by a later ask once that run is over, or dropped as not taken up in time.
         const running = await tx.brickItemRun.findFirst({ where: { itemId, id: { not: id }, state: 'claimed', ...(item.kind === 'reminder' ? { leaseUntil: { gt: now } } : { revision: item.revision }) }, select: { id: true } });
         if (running) return null;
-        const bot =await tx.bot.findUnique({ where: { id: item.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true } });
+        const bot =await tx.bot.findUnique({ where: { id: item.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true, aiModel: true } });
         if (!bot?.enabled || bot.deletedAt || bot.roomId !== null || bot.ownerId !== item.ownerId) return drop('Its Brick is switched off');
         let onUniverse = false;
         if (item.kind !== 'reminder') {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
-          onUniverse = await paidByUniverse(tx, bot.aiProviderRef, bot.ownerId);
+          onUniverse = await paidByUniverse(tx, bot);
           const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings) : ({ ok: true } as const);
           if (!room.ok) return drop(room.noUsage ? NO_USAGE : NO_ROOM);
           if (onUniverse) {
@@ -1288,8 +1335,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   const paidOf = new Map<string, boolean>();
   const cursorOf = kindList?.join(',') ?? '';
   const from = waitingCursor.get(cursorOf) ?? '';
-  const pageOf = (range: Prisma.Sql, size: number) => prisma.$queryRaw<{ id: string; owner_id: string; ai_provider_ref: string | null; held_no_usage: boolean; back_run: string | null }[]>(Prisma.sql`
-    SELECT i."id", i."owner_id", b."ai_provider_ref", i."held_no_usage", (
+  const pageOf = (range: Prisma.Sql, size: number) => prisma.$queryRaw<{ id: string; owner_id: string; ai_provider_ref: string | null; held_no_usage: boolean; back_run: string | null; ai_model: string | null }[]>(Prisma.sql`
+    SELECT i."id", i."owner_id", b."ai_provider_ref", b."ai_model", i."held_no_usage", (
       SELECT CASE WHEN l."revision" = i."revision" AND l."state" = 'dropped' AND l."error" IN (${NO_USAGE}, ${NO_ROOM}) AND l."delivered_event_id" IS NULL
           AND (l."attempts" > 1 OR l."lease_until" <= l."finished_at") AND (i."records_cleared_at" IS NULL OR l."claimed_at" > i."records_cleared_at") THEN l."id" END
       FROM "brick_item_runs" l WHERE l."item_id" = i."id" AND l."manual" = false AND l."item_reminder" = false ORDER BY l."claimed_at" DESC LIMIT 1
@@ -1306,8 +1353,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   waitingCursor.set(cursorOf, waiting.length === waitingPage ? (waiting.at(-1)?.id ?? '') : '');
   for (const one of waiting) {
     try {
-      const payer = `${one.owner_id}\n${one.ai_provider_ref ?? ''}`;
-      if (!paidOf.has(payer)) paidOf.set(payer, await paidByUniverse(prisma, one.ai_provider_ref, one.owner_id));
+      const payer = `${one.owner_id}\n${one.ai_provider_ref ?? ''}\n${one.ai_model ?? ''}`;
+      if (!paidOf.has(payer)) paidOf.set(payer, await paidByUniverse(prisma, { aiProviderRef: one.ai_provider_ref, ownerId: one.owner_id, aiModel: one.ai_model }));
       let lookAgain = !paidOf.get(payer);
       if (!lookAgain) {
         if (!roomOf.has(one.owner_id)) roomOf.set(one.owner_id, await goalsRoom(one.owner_id, now, prisma, roomSettings));
@@ -1394,8 +1441,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           // The person's lock comes before the usage is read and is held until the run is made: two items of theirs claimed at the same moment
           // are checked one after the other, each seeing the run the other made, so the last place in their room is never given twice
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
-          const bot = await tx.bot.findUniqueOrThrow({ where: { id: item.botId }, select: { aiProviderRef: true, ownerId: true } });
-          onUniverse = await paidByUniverse(tx, bot.aiProviderRef, bot.ownerId);
+          const bot = await tx.bot.findUniqueOrThrow({ where: { id: item.botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } });
+          onUniverse = await paidByUniverse(tx, bot);
           // A run taken back was let in before: its own calls do not count against it, as for any other try of a run
           const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id) : ({ ok: true } as const);
           if (!room.ok) {

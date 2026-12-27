@@ -68,15 +68,16 @@ const DAY = 24 * 60 * 60 * 1000;
 async function otherRunsADay(ownerId: string, now: Date, exceptItemId: string): Promise<number> {
   const items = await prisma.brickItem.findMany({
     where: { ownerId, state: 'on', kind: { not: 'reminder' }, id: { not: exceptItemId } },
-    select: { id: true, cadence: true, createdAt: true, bot: { select: { aiProviderRef: true, enabled: true, deletedAt: true } }, wake: { select: { event: true } } },
+    select: { id: true, cadence: true, createdAt: true, bot: { select: { aiProviderRef: true, ownerId: true, aiModel: true, enabled: true, deletedAt: true } }, wake: { select: { event: true } } },
   });
-  const paid = new Map<string | null, boolean>();
+  const paid = new Map<string, boolean>();
   let runs = 0;
   for (const item of items) {
     if (!item.bot.enabled || item.bot.deletedAt) continue;
-    const ref = item.bot.aiProviderRef;
-    if (!paid.has(ref)) paid.set(ref, await paidByUniverse(prisma, ref, ownerId));
-    if (!paid.get(ref)) continue;
+    // Who pays depends on the key and on the model asked of it
+    const payer = `${item.bot.aiProviderRef ?? ''}\n${item.bot.aiModel ?? ''}`;
+    if (!paid.has(payer)) paid.set(payer, await paidByUniverse(prisma, item.bot));
+    if (!paid.get(payer)) continue;
     if (item.wake?.event) {
       const since = new Date(now.getTime() - 7 * DAY);
       const done = await prisma.brickItemRun.count({ where: { itemId: item.id, itemReminder: false, claimedAt: { gt: since } } });
@@ -93,8 +94,8 @@ async function otherRunsADay(ownerId: string, now: Date, exceptItemId: string): 
 
 /** The room a person has for one more watch on this Brick, in replies a day. */
 export async function watchRoom(ownerId: string, botId: string, now: Date = new Date(), exceptItemId = ''): Promise<Room> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { aiProviderRef: true } });
-  if (!(await paidByUniverse(prisma, bot?.aiProviderRef ?? null, ownerId))) return { kind: 'own_key' };
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } });
+  if (!bot || !(await paidByUniverse(prisma, bot))) return { kind: 'own_key' };
   const [{ signedIn, windowHours }, { goalsShare }, extra] = await Promise.all([getUniverseAiReplyLimits(), getBrickLimits(), runningExtra(ownerId, now, prisma)]);
   if (extra?.noLimit) return { kind: 'no_limit' };
   const total = (await repliesPerWindowFor(ownerId, signedIn, now, prisma)) * (extra?.multiplier ?? 1);

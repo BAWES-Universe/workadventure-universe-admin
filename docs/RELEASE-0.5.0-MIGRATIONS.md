@@ -95,6 +95,8 @@ ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = now
 
 A database that applied the earlier 246 (dev and local ones) keeps working: `migrate deploy` does not run an applied file again, and 252 finds the index there. `migrate dev` on such a local database offers a reset because the file changed; this avoids it: `UPDATE "_prisma_migrations" SET "checksum" = 'ac621af6b735a2d1015e13c37207f74b0e59a68766da63b3a8674d2c4917a801' WHERE "migration_name" = '20261217080000_check_item_actions';`
 
+**Migration 261, `20261224200000_key_refusal_runs`** adds three columns to `bots_ai_providers` and ten to `voice_providers`, each with a constant default or nullable, so no row is rewritten. Both statements take an ACCESS EXCLUSIVE lock under the same 5 s lock timeout, and the file runs as one transaction, so the lock on `bots_ai_providers` is held until the one on `voice_providers` is done too. If either cannot be taken in 5 s, run `prisma migrate resolve --rolled-back 20261224200000_key_refusal_runs` and deploy again. An Orbit from before it ignores the columns, so a call that works on it does not end a run of refusals this one counted. Once the last old container has stopped, after a rolling deploy as after a rollback and roll-forward, run `UPDATE bots_ai_providers SET refused_in_a_row = 0, check_claim = NULL; UPDATE voice_providers SET refused_recognition = 0, refused_speech = 0, check_claim = NULL;` once. A voice key that is Down for both its jobs reads to an older Orbit as the whole key Down (`down_part` is null; only `down_each_since`, which it does not read, tells them apart), so it holds the key back and needs nothing before a rollback.
+
 **What covers a copy made while its parent is being deleted (old and new Orbit side by side).** A copy that an older Orbit inserts without a `copy_ancestors` list is refused by the `BEFORE INSERT` trigger `artifacts_copy_needs_source` when its source page is gone (error 23503) and, when the source still exists, locks the source `FOR SHARE`, so a delete of the source waits for it or is waited for. The `AFTER DELETE` trigger `artifacts_keep_copy_ancestors` then repairs the list of every heir that is present. A hold on a page's work follows the copy through that list; when a copy in the middle of a chain has no Discover item of its own, deleting it still passes every hold that reaches it on under its own id (so a copy that is committed later, naming it as its parent, still meets the hold). Limit that remains: a copy that an older Orbit commits **after** its parent AND the whole chain above it is gone (the insert is refused by the first trigger) never exists, so nothing is left to hold; a copy committed before the delete is found by the delete. Nothing else is open.
 
 **A versioned pick and a rollback or rolling deploy.** A Pick names the version the admin looked at, in the path: `PUT /api/admin/brick-templates/:id/pick/:version`. An Orbit from before this rule (0.5.7) has no such route and answers 404; its handler for `PUT .../pick` ignores a body and picks whatever is shared at that moment, so a versioned pick must never be sent to it. 0.5.8 answers `PUT .../pick` with 400 (`version_in_path`) and picks nothing, with or without a body. `DELETE .../pick` (take it off the picks) is unchanged and works against both. Rollout order: Orbit 0.5.8 is fully rolled out (no 0.5.7 container left) before a game client that sends the versioned pick is released; the game must send `PUT .../pick/:version` only. During the rolling window a pick made from a 0.5.8 game against a 0.5.7 Orbit gets a 404 and the admin tries again, never a pick of a different version.
@@ -467,10 +469,11 @@ the statements it sends keep working against the new columns, which are all null
 259. `20261224160050_daily_publication_work_index`
 260. `20261224160100_artifact_version_work_index`
 261. `20261224170000_player_blocks`
-262. `20261226160000_held_friend_request_reason`
-263. `20261226160100_held_friend_request_ignored`
-264. `20261226200000_player_block_order`
-265. `20261227110000_brick_wake_pace`
+262. `20261224200000_key_refusal_runs`
+263. `20261226160000_held_friend_request_reason`
+264. `20261226160100_held_friend_request_ignored`
+265. `20261226200000_player_block_order`
+266. `20261227110000_brick_wake_pace`
 <!-- migrations:end -->
 
 `20261223180000_app_wakes` (an App can wake a Brick) only adds five tables and one nullable column on `brick_item_runs`; nothing existing changes.
