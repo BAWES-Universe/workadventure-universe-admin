@@ -111,17 +111,21 @@ export async function hiddenBotIds(): Promise<string[]> {
  * It must also call forgetReportWordsOf (lib/brick-reports.ts) with the account's User.uuid (the game's id for the person, never User.id):
  * the words that person sent with notes to the Universe team.
  */
-export async function deleteWithHiddenBotData<T>(botsWhere: Prisma.BotWhereInput, remove: () => Prisma.PrismaPromise<T>): Promise<T> {
+export async function deleteWithHiddenBotData<T>(
+  botsWhere: Prisma.BotWhereInput, remove: () => Prisma.PrismaPromise<T>,
+  // Row locks to take first, in the same transaction as the delete.
+  locks: Prisma.PrismaPromise<unknown>[] = []
+): Promise<T> {
   const hidden = await prisma.bot.findMany({ where: { AND: [botsWhere, HIDING_BOTS] }, select: { id: true } });
-  if (hidden.length === 0) return remove();
+  if (hidden.length === 0 && locks.length === 0) return remove();
   const botIdIn = { botId: { in: hidden.map((bot) => bot.id) } };
-  const results = await prisma.$transaction([
+  const forgets = hidden.length === 0 ? [] : [
     prisma.botsConversation.deleteMany({ where: botIdIn }),
     prisma.botsMemory.deleteMany({ where: botIdIn }),
     prisma.botMemoryForget.deleteMany({ where: botIdIn }),
     prisma.botMemoryItemForget.deleteMany({ where: botIdIn }),
-    remove(),
-  ]);
+  ];
+  const results = await prisma.$transaction([...locks, ...forgets, remove()]);
   return results[results.length - 1] as T;
 }
 
