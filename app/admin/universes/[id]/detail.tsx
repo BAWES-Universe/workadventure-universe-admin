@@ -14,7 +14,10 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { useErrorInView } from '@/app/admin/hooks/use-error-in-view';
+import { SaveError } from '@/app/admin/components/save-error';
+import { AddressRefusal } from '@/app/admin/components/address-refusal';
+import { ADDRESS_BUILT } from '@/lib/built-address';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -25,7 +28,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { AlertCircle, Loader2, Plus, Edit, Trash2 } from 'lucide-react';
+import { Loader2, Plus, Edit, Trash2 } from 'lucide-react';
 import { activityStats } from '@/lib/analytics-peak';
 import { useEntitySummaries } from '../../hooks/use-entity-summaries';
 import { useHere, useStarToggle, useUniverseRank, useWorldRooms } from '../../hooks/use-place-data';
@@ -85,6 +88,8 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const errorRef = useErrorInView(error);
+  const [addressError, setAddressError] = useState<string | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [analytics, setAnalytics] = useState<any>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -200,34 +205,54 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
   async function handleSave() {
     setSaving(true);
     setError(null);
+    setAddressError(null);
 
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
+
+      if (!universe) return;
+      // Only what was edited is sent: a form left open must not put someone else's change back.
+      // ownerId is never sent: it belongs to the owner and cannot be changed here.
+      const hideBotConversations = universe.hideBotConversations === true;
+      const allowVisitingBricks = universe.allowVisitingBricks !== false;
+      const changes: Partial<Universe> = {};
+      if (formData.slug !== universe.slug) changes.slug = formData.slug;
+      if (formData.name !== universe.name) changes.name = formData.name;
+      if ((formData.description || null) !== (universe.description || null)) changes.description = formData.description || null;
+      if ((formData.thumbnailUrl || null) !== (universe.thumbnailUrl || null)) changes.thumbnailUrl = formData.thumbnailUrl || null;
+      if (formData.isPublic !== universe.isPublic) changes.isPublic = formData.isPublic;
+      if (formData.featured !== universe.featured) changes.featured = formData.featured;
+      if (formData.hideBotConversations !== hideBotConversations) changes.hideBotConversations = formData.hideBotConversations;
+      if (formData.allowVisitingBricks !== allowVisitingBricks) changes.allowVisitingBricks = formData.allowVisitingBricks;
+      if (Object.keys(changes).length === 0) {
+        setIsEditing(false);
+        // An earlier save may have landed without its answer: show what is saved now.
+        await fetchUniverse();
+        return;
+      }
+
       const response = await authenticatedFetch(`/api/admin/universes/${id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          slug: formData.slug,
-          name: formData.name,
-          description: formData.description || null,
-          thumbnailUrl: formData.thumbnailUrl || null,
-          isPublic: formData.isPublic,
-          featured: formData.featured,
-          hideBotConversations: formData.hideBotConversations,
-          allowVisitingBricks: formData.allowVisitingBricks,
-          // ownerId is not included - it belongs to the owner and cannot be changed
+          ...changes,
+          loaded: { slug: universe.slug, isPublic: universe.isPublic, hideBotConversations, allowVisitingBricks },
         }),
       });
 
       if (!response.ok) {
         const data = await response.json();
+        if (data.code === ADDRESS_BUILT) {
+          setAddressError(data.error);
+          return;
+        }
         throw new Error(data.error || 'Failed to update universe');
       }
 
-      const updated = await response.json();
-      setUniverse((current) => (current ? { ...current, ...updated } : updated));
+      // The page and its form are refreshed together. Taking only the answer here would leave the form older than
+      // what the page says it loaded, if the refresh then failed.
       setIsEditing(false);
       await fetchUniverse();
     } catch (err) {
@@ -350,11 +375,9 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
       )}
 
       {error && (
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Error</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
+        <div ref={errorRef}>
+          <SaveError error={error} kind="universe" />
+        </div>
       )}
 
       {isEditing ? (
@@ -393,8 +416,12 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
                 id="slug"
                 required
                 value={formData.slug}
-                onChange={(e) => setFormData({ ...formData, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') })}
+                onChange={(e) => {
+                  setAddressError(null);
+                  setFormData({ ...formData, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') });
+                }}
               />
+              <AddressRefusal message={addressError} />
             </div>
 
             <div className="space-y-2">
@@ -445,6 +472,7 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
                 variant="outline"
                 onClick={() => {
                   setIsEditing(false);
+                  setAddressError(null);
                   fetchUniverse();
                 }}
               >
