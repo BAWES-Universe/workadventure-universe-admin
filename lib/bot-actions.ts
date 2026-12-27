@@ -131,6 +131,8 @@ export interface ActionView {
   rememberScope: RememberScope | null;
   /** The card also asked about changing a GitHub Actions workflow (its added line), so its tap is that OK too. */
   coversWorkflows: boolean;
+  /** A paid App's call only: the task it was asked in, which the approved call is counted under. */
+  taskKey: string | null;
   reviewExpiresAt: Date;
   approvedAt: Date | null;
   startBy: Date | null;
@@ -160,6 +162,7 @@ function toView(row: RequestRow): ActionView {
     argumentsDigest: row.argumentsDigest,
     rememberScope: (row.rememberScope as RememberScope | null) ?? null,
     coversWorkflows: row.coversWorkflows,
+    taskKey: row.taskKey,
     reviewExpiresAt: row.reviewExpiresAt,
     approvedAt: row.approvedAt,
     startBy: row.startBy,
@@ -235,6 +238,8 @@ export const createRequestSchema = z
     rememberScope: rememberScopeSchema.nullish(),
     /** The card shows the line about changing a GitHub Actions workflow: its tap is that OK too. Never remembered ("allow more"). */
     coversWorkflows: z.boolean().optional(),
+    /** A paid App's call only: the task it was asked in (`task_receipts.task_key`). Given back with the action. */
+    taskKey: z.string().trim().min(1).max(255).optional(),
     reviewMinutes: z.number().int().min(1).max(24 * 60).optional(),
   })
   .strict();
@@ -280,7 +285,8 @@ export async function createRequest(
       row.toolFingerprint === input.toolFingerprint &&
       row.policyRevision === input.policyRevision &&
       canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null) &&
-      row.coversWorkflows === (input.coversWorkflows === true);
+      row.coversWorkflows === (input.coversWorkflows === true) &&
+      row.taskKey === (input.taskKey ?? null);
     if (!same) {
       throw new BotActionError(409, 'proposal_key_reused', 'That key was used for a different action');
     }
@@ -342,6 +348,7 @@ export async function createRequest(
         argumentsDigest: digest,
         rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
         coversWorkflows: input.coversWorkflows === true,
+        taskKey: input.taskKey ?? null,
         reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
       },
       include: { attempts: true },

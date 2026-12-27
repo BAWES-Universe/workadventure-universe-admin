@@ -191,6 +191,17 @@ describe('saving a request', () => {
       'remember_not_allowed',
     );
   });
+
+  it('keeps the task of a paid call with the action, and gives it back to whoever runs it', async () => {
+    const { action } = await createRequest(BOT, input({ taskKey: 'instant-turn-1' }), T0);
+    expect(action.taskKey).toBe('instant-turn-1');
+    expect((await readRequest(BOT, action.id, at(1))).taskKey).toBe('instant-turn-1');
+    // The same card saved again is that card; under another task it is not
+    expect((await createRequest(BOT, input({ taskKey: 'instant-turn-1' }), at(2))).created).toBe(false);
+    await failsWith(createRequest(BOT, input({ taskKey: 'instant-turn-2' }), at(2)), 409, 'proposal_key_reused');
+    await failsWith(createRequest(BOT, input(), at(2)), 409, 'proposal_key_reused');
+    expect((await waiting({ proposalKey: 'free' })).taskKey).toBeNull();
+  });
 });
 
 describe('a tap', () => {

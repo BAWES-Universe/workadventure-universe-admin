@@ -38,3 +38,7 @@ CREATE TABLE "added_app_given" (
 );
 
 CREATE INDEX "added_app_given_entry_key_person_id_idx" ON "added_app_given"("entry_key", "person_id");
+
+-- A card for a paid call keeps the task it was asked in, so a restart of the bot server does not start the task over. Empty for every
+-- other card, and for the cards that were there before.
+ALTER TABLE "bot_action_requests" ADD COLUMN "task_key" VARCHAR(255);
