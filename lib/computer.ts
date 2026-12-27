@@ -3228,6 +3228,9 @@ async function listOnceBricks(botId: string, jobId: string, providerRef: string,
     // They had the computer after the job ended: what changed on it since is not the job's, so it stays off the job's record (the computer's own list has it)
     const ended = (await prisma.computerJob.findUnique({ where: { id: jobId }, select: { endedAt: true } }))?.endedAt;
     if (!ended) return;
+    // Another job may have run while this waited, and left files that carry older dates (unpacked, copied): then none of the list can be called this job's
+    const since = await prisma.computerJob.count({ where: { botId, id: { not: jobId }, startedAt: { not: null }, OR: [{ startedAt: { gt: ended } }, { endedAt: { gt: ended } }] } });
+    if (since > 0) return;
     const endFiles = { ...taken, items: taken.items.filter((entry) => Date.parse(entry.modifiedAt) <= ended.getTime() + CLOCK_SLACK_MS) };
     await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endFiles: endFiles as unknown as Prisma.InputJsonValue } });
   } catch (error) {

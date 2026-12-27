@@ -478,7 +478,7 @@ def tag_spans(flat, ends, unclosed=None):
                     spans.append((start, word.end()))
             if pairs:
                 spans.append((start, end))
-        elif one_word and names_secret(name):
+        elif inner.strip() and names_secret(name):
             spans.append((start, last))
         # A tag that carries one: password="x", or a password box with its value
         holds = any(key == 'value' and value for key, _, value in pairs)
@@ -582,9 +582,15 @@ def crossing_lines(handle, opened_at):
 PASSWORD_LIST = re.compile(r'(?i)^\ufeff?(?:"?[\w .-]{0,40}"?[,;\t]){0,30}"?(?:login[_ ]?)?password"?(?:[,;\t]"?[\w .-]{0,40}"?){0,30}\s*$')
 
 # In notes (not code or markup) a line that speaks of a password is hidden whole, however the value is written: the card says those lines are hidden, and no list of shapes
-# finds every way of writing one down. Code keeps to the shapes above, or nothing of a program about signing in could be read
+# finds every way of writing one down. Code keeps to the shapes above, or nothing of a program about signing in could be read. Inside notes a line passes for code only
+# when the whole of it is built as code: a password can hold any punctuation, and a sentence can begin with "if" or "for"
 NOTES = ('', '.txt', '.text', '.md', '.markdown', '.csv', '.tsv', '.log', '.rtf', '.org', '.eml', '.note', '.notes')
 CODE_SHAPE = re.compile(r'^\s*(?:<|//|(?:const|let|var|import|from|export|function|public|private)\b)|[;{}]\s*$|\)\s*:?\s*$|\w\(')
+# A whole line of a program: a statement with its end, a block that calls something or tests one name, a call that ends as a statement or takes nothing, or a tag from end to end. Matched without trailing space
+CODE_WHOLE = re.compile(r'\s*(?:(?:const|let|var|import|from|export|function|public|private|return)\b(?=.*[=(]).*[{;]|(?:if|elif|while|for|with|else|def|class|except|match|case)\b(?=\s*\(|.*\w\().*(?:\{|\)\s*:?)|(?:if|elif|while)\s+(?:not\s+)?[\w.]+(?:\s*(?:==|!=|<=|>=|<|>)\s*[\w.]+|\s+is(?:\s+not)?\s+None)?\s*:|[A-Za-z_$][\w$.]*\(.*\)\s*[;{]|[A-Za-z_$][A-Za-z_$.]*\(\)|<[A-Za-z/!?].*>)$')
+
+# What is run or served. Only there is a line let through for looking like code: any other file read as notes for its name may be a list of passwords
+PROGRAMS = ('.py', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.java', '.kt', '.go', '.rs', '.rb', '.php', '.c', '.h', '.cpp', '.hpp', '.cs', '.swift', '.sh', '.sql', '.html', '.vue', '.svelte')
 
 def of_notes(name):
     return os.path.splitext(name)[1].lower() in NOTES or bool(speaks(name))
@@ -634,6 +640,8 @@ def judged(handle, name):
     stretches = crossing_lines(handle, crossing) if crossing else []
     next_stretch, hidden_to, auth_open = 0, -1, False
     notes, secrets_file = of_notes(name), bool(speaks(name))
+    # A program read as notes for its name (login.py): there a line that only looks like code is left to the shapes
+    code = os.path.splitext(name)[1].lower() in PROGRAMS
     # What a line that spoke of a password leaves to hide under it: the rows of its table, the lines it announced, or one word on its own
     table, under = None, None
     handle.seek(0)
@@ -722,8 +730,9 @@ def judged(handle, name):
                 follows = True
                 under = 'block'
         # In a file named for passwords, a word on its own is one of them
-        follows = follows or (secrets_file and notes and bare(raw) and not CODE_SHAPE.search(raw))
-        spoke = speaks(raw) if notes and not (CODE_LINE.match(raw) or CODE_SHAPE.search(raw) or KEY_BEGIN.search(raw) or KEY_END.search(raw)) else None
+        of_code = bool(CODE_LINE.match(raw) or CODE_SHAPE.search(raw)) if code else bool(CODE_WHOLE.match(raw.strip()))
+        follows = follows or (secrets_file and notes and bare(raw) and not (CODE_SHAPE.search(raw) if code else CODE_WHOLE.match(raw.strip())))
+        spoke = speaks(raw) if notes and not (of_code or KEY_BEGIN.search(raw) or KEY_END.search(raw)) else None
         if spoke:
             table = table_mark(raw) or table
             # Under a heading, everything up to a blank line; under a line that ends at the word, the line after it

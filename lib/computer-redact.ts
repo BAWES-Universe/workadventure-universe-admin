@@ -513,7 +513,7 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
         if (ONE_WORD_LINE.test(flat) && !flat.slice(line ? ends[line - 1] + 1 : 0, start).trim()) spans.push([start, ONE_WORD_LINE.lastIndex]);
       }
       if (pairs.length) spans.push([start, end]);
-    } else if (oneWord && last !== null && namesSecret(name)) spans.push([start, last]);
+    } else if (leaf && inner.trim() && last !== null && namesSecret(name)) spans.push([start, last]);
     // A tag that carries one: password="x", or a password box with its value
     const holds = pairs.some((pair) => pair.key === 'value' && pair.value);
     const boxed = holds && pairs.some((pair) => pair.key === 'type' && pair.value.toLowerCase() === 'password');

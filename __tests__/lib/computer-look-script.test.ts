@@ -763,10 +763,37 @@ describe('a password written in plain words, in notes, is hidden after the yes',
     expect(open('passwords.txt', 'the shop wifi\nhunter22\n')).toBe('the shop wifi\n[a line with a password or key is not shown]\n');
   });
 
+  // A password may hold the signs of code, and a sentence may begin with a word a program uses
+  it.each([
+    ['with brackets in it', 'My password is hunter22(foo)bar\n'],
+    ['ending in a semicolon', 'the password is hunter22;\n'],
+    ['after "if"', 'if you forget, the password is hunter22\n'],
+    ['after "for"', 'for the wifi password use hunter22\n'],
+  ])('hides a line of notes %s', (_, text) => {
+    expect(open('note.txt', text)).not.toContain('hunter22');
+  });
+
+  it.each(['passwords.txt', 'passwords.lst', 'passwords'])('hides a bare word with brackets in a file named for passwords: %s', (name) => {
+    expect(open(name, 'the shop wifi\nhunter22(foo)bar\n')).not.toContain('hunter22');
+  });
+
   it('keeps a program about signing in readable', () => {
     const code = 'def check(password):\n    return verify(password)\n# the password is checked above\n';
     expect(open('auth.py', code)).toBe(code);
+    // Read as notes for its name, and still a program
+    expect(open('login.py', 'def login(user, password):\n    return check(user, password)\n')).toBe('def login(user, password):\n    return check(user, password)\n');
   });
+
+  it.each(['<passphraseText> correct horse battery staple </passphraseText>', '<dbPassword>correct horse battery staple</dbPassword>'])(
+    'hides several words in an element named in camel case for a secret, in both filters: %s',
+    (element) => {
+      const text = `<settings>\n  ${element}\n  <port>5432</port>\n</settings>\n`;
+      for (const shown of [open('settings.xml', text), redactFileText(text)]) {
+        expect(shown).not.toContain('battery');
+        expect(shown).toContain('5432');
+      }
+    },
+  );
 });
 
 describe('a file that mentions a password is asked about first', () => {
