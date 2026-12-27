@@ -146,8 +146,17 @@ export function withoutLinkOpener(html: string): string {
   return wording ? html.slice(0, at) + html.slice(at + wording.length) : html;
 }
 
-/** The page as it is served. What it is given is left whole. */
-export function withLinkOpener(html: string): string {
+/**
+ * The page as it is stored: the script is added even to a page written with a copy of it in that very place, so that
+ * reading it back, which takes one off, gives every letter that was written. Such a page runs it twice when served from
+ * the file itself, which changes nothing a reader sees.
+ */
+export function storedWithLinkOpener(html: string): string {
   const at = openerPlace(html);
-  return html.startsWith(OPENER, at) ? html : html.slice(0, at) + OPENER + html.slice(at);
+  return html.slice(0, at) + OPENER + html.slice(at);
+}
+
+/** The page as it is served: with the script once, whether or not it has it already. What it is given is left whole. */
+export function withLinkOpener(html: string): string {
+  return html.startsWith(OPENER, openerPlace(html)) ? html : storedWithLinkOpener(html);
 }

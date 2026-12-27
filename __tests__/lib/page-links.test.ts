@@ -120,6 +120,19 @@ describe('the script that opens a page’s links in a new tab', () => {
     }
   });
 
+  it('gives back a page written with the script already in its place, and serves it with one', async () => {
+    const opener = withLinkOpener('');
+    for (const page of [opener, `${opener}<p>copied</p>`, withLinkOpener(PAGE), withLinkOpener(withLinkOpener('<!doctype html><head></head>'))]) {
+      send.mockReset().mockResolvedValue({});
+      await artifactFiles.put('a/1/index.html', page, 'text/html; charset=utf-8');
+      bucketHolds(stored());
+      const read = await artifactFiles.get('a/1/index.html');
+      expect(read).toBe(page);
+      // A private page is served from what is read back
+      expect(withLinkOpener(read)).toBe(page);
+    }
+  });
+
   it('is never put on a document or a drawing', async () => {
     send.mockResolvedValue({});
     await artifactFiles.put('a/1/index.md', '# Hello', 'text/markdown; charset=utf-8');

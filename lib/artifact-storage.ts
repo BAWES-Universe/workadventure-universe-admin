@@ -1,6 +1,6 @@
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectsCommand, CopyObjectCommand } from '@aws-sdk/client-s3';
 import { ArtifactError } from '@/lib/artifacts';
-import { withLinkOpener, withoutLinkOpener } from '@/lib/page-links';
+import { storedWithLinkOpener, withoutLinkOpener } from '@/lib/page-links';
 
 /**
  * The files of live artifacts (game #1422): one small file per version, in a bucket of their own, with the songs, images
@@ -61,7 +61,7 @@ export const artifactFiles: ArtifactFiles = {
   async put(key, body, contentType) {
     const { s3: s3Client, bucket } = s3();
     // A page is stored as it is served: with the script that opens its links in a new tab (lib/page-links.ts)
-    const stored = typeof body === 'string' && contentType.startsWith('text/html') ? withLinkOpener(body) : body;
+    const stored = typeof body === 'string' && contentType.startsWith('text/html') ? storedWithLinkOpener(body) : body;
     await s3Client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: stored, ContentType: contentType, CacheControl: FILE_CACHE }));
   },
   async get(key) {
