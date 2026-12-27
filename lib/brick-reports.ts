@@ -57,7 +57,8 @@ const WEEK = 7 * DAY;
 
 // ---------------------------------------------------------------- cleaning
 
-const EMAIL = /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/gu;
+/** `\p{M}` in the patterns below: the marks a letter is written with (the vowels of भारत), without which half an address would stay. */
+const EMAIL = /[\p{L}\p{M}\p{N}._%+-]+@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)+/gu;
 /** Any scheme with `//` (https, ftp, and written-around ones like hxxps). */
 const SCHEME = /\b[a-z][a-z0-9+.-]{1,20}:\/\/\S*/giu;
 /** Addresses that need no `//`. */
@@ -71,8 +72,9 @@ const OBF_DOMAIN = /\S+\s*[\[(]\s*(?:\.|dot)\s*[\])]\s*\S+/giu;
  */
 const FILE_EXT = new Set(['js', 'ts', 'tsx', 'jsx', 'json', 'html', 'htm', 'css', 'md', 'txt', 'csv', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'mp3', 'mp4', 'py', 'sh', 'yml', 'yaml', 'zip', 'docx', 'xlsx', 'pptx']);
 /** Bounded by any script's letters and digits, not `\b` (which knows only a to z): пример.com and example.рф are web addresses too. */
-const DOMAIN = /(?<![\p{L}\p{N}_-])[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.(\p{L}{2,24})(?![\p{L}\p{N}_-])(?:\/\S*)?/giu;
-const AT_NAME = /(^|[^\p{L}\p{N}_])@[\p{L}\p{N}_]+(?:[.-][\p{L}\p{N}_]+)*/gu;
+const DOMAIN = /(?<![\p{L}\p{M}\p{N}_-])[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)*\.(\p{L}[\p{L}\p{M}]{1,23})(?![\p{L}\p{M}\p{N}_-])(?:\/\S*)?/giu;
+// A mark is not left out of what may stand before the @: the word before it can end in one (से@sara)
+const AT_NAME = /(^|[^\p{L}\p{N}_])@[\p{L}\p{M}\p{N}_]+(?:[.-][\p{L}\p{M}\p{N}_]+)*/gu;
 /** 16 or more letters, digits and _-+/= mixing letters and digits: keys, tokens and ids. */
 const TOKEN = /[A-Za-z0-9_\-+/=]{16,}/g;
 /** Seven or more digits with the spaces, dashes, dots and brackets a phone number (or a full date, which can be a birth date) is written with. */
