@@ -5006,6 +5006,8 @@ model ComputerFinishIntent {
   turns      Int[]
   run        String?  @db.VarChar(40)
   generation Int?
+  /// What a committed failure as ours rests on: `browser_shared` only (checked by Orbit when the job ends, see sharedBasisHolds), else null
+  basis      String?  @db.VarChar(16)
   createdAt  DateTime @default(now()) @map("created_at")
 
   job ComputerJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
