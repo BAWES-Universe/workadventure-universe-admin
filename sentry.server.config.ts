@@ -1,6 +1,6 @@
 import * as Sentry from "@sentry/nextjs";
-import { scrubKeyRequest, scrubPrivateAddress, tracesSamplerAt } from "./lib/sentry-private";
 import { withoutCredentials } from "./lib/sentry-credentials";
+import { scrubKeyRequest, scrubPrivateAddress, tracesSamplerAt } from "./lib/sentry-private";
 import { cleanSentryRequest, withoutConsoleLines } from "./lib/sentry-request";
 
 Sentry.init({

@@ -414,6 +414,13 @@ describe('keys are kept out of error reports', () => {
     }
   });
 
+  it('takes them out of a report about a person’s own GitHub key too', () => {
+    for (const url of ['https://orbit.example/api/me/apps/github/key', 'https://orbit.example/api/me/apps/github/repo-key?x=1']) {
+      const scrubbed = scrubKeyRequest({ request: { url, data: '{"key":"sk-secret"}', headers: { authorization: 'x' } } });
+      expect(JSON.stringify(scrubbed)).not.toMatch(/sk-secret|authorization/);
+    }
+  });
+
   it('leaves a report about another route alone', () => {
     const other = scrubKeyRequest({ request: { ...event().request, url: 'https://orbit.example/api/me/apps/directory' } });
     expect(JSON.stringify(other)).toMatch(/sk-secret/);
