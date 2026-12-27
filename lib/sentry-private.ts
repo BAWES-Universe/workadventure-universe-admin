@@ -66,12 +66,12 @@ export function scrubPrivateAddress<E extends object>(event: E): E {
 
 /**
  * A key is typed into the safe form of Keys for Apps (game #2044) and posted to /api/me/apps/key-forms/:id/key, or typed on an App's page
- * and posted with the App's connect (/api/me/apps/ready-made, its `fields`); a super admin's developer app secret is posted to
+ * and posted with the App's connect (/api/me/apps/ready-made, its `fields`); a person's own GitHub key to /api/me/apps/github/key or repo-key; a super admin's developer app secret is posted to
  * /api/admin/provider-apps/:key/setup. The key is only ever the
  * body of those requests, so an error report about it is sent without the body, the cookies and the headers, whatever the SDK captured.
  * The same for a step of a Brick on its computer and its record (/api/computer/jobs/:id/step, /record): the person's commands, files and words.
  */
-const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup|\/api\/computer\/jobs\/[^/?#]+\/(?:step|record)(?:[/?#]|$)/;
+const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/github\/(?:repo-)?key(?:[/?#]|$)|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup|\/api\/computer\/jobs\/[^/?#]+\/(?:step|record)(?:[/?#]|$)/;
 
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;

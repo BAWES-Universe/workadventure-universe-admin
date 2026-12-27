@@ -12,6 +12,9 @@ jest.mock('@/lib/db', () => ({
     bot: { findMany: jest.fn().mockResolvedValue([]) }, // Hide bot conversations (#435): no bot hides, so a delete is just the delete
     user: { findUnique: jest.fn() },
     ownershipOffer: { findUnique: jest.fn().mockResolvedValue(null) },
+    // A delete takes its row locks and removes in one transaction.
+    $queryRaw: jest.fn(),
+    $transaction: jest.fn(async (steps: Promise<unknown>[]) => Promise.all(steps)),
     worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
     favorite: { groupBy: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), findFirst: jest.fn() },
   },
