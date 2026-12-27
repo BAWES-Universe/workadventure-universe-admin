@@ -28,14 +28,14 @@ it('keeps locking statements inside the 5 second migration window', () => {
   expect(sql.match(/lock_timeout/g)).toHaveLength(2);
 });
 
-it('changes only the trigger function in migration 253, so it needs no lock window and touches no table', () => {
+it('changes only the trigger function in migration 254, so it needs no lock window and touches no table', () => {
   const sql = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
   expect(sql).toMatch(/^CREATE OR REPLACE FUNCTION "remove_discover_galleries"\(\)/);
   expect(sql.match(/\b(ALTER|DROP|INSERT|UPDATE)\b/g)).toBeNull();
   expect(sql).toContain('AND NOT "curated"');
 });
 
-it('states in the release guide that an Orbit from before 253 still hides a public curated shelf of a banned or deleted creator', () => {
+it('states in the release guide that an Orbit from before 254 still hides a public curated shelf of a banned or deleted creator', () => {
   const guide = readFileSync('docs/RELEASE-0.5.0-MIGRATIONS.md', 'utf8');
   expect(guide).toContain('filters every collection by its owner\'s account, curated shelves too');
   expect(guide).toContain('**in the public state** whose recorded creator is banned or deleted is hidden from visitors');
@@ -44,13 +44,13 @@ it('states in the release guide that an Orbit from before 253 still hides a publ
   expect(guide).not.toContain('must never start to show another account');
   expect(guide).toContain('it never takes a live page away from an account to give it back');
   expect(guide).toContain('a claim of a handle that is kept for another account is refused (`handle_taken`)');
-  expect(guide).toContain('an Orbit from before 254 neither writes nor checks these rows');
+  expect(guide).toContain('an Orbit from before 255 neither writes nor checks these rows');
   // No manual undo that would let a deleted creator take their curated shelves with them
-  expect(guide).toContain('Do **not** put 252\'s function body back by hand while any curated shelf exists');
-  expect(guide).not.toMatch(/To undo it by hand, run the function body of 252/);
+  expect(guide).toContain('Do **not** put 253\'s function body back by hand while any curated shelf exists');
+  expect(guide).not.toMatch(/To undo it by hand, run the function body of 253/);
 });
 
-it('adds only a table nothing else points at and replaces the trigger function in migration 254, so it locks nothing in use', () => {
+it('adds only a table nothing else points at and replaces the trigger function in migration 255, so it locks nothing in use', () => {
   const sql = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
   // The only update is the reservation's own date, on conflict, in the new table
   const upsert = /ON CONFLICT \("handle"\) DO UPDATE SET "retired_at" = EXCLUDED\."retired_at" WHERE "discover_handle_reservations"\."user_id" = EXCLUDED\."user_id"; /;
@@ -59,7 +59,7 @@ it('adds only a table nothing else points at and replaces the trigger function i
   expect(flat.replace(upsert, '').match(/\b(ALTER|DROP|UPDATE|DELETE FROM "discover_handle)\b/g)).toBeNull();
   expect(sql).not.toMatch(/REFERENCES|lock_timeout/i);
   expect(sql.match(/CREATE TABLE "([a-z_]+)"/g)).toEqual(['CREATE TABLE "discover_handle_reservations"']);
-  // The function is the one of 253 with the reservation written first and the same limit applied, nothing else
+  // The function is the one of 254 with the reservation written first and the same limit applied, nothing else
   const body = (text: string) => text.replace(/--[^\n]*/g, '').match(/\$\$([\s\S]*?)\$\$/)![1].replace(/\s+/g, ' ').trim();
   const before = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8');
   const withoutReservations = body(sql)
@@ -387,12 +387,12 @@ run('Discover collections and makers', () => {
     process.env.SUPER_ADMINS = admins;
   });
 
-  it('migration 253 replaces the trigger function only: a deleted account keeps its curated shelf, loses its own collections, and a second run changes nothing', async () => {
+  it('migration 254 replaces the trigger function only: a deleted account keeps its curated shelf, loses its own collections, and a second run changes nothing', async () => {
     const sql = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
     const author = await makePerson('Gone'), shelf = randomUUID(), mineId = randomUUID();
     const rollback = new Error('rollback');
     await expect(prisma.$transaction(async tx => {
-      // The function migration 252 made: it deleted every collection of the account, curated ones too.
+      // The function migration 253 made: it deleted every collection of the account, curated ones too.
       await tx.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION "remove_discover_galleries"() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN DELETE FROM "discover_makers" WHERE "user_id" = OLD."id"; DELETE FROM "discover_collections" WHERE "owner_id" = OLD."id"; RETURN OLD; END; $$`);
       for (let run = 0; run < 2; run++) {
@@ -733,7 +733,7 @@ run('Discover collections and makers', () => {
     expect(rest.map(r => r.handle)).toEqual(['ord2', 'ord3', 'ord4', 'ord5', 'ord6'].map(name => name + '-' + tag));
   });
 
-  it('migration 254 writes the reservation of a deleted account\u2019s handle and keeps the rest of the trigger function as it was', async () => {
+  it('migration 255 writes the reservation of a deleted account\u2019s handle and keeps the rest of the trigger function as it was', async () => {
     const earlier = readFileSync('prisma/migrations/20261217121000_discover_collections_keep_curated/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
     const full = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
     const replacing = full.slice(full.indexOf('CREATE OR REPLACE FUNCTION'));
@@ -761,7 +761,7 @@ run('Discover collections and makers', () => {
     })).rejects.toBe(rollback);
   });
 
-  it('migration 254 stamps a deleted account\u2019s own already-reserved handle as given up now, so it is not the one released', async () => {
+  it('migration 255 stamps a deleted account\u2019s own already-reserved handle as given up now, so it is not the one released', async () => {
     const full = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
     const author = await makePerson('Back'), other = await makePerson('Holder'), live = 'back-' + tag, held = 'held-' + tag;
     const rollback = new Error('rollback');

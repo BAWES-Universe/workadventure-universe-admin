@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
-import { findRoomCard, parseRoomPath } from '@/lib/room-card';
+import { allowRoomCardAsk, findRoomCard, parseRoomPath } from '@/lib/room-card';
 import { getClientIp } from '@/lib/utils';
 
 export const runtime = 'nodejs';
@@ -22,6 +22,13 @@ export async function OPTIONS(request: NextRequest) {
  */
 export async function GET(request: NextRequest) {
   if (!meOriginAllowed(request)) return respond(request, { error: 'Origin not allowed' }, 403);
+  // Before anything is read. With no address to count by, nobody is counted: one shared count could shut everybody out
+  const address = getClientIp(request);
+  if (address !== 'unknown' && !allowRoomCardAsk(address)) {
+    const refused = respond(request, { error: 'Too many requests. Wait a minute and try again.' }, 429);
+    refused.headers.set('Retry-After', '60');
+    return refused;
+  }
   try {
     const signedIn = request.headers.has('authorization');
     const user = signedIn ? await getSessionUser(request) : null;
@@ -31,7 +38,6 @@ export async function GET(request: NextRequest) {
     const slugs = parseRoomPath(request.nextUrl.searchParams.get('path'));
     if (!slugs) return respond(request, { error: 'path must be /@/universe/world/room' }, 400);
 
-    const address = getClientIp(request);
     const card = await findRoomCard(slugs, user, address === 'unknown' ? null : address);
     if (card) return respond(request, { status: 'open', ...card });
     return respond(request, { status: user ? 'unavailable' : 'sign_in' });
