@@ -5,9 +5,13 @@
 import { NextRequest } from 'next/server';
 import { PUT } from '@/app/api/bots/[id]/mcp-servers/[serverId]/sign-in/route';
 import * as signIn from '@/lib/tool-signin';
+import { prisma } from '@/lib/db';
+import { credentialStamp } from '@/lib/mcp/credential-stamp';
+import { encryptApiKey } from '@/lib/encryption';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/tool-signin', () => ({ reportToolSignIn: jest.fn(), noteToolWorked: jest.fn() }));
+jest.mock('@/lib/db', () => ({ prisma: { botMcpServer: { findFirst: jest.fn() } } }));
 
 const report = signIn.reportToolSignIn as jest.Mock;
 const worked = signIn.noteToolWorked as jest.Mock;
@@ -118,3 +122,35 @@ describe('when it was seen', () => {
   });
 });
 
+
+describe('which key it was', () => {
+  const row = { id: 'srv-1', botId: 'bot-1', connectionId: null, authType: 'api-key', authConfig: 'sealed-new', headers: null, keyHeader: null };
+  const find = prisma.botMcpServer.findFirst as jest.Mock;
+
+  it('changes nothing for a report about a key that has been replaced', async () => {
+    find.mockResolvedValue(row);
+    const earlier = credentialStamp({ ...row, authConfig: 'sealed-old' });
+    for (const body of [{ state: 'ok', used: true }, { state: 'expired', status: 401, onCall: true }]) {
+      const response = await call({ ...body, credential: earlier }, 'bot-server-token');
+      expect([response.status, await response.json()]).toEqual([200, { changed: false }]);
+    }
+    expect(report).not.toHaveBeenCalled();
+    expect(worked).not.toHaveBeenCalled();
+  });
+
+  it('takes one about the key saved now, and one that names none', async () => {
+    find.mockResolvedValue(row);
+    worked.mockResolvedValue({ changed: true });
+    await call({ state: 'ok', used: true, credential: credentialStamp(row) }, 'bot-server-token');
+    await call({ state: 'ok', used: true }, 'bot-server-token');
+    expect(worked).toHaveBeenCalledTimes(2);
+  });
+
+  it('names a sign-in by when it was made, so a renewed token is the same one', () => {
+    process.env.ENCRYPTION_KEY = 'ab'.repeat(32);
+    const stamp = (config: object) => credentialStamp({ authType: 'oauth', authConfig: encryptApiKey(JSON.stringify(config)) });
+    expect(stamp({ accessToken: 'a', signedInAt: 1 })).toBe(stamp({ accessToken: 'b', signedInAt: 1 }));
+    expect(stamp({ accessToken: 'a', signedInAt: 1 })).not.toBe(stamp({ accessToken: 'a', signedInAt: 2 }));
+    expect(stamp({ accessToken: 'a' })).toBeNull();
+  });
+});

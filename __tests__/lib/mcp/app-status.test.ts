@@ -1,5 +1,5 @@
 /** The one thing a custom App's card says, and the header a key goes under. */
-import { appStatus, type AppFacts } from '@/lib/mcp/app-status';
+import { appStatus, tokenRanOutAt, type AppFacts } from '@/lib/mcp/app-status';
 import { keyHeaderFor, keyHeaderProblem } from '@/lib/mcp/key-header';
 import { readsAsRefusal } from '@/lib/mcp/refusal';
 
@@ -76,5 +76,23 @@ describe('words that read as a refusal', () => {
     const busy = (errorBody: string) => appStatus({ ...key, lastTestedAt: T1, lastTestResult: { success: false, toolCount: 0, toolNames: [], status: 429, error: 'HTTP 429: Too Many Requests', errorBody } }).kind;
     expect(busy('')).toBe('not-answering');
     expect(busy('Your plan does not include this')).toBe('failed');
+  });
+});
+
+describe('a sign-in token that ran out', () => {
+  const signedIn: AppFacts = { enabled: true, authType: 'oauth', oauthConnected: true, oauthExpiresAt: T1 };
+  const after = new Date('2026-12-25T12:00:00.000Z');
+
+  it('is said beside the status while nothing has used the app since', () => {
+    expect(tokenRanOutAt(signedIn, after)).toBe(T1);
+  });
+
+  it('is not said once a use or a Test came after, before it runs out, or when a sign-in is what is needed', () => {
+    expect(tokenRanOutAt({ ...signedIn, lastWorkedAt: T2 }, after)).toBeNull();
+    expect(tokenRanOutAt({ ...signedIn, lastTestedAt: T2 }, after)).toBeNull();
+    expect(tokenRanOutAt(signedIn, new Date('2026-12-25T09:00:00.000Z'))).toBeNull();
+    expect(tokenRanOutAt({ ...signedIn, oauthReconnectRequired: true }, after)).toBeNull();
+    expect(tokenRanOutAt({ ...signedIn, signInLostAt: T2 }, after)).toBeNull();
+    expect(tokenRanOutAt({ ...signedIn, authType: 'api-key' }, after)).toBeNull();
   });
 });

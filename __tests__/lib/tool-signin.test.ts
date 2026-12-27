@@ -301,8 +301,9 @@ describe('the bot server’s report', () => {
     expect(await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T2 })).toEqual({ changed: false });
     const stamp = db.botMcpServer.updateMany.mock.calls[0][0];
     expect(db.botMcpServer.updateMany.mock.calls[1][0].data).toEqual({ signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: expect.any(Date) });
+    // Without a real call behind it, only a sign-in is proved by its list: a key App's moment is left alone
     expect(stamp).toEqual({
-      where: { id: 's1', botId: 'bot-1', OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: T2 } }] },
+      where: { id: 's1', botId: 'bot-1', OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: T2 } }], authType: 'oauth' },
       data: { reconnectedAt: T2 },
     });
     // The failure from before it (T1) is refused by the same rule that guards a reconnect
@@ -501,8 +502,9 @@ describe('reconnecting', () => {
     await markToolReconnected('s1', 'sara');
     const stamp = db.botMcpServer.update.mock.calls[0][0].data;
     // A new key is not known to work until it is used
-    expect(Object.keys(stamp)).toEqual(['lastWorkedAt', 'reconnectedAt']);
-    expect(stamp.lastWorkedAt).toBeNull();
+    expect(Object.keys(stamp)).toEqual(['reconnectedAt']);
+    // Only a use from before this moment is forgotten: one recorded since was of the new key
+    expect(db.botMcpServer.updateMany.mock.calls[0][0]).toEqual({ where: { id: 's1', lastWorkedAt: { lt: stamp.reconnectedAt } }, data: { lastWorkedAt: null } });
     expect(stamp.reconnectedAt).toBeInstanceOf(Date);
     expect(db.botMcpServer.update.mock.calls[1][0].data).toEqual({ connectedById: 'sara' });
     expect(db.userNotice.findMany).not.toHaveBeenCalled();

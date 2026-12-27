@@ -125,7 +125,13 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // Dated just after this key was saved, so a key saved after it is newer than all of this
     await recordCheck(botId, serverId, result, new Date(savedAt.getTime() + 1));
     // Kept only while this key is still the one saved
-    await prisma.botMcpServer.updateMany({ where: { id: serverId, botId, serverUrl: row.serverUrl, authConfig, keyHeader }, data: { lastTestedAt: new Date(), lastTestResult: storedResult(result) } });
+    // The key is saved by now: a failure to keep what the check found is not a failure to save it
+    await prisma.botMcpServer
+      .updateMany({ where: { id: serverId, botId, serverUrl: row.serverUrl, authConfig, keyHeader }, data: { lastTestedAt: new Date(), lastTestResult: storedResult(result) } })
+      .catch((error) => {
+        Sentry.captureException(error, { tags: { area: 'tool-signin' } });
+        console.error('[ToolSignIn] Could not keep what the check of a new key found:', error instanceof Error ? error.message : 'unknown');
+      });
 
     return json(request, { saved: true, ...answer });
   } catch (error) {

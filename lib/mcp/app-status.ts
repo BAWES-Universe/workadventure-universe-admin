@@ -38,6 +38,7 @@ export interface AppFacts {
   hasHeaders?: boolean;
   oauthConnected?: boolean;
   oauthReconnectRequired?: boolean;
+  oauthExpiresAt?: string | null;
   signInLostAt?: string | null;
   noAnswerAt?: string | null;
   lastWorkedAt?: string | null;
@@ -47,6 +48,17 @@ export interface AppFacts {
 }
 
 const time = (iso: string | null | undefined): number => (iso ? Date.parse(iso) || 0 : 0);
+
+/**
+ * When the sign-in token of a signed-in app ran out, if nothing has used or checked it since. It is renewed on the next use, so
+ * this is a line beside the status, not a status: when it cannot be renewed the app says so as lost or as needing a sign-in.
+ */
+export function tokenRanOutAt(app: AppFacts, now: Date = new Date()): string | null {
+  if (!app.enabled || app.authType !== 'oauth' || !app.oauthConnected || app.oauthReconnectRequired || app.signInLostAt) return null;
+  const expired = time(app.oauthExpiresAt);
+  if (!expired || expired > now.getTime() || time(app.lastWorkedAt) > expired || time(app.lastTestedAt) > expired) return null;
+  return app.oauthExpiresAt ?? null;
+}
 
 export function appStatus(app: AppFacts): AppStatus {
   const signsIn = app.authType === 'oauth';

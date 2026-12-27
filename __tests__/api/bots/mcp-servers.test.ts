@@ -832,6 +832,23 @@ describe('/api/bots/[id]/mcp-servers', () => {
       expect(markToolReconnected).not.toHaveBeenCalled();
     });
 
+    it('does not rewrite the same address written another way, so a renewal under way still finds it', async () => {
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com', authType: 'bearer', enabled: true,
+      });
+      (prisma.botMcpServer.update as jest.Mock).mockResolvedValue({ id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, createdAt: new Date(), updatedAt: new Date() });
+      await PATCH(
+        new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ serverUrl: 'https://EXAMPLE.com:443/' }),
+        }),
+        { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) }
+      );
+      expect((prisma.botMcpServer.update as jest.Mock).mock.calls[0][0].data).toEqual({});
+      expect(markToolReconnected).not.toHaveBeenCalled();
+    });
+
     it('does not call a settings-only save a reconnection', async () => {
       (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
         id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com', authType: 'bearer', enabled: true,

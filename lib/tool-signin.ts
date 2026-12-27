@@ -221,7 +221,8 @@ export async function reportToolSignIn(botId: string, serverId: string, report: 
   // The moment the tool was seen working is kept first, like a reconnect and only ever moving forward: a failure seen before it
   // that reports after it is old news from here on, even if it arrives between these two writes
   // It is kept with the same allowance a failure gets (keyAt), so a failure seen just after it is not taken for one from before
-  await prisma.botMcpServer.updateMany({ where: { id: serverId, botId, OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: keyAt } }] }, data: { reconnectedAt: keyAt } });
+  // Only for a real call, or a sign-in: a list some apps show to anyone is not a moment a key was seen working
+  await prisma.botMcpServer.updateMany({ where: { id: serverId, botId, OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: keyAt } }], ...(report.proven ? {} : { authType: 'oauth' }) }, data: { reconnectedAt: keyAt } });
   // It clears only what went down before it was seen working: a failure seen after it is newer news. A list that opened says nothing
   // about a key that a real call was turned away with
   const ofThisKey = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: keyAt } }] }] };
@@ -249,8 +250,10 @@ export async function markToolReconnected(serverId: string, personId: string | n
     await prisma.botMcpServer.update({
       where: { id: serverId },
       // What the one before it did says nothing about this one: it is not known to work until it is used
-      data: wasDown ? { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: at, ...(server.signInLostAt ? { noticesPendingAt: new Date() } : {}) } : { lastWorkedAt: null, reconnectedAt: at },
+      data: wasDown ? { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: at, ...(server.signInLostAt ? { noticesPendingAt: new Date() } : {}) } : { reconnectedAt: at },
     });
+    // A use after this moment was of the new one (the key is saved before this is called): it stays
+    await prisma.botMcpServer.updateMany({ where: { id: serverId, lastWorkedAt: { lt: at } }, data: { lastWorkedAt: null } });
     if (personId) {
       await prisma.botMcpServer.update({ where: { id: serverId }, data: { connectedById: personId } }).catch((error) => {
         console.warn('[ToolSignIn] Could not remember who connected it:', error instanceof Error ? error.message : 'unknown');
@@ -404,14 +407,17 @@ async function applyConnectionReport(connectionId: string, report: ToolSignInRep
   // A success of one key says nothing about another: when it names the key it used, only that key's connection is written (the owner
   // may have replaced it, and the new key may have a refusal of its own, since the success was read)
   const ofKey = onlyKeyVersion === undefined ? {} : { keyVersion: onlyKeyVersion };
-  await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: keyAt } }] }, data: { reconnectedAt: keyAt } });
+  // As on a Brick's own app: a list does not undo a key turned away on a call, nor count as a moment the key was seen working.
+  // A success that names the key it used is a use of it
+  const proven = report.proven || onlyKeyVersion !== undefined;
+  // A sign-in is proved by its list, as is a ready-made App's
+  const listProves = { OR: [{ authType: 'oauth' }, { source: 'ready_made' }] };
+  await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: keyAt } }], ...(proven ? {} : { AND: [listProves] }) }, data: { reconnectedAt: keyAt } });
   // A key that worked is written down as such, so a refusal seen before it that reports after it is old news
   if (onlyKeyVersion !== undefined) await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }, data: { lastWorkedAt: at } });
-  // As on a Brick's own app: a list does not undo a key turned away on a call. A success that names the key it used is a use of it
-  const proven = report.proven || onlyKeyVersion !== undefined;
   const ofThisKey = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: keyAt } }] }] };
   const lost = await prisma.appConnection.updateMany({
-    where: { id: connectionId, ...ofKey, signInLostAt: { lte: at }, ...ofThisKey, ...(proven ? {} : { NOT: { signInLostOnCall: true, authType: { in: ['api-key', 'bearer'] }, source: { not: 'ready_made' } } }) },
+    where: { id: connectionId, ...ofKey, signInLostAt: { lte: at }, ...ofThisKey, ...(proven ? {} : { NOT: { signInLostOnCall: true, authType: { not: 'oauth' }, source: { not: 'ready_made' } } }) },
     data: { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: new Date() },
   });
   const unanswered = lost.count === 1 ? { count: 0 } : await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, noAnswerAt: { lte: at }, ...ofThisKey }, data: { noAnswerAt: null } });

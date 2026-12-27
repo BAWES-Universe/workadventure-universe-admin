@@ -15,7 +15,7 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog';
 import { cn } from '@/lib/utils';
-import { appStatus, type AppStatus, type AppStatusKind, type CardTestResult } from '@/lib/mcp/app-status';
+import { appStatus, tokenRanOutAt, type AppStatus, type AppStatusKind, type CardTestResult } from '@/lib/mcp/app-status';
 import { GOOGLE_KEY_HEADER, isGoogleApi } from '@/lib/mcp/key-header';
 import type { AppCardWords } from './app-card-words';
 
@@ -171,6 +171,7 @@ export function AppCard({
     hasHeaders: server.hasHeaders ?? Object.keys(server.headers ?? {}).length > 0,
   });
   const [pill, dot] = PILL[TONE[status.kind]];
+  const ranOut = tokenRanOutAt(server);
   const test = server.lastTestResult;
   const ownKey = hasOwnKey(server);
   const refused = status.kind === 'refused';
@@ -216,6 +217,7 @@ export function AppCard({
       <p className="max-w-2xl text-[15px] leading-relaxed" data-testid="app-status-line">
         {line(server, status, words, arabic)}
       </p>
+      {ranOut && <p className="-mt-2 text-sm text-muted-foreground">{words.tokenRanOut(when(ranOut, arabic))}</p>}
       {status.kind === 'failed' && test?.error && <p className="-mt-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">{test.error}</p>}
       {server.authType === 'oauth' && server.oauthReconnectRequired && server.oauthReconnectReason && (
         <p className="-mt-2 text-sm text-amber-700 dark:text-amber-300">{server.oauthReconnectReason}</p>

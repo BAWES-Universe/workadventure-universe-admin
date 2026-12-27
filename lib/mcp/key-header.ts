@@ -29,7 +29,8 @@ const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 /** Names that carry the request itself, a browser's session, or a proxy's sign-in: a key is never put there. */
 const NOT_FOR_A_KEY = new Set([
-  'accept', 'connection', 'content-encoding', 'content-length', 'content-type', 'cookie', 'set-cookie', 'expect', 'host', 'keep-alive',
+  // accept-encoding: the request sets its own (lib/mcp/outbound-guard.ts), so a key put there would never be sent
+  'accept', 'accept-encoding', 'connection', 'content-encoding', 'content-length', 'content-type', 'cookie', 'set-cookie', 'expect', 'host', 'keep-alive',
   'mcp-protocol-version', 'mcp-session-id', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
 

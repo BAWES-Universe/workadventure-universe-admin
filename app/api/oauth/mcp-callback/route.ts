@@ -13,6 +13,8 @@ export const runtime = 'nodejs';
 
 /** OAuth provider config stored in the MCP server's authConfig. */
 interface OAuthConfig {
+  /** When these tokens were signed in for (epoch ms) */
+  signedInAt?: number;
   clientId: string;
   clientSecret?: string;
   authorizeUrl?: string;
@@ -262,6 +264,8 @@ export async function GET(request: NextRequest) {
       revocationUrl: oauthConfig.revocationUrl,
       // A fresh authorization clears any previous reconnect-required verdict.
       reconnectRequired: undefined,
+      // Which sign-in these tokens are (lib/mcp/credential-stamp.ts): a renewal keeps it
+      signedInAt: Date.now(),
     };
 
     // Save only onto the connection this authorization was started for. The exchange
@@ -369,6 +373,7 @@ async function storeAuthorizedTokens(
       accessToken: authorized.accessToken,
       refreshToken: authorized.refreshToken,
       expiresAt: authorized.expiresAt,
+      signedInAt: authorized.signedInAt,
       reconnectRequired: undefined,
     };
   }

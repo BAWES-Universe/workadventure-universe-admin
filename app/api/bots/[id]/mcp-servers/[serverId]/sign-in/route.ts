@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import * as Sentry from '@sentry/nextjs';
 import { corsHeaders } from '@/lib/cors';
+import { prisma } from '@/lib/db';
+import { effectiveServer, WITH_CONNECTION } from '@/lib/app-connections';
+import { credentialStamp } from '@/lib/mcp/credential-stamp';
 import { noteToolWorked, reportToolSignIn } from '@/lib/tool-signin';
 
 export const runtime = 'nodejs';
@@ -22,6 +25,8 @@ const reportSchema = z.object({
   onCall: z.boolean().optional(),
   // "ok" seen on a real call: the key or sign-in was accepted
   used: z.boolean().optional(),
+  // The `credential` the bot server was handed with this app
+  credential: z.string().max(64).nullish(),
   // How long before this report it was seen. Read instead of `at`: the two servers' clocks need not agree
   ageMs: z.number().int().min(0).max(31_536_000_000).optional(),
 });
@@ -30,7 +35,8 @@ const reportSchema = z.object({
  * PUT /api/bots/:id/mcp-servers/:serverId/sign-in
  * The bot server tells Orbit what it saw when a bot really used this tool server (game #1819). Body:
  * { state: "expired" | "no-answer" | "ok", at?: ISO time it saw it, ageMs?: how long ago that was, status?: 401 | 403 (expired only),
- *   onCall?: true when a real call was refused (expired only), used?: true when a real call worked (ok only) }.
+ *   onCall?: true when a real call was refused (expired only), used?: true when a real call worked (ok only),
+ *   credential?: what the app list gave for the key or sign-in used (a report about one since replaced changes nothing) }.
  * "expired" is a refused sign-in: Orbit keeps the first time as "since" and tells the person who connected it, once. "no-answer"
  * is a timeout or server error, shown as "Didn't answer" with no notice. "ok" clears both. A repeat changes nothing.
  * Answers { changed } (true only when what is stored moved), 404 when the bot has no such server, 400 for a bad body.
@@ -46,6 +52,13 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     const { id, serverId } = await params;
     const parsed = reportSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);
+
+    // A call made with a key or sign-in that has been replaced since says nothing about the one saved now
+    if (parsed.data.credential) {
+      const row = await prisma.botMcpServer.findFirst({ where: { id: serverId, botId: id }, include: WITH_CONNECTION });
+      const current = row ? credentialStamp(effectiveServer(row)) : null;
+      if (current && current !== parsed.data.credential) return json(request, { changed: false });
+    }
 
     const { ageMs } = parsed.data;
     const at = ageMs !== undefined ? new Date(Date.now() - ageMs) : parsed.data.at ? new Date(parsed.data.at) : undefined;

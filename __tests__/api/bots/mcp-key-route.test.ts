@@ -192,3 +192,15 @@ it.each(['APIKeyInvalid', 'Your permissions are missing', 'No valid tokens', 'Un
   }
 );
 
+
+it('says the key was saved when only keeping what the check found fails', async () => {
+  db.updateMany.mockResolvedValueOnce({ count: 1 }).mockRejectedValueOnce(new Error('db down'));
+  const { status, body } = await call({ key: 'new' });
+  expect(status).toBe(200);
+  expect(body).toMatchObject({ saved: true });
+});
+
+it('turns away Accept-Encoding, which the request sets itself', async () => {
+  expect((await call({ key: 'new', header: 'Accept-Encoding' })).status).toBe(400);
+  expect(check).not.toHaveBeenCalled();
+});

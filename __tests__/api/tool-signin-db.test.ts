@@ -15,7 +15,7 @@ process.env.ENCRYPTION_KEY = 'ab'.repeat(32);
 
 import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
-import { syncToolSignInNotices, TOOL_SIGNIN_KIND } from '@/lib/tool-signin';
+import { markToolReconnected, noteToolWorked, reportConnectionSignIn, reportToolSignIn, syncToolSignInNotices, TOOL_SIGNIN_KIND } from '@/lib/tool-signin';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -58,5 +58,36 @@ run('a tool sign-in card that is a duplicate, in a real database', () => {
     const others = await prisma.userNotice.findMany({ where: { userId: other.id, kind: TOOL_SIGNIN_KIND } });
     expect(others).toHaveLength(1);
     expect(others[0].dismissedAt).not.toBeNull();
+  });
+
+  const at = (minute: number) => new Date(Date.UTC(2026, 10, 5, 10, minute));
+  const keyApp = async (name: string, data: object) => {
+    const owner = await person(name);
+    const row = await prisma.botMcpServer.create({ data: { botId: owner.brickId, name, serverUrl: `https://${name}.example.test/mcp`, authType: 'api-key', ...data } });
+    return { botId: owner.brickId, id: row.id, read: () => prisma.botMcpServer.findUniqueOrThrow({ where: { id: row.id } }) };
+  };
+
+  it('lets a use clear a refused key after the app listed its tools, however late the use is reported', async () => {
+    const app = await keyApp('listed', { signInLostAt: at(1), signInLostOnCall: true });
+    await reportToolSignIn(app.botId, app.id, { state: 'ok', at: at(5) });
+    expect((await app.read()).signInLostAt).toEqual(at(1));
+    await noteToolWorked(app.botId, app.id, at(3));
+    expect(await app.read()).toMatchObject({ signInLostAt: null, lastWorkedAt: at(3) });
+  });
+
+  it('keeps a use recorded after the new key was saved, and forgets one from before', async () => {
+    const newer = await keyApp('newer', { lastWorkedAt: at(5) });
+    await markToolReconnected(newer.id, null, at(4));
+    expect((await newer.read()).lastWorkedAt).toEqual(at(5));
+    const older = await keyApp('older', { lastWorkedAt: at(3) });
+    await markToolReconnected(older.id, null, at(4));
+    expect((await older.read()).lastWorkedAt).toBeNull();
+  });
+
+  it('does not let a list clear a call refused with a key sent in an extra header, on a connection', async () => {
+    const owner = await person('header');
+    const connection = await prisma.appConnection.create({ data: { ownerId: owner.id, name: 'Headed', serverUrl: 'https://headed.example.test/mcp', authType: 'none', headers: { 'X-Custom-Key': 'k' }, signInLostAt: at(1), signInLostOnCall: true } });
+    await reportConnectionSignIn(connection.id, { state: 'ok' }, at(5));
+    expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).toMatchObject({ signInLostAt: at(1), reconnectedAt: null });
   });
 });

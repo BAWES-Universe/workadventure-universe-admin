@@ -264,7 +264,9 @@ export async function PATCH(
     // merged from, which the write is then guarded on.
     let mergedFrom: string | null = null;
     if (validatedData.name !== undefined) updateData.name = validatedData.name;
-    if (validatedData.serverUrl !== undefined) updateData.serverUrl = validatedData.serverUrl;
+    // The same address written another way is not rewritten: a token renewal under way keeps what it renews only while the
+    // address reads as it did (lib/mcp/oauth-refresh.ts)
+    if (moved) updateData.serverUrl = validatedData.serverUrl;
     // Determine effective auth type after update (existing + incoming changes)
     const effectiveAuthType = validatedData.authType ?? existing.authType;
 
@@ -462,9 +464,7 @@ export async function PATCH(
     // Taking the saved key or sign-in out counts too: what worked with it says nothing now
     const cleared = validatedData.authConfig === null && !!existing.authConfig;
     const newKeyOrToken = cleared || (effectiveAuthType !== 'oauth' && !!validatedData.authConfig);
-    const movedOrSignInChanged =
-      (validatedData.serverUrl !== undefined && validatedData.serverUrl !== existing.serverUrl) ||
-      (validatedData.authType !== undefined && validatedData.authType !== existing.authType);
+    const movedOrSignInChanged = moved || (validatedData.authType !== undefined && validatedData.authType !== existing.authType);
     if (newKeyOrToken || movedOrSignInChanged || headersChanged) {
       updateData.lastTestResult = Prisma.DbNull;
       updateData.lastTestedAt = null;
