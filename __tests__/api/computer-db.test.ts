@@ -434,8 +434,8 @@ run('a Brick’s computer, in a real database', () => {
       if (!job.ok) throw new Error('no');
       await finishJob(job.job.id, 'done', minutes(1));
       expect((await computerView(sara.brickId, sara.id))?.machine).toBe('resting');
-      // The list as the job began, then at its end: its own output folder to hand over what it made (the file card), where its browser went, the files for Files, and the browser cleared
-      expect(provider.calls.map((call) => call.name)).toEqual(['create', 'wake', 'exec', 'exec', 'exec', 'exec', 'exec', 'saveFiles', 'rest']);
+      // The list as the job began, then at its end: its own output folder to hand over what it made (the file card), where its browser went, the files for Files, what else is on it (the Brick's own look), and the browser cleared
+      expect(provider.calls.map((call) => call.name)).toEqual(['create', 'wake', 'exec', 'exec', 'exec', 'exec', 'exec', 'exec', 'saveFiles', 'rest']);
       // A second job wakes the SAME machine: never a second one
       await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(2));
       expect(provider.calls.filter((call) => call.name === 'create')).toHaveLength(1);
@@ -511,6 +511,50 @@ run('a Brick’s computer, in a real database', () => {
       await finishJob(second.job.id, 'done', minutes(3));
       expect((await computerView(sara.brickId, sara.id))?.files.list?.items).toHaveLength(2);
     });
+
+    it('a list that has to wait because the person is still at the computer is taken once it is back, and kept as that job’s', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      // The second file changed an hour after the job ended: that was them, not the job
+      const later = Math.floor(minutes(60).getTime() / 1000);
+      provider.execAnswer = (command) => (command === FILES_LIST_COMMAND ? { stdout: `12\t1794679965.5\tvisa/form.pdf\n4\t${later}\ttheirs.txt\n` } : command === 'universe-clean' ? { stdout: 'cleaned=1\n' } : {});
+      const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!job.ok) throw new Error('no');
+      // What they typed last is still on its way for longer than the job's end waits for it
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready', humanInputUntil: new Date(Date.now() + 8_000) } });
+      await finishJob(job.job.id, 'done', minutes(1));
+      expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: job.job.id } })).endFiles).toBeNull();
+      const until = Date.now() + 15_000;
+      let kept: unknown = null;
+      while (!kept && Date.now() < until) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        kept = (await prisma.computerJob.findUniqueOrThrow({ where: { id: job.job.id } })).endFiles;
+      }
+      expect((kept as { items: { path: string }[] }).items.map((entry) => entry.path)).toEqual(['visa/form.pdf']);
+      expect((await computerView(sara.brickId, sara.id))?.files.list?.items).toHaveLength(2);
+    }, 30_000);
+
+    it('a late list is dropped when control moved while it was read', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      let listed = 0;
+      provider.execAnswer = async (command: string) => {
+        if (command !== FILES_LIST_COMMAND) return command === 'universe-clean' ? { stdout: 'cleaned=1\n' } : {};
+        listed += 1;
+        await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlEpoch: { increment: 1 } } });
+        return { stdout: '12\t1794679965.5\ttheirs.pdf\n' };
+      };
+      const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!job.ok) throw new Error('no');
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready', humanInputUntil: new Date(Date.now() + 8_000) } });
+      await finishJob(job.job.id, 'done', minutes(1));
+      const until = Date.now() + 15_000;
+      while (!listed && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      expect(listed).toBe(1);
+      expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: job.job.id } })).endFiles).toBeNull();
+      expect((await computerView(sara.brickId, sara.id))?.files.list).toBeNull();
+    }, 30_000);
 
     it('a clean that fails never holds up the end of the job: the machine still rests', async () => {
       const sara = await person('sara');
