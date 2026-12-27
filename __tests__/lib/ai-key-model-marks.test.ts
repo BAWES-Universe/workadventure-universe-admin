@@ -50,7 +50,7 @@ describe('markModels', () => {
   const after = 'Universe keeps trying, and Bricks set to it go back once it answers.';
   it.each([
     ['universe-ai', [], `You don’t have to do anything. OpenAI isn’t answering with this model on your key, so Bricks that use it reply with another model on this key for now. If none can, they use Universe AI. ${after}`],
-    ['stop', [], `OpenAI isn’t answering with this model on your key, so Bricks that use it reply with another model on this key for now. If none can, they stop replying until one works again. ${after}`],
+    ['stop', [], `You don’t have to do anything. OpenAI isn’t answering with this model on your key, so Bricks that use it reply with another model on this key for now. If none can, they stop replying until one works again. ${after}`],
     ['universe-ai', ['gpt-a'], `Add credit or raise your limit at OpenAI to fix this: it says there isn’t enough for this model on your key. Until then, Bricks that use it reply with another model on this key. If none can, they use Universe AI. ${after}`],
     ['stop', ['gpt-a'], `Add credit or raise your limit at OpenAI to fix this: it says there isn’t enough for this model on your key. Until then, Bricks that use it reply with another model on this key. If none can, they stop replying until one works again. ${after}`],
   ])('says whether there is anything to do and what Bricks do meanwhile (%s, unpaid %j)', async (ifDown, unpaid, body) => {

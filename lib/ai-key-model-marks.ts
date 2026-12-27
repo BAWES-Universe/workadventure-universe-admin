@@ -133,8 +133,7 @@ function noticeBody(label: string, unpaid: boolean, stops: boolean): string {
   const meanwhile = 'Bricks that use it reply with another model on this key';
   const after = 'Universe keeps trying, and Bricks set to it go back once it answers.';
   if (unpaid) return `Add credit or raise your limit at ${label} to fix this: it says there isn’t enough for this model on your key. Until then, ${meanwhile}. If none can, ${ifNone}. ${after}`;
-  // A key set to "Stop replying" can leave its Bricks quiet, so it isn't told there is nothing to do
-  return `${stops ? '' : 'You don’t have to do anything. '}${label} isn’t answering with this model on your key, so ${meanwhile} for now. If none can, ${ifNone}. ${after}`;
+  return `You don’t have to do anything. ${label} isn’t answering with this model on your key, so ${meanwhile} for now. If none can, ${ifNone}. ${after}`;
 }
 
 /** A notice that can't be written or cleared changes nothing about what is served. */

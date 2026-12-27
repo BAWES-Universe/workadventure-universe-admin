@@ -1191,6 +1191,16 @@ run('a key\'s refused replies, in a real database', () => {
     await expect(prisma.userNotice.count({ where: { dismissedAt: null, dedupeKey: { startsWith: modelNoticePrefix(key.providerId, 'mine') } } })).resolves.toBe(1);
   });
 
+  it('a missing model is not called out of credit because another one is', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'mine', 'p1', 'p2', 'p3', 'good'], (model) => (model === 'mine' ? gone : model === 'good' ? ok : broke));
+    const botId = await brickOn(key.providerId, 'mine');
+    await brickOn(key.providerId, 'good');
+    await recordReply(key.providerId, { ok: false, status: 404 }, botId, undefined, undefined, { sentModel: 'mine' });
+    expect(await key.marks()).toContain('mine');
+    const notice = await prisma.userNotice.findFirstOrThrow({ where: { dedupeKey: { startsWith: modelNoticePrefix(key.providerId, 'mine') } } });
+    expect(notice.body).not.toContain('credit');
+  });
+
   it('asks other names of a long lend in the next check period', async () => {
     const key = await listedKey('sara', ['gpt-x'], () => broke);
     await roomBotOn(key.providerId, 'gpt-x');

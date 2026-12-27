@@ -986,7 +986,7 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
   // A reply worked while this was asked: nothing is marked on older word. Looked at in the same step as the mark is written, and
   // only for the run that was seen (a new one started since has not reached its count, or carries another name)
   const stillTheRun = run && seen ? { [run]: { gte: Math.max(1, seen[run]) }, ...(runName ? (run === 'failedReplies' ? { failedRun: runName } : { checkClaim: runName }) : {}) } : {};
-  const marked = await markModels(key, { refused: [failing], standIn: found.model, ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}), ...(credit ? { unpaid: [failing] } : {}) }, { onReplies: trustReplies && run === 'failedReplies', seen: refusedModels(key.settings), only: stillTheRun });
+  const marked = await markModels(key, { refused: [failing], standIn: found.model, ...(isRefusedModel(key.settings, found.model) ? { answered: [found.model] } : {}), ...(credit && !trustReplies ? { unpaid: [failing] } : {}) }, { onReplies: trustReplies && run === 'failedReplies', seen: refusedModels(key.settings), only: stillTheRun });
   if (!marked) return 'answers';
   // The run that was judged is over; one begun since the mark was written keeps its count, and so does the run of the other
   // kind of failure, which this did not judge
