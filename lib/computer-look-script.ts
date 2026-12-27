@@ -31,7 +31,7 @@ export interface ClosedFile {
 /** The most files one look keeps closed, and one yes opens. */
 export const CLOSED_FILES_MAX = 40;
 
-export const LOOK_SCRIPT = String.raw`import base64, bisect, glob, hashlib, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time, wave
+export const LOOK_SCRIPT = String.raw`import base64, bisect, codecs, glob, hashlib, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time, wave
 
 ask = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))
 HOME = os.path.realpath(os.environ.get('HOME') or '/home/node')
@@ -250,7 +250,7 @@ OPENS = re.compile(r'\s*(?:\},?\s*)?\{')
 # Request headers that carry a login, written as such a pair
 HEADER_NAME = re.compile(r'(?i)(?:(?:set-)?cookie2?|(?:proxy-)?authorization)$')
 PAIR_HINTS = NAME_HINTS + ('cookie',)
-# How far a record is followed from its name, each way, and how many lines are walked that way in all: past that, every value written as a pair is hidden
+# How far a record is followed from its name, each way, and how many lines are walked that way in all: past either, where the record ends is not known, so every value written as a pair is hidden
 RECORD_LINES = 200
 WALKED_LINES = 200000
 
@@ -263,8 +263,9 @@ def secret_pair(raw):
     return ('name' in low or 'key' in low or 'label' in low) and any(secret_named(found.group(2)) for found in PAIR_NAME.finditer(raw))
 
 def pair_lines(lines):
+    # (the lines to hide, whether a record went on further than it is followed)
     hidden, seen = set(), {}
-    walked = 0
+    walked, lost = 0, False
 
     def value_at(at, end):
         # The line of the value, and the lines it runs on to
@@ -303,7 +304,7 @@ def pair_lines(lines):
 
     def walk(at, word, step, depth):
         # From a name, through the lines of its record one way. Brackets only ever make a record longer: while more are open than closed, a name of the same kind is one inside it
-        nonlocal walked
+        nonlocal walked, lost
         column = len(lines[at]) - len(lines[at].lstrip(' \t-'))
         for other in range(at + step, at + step * (RECORD_LINES + 1), step):
             if not 0 <= other < len(lines):
@@ -325,6 +326,9 @@ def pair_lines(lines):
             if first:
                 return
             depth = max(0, depth + step * braces)
+        # Out of reach with more of the file still to go: the end of the record was never found
+        if 0 <= at + step * (RECORD_LINES + 1) < len(lines):
+            lost = True
 
     for at, line in enumerate(lines):
         low = line.casefold()
@@ -341,13 +345,14 @@ def pair_lines(lines):
             walk(at, word, 1, max(0, after.count('{') - after.count('}')))
             if not line.lstrip().startswith('-') and not OPENS.match(line):
                 walk(at, word, -1, max(0, before.count('}') - before.count('{')))
-        if walked > WALKED_LINES:
+        if lost or walked > WALKED_LINES:
+            lost = True
             for other, one in enumerate(lines):
                 found = PAIR_VALUE.search(one) if 'value' in one.casefold() else None
                 if found:
                     value_at(other, found.end())
             break
-    return hidden
+    return hidden, lost
 
 # Secrets written as markup are found in the file as a whole, never line by line: a tag or an element is one unit, and an element reaches past its line only to its own closing tag (lib/computer-redact says the same)
 MARKUP_BYTES = 4000000
@@ -529,16 +534,17 @@ def markup_lines(data):
     text = data[:MARKUP_BYTES].decode('utf-8', 'replace')
     ends = [found.start() for found in re.finditer('\n', text)]
     cut = len(data) > MARKUP_BYTES
-    lines, done, unclosed = set(), 0, set() if cut else None
+    lines, done, unclosed, lost = set(), 0, set() if cut else None, False
     # Every rule here needs a secret's name somewhere, so a text without one is not read as markup at all
     for start, end in sorted(markup_spans(text, unclosed)) if holds_any(text, NAME_HINTS) else ():
         first, last = bisect.bisect_left(ends, start), bisect.bisect_left(ends, max(start, end - 1))
         lines.update(range(max(first, done), last + 1))
         done = max(done, last + 1)
     if holds_any(text, PAIR_HINTS):
-        lines |= pair_lines(text.split('\n'))
+        paired, lost = pair_lines(text.split('\n'))
+        lines |= paired
     crossing = {(bisect.bisect_left(ends, start), name) for start, name in unclosed or ()}
-    return lines, max(0, len(ends) - 200) if cut else None, crossing
+    return lines, max(0, len(ends) - 200) if cut else None, crossing, lost and cut
 
 CROSS_TAG = re.compile(r'<(/?)([^\W\d][\w.:-]*)(?![\w.:-])([^<>]{0,2000})')
 
@@ -624,7 +630,7 @@ def judged(handle, name):
     held = None
     withheld = False
     handle.seek(0)
-    markup, alone, crossing = markup_lines(handle.read(MARKUP_BYTES + 1))
+    markup, alone, crossing, lost = markup_lines(handle.read(MARKUP_BYTES + 1))
     stretches = crossing_lines(handle, crossing) if crossing else []
     next_stretch, hidden_to, auth_open = 0, -1, False
     notes, secrets_file = of_notes(name), bool(speaks(name))
@@ -674,6 +680,9 @@ def judged(handle, name):
             read = ENTITY.sub(unescaped, raw) if '&' in raw else raw
             if ('<' in read and named_in_tags(read)) or secret_pair(raw):
                 withheld = True
+        # A record that ran on past the part read whole may hold its value anywhere after it
+        if lost and number >= alone and PAIR_VALUE.search(raw):
+            withheld = True
         if withheld:
             yield HIDDEN + end, ''
             continue
@@ -776,39 +785,47 @@ def whole_word(piece, at, step):
         left -= 1
     return at
 
+# Letters the patterns read as another letter whatever the case, one for one, so a place in the folded text is the same place in the text
+FOLDED = str.maketrans({'\u0130': 'i', '\u0131': 'i', '\u017f': 's', '\u212a': 'k'})
+
+def folded(text):
+    return text.translate(FOLDED).lower()
+
 def mentions(handle, relative):
     """True when the file's name or content speaks of a password or key. Also true when that could not be checked in time: it then stays closed."""
     until = time.time() + MENTION_SECONDS
     handle.seek(0)
-    if any(judge(relative) for _, judge in SIGNS if judge is NAMED) or any(word in relative.lower() for word, judge in SIGNS[-SPOKEN:]):
+    if any(judge(relative) for _, judge in SIGNS if judge is NAMED) or any(word in folded(relative) for word, judge in SIGNS[-SPOKEN:]):
         return True
-    piece = handle.read(1048576)
+    # Read as text, not bytes: only then is a capital outside English the same letter as its small one
+    decoder = codecs.getincrementaldecoder('utf-8')('replace')
+    piece = decoder.decode(handle.read(1048576))
     begun = 0
     tried = 0
     # Stretches already judged harmless: a large file says the same things over and over
     harmless = set()
     while True:
-        more = handle.read(1048576)
+        data = handle.read(1048576)
+        more = decoder.decode(data, not data)
         # What stands near the end of a piece is judged with the next one, which carries it over whole
-        ends = len(piece) - CARRIED + 200 if more else len(piece)
-        low = piece.lower()
+        ends = len(piece) - CARRIED + 200 if data else len(piece)
+        low = folded(piece)
         for number, (word, judge) in enumerate(SIGNS):
-            sign = word.encode('utf-8')
             # A name is told by the few letters around it; a shape needs what follows it
             before, after = (60, 40) if judge is NAMED else (120, 4200 if word == 'eyj' else 200)
-            at = low.find(sign, begun)
+            at = low.find(word, begun)
             while 0 <= at < ends:
-                window = piece[whole_word(piece, max(0, at - before), -1):whole_word(piece, min(len(piece), at + len(sign) + after), 1)]
+                window = piece[whole_word(piece, max(0, at - before), -1):whole_word(piece, min(len(piece), at + len(word) + after), 1)]
                 if (number, window) not in harmless:
-                    if judge(window.decode('utf-8', 'replace')):
+                    if judge(window):
                         return True
                     if len(harmless) < 4000:
                         harmless.add((number, window))
                 tried += 1
                 if tried % 2000 == 0 and time.time() > until:
                     return True
-                at = low.find(sign, at + len(sign))
-        if not more:
+                at = low.find(word, at + len(word))
+        if not data:
             return False
         if time.time() > until:
             return True

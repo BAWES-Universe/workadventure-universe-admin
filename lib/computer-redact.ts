@@ -254,7 +254,7 @@ const ASIDE = /^\s*(?:#|\/\/|\/\*|\*|<!--|--(?!\S)|;|\{\{)/;
 const OPENS = /^\s*(?:\},?\s*)?\{/;
 /** Request headers that carry a login, written as such a pair. */
 const HEADER_NAME = /^(?:(?:set-)?cookie2?|(?:proxy-)?authorization)$/i;
-/** How far a record is followed from its name, each way, and how many lines are walked that way in all: past that, every value written as a pair is hidden. */
+/** How far a record is followed from its name, each way, and how many lines are walked that way in all: past either, where the record ends is not known, so every value written as a pair is hidden. */
 const RECORD_LINES = 200;
 const WALKED_LINES = 200_000;
 
@@ -269,6 +269,7 @@ function pairLines(lines: string[]): Set<number> {
   const hidden = new Set<number>();
   const seen = new Map<number, Line>();
   let walked = 0;
+  let lost = false;
   // The line of the value, and the lines it runs on to
   const valueAt = (at: number, end: number) => {
     if (hidden.has(at)) return;
@@ -313,7 +314,7 @@ function pairLines(lines: string[]): Set<number> {
   const walk = (at: number, word: string, step: 1 | -1, open: number) => {
     const column = contentOf(lines[at]);
     let depth = open;
-    for (let other = at + step, walkedBack = 0; walkedBack < RECORD_LINES && other >= 0 && other < lines.length; other += step, walkedBack++) {
+    for (let other = at + step, far = 0; far < RECORD_LINES && other >= 0 && other < lines.length; other += step, far++) {
       walked++;
       const text = lines[other].trim();
       if (!text) continue;
@@ -328,6 +329,9 @@ function pairLines(lines: string[]): Set<number> {
       if (first) return;
       depth = Math.max(0, depth + step * line.braces);
     }
+    // Out of reach with more of the text still to go: the end of the record was never found
+    const beyond = at + step * (RECORD_LINES + 1);
+    if (beyond >= 0 && beyond < lines.length) lost = true;
   };
   for (const [at, line] of lines.entries()) {
     if (!/name|key|label/i.test(line)) continue;
@@ -341,7 +345,7 @@ function pairLines(lines: string[]): Set<number> {
       walk(at, word, 1, Math.max(0, braces(line.slice(found.index + found[0].length))));
       if (!line.trimStart().startsWith('-') && !OPENS.test(line)) walk(at, word, -1, Math.max(0, -braces(before)));
     }
-    if (walked > WALKED_LINES) {
+    if (lost || walked > WALKED_LINES) {
       lines.forEach((one, other) => {
         const found = one.matchAll(PAIR_VALUE).next().value;
         if (found) valueAt(other, found.index + found[0].length);

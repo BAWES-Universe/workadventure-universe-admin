@@ -618,12 +618,26 @@ describe('what an id names, and records written as pairs', () => {
     ['many lines in between, the value first', `- value: hunter22\n${far(0)}  name: DB_PASSWORD\n`],
     ['a string on the line after its setting', '{\n  "name": "DB_PASSWORD",\n  "value":\n  "hunter22"\n}\n'],
     ['a string two lines after its setting', '{\n  "name": "DB_PASSWORD",\n  "value":\n\n    "hunter22"\n}\n'],
+    ['a record longer than it is followed', `- name: DB_PASSWORD\n${'  # aside\n'.repeat(201)}  value: hunter22\n`],
+    ['a record longer than it is followed, the value first', `- value: hunter22\n${'  # aside\n'.repeat(201)}  name: DB_PASSWORD\n`],
     ['a cookie header', '{"name":"Cookie","value":"sid=hunter22"}\n'],
     ['a cookie being set', '{\n  "name": "Set-Cookie",\n  "value": "sid=hunter22"\n}\n'],
     ['a cookie after another header', '[{"name":"Accept","value":"x"},{"name":"Cookie","value":"sid=hunter22"}]\n'],
   ])('hides %s', (_, content) => {
     for (const shown of show(content)) expect(shown).not.toContain('hunter22');
   });
+
+  it('keeps the value of a record that runs on past the part of a very large file read whole', () => {
+    // The name stands far more than 200 lines before the cut at 4,000,000 bytes, its value after it
+    const aside = `  # ${'a'.repeat(95)}\n`;
+    const content = `${aside.repeat(38_500)}- name: DB_PASSWORD\n${aside.repeat(2_000)}  value: hunter22\nlast words\n`;
+    writeFileSync(join(home, 'Outputs/long-record.txt'), content);
+    // The end of the file, where the value stands
+    const tail = run({ verb: 'read', path: 'Outputs/long-record.txt', offset: content.length - 600 }).text;
+    expect(tail).toContain('# aaaa');
+    expect(tail).not.toContain('hunter22');
+    rmSync(join(home, 'Outputs/long-record.txt'), { force: true });
+  }, 60_000);
 
   it.each(['auth: |\n  Ym9iOmh1bnRlcjIy\n', 'auth: >-\n  Ym9iOmh1bnRlcjIy\n', '"auth": # set in May\n  Ym9iOmh1bnRlcjIy\n'])('hides a registry login on the line after %j', (content) => {
     for (const shown of show(content)) expect(shown).not.toContain('Ym9iOmh1bnRlcjIy');
@@ -769,6 +783,8 @@ describe('a file that mentions a password is asked about first', () => {
     ['notes.txt', 'port 5432\nthe API key lives in the portal\n'],
     ['passwords-of-the-shop.txt', 'port 5432\nhunter2\n'],
     ['arabic.txt', 'port 5432\nكلمة السر: قهوة\n'],
+    ['capitals.txt', 'port 5432\nCONTRASEÑA hunter22\n'],
+    ['old-letters.txt', 'port 5432\nPAſſWORD hunter22\n'],
     ['address.txt', 'port 5432\npostgres://shop:hunter2@localhost/db\n'],
     ['token.txt', 'port 5432\nghp_abcdefgh12345678\n'],
     ['request.json', '{"port": 5432,\n "headers": [{"name": "Cookie", "value": "sid=abcdef123456"}]}\n'],
@@ -812,6 +828,12 @@ describe('a file that mentions a password is asked about first', () => {
 
   it('asks about a mention far into a very large file, across the pieces it is read in', () => {
     const path = put('big.log', `${'all quiet here\n'.repeat(60_000)}${'x'.repeat(1_048_576 - 15 * 60_000 - 4)}password\n`);
+    expect(look({ verb: 'read', path })).toMatchObject({ needsYes: true });
+  });
+
+  it('asks about a capital outside English that the pieces of a large file cut in two', () => {
+    // The two bytes of the Ñ fall one on each side of the first MiB
+    const path = put('cut.log', `${'x'.repeat(1_048_576 - 10)} CONTRASEÑA\n`);
     expect(look({ verb: 'read', path })).toMatchObject({ needsYes: true });
   });
 

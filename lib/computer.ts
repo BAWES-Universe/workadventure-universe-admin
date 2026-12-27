@@ -3118,7 +3118,7 @@ async function untilBricks(botId: string): Promise<boolean> {
  * effort and quick: a machine that is not awake is left alone (a command would wake it), and a step that fails never holds up the end of
  * the job (it is logged for the one who looks; the list from the last job stays).
  */
-async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [], jobId?: string): Promise<FilesList | null> {
+async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [], jobId?: string, later: Promise<unknown>[] = []): Promise<FilesList | null> {
   let claimedAt: Date | null = null;
   let taken: FilesList | null = null;
   try {
@@ -3151,7 +3151,12 @@ async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [],
       if (!listed) {
         console.error('[Computer] The files after a job are listed later: the computer was not the Brick’s again in time');
         // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
-        if (jobId && !(await underTurnHold(botId))) reading.push(listOnceBricks(botId, jobId, row.providerRef, provider));
+        if (jobId && !(await underTurnHold(botId))) {
+          const listing = listOnceBricks(botId, jobId, row.providerRef, provider);
+          // The rest of the machine waits for it, and so does the word to the person (`later`)
+          reading.push(listing);
+          later.push(listing);
+        }
       } else if (listed.exitCode === 0 && !listed.truncated) {
         taken = parseFilesList(listed.stdout, new Date());
         // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). The one before is kept with the new
@@ -3659,6 +3664,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
 
   // The list taken as THIS job ended is kept on the job, so a later job's list can never be read as this one's; none taken (another job still held the machine) says no files
   let endFiles: FilesList | null = null;
+  // A list that could not be taken yet: the ending is not finished until it is kept, or given up on
+  const later: Promise<unknown>[] = [];
   const moves = advance && endedBy !== 'off' && endedBy !== 'deleted';
   if (held) {
     // Where the computer's browser went during the job is read before anything can clear it (the browser is cleared below once no job holds the machine)
@@ -3673,14 +3680,19 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     }
     if (outside) {
       const reading: Promise<unknown>[] = [];
-      endFiles = await closeOutIfUnheld(job.botId, reading, job.id);
+      endFiles = await closeOutIfUnheld(job.botId, reading, job.id, later);
       // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
       if (await underTurnHold(job.botId)) await settleTurnHold(job.botId);
       else await restAfterReads(job.botId, now, job.id, reading);
     }
   }
   // Everything this ending does is finished: only now may Brick tell the person how it went (its time is in the books, its files are listed)
-  await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endClosedAt: new Date(), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
+  const close = () =>
+    prisma.computerJob.updateMany({ where: { id: jobId }, data: { endClosedAt: new Date(), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
+  // A list still to be taken holds only that word back: nobody who asked for the ending waits for it. One that fails, or that a stopped server never finishes, is told all the same
+  // (`listOnceBricks` never throws; the report offers an ending left open after a while)
+  if (later.length) void Promise.all(later).then(close);
+  else await close();
   // The turn passes to the next job in line, except while a Stop is ending everything
   if (moves) await startNext(job.botId, guard.startNextAt ?? now);
 }

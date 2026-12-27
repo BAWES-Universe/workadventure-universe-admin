@@ -341,17 +341,23 @@ run('a Brick looks at its own computer, in a real database', () => {
 
   it('the marking connection is closed once it has had nothing to hold for a while, and the next look opens another', async () => {
     await resetLookMarksForTests();
-    const marking = async () => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'SELECT pg_advisory_unlock_shared(%'`)[0].n;
     const marks = async () => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n;
+    // The very connection that holds the mark, told by its own id: other test files leave connections of theirs open
+    const holder = async () => (await prisma.$queryRaw<{ pid: number }[]>`SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0]?.pid;
+    const open = async (pid: number) => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ${pid}`)[0].n;
     const before = LOOK_TIMING.idleMs;
     LOOK_TIMING.idleMs = 200;
     try {
-      expect(await underLookLock('idle-brick', async () => 'sent')).toBe('sent');
-      for (let i = 0; i < 100 && (await marking()) > 0; i++) await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(await marking()).toBe(0);
+      let first = 0;
+      expect(await underLookLock('idle-brick', async () => { first = (await holder()) ?? 0; return 'sent'; })).toBe('sent');
+      expect(first).toBeGreaterThan(0);
+      for (let i = 0; i < 100 && (await open(first)) > 0; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(await open(first)).toBe(0);
       let held = 0;
-      await underLookLock('idle-brick', async () => { held = await marks(); return 'again'; });
+      let second = 0;
+      await underLookLock('idle-brick', async () => { held = await marks(); second = (await holder()) ?? 0; return 'again'; });
       expect(held).toBe(1);
+      expect(second).not.toBe(first);
       expect(await marks()).toBe(0);
     } finally {
       LOOK_TIMING.idleMs = before;
