@@ -154,12 +154,15 @@ describe('/api/me/nearby-shared', () => {
           at('linked', `https://play.test/uploader/upload-file/${going}`),
           // Read as "/", as a browser reads it
           at('backslash', `https://play.test/uploader\\upload-file\\${going}`),
-          { ...at('stored', 'https://bawes.net/x'), fileId: `refs/${going}` },
+          { ...at('stored', 'https://bawes.net/x'), kind: 'file', fileId: `refs/${going}` },
           at('elsewhere', `https://archive.example/${going}`),
         ],
       });
       expect(await answer.json()).toEqual({ saved: 1, skipped: 3 });
       expect(rows.map((row) => row.itemKey)).toEqual(['elsewhere']);
+      // The stored one is kept while its file is not being removed
+      mockGoing.length = 0;
+      expect(await (await post({ items: [{ ...at('stored', 'https://bawes.net/x'), kind: 'file', fileId: `refs/${going}` }] })).json()).toEqual({ saved: 1, skipped: 0 });
     } finally {
       mockGoing.length = 0;
       process.env.UPLOADER_URL = uploader;

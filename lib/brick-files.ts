@@ -244,8 +244,7 @@ export async function deleteSentFile(botId: string, userId: string, fileId: stri
   const row = await prisma.botFile.findFirst({ where: { id: fileId, botId, ownerId: userId, source: 'person' }, select: STORED_SELECT });
   if (!row) return false;
   const file = storedOf(row);
-  return prisma.$transaction(async (tx) => {
-    await lockStoredDeletes(tx);
+  return inStoredDeletes(async (tx) => {
     const deleted = await tx.botFile.deleteMany({ where: { id: row.id } });
     if (deleted.count === 0) return false;
     if (file) await queueSent(tx, [file]);
@@ -512,10 +511,7 @@ export async function dropRefusedCopy(row: StoredRow): Promise<void> {
   if (row.chatKind !== 'dm') return;
   const file = storedOf(row);
   if (!file) return;
-  await prisma.$transaction(async (tx) => {
-    await lockStoredDeletes(tx);
-    await queueUnnamed(tx, [file]);
-  });
+  await inStoredDeletes((tx) => queueUnnamed(tx, [file]));
 }
 
 /**

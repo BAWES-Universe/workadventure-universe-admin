@@ -99,23 +99,16 @@ A database that applied the earlier 246 (dev and local ones) keeps working: `mig
 
 **Start the bot servers only once no older Orbit is running.** Stop them before this Orbit deploys. An older Orbit does not look at the new table, so while it still takes requests it can add a file row or a nearby-list entry for a file this Orbit has handed out, and that entry then opens nothing. While no bot server asks, nothing is handed out; Bricks are away for that time. The same holds after a rollback for a file already removed: an older Orbit can still take an entry for it, which opens nothing.
 
-**Before going back to an older Orbit, hand the waiting removals over.** Otherwise they sit in the new table until this Orbit is back, and the files stay stored that long. Stop the bot servers, run this once, then switch Orbit. It moves only what nothing names now; what still waits for a row or a list stays and goes after rolling forward. A moved file that is handed out again later is answered as already gone. First write the uploader's hosts into the `ARRAY`: those of `UPLOADER_URL` and of each public bucket address, and delete the entries you have no bucket for. A link that has none of these hosts in it is somebody else's and holds nothing. One whose host is written in an unusual way (`%64`, a user name in it) holds. While any `<...>` is left in the `ARRAY`, every link holds, so nothing is moved that should wait.
+**Before going back to an older Orbit, hand the waiting removals over.** Otherwise they sit in the new table until this Orbit is back, and the files stay stored that long. Stop the bot servers, run this once, then switch Orbit. It moves only what nothing names now; what still waits for a row or a list stays and goes after rolling forward. A moved file that is handed out again later is answered as already gone. Here any link that ends in a file's name holds it, also one on another host: SQL cannot tell every way of writing a host, so the few that this holds wait until this Orbit is back.
 <!-- hand-removals-back:start -->
 ```sql
 BEGIN;
 SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0));
-WITH "ours" AS (
-  SELECT regexp_replace(regexp_replace(lower(btrim(h)), '^[a-z]+://', ''), '[/:].*$', '') AS "host"
-  FROM unnest(ARRAY['<uploader host>', '<user refs public host>', '<bot gens public host>']) AS h
-), "named" AS (
+WITH "named" AS (
   SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL
   UNION ALL SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') FROM "bot_files" WHERE "url" IS NOT NULL
-    AND EXISTS (SELECT 1 FROM "ours" o WHERE o."host" LIKE '<%' OR position(o."host" IN lower("url")) > 0
-      OR "url" !~ '^[a-zA-Z]+:[/\\]*[a-zA-Z0-9.:-]+([/\\?#]|$)')
 ), "listed" AS (
   SELECT regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
-    AND EXISTS (SELECT 1 FROM "ours" o WHERE o."host" LIKE '<%' OR position(o."host" IN lower("link")) > 0
-      OR "link" !~ '^[a-zA-Z]+:[/\\]*[a-zA-Z0-9.:-]+([/\\?#]|$)')
   UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL
 ), "moved" AS (
   UPDATE "bot_file_removal_queue" r SET "handed_at" = COALESCE(r."handed_at", now() AT TIME ZONE 'UTC')

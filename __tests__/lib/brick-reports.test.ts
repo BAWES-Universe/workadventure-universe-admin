@@ -20,6 +20,8 @@ describe('cleaning a note', () => {
     ['an @name right after a marked word', '\u0938\u0947@sara \u0928\u0947 \u0915\u0939\u093e', '\u0938\u0947 \u0928\u0947 \u0915\u0939\u093e'],
     ['a date with slashes', 'Born 25/12/1990, then 1990/12/25 and 3/4/90; step 2 of 3', 'Born, then and; step 2 of 3'],
     ['an @name', 'Asked @khalid_b about it, and @sara.', 'Asked about it, and.'],
+    ['@names written one against the other', 'Asked @sara@anna@omar today', 'Asked today'],
+    ['the same after a marked letter', 'Asked @\u0938\u0941@sara@anna today', 'Asked today'],
     ['a phone number', 'Called +965 5555-1234 twice', 'Called twice'],
     ['a phone number in brackets', 'Ring (02) 9876 5432 please', 'Ring please'],
     ['a long number', 'Booking 99881234 failed', 'Booking failed'],

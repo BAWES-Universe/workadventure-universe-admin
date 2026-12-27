@@ -22,7 +22,7 @@ import { GET as listFiles } from '@/app/api/bricks/[id]/files/route';
 import { DELETE as deleteFile } from '@/app/api/bricks/[id]/files/[fileId]/route';
 import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/route';
 import { POST as forget } from '@/app/api/bots/[id]/forget/route';
-import { confirmFileRemovals, deleteFileRows, dropRefusedCopy, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
+import { confirmFileRemovals, deleteFileRows, deleteSentFile, dropRefusedCopy, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
 import { addFile, passBotGate, pruneGoneFiles } from '@/lib/bot-files';
 
@@ -660,6 +660,28 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   });
 
+  it('waits for its turn longer than a transaction is given by default, for a person and for a refused add', async () => {
+    const [mine, refused] = [await file(brickId, people.sara.id), await file(brickId, people.sara.id)];
+    await prisma.botFile.delete({ where: { id: refused.id } });
+    let holding = () => undefined as void;
+    const held = new Promise<void>((resolve) => (holding = resolve));
+    // Another delete that takes 6 seconds, as a large Forget may
+    const other = prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0))`;
+        holding();
+        await new Promise((resolve) => setTimeout(resolve, 6000));
+      },
+      { timeout: 20_000 },
+    );
+    await held;
+    const [deleted] = await Promise.all([deleteSentFile(brickId, people.sara.id, mine.id), dropRefusedCopy(refused)]);
+    expect(deleted).toBe(true);
+    await other;
+    expect(await listed()).toEqual([mine.fileId, refused.fileId].sort());
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  }, 30_000);
+
   it('the release step for going back moves to the older table only what nothing names', async () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     await prisma.botFileRemovalEarlier.deleteMany({ where: { botId: brickId } });
@@ -669,27 +691,18 @@ run('a Brick’s files (real database)', () => {
     for (const row of [free, named, listedNearby]) await deleteFileRows({ id: row.id });
     await file(otherBrickId, people.omar.id, { bucket: named.bucket, fileId: named.fileId });
     await keptNearby(people.omar.id, listedNearby.fileId!);
-    const linked = await file(brickId, people.sara.id);
-    await deleteFileRows({ id: linked.id });
-    await file(otherBrickId, people.omar.id, asLink(`https://cdn.test/${linked.fileId}`));
-    await file(otherBrickId, people.omar.id, asLink(`https://elsewhere.test/${free.fileId}`));
-    await linkedNearby(people.omar.id, 'elsewhere', `https://elsewhere.test/${free.fileId}`);
-    // The uploader's own host, written in a way that a search for it in the link does not see
-    const written = await file(brickId, people.sara.id);
-    await deleteFileRows({ id: written.id });
-    await linkedNearby(people.omar.id, 'written', `https://c%64n.test/${written.fileId}`);
+    // Any link that ends in its name holds a file here, on whatever host and however that host is written
+    for (const [key, host] of [['ours', 'cdn.test'], ['written', 'c%64n.test'], ['elsewhere', 'elsewhere.test']]) {
+      const linked = await file(brickId, people.sara.id);
+      await deleteFileRows({ id: linked.id });
+      await linkedNearby(people.omar.id, key, `https://${host}/${linked.fileId}`);
+    }
     const doc = readFileSync(path.join(__dirname, '../../docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
     const block = doc.slice(doc.indexOf('<!-- hand-removals-back:start -->'), doc.indexOf('<!-- hand-removals-back:end -->'));
     const statements = block.slice(block.indexOf('```sql') + 6, block.lastIndexOf('```')).split(';').map((part) => part.trim()).filter((part) => part && part !== 'BEGIN' && part !== 'COMMIT');
-    const runStep = (hosts?: string) =>
-      prisma.$transaction(async (tx) => {
-        for (const statement of statements) await tx.$executeRawUnsafe(hosts ? statement.replace(/ARRAY\[[^\]]*\]/, `ARRAY[${hosts}]`) : statement);
-      });
-    // With the hosts not written in, every link holds: the file another site's link also names waits
-    await runStep();
-    expect(await prisma.botFileRemovalEarlier.count({ where: { botId: brickId } })).toBe(0);
-    // Whole addresses do as well as hosts
-    await runStep("'play.test', ' https://CDN.test:443/refs/'");
+    await prisma.$transaction(async (tx) => {
+      for (const statement of statements) await tx.$executeRawUnsafe(statement);
+    });
     expect((await prisma.botFileRemovalEarlier.findMany({ where: { botId: brickId } })).map((row) => row.fileId)).toEqual([free.fileId]);
     // Moved is as good as handed out: nothing may come to name it
     expect((await prisma.botFileRemoval.findFirstOrThrow({ where: { fileId: free.fileId! } })).handedAt).not.toBeNull();
