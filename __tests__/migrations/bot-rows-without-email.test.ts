@@ -11,6 +11,7 @@ const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const MINE = '20261222120000_bot_rows_without_email';
 const hex = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 32);
 const ANA = `unverified-${hex('ana@example.com')}`;
+const DEE = `unverified-${hex('dee@example.com')}`;
 
 run('bot rows without email ids', () => {
   let db: Throwaway;
@@ -85,6 +86,12 @@ run('bot rows without email ids', () => {
         ('b17', 'ana@example.com', NULL, NULL, '{"n":"newer"}', NULL, NULL, '2026-10-01'),
         ('b18', '${ANA}', 'u-ana', NULL, '{"n":"newer"}', NULL, NULL, '2026-11-01'),
         ('b18', 'ana@example.com', NULL, 'Ana', '{"n":"older"}', '{"mood":7}', '2026-10-01', '2026-10-01');
+      -- An address no account has now, one row under it naming its account and one under the saved id naming none, each the older once (b21, b22)
+      INSERT INTO bots_memory (bot_id, user_uuid, user_id, is_guest, memories, updated_at) VALUES
+        ('b21', '${DEE}', NULL, true, '{"n":"older"}', '2026-09-01'),
+        ('b21', 'dee@example.com', 'u-ana', false, '{"n":"newer"}', '2026-10-01'),
+        ('b22', '${DEE}', NULL, true, '{"n":"newer"}', '2026-10-01'),
+        ('b22', 'dee@example.com', 'u-ana', false, '{"n":"older"}', '2026-09-01');
     `);
     // A file needs its Brick
     await db.client.query(`INSERT INTO bots (id, name, owner_id, updated_at) VALUES ('b1', 'Nora', 'u-ana', now())`);
@@ -126,6 +133,16 @@ run('bot rows without email ids', () => {
       { bot_id: 'b6', user_uuid: `earlier-${hex('ana@example.com')}`, user_id: 'u-ana', n: 'older' },
       { bot_id: 'b6', user_uuid: ANA, user_id: 'u-ana', n: 'newer' },
     ]);
+  });
+
+  it('gives both rows of one person to the account either of them names, the one set beside too', async () => {
+    const earlier = `earlier-${hex('dee@example.com')}`;
+    expect(await rows(`SELECT bot_id, user_uuid, user_id, is_guest, memories->>'n' AS n FROM bots_memory WHERE bot_id IN ('b21', 'b22') ORDER BY bot_id, user_uuid`)).toEqual(
+      ['b21', 'b22'].flatMap((bot) => [
+        { bot_id: bot, user_uuid: earlier, user_id: 'u-ana', is_guest: false, n: 'older' },
+        { bot_id: bot, user_uuid: DEE, user_id: 'u-ana', is_guest: false, n: 'newer' },
+      ]),
+    );
   });
 
   it('makes one row where only one of the two holds memories, with them and the newer mood', async () => {

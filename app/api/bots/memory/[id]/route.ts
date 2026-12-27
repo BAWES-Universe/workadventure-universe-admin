@@ -384,7 +384,7 @@ export async function POST(
             },
           });
           return row;
-        }, arrived, (stored) => (newer = stored), emotions, from, finalUserId);
+        }, arrived, (stored) => (newer = stored), emotions, from, finalUserId, { userName, isGuest: finalIsGuest, lastEmotionUpdate: lastEmotionUpdate ? new Date(lastEmotionUpdate) : undefined });
         // Purged while this save was running: nothing was written, and nothing more is
         if (saved === null) break;
         if (saved !== false) written.push(userUuid);
@@ -516,7 +516,7 @@ export async function POST(
             },
           });
           return row;
-        }, arrived, (stored) => (newer = stored), body.emotions, from, finalUserId);
+        }, arrived, (stored) => (newer = stored), body.emotions, from, finalUserId, { userName: body.userName, isGuest: finalIsGuest });
         if (savedNow !== null && savedNow !== false) written.push(storedUuid);
         if (savedNow !== null) report(body.userUuid, fullMemoryData, savedNow !== false, newer);
       }

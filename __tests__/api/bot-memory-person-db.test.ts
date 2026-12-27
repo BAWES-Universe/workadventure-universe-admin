@@ -241,11 +241,37 @@ run('what a bot remembers about a person (real database)', () => {
     });
 
     it('takes a save from a bot server that gives no number by when it changed', async () => {
-      await numbered(2000, 'numbered');
+      await numbered(2000, 'numbered', 1500);
       await send(1000, 'older than the numbered one');
       expect(await lines()).toEqual(['numbered']);
-      await send(3000, 'said after it');
+      // Changed after the numbered one last changed, though before that one was sent
+      await send(1800, 'said after it');
       expect(await lines()).toEqual(['said after it']);
+    });
+
+    it('does not let the number of a send put an older copy over one a server without numbers changed later', async () => {
+      await send(3000, 'from the server without numbers');
+      // Sent at 5000, holding nothing newer than 2000
+      const answer = await numbered(5000, 'older words', 2000);
+      expect((await answer.json()).rows).toEqual([{ userUuid: people.sara.uuid, revision: 5000, committed: false, stored: 3000 }]);
+      expect(await lines()).toEqual(['from the server without numbers']);
+      // With what was stored merged into it, it has changed since
+      const merged = await numbered(5001, 'both', 3001);
+      expect((await merged.json()).rows[0]).toEqual(expect.objectContaining({ committed: true }));
+      expect(await lines()).toEqual(['both']);
+    });
+
+    it('takes a name and whether they are a guest from a copy that is stored already, without writing it again', async () => {
+      await numbered(2000, 'first');
+      const before = (await rows(melodyId, people.sara.uuid))!;
+      await prisma.botsMemory.update({ where: { id: before.id }, data: { userName: null, isGuest: true, updatedAt: before.updatedAt } });
+      const felt = Date.now();
+      const answer = await save(
+        asCurrentBotServer(`/api/bots/memory/${melodyId}`, { memories: [{ userUuid: people.sara.uuid, isGuest: false, userName: 'Sara', lastEmotionUpdate: felt, memories: { ...at(9000, 'first'), revision: 2000 } }] }),
+        params(melodyId),
+      );
+      expect((await answer.json()).rows[0]).toEqual(expect.objectContaining({ committed: true }));
+      expect(await rows(melodyId, people.sara.uuid)).toEqual(expect.objectContaining({ userName: 'Sara', isGuest: false, lastEmotionUpdate: new Date(felt), updatedAt: before.updatedAt, memories: before.memories }));
     });
 
     it('answers an error, not "saved", when the write fails', async () => {

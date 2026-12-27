@@ -159,6 +159,17 @@ WHERE o."bot_id" = n."bot_id" AND (
   OR (n."user_uuid" = e."email" AND o."user_uuid" = e."id" AND n."updated_at" > o."updated_at")
 );
 
+-- Both rows of one person are of the account either of them names, or that has the address: the one set beside must be seen
+-- and forgotten by it as much as the one in use. Rows of two accounts were set apart above
+UPDATE "bots_memory" r SET "user_id" = p."user_id", "is_guest" = false
+FROM (
+  SELECT k."id" AS "kept", m."id" AS "late", COALESCE(k."user_id", m."user_id", e."user_id") AS "user_id"
+  FROM "bot_email_ids" e
+  JOIN "bots_memory" m ON m."user_uuid" = e."email"
+  JOIN "bots_memory" k ON k."bot_id" = m."bot_id" AND k."user_uuid" = e."id"
+) p
+WHERE r."id" IN (p."kept", p."late") AND r."user_id" IS NULL AND p."user_id" IS NOT NULL;
+
 -- Where the person already has a memory row under the new id, the newer of the two stays in use. The older one is kept beside
 -- it, still theirs to see and forget (user_id), under an "earlier-" id: Orbit never hands one to a bot server, and what is
 -- forgotten under the new id holds for it too.

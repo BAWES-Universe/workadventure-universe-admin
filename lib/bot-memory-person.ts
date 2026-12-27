@@ -183,6 +183,19 @@ const CLOCK_AHEAD_MS = 10 * 60 * 1000;
 
 const numbered = (memories: unknown): boolean => typeof (memories as { revision?: unknown } | null | undefined)?.revision === 'number';
 
+/**
+ * Where the copy sent and the copy stored stand. Two numbered ones go by their numbers, and so do two that are not by when each
+ * changed. Of a numbered one and one that is not, both go by when they changed: a number is when a copy was sent, which may be
+ * long after what it holds last changed, so it cannot be set against a time of change.
+ */
+const places = (sent: unknown, stored: unknown): [number | undefined, number | undefined] => {
+  if (numbered(sent) !== numbered(stored)) {
+    const [a, b] = [sent, stored].map((copy) => (copy as { lastUpdated?: unknown } | null | undefined)?.lastUpdated);
+    if (typeof a === 'number' && Number.isFinite(a) && typeof b === 'number' && Number.isFinite(b)) return [a, b];
+  }
+  return [orderOf(sent), orderOf(stored)];
+};
+
 /** One way to write a value, whatever order its keys came in (the database keeps its own). */
 const written = (value: unknown): string =>
   JSON.stringify(value, (_key, one) => (one && typeof one === 'object' && !Array.isArray(one) ? Object.fromEntries(Object.keys(one).sort().map((key) => [key, (one as Record<string, unknown>)[key]])) : one));
@@ -191,15 +204,14 @@ const written = (value: unknown): string =>
 const held = (memories: unknown): string => written({ ...(memories as Record<string, unknown>), revision: undefined });
 
 /**
- * What stands against writing this copy over the stored one: `stored`, the number of the stored one, or 'same' when it is what
+ * What stands against writing this copy over the stored one: `stored`, where the stored one stands (its number, or when it changed), or 'same' when it is what
  * is stored already (a save sent twice). An older copy that arrives late is not written over a newer one, one that cannot be
  * placed does not replace one that can, and of two different copies with one number the first to be written stays.
  */
 async function against(tx: MemoryTx, botId: string, userUuid: string, memories: unknown, emotions: unknown): Promise<{ stored: number } | 'same' | undefined> {
   if (!memories) return undefined;
-  const sent = orderOf(memories);
   const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { memories: true, emotions: true } });
-  const stored = orderOf(row?.memories);
+  const [sent, stored] = places(memories, row?.memories);
   if (stored === undefined || stored > Date.now() + CLOCK_AHEAD_MS) return undefined;
   if (sent === undefined || sent < stored) return { stored };
   if (sent > stored) return undefined;
@@ -228,6 +240,7 @@ export async function saveMemoryRow<T>(
   emotions?: unknown,
   heard?: ForgetsHeard,
   sent?: string | null,
+  about?: { userName?: string | null; isGuest: boolean; lastEmotionUpdate?: Date },
 ): Promise<T | null | false | 'same'> {
   return prisma.$transaction(async (tx) => {
     // Under the lock a purge takes, after looking for its marker again: nothing is written for a Brick that was purged while this save ran, and a
@@ -248,11 +261,20 @@ export async function saveMemoryRow<T>(
     // Compared and written under the one lock, so of two saves at once the newer one is what stays
     const stands = await against(tx, botId, userUuid, clean, emotions);
     if (stands === 'same') {
-      // Nothing to write, but whose the row is follows the address as it does on a write
+      // Nothing remembered to write, but whose the row is follows the address as it does on a write, and so does what the save says
+      // about them: their name, whether they are a guest, and a later time for how they feel. The row keeps its time of change
       const account = await accountForSave(tx, botId, userUuid, sent ?? null);
-      if (account !== undefined) {
-        const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { userId: true } });
-        if (row && row.userId !== account) await tx.botsMemory.update({ where: { botId_userUuid: { botId, userUuid } }, data: { userId: account } });
+      const where = { botId_userUuid: { botId, userUuid } };
+      const row = await tx.botsMemory.findUnique({ where, select: { userId: true, userName: true, isGuest: true, lastEmotionUpdate: true, updatedAt: true } });
+      if (row) {
+        const felt = about?.lastEmotionUpdate;
+        const change = {
+          ...(account !== undefined && row.userId !== account ? { userId: account } : {}),
+          ...(about?.userName && row.userName !== about.userName ? { userName: about.userName } : {}),
+          ...(about && row.isGuest !== about.isGuest ? { isGuest: about.isGuest } : {}),
+          ...(felt && (!row.lastEmotionUpdate || felt > row.lastEmotionUpdate) ? { lastEmotionUpdate: felt } : {}),
+        };
+        if (Object.keys(change).length > 0) await tx.botsMemory.update({ where, data: { ...change, updatedAt: row.updatedAt } });
       }
       return stands;
     }
