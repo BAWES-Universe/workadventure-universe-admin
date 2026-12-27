@@ -740,6 +740,52 @@ run('a Brick’s files (real database)', () => {
     await prisma.universe.delete({ where: { id: universe.id } });
   });
 
+  it('holds up no other Brick’s files while a Forget of one person waits for that person', async () => {
+    const universe = await prisma.universe.create({ data: { slug: `forget-waits-${tag}`, name: 'Waits', ownerId: people.sara.id, isPublic: false } });
+    const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });
+    const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
+    const botId = (await prisma.bot.create({ data: { roomId: room.id, name: 'Melody', createdById: people.sara.id, hideConversations: true } })).id;
+    const memory = await prisma.botsMemory.create({ data: { botId, userUuid: people.sara.uuid, userId: people.sara.id, userName: 'Sara' } });
+    await file(otherBrickId, people.sara.id);
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    let letGo = () => undefined as void;
+    const held = new Promise<void>((resolve) => (letGo = resolve));
+    // Something of this person's is under way: the lock every save of theirs takes is held
+    const holder = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bots_memory:${botId}:${people.sara.uuid}`}))`;
+      await held;
+    }, { timeout: 30_000 });
+    try {
+      await pause(50);
+      session.mockResolvedValue({ id: people.sara.id, email: `sara-${tag}@example.test`, isSuperAdmin: false });
+      const request = new NextRequest(`http://localhost/api/bots/${botId}/forget`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memoryId: memory.id }) });
+      const press = forget(request, { params: Promise.resolve({ id: botId }) });
+      for (let tries = 0; ; tries++) {
+        const [row] = await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
+        if (row.n > 0) break;
+        if (tries > 100) throw new Error('the Forget did not wait');
+        await pause(20);
+      }
+      const other = await Promise.race([deleteFileRows({ botId: otherBrickId }).then(() => 'done'), pause(3000).then(() => 'held up')]);
+      expect(other).toBe('done');
+      letGo();
+      expect((await press).status).toBe(200);
+    } finally {
+      letGo();
+      await holder;
+      await prisma.botMemoryForget.deleteMany({ where: { botId } });
+      await prisma.bot.delete({ where: { id: botId } });
+      await prisma.universe.delete({ where: { id: universe.id } });
+    }
+  });
+
+  it('keeps someone who was there once, however their id was sent', async () => {
+    const address = `there-${tag}@example.test`;
+    const added = await addFile({ botId: brickId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'nearby', ref: 'room-1' }, others: [` ${address} `, storedPlayerId(address)], name: 'notes.txt', source: 'person', kind: 'file', store: { url: `https://example.test/${randomUUID()}` } } as unknown as Parameters<typeof addFile>[0]);
+    const row = await prisma.botFile.findFirstOrThrow({ where: { botId: brickId, number: Number(added.file.ref.slice(1)) } });
+    expect(row.seenBy).toEqual([people.sara.uuid, storedPlayerId(address)]);
+  });
+
   // Each side stands still in the database, where the other can overtake it, for as long as the test likes
   it.each([
     ['one person', 'INSERT'],

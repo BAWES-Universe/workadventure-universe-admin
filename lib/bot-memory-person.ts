@@ -365,6 +365,7 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
   await adoptEmailRows(botId);
   const found = await prisma.botsMemory.findMany({ where: rowsWhere(botId, who), select: { id: true, userUuid: true } });
   return prisma.$transaction(async (tx) => {
+    await lockRowMoves(tx, botId);
     await lockForgetNumbers(tx, botId);
     // Locked (with every save of theirs) and read again here, so what a save wrote a moment ago is forgotten too
     await lockPeople(tx, botId, [...who.refs, ...found.map((row) => row.userUuid)]);

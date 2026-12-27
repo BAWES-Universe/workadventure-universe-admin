@@ -428,7 +428,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
           chatKind: input.chat.kind,
           chatRef: input.chat.ref,
           // In a direct message nobody else is ever there, whatever was sent
-          seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])]).map(storedPlayerId),
+          seenBy: peopleIds([who.personRef, ...(input.chat.kind === 'nearby' ? (input.others ?? []) : [])].map((id) => (typeof id === 'string' ? storedPlayerId(id.trim()) : id))),
           expiresAt: who.userId ? null : new Date(ctx.now.getTime() + limitsOf(ctx).guestDays * DAY_MS),
           createdAt: ctx.now,
         },

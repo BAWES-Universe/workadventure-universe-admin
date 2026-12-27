@@ -406,12 +406,17 @@ export async function deleteFileRowsIn(tx: Prisma.TransactionClient, where: Pris
 }
 
 /**
- * A transaction that deletes file rows with stored copies. The turn is taken first, so it never waits on a delete that waits
- * on it.
+ * One transaction that takes files out, under the lock every file delete shares. `first` takes the locks of one Brick: all
+ * waiting on them is over before the shared one is taken, so a wait there holds up no other Brick's files. It writes
+ * nothing. Everyone takes the two in this order: what holds the shared lock never waits for a Brick's.
  */
-export async function inStoredDeletes<T>(work: (tx: Prisma.TransactionClient) => Promise<T>, { maxWait }: { maxWait?: number } = {}): Promise<T> {
+export async function inStoredDeletes<T>(
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+  { maxWait, first }: { maxWait?: number; first?: (tx: Prisma.TransactionClient) => Promise<unknown> } = {},
+): Promise<T> {
   return prisma.$transaction(
     async (tx) => {
+      await first?.(tx);
       await lockStoredDeletes(tx);
       return work(tx);
     },
