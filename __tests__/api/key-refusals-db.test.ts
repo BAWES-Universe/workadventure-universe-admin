@@ -22,6 +22,7 @@ import { purgeBrick } from '@/lib/brick-purge';
 import { checkAndRecord, checkKey, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
+import { credentialsForBot } from '@/lib/bot-ai-credentials';
 import { askSentModelIfDue, askModelNow, askRefusedModelsIfDue, markModels, modelNoticePrefix } from '@/lib/ai-key-model-marks';
 import { editSavedKey } from '@/lib/ai-key-edit';
 import { reportVoiceKeyCall } from '@/lib/voice-key-health';
@@ -822,6 +823,19 @@ run('a key\'s refused replies, in a real database', () => {
     await prisma.bot.update({ where: { id: brick.id }, data: { aiProviderRef: providerId, aiModel: model } });
     return brick.id;
   };
+
+  it.each([
+    ['is used at once when it is back', ok, 'own-key'],
+    ['leaves the Brick resting while it is still gone', gone, 'resting'],
+  ])('a Stop replying reply with nothing to serve waits for the ask: a model %s', async (_name, says, source) => {
+    const key = await listedKey('sara', ['mine'], () => says);
+    const botId = await brickOn(key.providerId, 'mine');
+    const before = new Date(Date.now() - 6 * 60_000).toISOString();
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'mine', ifDown: 'stop', settings: { kind: 'lmstudio', refusedModels: { mine: before } } } });
+    // An answer that takes a moment, so a reply that did not wait would still say resting
+    (probeChat as jest.Mock).mockImplementation(async () => new Promise((resolve) => setTimeout(() => resolve(says), 50)));
+    expect(await credentialsForBot(botId)).toMatchObject({ status: 200, body: { source } });
+  });
 
   it('the look for a replacement never takes the key Down when none answers', async () => {
     const key = await listedKey('sara', ['gpt-x', 'a', 'b', 'c', 'd'], () => gone);

@@ -997,6 +997,22 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
 }
 
 /**
+ * Waits for a check a bot's reply depends on, at most CHECK_WAIT_MS: a provider that hangs must not hold the request for the
+ * whole probe time. Says whether the check finished; one that did not goes on in the background.
+ */
+export async function waitForCheck(running: Promise<unknown>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finished = await Promise.race([
+    running.then(() => true),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), CHECK_WAIT_MS);
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+  return finished;
+}
+
+/**
  * If the key is Down and has not been checked for 5 minutes, checks it (one request claims the check, so a busy bot does
  * not make a pile of them). Returns the key as it is after. With Stop replying the answer waits for the check, so a key
  * that came back is used at once; with Universe AI answering meanwhile, it does not.
@@ -1026,17 +1042,8 @@ export async function recheckIfDue(key: KeyRow, now = new Date()): Promise<KeyRo
       void running;
       return key;
     }
-    // A provider that hangs must not hold the bot's request for the whole probe time: past the wait the key stays as it is
-    // (so the bot rests) and the check goes on in the background and records its result.
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const finished = await Promise.race([
-      running.then(() => true),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), CHECK_WAIT_MS);
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
-    if (!finished) return key;
+    // Past the wait the key stays as it is (so the bot rests) and the check goes on in the background and records its result
+    if (!(await waitForCheck(running))) return key;
     return (await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: KEY_SELECT })) ?? key;
   } catch (error) {
     console.error('[AiKeys] Recheck failed:', error instanceof Error ? error.message : 'unknown');

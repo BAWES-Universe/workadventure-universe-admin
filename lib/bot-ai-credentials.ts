@@ -7,7 +7,7 @@ import { isTakenOff, standingMeeting } from '@/lib/brick-met';
 import { addNotice } from '@/lib/notices';
 import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider, OWN_KEY_PREFIX } from '@/lib/universe-ai';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
-import { RESTING_LINE, checkAndRecord, recheckIfDue } from '@/lib/ai-key-health';
+import { RESTING_LINE, checkAndRecord, recheckIfDue, waitForCheck } from '@/lib/ai-key-health';
 import { autoVision, keyVisionModels, readVisionPick, usableVisionKey, type VisionPick } from '@/lib/bot-vision';
 import { resolveVisionSupport } from '@/lib/vision-models';
 import { lendModels, modelFactsOf, modelSupportsVision, noModelWorks, servedModel, wantedModel, modelSees, lostSight } from '@/lib/ai-key-model-list';
@@ -278,21 +278,28 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
     // check model bumped it, and a report naming the older number would be dropped)
     let key = provider;
     let chosen: { aiModel: string | null; aiAssignmentRev: number } = bot;
-    if (health !== provider) {
+    const readAgain = async () => {
       const [again, now] = await prisma.$transaction(
         [prisma.botsAiProvider.findUnique({ where: { providerId: ref } }), prisma.bot.findUnique({ where: { id: bot.id }, select: { aiProviderRef: true, aiModel: true, aiAssignmentRev: true } })],
         { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
       );
-      key = again ?? provider;
+      key = again ?? key;
       // Only while the bot is still on this key: moved meanwhile, the number it was loaded with stays, and its report is dropped as old
       if (now && now.aiProviderRef === ref) chosen = now;
-    }
+    };
+    if (health !== provider) await readAgain();
     const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
     // The bot's own model on this key; the bot server reads `model` and `supportsVision`, so it needs nothing new
     // For other people the lend to this universe decides which of the key's models may run (#575), as for any bot
     const mayUse = lent?.ok ? lent.lendModels : verdict.lendModels;
     // Models their provider refused are asked again now and then; the Brick is served another meanwhile and does not wait
-    void askRefusedModelsIfDue(key, new Date(), () => checkAndRecord(key, { replaceOnly: true }));
+    const asking = askRefusedModelsIfDue(key, new Date(), () => checkAndRecord(key, { replaceOnly: true }));
+    // With "Stop replying" and nothing left to serve, the reply waits for that ask, as it does for a Down key: a model that is
+    // back answers the first person who writes
+    if (key.ifDown === 'stop' && noModelWorks(chosen, key, mayUse)) {
+      await waitForCheck(asking);
+      await readAgain();
+    } else void asking;
     // Every model this Brick may use here is refused: the key can't answer it, so the owner's choice for a Down key applies
     if (noModelWorks(chosen, key, mayUse)) {
       if (key.ifDown === 'stop') return { status: 200, body: { source: 'resting', keyOwnerId: provider.ownerId, restingLine: RESTING_LINE } };
