@@ -3356,6 +3356,8 @@ model BotFile {
   bucket    String?   @db.VarChar(255)
   fileId    String?   @map("file_id") @db.VarChar(255)
   url       String?   @db.VarChar(2048)
+  // The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender
+  uploadProven Boolean @default(false) @map("upload_proven")
   // One line about it, for the bot's notes and for search
   line      String?   @db.VarChar(300)
   // For a file a bot made: the tool it used and what it asked that tool for, so it can make one like it again
@@ -3388,6 +3390,7 @@ model BotFile {
   @@index([botId, chatKind, chatRef])
   @@index([botId, personRef])
   @@index([expiresAt])
+  @@index([fileId])
   @@map("bot_files")
 }
 
@@ -3405,6 +3408,32 @@ model BrickRemoval {
 }
 
 model BotFileRemoval {
+  id        String   @id @default(uuid())
+  botId     String   @map("bot_id") @db.VarChar(255)
+  bucket    String   @db.VarChar(255)
+  fileId    String   @map("file_id") @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at")
+  // Listed by itself (a Forget, days up, a refused add) rather than asked for: it also waits while a list of what was
+  // shared nearby names it
+  waitsForLists Boolean @default(false) @map("waits_for_lists")
+  // First handed to the bot server: from then on nothing may come to name the stored file
+  handedAt      DateTime? @map("handed_at")
+  // Confirmed gone: the row stays, so nothing comes to name the stored file again
+  removedAt     DateTime? @map("removed_at")
+  // When a handout last looked at it, or when it was listed: the longest waiting is looked at first
+  turnAt        DateTime  @default(now()) @map("turn_at")
+
+  @@unique([bucket, fileId])
+  @@index([createdAt])
+  @@index([removedAt, createdAt])
+  @@index([fileId])
+  @@index([removedAt, turnAt])
+  @@map("bot_file_removal_queue")
+}
+
+// The removals the release before the table above listed. That release hands out every row of this table, also while an
+// old and a new server run side by side or after going back, so a row that may have to wait is never added here.
+model BotFileRemovalEarlier {
   id        String   @id @default(uuid())
   botId     String   @map("bot_id") @db.VarChar(255)
   bucket    String   @db.VarChar(255)
