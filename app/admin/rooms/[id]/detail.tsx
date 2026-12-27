@@ -17,7 +17,10 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { useErrorInView } from '@/app/admin/hooks/use-error-in-view';
+import { SaveError } from '@/app/admin/components/save-error';
+import { AddressRefusal } from '@/app/admin/components/address-refusal';
+import { ADDRESS_BUILT } from '@/lib/built-address';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -28,7 +31,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { AlertCircle, ArrowLeft, ChevronLeft, Loader2, Navigation, Pencil, Star, Trash2 , LogIn } from 'lucide-react';
+import { ArrowLeft, ChevronLeft, Loader2, Navigation, Pencil, Star, Trash2 , LogIn } from 'lucide-react';
 import { TemplateLibrary } from '@/components/templates/TemplateLibrary';
 import { TemplateDetail } from '@/components/templates/TemplateDetail';
 import { cn } from '@/lib/utils';
@@ -103,6 +106,9 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [saveAttempt, setSaveAttempt] = useState(0);
+  const errorRef = useErrorInView(error, saveAttempt);
+  const [addressError, setAddressError] = useState<string | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [analytics, setAnalytics] = useState<any>(null);
   const [waNavigating, setWaNavigating] = useState(false);
@@ -309,7 +315,9 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
 
   async function handleSave() {
     setSaving(true);
+    setSaveAttempt((attempts) => attempts + 1);
     setError(null);
+    setAddressError(null);
 
     // Validate based on mode
     if (useCustomMap) {
@@ -354,8 +362,15 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       }
       if (Object.keys(requestBody).length === 0) {
         setIsEditing(false);
+        // An earlier save may have landed without its answer: show what is saved now.
+        await fetchRoom();
         return;
       }
+
+      // Orbit refuses to change these when someone else has changed them since this page loaded.
+      const loaded = { slug: room.slug, isPublic: room.isPublic, mapUrl: room.mapUrl,
+        templateMapId: room.templateMapId ?? null, enterRoleIds: saved };
+      const body = { ...requestBody, loaded };
 
       // A change that closes the room shows who is inside and would have to leave, before it is saved
       if (requestBody.isPublic === false || requestBody.enterRoleIds !== undefined) {
@@ -367,12 +382,12 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
         // A check that failed is not an empty room: say so before saving
         const preview: LeavingPreview = check.ok ? ((await check.json()) as LeavingPreview) : { leaving: [], unnamed: 0, unknown: true };
         if (preview.unknown || (preview.leaving?.length ?? 0) + (preview.unnamed ?? 0) > 0) {
-          setLeaving({ preview, body: requestBody });
+          setLeaving({ preview, body });
           return;
         }
       }
 
-      await send(requestBody);
+      await send(body);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update room');
     } finally {
@@ -392,11 +407,15 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
 
     if (!response.ok) {
       const data = await response.json();
+      if (data.code === ADDRESS_BUILT) {
+        setAddressError(data.error);
+        return;
+      }
       throw new Error(data.error || 'Failed to update room');
     }
 
-    const updated = await response.json();
-    setRoom((current) => (current ? { ...current, ...updated } : updated));
+    // The page and its form are refreshed together. Taking only the answer here would leave the form older than
+    // what the page says it loaded, if the refresh then failed.
     setIsEditing(false);
     await fetchRoom();
   }
@@ -530,18 +549,11 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       }
 
       const data = await response.json();
-      setRoom({
-        ...room,
-        isStarred: data.isStarred,
-        starCount: data.starCount,
-      });
+      // Only the star: a save may have reloaded the room since the click.
+      setRoom((current) => (current ? { ...current, isStarred: data.isStarred, starCount: data.starCount } : current));
     } catch (err) {
       // Revert on error
-      setRoom({
-        ...room,
-        isStarred: previousIsStarred,
-        starCount: previousStarCount,
-      });
+      setRoom((current) => (current ? { ...current, isStarred: previousIsStarred, starCount: previousStarCount } : current));
       alert(err instanceof Error ? err.message : 'Failed to toggle star');
     } finally {
       setTogglingStar(false);
@@ -704,11 +716,9 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       )}
 
       {error && (
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Error</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
+        <div ref={errorRef}>
+          <SaveError error={error} kind="room" />
+        </div>
       )}
 
       {isEditing ? (
@@ -970,8 +980,12 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
                     id="slug"
                     required
                     value={formData.slug}
-                    onChange={(e) => setFormData({ ...formData, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') })}
+                    onChange={(e) => {
+                      setAddressError(null);
+                      setFormData({ ...formData, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') });
+                    }}
                   />
+                  <AddressRefusal message={addressError} />
                 </div>
 
                 <div className="space-y-2">
@@ -1041,6 +1055,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
                     variant="outline"
                     onClick={() => {
                       setIsEditing(false);
+                      setAddressError(null);
                       fetchRoom();
                     }}
                   >

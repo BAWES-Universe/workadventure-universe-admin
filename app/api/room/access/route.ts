@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { requireAuth, getClientIp } from '@/lib/auth';
@@ -15,6 +14,7 @@ import { companionWearableHere, wearableHere } from '@/lib/woka-wearable';
 import { roomRuleOf, roomsOpenByRole } from '@/lib/room-entry';
 import { closedRoomScreen } from '@/lib/room-turn-away';
 import { canSeeRoom, isRestricted } from '@/lib/room-visibility';
+import { unverifiedGuestId } from '@/lib/player-id';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
@@ -702,9 +702,4 @@ export async function GET(request: NextRequest) {
     };
     return NextResponse.json(errorResponse, { status: 500 });
   }
-}
-
-/** A guest id for someone who sent an account's id without signing in: the same each time, never that account's. */
-function unverifiedGuestId(claimed: string): string {
-  return `unverified-${createHash('sha256').update(claimed).digest('hex').slice(0, 32)}`;
 }
