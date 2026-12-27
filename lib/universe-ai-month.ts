@@ -11,9 +11,10 @@ import { superAdminEmails } from '@/lib/super-admin';
  * watches, tasks and goals that run on Universe AI run once a day (lib/brick-items.ts); chat goes on and reminders still come,
  * so the month can still cost more than the total. A Brick on its owner's own key is never counted and never slowed.
  *
- * Counted: every model call and every bit of speech Universe paid for in the chat pool this calendar month (UTC), greetings and
- * image looks among them. A call whose price is not known has no number to add, so those are counted apart. Apps and computers
- * have limits of their own.
+ * Counted: every model call and every heard voice note Universe paid for in the chat pool this calendar month (UTC), greetings
+ * and image looks among them. A call whose price is not known has no number to add, so those are counted apart. Speech in live
+ * voice calls is not in the books yet (nothing reports it to POST /api/meter/events), so it is not counted here. Apps and
+ * computers have limits of their own.
  */
 
 type Db = Pick<typeof prisma, '$queryRaw' | 'appSetting'>;
