@@ -175,7 +175,7 @@
   ],
   "shipping": {
     "lastMigration": "20261227200000_brick_work_cards",
-    "count": 272,
+    "count": 273,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -448,6 +448,7 @@
       "20261227140300_nearby_shared_link_file_index",
       "20261227140400_nearby_shared_listed_file_index",
       "20261227150000_bot_file_removal_lists_end",
+      "20261227150000_brick_report_cases",
       "20261227200000_brick_work_cards"
     ]
   }
