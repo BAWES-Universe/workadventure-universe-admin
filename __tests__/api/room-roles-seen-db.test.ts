@@ -107,4 +107,24 @@ run('who is told about rooms kept to roles (real database)', () => {
     expect(listed.rooms.map((room: { id: string }) => room.id)).toContain(vault);
     expect(JSON.stringify(listed)).not.toContain('enterRoleIds');
   });
+
+  it('does not let a page left open put an old list of roles back', async () => {
+    const save = async (enterRoleIds: string[], loaded?: { enterRoleIds: string[] }) => {
+      signIn('editor');
+      const response = await saveRoom(new NextRequest('http://localhost/api', { method: 'PATCH', body: JSON.stringify({ enterRoleIds, loaded }) }), {
+        params: Promise.resolve({ id: vault }),
+      });
+      return response.status;
+    };
+    const list = async () => (await prisma.room.findUniqueOrThrow({ where: { id: vault } })).enterRoleIds.sort();
+    // The editor's page does not show the hidden-badge role, so it loaded only the other one
+    expect(await save([role.usher, role.senior], { enterRoleIds: [role.usher] })).toBe(200);
+    const now = [role.quiet, role.usher, role.senior].sort();
+    expect(await list()).toEqual(now);
+    expect(await save([role.usher], { enterRoleIds: [role.usher] })).toBe(409);
+    expect(await save([role.usher])).toBe(409);
+    expect(await list()).toEqual(now);
+    expect(await save([role.usher], { enterRoleIds: [role.senior, role.usher] })).toBe(200);
+    expect(await list()).toEqual([role.quiet, role.usher].sort());
+  });
 });

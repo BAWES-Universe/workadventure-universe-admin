@@ -760,7 +760,8 @@ shared list (`lib/cors.ts`): Orbit's own origin, the game's origin and any in `C
   when they may enter the room (public, or theirs, or a world they belong to, and not banned from it).
 - `200` `{ "status": "unavailable" }` (signed in) or `{ "status": "sign_in" }` (guest) when they may not, or there is no
   such room. The two are not told apart.
-- `400` not a room path, `401` the session has run out, `403` an origin outside that list.
+- `400` not a room path, `401` the session has run out, `403` an origin outside that list,
+  `429` more than 300 asks from one address in a minute (`Retry-After: 60`). A `path` over 1024 characters is `400`.
 
 ---
 

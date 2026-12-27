@@ -18,6 +18,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { GET, OPTIONS } from '@/app/api/room-card/route';
+import { allowRoomCardAsk, ASKS_A_MINUTE } from '@/lib/room-card';
 
 const findRoom = prisma.room.findFirst as jest.Mock;
 const findBan = prisma.ban.findFirst as jest.Mock;
@@ -156,4 +157,27 @@ describe('from the game', () => {
     expect((await OPTIONS(new NextRequest('http://orbit.test/api/room-card', { method: 'OPTIONS', headers: { Origin: PLAY } }))).status).toBe(204);
     expect((await GET(ask(PATH, { Origin: 'https://evil.example' }))).status).toBe(403);
   });
+});
+
+it('refuses a path far longer than any room has, without looking it up', async () => {
+  expect((await answer(ask(`/@/u/w/${'a'.repeat(1100)}`))).status).toBe(400);
+  expect(findRoom).not.toHaveBeenCalled();
+});
+
+it('lets one address ask only so often, and leaves other addresses alone', async () => {
+  const from = (address: string) => ask(PATH, { 'x-forwarded-for': address });
+  for (let asked = 0; asked < ASKS_A_MINUTE; asked++) expect((await GET(from('192.0.2.77'))).status).toBe(200);
+  findRoom.mockClear();
+
+  const refused = await GET(from('192.0.2.77'));
+  expect(refused.status).toBe(429);
+  expect(refused.headers.get('Retry-After')).toBe('60');
+  expect(findRoom).not.toHaveBeenCalled();
+  expect((await GET(from('192.0.2.78'))).status).toBe(200);
+});
+
+it('counts afresh after a minute', () => {
+  for (let asked = 0; asked < ASKS_A_MINUTE; asked++) expect(allowRoomCardAsk('198.51.100.1', 1_000)).toBe(true);
+  expect(allowRoomCardAsk('198.51.100.1', 60_999)).toBe(false);
+  expect(allowRoomCardAsk('198.51.100.1', 61_000)).toBe(true);
 });
