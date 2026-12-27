@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
+import { goingCopies } from '@/lib/brick-files';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import {
@@ -149,11 +150,16 @@ export async function POST(request: NextRequest) {
   if (valid.length === 0) return respond(request, { saved: 0, skipped });
 
   try {
-    const result = await prisma.nearbySharedItem.createMany({
-      data: valid.map((item) => ({ ...item, userId: user.id })),
-      skipDuplicates: true,
-    });
-    return respond(request, { saved: result.count, skipped });
+    const { saved, gone } = await prisma.$transaction(async (tx) => {
+      // One whose stored file is already being removed would open nothing: it is left out
+      const named = valid.map((item) => ({ item, ids: [item.link, item.fileId].flatMap((value) => (value ? [value.split(/[?#]/)[0].replace(/^.*\//, '')] : [])) }));
+      const going = await goingCopies(tx, [...new Set(named.flatMap((one) => one.ids))]);
+      const kept = named.filter((one) => !one.ids.some((id) => going.has(id))).map((one) => one.item);
+      const result = await tx.nearbySharedItem.createMany({ data: kept.map((item) => ({ ...item, userId: user.id })), skipDuplicates: true });
+      return { saved: result.count, gone: valid.length - kept.length };
+      // It waits behind a Forget or a delete of stored files, as adding a file does (lib/bot-files)
+    }, { timeout: 120_000 });
+    return respond(request, { saved, skipped: skipped + gone });
   } catch (error) {
     console.error('[NearbyShared] Save failed:', error instanceof Error ? error.message : 'unknown');
     return respond(request, { error: 'Internal server error' }, 500);
