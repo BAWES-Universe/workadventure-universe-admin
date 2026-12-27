@@ -330,7 +330,7 @@ describe('POST /api/bots/:id/people/ask', () => {
       await ask(hello);
       expect(db.held).toHaveLength(1);
       db.held[0].createdAt = new Date('2026-01-02T03:04:05Z');
-      await applyFriendAction(await lina(), await adam(), unblock);
+      await applyFriendAction(await lina(), await adam(), unblock, null, { seen: new Date(Date.now() + 1) });
       // The words sent now are the ones that go, dated when they first asked
       expect(await ask({ ...hello, reason: 'Other words' })).toEqual({ status: 200, body: { relationship: 'request_sent' } });
       expect(db.held).toEqual([]);
@@ -350,7 +350,7 @@ describe('POST /api/bots/:id/people/ask', () => {
       await ask(hello);
       await applyFriendAction(await lina(), await adam(), 'ignore');
       await applyFriendAction(await lina(), await adam(), block);
-      await applyFriendAction(await lina(), await adam(), unblock);
+      await applyFriendAction(await lina(), await adam(), unblock, null, { seen: new Date(Date.now() + 1) });
       (notifyFriendRequest as jest.Mock).mockClear();
       expect(await ask(hello)).toEqual({ status: 200, body: { relationship: 'request_sent' } });
       expect(db.friendships).toMatchObject([{ status: 'ignored', requestedById: 'a', reason: 'Hi Lina' }]);
