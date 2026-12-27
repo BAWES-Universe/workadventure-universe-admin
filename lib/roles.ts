@@ -42,8 +42,8 @@ export const EDITOR_DEFAULT_PERMISSIONS = combine(
   flag('BOTS_DELETE_OR_SEND'),
 );
 
-/** What the built-in Member starts with (#737): have bots change things, not delete or send. */
-export const MEMBER_DEFAULT_PERMISSIONS = flag('BOTS_CHANGE_THINGS');
+/** What the built-in Member starts with: have bots change things, not delete or send (#737), and add emojis. */
+export const MEMBER_DEFAULT_PERMISSIONS = combine(flag('BOTS_CHANGE_THINGS'), flag('ADD_EMOJIS'));
 
 /**
  * What the built-in Everyone starts with (#426): chat with a bot nearby, DM it and summon it, exactly what everyone can do
