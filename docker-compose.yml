@@ -58,6 +58,9 @@ services:
       MAP_STORAGE_API_TOKEN: ${MAP_STORAGE_API_TOKEN}
       PLAY_URL: ${PLAY_URL:-http://play.workadventure.localhost}
       BOT_SERVER_URL: ${BOT_SERVER_URL:-}
+      UPLOADER_URL: ${UPLOADER_URL:-}
+      S3_CDN_USER_REFS_PUBLIC_URL: ${S3_CDN_USER_REFS_PUBLIC_URL:-}
+      S3_CDN_BOT_GENS_PUBLIC_URL: ${S3_CDN_BOT_GENS_PUBLIC_URL:-}
     ports:
       - "5555:5555" # Prisma Studio port
     volumes:
