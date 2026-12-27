@@ -1,5 +1,6 @@
 import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectsCommand, CopyObjectCommand } from '@aws-sdk/client-s3';
 import { ArtifactError } from '@/lib/artifacts';
+import { storedWithLinkOpener, withoutLinkOpener } from '@/lib/page-links';
 
 /**
  * The files of live artifacts (game #1422): one small file per version, in a bucket of their own, with the songs, images
@@ -55,16 +56,23 @@ export function artifactBucket(): { s3: S3Client; bucket: string } {
   return s3();
 }
 
+/** How every file is served: a file at a key never changes. */
+export const FILE_CACHE = 'public, max-age=31536000, immutable';
+
 export const artifactFiles: ArtifactFiles = {
   async put(key, body, contentType) {
     const { s3: s3Client, bucket } = s3();
-    await s3Client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType, CacheControl: 'public, max-age=31536000, immutable' }));
+    // A page is stored as it is served: with the script that opens its links in a new tab (lib/page-links.ts)
+    const stored = typeof body === 'string' && contentType.startsWith('text/html') ? storedWithLinkOpener(body) : body;
+    await s3Client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: stored, ContentType: contentType, CacheControl: FILE_CACHE }));
   },
   async get(key, signal) {
     const { s3: s3Client, bucket } = s3();
     const found = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal });
     if (!found.Body) throw new ArtifactError('file_missing', 502, 'The file of this version could not be read.');
-    return found.Body.transformToString('utf-8');
+    const text = await found.Body.transformToString('utf-8');
+    // What is read back is what was written
+    return key.endsWith('.html') ? withoutLinkOpener(text) : text;
   },
   async etag(key, signal) {
     const { s3: s3Client, bucket } = s3();
