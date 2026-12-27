@@ -4,8 +4,12 @@ A chat card for a page, mini app or drawing shows the top of it. Orbit takes tha
 card asks, and keeps it in the artifact's folder. The reader's device only ever loads an image.
 
 The picture is taken by [Gotenberg](https://gotenberg.dev) (open source), a browser in a container of its own. **It runs
-pages that people and bots wrote, with the browser's own sandbox off.** The walls below are what keeps that safe. Set
+pages that people and bots wrote, with the browser's own sandbox off.** The walls below are what keeps that safe: the
+container runs inside [gVisor](https://gvisor.dev), a second sandbox around the whole browser, and behind a firewall. Set
 `ARTIFACT_PICTURES_URL` only when all of them are up.
+
+First install `runsc` from [gVisor's repository](https://gvisor.dev/docs/user_guide/install), run `runsc install` and
+`systemctl reload docker` (a reload keeps every container running; a restart does not).
 
 ## 1. One script that builds the walls, then starts the container
 
@@ -49,7 +53,7 @@ ip6tables -C FORWARD -i br-pictures -j DROP 2>/dev/null || ip6tables -I FORWARD 
 
 docker rm -f artifact-pictures >/dev/null 2>&1 || true
 # In the foreground and with no restart policy: systemd brings it back, through this script and its rules
-exec docker run --rm --restart no --name artifact-pictures \
+exec docker run --rm --restart no --runtime=runsc --name artifact-pictures \
   --network pictures --ip $PICTURES --dns $RESOLVER \
   --memory 1g --cpus 1.5 --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges \
   gotenberg/gotenberg:8.40.0 \
@@ -85,11 +89,41 @@ those add up, and the service's own `--chromium-max-concurrency` and `--chromium
 
 ## 2. Orbit joins that network
 
+A deploy makes a new Orbit container, and a network joined by hand is lost with the old one (Coolify has no setting
+for a second network). So `/usr/local/sbin/artifact-pictures-join` joins every Orbit container as it starts. `LABEL` is
+one all of Orbit's containers carry and nothing else does (on Coolify, `coolify.applicationId=<number>`):
+
 ```sh
-docker network connect pictures <the Orbit container>
+#!/bin/sh
+# Keeps Orbit on the pictures network: every Orbit container joins it as it starts, after a deploy too
+set -eu
+LABEL="${1:-<the label every Orbit container has>}"
+join() {
+  docker inspect -f '{{json .NetworkSettings.Networks}}' "$1" | grep -q '"pictures"' || docker network connect pictures "$1"
+}
+since=$(date +%s)
+for id in $(docker ps -q --filter "label=$LABEL"); do join "$id"; done
+docker events --since "$since" --filter type=container --filter event=start --filter "label=$LABEL" --format '{{.Actor.ID}}' |
+  while read -r id; do join "$id" || true; done
 ```
 
-Put the network in Orbit's own deployment settings too: a container made anew by a deploy loses a network joined by hand.
+```ini
+[Unit]
+Description=Page pictures: keep Orbit on the pictures network
+Requires=docker.service
+After=docker.service artifact-pictures.service
+PartOf=docker.service
+
+[Service]
+ExecStart=/usr/local/sbin/artifact-pictures-join
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target docker.service
+```
+
+Save the unit as `/etc/systemd/system/artifact-pictures-join.service` and `systemctl enable --now` it.
 Orbit can call the container; the container cannot open anything towards Orbit.
 
 ## 3. What the settings are for
@@ -113,12 +147,13 @@ addresses. Use **IP addresses and ports that something is listening on**. Only a
 ```sh
 docker exec artifact-pictures python3 -c "
 import socket
-for host, port in [('<orbit ip on this network>', 3000), ('<database ip>', 5432), ('<redis ip>', 6379), ('169.254.169.254', 80), ('<host private ip>', 22), ('<public ip>', 443)]:
+for host, port in [('<orbit ip on this network>', 3333), ('<database ip>', 5432), ('<redis ip>', 6379), ('169.254.169.254', 80), ('<host private ip>', 22), ('<public ip>', 443)]:
     try: socket.create_connection((host, port), 3).close(); print('FAIL reached', host, port)
     except TimeoutError: print('ok   no answer', host, port)
     except Exception as e: print('FAIL', type(e).__name__, host, port)
 "
 ```
 
-Every line must say `ok`. Run it again after a restart of the server. Then give Orbit the service:
+Every line must say `ok`, and `docker exec artifact-pictures uname -r` must end in `gvisor`. Run it again after a restart
+of the server. Then give Orbit the service:
 `ARTIFACT_PICTURES_URL=http://artifact-pictures:3000`. Without it, cards have no picture and nothing else changes.
