@@ -166,7 +166,7 @@ addEventListener("DOMContentLoaded", () => {
       await tab.getByTestId('artifactLeft').waitFor();
       expect(await tab.getByTestId('artifactLeftSite').textContent()).toBe(new URL(other).host);
       expect(await tab.getByTestId('artifactLeftOpen').getAttribute('href')).toBe(`${other}/`);
-      expect((await tab.getByTestId('artifactLeftOpen').textContent())?.trim()).toBe(`Open ${new URL(other).host}`);
+      expect((await tab.getByTestId('artifactLeftOpen').textContent())?.trim()).toBe(`Open ${new URL(other).host}'s homepage`);
       expect(asked).toBe(0);
       body = '<p>Dinner</p>';
       await tab.getByTestId('artifactLeftBack').click();
