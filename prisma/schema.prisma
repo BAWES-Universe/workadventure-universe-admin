@@ -2752,7 +2752,7 @@ model LimitExtra {
 model MeterRequest {
   id         String    @id @default(uuid())
   personId   String    @map("person_id")
-  // What ran out. Computer time is the only thing a member asks for more of; chat and voice keep their own fair usage.
+  // What ran out and more was asked of: "computer" (time), "apps" (Instant Apps credit) or "replies" (Universe AI replies).
   what       String    @default("computer") @db.VarChar(20)
   createdAt  DateTime  @default(now()) @map("created_at")
   answeredAt DateTime? @map("answered_at")

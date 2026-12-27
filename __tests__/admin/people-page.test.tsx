@@ -14,6 +14,7 @@ jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => repl
 
 import PeoplePage from '@/app/admin/people/page';
 import { endOf } from '@/app/admin/people/give-extra';
+import { endDayWords } from '@/app/admin/people/words';
 
 const at = new Date().toISOString();
 const list = { people: [{ id: 'lina', name: 'Lina H', woka: [], stop: { kind: 'replies', at }, askedAt: at, extraUntil: null }], counts: { stopped: 1, extra: 0 }, more: false };
@@ -104,6 +105,12 @@ describe('People page', () => {
     fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'End it now' }));
     await waitFor(() => expect(ended()).toHaveLength(1));
     expect(JSON.parse((ended()[0][1] as { body: string }).body)).toEqual({ key: 'lot:1' });
+  });
+
+  it('names a month-end by its UTC day, and any other end by the reader’s own day', () => {
+    expect(endDayWords('2026-12-31T23:59:59.000Z')).toBe('31 Dec');
+    const moment = new Date('2026-12-28T21:30:00.000Z');
+    expect(endDayWords(moment.toISOString())).toBe(moment.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }));
   });
 
   it('ends on the last second of this month or the next, or of the day picked', () => {

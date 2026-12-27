@@ -6,10 +6,13 @@ const time = (date: Date) => date.toLocaleTimeString('en-US', { hour: 'numeric',
 export const dayWords = (iso: string) => day(new Date(iso));
 
 /**
- * The day something ends. Limits and extras run on UTC months, so an end at the month's last second is named by that day, not by
- * the next one a reader east of UTC is already in.
+ * The day something ends. An end at a UTC day's last second (a month-end, or a day picked on this page) is named by that day,
+ * not by the next one a reader east of UTC is already in. Any other end is a moment, named by the reader's own day.
  */
-export const endDayWords = (iso: string) => new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+export const endDayWords = (iso: string) => {
+  const end = new Date(iso);
+  return end.toISOString().slice(11, 19) === '23:59:59' ? end.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }) : day(end);
+};
 
 /** "Today, 1:20 PM", "Yesterday, 6:12 PM", "Monday, 11:30 AM", or the day for anything a week old or more. */
 export function momentWords(iso: string, now: Date = new Date()): string {
