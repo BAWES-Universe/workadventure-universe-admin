@@ -120,8 +120,9 @@ describe('editSavedKey', () => {
   it('starts an edited key over: what was marked or counted was about the old address or secret', async () => {
     db.botsAiProvider.findFirst.mockResolvedValue({ ...lmStudio, settings: { kind: 'lmstudio', refusedModels: { a: '2026-12-25T00:00:00Z' }, tripped: { a: 2 }, failedOn: { a: 5 } } });
     await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com/v1' });
-    const { settings } = db.botsAiProvider.updateMany.mock.calls[0][0].data;
+    const { settings, refusedInARow } = db.botsAiProvider.updateMany.mock.calls[0][0].data;
     for (const kept of ['refusedModels', 'tripped', 'failedOn']) expect(settings).not.toHaveProperty(kept);
+    expect(refusedInARow).toBe(0);
   });
 
   it('changes the model, checks it is on the list, and asks the saved key for a reply from it', async () => {
