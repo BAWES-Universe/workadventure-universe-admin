@@ -469,7 +469,7 @@ const manualMayRun = (item: { state: string; pausedBy: string | null }): boolean
  * a routine that came with a template and is not turned on, for a check whose goal is paused, for one that is done, and while a run of
  * this item is running (`busy`). Asked with the same `key`, or again while its run still waits, it is the same run: never two.
  */
-async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | null, now: Date, roomSettings: RoomSettings, limits: Awaited<ReturnType<typeof getBrickLimits>>): Promise<{ ok: true; item: ItemView; run: RunNowInfo } | Refused> {
+async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | null, now: Date, roomSettings: RoomSettings, limits: Awaited<ReturnType<typeof getBrickLimits>>): Promise<{ ok: true; item: ItemView; run?: RunNowInfo } | Refused> {
   const view = viewOf(row);
   // The same tap again finds the run it made, whatever has happened to it or the item since
   if (key) {
@@ -520,6 +520,12 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
       ]);
       if (today + waiting >= limits.runsPerDay) return { ok: false, status: 422, code: 'runs_a_day', limit: limits.runsPerDay, error: `${limits.runsPerDay} runs a day is the most` };
     }
+  }
+
+  // One that waits for usage and can run now (their own AI account, or room again) goes on itself: the run that was put off is taken up, with
+  // its work saved, and no second run is added beside it. The claim checks the room again. Asked twice it is the same.
+  if (row.state === 'on' && row.heldSince !== null) {
+    return { ok: true, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data: { nextDueAt: now } })) };
   }
 
   // The run waits "queued" until the bot server asks for work: the claim makes it the person's run with its lease, after the same checks
@@ -922,6 +928,8 @@ export interface HeldNotice {
   slow?: true;
   /** The figures the card in chat shows (universe-ux #71). Left out when they can't be read: the notice still goes. */
   facts?: HeldFacts;
+  /** A goal's own line on how far it got, as its Brick wrote it: the card says it before when it goes on. */
+  status?: string;
   /**
    * The time the last notice named has passed and it still waits. `message`: said once more. `card`: no new message, only the card
    * already in the chat (`eventId`) takes the new time.
@@ -1308,7 +1316,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
     });
     if (!owed) return null;
     const owner = await tx.user.findUniqueOrThrow({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
-    return { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: room.resumesAt.toISOString(), waitId: since.toISOString(), ...(noUsage ? { noUsage: true as const } : {}), ...told, delivery };
+    return { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: room.resumesAt.toISOString(), waitId: since.toISOString(), ...(noUsage ? { noUsage: true as const } : {}), ...(item.statusLine ? { status: item.statusLine } : {}), ...told, delivery };
   };
 
   // Runs handed out and never reported

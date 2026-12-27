@@ -11,7 +11,7 @@ import { createBrick } from '@/lib/brick-create';
 import { saveException } from '@/lib/credit-rules';
 import { recordGrant } from '@/lib/meter-grants';
 import { goalUsage } from '@/lib/goal-usage';
-import { claimWork, goalsRoom } from '@/lib/brick-items';
+import { changeItem, claimWork, goalsRoom } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { memberUsage } from '@/lib/meter-usage';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
@@ -60,7 +60,7 @@ run('goals and tasks on the Usage page', () => {
   afterAll(async () => {
     const bots = await prisma.bot.findMany({ where: { ownerId: { in: people } }, select: { id: true } });
     await prisma.botsAiUsage.deleteMany({ where: { botId: { in: bots.map((bot) => bot.id) } } });
-    await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [provider, `own-${tag}`, `pinned-${tag}`] } } });
+    await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [provider, `own-${tag}`, `dana-${tag}`, `pinned-${tag}`] } } });
     await prisma.replyWindow.deleteMany({ where: { key: { in: people.map((id) => `ua:person:${id}`) } } });
     await prisma.user.deleteMany({ where: { id: { in: people } } });
     await prisma.$disconnect();
@@ -155,6 +155,25 @@ run('goals and tasks on the Usage page', () => {
     expect(now).toMatchObject({ state: 'ok', waiting: [], split: { chat: 0, tasks: 0, inFlight: 0 }, ownKeyBricks: [{ id: noor.brickId, name: noor.brickName }] });
   });
 
+  it('goes on with what waits when the person says so and the Brick can run it, as the one run that was put off', async () => {
+    const dana = await person('dana');
+    await openWindow(dana);
+    await replies(dana, total);
+    const held = await item(dana, { heldSince: new Date() });
+    const goOn = () => changeItem(dana.brickId, held.id, { action: 'run', userId: dana.uuid, key: randomUUID() });
+    // Still on Universe AI with nothing left: refused, and it keeps waiting as it was
+    expect(await goOn()).toMatchObject({ ok: false, code: 'no_room' });
+    expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: held.id } })).toMatchObject({ nextDueAt: held.nextDueAt });
+    await prisma.botsAiProvider.create({ data: { providerId: `dana-${tag}`, name: `Dana ${tag}`, type: 'openai', enabled: true, model: 'own-model', ownerId: dana.id } });
+    await prisma.bot.update({ where: { id: dana.brickId }, data: { aiProviderRef: `dana-${tag}` } });
+    expect(await goOn()).toMatchObject({ ok: true });
+    expect(await goOn()).toMatchObject({ ok: true });
+    expect(await prisma.brickItemRun.count({ where: { itemId: held.id } })).toBe(0);
+    const { runs } = await claimWork(new Date(), 500);
+    expect(runs.filter((one) => one.itemId === held.id)).toHaveLength(1);
+    expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: held.id } })).toMatchObject({ heldSince: null });
+  });
+
   it('does not call a server key the person’s own', async () => {
     const mona = await person('mona');
     await prisma.botsAiProvider.create({ data: { providerId: `pinned-${tag}`, name: `Pinned ${tag}`, type: 'openai', enabled: true, model: 'pinned-model' } });
@@ -196,11 +215,12 @@ run('goals and tasks on the Usage page', () => {
   it('puts the figures of the card on a held notice', async () => {
     const rami = await person('rami');
     await openWindow(rami);
-    const due = await item(rami, { nextDueAt: new Date(Date.now() - 60_000) });
+    const due = await item(rami, { nextDueAt: new Date(Date.now() - 60_000), statusLine: 'Found two of three hotels' });
     await replies(rami, share, { channel: 'task' });
     await replies(rami, 2);
     const { held } = await claimWork(new Date(), 500);
     expect(held.find((one) => one.itemId === due.id)?.facts).toEqual({ reason: 'share_full', used: share, share, held: 0, chatLeft: total - share - 2, eligibleAt: (await goalUsage(rami.id)).resumesAt });
+    expect(held.find((one) => one.itemId === due.id)?.status).toBe('Found two of three hotels');
   });
 
   it('holds a place for a run that is still going, and shows it', async () => {

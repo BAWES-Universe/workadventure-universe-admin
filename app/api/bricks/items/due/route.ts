@@ -31,7 +31,7 @@ const dueSchema = z.object({ kinds: z.array(z.enum(ITEM_KINDS)).max(ITEM_KINDS.l
  * `no_usage_notice` (word a `held` with `noUsage`, the person having no Universe AI usage at all; without it that notice waits).
  * A header, not a body field, so an Orbit from before ignores it instead of refusing the call.
  * Answers { runs: [{ runId, itemId, brickId, userId, matrixUserId, kind, words, condition, outcome, steps, statusLine, timeZone, dueAt,
- * revision, late, fresh, attempt, leaseUntil, marker, deliveredEventId, deliveredReport }], held: [{ itemId, brickId, userId, matrixUserId, kind, words, resumesAt, waitId, facts? }],
+ * revision, late, fresh, attempt, leaseUntil, marker, deliveredEventId, deliveredReport }], held: [{ itemId, brickId, userId, matrixUserId, kind, words, resumesAt, waitId, facts?, status? }],
  * failed: [{ runId, itemId, brickId, userId, matrixUserId, kind, words, timeZone, error }] }. `failed` is a run given up with no report: tell the person, then
  * POST /api/bricks/items/runs/:runId/told (handed out again until then).
  */
