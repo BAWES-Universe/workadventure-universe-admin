@@ -171,10 +171,8 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   const onList = models.models.includes(model);
   const caps = modelCaps(models.facts, model);
   const settings = { ...(isRecord(key.settings) ? key.settings : {}) };
-  // At a new address the key starts over: what was refused was refused at the old one. A change of model alone leaves what is
-  // known of the other models as it is, and takes off only what was kept about the one that has just been asked
-  const newAddress = typedAddress !== null && target.target.endpoint !== key.endpoint;
-  if (newAddress) for (const field of [...MODEL_MEMORY, ...KEY_MEMORY]) delete settings[field];
+  // Whether this save moves the key to an address it is not on, said once its row is held
+  let newAddress = false;
   if (onList) {
     if (Object.keys(caps).length > 0) settings.caps = caps;
     else delete settings.caps;
@@ -198,8 +196,15 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
     // row is locked first, so a save at the same moment waits for this one and then reads the model it saved.
     await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${id} AND "owner_id" = ${ownerId} FOR UPDATE`;
     const before = await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { model: true, endpoint: true } });
+    // A change of model alone was checked at the address the key had: another edit that moved it since is not undone
+    if (before && typedAddress === null && before.endpoint !== key.endpoint) return 0;
+    // At a new address the key starts over: what was refused was refused at the old one. A change of model alone leaves what is
+    // known of the other models as it is, and takes off only what was kept about the one that has just been asked. Another edit
+    // that saved this same address since the key was read has its marks, made there, kept
+    newAddress = typedAddress !== null && before?.endpoint !== target.target.endpoint;
+    if (newAddress) for (const field of [...MODEL_MEMORY, ...KEY_MEMORY]) delete settings[field];
     // What the row remembers of single models is read under its lock: a mark made while this change was checked is kept
-    if (!newAddress) {
+    else {
       const row = await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { settings: true } });
       const now = isRecord(row?.settings) ? row.settings : {};
       const mark = refusedModels(now)[model];

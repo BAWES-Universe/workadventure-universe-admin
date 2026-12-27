@@ -3761,6 +3761,9 @@ model VoiceProvider {
   refusedSpeechAt      DateTime? @map("refused_speech_at")
   // Each job failed by itself (downPart is null then, as for a key turned away whole): the downSince of that outage
   downEachSince        DateTime? @map("down_each_since")
+  // How often each job has come back while the other kept the key Down
+  recoveredRecognition Int @default(0) @map("recovered_recognition")
+  recoveredSpeech      Int @default(0) @map("recovered_speech")
   // ...and why each of the two failed, so the one that comes back last keeps its own reason
   downReasonRecognition String?  @map("down_reason_recognition") @db.VarChar(20)
   downReasonSpeech      String?  @map("down_reason_speech") @db.VarChar(20)

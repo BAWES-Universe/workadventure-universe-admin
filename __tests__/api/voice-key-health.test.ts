@@ -50,6 +50,8 @@ const row = (changes: ProviderRow = {}): ProviderRow => ({
   downEachSince: null,
   downReasonRecognition: null,
   downReasonSpeech: null,
+  recoveredRecognition: 0,
+  recoveredSpeech: 0,
   failedRecognition: 0,
   failedSpeech: 0,
   refusedRecognition: 0,
@@ -611,6 +613,20 @@ describe('a call that worked while the other job changed the key', () => {
     meanwhile(() => Object.assign(rows[0], { ...both, downPart: null, downEachSince: THEN }));
     await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(2));
     expect(rows[0]).toMatchObject({ downSince: THEN, downPart: null, downEachSince: THEN });
+  });
+
+  it('leaves an outage of this job that began after it came back once, though the key never did', async () => {
+    rows = [row({ ...both, downSince: THEN, downReason: 'errors', downPart: null, downEachSince: THEN })];
+    // Another reply brought speaking back and two more failed: the same moment on the key, another outage of this job
+    meanwhile(() => Object.assign(rows[0], { recoveredSpeech: 1 }));
+    await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(2));
+    expect(rows[0]).toMatchObject({ downSince: THEN, downPart: null, downEachSince: THEN });
+  });
+
+  it('counts each time a job comes back while the other keeps the key Down', async () => {
+    rows = [row({ ...both, downSince: THEN, downReason: 'errors', downPart: null, downEachSince: THEN })];
+    await reportVoiceKeyCall('k1', 'speech', { ok: true }, at(2));
+    expect(rows[0]).toMatchObject({ downPart: 'recognition', recoveredSpeech: 1, recoveredRecognition: 0 });
   });
 
   it('still brings this job back when both were Down already', async () => {

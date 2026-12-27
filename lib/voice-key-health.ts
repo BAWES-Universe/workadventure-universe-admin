@@ -218,7 +218,13 @@ async function refusedCall(id: string, part: VoicePart, row: SavedKey & { downSi
   }
 }
 
-type OutageRead = { downSince: Date | null; downPart: string | null; downEachSince: Date | null };
+type OutageRead = { downSince: Date | null; downPart: string | null; downEachSince: Date | null; recoveredRecognition: number; recoveredSpeech: number };
+
+/**
+ * How often this job has come back while the other kept the key Down. `downSince` is one for the whole key, so it does not
+ * tell this job's outage from one that began after such a return.
+ */
+const recovered = (part: VoicePart) => (part === 'recognition' ? 'recoveredRecognition' : 'recoveredSpeech');
 
 /**
  * A call that worked: this job's runs are over, and the outage this report read ends for it. The other job can change the key
@@ -238,7 +244,7 @@ async function recordWorkingCall(key: OutageRead & { id: string }, part: VoicePa
   await prisma.$transaction(async (tx) => {
     // Both jobs can report at once, so the row is held and they are taken one after the other
     if ((await tx.voiceProvider.updateMany({ where, data: { failedSpeech: { increment: 0 } } })).count === 0) return;
-    const is = await tx.voiceProvider.findFirst({ where, select: { downSince: true, downPart: true, downEachSince: true, downReasonRecognition: true, downReasonSpeech: true } });
+    const is = await tx.voiceProvider.findFirst({ where, select: { downSince: true, downPart: true, downEachSince: true, downReasonRecognition: true, downReasonSpeech: true, recoveredRecognition: true, recoveredSpeech: true } });
     if (!is) return;
     if (!is.downSince) {
       await over(tx);
@@ -250,7 +256,7 @@ async function recordWorkingCall(key: OutageRead & { id: string }, part: VoicePa
       return;
     }
     // Only an outage of this job that the report read is its to end: one that began while it was on its way is newer word
-    if (!downFor(key, part) || is.downSince.getTime() !== key.downSince!.getTime()) return;
+    if (!downFor(key, part) || is.downSince.getTime() !== key.downSince!.getTime() || is[recovered(part)] !== key[recovered(part)]) return;
     const turnedWhole = (row: OutageRead) => !row.downPart && !eachByItself(row);
     // ...nor is a refusal of the whole key that arrived since
     if (turnedWhole(is) && !turnedWhole(key)) return;
@@ -258,7 +264,7 @@ async function recordWorkingCall(key: OutageRead & { id: string }, part: VoicePa
     if (eachByItself(is)) {
       // This job works again; the key stays Down for the other one
       const stillWhy = is[reasonOf(otherPart(part))];
-      await tx.voiceProvider.updateMany({ where: outage, data: { downPart: otherPart(part), downEachSince: null, ...(stillWhy ? { downReason: stillWhy } : {}), ...runsOf(part) } });
+      await tx.voiceProvider.updateMany({ where: outage, data: { downPart: otherPart(part), downEachSince: null, ...(stillWhy ? { downReason: stillWhy } : {}), ...runsOf(part), [recovered(part)]: { increment: 1 } } });
     } else {
       // A Down key is Working again when the job that failed works; a key the provider turned away whole, when any job does
       await tx.voiceProvider.updateMany({ where: outage, data: { downSince: null, downReason: null, downPart: null, downEachSince: null, ...(is.downPart ? runsOf(part) : NO_RUNS), healthCheckedAt: now } });
@@ -281,7 +287,7 @@ export async function reportVoiceKeyCall(
    */
   servesJob: () => Promise<boolean> = async () => true,
 ): Promise<VoiceKeyHealth | null> {
-  const key = await prisma.voiceProvider.findFirst({ where: personal(id), select: { id: true, downSince: true, downReason: true, downPart: true, downEachSince: true, adapter: true, apiKeyEncrypted: true, endpoint: true, region: true } });
+  const key = await prisma.voiceProvider.findFirst({ where: personal(id), select: { id: true, downSince: true, downReason: true, downPart: true, downEachSince: true, recoveredRecognition: true, recoveredSpeech: true, adapter: true, apiKeyEncrypted: true, endpoint: true, region: true } });
   if (!key) return null;
   if (outcome.ok && part === 'speech' && outcome.botId) await countVoiceReply(id, outcome.botId, now);
   // A call made before the key or its address was edited says nothing about the key as it is now

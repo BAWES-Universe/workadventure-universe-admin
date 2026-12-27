@@ -237,7 +237,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
         return true;
       }
       // Nothing allowed here is offered any more: the bots here can't run on this key, as if it were pulled
-      const moved = await moveBotsOffKey(key.providerId, { universeId: universe.id, actor: { id: '', name: label }, why: 'models-gone' });
+      const moved = await moveBotsOffKey(key.providerId, { universeId: universe.id, actor: { id: '', name: label }, why: 'models-gone', checked: key });
       // None moved because "Stop replying" was picked just now: the model is marked, and the owner still hears of the mark
       const stopped = moved.count === 0 && (await stopsWhenDown(key.providerId));
       if (stopped && !marked) await markModels(key, { refused: [gone] });

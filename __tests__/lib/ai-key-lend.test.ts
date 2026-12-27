@@ -107,11 +107,23 @@ describe('moveBotsOffKey', () => {
   it('moves nothing for a model that is gone once the owner chose Stop replying, read with the key’s row held', async () => {
     db.bot.findMany.mockResolvedValue([bot('b1', 'Sam', bawes)]);
     db.botsAiProvider.findUnique.mockResolvedValue({ ifDown: 'stop' });
-    expect(await moveBotsOffKey('key-1', { universeId: 'bawes', actor, why: 'models-gone' })).toEqual({ count: 0, universes: [] });
+    const checked = { providerId: 'key-1', endpoint: null, apiKeyEncrypted: 'enc' };
+    expect(await moveBotsOffKey('key-1', { universeId: 'bawes', actor, why: 'models-gone', checked })).toEqual({ count: 0, universes: [] });
     expect(db.bot.updateMany).not.toHaveBeenCalled();
     expect(notice).not.toHaveBeenCalled();
     // Revoking the key is the owner's own removal of it: that still moves them
     expect((await moveBotsOffKey('key-1', { actor, why: 'revoked' })).count).toBe(1);
+  });
+
+  it('moves nothing for a model found gone at an address the key has since left', async () => {
+    db.bot.findMany.mockResolvedValue([bot('b1', 'Sam', bawes)]);
+    const checked = { providerId: 'key-1', endpoint: 'https://old.example.test', apiKeyEncrypted: 'enc' };
+    db.botsAiProvider.findUnique.mockResolvedValue({ ifDown: 'universe-ai', ...checked, endpoint: 'https://new.example.test' });
+    expect(await moveBotsOffKey('key-1', { universeId: 'bawes', actor, why: 'models-gone', checked })).toEqual({ count: 0, universes: [] });
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
+    // The same address as when it was asked: they move
+    db.botsAiProvider.findUnique.mockResolvedValue({ ifDown: 'universe-ai', ...checked });
+    expect((await moveBotsOffKey('key-1', { universeId: 'bawes', actor, why: 'models-gone', checked })).count).toBe(1);
   });
 
   it('pulling from one universe touches only that universe’s bots, and says where it was pulled from', async () => {

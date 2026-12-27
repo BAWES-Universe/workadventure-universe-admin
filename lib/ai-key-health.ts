@@ -829,7 +829,8 @@ export async function recordReply(
     const keyDown = check && !check.ok && !('busy' in check) && check.reason !== 'stopped';
     const modelRefused = !!sent && !!check?.refused?.includes(sent);
     // The run so far was on a model now marked: it is not carried over to the next one
-    if (modelRefused && outcome.status === 402) await prisma.botsAiProvider.updateMany({ where: { providerId, downSince: null, ...keyConfigWhere(key) }, data: { refusedInARow: 0 } });
+    // ...only in the run this check was made for: refusals counted since a reply worked are a new one
+    if (modelRefused && outcome.status === 402) await prisma.botsAiProvider.updateMany({ where: { providerId, downSince: null, checkClaim: run, ...keyConfigWhere(key) }, data: { refusedInARow: 0 } });
     if (!(keyDown || modelRefused || asked)) await count();
     return;
   }

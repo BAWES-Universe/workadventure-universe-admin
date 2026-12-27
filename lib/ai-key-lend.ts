@@ -4,6 +4,9 @@ import { permissionsForWorld } from '@/lib/roles';
 import { addNotice } from '@/lib/notices';
 import { UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { servedModel } from '@/lib/ai-key-model-list';
+import { keyConfigStillCurrent } from '@/lib/ai-key-refusals';
+
+type KeyAsChecked = Parameters<typeof keyConfigStillCurrent>[0];
 
 /**
  * Lending a personal AI key to a universe (#374). A person may lend a key where they have Manage bots: the universe's
@@ -102,7 +105,7 @@ export interface MovedBots {
  */
 export async function moveBotsOffKey(
   providerId: string,
-  options: { universeId?: string; actor: { id: string; name: string | null }; why: 'pulled' | 'revoked' | 'models-gone' },
+  options: { universeId?: string; actor: { id: string; name: string | null } } & ({ why: 'pulled' | 'revoked' } | { why: 'models-gone'; /** The key as it was when its provider was asked. */ checked: KeyAsChecked }),
 ): Promise<MovedBots> {
   const bots = await prisma.bot.findMany({
     where: {
@@ -118,8 +121,12 @@ export async function moveBotsOffKey(
   const results = await prisma.$transaction(
     async (tx) => {
       await tx.$executeRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${providerId} FOR UPDATE`;
-      // A model that is gone moves nothing once its owner chose "Stop replying": read with the key's row held, so a choice made just now counts
-      if (options.why === 'models-gone' && (await tx.botsAiProvider.findUnique({ where: { providerId }, select: { ifDown: true } }))?.ifDown === 'stop') return [];
+      if (options.why === 'models-gone') {
+        // A model that is gone moves nothing once its owner chose "Stop replying": read with the key's row held, so a choice made just now counts
+        if ((await tx.botsAiProvider.findUnique({ where: { providerId }, select: { ifDown: true } }))?.ifDown === 'stop') return [];
+        // What the provider said was about the address, secret and kind the key had then: after an edit it says nothing
+        if (!(await keyConfigStillCurrent(options.checked, tx))) return [];
+      }
       const done: { count: number }[] = [];
       for (const bot of bots) done.push(await tx.bot.updateMany({ where: { id: bot.id, aiProviderRef: providerId }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, aiAssignmentRev: { increment: 1 } } }));
       return done;

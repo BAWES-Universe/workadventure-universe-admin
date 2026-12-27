@@ -676,6 +676,46 @@ run('a key\'s refused replies, in a real database', () => {
     expect((await key.read()).downSince).toBeNull();
   });
 
+  it('an edit to an address another edit has saved since keeps the marks made there', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'b'], () => ok);
+    const before = await key.read();
+    (probeChat as jest.Mock).mockImplementation(async () => {
+      // The other edit lands while this one is being checked, and a model is refused at the new address
+      await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { endpoint: 'https://moved.example.test' } });
+      await markModels(await key.read(), { refused: ['b'] });
+      return ok;
+    });
+    await expect(editSavedKey(before.ownerId!, key.providerId, { address: 'https://moved.example.test' })).resolves.toMatchObject({ ok: true });
+    expect(await key.marks()).toEqual(['b']);
+  });
+
+  it('a change of model checked at an address the key has since left is not saved', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'b'], () => ok);
+    const before = await key.read();
+    (probeChat as jest.Mock).mockImplementation(async () => {
+      await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { endpoint: 'https://moved.example.test' } });
+      return ok;
+    });
+    await expect(editSavedKey(before.ownerId!, key.providerId, { model: 'b' })).resolves.toMatchObject({ ok: false, status: 409 });
+    expect(await key.read()).toMatchObject({ endpoint: 'https://moved.example.test', model: 'gpt-x' });
+  });
+
+  it('a check that marks a model leaves the refusals of a run begun while it was asking', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'b'], () => ok);
+    const maker = (await key.read()).ownerId!;
+    const brick = await createBrick({ ownerId: maker, name: 'Runner' });
+    await putOn(key.providerId, brick.id);
+    (probeChat as jest.Mock).mockImplementation(async ({ model }: { model: string }) => {
+      if (model !== 'gpt-x') return ok;
+      // A reply worked and three more were refused while this was asked: another run
+      await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { refusedInARow: 3, checkClaim: 'another' } });
+      return { ok: false, reason: 'gone', message: 'gone' };
+    });
+    await recordReply(key.providerId, { ok: false, status: 402 }, brick.id, undefined, undefined, { sentModel: 'gpt-x' });
+    expect(await key.marks()).toEqual(['gpt-x']);
+    expect((await key.read()).refusedInARow).toBe(3);
+  });
+
   it('gives a run of failed replies a new name once a reply has worked', async () => {
     const key = await listedKey('sara', ['gpt-x'], () => ok);
     const fail = () => recordReply(key.providerId, { ok: false, status: 503 });
