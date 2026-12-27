@@ -7,6 +7,10 @@ import { prisma } from '@/lib/db';
 import { checkReplyAllowance } from '@/lib/reply-limits';
 import { POST } from '@/app/api/bots/[id]/reply-allowance/route';
 
+jest.mock('@/lib/credit-replies', () => {
+  const actual = jest.requireActual('@/lib/credit-replies');
+  return { ...actual, repliesPerWindowFor: jest.fn(actual.repliesPerWindowFor) };
+});
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
@@ -20,6 +24,7 @@ jest.mock('@/lib/db', () => ({
     grantRule: { findMany: jest.fn().mockResolvedValue([]) },
   },
 }));
+import { repliesPerWindowFor } from '@/lib/credit-replies';
 
 const db = prisma as unknown as {
   $queryRaw: jest.Mock;
@@ -147,6 +152,13 @@ describe('Universe AI, per person', () => {
     expect(await checkReplyAllowance('bot-1', { ...SARA, source: 'universe-ai' }, NOW)).toEqual({
       allowed: false, limit: 'universe-ai', resetsAt: '2026-10-27T18:20:00.000Z', who: 'member',
     });
+  });
+
+  it('says there is no time when the person has no Universe AI replies at all, and only then', async () => {
+    jest.mocked(repliesPerWindowFor).mockResolvedValueOnce(0);
+    expect(await checkReplyAllowance('bot-1', { ...SARA, source: 'universe-ai' }, NOW)).toMatchObject({ allowed: false, limit: 'universe-ai', noTime: true });
+    counts(30);
+    expect(await checkReplyAllowance('bot-1', { ...SARA, source: 'universe-ai' }, NOW)).not.toHaveProperty('noTime');
   });
 
   it('counts a signed-in person by their account across every Universe AI bot, and never key-paid replies', async () => {
