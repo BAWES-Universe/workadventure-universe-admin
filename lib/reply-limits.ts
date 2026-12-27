@@ -63,6 +63,8 @@ type Check = {
   key: string;
   hours: number;
   limit: number;
+  /** The person has no replies at all in a window, before any are kept from a greeting. */
+  none?: boolean;
   where: (since: Date) => Prisma.BotsAiUsageWhereInput;
   /** Which voice notes still on their way to a reply count against this limit too (see `ReplySlot`). */
   pending: PendingNotes;
@@ -145,12 +147,14 @@ export async function checkReplyAllowance(
       // given in and count like any other, not as if the window had only just opened
       await windowStart(`ua:${personKey}`, limits.windowHours, now);
     } else {
+      const window = (guest ? limits.guest : signedIn) * (extra?.multiplier ?? 1);
       checks.push({
         kind: guest ? 'guest' : 'universe-ai',
         key: `ua:${personKey}`,
         hours: limits.windowHours,
         // The replies kept for text grow with the window: they are taken off the window the person really has, after its multiple
-        limit: room((guest ? limits.guest : signedIn) * (extra?.multiplier ?? 1)),
+        limit: room(window),
+        none: !guest && window <= 0,
         // Every Universe AI reply this person got, from any bot: a reply no personal key paid for
         where: (since) => ({ ...personRows, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } }),
         pending: { personKey, notOwnKey: true },
@@ -193,8 +197,7 @@ export async function checkReplyAllowance(
         .createMany({ data: [{ botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: resetsAt }], skipDuplicates: true })
         .catch((error) => console.error('Error remembering a reached reply limit:', error));
     }
-    const none = check.kind === 'universe-ai' && check.limit <= 0;
-    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(none ? { noTime: true as const } : {}) };
+    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(check.none ? { noTime: true as const } : {}) };
   }
   return { allowed: true };
 }

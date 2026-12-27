@@ -161,6 +161,13 @@ describe('Universe AI, per person', () => {
     expect(await checkReplyAllowance('bot-1', { ...SARA, source: 'universe-ai' }, NOW)).not.toHaveProperty('noTime');
   });
 
+  it('still has a time when the one reply a person has is kept from a greeting', async () => {
+    jest.mocked(repliesPerWindowFor).mockResolvedValueOnce(1);
+    const answer = await checkReplyAllowance('bot-1', { ...SARA, source: 'universe-ai', greeting: true }, NOW);
+    expect(answer).toMatchObject({ allowed: false, limit: 'universe-ai' });
+    expect(answer).not.toHaveProperty('noTime');
+  });
+
   it('counts a signed-in person by their account across every Universe AI bot, and never key-paid replies', async () => {
     counts(0);
     await checkReplyAllowance('bot-1', { ...SARA, source: 'universe-ai' }, NOW);
