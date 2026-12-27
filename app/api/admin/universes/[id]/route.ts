@@ -417,8 +417,10 @@ export async function DELETE(
     try {
       await deleteWithBotData({ universeId: id }, (tx) => tx.universe.delete({ where: mustStillOwn && userId ? { id, ownerId: userId } : { id } }));
     } catch (error) {
-      if (mustStillOwn && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
-        return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+      // No row matched: it is gone already (a second press), or the caller may no longer delete it
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        if (!(await prisma.universe.findUnique({ where: { id }, select: { id: true } }))) return NextResponse.json({ error: 'Universe not found' }, { status: 404 });
+        if (mustStillOwn) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
       }
       throw error;
     }

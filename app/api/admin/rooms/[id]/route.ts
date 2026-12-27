@@ -649,7 +649,11 @@ export async function DELETE(
     try {
       deleted = await removeRoom();
     } catch (error) {
-      if (mustStillMay && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') return refused();
+      // No row matched: it is gone already (a second press), or the caller may no longer delete it
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        if (!(await prisma.room.findUnique({ where: { id }, select: { id: true } }))) return NextResponse.json({ error: 'Room not found' }, { status: 404 });
+        if (mustStillMay) return refused();
+      }
       throw error;
     }
     // The row as deleted: a rename during this request must not move the file another room now has at the old address.

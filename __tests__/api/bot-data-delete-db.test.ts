@@ -33,6 +33,7 @@ import { DELETE as deleteBotRoute } from '@/app/api/bots/[id]/route';
 import { DELETE as deleteConfigurationRoute } from '@/app/api/bots/configuration/[id]/route';
 import { DELETE as deleteRoomRoute } from '@/app/api/admin/rooms/[id]/route';
 import { DELETE as deleteWorldRoute } from '@/app/api/admin/worlds/[id]/route';
+import { DELETE as deleteUniverseRoute } from '@/app/api/admin/universes/[id]/route';
 
 // Nobody is signed in unless a test says who
 jest.mock('@/lib/auth-session', () => ({ ...jest.requireActual('@/lib/auth-session'), getSessionUser: jest.fn(async () => null) }));
@@ -661,6 +662,35 @@ run('bot data goes for good (real database)', () => {
       );
     });
 
+    it.each(['a manager', 'the admin token', 'the world\'s owner', 'the universe\'s owner'])('says not found, not forbidden, when it went while %s was deleting it', async (who) => {
+      const home = (await prisma.universe.create({ data: { slug: `twice-${randomUUID()}`, name: 'Twice', ownerId } })).id;
+      const world = (await prisma.world.create({ data: { universeId: home, slug: 'w', name: 'W' } })).id;
+      const room = await newRoom('twice', world);
+      let deleting: () => Promise<Response>;
+      let meanwhile: () => Promise<unknown> = () => prisma.room.delete({ where: { id: room } });
+      if (who === 'a manager') {
+        await prisma.worldMember.create({ data: { worldId: world, userId: managerId, tags: ['admin'] } });
+        signIn(managerId);
+        deleting = () => deleteRoomRoute(request('session', `/api/admin/rooms/${room}`, 'DELETE'), params(room));
+      } else if (who === 'the admin token') {
+        deleting = () => deleteRoomRoute(request(ADMIN_TOKEN, `/api/admin/rooms/${room}`, 'DELETE'), params(room));
+      } else if (who === 'the world\'s owner') {
+        signIn(ownerId);
+        deleting = () => deleteWorldRoute(request('session', `/api/admin/worlds/${world}`, 'DELETE'), params(world));
+        meanwhile = () => prisma.world.delete({ where: { id: world } });
+      } else {
+        signIn(ownerId);
+        deleting = () => deleteUniverseRoute(request('session', `/api/admin/universes/${home}`, 'DELETE'), params(home));
+        meanwhile = () => prisma.universe.delete({ where: { id: home } });
+      }
+      let answer!: Response;
+
+      await whileDeleteWaits(async () => (answer = await deleting()), meanwhile);
+
+      expect(answer.status).toBe(404);
+      await prisma.universe.deleteMany({ where: { id: home } });
+    });
+
     it('still deletes for someone whose role stays', async () => {
       const botId = await newBot();
       await everythingFor(botId);
@@ -671,14 +701,20 @@ run('bot data goes for good (real database)', () => {
     });
   });
 
-  it('keeps everything when the delete fails', async () => {
+  it.each(['before', 'after'])('keeps everything when the delete fails %s it has written', async (when) => {
     const botId = await newBot();
     await everythingFor(botId);
     const only = `only-${randomUUID()}`;
     await file(botId, only);
 
-    await expect(deleteWithBotData({ roomId }, async () => { throw new Error('refused'); })).rejects.toThrow('refused');
+    await expect(
+      deleteWithBotData({ roomId }, async (tx) => {
+        if (when === 'after') await tx.bot.deleteMany({ where: { id: botId } });
+        throw new Error('refused');
+      }),
+    ).rejects.toThrow('refused');
 
+    expect(await prisma.bot.count({ where: { id: botId } })).toBe(1);
     expect(await rowsOf(botId)).toEqual([1, 1, 1, 1, 1, 1]);
     expect(await queuedFor([botId])).toEqual([]);
   });
