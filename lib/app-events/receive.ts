@@ -213,6 +213,8 @@ async function takeEvent(deliveryId: string, event: NonNullable<ReturnType<typeo
       // The item first, then what wakes it: the order every other writer takes
       const on = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "brick_items" WHERE "id" = ${itemId} AND "state" = 'on' FOR UPDATE`;
       const current = on.length ? await tx.brickWake.findUnique({ where: { itemId } }) : null;
+      // A look already owed with nothing known to have arrived now has an arrival to tell of. It is owed either way, so this costs nothing
+      if (current && current.arrivedAt !== null && current.catchUp) await tx.brickWake.update({ where: { itemId }, data: { arrivedAt: now, catchUp: false } });
       // One already waiting to be looked at needs no more, and no more are paid for in a day than the owner's most
       if (!current || current.arrivedAt !== null || (await paidOut(tx, itemId, current.maxPerDay, now))) continue;
       listening.push({ ...one, resting: current.restingUntil !== null && current.restingUntil > now });

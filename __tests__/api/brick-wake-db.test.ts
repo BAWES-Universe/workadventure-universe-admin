@@ -353,10 +353,29 @@ run('an App wakes a Brick, in a real database', () => {
     expect(await claim(itemId, new Date(now.getTime() + 4 * MIN))).toEqual([]);
     now = new Date(now.getTime() + 5 * MIN);
     const [second] = await claim(itemId, now);
-    expect(second.wake).toMatchObject({ more: true });
+    // It finishes what it had found: nothing arrived, so it is told of no arrival and of no more coming in
+    expect(second.wake).toMatchObject({ arrivedAt: null });
+    expect(second.wake!.more).toBeUndefined();
+    // Still paced as a look that follows the one before
+    expect((await itemOf(itemId)).wake!.windowStep).toBe(1);
     // It raised nothing: looking again would read the same ones, so the next arrival is waited for
     await stopped(second, [], now);
     expect(await claim(itemId, new Date(now.getTime() + 60 * MIN))).toEqual([]);
+  });
+
+  it('tells of an arrival that comes while unfinished work waits, without charging for it', async () => {
+    const nadia = await person('nadiaunread');
+    const itemId = (await watch(nadia)).body.item.id;
+    await send(message(nadia));
+    let now = later(1000);
+    const [first] = await claim(itemId, now);
+    await finishRun(first.runId, runReportSchema.parse({ attempt: first.attempt, state: 'done', outcome: 'quiet', result: 'Drafted', more: true, raised: [{ source: 'gmail', ref: 'msg_1', state: 'new' }] }), now);
+    const paid = await charges(nadia);
+    await send(message(nadia));
+    expect(await charges(nadia)).toBe(paid);
+    now = new Date(now.getTime() + 5 * MIN);
+    const [second] = await claim(itemId, now);
+    expect(second.wake).toMatchObject({ arrivedAt: expect.any(String), more: true });
   });
 
   it('calls a look after a long wait a first one, and Run now leaves no second look due for what it read', async () => {
