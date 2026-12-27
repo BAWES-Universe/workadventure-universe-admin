@@ -175,7 +175,7 @@
   ],
   "shipping": {
     "lastMigration": "20261226200000_player_block_order",
-    "count": 266,
+    "count": 267,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -442,6 +442,7 @@
       "20261224200000_key_refusal_runs",
       "20261226160000_held_friend_request_reason",
       "20261226160100_held_friend_request_ignored",
+      "20261226190000_brick_item_held_again",
       "20261226200000_player_block_order"
     ]
   }
