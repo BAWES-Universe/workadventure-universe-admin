@@ -1,4 +1,4 @@
-import { AppsFull, claimAppSlot } from '@/lib/bot-limits';
+import { AppsFull, claimAppSlot, lockBotForApps } from '@/lib/bot-limits';
 import { botUniverseId } from '@/lib/app-uses';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
@@ -10,9 +10,10 @@ import { encryptApiKey, decryptApiKey } from '@/lib/encryption';
 import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
 import { createMcpServerSchema, unsendableIssueMessage } from '@/lib/mcp/server-input';
-import { WITH_CONNECTION, connectedState, effectiveServer } from '@/lib/app-connections';
+import { WITH_CONNECTION, addLinkSchema, connectedState, effectiveServer } from '@/lib/app-connections';
 import { sharedJobsOf } from '@/lib/app-share';
 import { isReadyMade, ownCopyOf, ownGrantsOf } from '@/lib/app-same';
+import { sameAppOnBrick } from '@/lib/map-share-check';
 
 export const runtime = 'nodejs';
 
@@ -104,7 +105,7 @@ export async function GET(
     // A grant on someone else's connection (lent to this universe, or the universe's own) shows its manager the app's name and state,
     // never its address or headers: the address can carry a key, and the lender never agreed to show it to everyone who manages bots.
     // A ready-made app's address is the provider's and is never shown to a person. Only the bot server (admin token) is handed them.
-    const seesWay = (s: (typeof servers)[number]) => isAdminToken || !s.connection || (s.connection.ownerId === userId && s.connection.source !== 'ready_made');
+    const seesWay = (s: (typeof servers)[number]) => isAdminToken || !s.connection || s.connection.mapBotId === botId || (s.connection.ownerId === userId && s.connection.source !== 'ready_made');
     const lendOf = new Map(lends.map((lend) => [lend.connectionId, lend]));
     // A ready-made App this bot also has its own copy of (switched on) gives way to it (lib/app-same.ts): only read when there is one to ask about
     const ownGrants = servers.some((row) => isReadyMade(row.connection)) ? await ownGrantsOf(botId, (own) => connectedState(own).connected) : [];
@@ -172,6 +173,9 @@ export async function GET(
             enabled: s.enabled,
             // Set for a Brick's grant on a person's connection: its link and sign-in are changed on the app's own page
             connectionId: s.connectionId,
+            ...(s.connection?.mapBotId === botId ? { mapApp: true } : {}),
+            // A person's App on a map Brick with an audience (lib/map-share.ts): an Ask on it goes to the App's owner
+            ...(s.audience ? { sharedByOwner: true } : {}),
             // A ready-made app: the bot server never calls its link itself (it needs the provider key, which stays in Orbit), it goes through
             // POST /api/ready-made/link. False for every other server.
             readyMade: s.connection?.source === 'ready_made' || s.connection?.source === 'github',
@@ -272,6 +276,7 @@ export async function POST(
     // Parse and validate request body
     const body = await request.json();
     const validatedData = createMcpServerSchema.parse(body);
+    const requestKey = bot.roomId ? addLinkSchema.shape.requestKey.parse(body.requestKey) : undefined;
 
     // Encrypt authConfig if provided (store even when authType is 'none',
     // consistent with the PATCH handler — user explicitly provided it)
@@ -289,8 +294,40 @@ export async function POST(
     }
 
     // Soft cap: reject if bot already has 5 servers (atomic check+create)
+    let repeated = false;
+    let taken = false;
     const server = await prisma.$transaction(async (tx) => {
+      if (requestKey) {
+        // A retry still returns the original grant when it filled the last slot.
+        await lockBotForApps(tx, botId);
+        const previous = await tx.botMcpServer.findFirst({
+          where: { botId, connection: { mapBotId: botId, requestKey } }, include: WITH_CONNECTION,
+        });
+        if (previous) {
+          repeated = true;
+          const app = effectiveServer(previous);
+          return app.connectedById === userId && app.serverUrl === validatedData.serverUrl &&
+            app.name === validatedData.name && app.authType === validatedData.authType ? app : null;
+        }
+      }
       await claimAppSlot(tx, botId);
+      if (bot.roomId) {
+        // Someone's App shared there already offers this: with both, the Brick could not tell whose to use (lib/map-share.ts)
+        const added = { source: 'map', providerToolkit: null, catalogKey: null, name: validatedData.name, serverUrl: validatedData.serverUrl };
+        if (await sameAppOnBrick(tx, botId, added, { sharedOnly: true })) {
+          taken = true;
+          return null;
+        }
+        const app = await tx.appConnection.create({ data: {
+          source: 'map', mapBotId: botId, requestKey, connectedById: userId, name: validatedData.name,
+          serverUrl: validatedData.serverUrl, authType: validatedData.authType,
+          authConfig: encryptedAuthConfig, headers: validatedData.headers,
+        } });
+        return effectiveServer(await tx.botMcpServer.create({
+          data: { botId, connectionId: app.id, name: app.name, serverUrl: '', enabled: validatedData.enabled },
+          include: WITH_CONNECTION,
+        }));
+      }
 
       return tx.botMcpServer.create({
         data: {
@@ -307,9 +344,11 @@ export async function POST(
       });
     });
 
+    if (!server) return NextResponse.json({ error: taken ? 'This App is already on this Brick. Take it off first.' : 'This request already added a different App.' }, { status: 409, headers: corsHeaders(request) });
     return NextResponse.json(
       {
         id: server.id,
+        ...(bot.roomId ? { connectionId: server.connectionId, mapApp: true } : {}),
         botId: server.botId,
         name: server.name,
         serverUrl: server.serverUrl,
@@ -321,7 +360,7 @@ export async function POST(
         createdAt: server.createdAt,
         updatedAt: server.updatedAt,
       },
-      { status: 201, headers: corsHeaders(request) }
+      { status: repeated ? 200 : 201, headers: corsHeaders(request) }
     );
   } catch (error) {
     if (error instanceof AppsFull) {
