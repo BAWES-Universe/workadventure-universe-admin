@@ -1,12 +1,11 @@
 'use client';
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Switch } from '@/components/ui/switch';
 import {
   Dialog,
   DialogContent,
@@ -24,49 +23,14 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { EmptyCard, Figure, Figures, LoadError, LoadingRows, PageHeader, SectionHeader, SettingSwitch } from '../../../components/ds';
-import { Pill } from '../../bots-ui';
-import { resultFromTestAnswer, summarizeTestResult, type McpTestResult } from '@/lib/mcp/test-result';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from '@/components/ui/alert-dialog';
+import { AppCard, type McpServer } from './app-card';
+import * as cardWords from './app-card-words';
+import { ReplaceKeySheet } from './replace-key-sheet';
 import {
   Loader2,
   Plus,
   Trash2,
-  TestTube,
-  ExternalLink,
 } from 'lucide-react';
-
-interface McpServer {
-  id: string;
-  botId: string;
-  name: string;
-  serverUrl: string;
-  authType: string;
-  oauthConnected?: boolean;
-  /** True when refreshing is impossible and only a human re-authorization can fix it. */
-  oauthReconnectRequired?: boolean;
-  oauthReconnectReason?: string | null;
-  /** Access-token expiry (ISO). Absent for non-OAuth and for configs predating expiry capture. */
-  oauthExpiresAt?: string | null;
-  enabled: boolean;
-  headers?: Record<string, string>;
-  lastTestedAt?: string | null;
-  lastTestResult?: McpTestResult | null;
-  /** What the bot server saw when it really used the server (game #1819) */
-  signInLostAt?: string | null;
-  noAnswerAt?: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
 
 interface McpServerFormData {
   name: string;
@@ -95,6 +59,11 @@ const emptyForm: McpServerFormData = {
   oauthClientId: '',
   oauthClientSecret: '',
   oauthScopes: '',
+};
+
+const onLanguage = (changed: () => void) => {
+  window.addEventListener('languagechange', changed);
+  return () => window.removeEventListener('languagechange', changed);
 };
 
 export default function BotMcpServersPage({ params }: { params: Promise<{ id: string }> }) {
@@ -128,8 +97,14 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
     setAddDialogOpen(open);
   }, []);
 
-  // Delete dialog state
-  const [deleteServerId, setDeleteServerId] = useState<string | null>(null);
+  const arabic = useSyncExternalStore(onLanguage, () => navigator.language.startsWith('ar'), () => false);
+  const words = arabic ? cardWords.ar : cardWords.en;
+
+  // The app whose Replace key box is open. A notice links here with ?replace=<id>
+  const [replaceId, setReplaceId] = useState<string | null>(null);
+  useEffect(() => {
+    setReplaceId(new URLSearchParams(window.location.search).get('replace'));
+  }, []);
 
   // OAuth discovery state
   const [oauthDiscovery, setOauthDiscovery] = useState<'idle' | 'discovering' | 'discovered' | 'not_found'>('idle');
@@ -203,9 +178,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
     };
   }, [formData.serverUrl, formData.authType]);
   const [testingId, setTestingId] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<
-    Record<string, { result: McpTestResult; testedAt: Date }>
-  >({});
+  // The app whose Test could not be run at all (what a Test finds is kept by Orbit and read back with the app)
+  const [testBrokeId, setTestBrokeId] = useState<string | null>(null);
 
   useEffect(() => {
     async function init() {
@@ -327,67 +301,34 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
     }
   }
 
-  async function handleDelete() {
-    if (!deleteServerId) return;
-
+  async function handleDelete(serverId: string) {
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
-      const response = await authenticatedFetch(`/api/bots/${botId}/mcp-servers/${deleteServerId}`, {
+      const response = await authenticatedFetch(`/api/bots/${botId}/mcp-servers/${serverId}`, {
         method: 'DELETE',
       });
 
       if (!response.ok) throw new Error('Failed to delete');
 
-      setDeleteServerId(null);
-      setServers((prev) => prev.filter((s) => s.id !== deleteServerId));
+      setServers((prev) => prev.filter((s) => s.id !== serverId));
     } catch (err) {
       console.error('Error deleting server:', err);
     }
   }
 
-  // Bumped for a server when it is reconnected. A test started before the reconnect
-  // describes the old authorization, so its result is discarded when it lands (#193 review).
-  const testGenerationRef = useRef<Record<string, number>>({});
-
   async function handleTestConnection(server: McpServer) {
     setTestingId(server.id);
-    const generation = testGenerationRef.current[server.id] ?? 0;
-    const isCurrent = () => (testGenerationRef.current[server.id] ?? 0) === generation;
-
+    setTestBrokeId(null);
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch(`/api/bots/${botId}/mcp-servers/${server.id}/test`, {
         method: 'POST',
       });
-
-      if (!response.ok) {
-        const text = await response.text().catch(() => '');
-        throw new Error(`HTTP ${response.status}: ${response.statusText}${text ? ' — ' + text : ''}`);
-      }
-
-      const data = await response.json();
-
-      // Keep the failure detail the API captured (error code, WWW-Authenticate)
-      // so the row shows the cause immediately, not just the status text (#186).
-      const result: McpTestResult = resultFromTestAnswer(data);
-
-      if (isCurrent()) {
-        setTestResults((prev) => ({ ...prev, [server.id]: { result, testedAt: new Date() } }));
-      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      await fetchServers();
     } catch (err) {
-      if (!isCurrent()) return;
-      setTestResults((prev) => ({
-        ...prev,
-        [server.id]: {
-          result: {
-            success: false,
-            toolCount: 0,
-            toolNames: [],
-            error: err instanceof Error ? err.message : 'Connection failed',
-          },
-          testedAt: new Date(),
-        },
-      }));
+      console.error('Error testing app:', err);
+      setTestBrokeId(server.id);
     } finally {
       setTestingId(null);
     }
@@ -457,16 +398,6 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
               pollRef.current = null;
             }
             setOauthConnectingId(null);
-            // A test run before the reconnect describes the old authorization. Drop it so
-            // the row is shown from the reloaded state, not a stale live result (#193 review).
-            // A test still in flight is from before the reconnect too, so its result is
-            // discarded when it lands.
-            testGenerationRef.current[server.id] = (testGenerationRef.current[server.id] ?? 0) + 1;
-            setTestResults((prev) => {
-              const next = { ...prev };
-              delete next[server.id];
-              return next;
-            });
             await fetchServers();
           }
         } catch {
@@ -826,159 +757,43 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
         <section aria-labelledby="mcp-list" className="min-w-0">
           <SectionHeader id="mcp-list" title="Apps" count={servers.length} />
           <div className="grid min-w-0 gap-3">
-            {servers.map((server) => {
-              const live = testResults[server.id];
-              const summary = summarizeTestResult(
-                live ? live.result : server.lastTestResult,
-                {
-                  testedAt: live ? live.testedAt : server.lastTestedAt,
-                  // A stored result is judged against the connection's token state:
-                  // an expired but renewable token is flagged without a re-authorize
-                  // prompt, and a recorded verdict (which clears the expiry) is never
-                  // shown as green. A test run just now is newer than that state,
-                  // which is not reloaded after a test (a test can renew the token),
-                  // so it is shown as it came back.
-                  oauthExpiresAt: live ? null : server.oauthExpiresAt,
-                  reconnectRequired: live ? undefined : server.oauthReconnectRequired,
-                }
-              );
-              // A live success names the tools inline; a stored one does not.
-              const detail =
-                live && live.result.success && live.result.toolNames.length > 0
-                  ? `${summary.detail ?? `tested ${'just now'}`} · ${live.result.toolNames.join(', ')}`
-                  : summary.detail;
-              const toneClass =
-                summary.tone === 'ok'
-                  ? 'text-green-600 dark:text-green-400'
-                  : summary.tone === 'stale'
-                    ? 'text-amber-600 dark:text-amber-400'
-                    : summary.tone === 'error'
-                      ? 'text-red-600 dark:text-red-400'
-                      : 'text-muted-foreground';
-              return (
-                <article key={server.id} className="grid min-w-0 gap-4 rounded-2xl border bg-card p-4 sm:p-5">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <h3 className="orbit-display text-base font-semibold [overflow-wrap:anywhere]">{server.name}</h3>
-                      <a
-                        href={server.serverUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex max-w-full items-center gap-1 text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-                      >
-                        <span className="truncate">{server.serverUrl}</span>
-                        <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                      </a>
-                      <div className="flex flex-wrap gap-1.5 pt-1">
-                        <Pill>{server.authType === 'none' ? 'No auth' : server.authType}</Pill>
-                        {server.authType === 'oauth' && server.oauthConnected && !server.signInLostAt && <Pill tone="ok">Connected</Pill>}
-                      </div>
-                    </div>
-                    <label className="flex min-h-11 items-center gap-2 text-sm">
-                      <Switch
-                        aria-label={`Toggle ${server.name} enabled`}
-                        checked={server.enabled}
-                        onCheckedChange={() => handleToggle(server)}
-                      />
-                      {server.enabled ? 'Enabled' : 'Disabled'}
-                    </label>
-                  </div>
-
-                  <div className="min-w-0 text-xs">
-                    <span className="font-medium text-muted-foreground">What it can do: </span>
-                    {testingId === server.id ? (
-                      <span className="text-muted-foreground">Testing…</span>
-                    ) : (
-                      <>
-                        <span className={toneClass} title={detail}>
-                          {summary.label}
-                        </span>
-                        {detail && (
-                          <span className="mt-0.5 block break-all text-muted-foreground" title={detail}>
-                            {detail}
-                          </span>
-                        )}
-                      </>
-                    )}
-                    {testingId !== server.id && (server.signInLostAt || server.noAnswerAt) && (
-                      <span className="mt-1 block text-red-600 dark:text-red-400" data-testid="mcp-live-state">
-                        {server.signInLostAt
-                          ? `Sign-in expired · since ${new Date(server.signInLostAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
-                          : `Didn’t answer · ${new Date(server.noAnswerAt as string).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`}
-                      </span>
-                    )}
-                    {server.authType === 'oauth' && server.oauthReconnectRequired && server.oauthReconnectReason && (
-                      <span className="mt-1 block text-amber-600 dark:text-amber-400">{server.oauthReconnectReason}</span>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap gap-2 border-t pt-4">
-                    <Button
-                      variant="outline"
-                      className="h-11"
-                      onClick={() => handleTestConnection(server)}
-                      disabled={testingId === server.id}
-                    >
-                      {testingId === server.id ? (
-                        <Loader2 className="animate-spin" aria-hidden="true" />
-                      ) : (
-                        <TestTube aria-hidden="true" />
-                      )}
-                      Test
-                    </Button>
-
-                    {server.authType === 'oauth' && (!server.oauthConnected || !!server.signInLostAt) && (
-                      <Button
-                        variant="outline"
-                        className="h-11"
-                        onClick={() => handleOAuthConnect(server)}
-                        disabled={oauthConnectingId === server.id}
-                      >
-                        {oauthConnectingId === server.id && <Loader2 className="animate-spin" aria-hidden="true" />}
-                        {server.oauthReconnectRequired || server.signInLostAt ? 'Reconnect' : 'Connect with OAuth'}
-                      </Button>
-                    )}
-
-                    <AlertDialog>
-                      <AlertDialogTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          className="h-11 text-destructive hover:text-destructive"
-                          aria-label={`Delete ${server.name}`}
-                          onClick={() => setDeleteServerId(server.id)}
-                        >
-                          <Trash2 aria-hidden="true" />
-                          Delete
-                        </Button>
-                      </AlertDialogTrigger>
-                      <AlertDialogContent>
-                        <AlertDialogHeader>
-                          <AlertDialogTitle>Delete app</AlertDialogTitle>
-                          <AlertDialogDescription>
-                            Are you sure you want to delete &ldquo;{server.name}&rdquo;? This action cannot be
-                            undone. The Brick will lose access to this app.
-                          </AlertDialogDescription>
-                        </AlertDialogHeader>
-                        <AlertDialogFooter>
-                          <AlertDialogCancel onClick={() => setDeleteServerId(null)}>
-                            Cancel
-                          </AlertDialogCancel>
-                          <AlertDialogAction
-                            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                            onClick={handleDelete}
-                          >
-                            Delete
-                          </AlertDialogAction>
-                        </AlertDialogFooter>
-                      </AlertDialogContent>
-                    </AlertDialog>
-                  </div>
-                </article>
-              );
-            })}
+            {servers.map((server) => (
+              <AppCard
+                key={server.id}
+                server={server}
+                words={words}
+                arabic={arabic}
+                testing={testingId === server.id}
+                testBroke={testBrokeId === server.id}
+                signingIn={oauthConnectingId === server.id}
+                onTest={() => handleTestConnection(server)}
+                onToggle={() => handleToggle(server)}
+                onDelete={() => handleDelete(server.id)}
+                onReplaceKey={() => setReplaceId(server.id)}
+                onSignIn={() => handleOAuthConnect(server)}
+              />
+            ))}
           </div>
         </section>
       )}
+
+      {servers
+        .filter((server) => server.id === replaceId && !server.connectionId && (server.authType === 'api-key' || server.authType === 'bearer'))
+        .map((server) => (
+          <ReplaceKeySheet
+            key={server.id}
+            botId={botId}
+            server={server}
+            words={words}
+            arabic={arabic}
+            onClose={(changed) => {
+              setReplaceId(null);
+              // Opened from a notice: the address is left as the page's own, so a reload does not open it again
+              window.history.replaceState(null, '', window.location.pathname);
+              if (changed) void fetchServers();
+            }}
+          />
+        ))}
     </div>
   );
 }
