@@ -12,8 +12,12 @@ export const runtime = 'nodejs';
  * bot server names people by. Orbit keeps them with the person: a reply other people read uses the file only when all of
  * its readers were there. Left out: nobody else was. In a direct message nobody else ever is.
  *
+ * `uploadProven` says the stored file is known to be theirs: for a file the Brick sent in a direct chat, the bot server
+ * uploaded it itself; for one the person sent in a nearby chat, the uploader's receipt names them. Without it such a file
+ * never leaves the uploader. What a person sent in a direct chat needs no flag: the bot server uploaded it.
+ *
  * Auth: BOT_SERVICE_TOKEN (the admin token also works). Body: { botId, person, chat, source, kind, name, mimeType?,
- * sizeBytes?, store: { bucket, fileId } | { url }, line?, others? }
+ * sizeBytes?, store: { bucket, fileId } | { url }, line?, others?, uploadProven? }
  * Response: { file, hidden }
  */
 export const POST = botFileRoute('POST /api/bot-files', addSchema, (body, ctx) => addFile(body, ctx));

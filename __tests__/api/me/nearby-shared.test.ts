@@ -27,8 +27,14 @@ function matches(row: Row, where: Clause): boolean {
 }
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
-jest.mock('@/lib/db', () => ({
-  prisma: {
+// Uploader ids already on their way out (lib/brick-files goingCopies)
+const mockGoing: string[] = [];
+
+jest.mock('@/lib/db', () => {
+  const prisma: Record<string, unknown> = {
+    $executeRaw: async () => 0,
+    $queryRaw: async () => mockGoing.map((id) => ({ id })),
+    $transaction: async (work: (tx: unknown) => unknown) => work(prisma),
     nearbySharedItem: {
       findMany: jest.fn(async ({ where, take }: { where: Where; take: number }) =>
         rows
@@ -46,8 +52,9 @@ jest.mock('@/lib/db', () => ({
         return { count };
       }),
     },
-  },
-}));
+  };
+  return { prisma };
+});
 
 const BASE = 'http://localhost:3333/api/me/nearby-shared';
 const alice = { id: 'user-a', uuid: 'uuid-a', email: 'a@example.com', name: 'A', tags: [], isSuperAdmin: false };
@@ -132,6 +139,34 @@ describe('/api/me/nearby-shared', () => {
     expect((await get('?limit=0')).status).toBe(400);
     expect((await get('?limit=101')).status).toBe(400);
     expect((await get('?cursor=nonsense')).status).toBe(400);
+  });
+
+  it('leaves out one whose stored file is already being removed, and never a link to somewhere else that ends the same', async () => {
+    (getSessionUser as jest.Mock).mockResolvedValue(alice);
+    const uploader = process.env.UPLOADER_URL;
+    process.env.UPLOADER_URL = 'https://play.test/uploader';
+    const going = '00000000-0000-4000-8000-000000000001.pdf';
+    const at = (key: string, address: string) => ({ ...link(key, '2026-12-01T10:00:00.000Z'), link: address });
+    mockGoing.push(going);
+    try {
+      const answer = await post({
+        items: [
+          at('linked', `https://play.test/uploader/upload-file/${going}`),
+          // Read as "/", as a browser reads it
+          at('backslash', `https://play.test/uploader\\upload-file\\${going}`),
+          { ...at('stored', 'https://bawes.net/x'), kind: 'file', fileId: `refs/${going}` },
+          at('elsewhere', `https://archive.example/${going}`),
+        ],
+      });
+      expect(await answer.json()).toEqual({ saved: 1, skipped: 3 });
+      expect(rows.map((row) => row.itemKey)).toEqual(['elsewhere']);
+      // The stored one is kept while its file is not being removed
+      mockGoing.length = 0;
+      expect(await (await post({ items: [{ ...at('stored', 'https://bawes.net/x'), kind: 'file', fileId: `refs/${going}` }] })).json()).toEqual({ saved: 1, skipped: 0 });
+    } finally {
+      mockGoing.length = 0;
+      process.env.UPLOADER_URL = uploader;
+    }
   });
 
   it('leaves out items that do not check out, and counts them', async () => {
