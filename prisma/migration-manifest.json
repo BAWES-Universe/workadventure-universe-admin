@@ -175,7 +175,7 @@
   ],
   "shipping": {
     "lastMigration": "20261227110000_brick_wake_pace",
-    "count": 258,
+    "count": 262,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -428,9 +428,13 @@
       "20261217110000_discover_browse",
       "20261217111000_discover_facts_actions",
       "20261217112000_discover_facts_actions_validate",
+      "20261217113000_check_records_remind_index",
       "20261222170000_friend_request_reason",
       "20261223180000_app_wakes",
       "20261224120000_brick_item_held_no_usage",
+      "20261224160000_artifact_work_identity",
+      "20261224160050_daily_publication_work_index",
+      "20261224160100_artifact_version_work_index",
       "20261224170000_player_blocks",
       "20261226160000_held_friend_request_reason",
       "20261226160100_held_friend_request_ignored",
