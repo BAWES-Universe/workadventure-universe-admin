@@ -17,7 +17,7 @@ import { ROOM_BOTS_ONLY } from '@/lib/brick';
 import { canManageThisBot } from '@/lib/bot-permissions';
 import { checkBotAccess } from '@/lib/bot-access';
 import { checkKeyForBot } from '@/lib/ai-key-pay';
-import { deleteWithHiddenBotData, hiddenBotIds, loadBotPrivacy } from '@/lib/bot-privacy';
+import { deleteWithBotData, hiddenBotIds, loadBotPrivacy } from '@/lib/bot-privacy';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { GET as listConfigurations } from '@/app/api/bots/configuration/route';
 
@@ -127,7 +127,7 @@ run('a Brick in a real database', () => {
   });
 
   it('deletes a room’s bots with the room, as today, and no Brick', async () => {
-    await deleteWithHiddenBotData({ roomId: closedRoomId }, () => prisma.room.delete({ where: { id: closedRoomId } }));
+    await deleteWithBotData({ roomId: closedRoomId }, (tx) => tx.room.delete({ where: { id: closedRoomId } }));
     expect(await prisma.bot.findUnique({ where: { id: closedRoomBotId } })).toBeNull();
     expect(await prisma.bot.findUnique({ where: { id: roomBotId } })).not.toBeNull();
     expect(await prisma.bot.findUnique({ where: { id: brickId } })).not.toBeNull();
