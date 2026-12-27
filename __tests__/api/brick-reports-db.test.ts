@@ -712,10 +712,13 @@ run('Brick reports', () => {
     for (const takeOpenerFirst of [true, false]) {
       await setReportState(problemId, 'working', new Date(), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' });
       await markFixed(problemId, 'v1.44.3');
+      await prisma.brickReportProblem.update({ where: { id: problemId }, data: { liveAt: new Date() } });
       const opener = await send(note(saraBrick, 'order', { area: 'memory' }));
       await new Promise((resolve) => setTimeout(resolve, 5));
       const later = await send(note(omarBrick, 'order', { area: 'memory', personKey: `person:omar-${tag}` }));
       expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
+      // The fix that did not hold is no longer confirmed as running
+      expect((await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: problemId } })).liveAt).toBeNull();
       const [one, two] = takeOpenerFirst ? [opener, later] : [later, opener];
       await takeBackReportNote(one.json.id as string, one.json.takeBackKey as string);
       expect(await reportProblem(problemId)).toMatchObject({ state: 'new' });
@@ -979,6 +982,7 @@ run('Brick reports', () => {
     // Read after the fix: the note was delivered before it, so nothing comes back
     expect((await reportNoteStatus(sent.json.id as string, sent.json.takeBackKey as string)).state).toBe('live');
     expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
+    await prisma.brickReportProblem.update({ where: { id: problemId }, data: { liveAt: new Date() } });
     // An older Orbit finds a case without its code: its report never joins this one
     await expect(prisma.$executeRaw`
       INSERT INTO brick_report_notes (id, problem_id, kind, area, operation, failure, title, take_back_hash, take_back_sealed)
@@ -989,6 +993,7 @@ run('Brick reports', () => {
     lostReceipt = false;
     await prisma.brickReportNote.update({ where: { id: late.json.id as string }, data: { deliveredAt: new Date(Date.now() + 5) } });
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
+    expect((await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: problemId } })).liveAt).toBeNull();
     // A second one confirmed the same way holds the case open too
     lostReceipt = true;
     const also = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'stale_job' }));
@@ -1007,7 +1012,7 @@ run('Brick reports', () => {
     expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
   });
 
-  it('finds a case stored under an operation nobody listed when asked for "other", and walks past a page of fixes for releases not running yet', async () => {
+  it('finds a case stored under an operation nobody listed when asked for "other", and marks a fix live however many fixes wait for releases not running yet', async () => {
     const [brick] = await freshPair();
     const call = async (body: object) => (await work(request('/api/bricks/reports/work', { method: 'POST', token: SERVICE_TOKEN, body }))).json();
     const odd = await send(note(brick, 'test', { personKey: 'person:sara-' + tag, area: 'other', operation: 'run_command', code: 'other_failed' }));
@@ -1077,10 +1082,12 @@ run('Brick reports', () => {
       expect((await post({ title: draft.title })).status).toBe(400);
       expect(await (await post({ title: draft.title, body: draft.body + 'x' })).json()).toEqual({ error: 'changed' });
       expect(api).not.toHaveBeenCalled();
+      // The search for the report's mark finds nothing until an issue exists
+      const none = { total_count: 0, incomplete_results: false, items: [] };
       // Two presses at once open one issue
       api.mockImplementation((async (_token: string, path: string, init?: { method?: string }) => {
         await new Promise((resolve) => setTimeout(resolve, 100));
-        return ok(init?.method === 'POST' ? { html_url: issue } : []);
+        return ok(init?.method === 'POST' ? { html_url: issue } : path.startsWith('/search/') ? none : []);
       }) as never);
       const both = await Promise.all([post(), post()]);
       expect(both.map((one) => one.status).sort()).toEqual([200, 409]);
@@ -1091,7 +1098,7 @@ run('Brick reports', () => {
       api.mockImplementation((async (_token: string, path: string, init?: { method?: string }) => {
         if (init?.method === 'POST') await setReportState(problemId, 'not_a_problem');
         if (path.endsWith('/99999999')) return { ok: false, status: 404, location: null, data: {} };
-        return ok(init?.method === 'POST' ? { html_url: issue } : []);
+        return ok(init?.method === 'POST' ? { html_url: issue } : path.startsWith('/search/') ? none : []);
       }) as never);
       const late = await post({ title: draft.title, body: draft.body });
       expect(late.status).toBe(409);

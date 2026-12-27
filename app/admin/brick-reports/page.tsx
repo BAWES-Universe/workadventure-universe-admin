@@ -5,16 +5,11 @@ import Link from 'next/link';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { LoadError, LoadingRows } from '../components/ds';
 import type { Inbox, ReportTab } from '@/lib/brick-reports';
-import { CaseSummary, states, useArabic } from './CaseSummary';
+import { CaseSummary, useArabic } from './CaseSummary';
+import { screenWords, states } from './brick-reports-words';
 import styles from './brick-reports.module.css';
 
 const TABS: ReportTab[] = ['new', 'working', 'fixed'];
-
-const EMPTY_WORDS: Record<ReportTab, string> = {
-  new: 'No new reports. When a Brick hits a wall, it lands here.',
-  working: 'Nothing is being worked on.',
-  fixed: 'Nothing is marked fixed yet.',
-};
 
 /**
  * Brick reports (mock "Brick reports inbox", screen 1): what Bricks hit, counted across every Brick and ranked by priority. Super admins
@@ -54,12 +49,13 @@ export default function BrickReportsPage() {
 
   const counts = loaded?.counts;
   const ar = useArabic();
+  const t = screenWords(ar);
   return (
     <div dir={ar ? 'rtl' : 'ltr'} lang={ar ? 'ar-SA' : 'en-US'} className="grid min-w-0 gap-1"  data-testid="brick-reports-page">
-      <div className={styles.eyebrow}>{ar ? 'الإدارة' : 'Admin'}</div>
-      <h1 className="orbit-display text-2xl font-bold leading-tight">{ar ? 'بلاغات Bricks' : 'Brick reports'}</h1>
-      <p className={styles.sub}>{ar ? 'البلاغات التي أوقفت العمل أولًا، ثم الأحدث.' : 'Reports that stopped work come first, then the most recent.'}</p>
-      <div className={styles.tabs} role="group" aria-label={ar ? 'عرض' : 'Show'}>
+      <div className={styles.eyebrow}>{t.admin}</div>
+      <h1 className="orbit-display text-2xl font-bold leading-tight">{t.brickReports}</h1>
+      <p className={styles.sub}>{t.reportsThatStoppedWork}</p>
+      <div className={styles.tabs} role="group" aria-label={t.show}>
         {TABS.map((state) => (
           <button key={state} type="button" className={styles.tab} aria-pressed={tab === state} onClick={() => setTab(state)} data-testid={`brick-reports-tab-${state}`}>
             {states(ar)[state]}
@@ -68,12 +64,12 @@ export default function BrickReportsPage() {
         ))}
       </div>
       {failed ? (
-        <LoadError label={ar ? 'بلاغات Bricks' : 'Brick reports'} retry={() => void load()} />
+        <LoadError label={t.brickReports} retry={() => void load()} />
       ) : !inbox ? (
-        <LoadingRows label={ar ? 'بلاغات Bricks' : 'Brick reports'} rows={4} />
+        <LoadingRows label={t.brickReports} rows={4} />
       ) : inbox.problems.length === 0 ? (
         <p className={styles.empty} data-testid="brick-reports-empty">
-          {ar ? 'لا توجد بلاغات هنا.' : EMPTY_WORDS[tab]}
+          {t.empty[tab]}
         </p>
       ) : (
         <div className={styles.list}>

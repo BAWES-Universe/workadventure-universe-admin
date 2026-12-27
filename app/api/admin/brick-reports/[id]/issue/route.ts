@@ -33,6 +33,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   try {
     return await prisma.$transaction(
       async (tx) => {
+        // Counted from here, as the transaction's own time is: what is read before GitHub is asked uses up part of it
+        const until = Date.now() + GITHUB_MS;
         // One open at a time per report, across tabs, operators and Orbit processes. Held by the database until this returns.
         const [{ locked }] = await tx.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtextextended(${'brick-report-issue:' + id}, 0)) AS locked`;
         if (!locked) return no('busy');
@@ -43,7 +45,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         if (draft.title !== reviewed.data.title || draft.body !== reviewed.data.body) return no('changed');
         // The case's own start: the page's "first seen" is the oldest report still kept, which may be later than an issue already opened
         const { firstSeenAt } = await tx.brickReportProblem.findUniqueOrThrow({ where: { id }, select: { firstSeenAt: true } });
-        const made = await createReportIssue(user.id, draft, problem.issue, { since: firstSeenAt.toISOString(), until: Date.now() + GITHUB_MS });
+        const made = await createReportIssue(user.id, draft, problem.issue, { since: firstSeenAt.toISOString(), until });
         if (made === 'no_github') return no(made);
         if (made === 'unavailable') return no(made, 503);
         // Moved meanwhile (closed as not a problem, or its notes taken back): say where the issue is, so it can be closed

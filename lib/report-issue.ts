@@ -3,12 +3,14 @@ import { gitHubRequest } from './github/api';
 import { existingGitHub } from './github/connection';
 import { REPORT_REPO } from './report-codes';
 
-type Listed = { html_url: string; title: string; state: string; body?: string | null; pull_request?: unknown };
+type Listed = { html_url: string; title: string; state: string; body?: string | null; pull_request?: unknown; created_at?: string };
+type Found = { total_count: number; incomplete_results: boolean; items: Listed[] };
 
 const ISSUES = '/repos/' + REPORT_REPO + '/issues';
 const PREFIX = 'https://github.com/' + REPORT_REPO + '/issues/';
-/** Pages of open issues (100 each, pull requests among them) looked through for this report's issue. Only those touched since the report's case began. */
+/** Pages of the newest issues (100 each, pull requests among them) read for one the search index may not hold yet. */
 const PAGES = 10;
+const DAY = 24 * 60 * 60 * 1000;
 
 /** The report's own issue: open, not a pull request, carrying its mark on a line of its own. A title can be shared or edited; the mark can't. */
 const carries = (issue: Listed, mark: string) => !issue.pull_request && issue.state === 'open' && !!issue.body?.split(/\r?\n/).includes(mark);
@@ -41,12 +43,15 @@ export type CreatedIssue = { issue: string } | 'no_github' | 'unavailable';
 const refused = (answer: { ok: boolean; status: number; rateLimited?: boolean }) =>
   !answer.ok && answer.status >= 400 && answer.status < 500 && answer.status !== 408 && !answer.rateLimited ? 'no_github' : 'unavailable';
 
-/** When to look from and when to give up: `since` is the case's first report, `until` the latest moment a request may still start. */
+/** When the case began and when to give up: `since` is the case's first report, `until` the latest moment a request may still start. */
 export type Search = { since?: string; until?: number };
 
 /**
  * Opens the approved draft with the operator's own GitHub connection, never a bot's. This report's open issue (the one it linked before,
- * or any carrying its mark) is linked instead of opening a second one, and nothing is created when the open issues can't all be read.
+ * or any carrying its mark) is linked instead of opening a second one, and nothing is created when that can't be checked.
+ *
+ * Looked for in two ways, neither of which loses an issue when others close meanwhile: GitHub's search for the mark, wherever the issue
+ * sits, then the newest issues in any state, for one so recent that the search does not hold it yet.
  */
 export async function createReportIssue(
   owner: string,
@@ -54,32 +59,46 @@ export async function createReportIssue(
   linked?: string | null,
   { since, until = Infinity }: Search = {},
 ): Promise<CreatedIssue> {
-  // A day earlier, for a clock that differs from GitHub's
-  const from = since ? '&since=' + encodeURIComponent(new Date(new Date(since).getTime() - 24 * 60 * 60 * 1000).toISOString()) : '';
   const late = () => Date.now() > until;
+  const found = (issue: Listed): CreatedIssue => (numberOf(issue.html_url) ? { issue: issue.html_url } : 'unavailable');
   try {
+    if (late()) return 'unavailable';
     const token = await operatorToken(owner);
     if (token?.status !== 'ok') return token?.status === 'unavailable' ? 'unavailable' : 'no_github';
     const before = linked ? numberOf(linked) : null;
     if (before) {
+      if (late()) return 'unavailable';
       const one = await gitHubRequest<Listed>(token.token, ISSUES + '/' + before);
       if (one.ok && carries(one.data, mark)) return { issue: PREFIX + before };
       if (!one.ok && one.status !== 404 && one.status !== 410) return refused(one);
     }
+
+    if (late()) return 'unavailable';
+    const query = `repo:${REPORT_REPO} is:issue is:open in:body "${mark}"`;
+    const searched = await gitHubRequest<Found>(token.token, '/search/issues?per_page=100&q=' + encodeURIComponent(query));
+    if (!searched.ok) return refused(searched);
+    if (!Array.isArray(searched.data?.items)) return 'unavailable';
+    const match = searched.data.items.find((one) => carries(one, mark));
+    if (match) return found(match);
+    // A search GitHub cut short, or one with more than a page of matches, has not ruled it out
+    if (searched.data.incomplete_results || searched.data.total_count > searched.data.items.length) return 'unavailable';
+
+    // Back a day at most, and never before the case began (with a day for a clock that differs from GitHub's)
+    const oldest = Math.max(Date.now() - DAY, since ? Date.parse(since) - DAY : 0);
     let all = false;
     for (let page = 1; page <= PAGES && !all; page++) {
       if (late()) return 'unavailable';
-      const listed = await gitHubRequest<Listed[]>(token.token, ISSUES + '?state=open&sort=created&direction=desc&per_page=100&page=' + page + from);
+      const listed = await gitHubRequest<Listed[]>(token.token, ISSUES + '?state=all&sort=created&direction=desc&per_page=100&page=' + page);
       if (!listed.ok || !Array.isArray(listed.data)) return refused(listed);
       const same = listed.data.find((one) => carries(one, mark));
-      if (same) return numberOf(same.html_url) ? { issue: same.html_url } : 'unavailable';
-      all = listed.data.length < 100;
+      if (same) return found(same);
+      all = listed.data.length < 100 || Date.parse(listed.data[listed.data.length - 1].created_at ?? '') < oldest;
     }
-    // Not all of them seen: it may be there, so nothing is opened
+    // Not all of the recent ones seen: it may be there, so nothing is opened
     if (!all || late()) return 'unavailable';
     const made = await gitHubRequest<Listed>(token.token, ISSUES, { method: 'POST', body: { title, body } });
     if (!made.ok) return refused(made);
-    return numberOf(made.data.html_url) ? { issue: made.data.html_url } : 'unavailable';
+    return found(made.data);
   } catch {
     return 'unavailable';
   }

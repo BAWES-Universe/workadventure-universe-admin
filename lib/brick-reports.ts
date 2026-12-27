@@ -479,7 +479,7 @@ async function acceptNote(row: NoteRow, now: Date): Promise<number> {
     if (!accepted.count) return 0;
     await tx.brickReportProblem.update({
       where: { id: problemId },
-      data: { lastSeenAt: row.createdAt, ...(reopens ? { state: 'new', cameBack: true, reopenedByNote: true, stateAt: now } : {}) },
+      data: { lastSeenAt: row.createdAt, ...(reopens ? { state: 'new', cameBack: true, reopenedByNote: true, stateAt: now, liveAt: null } : {}) },
     });
     return 1;
   });

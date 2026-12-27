@@ -39,10 +39,6 @@ export async function acknowledgeDiagnostic(key: string) {
   });
 }
 
-/** How many waiting fixes are read in one page, and how many pages one poll walks: bounded work, but never stuck on the first page. */
-const FIX_PAGE = 500;
-const FIX_PAGES = 20;
-
 /**
  * The bot service says which release it is running; the notices that go are those of fixes that release has. The claim is for THAT release
  * only: a later poll from an older release, or from one that says nothing, gets nothing, and a fix its release no longer has stops being marked
@@ -52,30 +48,12 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
   // A live release is named with its v (v1.44.5): anything else is not one, and gets no notice
   if (!release || !release.startsWith('v') || !VERSION.test(release)) return null;
   // The release that runs is the fix's, or a later one: a production that jumps from v1.44.3 to v1.44.5 still has the fix entered as v1.44.4.
-  // Every page is walked in order of id, so a page of fixes for releases that are not running yet never hides one that is.
-  const held: string[] = [];
-  const heldRelease: string[] = [];
-  let after: string | undefined;
-  for (let page = 0; page < FIX_PAGES; page++) {
-    const waiting = await prisma.brickReportProblem.findMany({
-      where: { state: 'fixed', release: { not: null }, ...(after ? { id: { gt: after } } : {}) },
-      select: { id: true, release: true, liveAt: true },
-      orderBy: { id: 'asc' },
-      take: FIX_PAGE,
-    });
-    for (const fix of waiting) {
-      const has = !!fix.release && VERSION.test(fix.release) && versionAtLeast(release, fix.release);
-      if (has) {
-        held.push(fix.id);
-        heldRelease.push(fix.release as string);
-      }
-      if (has && !fix.liveAt) await prisma.brickReportProblem.updateMany({ where: { id: fix.id, state: 'fixed', release: fix.release, liveAt: null }, data: { liveAt: now } });
-      // Marked live by a release that is not the one running now (it was rolled back): not live any more, and no notice goes for it
-      if (!has && fix.liveAt) await prisma.brickReportProblem.updateMany({ where: { id: fix.id, state: 'fixed', release: fix.release, liveAt: { not: null } }, data: { liveAt: null } });
-    }
-    if (waiting.length < FIX_PAGE) break;
-    after = waiting[waiting.length - 1].id;
-  }
+  // Decided once for each release a fix names, not fix by fix, so every waiting fix is covered on every poll however many there are.
+  const named = await prisma.brickReportProblem.groupBy({ by: ['release'], where: { state: 'fixed', release: { not: null } } });
+  const held = named.map((one) => one.release as string).filter((fix) => VERSION.test(fix) && versionAtLeast(release, fix));
+  await prisma.brickReportProblem.updateMany({ where: { state: 'fixed', release: { in: held }, liveAt: null }, data: { liveAt: now } });
+  // Marked live by a release that is not the one running now (it was rolled back): not live any more, and no notice goes for it
+  await prisma.brickReportProblem.updateMany({ where: { state: 'fixed', release: { not: null, notIn: held }, liveAt: { not: null } }, data: { liveAt: null } });
   if (held.length === 0) return null;
   // Recheck withdrawal, deletion, ownership and live status as part of the claim itself, for the fixes THIS release has.
   // The owner can have several Bricks, but only one transaction per problem and release.
@@ -89,7 +67,7 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
       JOIN brick_report_problems p ON p.id = n.problem_id
       JOIN bots b ON b.id = n.bot_id
       JOIN users u ON b.owner_id = u.id
-      WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND p.release IS NOT NULL AND (p.id, p.release) IN (SELECT * FROM unnest(${held}::text[], ${heldRelease}::text[]))
+      WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND p.release = ANY(${held}::text[])
         AND n.delivered_at IS NOT NULL AND n.taken_back_at IS NULL
         AND b.deleted_at IS NULL AND b.gone_at IS NULL AND u.matrix_chat_id IS NOT NULL
         AND n.owner_hash = encode(sha256(convert_to(u.id,'UTF8')), 'hex')
