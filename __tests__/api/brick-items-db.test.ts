@@ -232,6 +232,40 @@ run('goals and tasks, in a real database', () => {
     expect((await runsOf(watch.id)).map((one) => one.state)).toEqual(['claimed']);
   });
 
+  it('a check with hours whose last try ran out at night is given up, and says so only in its hours', async () => {
+    const dana = await person('dana-hours');
+    const item = await set(dana, { kind: 'schedule', words: 'Morning news', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    const mine = <T extends { itemId: string }>(all: T[]) => all.filter((one) => one.itemId === item.id);
+    for (const attempt of [1, 2, 3]) expect(mine(await claimDueRuns(at(3 * HOUR + (attempt - 1) * 20 * MIN)))).toMatchObject([{ attempt }]);
+    // 3 AM: no fourth try, and nothing said
+    const night = await claimWork(at(18 * HOUR));
+    expect(mine(night.runs)).toEqual([]);
+    expect(mine(night.failed)).toEqual([]);
+    expect((await runsOf(item.id))[0]).toMatchObject({ state: 'failed', attempts: 3 });
+    expect(mine((await claimWork(at(23 * HOUR + MIN))).failed)).toHaveLength(1);
+    // Never confirmed: not sent again at 1 AM, and sent again from 8
+    expect(mine((await claimWork(at(40 * HOUR))).failed)).toEqual([]);
+    expect(mine((await claimWork(at(47 * HOUR + MIN))).failed)).toHaveLength(1);
+  });
+
+  it('a run put down outside its hours opens again when it says it had sent its message', async () => {
+    const rami = await person('rami-hours');
+    const watch = await set(rami, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    const [run] = (await claimDueRuns(at(3 * HOUR))).filter((one) => one.itemId === watch.id);
+    await claimDueRuns(at(18 * HOUR));
+    expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped' });
+    expect(await markDelivered(run.runId, `$late-${tag}`, at(18 * HOUR + MIN))).toMatchObject({ ok: true, first: true });
+    expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'claimed' });
+  });
+
+  it('a time put off for usage is not the person’s own snooze: it still waits for the check’s hours', async () => {
+    const sami = await person('sami-hours');
+    const watch = await set(sami, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    await prisma.brickItem.update({ where: { id: watch.id }, data: { nextDueAt: at(14 * HOUR + 5 * MIN), regularDueAt: at(23 * HOUR) } });
+    expect((await claimDueRuns(at(14 * HOUR + 6 * MIN))).filter((one) => one.itemId === watch.id)).toEqual([]);
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).nextDueAt).toEqual(at(23 * HOUR));
+  });
+
   it('after an outage a reminder comes once and says it is late, a watch does one fresh check, and nothing is replayed', async () => {
     const dana = await person('dana');
     const briefing = await set(dana, { kind: 'schedule', words: 'Tell me what is on', cadence: { type: 'daily', time: '07:30', days: [0, 1, 2, 3, 4] } });

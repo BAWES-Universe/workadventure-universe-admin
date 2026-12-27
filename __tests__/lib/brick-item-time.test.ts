@@ -66,6 +66,14 @@ describe('due times', () => {
   });
 });
 
+describe('hours a clock change skips', () => {
+  it('names no time outside them: the next ones are the first', () => {
+    // Europe/London 28 Mar 2027: 01:00 jumps to 02:00, so 01:10 to 01:50 never happens that night
+    const cadence = readCadence({ type: 'every', minutes: 20, from: '01:10', to: '01:50' })!;
+    expect(iso(firstDue(cadence, 'Europe/London', new Date('2027-03-28T00:00:00Z')))).toBe('2027-03-29T00:10:00.000Z');
+  });
+});
+
 describe('isTimeZone', () => {
   it('knows real zones only', () => {
     expect(isTimeZone('Asia/Kuwait')).toBe(true);

@@ -964,6 +964,17 @@ run('bringing a Brick along, in a real database', () => {
       await prisma.artifact.deleteMany({ where: { id: { in: [open, linked, draft] } } });
     });
 
+    it('takes no piece another person owns, and none another Brick made', async () => {
+      const kept = async (ownerId: string, makerBotId: string) =>
+        (await prisma.artifact.create({ data: { ownerId, makerBotId, makerName: 'Brick', title: 'Not for this card', kind: 'page', openScope: 'public', publishedVersion: 1, publishedTitle: 'Not for this card', publishedAt: NOW } })).id;
+      const others = [await kept(omar.id, brickId), await kept(sara.id, secondBrickId)];
+      as(sara);
+      for (const id of others) expect((await save({ tryFirst: 'Make a loop', work: [id] })).status).toBe(422);
+      const edit = JSON.stringify(await (await getCard(call('GET', `/api/bricks/${brickId}/card?edit=1`), ids(brickId))).json());
+      for (const id of others) expect(edit).not.toContain(id);
+      await prisma.artifact.deleteMany({ where: { id: { in: others } } });
+    });
+
     it('shows nothing to a person banned where it visits, or for a Brick whose owner is banned there', async () => {
       as(sara);
       expect((await save({ tryFirst: 'Make a loop', work: [] })).status).toBe(200);

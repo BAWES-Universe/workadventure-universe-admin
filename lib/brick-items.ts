@@ -808,6 +808,13 @@ const NO_SENDER = 'Waiting for a bot server that can send it';
 const NO_ROOM = 'There was no room in the usage for goals and tasks';
 const NO_HOURS = 'It was outside the hours of the check';
 
+/** Outside a check's hours: the `failureNoticeAt` that has the retry rule (`retry` ms after it) hand the notice out when they next begin. */
+function noticeWaits(cadence: Cadence | null, timeZone: string, now: Date, retry: number): Date | null {
+  if (!cadence || !hasHours(cadence) || withinHours(cadence, timeZone, now)) return null;
+  const next = firstDue(cadence, timeZone, now);
+  return next ? new Date(next.getTime() - retry) : null;
+}
+
 /** No room, and until when. `noUsage`: the person's number of replies is none, so there is no time it carries on. */
 export type GoalsRoom = { ok: true } | { ok: false; resumesAt: Date; noUsage?: true };
 
@@ -1174,7 +1181,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // Handing it out again would do the work again: a check that keeps to hours is not started outside them (the next one in hours
         // covers the gap). One the owner asked for, an item reminder, and one whose message already went out (it only needs closing) go on.
         const hours = readCadence(item.cadence);
-        if (hours && hasHours(hours) && !run.manual && !run.itemReminder && !run.deliveredEventId && !withinHours(hours, item.timeZone, now)) {
+        if (hours && hasHours(hours) && run.attempts < MAX_TRIES && !run.manual && !run.itemReminder && !run.deliveredEventId && !withinHours(hours, item.timeZone, now)) {
           await keepCarried(tx, run, run.item);
           // Why it was put down is kept: the next check takes it back as this same run, so a message it may have sent is never said twice
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: NO_HOURS, finishedAt: now } });
@@ -1189,8 +1196,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           // confirmed), told once per row of failures like any other
           const tellAt = item.kind === 'reminder' || item.kind === 'schedule' ? 1 : limits.failuresBeforeTelling;
           const tell = item.failuresInRow + 1 >= tellAt && !item.failureTold;
-          await tx.brickItem.update({ where: { id: run.itemId }, data: { failuresInRow: { increment: 1 }, lastRunAt: now, ...(tell ? { tellRunId: id, failureNoticeAt: now } : {}), ...(!run.manual && endsOnFailure(item) ? endedOneOff(now) : {}) } });
-          if (!tell) return null;
+          // A check that keeps to hours is not spoken about outside them: its notice is picked up when they next begin
+          const later = run.manual ? null : noticeWaits(hours, item.timeZone, now, noticeRetry);
+          await tx.brickItem.update({ where: { id: run.itemId }, data: { failuresInRow: { increment: 1 }, lastRunAt: now, ...(tell ? { tellRunId: id, failureNoticeAt: later ?? now } : {}), ...(!run.manual && endsOnFailure(item) ? endedOneOff(now) : {}) } });
+          if (!tell || later) return null;
           const owner = await tx.user.findUnique({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
           return owner ? ({ notice: { runId: id, itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, error: 'It did not finish in time' } } satisfies { notice: FailedNotice }) : null;
         }
@@ -1399,7 +1408,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // and that run looks over the whole gap. A snooze is the person's own time, so it runs when they said, if taken up then. Looked at
         // before the usage, so nobody is told at night that a check is waiting.
         const windowed = cadence && hasHours(cadence) ? cadence : null;
-        if (windowed && !withinHours(windowed, item.timeZone, now) && !(behind <= HOURS_SLACK && item.heldSince === null && (item.regularDueAt !== null || withinHours(windowed, item.timeZone, dueAt)))) {
+        if (windowed && !withinHours(windowed, item.timeZone, now) && !(behind <= HOURS_SLACK && item.heldSince === null && (item.snoozedUntil !== null || withinHours(windowed, item.timeZone, dueAt)))) {
           const next = item.regularDueAt && item.regularDueAt.getTime() > now.getTime() ? item.regularDueAt : nextDue(windowed, item.timeZone, item.regularDueAt ?? dueAt, now);
           // A wait already under way goes on while its reason still holds: cleared here, the owner would be told of it a second time
           let waits = false;
@@ -1578,6 +1587,12 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         const item = await lockedItem(tx, { id });
         // A deleted item is told of no more (a done one still is: it finished with a failure the person has not been told of)
         if (!item || item.state === 'deleted' || item.botId !== botId || item.ownerId !== ownerId || item.tellRunId !== runId || item.failureTold || !item.failureNoticeAt || item.failureNoticeAt.getTime() > now.getTime() - noticeRetry) return null;
+        // Put off to the check's next hours, so it neither goes out now nor holds a place ahead of the others
+        const later = noticeWaits(readCadence(item.cadence), item.timeZone, now, noticeRetry);
+        if (later) {
+          await tx.brickItem.update({ where: { id }, data: { failureNoticeAt: later } });
+          return null;
+        }
         const [run, owner] = await Promise.all([tx.brickItemRun.findUnique({ where: { id: runId }, select: { error: true } }), tx.user.findUnique({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } })]);
         if (!owner) return null;
         await tx.brickItem.update({ where: { id }, data: { failureNoticeAt: now } });
@@ -1866,7 +1881,7 @@ function canKeep(item: Pick<ItemRow, 'kind' | 'state' | 'recordsClearedAt'>, run
  */
 async function reopenSent(tx: Prisma.TransactionClient, runId: string, item: Pick<ItemRow, 'id' | 'state' | 'revision' | 'regularDueAt'>, leaseUntil: Date): Promise<void> {
   const run = await tx.brickItemRun.findUniqueOrThrow({ where: { id: runId }, select: { state: true, error: true, revision: true, manual: true } });
-  if (run.state !== 'dropped' || (run.error !== NO_USAGE && run.error !== NO_ROOM)) return;
+  if (run.state !== 'dropped' || (run.error !== NO_USAGE && run.error !== NO_ROOM && run.error !== NO_HOURS)) return;
   await tx.brickItemRun.update({ where: { id: runId }, data: { state: 'claimed', error: null, finishedAt: null, leaseUntil } });
   if (!run.manual && item.state === 'on' && item.revision === run.revision && item.regularDueAt) {
     await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: item.regularDueAt, regularDueAt: null, ...NOT_HELD } });

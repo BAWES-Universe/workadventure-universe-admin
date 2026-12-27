@@ -176,7 +176,8 @@ function nextInHours(cadence: Windowed, timeZone: string, after: number): number
     let step = Math.max(0, Math.floor((after - point(0)) / (cadence.minutes * MINUTE)) - Math.ceil(120 / cadence.minutes));
     for (; step * cadence.minutes <= length; step++) {
       const at = point(step * cadence.minutes);
-      if (at > after) return at;
+      // A time the clock skips is moved past the gap, which can be past the end of the hours: that one is not in them
+      if (at > after && withinHours(cadence, timeZone, new Date(at))) return at;
     }
   }
   return null;
