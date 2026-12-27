@@ -2,6 +2,11 @@ import { z } from 'zod';
 
 // Internal bot service protocol. The only producer of origin, route, file contents
 // and claim credentials is the platform. No chat endpoint accepts these bodies.
+//
+// Trust: Orbit does not see the chat. As for approval cards and usage, it takes the
+// bot service's word that the named person asked, so the service token is the
+// boundary. What it can start with it is limited here on every command: work
+// between that person's own private Bricks, inside their AI allowance.
 const value = z.string().trim().min(1);
 const id = z.string().uuid();
 const roomId = z.string().regex(/^![^\s:]+:.+$/);
@@ -34,7 +39,8 @@ export type WorkCommand = z.infer<typeof workCommand>;
 export type WorkRoute = z.infer<typeof route>;
 export type WorkFile = z.infer<typeof file>;
 export type WorkRun = {
-  id: string; claim: string; attempt: number; fromId: string; toId: string; userId: string;
+  /** `attempt` numbers every run for accounting; `tries` is this one's place among the tries allowed. */
+  id: string; claim: string; attempt: number; tries: number; fromId: string; toId: string; userId: string;
   matrixUserId: string; roomId: string; ask: string; files: WorkFile[]; effects: string[];
 };
 export type WorkNotice = {

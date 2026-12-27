@@ -2,13 +2,14 @@ import { db, fakePrisma } from '../helpers/bot-actions-db';
 import { createRequest, readRequest, decide, claim, finishAttempt, sweepWorkActions, type CreateRequestInput } from '@/lib/bot-actions';
 import { workCardCommand } from '@/lib/brick-work-cards';
 import { privatePeers } from '@/lib/brick-work-access';
+import { getBrickLimits } from '@/lib/bot-limits';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../helpers/bot-actions-db').fakePrisma }));
 jest.mock('@/lib/brick-work-access', () => ({
   privatePeers: jest.fn(() => true), privateStarter: async () => true,
   workOwner: async () => ({ id: 'owner', uuid: 'test-user', matrixUserId: '@user:test' }),
 }));
-jest.mock('@/lib/bot-limits', () => ({ getBrickLimits: async () => ({ scheduledCardWait: 10 }) }));
+jest.mock('@/lib/bot-limits', () => ({ getBrickLimits: jest.fn(async () => ({ scheduledCardWait: 10 })) }));
 jest.mock('@/lib/reply-limits', () => ({}));
 jest.mock('@/lib/brick-items', () => ({}));
 jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn() }));
@@ -30,7 +31,7 @@ const stop = () => workCardCommand({ op: 'stop', fromId: start, userId, roomId, 
 const take = (action: string) => claim(start, action, {}, now);
 function fresh() {
   return { id, fromId: start, toId: proof.toId, userId, roomId, ownerId: 'owner', status: 'claimed',
-    claim: proof.claim, leaseUntil: later, toRoute: { provider: 'test' }, matrixUserId: '@user:test',
+    claim: proof.claim, leaseUntil: later, attempts: 1, toRoute: { provider: 'test' }, matrixUserId: '@user:test',
     pairKey: 'pair', effects: [] as string[], reason: null };
 }
 let card = fresh();
@@ -65,12 +66,46 @@ describe('work approvals', () => {
     await expect(propose()).rejects.toMatchObject({ status: 404 });
   });
 
+  it('gives the saved card again when the answer to saving it was lost, and no second one for other content', async () => {
+    const { action } = await propose();
+    const again = await propose({ proposalKey: 'sent-again' });
+    expect(again).toMatchObject({ created: false, action: { id: action.id, work: action.work } });
+    await expect(propose({ arguments: { title: 'Another note' } })).rejects.toMatchObject({ status: 409 });
+    await expect(propose({ toolName: 'delete_note' })).rejects.toMatchObject({ status: 409 });
+    await expect(createRequest('other', args, now)).rejects.toMatchObject({ status: 404 });
+    expect(db.requests).toHaveLength(1);
+    expect(card.status).toBe('waiting');
+  });
+
+  it('goes on after a step that was confirmed afterwards', async () => {
+    const { action } = await propose();
+    await approve(action.id);
+    db.requests[0].status = 'done';
+    await sweepWorkActions(fakePrisma, now);
+    expect(card).toMatchObject({ status: 'queued', effects: ['done'] });
+  });
+
+  it('saves no card for a run whose time ran out while the request was being checked', async () => {
+    jest.useFakeTimers().setSystemTime(now);
+    card.leaseUntil = new Date(now.getTime() + 1000);
+    jest.mocked(getBrickLimits).mockImplementationOnce(async () => {
+      jest.setSystemTime(now.getTime() + 2000);
+      return { scheduledCardWait: 10 } as Awaited<ReturnType<typeof getBrickLimits>>;
+    });
+    try {
+      await expect(createRequest(start, args)).rejects.toMatchObject({ status: 404 });
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(db.requests).toHaveLength(0);
+    expect(card).toMatchObject({ status: 'ended', reason: 'dead_run' });
+  });
+
   it('parks the run, never grants more, allows one dispatcher and resumes once after the saved action', async () => {
     const { action } = await propose();
     expect(action.work).toEqual({ roomId, toId: proof.toId, matrixUserId: card.matrixUserId });
     expect(card.status).toBe('waiting');
     expect(JSON.stringify(db.requests)).not.toContain(proof.claim);
-    await expect(propose({ proposalKey: 'duplicate' })).rejects.toMatchObject({ status: 404 });
     await expect(decide(start, action.id, { actorKey: userId, revision: 1, decision: 'approveAndRemember' }, now)).rejects.toMatchObject({ status: 400 });
     expect(db.grants).toHaveLength(0);
     await approve(action.id);

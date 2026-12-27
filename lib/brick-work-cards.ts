@@ -42,6 +42,8 @@ async function participants(tx: Tx, row: Card) {
 
 // All exits run under the card lock. Revoke the run and any pending OK in the
 // same transaction. Nothing supplied by a user, an App or a model is logged.
+// A shared-AI place (heldUntil) is not a permission. Ending a job here leaves it held: a model call admitted earlier
+// may still be running. Only the worker handing the run back, its reported usage or its lease ending frees it.
 async function close(tx: Tx, row: Card, reason: string, now: Date, status: 'ended' | 'stopped' = 'ended') {
   if (!row.pairKey) return;
   const effects = [...new Set([...row.effects, ...await cancelWorkActions(tx, row.id)])];
@@ -153,15 +155,16 @@ async function takeRun(tx: Tx): Promise<WorkRun | null> {
   }
   // A crash after a claim but before admission is safe to retry. Once a
   // model may have started, an expired worker is a dead run, never replay it.
-  if (row.attempts >= MAX_TRIES || row.toRoute !== null) {
+  if (row.attempts - row.resumedAfter >= MAX_TRIES || row.toRoute !== null) {
     await close(tx, row, 'dead_run', now);
     return null;
   }
   const { id, fromId, toId, matrixUserId, roomId, ask, effects } = row;
   const grant = await lease(tx, now);
   const attempt = row.attempts + 1;
+  const tries = attempt - row.resumedAfter;
   await tx.brickWorkCard.update({ where: { id }, data: { ...grant, status: 'claimed', attempts: attempt } });
-  return { id, claim: grant.claim, attempt, fromId, toId, userId: owner.uuid, matrixUserId, roomId,
+  return { id, claim: grant.claim, attempt, tries, fromId, toId, userId: owner.uuid, matrixUserId, roomId,
     ask, files: row.files as WorkFile[], effects };
 }
 
@@ -178,7 +181,7 @@ async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
     await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
   }
   const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route };
-  await tx.brickWorkCard.update({ where: { id: row.id }, data: { toRoute: route, admitted } });
+  await tx.brickWorkCard.update({ where: { id: row.id }, data: { toRoute: route, admitted, heldUntil: row.leaseUntil } });
   return null;
 }
 
@@ -191,14 +194,18 @@ async function step(tx: Tx, input: Step) {
     await close(tx, row, !owner ? 'access' : 'dead_run', now);
     return denied;
   }
+  // The worker says its calls are over
+  const handBack = () => tx.brickWorkCard.update({ where: { id: row.id }, data: { heldUntil: null } });
   if (input.op === 'end') {
+    await handBack();
     await close(tx, row, input.reason, now);
     return accepted;
   }
   if (input.op === 'retry') {
     // Only an explicit transient failure, never an expired worker, can
     // relinquish an admitted route. Retain prior attempts for late usage.
-    if (row.attempts >= MAX_TRIES) await close(tx, row, 'provider_down', now);
+    await handBack();
+    if (row.attempts - row.resumedAfter >= MAX_TRIES) await close(tx, row, 'provider_down', now);
     else await tx.brickWorkCard.update({ where: { id: row.id }, data: { ...release, status: 'queued', toRoute: Prisma.DbNull } });
     return accepted;
   }
@@ -222,7 +229,7 @@ async function step(tx: Tx, input: Step) {
     }
   } else if (row.toRoute && isDeepStrictEqual(input.route, row.toRoute) && input.answer.trim()) {
     await tx.brickWorkCard.update({ where: { id: row.id }, data: {
-      ...release, status: 'answered', pairKey: null, endedAt: now, answer: input.answer, files: [],
+      ...release, status: 'answered', pairKey: null, endedAt: now, answer: input.answer, files: [], heldUntil: null,
     } });
     return accepted;
   }
@@ -232,10 +239,12 @@ async function step(tx: Tx, input: Step) {
 
 // Approval paths take the work lock before locking an action, just like Stop.
 // Never substitute the starting Brick's permissions for the executing Brick's.
-export async function lockWorkForAction(tx: Tx, id: string, now: Date) {
+// Without a given time the clock is read once the card is locked, so no wait before this counts in the lease's favour.
+export async function lockWorkForAction(tx: Tx, id: string, at?: Date) {
   const row = await lock(tx, id);
   if (!row || (row.status !== 'claimed' && row.status !== 'waiting') || !row.toRoute) return null;
   const owner = await participants(tx, row);
+  const now = at ?? new Date();
   if (!owner || (row.status === 'claimed' && (!row.leaseUntil || row.leaseUntil <= now))) {
     await close(tx, row, !owner ? 'access' : 'dead_run', now);
     return null;
@@ -246,7 +255,7 @@ export async function lockWorkForAction(tx: Tx, id: string, now: Date) {
 
 export async function waitForAction(tx: Tx, id: string, now: Date) {
   // Fail the whole transaction if the lease ended during proposal.
-  await tx.brickWorkCard.update({ where: { id, status: 'claimed', leaseUntil: { gt: now } }, data: { ...release, status: 'waiting' } });
+  await tx.brickWorkCard.update({ where: { id, status: 'claimed', leaseUntil: { gt: now } }, data: { ...release, status: 'waiting', heldUntil: null } });
 }
 
 export async function resolveWorkAction(tx: Tx, id: string, now: Date, outcome: 'done' | 'failed' | 'uncertain' | 'declined') {
@@ -256,9 +265,11 @@ export async function resolveWorkAction(tx: Tx, id: string, now: Date, outcome: 
     await close(tx, row, outcome, now);
     return;
   }
-  // This is a continuation of the same job. Keep its attempt counter for
-  // accounting. The marker prevents a retry of the approved App operation.
-  await tx.brickWorkCard.update({ where: { id }, data: { status: 'queued', effects: ['done'], toRoute: Prisma.DbNull } });
+  // This is a continuation of the same job. Its attempt counter goes on for accounting, and its tries are counted
+  // from here. The marker prevents a second App operation.
+  await tx.brickWorkCard.update({ where: { id }, data: {
+    status: 'queued', effects: ['done'], resumedAfter: row.attempts, toRoute: Prisma.DbNull,
+  } });
 }
 
 const isOutcome = (s: string): s is WorkNotice['status'] => s === 'answered' || s === 'stopped' || s === 'ended';

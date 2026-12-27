@@ -278,6 +278,26 @@ async function main() {
       await mustFail({ op: 'check', ...resumed, action: 'app' });
       await receipt('scope');
 
+      // An approved App step that used the last try still gets its go-on run, with tries of its own, and no second step
+      const last = await start();
+      await expire(last.id);
+      await take();
+      await expire(last.id);
+      const third = await take();
+      const asked = await propose(third);
+      await decide(fromId, asked.id, { actorKey: userId, decision: 'approve', revision: 1 });
+      const run = await claim(fromId, asked.id, {});
+      assert(run.claimed);
+      await finishAttempt(fromId, asked.id, { attemptId: run.attemptId, outcome: 'succeeded' });
+      for (const [attempt, tries] of [[4, 1], [5, 2], [6, 3]]) {
+        const next = (await poll()).run;
+        assert(next, 'the job goes on after the App step');
+        assert.deepEqual([next.id, next.attempt, next.tries, next.effects], [last.id, attempt, tries, ['done']]);
+        await mustPass(model({ id: next.id, claim: next.claim, toId }));
+        await mustPass({ op: 'retry', id: next.id, claim: next.claim, toId });
+      }
+      await receipt('provider_down');
+
       // A task on an authorized server fallback still uses the same window
       // and share as existing tasks. An owner key keeps its existing route.
       const { getServerLimitsOrThrow } = await import('@/lib/bot-limits');
@@ -309,6 +329,38 @@ async function main() {
       await mustPass(model(again));
       await mustPass(end(again));
       await receipt(null);
+      await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
+
+      // Stop takes back permission, not the place of a call that may still be running: it is kept until the worker hands
+      // the run back, the call is reported or the lease ends
+      const nearlyFull = () => prisma.botsAiUsage.createMany({ data: Array.from({ length: share - 1 }, () => ({
+        botId: toId, providerId: route.provider, talkedPersonId: ownerId, channel: 'task',
+      })) });
+      // Earlier jobs of this run that were ended by Orbit still hold their places: start from none
+      await prisma.brickWorkCard.updateMany({ data: { heldUntil: null } });
+      await nearlyFull();
+      const halted = await start();
+      await mustPass(model(halted));
+      await send({ ...stop, id: halted.id });
+      await mustFail(model(halted));
+      await receipt('stopped');
+      const next = await start();
+      await mustFail(model(next));
+      await receipt('usage');
+      await prisma.brickWorkCard.update({ where: { id: halted.id }, data: { heldUntil: new Date(0) } });
+      const after = await start();
+      await mustPass(model(after));
+      await mustPass(end(after));
+      await receipt(null);
+      // A run the worker handed back keeps nothing
+      const handed = await start();
+      await mustPass(model(handed));
+      await mustPass({ ...handed, op: 'end', reason: 'no_answer' });
+      await receipt('no_answer');
+      const free = await start();
+      await mustPass(model(free));
+      await mustPass({ ...free, op: 'end', reason: 'no_answer' });
+      await receipt('no_answer');
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
 
       // A lent key, or another person's key, can never start a job as the owner's own key, and a

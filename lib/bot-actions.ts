@@ -258,8 +258,9 @@ export const taskConversationKey = (itemId: string) => `task:${itemId}`;
 export async function createRequest(
   botId: string,
   input: CreateRequestInput,
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<{ action: ActionView; created: boolean }> {
+  const now = at ?? new Date();
   // A workflow change is asked about every time: an OK for it is never remembered
   if (input.rememberScope && input.coversWorkflows) {
     throw new BotActionError(400, 'remember_not_allowed', 'Remembering is not offered for changing a workflow');
@@ -272,37 +273,8 @@ export async function createRequest(
   const connectionRef = input.connectionRef ?? null;
   const digest = digestOf(input.toolName, connectionRef, input.arguments);
 
-  // A handoff never creates an ordinary DM approval. Check the current target claim
-  // and store the immutable action in the same transaction that parks the work.
-  if (input.work || input.conversationKey.startsWith('work:')) {
-    const id = workIdOf(input.conversationKey);
-    const proof = input.work;
-    if (!id || !proof || input.rememberScope || !connectionRef) throw unavailableWork();
-    const { lockWorkForAction, waitForAction } = await import('./brick-work-cards');
-    const wait = (await getBrickLimits()).scheduledCardWait;
-    const saved = await prisma.$transaction(async (tx) => {
-      const work = await lockWorkForAction(tx, id, now);
-      if (!work || work.status !== 'claimed' || work.claim !== proof.claim || work.effects.length ||
-          work.fromId !== botId || work.toId !== proof.toId || work.userId !== input.requesterKey || work.roomId !== proof.roomId) return null;
-      const row = await tx.botActionRequest.create({
-        data: {
-          botId, proposalKey: input.conversationKey, requesterKey: input.requesterKey,
-          conversationKey: input.conversationKey, connectionRef, toolName: input.toolName,
-          heading: input.heading, toolFingerprint: input.toolFingerprint, policyRevision: input.policyRevision,
-          arguments: encryptApiKey(encoded), argumentsDigest: digest,
-          coversWorkflows: input.coversWorkflows === true, reviewExpiresAt: new Date(now.getTime() + minutes(wait)),
-        },
-        include: { attempts: true },
-      });
-      await waitForAction(tx, id, now);
-      return { action: { ...toView(row), work: workRoute(work) }, created: true };
-    });
-    if (!saved) throw unavailableWork();
-    return saved;
-  }
-
-  const existing = await prisma.botActionRequest.findUnique({ where: { botId_proposalKey: { botId, proposalKey: input.proposalKey } }, include: { attempts: true } });
-  const again = (row: NonNullable<typeof existing>) => {
+  // The same key again is the card already saved, and only with the same content
+  const again = (row: RequestRow) => {
     // The same card: what is asked, by whom, in which conversation, under which heading and policy, and what may be remembered
     const same =
       row.argumentsDigest === digest &&
@@ -318,6 +290,46 @@ export async function createRequest(
     }
     return { action: toView(row), created: false };
   };
+
+  // A handoff never creates an ordinary DM approval. Check the current target claim
+  // and store the immutable action in the same transaction that parks the work.
+  if (input.work || input.conversationKey.startsWith('work:')) {
+    const id = workIdOf(input.conversationKey);
+    const proof = input.work;
+    if (!id || !proof || input.rememberScope || !connectionRef) throw unavailableWork();
+    const { lockWorkForAction, waitForAction } = await import('./brick-work-cards');
+    const wait = (await getBrickLimits()).scheduledCardWait;
+    const saved = await prisma.$transaction(async (tx) => {
+      const work = await lockWorkForAction(tx, id, at);
+      if (!work || work.fromId !== botId || work.toId !== proof.toId || work.userId !== input.requesterKey || work.roomId !== proof.roomId) return null;
+      // The card was saved and its answer was lost on the way: the run's claim is gone, so it is given the saved card again
+      if (work.status === 'waiting') {
+        const parked = await tx.botActionRequest.findUnique({
+          where: { botId_proposalKey: { botId, proposalKey: input.conversationKey } }, include: { attempts: true },
+        });
+        if (!parked) return null;
+        const replay = again(parked);
+        return { ...replay, action: { ...replay.action, work: workRoute(work) } };
+      }
+      if (work.claim !== proof.claim || work.effects.length) return null;
+      const row = await tx.botActionRequest.create({
+        data: {
+          botId, proposalKey: input.conversationKey, requesterKey: input.requesterKey,
+          conversationKey: input.conversationKey, connectionRef, toolName: input.toolName,
+          heading: input.heading, toolFingerprint: input.toolFingerprint, policyRevision: input.policyRevision,
+          arguments: encryptApiKey(encoded), argumentsDigest: digest,
+          coversWorkflows: input.coversWorkflows === true, reviewExpiresAt: new Date(now.getTime() + minutes(wait)),
+        },
+        include: { attempts: true },
+      });
+      await waitForAction(tx, id, at ?? new Date());
+      return { action: { ...toView(row), work: workRoute(work) }, created: true };
+    });
+    if (!saved) throw unavailableWork();
+    return saved;
+  }
+
+  const existing = await prisma.botActionRequest.findUnique({ where: { botId_proposalKey: { botId, proposalKey: input.proposalKey } }, include: { attempts: true } });
   if (existing) return again(existing);
 
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true } });
@@ -1040,7 +1052,8 @@ export async function sweepWorkActions(tx: Db, now: Date): Promise<void> {
       });
       if (!marked.count || !(await move(tx, row, ['running'], { status: 'couldntConfirm' }, 'finish', null))) continue;
     }
-    const outcome = row?.status === 'running' || row?.status === 'couldntConfirm' ? 'uncertain' : 'failed';
+    // A step confirmed afterwards (reconcile) goes on like any other that succeeded
+    const outcome = row?.status === 'done' ? 'done' : row?.status === 'running' || row?.status === 'couldntConfirm' ? 'uncertain' : 'failed';
     await resolveWorkAction(tx, id, now, outcome);
   }
 }
