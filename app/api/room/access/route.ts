@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { requireAuth, getClientIp } from '@/lib/auth';
@@ -6,7 +5,6 @@ import { parsePlayUri } from '@/lib/utils';
 import { authenticateRequest } from '@/lib/oidc';
 import { prisma } from '@/lib/db';
 import { resolveTextureUrls, resolveCompanionTexture } from '@/lib/avatar-catalog-validator';
-import { notifyRoomAccess } from '@/lib/discord';
 import { isBotIdentifier } from '@/lib/bot-visitor';
 import { brickIsHereFor } from '@/lib/brick-visit';
 import { isLinkableGuestId, linkGuestVisits } from '@/lib/guest-sign-in-link';
@@ -14,6 +12,7 @@ import { adoptGuestChatKeepingIt, finishKeptGuestChats, GuestChatNotKeptError } 
 import { currentOutfit, recordOutfitPick } from '@/lib/user-outfits';
 import { companionWearableHere, wearableHere } from '@/lib/woka-wearable';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { unverifiedGuestId } from '@/lib/player-id';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
@@ -194,7 +193,7 @@ export async function GET(request: NextRequest) {
       // The identifier is whatever the caller sent, so that account's details never go with this visit (#408): it is
       // answered, recorded and announced as the guest it is, under the name they typed, with no email, tags, chat or card.
       const account = unverifiedAccount ? null : user;
-      // Who the visit and the Discord note are about: not under the id they sent when that account wasn't verified, so
+      // Who the visit is recorded as: not under the id they sent when that account wasn't verified, so
       // it never reads as that person's (#421). A guest id made from it instead, so their visits still group as one guest's.
       const visitorUuid = unverifiedAccount ? unverifiedGuestId(finalUuid) : finalUuid;
       if (unverifiedAccount) {
@@ -569,7 +568,6 @@ export async function GET(request: NextRequest) {
       const actualIsGuestForAnalytics = !account || (account.isGuest && membershipTags.length === 0);
       
       // Bots join rooms through this same check. Their joins are reconnects, not visits, so they aren't recorded.
-      // (The Discord notification below still goes out as before.)
       if (!isBotIdentifier(finalUuid)) {
         await prisma.roomAccess.create({
           data: {
@@ -656,37 +654,6 @@ export async function GET(request: NextRequest) {
         chatID: chatID || account?.matrixChatId || undefined,
       };
       
-      // Send Discord webhook notification (non-blocking)
-      // Ensure we use the user record's name/email if available (prefer user record over request params)
-      // Always prefer user record values if user exists
-      const webhookUserName = account ? (account.name || userName) : userName;
-      const webhookUserEmail = account ? (account.email || userEmail) : userEmail;
-      
-      // Determine actual guest status for webhook: 
-      // - If user has membership tags, they're not a guest
-      // - If user exists and isGuest is false, they're not a guest
-      // - Otherwise, they're a guest
-      const webhookIsGuest = !account || (account.isGuest && membershipTags.length === 0);
-      
-      // Ensure membership tags are passed correctly
-      const webhookTags = membershipTags;
-      
-      notifyRoomAccess({
-        userName: webhookUserName,
-        userEmail: webhookUserEmail,
-        userUuid: visitorUuid,
-        isGuest: webhookIsGuest,
-        tags: webhookTags,
-        playUri: playUri,
-        universe: universe,
-        world: world,
-        room: room,
-        ipAddress: ipAddress,
-      }).catch((error) => {
-        // Log but don't fail the request if webhook fails
-        console.error('Failed to send Discord webhook:', error);
-      });
-      
       return NextResponse.json(response);
     } catch (parseError) {
       const error: ErrorApiData = {
@@ -723,9 +690,4 @@ export async function GET(request: NextRequest) {
     };
     return NextResponse.json(errorResponse, { status: 500 });
   }
-}
-
-/** A guest id for someone who sent an account's id without signing in: the same each time, never that account's. */
-function unverifiedGuestId(claimed: string): string {
-  return `unverified-${createHash('sha256').update(claimed).digest('hex').slice(0, 32)}`;
 }
