@@ -129,6 +129,18 @@ run('friend changes at the same moment', () => {
       expect(await standing(a, b)).toEqual(['requests']);
     });
 
+    it('keeps the count of the browser that made the Block, however many others count higher', async () => {
+      const [a, b] = [await person(), await person()];
+      const seen = await look(a);
+      await choose(a, b, 'block_requests', undefined, { device: 'phone', seq: 5 });
+      const others = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`browser-${i}`, 1000]));
+      await prisma.playerBlock.updateMany({ where: { blockerId: a.id, blockedId: b.id }, data: { counts: { ...others, phone: 5 } } });
+      expect(await choose(a, b, 'block_requests', undefined, { device: 'phone', seq: 6 })).toBe('taken');
+      // An unblock this browser made before that Block, arriving late
+      expect(await choose(a, b, 'unblock_requests', undefined, { device: 'phone', seq: 4, seen })).toBe('superseded');
+      expect(await standing(a, b)).toEqual(['requests']);
+    });
+
     it('nor when a third browser had blocked them too', async () => {
       const [a, b] = [await person(), await person()];
       const at = Date.now() - 1;

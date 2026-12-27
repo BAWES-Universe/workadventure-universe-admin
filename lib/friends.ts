@@ -563,16 +563,20 @@ export type EverydayChoice = ChoiceFrom & { chosenAt?: Date };
 /** The turn that storing an everyday choice takes, and reading a list waits for. */
 const blocksOf = (me: Account) => `everyday-blocks:${me.id}`;
 
-/** The browsers a pair's row remembers the counts of: the latest ones, so it cannot grow without end. */
+/** The browsers a pair's row remembers the counts of, so it cannot grow without end. */
 const BROWSERS_KEPT = 100;
 
-/** The counts a row holds, with this choice's. */
-function countsWith(rows: { counts: unknown }[], { device, seq }: ChoiceFrom): Record<string, number> {
+/**
+ * The counts the pair's rows hold, with this choice's. Where there are too many browsers, this choice's and those a row names
+ * as its own stay, however low their counts: without its count, an older choice of that browser would pass for a new one.
+ */
+function countsWith(rows: { device: string | null; counts: unknown }[], { device, seq }: ChoiceFrom): Record<string, number> {
   const all = new Map<string, number>();
   const add = (name: string, count: unknown) => typeof count === 'number' && all.set(name, Math.max(count, all.get(name) ?? 0));
   for (const row of rows) for (const [name, count] of Object.entries((row.counts ?? {}) as Record<string, unknown>)) add(name, count);
   if (device !== undefined) add(device, seq);
-  return Object.fromEntries([...all].sort(([, a], [, b]) => b - a).slice(0, BROWSERS_KEPT));
+  const named = new Set([device, ...rows.map((row) => row.device)]);
+  return Object.fromEntries([...all].sort(([a, one], [b, two]) => Number(named.has(b)) - Number(named.has(a)) || two - one).slice(0, BROWSERS_KEPT));
 }
 
 /**
