@@ -81,6 +81,42 @@ describe("a universe's emoji screen", () => {
     expect((init.body as FormData).get('picture')).toBe(picture);
   });
 
+  it.each([
+    ['an admin', [true, true], 'Remove one to make room.'],
+    ['a member who added one', [true, false], 'Remove one of yours, or ask an admin to make room.'],
+    ['a member who added none', [false, false], 'Ask an admin to make room.'],
+  ])('says there is no room, and does not let %s press Add', async (_who, removable, toDo) => {
+    const full = { emojis: [emoji('karak', removable[0]), emoji('party_tea', removable[1], true)], limits: { maxDimension: 128, maxKilobytes: 256, maxStill: 1, maxAnimated: 1 } };
+    fetchMock.mockImplementation(() => json(list(full)));
+    render(<UniverseEmojiPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add emoji' }));
+    const sheet = await screen.findByRole('dialog');
+    fireEvent.change(within(sheet).getByTestId('emoji-picture'), { target: { files: [new File(['x'], 'Coffee.png', { type: 'image/png' })] } });
+
+    expect(within(sheet).getByRole('alert').textContent).toBe(`This universe has all the emojis it can hold. ${toDo}`);
+    expect((within(sheet).getByRole('button', { name: 'Add emoji' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('dims Add once the server finds no room for this picture’s kind, until another is chosen', async () => {
+    const message = 'This universe has all the moving emojis it can hold. Ask an admin to make room.';
+    fetchMock.mockImplementation((_path: string, init?: RequestInit) => (init?.method === 'POST' ? json({ error: 'full', message }, 409) : json(list())));
+    render(<UniverseEmojiPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add emoji' }));
+    const sheet = await screen.findByRole('dialog');
+    const choose = (name: string) =>
+      fireEvent.change(within(sheet).getByTestId('emoji-picture'), { target: { files: [new File(['x'], name, { type: 'image/gif' })] } });
+    const add = () => within(sheet).getByRole('button', { name: 'Add emoji' }) as HTMLButtonElement;
+    choose('dance.gif');
+    fireEvent.click(add());
+
+    expect((await within(sheet).findByRole('alert')).textContent).toBe(message);
+    expect(add().disabled).toBe(true);
+
+    choose('tea.png');
+    expect(within(sheet).queryByRole('alert')).toBeNull();
+    expect(add().disabled).toBe(false);
+  });
+
   it('asks before removing', async () => {
     fetchMock.mockImplementation((_path: string, init?: RequestInit) => (init?.method === 'DELETE' ? json({ ok: true }) : json(list())));
     render(<UniverseEmojiPage />);

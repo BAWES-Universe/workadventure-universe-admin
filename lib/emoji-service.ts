@@ -19,6 +19,7 @@ import {
   emojiLimitsSchema,
   emojiNameProblem,
   type EmojiLimits,
+  noRoomWords,
 } from '@/lib/emoji';
 import { makeEmojiImage, EmojiImageError } from '@/lib/emoji-image';
 import standardNames from '@/lib/emoji-standard-names.json';
@@ -181,24 +182,22 @@ export async function memberUniverses(userId: string | null, now: Date = new Dat
   });
 }
 
-/** What to do about a full universe: someone with nothing of that kind they may remove is not told to remove one. */
-async function makeRoom(
+/** The refusal of a full universe: someone with nothing of that kind they may remove is not told to remove one. */
+async function noRoom(
   db: Pick<Prisma.TransactionClient, 'universeEmoji'>,
   universeId: string,
   userId: string,
   manage: boolean,
   animated?: boolean,
-): Promise<string> {
-  const canRemove =
-    manage || (await db.universeEmoji.count({ where: { universeId, addedById: userId, ...(animated === undefined ? {} : { animated }) } })) > 0;
-  return canRemove ? 'Remove one to add another.' : 'Ask an admin to make room.';
+): Promise<EmojiError> {
+  const own = manage ? 0 : await db.universeEmoji.count({ where: { universeId, addedById: userId, ...(animated === undefined ? {} : { animated }) } });
+  const full = animated === undefined ? 'all' : animated ? 'moving' : 'still';
+  return new EmojiError('full', 409, noRoomWords(full, manage ? 'any' : own > 0 ? 'own' : 'none'));
 }
 
-async function checkRoom(limits: EmojiLimits, animated: boolean, held: number, whatToDo: (animated: boolean) => Promise<string>) {
+async function checkRoom(limits: EmojiLimits, animated: boolean, held: number, refusal: (animated: boolean) => Promise<EmojiError>) {
   const most = animated ? limits.maxAnimated : limits.maxStill;
-  if (held >= most) {
-    throw new EmojiError('full', 409, `This universe has all ${most} ${animated ? 'moving' : 'still'} emojis it can hold. ${await whatToDo(animated)}`);
-  }
+  if (held >= most) throw await refusal(animated);
 }
 
 const cannotAdd = () => new EmojiError('forbidden', 403, 'You can’t add emojis here.');
@@ -223,12 +222,12 @@ export async function addEmoji(
   const moving = await prisma.universeEmoji.count({ where: { universeId, animated: true } });
   // Full of both: the picture is not even read
   if (still >= limits.maxStill && moving >= limits.maxAnimated) {
-    throw new EmojiError('full', 409, `This universe has all the emojis it can hold. ${await makeRoom(prisma, universeId, userId, rights.manage)}`);
+    throw await noRoom(prisma, universeId, userId, rights.manage);
   }
   let image;
   try {
     image = await makeEmojiImage(input.picture, limits, (animated) =>
-      checkRoom(limits, animated, animated ? moving : still, (kind) => makeRoom(prisma, universeId, userId, rights.manage, kind)),
+      checkRoom(limits, animated, animated ? moving : still, (kind) => noRoom(prisma, universeId, userId, rights.manage, kind)),
     );
   } catch (error) {
     if (error instanceof EmojiImageError) throw new EmojiError(error.code, 400, error.message);
@@ -262,7 +261,7 @@ export async function addEmoji(
         throw new EmojiError('too_big', 409, 'The emoji limits just changed. Try again.');
       }
       await checkRoom(current, animated, await tx.universeEmoji.count({ where: { universeId, animated } }), (kind) =>
-        makeRoom(tx, universeId, userId, held.manage, kind),
+        noRoom(tx, universeId, userId, held.manage, kind),
       );
       const created = await tx.universeEmoji.create({
         data: { id, universeId, name, animated, fileKey: key, sizeBytes: bytes.length, addedById: userId },

@@ -54,3 +54,31 @@ export function emojiNameProblem(name: string, standardNames: ReadonlySet<string
   if (standardNames.has(name)) return `:${name}: is a standard emoji. Pick another name.`;
   return null;
 }
+
+/** Which kind has no room left: all of them, or only the still or the moving ones. */
+export type EmojiFull = 'all' | 'still' | 'moving';
+
+/** Who is told what: one who may remove any, one with some of their own there to remove, or one with none. */
+export type EmojiRemover = 'any' | 'own' | 'none';
+
+const HOLDS: Record<EmojiFull, string> = { all: 'emojis', still: 'still emojis', moving: 'moving emojis' };
+const TO_DO: Record<EmojiRemover, string> = {
+  any: 'Remove one to make room.',
+  own: 'Remove one of yours, or ask an admin to make room.',
+  none: 'Ask an admin to make room.',
+};
+
+export function noRoomWords(full: EmojiFull, remover: EmojiRemover): string {
+  return `This universe has all the ${HOLDS[full]} it can hold. ${TO_DO[remover]}`;
+}
+
+/** What has no room before a picture is chosen: undefined while a picture of some kind could still fit. */
+export function noRoomFor(
+  emojis: readonly { animated: boolean; canRemove: boolean }[],
+  limits: { maxStill: number; maxAnimated: number },
+): string | undefined {
+  const moving = emojis.filter((emoji) => emoji.animated).length;
+  if (emojis.length - moving < limits.maxStill || moving < limits.maxAnimated) return undefined;
+  const removable = emojis.filter((emoji) => emoji.canRemove).length;
+  return noRoomWords('all', removable === 0 ? 'none' : removable === emojis.length ? 'any' : 'own');
+}

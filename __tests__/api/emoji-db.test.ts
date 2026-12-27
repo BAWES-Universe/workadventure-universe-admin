@@ -193,8 +193,8 @@ run('universe emojis', () => {
     await join(full, 'amy');
     await setEmojiLimits({ ...DEFAULT_EMOJI_LIMITS, maxStill: 1 }, people.owner.id);
     await add(full, 'owner', 'tea_one', await png());
-    await expect(add(full, 'amy', 'tea_two', await png())).rejects.toThrow('This universe has all 1 still emojis it can hold. Ask an admin to make room.');
-    await expect(add(full, 'owner', 'tea_two', await png())).rejects.toThrow('Remove one to add another.');
+    await expect(add(full, 'amy', 'tea_two', await png())).rejects.toThrow('This universe has all the still emojis it can hold. Ask an admin to make room.');
+    await expect(add(full, 'owner', 'tea_two', await png())).rejects.toThrow('This universe has all the still emojis it can hold. Remove one to make room.');
     await setEmojiLimits(DEFAULT_EMOJI_LIMITS, people.owner.id);
   });
 
@@ -204,6 +204,18 @@ run('universe emojis', () => {
     await add(other, 'owner', 'tea_one', await png());
     await add(other, 'owner', 'tea_moves', await movingGif());
     await expect(add(other, 'owner', 'tea_more', Buffer.from('not a picture'))).rejects.toMatchObject({ code: 'full', status: 409 });
+    await setEmojiLimits(DEFAULT_EMOJI_LIMITS, people.owner.id);
+  });
+
+  it('tells a member who added one to remove theirs or ask an admin', async () => {
+    const own = await makeUniverse('own-full');
+    await join(own, 'amy');
+    await setEmojiLimits({ ...DEFAULT_EMOJI_LIMITS, maxStill: 1, maxAnimated: 1 }, people.owner.id);
+    await prisma.universeEmoji.create({
+      data: { universeId: own, name: 'amys', fileKey: 'emoji/amys', sizeBytes: 1, animated: false, addedById: people.amy.id },
+    });
+    await add(own, 'owner', 'tea_moves', await movingGif());
+    await expect(add(own, 'amy', 'tea_more', await png())).rejects.toThrow('This universe has all the emojis it can hold. Remove one of yours, or ask an admin to make room.');
     await setEmojiLimits(DEFAULT_EMOJI_LIMITS, people.owner.id);
   });
 

@@ -9,7 +9,7 @@ import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { ImageIcon, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { authenticatedFetch } from '@/lib/client-auth';
-import { cleanEmojiName, MAX_EMOJI_NAME, type EmojiLimits } from '@/lib/emoji';
+import { cleanEmojiName, MAX_EMOJI_NAME, noRoomFor, type EmojiLimits } from '@/lib/emoji';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -44,12 +44,6 @@ const read = (body: Answer): Answer => {
   return body;
 };
 const listPath = (universeId: string) => `/api/admin/universes/${encodeURIComponent(universeId)}/emojis`;
-
-/** What went wrong, in the server's words when it gave some. */
-async function problemOf(response: Response, fallback: string): Promise<string> {
-  const body = await response.json().catch(() => null);
-  return typeof body?.message === 'string' ? body.message : fallback;
-}
 
 function Picture({ src, name, size }: { src: string; name: string; size: number }) {
   // eslint-disable-next-line @next/next/no-img-element
@@ -169,18 +163,35 @@ export function UniverseEmojiPage() {
         </ul>
       )}
 
-      {adding && <AddEmojiSheet universeId={id} universeName={shown.universeName} onClose={() => setAdding(false)} onAdded={reload} />}
+      {adding && (
+        <AddEmojiSheet universeId={id} universeName={shown.universeName} noRoom={noRoomFor(shown.emojis, shown.limits)} onClose={() => setAdding(false)} onAdded={reload} />
+      )}
       {removing && <RemoveEmojiSheet universeId={id} emoji={removing} onClose={() => setRemoving(null)} onRemoved={reload} />}
       {settingLimits && <LimitsSheet limits={shown.limits} onClose={() => setSettingLimits(false)} onSaved={reload} />}
     </div>
   );
 }
 
-function AddEmojiSheet({ universeId, universeName, onClose, onAdded }: { universeId: string; universeName: string; onClose: () => void; onAdded: () => void }) {
+function AddEmojiSheet({
+  universeId,
+  universeName,
+  noRoom,
+  onClose,
+  onAdded,
+}: {
+  universeId: string;
+  universeName: string;
+  /** Why no picture of any kind would fit, when none would. */
+  noRoom: string | undefined;
+  onClose: () => void;
+  onAdded: () => void;
+}) {
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState('');
   const [name, setName] = useState('');
   const [problem, setProblem] = useState('');
+  // The server found no room for this picture's kind: another picture may be of the other kind
+  const [refused, setRefused] = useState('');
   const [saving, setSaving] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const stillOpen = useStillOpen();
@@ -196,12 +207,13 @@ function AddEmojiSheet({ universeId, universeName, onClose, onAdded }: { univers
     if (!picked) return;
     setFile(picked);
     setProblem('');
+    setRefused('');
     // A start for the name, from the file's own
     setName((typed) => typed || cleanEmojiName(picked.name.replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '')).slice(0, MAX_EMOJI_NAME));
   };
 
   const add = async () => {
-    if (!file || saving) return;
+    if (!file || saving || noRoom || refused) return;
     setSaving(true);
     setProblem('');
     const form = new FormData();
@@ -209,7 +221,11 @@ function AddEmojiSheet({ universeId, universeName, onClose, onAdded }: { univers
     form.set('picture', file);
     try {
       const response = await authenticatedFetch(listPath(universeId), { method: 'POST', body: form });
-      if (!response.ok) return setProblem(await problemOf(response, 'That did not work. Try again.'));
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        const said = typeof body?.message === 'string' ? body.message : 'That did not work. Try again.';
+        return body?.error === 'full' ? setRefused(said) : setProblem(said);
+      }
       onAdded();
       if (stillOpen.current) onClose();
     } catch {
@@ -292,16 +308,16 @@ function AddEmojiSheet({ universeId, universeName, onClose, onAdded }: { univers
             </div>
           </div>
         )}
-        {problem && (
+        {(noRoom || refused || problem) && (
           <p role="alert" className="text-sm text-destructive">
-            {problem}
+            {noRoom || refused || problem}
           </p>
         )}
         <div className="grid grid-cols-2 gap-3">
           <Button type="button" variant="outline" className="h-11" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" className="h-11" disabled={!file || name.length < 2 || saving}>
+          <Button type="submit" className="h-11" disabled={!file || name.length < 2 || saving || !!noRoom || !!refused}>
             {saving ? 'Adding…' : 'Add emoji'}
           </Button>
         </div>
