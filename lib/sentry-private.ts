@@ -32,26 +32,6 @@ export function tracesSamplerAt(rate: number) {
       || Object.values(context.attributes ?? {}).some(isUntraced) ? 0 : context.inheritOrSampleWith(rate);
 }
 
-/** The secret of a link being made, wherever it shows in a text: it sits after the # of the link and of Orbit's page. */
-const DEVICE_SECRET = /([#&?]device=)[A-Za-z0-9_-]{20,}/g;
-export const withoutDeviceSecret = (value: string): string => value.replace(DEVICE_SECRET, '$1[secret]');
-
-/** For the browser's error reports: the event with every device secret taken out, wherever it is written. */
-export function scrubDeviceSecret<E extends object>(event: E): E {
-  const seen = new WeakSet<object>();
-  const walk = (holder: Record<string, unknown>, depth: number) => {
-    if (seen.has(holder) || depth > MAX_DEPTH) return;
-    seen.add(holder);
-    for (const [key, value] of Object.entries(holder)) {
-      if (typeof value === 'string') {
-        if (value.includes('device=')) holder[key] = withoutDeviceSecret(value);
-      } else if (value !== null && typeof value === 'object') walk(value as Record<string, unknown>, depth + 1);
-    }
-  };
-  walk(event as Record<string, unknown>, 0);
-  return event;
-}
-
 /** The same text with every pass taken out. */
 export function withoutPass(value: string): string {
   return value.replace(PRIVATE_FILE, '/af/[pass]');
@@ -91,11 +71,11 @@ export function scrubPrivateAddress<E extends object>(event: E): E {
 
 /**
  * A key is typed into the safe form of Keys for Apps (game #2044) and posted to /api/me/apps/key-forms/:id/key, or typed on an App's page
- * and posted with the App's connect (/api/me/apps/ready-made, its `fields`); a super admin's developer app secret is posted to
+ * and posted with the App's connect (/api/me/apps/ready-made, its `fields`); a person's own GitHub key to /api/me/apps/github/key or repo-key; a super admin's developer app secret is posted to
  * /api/admin/provider-apps/:key/setup. The key is only ever the
  * body of those requests, so an error report about it is sent without the body, the cookies and the headers, whatever the SDK captured.
  */
-const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup/;
+const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/github\/(?:repo-)?key(?:[/?#]|$)|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup/;
 
 /** What a trace's spans keep of a request: its headers, cookies and body, under the SDK's own names. */
 const REQUEST_ATTRIBUTE = /^http\.request\.(?:header|body)(?:\.|$)/;

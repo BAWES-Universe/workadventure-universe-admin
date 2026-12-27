@@ -16,7 +16,8 @@ import { fromGateway, gatewayRoute, answer } from '@/lib/brick-device/http';
 import { mayLinkDevice } from '@/lib/brick-device/allowed';
 import { POST as approve } from '@/app/api/me/devices/pairing/approve/route';
 import { POST as open } from '@/app/api/me/devices/pairing/open/route';
-import { scrubDeviceSecret, scrubKeyRequest } from '@/lib/sentry-private';
+import { scrubBrowserEvent } from '@/lib/sentry-browser';
+import { scrubKeyRequest } from '@/lib/sentry-private';
 
 const request = (headers: Record<string, string> = {}, body: unknown = {}) =>
   new NextRequest('http://orbit.test/api', { method: 'POST', headers, body: JSON.stringify(body) });
@@ -131,8 +132,12 @@ describe('error reports', () => {
   });
 
   it('takes the link’s secret out of any address in the browser', () => {
-    const event = scrubDeviceSecret({ request: { url: `https://orbit.test/admin/devices/link#device=${secret}` }, breadcrumbs: [{ data: { from: `/admin/login?redirect=x#device=${secret}` } }] });
+    const event = scrubBrowserEvent({
+      message: `could not open /admin/devices/link#device=${secret}`,
+      request: { url: `https://orbit.test/admin/devices/link#device=${secret}` },
+      breadcrumbs: [{ data: { from: `/admin/login?redirect=x#device=${secret}`, to: `#device=${secret}` } }],
+    });
     expect(JSON.stringify(event)).not.toContain(secret);
-    expect(JSON.stringify(event)).toContain('#device=[secret]');
+    expect(event.request.url).toBe('https://orbit.test/admin/devices/link');
   });
 });
