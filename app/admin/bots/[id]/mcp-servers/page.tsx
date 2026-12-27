@@ -69,7 +69,10 @@ const onLanguage = (changed: () => void) => {
 
 /** The App as the card shows it: with the Test's own answer while the list's is older. A key saved later outdates both. */
 function withLiveTest(server: McpServer, live: { result: CardTestResult; testedAt: string } | undefined): McpServer {
-  if (!live || Date.parse(server.lastTestedAt ?? '') >= Date.parse(live.testedAt)) return server;
+  if (!live) return server;
+  const at = Date.parse(live.testedAt);
+  // A save since the Test clears the list's result, so it is the reconnect's time that says the answer is old
+  if (Date.parse(server.lastTestedAt ?? '') >= at || Date.parse(server.reconnectedAt ?? '') > at) return server;
   return { ...server, lastTestResult: live.result, lastTestedAt: live.testedAt };
 }
 

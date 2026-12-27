@@ -435,9 +435,9 @@ export async function testMcpConnection(
   tools?: McpToolShape[];
   /** A tool that only reads and takes no input, when the app lists one (see onlyReads). */
   probe?: string;
-  /** What the call asked for with `call` came to. */
   /** The words of the failed answer, read whole, turn the caller away (see refusedAtTheDoor). Not stored. */
   refusedAtDoor?: boolean;
+  /** What the call asked for with `call` came to. */
   called?: McpCallOutcome;
   /** True when the app has more pages of tools than are read: the list is the first pages, not everything. */
   incomplete?: boolean;
