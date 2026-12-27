@@ -87,7 +87,7 @@ describe('moveBotOffGoneModel', () => {
     expect(moveBotsOffKey).not.toHaveBeenCalled();
     // The model that is gone is marked, and with no move to tell of it the owner is told of the mark
     expect(markModels).toHaveBeenCalledWith(marked, { refused: ['meta-llama/llama-4-maverick'] }, { quiet: true });
-    expect(tellStillMarked).toHaveBeenCalledWith(marked, 'meta-llama/llama-4-maverick');
+    expect(tellStillMarked).toHaveBeenCalledWith(marked, 'meta-llama/llama-4-maverick', { stuck: true });
   });
 
   it('moves no bot to Universe AI when the owner chose Stop replying: they rest on the key, and the owner is told of the mark', async () => {
@@ -97,7 +97,7 @@ describe('moveBotOffGoneModel', () => {
     expect(moveBotsOffKey).not.toHaveBeenCalled();
     expect(db.bot.updateMany).not.toHaveBeenCalled();
     expect(markModels).toHaveBeenCalledWith(key, { refused: ['meta-llama/llama-4-maverick'] }, { quiet: true });
-    expect(tellStillMarked).toHaveBeenCalledWith(key, 'meta-llama/llama-4-maverick');
+    expect(tellStillMarked).toHaveBeenCalledWith(key, 'meta-llama/llama-4-maverick', { stuck: true });
   });
 
   it.each([
@@ -479,7 +479,7 @@ describe('moveBotOffGoneModel, for a Brick', () => {
     expect(db.bot.updateMany).not.toHaveBeenCalled();
     expect(moveBotsOffKey).not.toHaveBeenCalled();
     expect(notice).not.toHaveBeenCalled();
-    expect(tellStillMarked).toHaveBeenCalledWith(key, 'meta-llama/llama-4-maverick');
+    expect(tellStillMarked).toHaveBeenCalledWith(key, 'meta-llama/llama-4-maverick', { stuck: true });
   });
 
   it('leaves the Brick on the key when Stop replying is picked just as it would move', async () => {
@@ -505,7 +505,7 @@ describe('moveBotOffGoneModel, for a Brick', () => {
     chat.mockReset().mockResolvedValue(gone404);
     expect(await moveBotOffGoneModel(noTools, brick.id)).toBe(true);
     expect(db.bot.updateMany).not.toHaveBeenCalled();
-    expect(markModels).toHaveBeenCalledWith(noTools, { refused: ['meta-llama/llama-4-maverick'] });
+    expect(markModels).toHaveBeenCalledWith(noTools, { refused: ['meta-llama/llama-4-maverick'] }, { stuck: true });
   });
 
   it('moves only the Brick to Universe AI when the key has no other model that answers, and tells its owner', async () => {

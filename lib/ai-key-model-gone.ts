@@ -160,6 +160,8 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
   const quiet = !elses && list.ok && list.listed;
   if (marked) await markModels(key, { refused: [gone] }, { quiet });
   let told = false;
+  // Set once no model these Bricks may use is answering: the notice then can't say there is nothing to do
+  let stuck = false;
   try {
     // Another's model is that model's failure whether or not the list says more: nothing is counted against the key
     if (!list.ok || !list.listed) return elses;
@@ -198,9 +200,10 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     const noneAnswer = found !== null && !found.answered && found.why === 'gone' && allowed.length <= ANSWER_TRIES;
     // Others allowed here are only marked Not working, which passes: nothing leaves the key on that. The Brick keeps its
     // place, and the owner's choice for a model that isn't working applies until one answers
-    if ((!found || noneAnswer) && offered.length > allowed.length) {
+    stuck = !found || noneAnswer;
+    if (stuck && offered.length > allowed.length) {
       // One the list says calls no tools was not marked above: without the mark it would still be the one served
-      if (!marked) await markModels(key, { refused: [gone] });
+      if (!marked) await markModels(key, { refused: [gone] }, { stuck });
       return true;
     }
     if (!found || noneAnswer) {
@@ -210,7 +213,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       // "Stop replying": the Brick or bots stay on the key and rest (lib/bot-ai-credentials.ts), for a model that is gone too
       if (await stopsWhenDown(key.providerId)) {
         // One the list says calls no tools was not marked above: without the mark it would still be the one served
-        if (!marked) await markModels(key, { refused: [gone] });
+        if (!marked) await markModels(key, { refused: [gone] }, { stuck });
         return true;
       }
       // A Brick is the only bot where it lives: it alone leaves the key, and its owner, whose key it is, is told
@@ -218,7 +221,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
         // Only while the Brick still has the model the 404 was about: one its owner picked in the meantime is a newer choice, not ours to undo
         const left = await moveBrick({ ...key, ownerId: key.ownerId }, bot, { aiProviderRef: UNIVERSE_AI_REF, aiModel: null });
         // "Stop replying" picked since the look above: the Brick stays, and the model it stays on is marked all the same
-        if (!left && !marked && (await stopsWhenDown(key.providerId))) await markModels(key, { refused: [gone] });
+        if (!left && !marked && (await stopsWhenDown(key.providerId))) await markModels(key, { refused: [gone] }, { stuck });
         if (left) {
           told = true;
           try {
@@ -239,7 +242,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
       // Nothing allowed here is offered any more: the bots here can't run on this key, as if it were pulled
       const moved = await moveBotsOffKey(key.providerId, { universeId: universe.id, actor: { id: '', name: label }, why: 'models-gone', checked: key, lend });
       // None moved because "Stop replying" was picked just now: the model is marked all the same
-      if (moved.count === 0 && !marked && (await stopsWhenDown(key.providerId))) await markModels(key, { refused: [gone] });
+      if (moved.count === 0 && !marked && (await stopsWhenDown(key.providerId))) await markModels(key, { refused: [gone] }, { stuck });
       // Where no move happened after all (that, or an edit of the key or the lend meanwhile), the owner still hears of the mark
       told = moved.count > 0;
       // That tells the universe's owner. The key's owner made these bots, so they hear it too when it is someone else's universe.
@@ -277,7 +280,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
     }
     return true;
   } finally {
-    if (marked && quiet && !told) await tellStillMarked(key, gone);
+    if (marked && quiet && !told) await tellStillMarked(key, gone, { stuck });
   }
 }
 

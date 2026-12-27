@@ -1201,6 +1201,19 @@ run('a key\'s refused replies, in a real database', () => {
     expect(notice.body).not.toContain('credit');
   });
 
+  it.each([
+    ['nothing else answers', { mine: gone, other: gone }, false],
+    ['another answers', { mine: gone, other: ok }, true],
+  ])('a Stop replying owner is told there is nothing to do only while their Bricks can reply (%s)', async (_name, says, nothing) => {
+    const key = await listedKey('sara', ['mine', 'other'], (model) => says[model as 'mine' | 'other']);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'other', ifDown: 'stop' } });
+    const botId = await brickOn(key.providerId, 'mine');
+    if (nothing) await markModels(await key.read(), { refused: ['mine'] });
+    else await recordReply(key.providerId, { ok: false, status: 404 }, botId, undefined, undefined, { sentModel: 'mine' });
+    const notice = await prisma.userNotice.findFirstOrThrow({ where: { dedupeKey: { startsWith: modelNoticePrefix(key.providerId, 'mine') } } });
+    expect(notice.body.startsWith('You don’t have to do anything.')).toBe(nothing);
+  });
+
   it('asks other names of a long lend in the next check period', async () => {
     const key = await listedKey('sara', ['gpt-x'], () => broke);
     await roomBotOn(key.providerId, 'gpt-x');

@@ -523,9 +523,11 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceO
   // Refusals are written only while the claim stands, in the same statement: a reply can end it after it was looked at. What a
   // reply ended is still evidence about each model, so those are asked again and then written without it
   const standing = () => (rechecked || !result.refused?.length ? ours : { ...claimed, ...ours });
-  if (!(await markModels(key, result, { seen: refusedModels(key.settings), only: standing() })) && (await lostClaim(result))) {
+  // A failed check takes the key Down, so what is told about a model in it can't say there is nothing to do
+  const stuck = () => !result.ok && !('busy' in result);
+  if (!(await markModels(key, result, { seen: refusedModels(key.settings), only: standing(), stuck: stuck() })) && (await lostClaim(result))) {
     result = await recheck(result);
-    await markModels(key, result, { seen: refusedModels(key.settings), only: ours });
+    await markModels(key, result, { seen: refusedModels(key.settings), only: ours, stuck: stuck() });
   }
   // A look for a model to take a gone check model's place saves one that answered, and decides nothing else about the key: a
   // timer finding none says nothing about the models its Bricks reply on. A reply that fails still takes a dead key Down

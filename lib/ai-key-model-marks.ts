@@ -50,7 +50,8 @@ export async function markModels(
   { refused = [], answered = [], unpaid = [], standIn }: { refused?: string[]; answered?: string[]; unpaid?: string[]; /** A model that answered while the refused one did not. */ standIn?: string },
   /** `seen`: the marks as they were when the models were asked. An answer takes off only the mark that was there then, never a later one. */
   /** `only`: what the key's row must still say for anything to be written, looked at with the row held. */
-  { quiet = false, onReplies = false, seen, only }: { quiet?: boolean; onReplies?: boolean; seen?: Record<string, string>; only?: Prisma.BotsAiProviderWhereInput } = {},
+  /** `stuck`: no model the Bricks may use is answering, so on a "Stop replying" key they are quiet now. */
+  { quiet = false, onReplies = false, seen, only, stuck = false }: { quiet?: boolean; onReplies?: boolean; seen?: Record<string, string>; only?: Prisma.BotsAiProviderWhereInput; stuck?: boolean } = {},
 ): Promise<boolean> {
   if (refused.length === 0 && answered.length === 0) return false;
   // Kept under the id the provider is asked with, whichever name the caller holds
@@ -81,7 +82,7 @@ export async function markModels(
     if (other && !next[other]) settings.standIn = other;
     return next;
   }, only);
-  if (written && key.ownerId) await tellOwner(key.ownerId, key, quiet ? [] : added, cleared, now, unpaid);
+  if (written && key.ownerId) await tellOwner(key.ownerId, key, quiet ? [] : added, cleared, now, unpaid, stuck);
   return written;
 }
 
@@ -114,30 +115,31 @@ export async function forgetTripped(key: MarkedKey, model: string): Promise<void
  * A mark that stands with no notice open gets one: one made quietly for a move that then did not happen, or one whose notice
  * was cleared by a change that did not take the mark off.
  */
-export async function tellStillMarked(key: MarkedKey, model: string): Promise<void> {
+export async function tellStillMarked(key: MarkedKey, model: string, { stuck = false }: { stuck?: boolean } = {}): Promise<void> {
   const id = askedId(key, model);
   const stamp = await markedSince(key, id);
   if (stamp === null || !key.ownerId) return;
   try {
     const open = await prisma.userNotice.findFirst({ where: { userId: key.ownerId, kind: NOTICE_KIND, dedupeKey: { startsWith: modelNoticePrefix(key.providerId, id) }, dismissedAt: null }, select: { id: true } });
     // Under a key of its own: a notice for this mark may have been written and cleared already
-    if (!open) await tellOwner(key.ownerId, key, [id], [], `${stamp}:again`);
+    if (!open) await tellOwner(key.ownerId, key, [id], [], `${stamp}:again`, [], stuck);
   } catch (error) {
     console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
   }
 }
 
 /** What the owner is told about one model that isn't working: first whether there is anything for them to do. */
-function noticeBody(label: string, unpaid: boolean, stops: boolean): string {
+function noticeBody(label: string, unpaid: boolean, stops: boolean, stuck: boolean): string {
   const ifNone = stops ? 'they stop replying until one works again' : 'they use Universe AI';
   const meanwhile = 'Bricks that use it reply with another model on this key';
   const after = 'Universe keeps trying, and Bricks set to it go back once it answers.';
   if (unpaid) return `Add credit or raise your limit at ${label} to fix this: it says there isn’t enough for this model on your key. Until then, ${meanwhile}. If none can, ${ifNone}. ${after}`;
-  return `You don’t have to do anything. ${label} isn’t answering with this model on your key, so ${meanwhile} for now. If none can, ${ifNone}. ${after}`;
+  // Never said to someone whose Bricks are quiet: they may well have something to do
+  return `${stops && stuck ? '' : 'You don’t have to do anything. '}${label} isn’t answering with this model on your key, so ${meanwhile} for now. If none can, ${ifNone}. ${after}`;
 }
 
 /** A notice that can't be written or cleared changes nothing about what is served. */
-async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back: string[], at: string, unpaid: string[] = []): Promise<void> {
+async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back: string[], at: string, unpaid: string[] = [], stuck = false): Promise<void> {
   const label = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.label ?? 'The provider';
   try {
     for (const model of back) await clearNotices(ownerId, NOTICE_KIND, modelNoticePrefix(key.providerId, model));
@@ -150,7 +152,7 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
         dedupeKey: `${modelNoticePrefix(key.providerId, model)}${stamp}`,
         title: `${model} isn’t working on ${key.name ?? 'your key'}`.slice(0, 200),
         badge: 'Not working',
-        body: noticeBody(label, unpaid.includes(model), stops),
+        body: noticeBody(label, unpaid.includes(model), stops, stuck),
         href: '/admin/you/ai-keys',
       });
     for (const model of added) await tell(model, at);
