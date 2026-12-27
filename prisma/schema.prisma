@@ -1550,6 +1550,8 @@ model BrickWake {
   // Since when the App could not tell us, and when it was back: said once, by the run that looks again
   awaySince    DateTime? @map("away_since")
   awayUntil    DateTime? @map("away_until")
+  /// The sign-in ran out during that time: its owner had to sign in again, so the look after is told to them whatever it finds.
+  awaySignIn   Boolean   @default(false) @map("away_sign_in")
   // The day's most is used up (or the App use Limits stopped it): nothing wakes it until then
   restingUntil DateTime? @map("resting_until")
   // There was a time it was on and could not hear (the day's paid events used up, the provider would not subscribe it, or an

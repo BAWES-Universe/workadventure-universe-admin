@@ -457,7 +457,7 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
   const account = ownAccount(grant, item.ownerId);
   const appOn = grant.connection?.providerToolkit ? (await resolveOnApp(grant.connection.providerToolkit)) !== null : true;
   const resting = wake.restingUntil !== null && wake.restingUntil > now;
-  if (on && lostAt && !wake.awaySince) await prisma.brickWake.update({ where: { itemId }, data: { awaySince: lostAt, awayUntil: null } });
+  if (on && lostAt && (!wake.awaySignIn || wake.awayUntil)) await prisma.brickWake.update({ where: { itemId }, data: { awaySince: wake.awaySince ?? lostAt, awayUntil: null, awaySignIn: true } });
 
   const spent = on && (await paidOut(prisma, itemId, wake.maxPerDay, now));
   const able = on && appOn && usable(grant) && account !== null;
@@ -670,7 +670,7 @@ export async function wakeHousekeeping(now: Date = new Date()): Promise<void> {
               AND c."sign_in_lost_at" IS NULL AND c."provider_confirmed_at" IS NOT NULL
               AND ((w."arrived_at" IS NULL AND (w."trigger_id" IS NULL OR w."resting_until" <= ${now} OR (w."unheard" AND w."resting_until" IS NULL)))
                 OR (w."arrived_at" IS NOT NULL AND i."next_due_at" IS NULL AND (w."resting_until" IS NULL OR w."resting_until" <= ${now}))))
-        OR (w."event" IS NOT NULL AND i."state" = 'on' AND c."sign_in_lost_at" IS NOT NULL AND w."away_since" IS NULL)
+        OR (w."event" IS NOT NULL AND i."state" = 'on' AND c."sign_in_lost_at" IS NOT NULL AND (NOT w."away_sign_in" OR w."away_until" IS NOT NULL))
         OR (w."trigger_id" IS NOT NULL AND w."arrived_at" IS NULL AND i."state" = 'on' AND c."connect_kind" IS DISTINCT FROM 'key' AND i."owner_id" = ANY(${full}::text[]))
         OR (i."state" = 'deleted')
       ORDER BY random() LIMIT ${HOUSEKEEPING_BATCH}`);

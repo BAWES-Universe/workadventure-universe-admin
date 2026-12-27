@@ -957,9 +957,29 @@ run('an App wakes a Brick, in a real database', () => {
     // The look is waiting: the run that takes it listens on the new account
     const [claimed] = await claim(itemId, later(2 * MIN));
     expect(heard(zain)).toEqual([`ti_${zain.accountId}_new_GMAIL_NEW_MESSAGE`]);
-    expect(claimed.wake!.away).toEqual({ from: lost.toISOString(), to: expect.any(String) });
+    // They had to sign in again, so the look after is told to them whatever it finds
+    expect(claimed.wake!.away).toEqual({ from: lost.toISOString(), to: expect.any(String), signedOut: true });
     expect(claimed.wake!.arrivedAt).toBeNull();
     await finish(claimed);
+    expect(await prisma.brickWake.findUniqueOrThrow({ where: { itemId } })).toMatchObject({ awaySince: null, awayUntil: null, awaySignIn: false });
+  });
+
+  it('marks a gap the person did not have to sign in again for, and keeps the mark for a look that is tried again', async () => {
+    const dana = await person('dana_gap');
+    const itemId = (await watch(dana)).body.item.id;
+    // What the App stopping the watch by itself leaves behind (app-events "stopped")
+    const from = new Date(Date.now() - 30 * MIN);
+    await prisma.brickWake.update({ where: { itemId }, data: { awaySince: from, triggerId: null, accountId: null } });
+    await wakeHousekeeping(later(MIN));
+    const [own] = await claim(itemId, later(2 * MIN));
+    expect(own.wake!.away).toEqual({ from: from.toISOString(), to: expect.any(String) });
+    await finish(own, later(2 * MIN));
+
+    // Signed out after it was already away, and before the look was taken: one gap, from its first moment, that they had to act on
+    await prisma.brickWake.update({ where: { itemId }, data: { awaySince: from, awayUntil: new Date(), triggerId: null, accountId: null } });
+    await prisma.appConnection.update({ where: { id: dana.connectionId }, data: { signInLostAt: new Date() } });
+    await wakeHousekeeping(later(3 * MIN));
+    expect(await prisma.brickWake.findUniqueOrThrow({ where: { itemId } })).toMatchObject({ awaySince: from, awayUntil: null, awaySignIn: true });
   });
 
   it('listens on the new account after signing in again although the old one will not be ended, and keeps asking', async () => {
