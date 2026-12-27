@@ -525,7 +525,7 @@ export async function endException(id: string, issuer: Issuer, now: Date = new D
   return results.some((result) => result !== 'not_found') ? 'ended' : 'not_found';
 }
 
-export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; grantKey?: string }, issuer: Issuer, now: Date = new Date()): Promise<ProgramView> {
+export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; grantKey?: string }, issuer: Issuer, now: Date = new Date(), after?: Parameters<typeof createGift>[3]): Promise<ProgramView> {
   // A gift of Instant Apps credit to people picked answers what they asked for, as extra usage answers an ask for computer time: in the
   // gift's own save, so both are kept or neither. The credit itself is written when first needed, so "End it now" can still take it back
   // (Read after the gift's own checks, so a request with nobody picked is refused in words)
@@ -533,6 +533,8 @@ export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gi
   const asked = input.recipients.kind === 'people' && scopeCovers(request.scope).includes('instant_apps') ? input.recipients.userIds : [];
   const grantKey = `gift:${request.grantKey ?? 'unkeyed'}`;
   const gift = await createGift(input, issuer, now, async (tx) => {
+    // The caller's own check comes first: what it refuses is not saved and answers nothing
+    await after?.(tx);
     await answerRequestsOfMany(asked, grantKey, now, 'apps', tx);
   });
   // Made by an earlier try (perhaps by an Orbit from before gifts answered requests): what was asked before it was made is answered by it

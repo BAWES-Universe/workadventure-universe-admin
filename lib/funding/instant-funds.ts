@@ -44,7 +44,7 @@ export function createInstantFunds(clock: () => Date = () => new Date()): Instan
     },
     async settle(input) {
       try {
-        const hold = await settleHold({ holdKey: input.key, customerMicros: input.chargeMicros, provider: input.providerCostMicros === undefined ? undefined : { costMicros: input.providerCostMicros, basis: input.providerCostMicros === null ? 'unknown' : 'measured' } }, clock());
+        const hold = await settleHold({ holdKey: input.key, customerMicros: input.chargeMicros, notAfter: input.notAfter, provider: input.providerCostMicros === undefined ? undefined : { costMicros: input.providerCostMicros, basis: input.providerCostMicros === null ? 'unknown' : 'measured' } }, clock());
         // Charged only if it is now settled: a hold that was released (or never existed) was not charged, whatever it answers. The amount is
         // what the books recorded: when the key was settled before, that is the FIRST amount, whatever this call said
         if (hold?.state === 'settled' && hold.customerMicros !== null) return { ok: true, chargedMicros: hold.customerMicros };

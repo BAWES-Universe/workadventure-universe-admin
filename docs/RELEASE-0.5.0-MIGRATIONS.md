@@ -166,6 +166,10 @@ UPDATE "brick_check_records" r
 
 Two things to know once it is live: disconnecting one App marks every check that used it as cleared, so an in-flight run of such a check, even one that only read another App, is stopped (its report is "changed") and the next run reads everything again, while the kept records of the other Apps still stop repeats, and a goal run that began before the clear cannot close its goal; and disconnecting does not clear records whose source is a legacy short name (an App from before grants), only Forget does.
 
+`20261222150000_limit_stops` creates one new table that nothing references (`limit_stops`: which monthly limit turned a use away, counted by day, person, Brick, product and App). It also removes a saved App price of 0 (`app_settings`, key `meter`, name `appUseMicros`), if there is one: a price of 0 counted every App step as free, so no App limit stopped it. Empty, which uses the provider's price list, reads the same to both Orbits. A trigger on `app_settings` (`meter_drop_zero_app_price`) drops such a 0 from anything written afterwards, so an Orbit from before this one cannot put it back; its save still succeeds. Keep the trigger on rollback. No other row changes. **Check before release:** `SELECT value->>'appUseMicros' FROM app_settings WHERE key = 'meter';`. If it is `0`, App steps are free and unlimited today and stop being so with this release: save both monthly App limits (`appUseCeilingMicros`, `appUseMemberCeilingMicros`) before it serves, or paid App steps on Universe's account stop until they are saved. An Orbit from before it never reads or writes the new table, so old and new can run together; roll back the code and keep the table.
+
+`20261222151000_limit_extras` creates one new table that nothing points at (`limit_extras`: extra on AI replies, App uses or voice given to one person until a day, and, when it is ended early, when and by whom). No existing row changes. An Orbit from before it never reads or writes it and gives the person their usual limit, so old and new can run together; roll back the code and keep the table (what was given is then not applied until this code is back).
+
 ## One owner for each obligation (old and new versions side by side)
 
 While 0.5.0 rolls out, the old version and the new one run together on one database. An obligation (money that must be given back, a receipt that must
@@ -194,6 +198,7 @@ when a path that must share one writer stops sharing it. Adding a writer is allo
 | A voice note's files at the provider | `voice_note_cleanups` | `lib/voice-note-cleanups.ts` | unique (provider, kind, object), a lease per row |
 | A usage report | `bots_ai_usage` | `app/api/bots/ai-usage/route.ts` | one `report_key` per report, written once |
 | Extra usage granted; an App use counted | `meter_grants`, `app_uses` | `lib/meter-grants.ts`; `lib/app-uses.ts` | unique grant key; advisory lock per connection and universe |
+| Extra on a counted limit given from People | `limit_extras` | `lib/limit-extras.ts` | unique grant key |
 
 What an older version can still do to these tables is tested in `__tests__/migrations/upgrade-from-populated-db.test.ts` ("lets an OLDER worker go on writing"):
 the statements it sends keep working against the new columns, which are all nullable or defaulted. Known limits, not changed here:
@@ -462,16 +467,18 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261217113000_check_records_remind_index`
 253. `20261222120000_bot_rows_without_email`
 254. `20261222120500_bot_memory_forgets_done`
-255. `20261222170000_friend_request_reason`
-256. `20261224120000_brick_item_held_no_usage`
-257. `20261224160000_artifact_work_identity`
-258. `20261224160050_daily_publication_work_index`
-259. `20261224160100_artifact_version_work_index`
-260. `20261224170000_player_blocks`
-261. `20261224200000_key_refusal_runs`
-262. `20261226160000_held_friend_request_reason`
-263. `20261226160100_held_friend_request_ignored`
-264. `20261226200000_player_block_order`
+255. `20261222150000_limit_stops`
+256. `20261222151000_limit_extras`
+257. `20261222170000_friend_request_reason`
+258. `20261224120000_brick_item_held_no_usage`
+259. `20261224160000_artifact_work_identity`
+260. `20261224160050_daily_publication_work_index`
+261. `20261224160100_artifact_version_work_index`
+262. `20261224170000_player_blocks`
+263. `20261224200000_key_refusal_runs`
+264. `20261226160000_held_friend_request_reason`
+265. `20261226160100_held_friend_request_ignored`
+266. `20261226200000_player_block_order`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. A restored database backup needs the numbers moved above any a bot server has heard, before Orbit is up again. (1) Stop every bot server before the restore and start none until step 3 is done: what a running one has heard goes with it, except what it leaves beside its copies in Redis. (2) Read the highest number left there, with the bot server's Redis address, password and database (`REDIS_DB_NUMBER`, 1 unless set); no output means none: `redis-cli -n 1 HVALS bots:memory:held | grep -o '"heard":[0-9]*' | cut -d: -f2 | sort -n | tail -1`. (3) On the restored database, with that number in place of the `0`: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), 0, floor(extract(epoch FROM now()))::bigint - 1700000000));`. The clock alone is not enough: after a second restore of one backup, numbers given since the first can be above it. A restart of the bot servers does not clear what is in Redis.

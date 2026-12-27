@@ -1,5 +1,7 @@
 import { prisma } from '@/lib/db';
+import { extraFor } from '@/lib/limit-extras';
 import { getMeterSettings, recordMeterEvent, type RecordedEvent } from '@/lib/meter';
+import { recordLimitStop } from '@/lib/limit-stops';
 import { monthOf, type MeterEventInput } from '@/lib/meter-values';
 
 /**
@@ -27,7 +29,10 @@ export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = 
   try {
     // A free step, one on the person's own key and one not paid by Universe are written as they are, with no check of the Limits
     if (options.exempt || price === null || price <= 0 || event.payerKind !== 'universe') return await recordMeterEvent(event);
-    return await countedUnderLock(event, price, now);
+    const written = await countedUnderLock(event, price, now);
+    // Kept after the lock is let go, so an admin can see which limit turned people away
+    if (written.stopped && written.stopped !== 'busy') await recordLimitStop({ product: 'apps', item: toolkitOf(event), personId: event.personId ?? null, botId: event.botId ?? null, reason: written.stopped }, now);
+    return written;
   } catch (error) {
     // The lock or the books did not answer in time (or the write itself failed): the use is held back (nothing was called), never let through unchecked and never a server error
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
@@ -36,6 +41,11 @@ export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = 
 }
 
 type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+
+const toolkitOf = (event: MeterEventInput): string | null => {
+  const toolkit = (event.detail as { toolkit?: unknown } | null | undefined)?.toolkit;
+  return typeof toolkit === 'string' ? toolkit : null;
+};
 
 /** Whether one more use at this price fits under both Limits right now: null when it does, else which one stops it. Reads only. */
 async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price: number, now: Date): Promise<'month' | 'person' | 'not_set' | null> {
@@ -54,7 +64,7 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price:
   };
   const [all, mine] = await Promise.all([sum(null), personId ? sum(`person:${personId}`) : Promise.resolve(null)]);
   if (all + price > settings.appUseCeilingMicros) return 'month';
-  if (mine !== null && mine + price > settings.appUseMemberCeilingMicros) return 'person';
+  if (mine !== null && personId && mine + price > settings.appUseMemberCeilingMicros + (await extraFor(personId, 'apps', now, tx))) return 'person';
   return null;
 }
 
@@ -65,6 +75,7 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price:
 export async function appUseHasRoom(personId: string | null, priceMicros: number, now: Date = new Date()): Promise<boolean> {
   if (priceMicros <= 0) return true;
   try {
+    // Only reads, and records no stop: choosing another route turns nobody away
     return (await stoppedBy(prisma, personId, priceMicros, now)) === null;
   } catch (error) {
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');

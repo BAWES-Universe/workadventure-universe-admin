@@ -5,7 +5,7 @@
 import { NextRequest } from 'next/server';
 import { POST as writeEvents } from '@/app/api/meter/events/route';
 import { GET as getSettings, PATCH as patchSettings } from '@/app/api/admin/meter-settings/route';
-import { recordMeterEvent, describeBot, saveMeterSettings, getMeterSettings } from '@/lib/meter';
+import { recordMeterEvent, describeBot, saveMeterSettings, getMeterSettingsStrict } from '@/lib/meter';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { getSessionUser } from '@/lib/auth-session';
@@ -20,6 +20,7 @@ jest.mock('@/lib/meter', () => ({
   recordMeterEvent: jest.fn(),
   describeBot: jest.fn(),
   getMeterSettings: jest.fn(),
+  getMeterSettingsStrict: jest.fn(),
   saveMeterSettings: jest.fn(),
 }));
 
@@ -30,7 +31,7 @@ const token = requireServiceToken as jest.Mock;
 const session = getSessionUser as jest.Mock;
 const admin = isSuperAdmin as jest.Mock;
 const save = saveMeterSettings as jest.Mock;
-const read = getMeterSettings as jest.Mock;
+const read = getMeterSettingsStrict as jest.Mock;
 
 const post = (body: unknown) => writeEvents(new NextRequest('http://localhost:3333/api/meter/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }));
 const event = (over: object = {}) => ({ eventId: 'e1', kind: 'app_use', payerKind: 'universe', basis: 'estimated', quantity: 1, unit: 'use', costMicros: 100, ...over });
@@ -187,6 +188,12 @@ describe('the meter’s settings', () => {
     expect(body.ranges.renewMinutes).toEqual({ min: 1, max: 1440 });
     // This month against the rollout budget, for its row: what was issued, and how many people it left out
     expect(body.rollout).toEqual({ issuedMicros: 18_250_000, notGivenPeople: 3 });
+  });
+
+  it('say that they could not be read, never that nothing is set', async () => {
+    jest.spyOn(console, 'error').mockImplementationOnce(() => undefined);
+    read.mockRejectedValue(new Error('down'));
+    expect((await get()).status).toBe(500);
   });
 
   it('save only what a change names, checked, and say what is still missing', async () => {
