@@ -7,6 +7,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
+import type { Prisma } from '@prisma/client';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
@@ -19,12 +20,13 @@ import { createBrick } from '@/lib/brick-create';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
 import { askForSentCopies, confirmFileRemovals, deleteSentFile, pendingFileRemovals, LISTS_HOLD_DAYS } from '@/lib/brick-files';
-import { forgetItemKey, lockForgetNumbers, saveMemoryRow } from '@/lib/bot-memory-person';
+import { forgetItemKey, forgetMyEverything, lockForgetNumbers, rememberingOf, saveMemoryRow } from '@/lib/bot-memory-person';
 import { POST as saveMemory } from '@/app/api/bots/memory/[id]/route';
 import { POST as saveConversation } from '@/app/api/bots/[id]/conversations/route';
 import { POST as saveMetrics } from '@/app/api/bots/metrics/route';
 import { POST as saveTestResult } from '@/app/api/bots/test/results/route';
 import { POST as reportDropped } from '@/app/api/bots/memory/[id]/forgotten/route';
+import { POST as managerForget } from '@/app/api/bots/[id]/forget/route';
 import { DELETE as cleanUp } from '@/app/api/bots/memory/cleanup/route';
 import { GET as preview } from '@/app/api/bots/memory/cleanup/preview/route';
 import { DELETE as deleteBotRoute } from '@/app/api/bots/[id]/route';
@@ -958,5 +960,88 @@ run('bot data goes for good (real database)', () => {
     expect(forget!.everyone).toBe(true);
     expect(forget!.rows).toHaveLength(FORGET_BATCH);
     expect(forget!.rows[0]).toMatchObject({ userUuid: null });
+  });
+
+  /** Holds a lock in a transaction of its own until released, so that two requests can be stopped where they would cross. */
+  async function holding(take: (tx: Prisma.TransactionClient) => Promise<unknown>): Promise<() => Promise<void>> {
+    let release: () => void = () => undefined;
+    let taken: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (taken = resolve));
+    const blocker = prisma.$transaction(async (tx) => {
+      await take(tx);
+      taken();
+      await new Promise<void>((resolve) => (release = resolve));
+    });
+    await held;
+    return async () => {
+      release();
+      await blocker;
+    };
+  }
+
+  const deleteNow = (botId: string) => deleteWithBotData({ id: botId }, (tx) => tx.bot.delete({ where: { id: botId } }));
+
+  it.each(['everyone', 'one person'])('takes turns with a delete of the Brick when a manager presses Forget for %s', async (whom) => {
+    await prisma.universe.update({ where: { id: universeId }, data: { hideBotConversations: true } });
+    const botId = await newBot();
+    await remember(botId, 'ann');
+    await prisma.botFile.create({ data: { botId, number: ++fileNumber, source: 'person', kind: 'document', name: 'notes.txt', chatKind: 'dm', chatRef: 'dm-1', bucket: 'chat', fileId: `forget-${whom}-${tag}`, personRef: 'ann' } });
+    const row = await prisma.botsMemory.findFirstOrThrow({ where: { botId } });
+    // The Forget is stopped with her memory in hand, and the delete arrives then
+    const release = await holding((tx) => tx.$queryRaw`SELECT 1 FROM "bots_memory" WHERE "id" = ${row.id} FOR UPDATE`);
+    // The owner of the universe presses it
+    jest.mocked(getSessionUser).mockResolvedValue({ id: ownerId, uuid: `del-${tag}`, email: `del-${tag}@example.test`, name: 'Owner', tags: [] } as never);
+    const forget = managerForget(request('', `/api/bots/${botId}/forget`, 'POST', whom === 'everyone' ? { everyone: true } : { memoryId: row.id }), params(botId));
+    await settle();
+    const gone = deleteNow(botId);
+    await settle();
+    await release();
+    const [response] = await Promise.all([forget, gone]);
+    jest.mocked(getSessionUser).mockResolvedValue(null);
+    expect(response.status).toBe(200);
+    expect(await rowsOf(botId)).toEqual(NOTHING);
+    expect(await notesOf(botId)).toBe(0);
+  });
+
+  it('leaves no Forget behind when their own Forget and a delete of the Brick cross', async () => {
+    const botId = await newBot();
+    await remember(botId, `del-${tag}`);
+    const who = (await rememberingOf(ownerId))!;
+    const release = await holding((tx) => lockForgetNumbers(tx, botId));
+    const forget = forgetMyEverything(botId, who);
+    await settle();
+    const gone = deleteNow(botId);
+    await settle();
+    await release();
+    await Promise.all([forget, gone]);
+    expect(await rowsOf(botId)).toEqual(NOTHING);
+    expect(await notesOf(botId)).toBe(0);
+  });
+
+  it('forgets nothing and leaves nothing for a Brick that went first', async () => {
+    const botId = await newBot();
+    await deleteNow(botId);
+    expect(await forgetMyEverything(botId, (await rememberingOf(ownerId))!)).toBe(0);
+    expect(await rowsOf(botId)).toEqual(NOTHING);
+  });
+
+  it('cleans up a group of Bricks at a time, so it never needs more locks than Postgres has', async () => {
+    const many = Array.from({ length: 1001 }, () => randomUUID());
+    await prisma.bot.createMany({ data: many.map((id) => ({ id, roomId, name: 'Guide', createdById: ownerId })) });
+    bots.push(...many);
+    await remember(many[0], 'ann');
+    await remember(many[1000], 'bo');
+    // And what a Brick that is gone left behind
+    const left = randomUUID();
+    bots.push(left);
+    await remember(left, 'cy');
+    const transaction = jest.spyOn(prisma, '$transaction');
+    const answer = await clean('deleteAll=true');
+    expect(transaction.mock.calls.length).toBeGreaterThan(1);
+    transaction.mockRestore();
+    expect(answer.deletedCount).toBe(3);
+    expect(await prisma.botsMemory.count({ where: { botId: { in: bots } } })).toBe(0);
+    expect(await prisma.botMemoryForget.count({ where: { botId: { in: many }, userUuid: null } })).toBe(many.length);
+    expect(await prisma.botMemoryForget.count({ where: { botId: left } })).toBe(0);
   });
 });

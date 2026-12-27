@@ -116,11 +116,12 @@ export const BOT_FILES_DELETE_LOCK = Prisma.sql`SELECT pg_advisory_xact_lock(has
  */
 export function filesOnlyTheseBotsHold(botIds: string[]): Prisma.Sql {
   const ids = Prisma.join(botIds);
+  // NOT EXISTS, which Postgres joins: a NOT IN list too long for its working memory is searched again for every file
   return Prisma.sql`FROM ${fileRowsWithCopy()} f
     WHERE f."bot_id" IN (${ids}) AND f."source" = 'person' AND f."chat_kind" = 'dm' AND f."file_id" IS NOT NULL
-      AND f."file_id" NOT IN (
-        SELECT k."file_id" FROM ${fileRowsWithCopy()} k
-        WHERE k."file_id" IS NOT NULL AND NOT (k."bot_id" IN (${ids}) AND k."chat_kind" = 'dm'))`;
+      AND NOT EXISTS (
+        SELECT 1 FROM ${fileRowsWithCopy()} k
+        WHERE k."file_id" = f."file_id" AND NOT (k."bot_id" IN (${ids}) AND k."chat_kind" = 'dm'))`;
 }
 
 /** What is deleted: one bot, or a room, world or universe with the bots in it. */

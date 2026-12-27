@@ -369,6 +369,8 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
   await adoptEmailRows(botId);
   const found = await prisma.botsMemory.findMany({ where: rowsWhere(botId, who), select: { id: true, userUuid: true } });
   return prisma.$transaction(async (tx) => {
+    // First, as a delete of the Brick takes it first: the two take turns, and no Forget is left for a Brick that is gone
+    if (!(await botStands(tx, botId))) return 0;
     await lockForgetNumbers(tx, botId);
     // Locked (with every save of theirs) and read again here, so what a save wrote a moment ago is forgotten too
     await lockPeople(tx, botId, [...who.refs, ...found.map((row) => row.userUuid)]);

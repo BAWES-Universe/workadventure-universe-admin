@@ -285,7 +285,7 @@ function uploaderAddresses(): string[] {
  * uploader takes a file out by its id alone. `sender` is who sent it to the Brick ('' when nobody was named): the account,
  * or for a guest the id the bot server used.
  */
-export const fileRowsWithCopy = (): Prisma.Sql => {
+export const fileRowsWithCopy = (only: Prisma.Sql = Prisma.sql`TRUE`): Prisma.Sql => {
   const ours = uploaderAddresses();
   const own = Prisma.sql`"bucket" <> '' AND "file_id" <> ''`;
   const linked = endOfLink(Prisma.sql`"url"`);
@@ -294,7 +294,7 @@ export const fileRowsWithCopy = (): Prisma.Sql => {
     SELECT "id", "bot_id", "source", "chat_kind", COALESCE("owner_id", "person_ref", '') AS "sender",
       CASE WHEN ${own} THEN "bucket" ELSE 'link' END AS "bucket",
       CASE WHEN ${own} THEN "file_id" WHEN ${uploaderLink} AND ${linked} ~* ${UPLOADER_FILE_ID.source} THEN ${linked} END AS "file_id"
-    FROM "bot_files")`;
+    FROM "bot_files" WHERE ${only})`;
 };
 
 export interface AskedCopy {
@@ -362,7 +362,10 @@ export interface FileRemoval {
  * listed, in its own table, is handed out as that release does: at once.
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
-  // Joined, not looked up row by row: the sets of names can be large
+  // Joined, not looked up row by row: the sets of names can be large. Only rows naming an upload that is asked for are read: by
+  // the index on the uploader's id, and the rows kept only as a link all over, and neither when nothing is waiting
+  const named = Prisma.sql`"bucket" <> '' AND "file_id" <> ''`;
+  const wanted = Prisma.sql`(SELECT "file_id" FROM "asked")`;
   const removals = await prisma.$queryRaw<FileRemoval[]>`
     WITH "asked" AS (
         SELECT "id", "bot_id", "bucket", "file_id", "created_at", "held_for", true AS "queued", "same_copy_holds" AS "same_copy",
@@ -370,10 +373,13 @@ export async function pendingFileRemovals(botId?: string, take = 100): Promise<F
           "bucket" = 'link' OR ("waits_for_lists" AND ("lists_hold_until" IS NULL OR "lists_hold_until" > (now() AT TIME ZONE 'utc'))) AS "lists"
         FROM "bot_file_removal_queue"
         UNION ALL SELECT "id", "bot_id", "bucket", "file_id", "created_at", '', false, false, false, false FROM "bot_file_removals"),
-      "copies" AS (SELECT "file_id" AS "id", "sender", "source" FROM ${fileRowsWithCopy()} f WHERE "file_id" IS NOT NULL),
+      "copies" AS (
+        SELECT "file_id" AS "id", "sender", "source" FROM ${fileRowsWithCopy(Prisma.sql`${named} AND "file_id" IN ${wanted}`)} f
+        UNION ALL SELECT "file_id", "sender", "source" FROM ${fileRowsWithCopy(Prisma.sql`NOT COALESCE(${named}, FALSE) AND "url" IS NOT NULL AND EXISTS ${wanted}`)} f
+          WHERE "file_id" IN ${wanted}),
       "of_sender" AS (SELECT DISTINCT "id", "sender" FROM "copies" WHERE "source" = 'person'),
       "of_anyone" AS (SELECT DISTINCT "id" FROM "copies"),
-      "stored" AS (SELECT DISTINCT "bucket", "file_id" FROM "bot_files" WHERE "bucket" <> '' AND "file_id" <> ''),
+      "stored" AS (SELECT DISTINCT "bucket", "file_id" FROM "bot_files" WHERE ${named} AND "file_id" IN ${wanted}),
       "listed" AS (SELECT DISTINCT "id" FROM (${listedFileIds()}) AS "items")
     SELECT r."id", r."bucket", r."file_id" AS "fileId" FROM "asked" r
     LEFT JOIN "of_sender" s ON r."queued" AND s."id" = r."file_id" AND s."sender" = r."held_for"
