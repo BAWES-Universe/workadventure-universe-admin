@@ -99,16 +99,20 @@ A database that applied the earlier 246 (dev and local ones) keeps working: `mig
 
 **Start the bot servers only once no older Orbit is running.** Stop them before this Orbit deploys. An older Orbit does not look at the new table, so while it still takes requests it can add a file row or a nearby-list entry for a file this Orbit has handed out, and that entry then opens nothing. While no bot server asks, nothing is handed out; Bricks are away for that time. The same holds after a rollback for a file already removed: an older Orbit can still take an entry for it, which opens nothing.
 
-**Before going back to an older Orbit, hand the waiting removals over.** Otherwise they sit in the new table until this Orbit is back, and the files stay stored that long. Stop the bot servers, run this once, then switch Orbit. It moves only what nothing names now; what still waits for a row or a list stays and goes after rolling forward. A moved file that is handed out again later is answered as already gone.
+**Before going back to an older Orbit, hand the waiting removals over.** Otherwise they sit in the new table until this Orbit is back, and the files stay stored that long. Stop the bot servers, run this once, then switch Orbit. It moves only what nothing names now; what still waits for a row or a list stays and goes after rolling forward. A moved file that is handed out again later is answered as already gone. First write the uploader's hosts into the `ARRAY`: the host names alone (no `https://`), of `UPLOADER_URL` and of each public bucket address, and delete the entries you have no bucket for. A link that has none of these hosts in it is somebody else's and holds nothing. While any `<...>` is left in the `ARRAY`, every link holds, so nothing is moved that should wait.
 <!-- hand-removals-back:start -->
 ```sql
 BEGIN;
 SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0));
-WITH "named" AS (
+WITH "ours" AS (
+  SELECT lower(unnest(ARRAY['<uploader host>', '<user refs public host>', '<bot gens public host>'])) AS "host"
+), "named" AS (
   SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL
   UNION ALL SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') FROM "bot_files" WHERE "url" IS NOT NULL
+    AND EXISTS (SELECT 1 FROM "ours" o WHERE o."host" LIKE '<%' OR position(o."host" IN lower("url")) > 0)
 ), "listed" AS (
   SELECT regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
+    AND EXISTS (SELECT 1 FROM "ours" o WHERE o."host" LIKE '<%' OR position(o."host" IN lower("link")) > 0)
   UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL
 ), "moved" AS (
   UPDATE "bot_file_removal_queue" r SET "handed_at" = COALESCE(r."handed_at", now() AT TIME ZONE 'UTC')
@@ -123,7 +127,7 @@ COMMIT;
 ```
 <!-- hand-removals-back:end -->
 
-**Before this Orbit deploys, set `UPLOADER_URL` on it** (the uploader's own public address), and `S3_CDN_USER_REFS_PUBLIC_URL` / `S3_CDN_BOT_GENS_PUBLIC_URL` where the uploader's buckets are public, each exactly as the uploader has it. A file kept only as a link is listed for removal only when its link starts with one of these addresses; while none is set, deleting such a file leaves the copy in the uploader and nothing lists it later.
+**Before this Orbit deploys, set `UPLOADER_URL` on it** (the uploader's own public address), and `S3_CDN_USER_REFS_PUBLIC_URL` / `S3_CDN_BOT_GENS_PUBLIC_URL` where the uploader's buckets are public, each exactly as the uploader has it. A file kept only as a link is listed for removal only when its link starts with one of these addresses; while none is set, deleting such a file leaves the copy in the uploader and nothing lists it later. The same addresses say which links hold a file from being removed: once `UPLOADER_URL` is set, a link that starts with none of them holds nothing, so set every one the uploader has at the same time. While `UPLOADER_URL` is not set, every link holds.
 
 **What covers a copy made while its parent is being deleted (old and new Orbit side by side).** A copy that an older Orbit inserts without a `copy_ancestors` list is refused by the `BEFORE INSERT` trigger `artifacts_copy_needs_source` when its source page is gone (error 23503) and, when the source still exists, locks the source `FOR SHARE`, so a delete of the source waits for it or is waited for. The `AFTER DELETE` trigger `artifacts_keep_copy_ancestors` then repairs the list of every heir that is present. A hold on a page's work follows the copy through that list; when a copy in the middle of a chain has no Discover item of its own, deleting it still passes every hold that reaches it on under its own id (so a copy that is committed later, naming it as its parent, still meets the hold). Limit that remains: a copy that an older Orbit commits **after** its parent AND the whole chain above it is gone (the insert is refused by the first trigger) never exists, so nothing is left to hold; a copy committed before the delete is found by the delete. Nothing else is open.
 

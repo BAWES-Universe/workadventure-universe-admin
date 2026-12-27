@@ -610,6 +610,39 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   });
 
+  const linkedNearby = (userId: string, key: string, link: string) =>
+    prisma.nearbySharedItem.create({ data: { userId, itemKey: `k-${userId}-${key}`, kind: 'media', name: 'a.png', link, senderName: 'Sara', sentAt: new Date() } });
+
+  it('is not held by a link somewhere else that ends in the same name, and is by every way of writing a link to the uploader', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const forgotten = await file(brickId, people.sara.id);
+    const id = forgotten.fileId!;
+    const elsewhere = await file(otherBrickId, people.omar.id, asLink(`https://elsewhere.test/${id}`));
+    const listedElsewhere = await linkedNearby(people.omar.id, 'elsewhere', `https://elsewhere.test/x/${id}?from=https://cdn.test/`);
+    await deleteFileRows({ id: forgotten.id });
+    expect(await listed()).toEqual([id]);
+    // What is somewhere else stays as it was
+    expect(await prisma.botFile.count({ where: { id: elsewhere.id } })).toBe(1);
+    expect(await prisma.nearbySharedItem.count({ where: { id: listedElsewhere.id } })).toBe(1);
+    const ours = await file(otherBrickId, people.omar.id, asLink(`https://cdn.test/${id}`));
+    expect(await listed()).toEqual([]);
+    await prisma.botFile.delete({ where: { id: ours.id } });
+    const listedOurs = await linkedNearby(people.omar.id, 'ours', `HTTPS://CDN.test:443/${id}`);
+    expect(await listed()).toEqual([]);
+    await prisma.nearbySharedItem.delete({ where: { id: listedOurs.id } });
+    // Without the uploader's own address nobody can tell whose a link is: every one holds
+    const uploader = process.env.UPLOADER_URL;
+    delete process.env.UPLOADER_URL;
+    try {
+      expect(await listed()).toEqual([]);
+    } finally {
+      process.env.UPLOADER_URL = uploader;
+    }
+    expect(await listed()).toEqual([id]);
+    await prisma.nearbySharedItem.deleteMany({ where: { userId: people.omar.id } });
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
   it('the release step for going back moves to the older table only what nothing names', async () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     await prisma.botFileRemovalEarlier.deleteMany({ where: { botId: brickId } });
@@ -619,12 +652,22 @@ run('a Brick’s files (real database)', () => {
     for (const row of [free, named, listedNearby]) await deleteFileRows({ id: row.id });
     await file(otherBrickId, people.omar.id, { bucket: named.bucket, fileId: named.fileId });
     await keptNearby(people.omar.id, listedNearby.fileId!);
+    const linked = await file(brickId, people.sara.id);
+    await deleteFileRows({ id: linked.id });
+    await file(otherBrickId, people.omar.id, asLink(`https://cdn.test/${linked.fileId}`));
+    await file(otherBrickId, people.omar.id, asLink(`https://elsewhere.test/${free.fileId}`));
+    await linkedNearby(people.omar.id, 'elsewhere', `https://elsewhere.test/${free.fileId}`);
     const doc = readFileSync(path.join(__dirname, '../../docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
     const block = doc.slice(doc.indexOf('<!-- hand-removals-back:start -->'), doc.indexOf('<!-- hand-removals-back:end -->'));
     const statements = block.slice(block.indexOf('```sql') + 6, block.lastIndexOf('```')).split(';').map((part) => part.trim()).filter((part) => part && part !== 'BEGIN' && part !== 'COMMIT');
-    await prisma.$transaction(async (tx) => {
-      for (const statement of statements) await tx.$executeRawUnsafe(statement);
-    });
+    const runStep = (hosts?: string) =>
+      prisma.$transaction(async (tx) => {
+        for (const statement of statements) await tx.$executeRawUnsafe(hosts ? statement.replace(/ARRAY\[[^\]]*\]/, `ARRAY[${hosts}]`) : statement);
+      });
+    // With the hosts not written in, every link holds: the file another site's link also names waits
+    await runStep();
+    expect(await prisma.botFileRemovalEarlier.count({ where: { botId: brickId } })).toBe(0);
+    await runStep("'play.test', 'CDN.test'");
     expect((await prisma.botFileRemovalEarlier.findMany({ where: { botId: brickId } })).map((row) => row.fileId)).toEqual([free.fileId]);
     // Moved is as good as handed out: nothing may come to name it
     expect((await prisma.botFileRemoval.findFirstOrThrow({ where: { fileId: free.fileId! } })).handedAt).not.toBeNull();

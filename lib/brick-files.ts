@@ -294,14 +294,45 @@ export function linkedFileId(url: string | null): string | null {
   return UPLOADER_FILE_ID.test(last) ? last : null;
 }
 
-/** The id each file row's kept link ends in. */
-const ROW_LINK_IDS = Prisma.sql`SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') AS "id" FROM "bot_files" WHERE "url" IS NOT NULL`;
+/**
+ * Whether a kept link is surely somebody else's, so that it holds no file of ours whatever it ends in. Without the
+ * uploader's own address, or for what does not read as an address, nobody can tell: it holds.
+ */
+function isElsewhere(url: string): boolean {
+  const ours = uploaderAddresses();
+  if (!process.env.UPLOADER_URL?.trim() || ours.length === 0) return false;
+  try {
+    const { href } = new URL(url);
+    return !ours.some((address) => href.startsWith(address));
+  } catch {
+    return false;
+  }
+}
 
 /**
- * The uploader ids that lists of what was shared in nearby chats name, whoever's list it is. A list keeps a link as it was
- * sent, so a backslash (chr 92) is read as the "/" an address takes it for; a file row's link is kept written out.
+ * Of the kept links that end in one of the `wanted` ids, in file rows and in nearby lists, those that are somebody else's.
+ * Read under the delete lock. A link that arrives after this read holds its file.
  */
-const LISTED_IDS = Prisma.sql`SELECT regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
+async function linksElsewhere(tx: Prisma.TransactionClient, wanted: Prisma.Sql): Promise<string[]> {
+  const kept = await tx.$queryRaw<{ link: string }[]>`
+    SELECT DISTINCT "link" FROM (
+      SELECT "url" AS "link" FROM "bot_files" WHERE "url" IS NOT NULL
+      UNION ALL SELECT "link" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
+    ) AS "kept"
+    WHERE regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') IN (${wanted})`;
+  return kept.map((row) => row.link).filter(isElsewhere);
+}
+
+/** The id each file row's kept link ends in, leaving out the links that are `elsewhere`. */
+const rowLinkIds = (elsewhere: string[]) =>
+  Prisma.sql`SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') AS "id" FROM "bot_files" WHERE "url" IS NOT NULL AND "url" <> ALL(${elsewhere}::text[])`;
+
+/**
+ * The uploader ids that lists of what was shared in nearby chats name, whoever's list it is, leaving out the links that are
+ * `elsewhere`. A list keeps a link as it was sent, so a backslash (chr 92) is read as the "/" an address takes it for; a
+ * file row's link is kept written out.
+ */
+const listedIds = (elsewhere: string[]) => Prisma.sql`SELECT regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL AND "link" <> ALL(${elsewhere}::text[])
       UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL`;
 
 /**
@@ -310,10 +341,11 @@ const LISTED_IDS = Prisma.sql`SELECT regexp_replace(replace(split_part(split_par
  */
 const ONLY_POINTS = { chatKind: 'dm', uploadProven: false, source: { not: 'person' } } satisfies Prisma.BotFileWhereInput;
 
-/** Which of these uploader ids a file row's kept link ends in, leaving out the rows that only point at it. */
+/** Which of these uploader ids a file row's kept link to the uploader ends in, leaving out the rows that only point at it. */
 async function linksNaming(tx: Prisma.TransactionClient, ids: string[]): Promise<Set<string>> {
+  const elsewhere = await linksElsewhere(tx, Prisma.join(ids));
   const named = await tx.$queryRaw<{ id: string }[]>`
-    SELECT "id" FROM (${ROW_LINK_IDS} AND NOT ("chat_kind" = 'dm' AND NOT "upload_proven" AND "source" <> 'person')) AS "named" WHERE "id" IN (${Prisma.join(ids)})`;
+    SELECT "id" FROM (${rowLinkIds(elsewhere)} AND NOT ("chat_kind" = 'dm' AND NOT "upload_proven" AND "source" <> 'person')) AS "named" WHERE "id" IN (${Prisma.join(ids)})`;
   return new Set(named.map((row) => row.id));
 }
 
@@ -501,7 +533,8 @@ export interface FileRemoval {
 }
 
 /**
- * What the bot server still has to take out of the uploader, the oldest first. Each is marked as handed out here, under the
+ * What the bot server still has to take out of the uploader, the oldest first. A link holds a file only when it may be the
+ * uploader's (isElsewhere). Each is marked as handed out here, under the
  * same turn as the deletes: a reference that got in first keeps the copy, and after this none is taken (goingCopies). One
  * the bot server has confirmed stays marked for good, so a link somebody saved is never taken again. One whose stored file a file row still names,
  * by its id or at the end of its link, waits: however that last row goes, the file is handed out then. One that was listed
@@ -514,9 +547,10 @@ export async function pendingFileRemovals(botId?: string, take = 100): Promise<F
   return prisma.$transaction(
     async (tx) => {
       await lockStoredDeletes(tx);
+      const elsewhere = await linksElsewhere(tx, Prisma.sql`SELECT "file_id" FROM "bot_file_removal_queue" WHERE "removed_at" IS NULL`);
       const asked = await tx.$queryRaw<FileRemoval[]>`
-    WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${ROW_LINK_IDS}),
-      "listed" AS (${LISTED_IDS})
+    WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${rowLinkIds(elsewhere)}),
+      "listed" AS (${listedIds(elsewhere)})
     SELECT "id", "bucket", "fileId" FROM (
       SELECT r."id", r."bucket", r."file_id" AS "fileId", r."created_at" FROM "bot_file_removal_queue" r
       WHERE r."removed_at" IS NULL AND NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
