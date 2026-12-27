@@ -166,6 +166,10 @@ run('goals and tasks on the Usage page', () => {
     expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: held.id } })).toMatchObject({ nextDueAt: held.nextDueAt });
     await prisma.botsAiProvider.create({ data: { providerId: `dana-${tag}`, name: `Dana ${tag}`, type: 'openai', enabled: true, model: 'own-model', ownerId: dana.id } });
     await prisma.bot.update({ where: { id: dana.brickId }, data: { aiProviderRef: `dana-${tag}` } });
+    // On their own account it never goes on by itself, even once the time it named has passed
+    const before = await claimWork(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), 500);
+    expect(before.runs.filter((one) => one.itemId === held.id)).toHaveLength(0);
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: held.id } })).heldSince).not.toBeNull();
     expect(await goOn()).toMatchObject({ ok: true });
     expect(await goOn()).toMatchObject({ ok: true });
     expect(await prisma.brickItemRun.count({ where: { itemId: held.id } })).toBe(0);

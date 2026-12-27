@@ -92,7 +92,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   );
   const [today, ownKeyBricks, held, extra] = await Promise.all([
     prisma.brickItemRun.count({ where: countedDayRuns(personId, now) }),
-    prisma.bot.findMany({ where: { ...liveBrick, aiProviderRef: { in: ownKeys } }, select: { id: true, name: true, aiProviderRef: true }, orderBy: { createdAt: 'asc' } }),
+    prisma.bot.findMany({ where: { ...liveBrick, aiProviderRef: { in: ownKeys } }, select: { id: true, name: true, aiProviderRef: true, ownerId: true, aiModel: true }, orderBy: { createdAt: 'asc' } }),
     // What can wait at all: an item that is on, on a Brick that is on, and not a reminder (fixed text, no AI). Which of them
     // Universe AI pays for is asked below
     prisma.brickItem.findMany({
@@ -103,24 +103,25 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
         bot: { ...liveBrick, enabled: true },
         OR: [{ heldSince: { not: null } }, { nextDueAt: { lte: now } }],
       },
-      select: { id: true, botId: true, kind: true, words: true, heldSince: true, nextDueAt: true, bot: { select: { name: true, aiProviderRef: true } } },
+      select: { id: true, botId: true, kind: true, words: true, heldSince: true, nextDueAt: true, bot: { select: { name: true, aiProviderRef: true, ownerId: true, aiModel: true } } },
       orderBy: { nextDueAt: 'asc' },
     }),
     runningExtra(personId, now),
   ]);
-  // Who pays is asked once for each provider a Brick of theirs is on
+  // Who pays is asked once for each provider and model a Brick of theirs is on
   const payer = new Map<string, boolean>();
-  const onUniverse = async (ref: string | null) => {
-    if (!ref) return false;
-    if (!payer.has(ref)) payer.set(ref, await paidByUniverse(prisma, ref, personId));
-    return payer.get(ref) as boolean;
+  const onUniverse = async (bot: { aiProviderRef: string | null; ownerId: string | null; aiModel: string | null }) => {
+    if (!bot.aiProviderRef) return false;
+    const key = `${bot.aiProviderRef}\n${bot.aiModel ?? ''}`;
+    if (!payer.has(key)) payer.set(key, await paidByUniverse(prisma, bot));
+    return payer.get(key) as boolean;
   };
   const dailyFull = today >= brickLimits.runsPerDay;
   const freeDay = dailyFull ? await dayRunFreeAt(personId, now, brickLimits.runsPerDay) : null;
   const waiting: WaitingItem[] = [];
   for (const item of held) {
     if (waiting.length === LISTED) break;
-    if (!(await onUniverse(item.bot.aiProviderRef))) continue;
+    if (!(await onUniverse(item.bot))) continue;
     // The window or the share comes first, as it does when a run is handed out. A held item with room again is about to run: not waiting
     const reason = standing.hold ?? (dailyFull ? 'daily_runs' : null);
     if (!reason) continue;
@@ -131,7 +132,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
 
   // A Brick whose own key is down and set to use Universe AI is counted here like any other
   const onOwnKey: { id: string; name: string }[] = [];
-  for (const { aiProviderRef, ...brick } of ownKeyBricks) if (!(await onUniverse(aiProviderRef))) onOwnKey.push(brick);
+  for (const bot of ownKeyBricks) if (!(await onUniverse(bot))) onOwnKey.push({ id: bot.id, name: bot.name });
 
   const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
   return {

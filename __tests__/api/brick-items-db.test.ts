@@ -19,13 +19,18 @@ import { makeBrick } from '@/lib/brick-make';
 import { saveServerLimits } from '@/lib/bot-limits';
 import { saveException } from '@/lib/credit-rules';
 import { itemsForScreen } from '@/lib/brick-item-screens';
+import { Prisma } from '@prisma/client';
 import { recheckIfDue } from '@/lib/ai-key-health';
-import { changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, markAsked, readItem, runReportSchema, wakeWaitingItems, type NewItemInput } from '@/lib/brick-items';
+import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
+import { PAID_BY_UNIVERSE_SQL, paidByUniverse, changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, markAsked, readItem, runReportSchema, wakeWaitingItems, type NewItemInput } from '@/lib/brick-items';
 import { recordGrant } from '@/lib/meter-grants';
 import { checkReplyAllowance, windowStart } from '@/lib/reply-limits';
 
 // A Down key's check calls its provider: here only that it was asked for is looked at
 jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), recheckIfDue: jest.fn(async (key) => key) }));
+
+// Marked models are asked at their provider: here only that it was asked for is looked at
+jest.mock('@/lib/ai-key-model-marks', () => ({ ...jest.requireActual('@/lib/ai-key-model-marks'), askRefusedModelsIfDue: jest.fn(async () => undefined) }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -1501,7 +1506,7 @@ run('goals and tasks, in a real database', () => {
     async function ownNumber(who: { id: string }, amount: number | null) {
       await saveException({ categoryId: 'universe_ai', ...(amount === null ? { schedule: 'none' as const } : { amount, schedule: 'once' as const }), recipients: { kind: 'people', userIds: [who.id] } }, { userId: who.id, superAdmin: true }, NOW);
     }
-    async function ownKey(who: { id: string; brickId: string }, data: { downSince?: Date; ifDown?: 'universe-ai' | 'stop' }, keyId = `key-${who.id}`) {
+    async function ownKey(who: { id: string; brickId: string }, data: { downSince?: Date; ifDown?: 'universe-ai' | 'stop'; model?: string; settings?: object }, keyId = `key-${who.id}`) {
       await prisma.botsAiProvider.create({ data: { providerId: keyId, name: 'Mine', type: 'openai', enabled: true, ownerId: who.id, ...data } });
       await prisma.bot.update({ where: { id: who.brickId }, data: { aiProviderRef: keyId } });
     }
@@ -1550,6 +1555,82 @@ run('goals and tasks, in a real database', () => {
       const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       await usage(who, 9, 'task');
       expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), watch.id)).toHaveLength(runs ? 1 : 0);
+    });
+
+    const mark = NOW.toISOString();
+    it.each([
+      ['whose only model is marked', 'universe-ai', { refusedModels: { one: mark } }, false],
+      ['whose only model is marked, set to stop', 'stop', { refusedModels: { one: mark } }, true],
+      ['with another model marked', 'universe-ai', { refusedModels: { other: mark } }, true],
+    ] as const)('checks usage for a Brick on a working own key %s', async (name, ifDown, settings, runs) => {
+      const who = await person(`gsmark-${ifDown}-${name.length}`);
+      await ownKey(who, { ifDown, model: 'one', settings });
+      const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(who, 9, 'task');
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), watch.id)).toHaveLength(runs ? 1 : 0);
+    });
+
+    it('names the same payer in code and in SQL for marked models', async () => {
+      const who = await person('gspayer');
+      await ownKey(who, { model: 'one' });
+      const keyId = `key-${who.id}`;
+      const noTools = { modelFacts: { one: { tools: false } } };
+      for (const [aiModel, model, settings] of [
+        [null, 'one', {}],
+        [null, 'one', { refusedModels: { one: mark } }],
+        ['two', 'one', { refusedModels: { two: mark } }],
+        ['two', 'one', { refusedModels: { two: mark, one: mark } }],
+        ['two', 'one', { refusedModels: { two: mark }, ...noTools }],
+        ['two', 'one', { refusedModels: { two: mark }, caps: { tools: false } }],
+        ['two', null, { refusedModels: { two: mark } }],
+        ['models/two', 'one', { kind: 'gemini', refusedModels: { two: mark, one: mark } }],
+        [null, null, { refusedModels: { one: mark } }],
+        [null, 'one', { refusedModels: { one: mark }, standIn: 'three' }],
+        [null, 'one', { refusedModels: { one: mark, three: mark }, standIn: 'three' }],
+        ['two', 'one', { refusedModels: { two: mark, one: mark }, standIn: 'three' }],
+        [null, null, { refusedModels: { one: mark }, standIn: 'three' }],
+        [null, 'one', { refusedModels: { one: mark }, standIn: 'three', modelFacts: { three: { tools: false } } }],
+        // Where a provider has no long names, "models/two" is a model of its own
+        ['models/two', 'one', { kind: 'lmstudio', refusedModels: { two: mark, one: mark } }],
+        ['models/two', 'models/one', { kind: 'lmstudio', refusedModels: { 'models/two': mark, one: mark } }],
+      ] as const) {
+        await prisma.botsAiProvider.update({ where: { providerId: keyId }, data: { model, settings } });
+        const bot = await prisma.bot.update({ where: { id: who.brickId }, data: { aiModel } });
+        const [inSql] = await prisma.$queryRaw<{ paid: boolean }[]>(Prisma.sql`SELECT COALESCE(${PAID_BY_UNIVERSE_SQL}, false) AS "paid" FROM "bots" b WHERE b."id" = ${who.brickId}`);
+        expect([aiModel, model, settings, inSql.paid]).toEqual([aiModel, model, settings, await paidByUniverse(prisma, bot)]);
+      }
+    });
+
+    it('reaches every marked key of waiting items in turn, past one page of them', async () => {
+      const mine: string[] = [];
+      for (let n = 0; n < 55; n += 1) {
+        const who = await person(`gsmany-${n}`);
+        await ownNumber(who, null);
+        await ownKey(who, { model: 'one', settings: { refusedModels: { one: mark } } });
+        await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+        mine.push(`key-${who.id}`);
+      }
+      jest.mocked(askRefusedModelsIfDue).mockClear();
+      for (let poll = 0; poll < 8; poll += 1) await claimWork(at(HOUR + (2 + poll * 6) * MIN));
+      const asked = new Set(jest.mocked(askRefusedModelsIfDue).mock.calls.map(([key]) => key.providerId));
+      expect(mine.filter((id) => !asked.has(id))).toEqual([]);
+      // Their waiting items would crowd the pages the tests after this one claim from
+      await prisma.brickItem.deleteMany({ where: { bot: { aiProviderRef: { in: mine } } } });
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: mine } } });
+    }, 120_000);
+
+    it('asks the marked models of a waiting item\u2019s key again, as a Brick asking for the key does', async () => {
+      const who = await person('gsask');
+      await ownNumber(who, null);
+      await ownKey(who, { model: 'one', settings: { refusedModels: { one: mark } } });
+      const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await claimWork(at(HOUR + 2 * MIN));
+      jest.mocked(askRefusedModelsIfDue).mockClear();
+      await claimWork(at(HOUR + 10 * MIN));
+      expect(jest.mocked(askRefusedModelsIfDue).mock.calls.map(([key]) => key.providerId)).toContain(`key-${who.id}`);
+      // The model answered again: its own key pays, and the item runs without any usage of Universe AI
+      await prisma.botsAiProvider.update({ where: { providerId: `key-${who.id}` }, data: { settings: {} } });
+      expect(mineIn(await claimWork(at(HOUR + 12 * MIN)), watch.id)).toHaveLength(1);
     });
 
     it('looks again at the Down key of a waiting item, so it runs once the key works', async () => {
