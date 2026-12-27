@@ -87,7 +87,8 @@ describe('People page', () => {
   });
 
   it('asks once before an extra is ended: "Keep it" ends nothing, "End it now" does', async () => {
-    const given = [{ words: '$5 for computers', until: '2099-12-31T20:00:00.000Z', endKey: 'lot:1' }];
+    // The month's last second in UTC: still December to whoever reads it east of there
+    const given = [{ words: '$5 for computers', until: '2099-12-31T23:59:59.000Z', endKey: 'lot:1' }];
     fetchMock.mockImplementation((url: string) => ok(url.startsWith('/api/admin/people?') ? list : url === '/api/admin/people/lina' ? { ...person, given } : {}));
     const ended = () => fetchMock.mock.calls.filter(([, init]) => (init as { method?: string } | undefined)?.method === 'DELETE');
     await open();
@@ -95,7 +96,7 @@ describe('People page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'End it now' }));
     const dialog = await screen.findByRole('alertdialog');
     expect(dialog.textContent).toContain('End Lina’s extra now?');
-    expect(dialog.textContent).toMatch(/Lina keeps what is already used\. The rest of the \$5 for computers goes away today instead of \d{1,2} Dec\./);
+    expect(dialog.textContent).toMatch(/Lina keeps what is already used\. The rest of the \$5 for computers goes away today instead of 31 Dec\./);
     fireEvent.click(screen.getByRole('button', { name: 'Keep it' }));
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
     expect(ended()).toHaveLength(0);

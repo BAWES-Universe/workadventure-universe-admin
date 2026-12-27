@@ -43,7 +43,7 @@ import {
   type PersonRow,
 } from "@/lib/people-overview-view";
 import { GiveExtra } from "./give-extra";
-import { askedWords, dayWords, momentWords } from "./words";
+import { askedWords, dayWords, endDayWords, momentWords } from "./words";
 
 const card = "rounded-[18px] border bg-card";
 
@@ -122,7 +122,7 @@ function Row({
             <>
               {person.stop && <span>{momentWords(person.stop.at)}</span>}
               {person.extraUntil && (
-                <span>Has extra until {dayWords(person.extraUntil)}</span>
+                <span>Has extra until {endDayWords(person.extraUntil)}</span>
               )}
             </>
           )}
@@ -301,7 +301,7 @@ function Panel({
               <li key={extra.endKey ?? index} className="flex items-center justify-between gap-3">
                 <span>
                   {extra.words}
-                  {extra.until && `, until ${dayWords(extra.until)}`}
+                  {extra.until && `, until ${endDayWords(extra.until)}`}
                 </span>
                 {extra.endKey && (
                   <Button variant="outline" className="h-9 shrink-0 px-3" disabled={ending} onClick={() => setEndAsked(extra)}>
@@ -322,17 +322,17 @@ function Panel({
         </Link>
       </div>
       <AlertDialog open={endAsked !== null} onOpenChange={(next) => !next && setEndAsked(null)}>
-        <AlertDialogContent className="rounded-[22px]">
-          <AlertDialogHeader>
+        <AlertDialogContent className="w-[calc(100%-2rem)] rounded-[22px]">
+          <AlertDialogHeader className="text-start">
             <AlertDialogTitle>End {first}’s extra now?</AlertDialogTitle>
             <AlertDialogDescription>
               {first} keeps what is already used. The rest of the {endAsked?.words} goes away today
-              {endAsked?.until ? ` instead of ${dayWords(endAsked.until)}` : ""}.
+              {endAsked?.until ? ` instead of ${endDayWords(endAsked.until)}` : ""}.
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel className="h-11 rounded-full">Keep it</AlertDialogCancel>
-            <AlertDialogAction className="h-11 rounded-full" onClick={() => endExtra(endAsked?.endKey as string)}>
+          <AlertDialogFooter className="flex-row gap-3 sm:space-x-0">
+            <AlertDialogCancel className="mt-0 h-11 flex-1 rounded-full">Keep it</AlertDialogCancel>
+            <AlertDialogAction className="h-11 flex-1 rounded-full" onClick={() => endExtra(endAsked?.endKey as string)}>
               End it now
             </AlertDialogAction>
           </AlertDialogFooter>
