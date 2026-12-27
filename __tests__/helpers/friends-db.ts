@@ -14,12 +14,14 @@ export type FakeFriendship = {
   acceptedAt: Date | null;
 };
 
-type BlockRow = { blockerId: string; blockedId: string; kind: string; createdAt: Date };
+type BlockRow = { blockerId: string; blockedId: string; kind: string; createdAt: Date; device?: string | null; counts?: unknown; writtenAt?: Date };
+type LiftRow = Omit<BlockRow, 'kind'>;
 type HeldRow = { fromId: string; toId: string; createdAt: Date; reason?: string | null; ignored?: boolean };
 
 export const db = {
   playerBlocks: [] as BlockRow[],
   held: [] as HeldRow[],
+  lifts: [] as LiftRow[],
   users: [] as FakeUser[],
   friendships: [] as FakeFriendship[],
   preferences: [] as { userId: string; key: string; value: unknown }[],
@@ -37,6 +39,7 @@ export const db = {
   reset() {
     this.playerBlocks.length = 0;
     this.held.length = 0;
+    this.lifts.length = 0;
     this.rooms.length = 0;
     this.users.length = 0;
     this.friendships.length = 0;
@@ -56,6 +59,7 @@ function matchValue(actual: unknown, expected: unknown): boolean {
     if ('in' in e) return (e.in as unknown[]).includes(actual);
     if ('not' in e) return actual !== e.not;
     if ('gte' in e) return (actual as Date) >= (e.gte as Date);
+    if ('lt' in e) return (actual as Date) < (e.lt as Date);
   }
   return actual === expected;
 }
@@ -198,14 +202,24 @@ export const fakePrisma = {
   playerBlock: {
     findFirst: jest.fn(async ({ where }: { where: Where }) => db.playerBlocks.find((b) => matches(b, where)) ?? null),
     findMany: jest.fn(async ({ where }: { where: Where }) => db.playerBlocks.filter((b) => matches(b, where))),
-    upsert: jest.fn(async ({ where, create }: { where: { blockerId_blockedId_kind: Where }; create: Omit<BlockRow, 'createdAt'> }) => {
+    upsert: jest.fn(async ({ where, create, update }: { where: { blockerId_blockedId_kind: Where }; create: Omit<BlockRow, 'createdAt'>; update?: Partial<BlockRow> }) => {
       const found = db.playerBlocks.find((b) => matches(b, where.blockerId_blockedId_kind));
-      if (found) return found;
-      const row = { createdAt: new Date(), ...create };
+      if (found) return Object.assign(found, update);
+      const row = { createdAt: new Date(), device: null, counts: {}, writtenAt: new Date(), ...create };
       db.playerBlocks.push(row);
       return row;
     }),
     deleteMany: jest.fn(async ({ where }: { where: Where }) => remove(db.playerBlocks, where)),
+  },
+  playerBlockLift: {
+    findMany: jest.fn(async ({ where }: { where: Where }) => db.lifts.filter((l) => matches(l, where))),
+    upsert: jest.fn(async ({ where, create, update }: { where: { blockerId_blockedId: Where }; create: LiftRow; update: Partial<LiftRow> }) => {
+      const found = db.lifts.find((l) => matches(l, where.blockerId_blockedId));
+      if (found) return Object.assign(found, update);
+      db.lifts.push({ ...create });
+      return create;
+    }),
+    deleteMany: jest.fn(async ({ where }: { where: Where }) => remove(db.lifts, where)),
   },
   heldFriendRequest: {
     findUnique: jest.fn(async ({ where }: { where: { fromId_toId: Where } }) => db.held.find((h) => matches(h, where.fromId_toId)) ?? null),
