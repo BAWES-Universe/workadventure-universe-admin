@@ -20,6 +20,16 @@ import { useToast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 import { useReplacePage } from "@/app/admin/orbit-frame-context";
 import { LoadError, LoadingRows, PageHeader } from "../components/ds";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { WokaAvatar } from "../components/profile-card";
 import { ExceptionSheet } from "../ai-providers/grants/grants-sheets";
 import { sendJson } from "../ai-providers/grants/grants-parts";
@@ -142,6 +152,8 @@ function Panel({
   const [saying, setSaying] = useState(false);
   const [showGiven, setShowGiven] = useState(false);
   const [ending, setEnding] = useState(false);
+  // The extra that "End it now" was tapped on: asked about once before anything is taken back
+  const [endAsked, setEndAsked] = useState<PersonDetail["given"][number] | null>(null);
   const [exception, setException] = useState<{
     editing: ExceptionView | null;
   } | null>(null);
@@ -292,7 +304,7 @@ function Panel({
                   {extra.until && `, until ${dayWords(extra.until)}`}
                 </span>
                 {extra.endKey && (
-                  <Button variant="outline" className="h-9 shrink-0 px-3" disabled={ending} onClick={() => endExtra(extra.endKey as string)}>
+                  <Button variant="outline" className="h-9 shrink-0 px-3" disabled={ending} onClick={() => setEndAsked(extra)}>
                     End it now
                   </Button>
                 )}
@@ -309,6 +321,23 @@ function Panel({
           />
         </Link>
       </div>
+      <AlertDialog open={endAsked !== null} onOpenChange={(next) => !next && setEndAsked(null)}>
+        <AlertDialogContent className="rounded-[22px]">
+          <AlertDialogHeader>
+            <AlertDialogTitle>End {first}’s extra now?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {first} keeps what is already used. The rest of the {endAsked?.words} goes away today
+              {endAsked?.until ? ` instead of ${dayWords(endAsked.until)}` : ""}.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel className="h-11 rounded-full">Keep it</AlertDialogCancel>
+            <AlertDialogAction className="h-11 rounded-full" onClick={() => endExtra(endAsked?.endKey as string)}>
+              End it now
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <ExceptionSheet
         open={exception !== null}
         editing={exception?.editing ?? null}

@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 /** The People page: the list of who was stopped, one person's limits, "Say no" and "Give extra". */
 
@@ -74,16 +74,35 @@ describe('People page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
     fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '20' } });
     fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
-    expect((await screen.findByRole('alert')).textContent).toContain('They already have this extra until that day.');
+    expect((await screen.findByRole('alert')).textContent).toMatch(/Lina already has this extra until \d{1,2} \w+\. Nothing was added\./);
     // Another figure is another extra, so it is given the usual way
     fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '21' } });
-    expect(screen.queryByRole('button', { name: 'Give it again' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Add a second one' })).toBeNull();
     fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '20' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Give it again' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add a second one' }));
     const sent = () => fetchMock.mock.calls.filter(([url]) => url === '/api/admin/people/lina/extra').map(([, init]) => JSON.parse((init as { body: string }).body));
     await waitFor(() => expect(sent()).toHaveLength(2));
     expect(sent()[1]).toMatchObject({ amount: '20', again: true });
     expect(sent()[1].grantKey).not.toBe(sent()[0].grantKey);
+  });
+
+  it('asks once before an extra is ended: "Keep it" ends nothing, "End it now" does', async () => {
+    const given = [{ words: '$5 for computers', until: '2099-12-31T20:00:00.000Z', endKey: 'lot:1' }];
+    fetchMock.mockImplementation((url: string) => ok(url.startsWith('/api/admin/people?') ? list : url === '/api/admin/people/lina' ? { ...person, given } : {}));
+    const ended = () => fetchMock.mock.calls.filter(([, init]) => (init as { method?: string } | undefined)?.method === 'DELETE');
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: /Extra given/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'End it now' }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog.textContent).toContain('End Lina’s extra now?');
+    expect(dialog.textContent).toMatch(/Lina keeps what is already used\. The rest of the \$5 for computers goes away today instead of \d{1,2} Dec\./);
+    fireEvent.click(screen.getByRole('button', { name: 'Keep it' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(ended()).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'End it now' }));
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'End it now' }));
+    await waitFor(() => expect(ended()).toHaveLength(1));
+    expect(JSON.parse((ended()[0][1] as { body: string }).body)).toEqual({ key: 'lot:1' });
   });
 
   it('ends on the last second of this month or the next, or of the day picked', () => {

@@ -3,6 +3,7 @@
 // "Give Lina extra": which limit, how much, and until when. It costs the person nothing and ends by itself.
 
 import { useRef, useState } from 'react';
+import { dayWords } from './words';
 import { Button } from '@/components/ui/button';
 import { Segmented } from '@/components/ui/choice';
 import { Input } from '@/components/ui/input';
@@ -48,7 +49,7 @@ export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kin
     if (!result.ok) {
       // A plain "no" gave nothing, so the next try is a new one. No answer, or a server fault, keeps the key: it may have been given
       if (result.status === 400 || result.status === 409) pending.current = null;
-      if (result.data?.code === 'already') return setAlready({ sig, words: result.error ?? '' });
+      if (result.data?.code === 'already') return setAlready({ sig, words: `${first} already has this extra until ${dayWords(endsAt as string)}. Nothing was added.` });
       return addToast({ description: result.error ?? 'That didn’t save.', variant: 'error' });
     }
     pending.current = null;
@@ -102,7 +103,7 @@ export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kin
         <div className="grid gap-3" role="alert">
           <p className="text-sm">{already.words}</p>
           <Button type="button" variant="outline" className="h-12" disabled={saving} onClick={() => give(true)}>
-            Give it again
+            Add a second one
           </Button>
         </div>
       ) : (
