@@ -24,6 +24,7 @@ import {
 } from '@/components/ui/select';
 import { EmptyCard, Figure, Figures, LoadError, LoadingRows, PageHeader, SectionHeader, SettingSwitch } from '../../../components/ds';
 import { AppCard, type McpServer } from './app-card';
+import type { CardTestResult } from '@/lib/mcp/app-status';
 import * as cardWords from './app-card-words';
 import { ReplaceKeySheet } from './replace-key-sheet';
 import {
@@ -65,6 +66,12 @@ const onLanguage = (changed: () => void) => {
   window.addEventListener('languagechange', changed);
   return () => window.removeEventListener('languagechange', changed);
 };
+
+/** The App as the card shows it: with the Test's own answer while the list's is older. A key saved later outdates both. */
+function withLiveTest(server: McpServer, live: { result: CardTestResult; testedAt: string } | undefined): McpServer {
+  if (!live || Date.parse(server.lastTestedAt ?? '') >= Date.parse(live.testedAt)) return server;
+  return { ...server, lastTestResult: live.result, lastTestedAt: live.testedAt };
+}
 
 export default function BotMcpServersPage({ params }: { params: Promise<{ id: string }> }) {
   const router = useRouter();
@@ -180,6 +187,11 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
   const [testingId, setTestingId] = useState<string | null>(null);
   // The app whose Test could not be run at all (what a Test finds is kept by Orbit and read back with the app)
   const [testBrokeId, setTestBrokeId] = useState<string | null>(null);
+  // What a Test just answered, shown until the list holds a result at least as new (Orbit may not have been able to keep it)
+  const [liveTests, setLiveTests] = useState<Record<string, { result: CardTestResult; testedAt: string }>>({});
+  // Only the newest read of the list is applied, so one still on its way never puts back what changed since
+  const latestRead = useRef(0);
+  const readsUnderWay = useRef(0);
 
   useEffect(() => {
     async function init() {
@@ -203,6 +215,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
 
   const fetchServers = useCallback(async () => {
     if (!botId || !authChecked) return;
+    const read = ++latestRead.current;
+    readsUnderWay.current += 1;
     try {
       setLoading(true);
       setError(null);
@@ -216,11 +230,12 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
         throw new Error('Failed to fetch apps');
       }
       const data = await response.json();
-      setServers(data);
+      if (read === latestRead.current) setServers(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'An error occurred');
+      if (read === latestRead.current) setError(err instanceof Error ? err.message : 'An error occurred');
     } finally {
-      setLoading(false);
+      readsUnderWay.current -= 1;
+      if (read === latestRead.current) setLoading(false);
     }
   }, [botId, authChecked]);
 
@@ -296,6 +311,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
       setServers((prev) =>
         prev.map((s) => (s.id === server.id ? { ...s, enabled: !s.enabled } : s))
       );
+      // A read that left before this change would undo it: it is read again instead
+      if (readsUnderWay.current > 0) void fetchServers();
     } catch (err) {
       console.error('Error toggling server:', err);
     }
@@ -311,6 +328,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
       if (!response.ok) throw new Error('Failed to delete');
 
       setServers((prev) => prev.filter((s) => s.id !== serverId));
+      if (readsUnderWay.current > 0) void fetchServers();
     } catch (err) {
       console.error('Error deleting server:', err);
     }
@@ -325,6 +343,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
         method: 'POST',
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const answer = await response.json().catch(() => null);
+      if (answer?.testedAt) setLiveTests((prev) => ({ ...prev, [server.id]: { result: answer, testedAt: answer.testedAt } }));
       await fetchServers();
     } catch (err) {
       console.error('Error testing app:', err);
@@ -760,7 +780,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
             {servers.map((server) => (
               <AppCard
                 key={server.id}
-                server={server}
+                server={withLiveTest(server, liveTests[server.id])}
                 words={words}
                 arabic={arabic}
                 testing={testingId === server.id}

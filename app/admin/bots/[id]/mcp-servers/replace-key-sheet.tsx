@@ -23,7 +23,8 @@ const FIELD = 'h-[52px] rounded-2xl px-4 text-base';
  */
 export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { botId: string; server: McpServer; words: AppCardWords; arabic: boolean; onClose: (changed: boolean) => void }) {
   const apiKey = server.authType === 'api-key';
-  const start = server.keyHeader || DEFAULT_KEY_HEADER;
+  // The header as last saved: what an edit is compared with
+  const [start, setStart] = useState(server.keyHeader || DEFAULT_KEY_HEADER);
   const [key, setKey] = useState('');
   const [header, setHeader] = useState(start);
   const [busy, setBusy] = useState(false);
@@ -59,7 +60,10 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
         setError(data?.code === 'needs-https' ? words.needsHttps : (data?.error ?? words.saveFailed));
         return;
       }
-      if (data.saved) setSaved(true);
+      if (data.saved) {
+        setSaved(true);
+        if (apiKey && header.trim()) setStart(header.trim());
+      }
       // Not saved, though not refused: the app answered with an error, so nothing is known about the key
       if (!data.saved && data.check !== 'refused') {
         setError(key.trim() ? `${words.saveFailed} ${words.oldKeyKept}` : words.saveFailed);

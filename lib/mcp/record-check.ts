@@ -37,7 +37,7 @@ export async function recordCheck(botId: string, serverId: string, result: Check
     } else if (result.check === 'refused') {
       const status = result.status === 403 ? 403 : 401;
       // A list that opens to a refused call is met on a real call; one refused at the door is not
-      await reportToolSignIn(botId, serverId, { state: 'expired', at: startedAt, status, onCall: result.toolCount > 0 });
+      await reportToolSignIn(botId, serverId, { state: 'expired', at: startedAt, status, onCall: !!result.onCall });
     } else if (result.success) {
       // It answered, but nothing shows whether the key is accepted: only "didn't answer" is over
       const row = await prisma.botMcpServer.findFirst({ where: { id: serverId, botId }, select: { connectionId: true } });

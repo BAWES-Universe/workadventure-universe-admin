@@ -459,7 +459,9 @@ export async function PATCH(
     // What was found with the old key, address or headers says nothing about the new ones: the page shows "not checked" until a Test or a use
     const headersChanged =
       validatedData.headers !== undefined && JSON.stringify(Object.entries(validatedData.headers).sort()) !== JSON.stringify(Object.entries((existing.headers as Record<string, string> | null) ?? {}).sort());
-    const newKeyOrToken = effectiveAuthType !== 'oauth' && !!validatedData.authConfig;
+    // Taking the saved key or sign-in out counts too: what worked with it says nothing now
+    const cleared = validatedData.authConfig === null && !!existing.authConfig;
+    const newKeyOrToken = cleared || (effectiveAuthType !== 'oauth' && !!validatedData.authConfig);
     const movedOrSignInChanged =
       (validatedData.serverUrl !== undefined && validatedData.serverUrl !== existing.serverUrl) ||
       (validatedData.authType !== undefined && validatedData.authType !== existing.authType);

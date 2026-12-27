@@ -48,6 +48,55 @@ function app(options: { listNeedsKey?: boolean; callNeedsKey?: boolean; header?:
 const STITCH = { serverUrl: 'https://stitch.googleapis.com/mcp', authType: 'api-key', authConfig: 'enc:good-key' };
 const calls = (sent: Sent[]) => sent.filter((one) => one.method === 'tools/call').map((one) => one.tool);
 
+describe('what a Test may call, and what it makes of the answer', () => {
+  const reads = (name: string) => ({ name, annotations: { readOnlyHint: true } });
+
+  it('calls nothing whose name says it changes things, or does not say it reads, whatever its label says', async () => {
+    const sent = app({ tools: [reads('delete_project'), reads('get_or_create_project'), reads('rotate_key'), reads('sync_everything')] });
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'unchecked' });
+    expect(calls(sent)).toEqual([]);
+  });
+
+  it.each(['list_workflow_runs', 'API-get-self', 'stitch_list_projects', 'listProjects', 'whoami'])('calls %s, which reads', async (name) => {
+    const sent = app({ tools: [reads(name)] });
+    await checkMcpApp(STITCH);
+    expect(new Set(calls(sent))).toEqual(new Set([name]));
+  });
+
+  it('marks a refusal as met on a call only when something was called', async () => {
+    app();
+    expect(await checkMcpApp({ ...STITCH, keyHeader: 'X-API-Key' })).toMatchObject({ check: 'refused', onCall: true });
+
+    // The second opening is turned away: the tool was never called
+    app();
+    const answer = global.fetch as unknown as (url: string, init?: RequestInit) => Promise<Response>;
+    let openings = 0;
+    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+      const message = init?.method === 'DELETE' ? null : JSON.parse(String(init?.body));
+      const keyed = !!(init?.headers as Record<string, string>)['X-Goog-Api-Key'];
+      if (message?.method === 'initialize' && keyed && ++openings > 1) return new Response('{"error":"no"}', { status: 401 });
+      return answer(url, init);
+    }) as unknown as typeof fetch;
+    expect(await checkMcpApp(STITCH)).toMatchObject({ check: 'refused', onCall: false });
+  });
+
+  it('reads a refusal that sits past what is kept of the answer', async () => {
+    const long = `${'context '.repeat(80)}Invalid API key`;
+    app();
+    const answer = global.fetch as unknown as (url: string, init?: RequestInit) => Promise<Response>;
+    for (const body of [{ jsonrpc: '2.0', id: 'call', error: { code: -1, message: long } }, { message: long }]) {
+      const status = 'jsonrpc' in body ? 200 : 400;
+      global.fetch = jest.fn(async (url: string, init?: RequestInit) =>
+        init?.method !== 'DELETE' && JSON.parse(String(init?.body)).method === 'tools/call'
+          ? new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+          : answer(url, init)) as unknown as typeof fetch;
+      const result = await checkMcpApp(STITCH);
+      expect(result).toMatchObject({ check: 'refused' });
+      expect(result.errorBody).not.toContain('Invalid API key');
+    }
+  });
+});
+
 describe('checkMcpApp', () => {
   it('sends a key for a Google address under the header Google reads, and finds it accepted by one call that only reads', async () => {
     const sent = app();

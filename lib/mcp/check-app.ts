@@ -17,7 +17,12 @@ type Server = Parameters<typeof testMcpConnection>[0];
  * `proof` says how an `accepted` was seen: `call` is a tool that worked with the key, `list` is only that the list is refused without it.
  * A list says nothing about a refusal met on a real call: some apps check at the door only that something was sent.
  */
-export type CheckedResult = Awaited<ReturnType<typeof testMcpConnection>> & { check?: AppCheck; proof?: 'call' | 'list' };
+export type CheckedResult = Awaited<ReturnType<typeof testMcpConnection>> & {
+  check?: AppCheck;
+  proof?: 'call' | 'list';
+  /** A refusal met on a real call, which a list that opens later does not clear. */
+  onCall?: boolean;
+};
 
 /**
  * Whether nothing was said about the key: the app timed out, was not reached, or something in front of it says it is down or
@@ -37,7 +42,7 @@ export function didNotAnswer(result: CheckedResult): boolean {
 function turnedAway(result: CheckedResult): boolean {
   if (result.status === 401 || result.status === 403) return true;
   const nothingThere = [404, 405, 410].includes(result.status ?? 0);
-  return !nothingThere && [result.error, result.errorBody].some((words) => refusedAtTheDoor(words ?? '', result.status));
+  return !nothingThere && (!!result.refusedAtDoor || [result.error, result.errorBody].some((words) => refusedAtTheDoor(words ?? '', result.status)));
 }
 
 /**
@@ -76,6 +81,8 @@ export async function checkMcpApp(server: Server): Promise<CheckedResult> {
       ...result,
       success: false,
       check: 'refused',
+      // Turned away while opening again, nothing was called
+      onCall: probed.called?.result === 'refused',
       error: server.authType === 'oauth' ? 'The app refused the sign-in' : 'The app refused the key',
       status: mine.status ?? null,
       errorBody: mine.errorBody ?? null,

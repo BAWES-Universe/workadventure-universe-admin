@@ -59,6 +59,8 @@ const data = (servers: ToolSignInNoticeData['servers']): ToolSignInNoticeData =>
 const at = (iso: string) => ({ id: 'x', name: 'x', kind: 'oauth' as const, at: iso });
 
 /** A failure counts only when it is newer than the last reconnect and the last call that worked */
+// What an "ok" clears is never what belongs to a key saved after it
+const ofThisKey = (when: Date) => ({ AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: when } }] }] });
 const newerThan = (when: Date) => ({ AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: when } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: when } }] }] });
 
 describe('a real call', () => {
@@ -80,6 +82,22 @@ describe('a real call', () => {
     // A call from before a new key or sign-in writes nothing: the time of the last reconnect is part of the rule
     const where = { id: 's1', botId: 'bot-1', AND: [{ OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: T2 } }] }, { OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: T2 } }] }] };
     expect(db.botMcpServer.updateMany.mock.calls).toEqual([[{ where, data: { lastWorkedAt: T2 } }]]);
+  });
+
+  it('compares the reconnect with the earlier time, when the report says how long ago', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ connectionId: null, signInLostAt: null, noAnswerAt: null, connection: null });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    const keyAt = new Date(T2.getTime() - 1000);
+    await noteToolWorked('bot-1', 's1', T2, keyAt);
+    expect(db.botMcpServer.updateMany.mock.calls[0][0].where.AND[1]).toEqual({ OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: keyAt } }] });
+  });
+
+  it('finishes cards an earlier report left unfinished, though there is nothing left to clear', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ connectionId: null, signInLostAt: null, noAnswerAt: null, connection: null });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    db.botMcpServer.findUnique.mockResolvedValue({ botId: 'bot-1', signInLostAt: null, noticesPendingAt: null });
+    await noteToolWorked('bot-1', 's1', T2);
+    expect(db.botMcpServer.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 's1' } }));
   });
 
   it('clears a refusal saved between its first look and its own write', async () => {
@@ -255,8 +273,8 @@ describe('the bot server’s report', () => {
     expect(await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T1 })).toEqual({ changed: false });
     const [, lost, unanswered] = db.botMcpServer.updateMany.mock.calls.map(([call]) => call);
     // A list alone never clears a key turned away on a real call
-    expect(lost.where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 }, NOT: { signInLostOnCall: true, authType: { not: 'oauth' } } });
-    expect(unanswered.where).toEqual({ id: 's1', botId: 'bot-1', noAnswerAt: { lte: T1 } });
+    expect(lost.where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 }, ...ofThisKey(T1), NOT: { signInLostOnCall: true, authType: { not: 'oauth' } } });
+    expect(unanswered.where).toEqual({ id: 's1', botId: 'bot-1', noAnswerAt: { lte: T1 }, ...ofThisKey(T1) });
     expect(unanswered.data).toEqual({ noAnswerAt: null });
     expect(addNotice).not.toHaveBeenCalled();
     expect(dismissed()).toEqual([]);
@@ -266,7 +284,7 @@ describe('the bot server’s report', () => {
     db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
     db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
     await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T1, proven: true });
-    expect(db.botMcpServer.updateMany.mock.calls[1][0].where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 } });
+    expect(db.botMcpServer.updateMany.mock.calls[1][0].where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 }, ...ofThisKey(T1) });
   });
 
   it('"ok" also clears a "didn’t answer" from before it, and tells nobody', async () => {

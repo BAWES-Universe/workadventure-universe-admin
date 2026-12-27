@@ -635,6 +635,21 @@ describe('/api/bots/[id]/mcp-servers', () => {
       expect(prisma.botMcpServer.update).not.toHaveBeenCalled();
     });
 
+    it('counts taking the saved key out as a change: what worked with it is forgotten', async () => {
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com', authType: 'bearer', authConfig: 'encrypted:old', enabled: true,
+      });
+      (prisma.botMcpServer.update as jest.Mock).mockResolvedValue({ id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, createdAt: new Date(), updatedAt: new Date() });
+      const request = new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ authConfig: null }),
+      });
+      await PATCH(request, { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) });
+      expect((prisma.botMcpServer.update as jest.Mock).mock.calls[0][0].data).toMatchObject({ authConfig: null, lastWorkedAt: null, lastTestedAt: null });
+      expect(markToolReconnected).toHaveBeenCalledWith(MOCK_SERVER_ID, MOCK_USER_ID);
+    });
+
     it('should re-encrypt authConfig when it changes', async () => {
       (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
         id: MOCK_SERVER_ID,

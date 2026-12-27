@@ -151,18 +151,31 @@ export async function POST(
           keyHeader: server.keyHeader,
         });
 
-    // A key or address saved while this ran was not what was tested: nothing of it is kept
+    // A key, sign-in or address saved while this ran was not what was tested: nothing of it is kept
     // When it can't be read again, nothing is kept: the Test's answer is still given
-    const now = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { serverUrl: true, authType: true, authConfig: true, keyHeader: true, headers: true } }).catch((dbError) => {
+    const again = await prisma.botMcpServer.findUnique({ where: { id: serverId }, include: WITH_CONNECTION }).catch((dbError) => {
       console.error('Failed to read the app again after its test:', dbError);
-      return null;
+      return undefined;
     });
+    const now = again ? effectiveServer(again) : again;
     const sorted = (headers: unknown) => JSON.stringify(Object.entries((headers as Record<string, string> | null) ?? {}).sort());
-    const stale = !now || sorted(now.headers) !== sorted(row.headers) || now.serverUrl !== row.serverUrl || now.authType !== row.authType || now.keyHeader !== row.keyHeader || (row.authType !== 'oauth' && now.authConfig !== row.authConfig);
-    if (!stale) {
+    // The sign-in may be the one the Test started with, or the one it renewed itself
+    const replaced =
+      now === null ||
+      (!!now &&
+        (sorted(now.headers) !== sorted(server.headers) ||
+          now.serverUrl !== server.serverUrl ||
+          now.authType !== server.authType ||
+          now.keyHeader !== server.keyHeader ||
+          (now.authConfig !== server.authConfig && now.authConfig !== authConfigForTest)));
+    if (again && now && !replaced) {
       await recordCheck(botId, serverId, result, startedAt);
       try {
-        await prisma.botMcpServer.update({ where: { id: serverId }, data: { lastTestedAt: new Date(), lastTestResult: storedResult(result) } });
+        // Dated by when the Test began, so a key saved since is newer than it; written only onto the row as it was just read
+        await prisma.botMcpServer.updateMany({
+          where: { id: serverId, serverUrl: again.serverUrl, authType: again.authType, authConfig: again.authConfig, keyHeader: again.keyHeader },
+          data: { lastTestedAt: startedAt, lastTestResult: storedResult(result) },
+        });
       } catch (dbError) {
         console.error('Failed to persist MCP test result:', dbError);
         // Don't fail the request — the test already completed
@@ -170,7 +183,11 @@ export async function POST(
     }
 
     // The field shapes are for the owner's "what others may ask for" page only (lib/app-share-owner.ts), not for this answer
-    return NextResponse.json({ ...result, tools: undefined, probe: undefined, called: undefined }, { headers: corsHeaders(request) });
+    // `testedAt` lets the page show this answer even where it could not be kept; not for what was replaced meanwhile
+    return NextResponse.json(
+      { ...result, tools: undefined, probe: undefined, called: undefined, refusedOnCall: undefined, refusedAtDoor: undefined, onCall: undefined, ...(replaced ? {} : { testedAt: startedAt.toISOString() }) },
+      { headers: corsHeaders(request) }
+    );
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders(request) });
