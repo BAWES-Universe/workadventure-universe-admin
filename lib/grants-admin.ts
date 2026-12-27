@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { getMeterSettings, saveMeterSettings, scheduleMemberAllowance } from '@/lib/meter';
-import { getServerLimits, type ServerLimits } from '@/lib/bot-limits';
-import { FAIR_USAGE_WINDOW_HOURS } from '@/lib/bot-limit-values';
+import { getServerLimits } from '@/lib/bot-limits';
+import { FAIR_USAGE_WINDOW_HOURS, type ServerLimits } from '@/lib/bot-limit-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
 import { answerFromSharedCredit } from '@/lib/credit-issue';
 import { answerRequestsOfMany, reopenRequests } from '@/lib/meter-requests';

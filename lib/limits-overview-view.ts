@@ -27,15 +27,14 @@ const MOST_WORDS: Record<MostUsed, string> = {
 };
 
 /**
- * How what each person gets compares with use. With `of`: of the people who used any of it, how many used the amount saved now or
- * more. Without: how many were turned away, as recorded.
+ * How what each person gets compares with use. `count` is of people a limit turned away, as recorded. With `of`, it is out of the
+ * people who used any or were turned away; `count` is null for a month that is not wholly on record, and only `most` is said.
  */
 export interface RanOut {
-  count: number;
-  /** People who used any of it; null when `count` is of those turned away. */
+  count: number | null;
   of: number | null;
   period: 'last month' | 'this month';
-  /** Said only when it holds for more than half of them; null otherwise or when not known. */
+  /** How much most of those who used any used of the amount saved now; null when no one line holds or it is not known. */
   most: MostUsed | null;
 }
 
@@ -77,11 +76,9 @@ export function bytesWords(bytes: number | null): string {
   return `${+(bytes / 1024 ** 2).toFixed(1)} MB`;
 }
 
-/** "2 of 140 people used this much or more last month." and how much most used; or "1 person ran out this month." */
+/** "2 of 140 people ran out last month." and how much most used; "1 person ran out this month."; or only how much most used. */
 export function ranOutWords(stat: RanOut): string {
-  const first =
-    stat.of === null
-      ? `${stat.count.toLocaleString('en')} ${stat.count === 1 ? 'person' : 'people'} ran out ${stat.period}.`
-      : `${stat.count.toLocaleString('en')} of ${stat.of.toLocaleString('en')} people used this much or more ${stat.period}.`;
-  return stat.most === null ? first : `${first} ${MOST_WORDS[stat.most]}`;
+  const who = (count: number) => (stat.of === null ? `${count.toLocaleString('en')} ${count === 1 ? 'person' : 'people'}` : `${count.toLocaleString('en')} of ${stat.of.toLocaleString('en')} people`);
+  const first = stat.count === null ? null : `${who(stat.count)} ran out ${stat.period}.`;
+  return [first, stat.most === null ? null : MOST_WORDS[stat.most]].filter(Boolean).join(' ');
 }

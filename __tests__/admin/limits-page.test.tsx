@@ -56,7 +56,7 @@ describe('Limits page', () => {
     const sheet = await screen.findByRole('dialog');
     const about = document.getElementById(sheet.getAttribute('aria-describedby') as string)?.textContent as string;
     expect(within(sheet).getAllByText(about)).toHaveLength(1);
-    expect(within(sheet).getByTestId('limits-ran-out').textContent).toContain('2 of 140 people used this much or more last month. Most used less than a third.');
+    expect(within(sheet).getByTestId('limits-ran-out').textContent).toContain('2 of 140 people ran out last month. Most used less than a third.');
     fireEvent.change(within(sheet).getByRole('textbox', { name: 'App uses for each person' }), { target: { value: '3.50' } });
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/meter-settings', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ appUseMemberCeilingMicros: 3_500_000 }) })));

@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/db';
 import { overview as grantsOverview } from '@/lib/grants-admin';
 import { getServerLimitsOrThrow } from '@/lib/bot-limits';
+import { stopsRecordedFrom } from '@/lib/limit-stops';
 import { getMeterSettingsStrict } from '@/lib/meter';
 import { envelopeIn } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
@@ -9,7 +10,7 @@ import type { LimitsOverview, MostUsed, RanOut } from '@/lib/limits-overview-vie
 
 /** What the short Limits page shows: what each person gets, what everyone shares, and how last month compares with it. Reads only. */
 
-type Spent = { total: bigint };
+type Spent = { person: string; total: bigint };
 
 /** How much more than half of the people used, of the limit; null when no one line holds for most of them. */
 function mostUsed(totals: number[], limit: number): MostUsed | null {
@@ -22,13 +23,16 @@ function mostUsed(totals: number[], limit: number): MostUsed | null {
 }
 
 /**
- * How last month's use compares with the amount saved now. It says who used that much or more, never who was stopped: the amount
- * may have been another then, a person may have had extra on top of it, and a use can be turned away before the amount is reached.
+ * Last month, per person. How many ran out is counted from what was recorded when a limit turned them away, never worked out from
+ * what they spent: the amount may have been another then, they may have had extra, and a use can be turned away before it is all
+ * used. With no record of the whole month (`stopped` is null) there is no count. "Most used" compares spending with the amount now.
  */
-function comparedWithNow(rows: Spent[], limit: number | null): RanOut | undefined {
-  if (limit === null || limit <= 0 || rows.length === 0) return undefined;
-  const totals = rows.map((row) => Number(row.total));
-  return { count: totals.filter((total) => total >= limit).length, of: totals.length, period: 'last month', most: mostUsed(totals, limit) };
+function lastMonth(spent: Spent[], stopped: { person: string }[] | null, limit: number | null): RanOut | undefined {
+  const people = new Set([...spent.map((row) => row.person), ...(stopped ?? []).map((row) => row.person)]);
+  if (people.size === 0) return undefined;
+  const most = limit === null || limit <= 0 || spent.length === 0 ? null : mostUsed(spent.map((row) => Number(row.total)), limit);
+  if (stopped === null && most === null) return undefined;
+  return { count: stopped === null ? null : stopped.length, of: people.size, period: 'last month', most };
 }
 
 export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsOverview> {
@@ -38,7 +42,7 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
   const month = monthOf(now);
   const last = monthOf(new Date(month.start.getTime() - 1));
 
-  const [apps] = await prisma.$queryRaw<Spent[]>`
+  const [apps] = await prisma.$queryRaw<{ total: bigint }[]>`
     SELECT COALESCE(SUM("cost_micros"), 0)::bigint AS total FROM "meter_events"
     WHERE "pool" = 'chat' AND "kind" = 'app_use' AND "route" = 'app' AND "payer_kind" = 'universe'
       AND "occurred_at" >= ${month.start} AND "occurred_at" < ${month.end}
@@ -47,16 +51,34 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
   const envelope = await prisma.$transaction((tx) => envelopeIn(tx, now, settings));
 
   const appsLast = await prisma.$queryRaw<Spent[]>`
-    SELECT COALESCE(SUM("cost_micros"), 0)::bigint AS total FROM "meter_events"
+    SELECT "person_id" AS person, COALESCE(SUM("cost_micros"), 0)::bigint AS total FROM "meter_events"
     WHERE "pool" = 'chat' AND "kind" = 'app_use' AND "route" = 'app' AND "payer_kind" = 'universe' AND "person_id" IS NOT NULL
       AND "occurred_at" >= ${last.start} AND "occurred_at" < ${last.end}
       AND COALESCE("detail"->>'capExempt', 'false') <> 'true'
     GROUP BY "person_id"`;
   const computersLast = await prisma.$queryRaw<Spent[]>`
-    SELECT COALESCE(SUM("cost_micros"), 0)::bigint AS total FROM "meter_events"
+    SELECT "person_id" AS person, COALESCE(SUM("cost_micros"), 0)::bigint AS total FROM "meter_events"
     WHERE "pool" = 'computer' AND "payer_kind" = 'universe' AND "person_id" IS NOT NULL
       AND "occurred_at" >= ${last.start} AND "occurred_at" < ${last.end}
     GROUP BY "person_id"`;
+  // Who their own limit turned away last month. Kept only from when recording began, so an earlier month has no answer
+  const since = await stopsRecordedFrom();
+  const recorded = since !== null && since <= last.start;
+  const days = { from: last.start.toISOString().slice(0, 10), to: last.end.toISOString().slice(0, 10) };
+  const appsStopped = recorded
+    ? await prisma.$queryRaw<{ person: string }[]>`
+        SELECT DISTINCT "person_id" AS person FROM "limit_stops"
+        WHERE "product" = 'apps' AND "reason" = 'person' AND "person_id" <> '' AND "day" >= ${days.from}::date AND "day" < ${days.to}::date`
+    : null;
+  // A computer job is turned away before it starts (limit_stops), paused while it runs, or ended
+  const computersStopped = recorded
+    ? await prisma.$queryRaw<{ person: string }[]>`
+        SELECT "person_id" AS person FROM "limit_stops"
+        WHERE "product" = 'computer' AND "reason" = 'person' AND "person_id" <> '' AND "day" >= ${days.from}::date AND "day" < ${days.to}::date
+        UNION SELECT "person_id" FROM "computer_jobs" WHERE "ended_by" = 'allowance' AND "ended_at" >= ${last.start} AND "ended_at" < ${last.end}
+        UNION SELECT j."person_id" FROM "computer_job_pauses" p JOIN "computer_jobs" j ON j."id" = p."job_id"
+          WHERE p."why" = 'allowance' AND p."at" >= ${last.start} AND p."at" < ${last.end}`
+    : null;
   const [replies] = await prisma.$queryRaw<{ people: bigint }[]>`
     SELECT COUNT(DISTINCT "person_id")::bigint AS people FROM "limit_stops"
     WHERE "product" = 'replies' AND "reason" = 'person' AND "person_id" <> '' AND "day" >= ${month.start.toISOString().slice(0, 10)}::date`;
@@ -81,8 +103,8 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
     stats: {
       // Only those turned away are known for replies; nothing is said when the records hold none
       aiReplies: repliesOut > 0 ? { count: repliesOut, of: null, period: 'this month', most: null } : undefined,
-      computers: comparedWithNow(computersLast, settings.memberAllowanceMicros),
-      appUses: comparedWithNow(appsLast, settings.appUseMemberCeilingMicros),
+      computers: lastMonth(computersLast, computersStopped, settings.memberAllowanceMicros),
+      appUses: lastMonth(appsLast, appsStopped, settings.appUseMemberCeilingMicros),
     },
   };
 }
