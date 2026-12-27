@@ -9,6 +9,9 @@ const createJestConfig = nextJest({
 const customJestConfig = {
   setupFilesAfterEnv: ['<rootDir>/jest.setup.js'],
   testEnvironment: 'node', // Use node for API tests, not jsdom
+  // Jest 30 wraps what a test file left on globalThis (lib/db.ts keeps the Prisma client there) in getters that warn once the file has ended. Reading
+  // `constructor` to write that warning asks the Prisma client again, so work still running then overflows the stack and kills the worker
+  testEnvironmentOptions: { globalsCleanup: 'off' },
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/$1',
   },
