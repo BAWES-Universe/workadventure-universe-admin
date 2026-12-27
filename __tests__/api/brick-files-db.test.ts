@@ -22,7 +22,7 @@ import { GET as listFiles } from '@/app/api/bricks/[id]/files/route';
 import { DELETE as deleteFile } from '@/app/api/bricks/[id]/files/[fileId]/route';
 import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/route';
 import { POST as forget } from '@/app/api/bots/[id]/forget/route';
-import { confirmFileRemovals, deleteFileRows, deleteSentFile, dropRefusedCopy, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
+import { confirmFileRemovals, deleteFileRows, deleteSentFile, dropRefusedCopy, goingCopies, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
 import { addFile, passBotGate, pruneGoneFiles } from '@/lib/bot-files';
 
@@ -681,6 +681,38 @@ run('a Brick’s files (real database)', () => {
     expect(await listed()).toEqual([mine.fileId, refused.fileId].sort());
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   }, 30_000);
+
+  it('looks at a batch at a time, so what still waits never keeps what can go from going, and adds go on beside it', async () => {
+    await prisma.botFile.deleteMany({ where: { botId: { in: [brickId, otherBrickId] } } });
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    // 1,200 that a file row still names, listed before the 3 that nothing names
+    const idOf = (n: number) => `${uploaderId(500_000 + n)}.pdf`;
+    const held = Array.from({ length: 1200 }, (_, n) => idOf(n));
+    const free = [idOf(2000), idOf(2001), idOf(2002)];
+    await prisma.botFile.createMany({
+      data: held.map((fileId, n) => ({ botId: otherBrickId, number: 500_000 + n, ownerId: people.omar.id, source: 'person', kind: 'document', name: 'a.pdf', sizeBytes: 1, bucket: 'refs', fileId, chatKind: 'dm', chatRef: 'room-1', seenBy: [] })),
+    });
+    const at = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+    await prisma.botFileRemoval.createMany({ data: held.map((fileId) => ({ botId: brickId, bucket: 'refs', fileId, turnAt: at(10) })) });
+    await prisma.botFileRemoval.createMany({ data: free.map((fileId) => ({ botId: brickId, bucket: 'refs', fileId, turnAt: at(5) })) });
+    const took: number[] = [];
+    const handout = async () => {
+      const started = Date.now();
+      // A file is added while the handout runs, as the bot server does all day
+      const [ids] = await Promise.all([listed(), prisma.$transaction((tx) => goingCopies(tx, [idOf(3000)]))]);
+      took.push(Date.now() - started);
+      return ids;
+    };
+    expect(await handout()).toEqual([]);
+    expect(await handout()).toEqual([]);
+    expect(await handout()).toEqual(free);
+    // The bot server gives a request 10 seconds
+    expect(Math.max(...took)).toBeLessThan(10_000);
+    // Handed out and not confirmed: it comes again, in its turn
+    expect([await handout(), await handout(), await handout()].flat().sort()).toEqual(free);
+    await prisma.botFile.deleteMany({ where: { botId: otherBrickId } });
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  }, 60_000);
 
   it('the release step for going back moves to the older table only what nothing names', async () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });

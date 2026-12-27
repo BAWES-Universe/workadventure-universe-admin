@@ -3330,6 +3330,7 @@ model BotFile {
   @@index([botId, chatKind, chatRef])
   @@index([botId, personRef])
   @@index([expiresAt])
+  @@index([fileId])
   @@map("bot_files")
 }
 
@@ -3359,11 +3360,14 @@ model BotFileRemoval {
   handedAt      DateTime? @map("handed_at")
   // Confirmed gone: the row stays, so nothing comes to name the stored file again
   removedAt     DateTime? @map("removed_at")
+  // When a handout last looked at it, or when it was listed: the longest waiting is looked at first
+  turnAt        DateTime  @default(now()) @map("turn_at")
 
   @@unique([bucket, fileId])
   @@index([createdAt])
   @@index([removedAt, createdAt])
   @@index([fileId])
+  @@index([removedAt, turnAt])
   @@map("bot_file_removal_queue")
 }
 

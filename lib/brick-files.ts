@@ -322,32 +322,27 @@ function isElsewhere(url: string, ours: Set<string> | null): boolean {
   }
 }
 
+// The last part of a kept link or listed id, as the indexes hold it (migration bot_file_removal_turns): these read exactly as
+// there, or every look reads both tables whole
+const ROW_LINK_ID = Prisma.sql`left(regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', ''), 300)`;
+/** A list keeps a link as it was sent, so a backslash (chr 92) is read as the "/" an address takes it for. */
+const LISTED_LINK_ID = Prisma.sql`left(regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', ''), 300)`;
+const LISTED_FILE_ID = Prisma.sql`left(regexp_replace("file_id", '^.*/', ''), 300)`;
+
 /**
- * Of the kept links that end in one of the `wanted` ids, in file rows and in nearby lists, those that are somebody else's.
- * Read under the delete lock. A link that arrives after this read holds its file.
+ * Which of these uploader ids a file row names, by its id or at the end of its link, and which a list of what was shared in
+ * a nearby chat names, whoever's list it is. A link counts unless it is somebody else's (isElsewhere).
  */
-async function linksElsewhere(tx: Prisma.TransactionClient, wanted: Prisma.Sql): Promise<string[]> {
-  const kept = await tx.$queryRaw<{ link: string }[]>`
-    SELECT DISTINCT "link" FROM (
-      SELECT "url" AS "link" FROM "bot_files" WHERE "url" IS NOT NULL
-      UNION ALL SELECT "link" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
-    ) AS "kept"
-    WHERE regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') IN (${wanted})`;
+async function namedAmong(tx: Prisma.TransactionClient, ids: string[]): Promise<{ rows: Set<string>; lists: Set<string> }> {
+  const found = await tx.$queryRaw<{ id: string; link: string | null; list: boolean }[]>`
+    SELECT "file_id" AS "id", NULL AS "link", false AS "list" FROM "bot_files" WHERE "file_id" IN (${Prisma.join(ids)})
+    UNION ALL SELECT ${ROW_LINK_ID}, "url", false FROM "bot_files" WHERE ${ROW_LINK_ID} IN (${Prisma.join(ids)})
+    UNION ALL SELECT ${LISTED_LINK_ID}, "link", true FROM "nearby_shared_items" WHERE ${LISTED_LINK_ID} IN (${Prisma.join(ids)})
+    UNION ALL SELECT ${LISTED_FILE_ID}, NULL, true FROM "nearby_shared_items" WHERE ${LISTED_FILE_ID} IN (${Prisma.join(ids)})`;
   const ours = uploaderHosts();
-  return kept.map((row) => row.link).filter((link) => isElsewhere(link, ours));
+  const held = found.filter((one) => one.link === null || !isElsewhere(one.link, ours));
+  return { rows: new Set(held.filter((one) => !one.list).map((one) => one.id)), lists: new Set(held.filter((one) => one.list).map((one) => one.id)) };
 }
-
-/** The id each file row's kept link ends in, leaving out the links that are `elsewhere`. */
-const rowLinkIds = (elsewhere: string[]) =>
-  Prisma.sql`SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') AS "id" FROM "bot_files" WHERE "url" IS NOT NULL AND "url" <> ALL(${elsewhere}::text[])`;
-
-/**
- * The uploader ids that lists of what was shared in nearby chats name, whoever's list it is, leaving out the links that are
- * `elsewhere`. A list keeps a link as it was sent, so a backslash (chr 92) is read as the "/" an address takes it for; a
- * file row's link is kept written out.
- */
-const listedIds = (elsewhere: string[]) => Prisma.sql`SELECT regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL AND "link" <> ALL(${elsewhere}::text[])
-      UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL`;
 
 /**
  * A direct chat's row that nobody proved theirs (a file the Brick only sent on) takes nothing with it when it goes, so it is
@@ -357,10 +352,11 @@ const ONLY_POINTS = { chatKind: 'dm', uploadProven: false, source: { not: 'perso
 
 /** Which of these uploader ids a file row's kept link to the uploader ends in, leaving out the rows that only point at it. */
 async function linksNaming(tx: Prisma.TransactionClient, ids: string[]): Promise<Set<string>> {
-  const elsewhere = await linksElsewhere(tx, Prisma.join(ids));
-  const named = await tx.$queryRaw<{ id: string }[]>`
-    SELECT "id" FROM (${rowLinkIds(elsewhere)} AND NOT ("chat_kind" = 'dm' AND NOT "upload_proven" AND "source" <> 'person')) AS "named" WHERE "id" IN (${Prisma.join(ids)})`;
-  return new Set(named.map((row) => row.id));
+  const named = await tx.$queryRaw<{ id: string; link: string }[]>`
+    SELECT ${ROW_LINK_ID} AS "id", "url" AS "link" FROM "bot_files"
+    WHERE ${ROW_LINK_ID} IN (${Prisma.join(ids)}) AND NOT ("chat_kind" = 'dm' AND NOT "upload_proven" AND "source" <> 'person')`;
+  const ours = uploaderHosts();
+  return new Set(named.filter((one) => !isElsewhere(one.link, ours)).map((one) => one.id));
 }
 
 /** Deletes that can queue a stored file take turns, so of two that take the last two rows naming it, the second queues it. */
@@ -543,34 +539,56 @@ export interface FileRemoval {
   fileId: string;
 }
 
+/** The most waiting removals one handout looks at: what it does while deletes and adds wait stays this small, whatever waits. */
+const LOOKED_AT = 500;
+
 /**
- * What the bot server still has to take out of the uploader, the oldest first. A link holds a file only when it may be the
- * uploader's (isElsewhere). Each is marked as handed out here, under the
- * same turn as the deletes: a reference that got in first keeps the copy, and after this none is taken (goingCopies). One
- * the bot server has confirmed stays marked for good, so a link somebody saved is never taken again. One whose stored file a file row still names,
- * by its id or at the end of its link, waits: however that last row goes, the file is handed out then. One that was listed
- * by itself (a Forget, days up, a refused add) also waits while a list of what was shared nearby names it.
+ * What the bot server still has to take out of the uploader. Each is marked as handed out here, under the same turn as the
+ * deletes: a reference that got in first keeps the copy, and after this none is taken (goingCopies). One the bot server has
+ * confirmed stays marked for good, so a link somebody saved is never taken again. One whose stored file a file row still
+ * names, by its id or at the end of its link, waits: however that last row goes, the file is handed out then. One that was
+ * listed by itself (a Forget, days up, a refused add) also waits while a list of what was shared nearby names it. A link
+ * holds a file only when it may be the uploader's (isElsewhere).
+ *
+ * One handout looks at those that have waited longest for a turn. What it looks at goes to the back, so what still waits
+ * never stands in front of what can go.
  *
  * The older table holds what the release before listed. It is handed out as that release does, at once, and nothing is added
  * to it: that release hands out every row of it, also while an old and a new server run side by side or after going back.
  */
 export async function pendingFileRemovals(botId?: string, take = 100): Promise<FileRemoval[]> {
+  const of = botId ? { botId } : {};
+  // Nothing waits: the deletes and the adds are not made to
+  const [queued, older] = await Promise.all([
+    prisma.botFileRemoval.findFirst({ where: { ...of, removedAt: null }, select: { id: true } }),
+    prisma.botFileRemovalEarlier.findFirst({ where: of, select: { id: true } }),
+  ]);
+  if (!queued && !older) return [];
   return prisma.$transaction(
     async (tx) => {
       await lockStoredDeletes(tx);
-      const elsewhere = await linksElsewhere(tx, Prisma.sql`SELECT "file_id" FROM "bot_file_removal_queue" WHERE "removed_at" IS NULL`);
-      const asked = await tx.$queryRaw<FileRemoval[]>`
-    WITH "named" AS (SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL UNION ALL ${rowLinkIds(elsewhere)}),
-      "listed" AS (${listedIds(elsewhere)})
-    SELECT "id", "bucket", "fileId" FROM (
-      SELECT r."id", r."bucket", r."file_id" AS "fileId", r."created_at" FROM "bot_file_removal_queue" r
-      WHERE r."removed_at" IS NULL AND NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
-      AND NOT EXISTS (SELECT 1 FROM "listed" l WHERE r."waits_for_lists" AND l."id" = r."file_id") ${botId ? Prisma.sql`AND r."bot_id" = ${botId}` : Prisma.empty}
-      UNION ALL
-      SELECT e."id", e."bucket", e."file_id", e."created_at" FROM "bot_file_removals" e ${botId ? Prisma.sql`WHERE e."bot_id" = ${botId}` : Prisma.empty}
-    ) AS "asked"
-    ORDER BY "created_at" LIMIT ${take}`;
-      if (asked.length > 0) await tx.botFileRemoval.updateMany({ where: { id: { in: asked.map((row) => row.id) }, handedAt: null }, data: { handedAt: new Date() } });
+      const asked: FileRemoval[] = await tx.botFileRemovalEarlier.findMany({ where: of, select: { id: true, bucket: true, fileId: true }, orderBy: { createdAt: 'asc' }, take });
+      const waiting = await tx.botFileRemoval.findMany({
+        where: { ...of, removedAt: null },
+        select: { id: true, bucket: true, fileId: true, waitsForLists: true },
+        orderBy: [{ turnAt: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+        take: LOOKED_AT,
+      });
+      if (waiting.length === 0) return asked;
+      const named = await namedAmong(tx, waiting.map((one) => one.fileId));
+      const looked: string[] = [];
+      const handed: string[] = [];
+      for (const { id, bucket, fileId, waitsForLists } of waiting) {
+        const waits = named.rows.has(fileId) || (waitsForLists && named.lists.has(fileId));
+        // One that can go and has no room here keeps its place for the next handout
+        if (!waits && asked.length >= take) continue;
+        looked.push(id);
+        if (waits) continue;
+        asked.push({ id, bucket, fileId });
+        handed.push(id);
+      }
+      await tx.botFileRemoval.updateMany({ where: { id: { in: looked } }, data: { turnAt: new Date() } });
+      await tx.botFileRemoval.updateMany({ where: { id: { in: handed }, handedAt: null }, data: { handedAt: new Date() } });
       return asked;
     },
     { timeout: 120_000 },
