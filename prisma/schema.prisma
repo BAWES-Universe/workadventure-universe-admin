@@ -5633,8 +5633,12 @@ model BrickWorkCard {
   status           String    @default("queued")
   reason           String?
   attempts         Int       @default(0)
+  // Tries are counted from here: the attempt at which an approved App step let the job go on
+  resumedAfter     Int       @default(0) @map("resumed_after")
   claim            String?
   leaseUntil       DateTime? @map("lease_until")
+  // The place an admitted run keeps in the owner's shared AI share, which ending the job does not free
+  heldUntil        DateTime? @map("held_until")
   endedAt          DateTime? @map("ended_at")
   deliveredAt      DateTime? @map("delivered_at")
   deliveredEventId String?   @map("delivered_event_id")

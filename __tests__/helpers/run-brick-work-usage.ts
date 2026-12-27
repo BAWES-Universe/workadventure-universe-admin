@@ -32,7 +32,7 @@ async function main() {
       const room = async (places: number, time = now) => (await goalsRoom(ownerId, time, prisma, { signedIn: places * 2, goalsShare: 50, windowHours: 1 })).ok;
       const initial = {
         fromId: 'starter', toId, ownerId, toName: 'Build', ask: 'Describe the design', roomId: '!demo:test', matrixUserId: '@owner:test',
-        status: 'claimed', attempts: 1, claim: 'one', leaseUntil: later, toRoute: own, admitted: { 1: own },
+        status: 'claimed', attempts: 1, claim: 'one', leaseUntil: later, heldUntil: later, toRoute: own, admitted: { 1: own },
       };
       const { id } = await prisma.brickWorkCard.create({ data: { ...initial, jobKey: 'one', pairKey: 'pair' } });
       await prisma.brickWorkCard.create({ data: {
@@ -111,7 +111,9 @@ async function main() {
       await prisma.brickWorkCard.update({ where: { id }, data: { attempts: 3, claim: 'three', admitted: { 1: own, 2: fallback, 3: fallback } } });
       assert.equal(await room(2), false, 'old attempt cannot release a new reservation');
       await prisma.brickWorkCard.update({ where: { id }, data: { status: 'stopped', pairKey: null } });
-      assert.equal(await room(2), true, 'receipt delivery does not hold a model reservation');
+      assert.equal(await room(2), false, 'Stop does not free the place of a call that may still be running');
+      await prisma.brickWorkCard.update({ where: { id }, data: { heldUntil: null } });
+      assert.equal(await room(2), true, 'a run handed back holds no place while its outcome waits to be sent');
       const stopped = { providerId: fallback.provider, eventId: '3.1' };
       assert.equal(await report(stopped), 200);
       assert.equal(await report(stopped), 200);
