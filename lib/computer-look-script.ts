@@ -582,15 +582,19 @@ def crossing_lines(handle, opened_at):
 PASSWORD_LIST = re.compile(r'(?i)^\ufeff?(?:"?[\w .-]{0,40}"?[,;\t]){0,30}"?(?:login[_ ]?)?password"?(?:[,;\t]"?[\w .-]{0,40}"?){0,30}\s*$')
 
 # In notes (not code or markup) a line that speaks of a password is hidden whole, however the value is written: the card says those lines are hidden, and no list of shapes
-# finds every way of writing one down. Code keeps to the shapes above, or nothing of a program about signing in could be read. Inside notes a line passes for code only
-# when the whole of it is built as code: a password can hold any punctuation, and a sentence can begin with "if" or "for"
+# finds every way of writing one down. A program keeps to the shapes above, or nothing of one about signing in could be read; it is told by its ending alone, because no look
+# at a line can prove it is not a sentence. Its comments are sentences, and are judged as notes
 NOTES = ('', '.txt', '.text', '.md', '.markdown', '.csv', '.tsv', '.log', '.rtf', '.org', '.eml', '.note', '.notes')
 CODE_SHAPE = re.compile(r'^\s*(?:<|//|(?:const|let|var|import|from|export|function|public|private)\b)|[;{}]\s*$|\)\s*:?\s*$|\w\(')
-# A whole line of a program: a statement with its end, a block that calls something or tests one name, a call that ends as a statement or takes nothing, or a tag from end to end. Matched without trailing space
-CODE_WHOLE = re.compile(r'\s*(?:(?:const|let|var|import|from|export|function|public|private|return)\b(?=.*[=(]).*[{;]|(?:if|elif|while|for|with|else|def|class|except|match|case)\b(?=\s*\(|.*\w\().*(?:\{|\)\s*:?)|(?:if|elif|while)\s+(?:not\s+)?[\w.]+(?:\s*(?:==|!=|<=|>=|<|>)\s*[\w.]+|\s+is(?:\s+not)?\s+None)?\s*:|[A-Za-z_$][\w$.]*\(.*\)\s*[;{]|[A-Za-z_$][A-Za-z_$.]*\(\)|<[A-Za-z/!?].*>)$')
-
-# What is run or served. Only there is a line let through for looking like code: any other file read as notes for its name may be a list of passwords
+LINE_COMMENT = re.compile(r'\s*(?:#|//|/\*|\*|<!--|--)')
+# What is run or served. Only there is a line let through for looking like code: any other file read as notes may hold a password on any line
 PROGRAMS = ('.py', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.java', '.kt', '.go', '.rs', '.rb', '.php', '.c', '.h', '.cpp', '.hpp', '.cs', '.swift', '.sh', '.sql', '.html', '.vue', '.svelte')
+
+# A line of markup: tags from end to end, with no sentence between or inside them. Its values are the tags' to hide, so it announces nothing
+TAGS_ONLY = re.compile(r'(?:<[/!?]?[\w:.-]+(?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s"\'<>]*[^\s"\'<>/?]))*\s*[/?]?>[^<>\s]*\s*)+$')
+
+def is_markup(raw):
+    return bool(TAGS_ONLY.match(raw.strip().replace('&lt;', '<').replace('&gt;', '>')))
 
 def of_notes(name):
     return os.path.splitext(name)[1].lower() in NOTES or bool(speaks(name))
@@ -730,8 +734,8 @@ def judged(handle, name):
                 follows = True
                 under = 'block'
         # In a file named for passwords, a word on its own is one of them
-        of_code = bool(CODE_LINE.match(raw) or CODE_SHAPE.search(raw)) if code else bool(CODE_WHOLE.match(raw.strip()))
-        follows = follows or (secrets_file and notes and bare(raw) and not (CODE_SHAPE.search(raw) if code else CODE_WHOLE.match(raw.strip())))
+        of_code = is_markup(raw) or bool(code and not LINE_COMMENT.match(raw) and (CODE_LINE.match(raw) or CODE_SHAPE.search(raw)))
+        follows = follows or (secrets_file and notes and bare(raw) and not (is_markup(raw) or (code and CODE_SHAPE.search(raw))))
         spoke = speaks(raw) if notes and not (of_code or KEY_BEGIN.search(raw) or KEY_END.search(raw)) else None
         if spoke:
             table = table_mark(raw) or table

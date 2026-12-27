@@ -259,18 +259,26 @@ describe('secrets a page or a line break could let through', () => {
     expect(JSON.stringify(run({ verb: 'search', query: 'hunter', path: 'Outputs' }))).not.toMatch(/"text": ?"[^"]*hunter/);
   });
 
+  // In a file of that name's ending, not one named for secrets: there a word on its own is one of them, and every sentence that speaks of one is hidden
+  const readAs = (name: string, content: string) => {
+    writeFileSync(join(home, 'Outputs', name), content);
+    const shown = run({ verb: 'read', path: `Outputs/${name}` }).text;
+    rmSync(join(home, 'Outputs', name), { force: true });
+    return shown;
+  };
+
   it('leaves ordinary code and settings readable', () => {
     const code = "if not token:\n    ask()\ndef login(user, password):\n    return user\nmax_tokens: 500\n  width: 2\nsize: 4\n";
-    expect(read(code)).toBe(code);
+    expect(readAs('main.py', code)).toBe(code);
     expect(redactFileText(code)).toBe(code);
   });
 
   it.each([
-    ['a typed signature', 'function f(token: string): void {\n  go();\n}\n'],
-    ['a comparison', 'if (token == other) {\n  go();\n}\n'],
-    ['an apostrophe after the name', "Note on the secret: don't tell\nnext\n  go();\n"],
-  ])('hides nothing after %s', (_, content) => {
-    for (const shown of [read(content), redactFileText(content)]) expect(shown.split('\n').slice(1)).toEqual(content.split('\n').slice(1));
+    ['a typed signature', 'main.ts', 'function f(token: string): void {\n  go();\n}\n'],
+    ['a comparison', 'main.ts', 'if (token == other) {\n  go();\n}\n'],
+    ['an apostrophe after the name', 'plain.txt', "Note on the secret: don't tell\nnext\n  go();\n"],
+  ])('hides nothing after %s', (_, name, content) => {
+    for (const shown of [readAs(name, content), redactFileText(content)]) expect(shown.split('\n').slice(1)).toEqual(content.split('\n').slice(1));
   });
 
   it('keeps how long a file plays with the time it was last changed', () => {
@@ -769,12 +777,29 @@ describe('a password written in plain words, in notes, is hidden after the yes',
     ['ending in a semicolon', 'the password is hunter22;\n'],
     ['after "if"', 'if you forget, the password is hunter22\n'],
     ['after "for"', 'for the wifi password use hunter22\n'],
+    ['after "for", ending as a call does', 'for the password use hunter22(2024)\n'],
+    ['after "if", ending as a block does', 'if asked the password is hunter22(x):\n'],
+    ['after "return", ending as a statement does', 'return the password = hunter22;\n'],
   ])('hides a line of notes %s', (_, text) => {
     expect(open('note.txt', text)).not.toContain('hunter22');
   });
 
   it.each(['passwords.txt', 'passwords.lst', 'passwords'])('hides a bare word with brackets in a file named for passwords: %s', (name) => {
     expect(open(name, 'the shop wifi\nhunter22(foo)bar\n')).not.toContain('hunter22');
+  });
+
+  it('hides a sentence about a password written inside a tag', () => {
+    for (const text of ['<p>the password is hunter22</p>\n', '<the password is hunter22>\n']) expect(open('note.txt', text)).not.toContain('hunter22');
+  });
+
+  it('reads a long line of tags that ends in words in good time', () => {
+    const began = Date.now();
+    expect(open('note.txt', `${'<a b=c/>'.repeat(20_000)} the password is hunter22\n`)).not.toContain('hunter22');
+    expect(Date.now() - began).toBeLessThan(8_000);
+  });
+
+  it('hides what a comment in a program says of a password', () => {
+    expect(open('passwords.py', '# for the password use hunter22(2024)\nprint(1)\n')).not.toContain('hunter22');
   });
 
   it('keeps a program about signing in readable', () => {

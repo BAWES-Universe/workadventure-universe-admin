@@ -3190,9 +3190,12 @@ async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [],
   return taken;
 }
 
-/** Keeps a list of files taken as a job ended. The inventory is carried over from the row as it is at this write, not as it was read before: an earlier job's read may have landed since. */
-async function keepFilesList(botId: string, providerRef: string, taken: FilesList): Promise<void> {
-  await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${JSON.stringify(taken)}::jsonb ELSE jsonb_set(${JSON.stringify(taken)}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef}`;
+/**
+ * Keeps a list of files taken as a job ended. The inventory is carried over from the row as it is at this write, not as it was read before: an earlier job's read may have landed
+ * since. A list kept from after this read `began` is newer than this one and stays.
+ */
+async function keepFilesList(botId: string, providerRef: string, taken: FilesList, began: string = taken.listedAt): Promise<void> {
+  await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${JSON.stringify(taken)}::jsonb ELSE jsonb_set(${JSON.stringify(taken)}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND COALESCE("files_list"::jsonb ->> 'listedAt', '') <= ${began}`;
 }
 
 /** How far the computer's clock may be ahead of ours when a file's time is held against the moment a job ended. */
@@ -3212,10 +3215,12 @@ async function listOnceBricks(botId: string, jobId: string, providerRef: string,
     if (!back) return;
     const jobs = () => prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } });
     // A look, like the inventory's (keepInventory): a take over waits for it, and what it saw is dropped when control moved, or a job started, while it was read
+    let began = '';
     const taken = await readBesideJob(botId, async (stillOn) => {
       const list = await underLookLock(botId, async (inTime) => {
         const row = await prisma.brickComputer.findUnique({ where: { botId } });
         if (row?.providerRef !== providerRef || row.machine !== 'working' || !(await agentMayAct(botId)) || (await jobs()) > 0 || !stillOn() || !inTime()) return null;
+        began = new Date().toISOString();
         const listed = await provider.exec(providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
         const after = await prisma.brickComputer.findUnique({ where: { botId } });
         if (after?.controlState !== 'agent' || after.controlEpoch !== row.controlEpoch || (await jobs()) > 0) return null;
@@ -3224,7 +3229,7 @@ async function listOnceBricks(botId: string, jobId: string, providerRef: string,
       return list === 'fenced' ? null : list;
     });
     if (!taken) return;
-    await keepFilesList(botId, providerRef, taken);
+    await keepFilesList(botId, providerRef, taken, began);
     // They had the computer after the job ended: what changed on it since is not the job's, so it stays off the job's record (the computer's own list has it)
     const ended = (await prisma.computerJob.findUnique({ where: { id: jobId }, select: { endedAt: true } }))?.endedAt;
     if (!ended) return;
