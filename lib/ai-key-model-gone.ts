@@ -10,6 +10,7 @@ import { allowedModels, forgetKeyModels, isRefusedModel, keyModels, lendModels, 
 import { markModels, tellStillMarked } from '@/lib/ai-key-model-marks';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, replaceCheckModelFollowing, type FollowingBrick } from '@/lib/ai-key-refusals';
+import { noteAnswered } from '@/lib/ai-key-answered';
 
 /**
  * A provider stopped offering the model one bot replies with (#575). That says nothing about the key's other models, so the
@@ -333,6 +334,7 @@ async function askAbout(key: KeyForModels, model: string, asked: Map<string, Cha
     asked.set(model, answer);
   }
   const reply = await answer;
+  if (reply.ok) await noteAnswered(key, model);
   if (reply.ok || reply.reason === 'request') return 'answers';
   // A refusal on the Responses route (the chat route had answered with the refusal that sent the check there) is the same kind of answer as that chat refusal: the model took the key, and
   // the reply's failure counts like any other. It is no verdict on the key as a whole and does not prove the model gone, so nothing is marked Down and nothing moves.

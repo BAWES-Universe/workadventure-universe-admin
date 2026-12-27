@@ -273,6 +273,15 @@ export default function AiKeysPage() {
   const voiceKeys = voiceResult.status === 'ready' ? voiceResult.items : [];
   // Text and voice keys in the order they were added
   const keys: AnyKey[] = [...textKeys, ...voiceKeys].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  // A notice about one key opens the page at that key (`#key-…`). The cards are not there yet when the address is followed
+  const shownAtKey = useRef(false);
+  useEffect(() => {
+    if (shownAtKey.current || textResult.status !== 'ready' || !window.location.hash.startsWith('#key-')) return;
+    const card = document.getElementById(window.location.hash.slice(1));
+    if (!card) return;
+    shownAtKey.current = true;
+    card.scrollIntoView({ block: 'start' });
+  });
 
   return (
     <div className="grid gap-6" data-testid="ai-keys-page">
@@ -327,6 +336,7 @@ export default function AiKeysPage() {
       ) : (
         <article
           key={key.id}
+          id={`key-${key.id}`}
           className={`grid gap-4 rounded-2xl border bg-foreground/[.03] p-4 ${key.status === 'down' || isRefusing(key) ? 'border-[rgb(245_196_81/0.55)]' : 'border-foreground/10'}`}
           data-testid="ai-key"
         >

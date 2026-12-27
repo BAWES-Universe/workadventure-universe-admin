@@ -162,6 +162,24 @@ describe('A model that is not working', () => {
   });
 });
 
+describe('Opened from a notice about one key', () => {
+  afterEach(() => {
+    window.location.hash = '';
+  });
+
+  it('brings that key into view once the cards are there', async () => {
+    const shown: string[] = [];
+    Element.prototype.scrollIntoView = function scrollIntoView(this: Element) {
+      shown.push(this.id);
+    };
+    window.location.hash = `#key-${deepseek.id}`;
+    answer([lmStudio, deepseek]);
+    render(<AiKeysPage />);
+    await screen.findAllByTestId('ai-key');
+    await waitFor(() => expect(shown).toEqual([`key-${deepseek.id}`]));
+  });
+});
+
 describe('Limits (#666)', () => {
   it('says the key’s longest reply and steps on its card, recommended until changed', async () => {
     answer([lmStudio, { ...deepseek, limits: { ...deepseek.limits, reply: 64000 } }]);

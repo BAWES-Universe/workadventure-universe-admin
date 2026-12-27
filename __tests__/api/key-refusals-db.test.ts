@@ -23,8 +23,10 @@ import { checkAndRecord, checkKey, clearBrickRefusals, clearBricksRefusals, read
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
 import { credentialsForBot } from '@/lib/bot-ai-credentials';
-import { askSentModelIfDue, askModelNow, askRefusedModelsIfDue, markModels, modelNoticePrefix } from '@/lib/ai-key-model-marks';
+import { askSentModelIfDue, askModelNow, askRefusedModelsIfDue, markModels, modelNoticePrefix, refreshStoppedNotices } from '@/lib/ai-key-model-marks';
 import { editSavedKey } from '@/lib/ai-key-edit';
+import { lastAnswered, noteAnswered } from '@/lib/ai-key-answered';
+import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { reportVoiceKeyCall } from '@/lib/voice-key-health';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
@@ -985,26 +987,80 @@ run('a key\'s refused replies, in a real database', () => {
   const stoppedNotice = async (providerId: string, model: string) =>
     (await prisma.userNotice.findFirstOrThrow({ where: { dismissedAt: null, dedupeKey: { startsWith: modelNoticePrefix(providerId, model) } } })).body;
 
-  it('tells a Stop replying owner what to press once their Bricks have stopped, and takes that back when a model answers', async () => {
-    const key = await listedKey('sara', ['mine', 'other'], () => ok);
-    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'other', ifDown: 'stop' } });
+  /** Universe AI needs a server provider; one is put there only for the test that wants it. */
+  const withUniverseAi = async () => {
+    if (await resolveUniverseAiProvider()) return async () => undefined;
+    const providerId = `server-${tag}`;
+    await prisma.botsAiProvider.create({ data: { providerId, name: 'Server', type: 'openai', enabled: true, model: 'gpt-x' } });
+    return async () => void (await prisma.botsAiProvider.delete({ where: { providerId } }));
+  };
+
+  it('tells a Stop replying owner how many Bricks stopped and what to press, and keeps that right as it changes', async () => {
+    const done = await withUniverseAi();
+    const key = await listedKey('sara', ['mine', 'other', 'spare'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'other', ifDown: 'stop', settings: { kind: 'lmstudio', modelCount: 3 } } });
+    const first = await brickOn(key.providerId, 'mine');
     await brickOn(key.providerId, 'mine');
+    const ownerId = (await key.read()).ownerId!;
     await markModels(await key.read(), { refused: ['other'] });
-    expect(await stoppedNotice(key.providerId, 'other')).not.toContain('stopped replying, because');
+    expect(await stoppedNotice(key.providerId, 'other')).not.toContain('stopped replying');
     await markModels(await key.read(), { refused: ['mine'] });
     expect(await stoppedNotice(key.providerId, 'mine')).toBe(
-      'To get these Bricks replying now, pick another model on this key, or choose “Use Universe AI”, where each person uses their own replies. They’ve stopped replying, because LM Studio isn’t answering with this model, and no other model we tried works. We won’t switch them to Universe AI without your choice. Universe checks again when someone writes to them, and they can reply on this key again once a model works.',
+      '2 Bricks on this key have stopped replying. Pick another model on this key, or choose “Use Universe AI”, where each person uses their own replies. We won’t switch them without your choice.',
     );
-    await markModels(await key.read(), { answered: ['other'] });
-    expect(await stoppedNotice(key.providerId, 'mine')).toMatch(/^LM Studio isn’t answering with this model on your key/);
+    expect(await prisma.userNotice.findFirst({ where: { userId: ownerId, dedupeKey: { startsWith: modelNoticePrefix(key.providerId, 'mine') } }, select: { href: true } })).toEqual({ href: `/admin/you/ai-keys#key-${key.providerId}` });
+    // One Brick moved to a model that replies: read again, the notice counts the one still stopped
+    await prisma.bot.update({ where: { id: first }, data: { aiModel: 'spare' } });
+    await refreshStoppedNotices(ownerId);
+    expect(await stoppedNotice(key.providerId, 'mine')).toMatch(/^1 Brick on this key has stopped replying\. .* We won’t switch it without your choice\.$/);
+    // Universe AI chosen: nothing is said to have stopped
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { ifDown: 'universe-ai' } });
+    await refreshStoppedNotices(ownerId);
+    expect(await stoppedNotice(key.providerId, 'mine')).toMatch(/^You don’t have to do anything\. LM Studio isn’t answering/);
+    await done();
+  });
+
+  it('offers only what can be done: no model to pick when every listed one is marked', async () => {
+    const done = await withUniverseAi();
+    const key = await listedKey('sara', ['mine'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'mine', ifDown: 'stop', settings: { kind: 'lmstudio', modelCount: 1 } } });
+    await brickOn(key.providerId, 'mine');
+    await markModels(await key.read(), { refused: ['mine'] }, { stuck: true });
+    expect(await stoppedNotice(key.providerId, 'mine')).toBe(
+      '1 Brick on this key has stopped replying. Choose “Use Universe AI”, where each person uses their own replies. We won’t switch it without your choice.',
+    );
+    await done();
   });
 
   it('says to allow another model when the Bricks that stopped may use only some of the key’s models', async () => {
     const key = await listedKey('sara', ['gpt-x', 'mine', 'free'], () => ok);
-    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'gpt-x', ifDown: 'stop' } });
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'gpt-x', ifDown: 'stop', settings: { kind: 'lmstudio', modelCount: 3 } } });
     await lentBotOn(key.providerId, 'mine', ['mine']);
     await markModels(await key.read(), { refused: ['mine'] });
-    expect(await stoppedNotice(key.providerId, 'mine')).toMatch(/^To get these Bricks replying now, allow another model on this key,/);
+    expect(await stoppedNotice(key.providerId, 'mine')).toMatch(/^1 Brick on this key has stopped replying\. Allow another model on this key/);
+  });
+
+  it('keeps when each model last answered, once an hour, only for the key’s address and secret as they are', async () => {
+    const key = await listedKey('sara', ['mine', 'other'], (model) => (model === 'mine' ? ok : broke));
+    const at = async () => lastAnswered(await key.read());
+    await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'mine' });
+    const first = (await at()).mine;
+    expect(Date.now() - Date.parse(first)).toBeLessThan(10_000);
+    // Within the hour nothing is written; after it, the newer time is kept beside the other models'
+    await noteAnswered(await key.read(), 'mine', new Date(Date.parse(first) + 59 * 60_000));
+    expect(await at()).toEqual({ mine: first });
+    await noteAnswered(await key.read(), 'other', new Date(Date.parse(first) + 61 * 60_000));
+    await noteAnswered(await key.read(), 'mine', new Date(Date.parse(first) + 61 * 60_000));
+    expect(Object.keys(await at()).sort()).toEqual(['mine', 'other']);
+    expect((await at()).mine).not.toBe(first);
+    // A failed reply records nothing
+    await recordReply(key.providerId, { ok: false, status: 500 }, undefined, undefined, undefined, { sentModel: 'never' });
+    expect((await at()).never).toBeUndefined();
+    // Another address: the times count for nothing, and the next answer starts over
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { endpoint: 'https://elsewhere.example.test' } });
+    expect(await at()).toEqual({});
+    await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'other' });
+    expect(Object.keys(await at())).toEqual(['other']);
   });
 
   it('keeps the Use Universe AI words for an owner who chose it', async () => {

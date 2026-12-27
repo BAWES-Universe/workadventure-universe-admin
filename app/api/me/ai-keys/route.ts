@@ -5,6 +5,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { listAiKeys } from '@/lib/ai-keys';
 import { MAX_AI_KEYS } from '@/lib/ai-key-kinds';
 import { KEY_CHARACTERS, KEY_LOOKS_WRONG, allowKeyAttempt, keyTarget, loadModels, modelCaps, probeChat, refusedTinyRequest, type ProbeFailure, NORMAL_REPLY_TOKENS } from '@/lib/ai-key-models';
+import { noteAnswered } from '@/lib/ai-key-answered';
 import { canCallTools, noToolsWords, toolModels } from '@/lib/ai-key-model-list';
 import { encryptApiKey } from '@/lib/encryption';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
@@ -200,8 +201,10 @@ export async function POST(request: NextRequest) {
         testedAt: answered ? new Date() : null,
         ownerId: user.id,
       },
-      select: { providerId: true },
+      select: { providerId: true, endpoint: true, apiKeyEncrypted: true, settings: true },
     });
+    // The reply that let the key in is the first this model is known to have given
+    if (answered) await noteAnswered(row, model);
     return respond(request, { id: row.providerId }, 201);
   } catch (error) {
     if (error instanceof Error && error.message.includes('ENCRYPTION_KEY')) {
