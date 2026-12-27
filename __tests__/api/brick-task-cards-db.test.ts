@@ -191,11 +191,13 @@ run('goal and task cards, in a real database', () => {
     await changeItem(sara.brickId, parent.id, { userId: sara.uuid, action: 'done', result: 'Finished' }, at(MINUTE));
     expect(await cardsOf(check.item.id)).toEqual(['closed:cancelled']);
 
-    // The outcome reached by a run ends the goal and its card
+    // A run that finds the outcome reached only asks: the card waits until the owner closes the goal
     const reachedGoal = await goalOf(sara, { words: 'Five' });
     await createRequest(sara.brickId, card(sara, reachedGoal.id), NOW);
     const [started] = (await claimDueRuns(at(61 * MINUTE))).filter((one) => one.itemId === reachedGoal.id);
     await finishRun(started.runId, { attempt: started.attempt, state: 'done', outcome: 'spoke', result: 'The visa was issued', reached: true }, at(62 * MINUTE));
+    expect(await cardsOf(reachedGoal.id)).toEqual(['waiting:null']);
+    await changeItem(sara.brickId, reachedGoal.id, { userId: sara.uuid, action: 'done', result: 'The visa was issued' }, at(63 * MINUTE));
     expect(await cardsOf(reachedGoal.id)).toEqual(['closed:cancelled']);
 
     // A goal that keeps going keeps its card
