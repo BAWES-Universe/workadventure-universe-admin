@@ -1,3 +1,5 @@
+import { savePeopleSettings } from '@/lib/friends';
+import { prisma } from '@/lib/db';
 import { NextRequest } from 'next/server';
 import { GET as list } from '@/app/api/friends/route';
 import { POST as act } from '@/app/api/friends/action/route';
@@ -9,10 +11,13 @@ import { MAX_OPEN_REQUESTS } from '@/lib/friends';
 import { addUser, db } from '../../helpers/friends-db';
 import { notifyFriendAccepted, notifyFriendRequest } from '@/lib/push-messages';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
+import { visibleStamps } from '@/lib/passport';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/friends-db').fakePrisma }));
 jest.mock('@/lib/push-messages', () => ({ notifyFriendRequest: jest.fn(), notifyFriendAccepted: jest.fn() }));
 jest.mock('@/lib/woka-avatar', () => ({ wokaTexturesForMany: jest.fn() }));
+// Who may see a passport is its own rule, tested with it; here it says what this viewer is shown.
+jest.mock('@/lib/passport', () => ({ visibleStamps: jest.fn(async () => []) }));
 
 const BASE = 'http://localhost:3333/api/friends';
 const TOKEN = 'test-admin-token';
@@ -30,8 +35,12 @@ function send(handler: (r: NextRequest) => Promise<Response>, path: string, meth
   }));
 }
 
+/** As the game sends an everyday choice: from one browser, each counted higher than the last. */
+let counted = 0;
+const inBrowser = () => ({ device: 'tab', seq: ++counted });
+
 async function action(from: string, to: string, kind: string) {
-  const res = await send(act, '/action', 'POST', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}`, action: kind });
+  const res = await send(act, '/action', 'POST', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}`, action: kind, ...(kind.endsWith('_requests') ? inBrowser() : {}) });
   return { status: res.status, body: await res.json() };
 }
 
@@ -39,6 +48,11 @@ async function friendsOf(id: string) {
   const res = await get(list, '', { userUuid: `uuid-${id}` });
   expect(res.status).toBe(200);
   return res.json();
+}
+
+/** The next look at a passport shows this one world. */
+function showsStamp(worldId: string, world: string) {
+  jest.mocked(visibleStamps).mockResolvedValueOnce([{ worldId, world, universe: { id: 'u', name: 'Bawes' }, visits: 1, since: '' }]);
 }
 
 /** Both are members of the same world, which is what the "Shared worlds" request setting needs. */
@@ -85,6 +99,7 @@ describe('/api/friends', () => {
     expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'request_sent' });
     expect(db.friendships).toHaveLength(1);
 
+    showsStamp('w1', 'Main Hall');
     const bilal = await friendsOf('b');
     expect(bilal.incoming).toEqual([expect.objectContaining({ uuid: 'uuid-a', name: 'Alice', sharedWorld: 'Main Hall' })]);
     expect((await friendsOf('a')).outgoing).toEqual([expect.objectContaining({ uuid: 'uuid-b' })]);
@@ -275,13 +290,152 @@ describe('/api/friends', () => {
       const omar = db.users.find((user) => user.uuid === 'uuid-b')!;
       omar.matrixChatId = '@omar:chat';
       const byChat = (kind: string) =>
-        send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@omar:chat', action: kind }).then((res) => res.status);
+        send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@omar:chat', action: kind, ...inBrowser() }).then((res) => res.status);
       expect(await byChat('block_requests')).toBe(200);
       expect((await friendsOf('a')).requestBlocked).toEqual(['uuid-b']);
       expect(await byChat('unblock_requests')).toBe(200);
       expect((await friendsOf('a')).requestBlocked).toEqual([]);
       // Only for those two
       expect(await byChat('request')).toBe(404);
+    });
+
+    describe('choices that arrive out of order', () => {
+      const HOUR = 60 * 60 * 1000;
+      /** A list read after everything stored so far: what somebody looking at it now has seen. */
+      const readList = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        return (await friendsOf('a')).readAt as number;
+      };
+      const post = (body: Record<string, unknown>) =>
+        send(act, '/action', 'POST', { userUuid: 'uuid-a', ...body }).then(async (res) => ({ status: res.status, body: await res.json() }));
+      /** From one browser, which counts a choice by when it was made; one of unknown time says nothing about its place. */
+      const choose = async (targetUuid: string, kind: string, chosenAt?: number) =>
+        post({
+          targetUuid,
+          action: kind,
+          chosenAt,
+          ...(chosenAt === 0 ? {} : { device: 'tab', seq: chosenAt ?? Date.now() }),
+          ...(kind === 'unblock_requests' ? { seen: await readList() } : {}),
+        });
+      const blocked = async () => (await friendsOf('a')).requestBlocked;
+      const refused = { status: 409, body: { error: 'superseded' } };
+      let now: number;
+
+      beforeEach(() => {
+        now = Date.now();
+        db.users.find((user) => user.uuid === 'uuid-b')!.matrixChatId = '@omar:chat';
+      });
+
+      it.each([
+        ['@omar:chat', 'uuid-b'],
+        ['uuid-b', '@omar:chat'],
+      ])('keeps a Block against an older unblock that did not get through, made as %s before a Block as %s', async (first, second) => {
+        await choose(first, 'block_requests', now - 3 * HOUR);
+        expect((await choose(second, 'block_requests', now - HOUR)).status).toBe(200);
+        expect(await choose(first, 'unblock_requests', now - 2 * HOUR)).toEqual(refused);
+        expect(await blocked()).toEqual(['uuid-b']);
+      });
+
+      it.each([
+        ['@omar:chat', 'uuid-b'],
+        ['uuid-b', '@omar:chat'],
+      ])('keeps a lift against an older Block that did not get through, made as %s before a lift as %s', async (first, second) => {
+        expect((await choose(second, 'unblock_requests', now - HOUR)).status).toBe(200);
+        expect(await choose(first, 'block_requests', now - 2 * HOUR)).toEqual(refused);
+        expect(await blocked()).toEqual([]);
+      });
+
+      it('notes a lift without it counting as a Block', async () => {
+        await choose('uuid-b', 'block_requests', now - 2 * HOUR);
+        await choose('uuid-b', 'unblock_requests', now - HOUR);
+        expect(await blocked()).toEqual([]);
+        await action('b', 'a', 'request');
+        expect((await friendsOf('a')).incoming).toEqual([expect.objectContaining({ uuid: 'uuid-b' })]);
+      });
+
+      it('takes a Block whose time is not known only where no lift is noted', async () => {
+        await choose('@omar:chat', 'block_requests', 0);
+        expect(await blocked()).toEqual(['uuid-b']);
+        await choose('uuid-b', 'unblock_requests', now - HOUR);
+        expect(await choose('@omar:chat', 'block_requests', 0)).toEqual(refused);
+        expect(await blocked()).toEqual([]);
+        // Chosen now, or by a game that says no time, it is a new choice
+        expect((await choose('@omar:chat', 'block_requests')).status).toBe(200);
+        expect(await blocked()).toEqual(['uuid-b']);
+      });
+
+      it('takes a time ahead of its clock as now', async () => {
+        await post({ targetUuid: 'uuid-b', action: 'block_requests', chosenAt: now + 24 * HOUR });
+        expect(db.playerBlocks[0].createdAt.getTime()).toBeLessThanOrEqual(Date.now());
+      });
+
+      const block = (extra: Record<string, unknown> = {}) => post({ targetUuid: 'uuid-b', action: 'block_requests', chosenAt: now - HOUR, ...extra });
+      const unblock = (extra: Record<string, unknown> = {}) => post({ targetUuid: '@omar:chat', action: 'unblock_requests', ...extra });
+
+      it('keeps a Block against an unblock that says nothing of what its maker had seen', async () => {
+        await block({ device: 'phone', seq: 1 });
+        // An older app, and a browser that had read no list: neither is told apart from a late one
+        expect(await unblock()).toEqual(refused);
+        expect(await unblock({ chosenAt: now })).toEqual(refused);
+        expect(await unblock({ chosenAt: now, device: 'tab', seq: 9 })).toEqual(refused);
+        expect(await blocked()).toEqual(['uuid-b']);
+      });
+
+      it('keeps a Block stored after the list its maker had was read, whatever the two times say', async () => {
+        const seen = await readList();
+        // Made on the phone before the unblock below by every clock, and stored after its maker last looked
+        await block({ device: 'phone', seq: 1 });
+        expect(await unblock({ chosenAt: now, device: 'tab', seq: 2, seen })).toEqual(refused);
+        expect(await blocked()).toEqual(['uuid-b']);
+        // Looked again, and chosen again
+        expect((await unblock({ chosenAt: now, device: 'tab', seq: 3, seen: await readList() })).status).toBe(200);
+        expect(await blocked()).toEqual([]);
+      });
+
+      it('leaves a tie with the Block', async () => {
+        await block({ device: 'phone', seq: 1 });
+        const stored = db.playerBlocks[0].writtenAt!.getTime();
+        expect(await unblock({ chosenAt: now, seen: stored })).toEqual(refused);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        expect((await unblock({ chosenAt: now, seen: stored + 1 })).status).toBe(200);
+      });
+
+      it('goes by one browser’s own count, also when the road makes the earlier choice look later', async () => {
+        await post({ targetUuid: 'uuid-b', action: 'block_requests', chosenAt: now, device: 'tab', seq: 1 });
+        expect((await unblock({ chosenAt: now - 500, device: 'tab', seq: 2 })).status).toBe(200);
+        expect(await blocked()).toEqual([]);
+        // Sent again, it is answered the same way
+        expect((await unblock({ chosenAt: now - 500, device: 'tab', seq: 2 })).status).toBe(200);
+        // And once it was blocked again, the old one lifts nothing: from this browser or from another one
+        await post({ targetUuid: 'uuid-b', action: 'block_requests', chosenAt: now - HOUR, device: 'tab', seq: 3 });
+        expect(await unblock({ chosenAt: now, device: 'tab', seq: 2, seen: await readList() })).toEqual(refused);
+        expect(await blocked()).toEqual(['uuid-b']);
+      });
+
+      it('takes a Block chosen since the list an unblock was made from', async () => {
+        const seen = now - 2 * HOUR;
+        expect((await unblock({ chosenAt: now, device: 'phone', seq: 1, seen })).status).toBe(200);
+        // Not known to be older than the unblock, so it holds
+        expect((await block({ device: 'tab', seq: 1 })).status).toBe(200);
+        expect(await blocked()).toEqual(['uuid-b']);
+      });
+
+      it('drops a note of a lift once no device sends a choice that old', async () => {
+        const then = new Date(now - 40 * 24 * HOUR);
+        db.lifts.push({ blockerId: 'a', blockedId: 'c', createdAt: then, writtenAt: then });
+        await choose('uuid-b', 'block_requests', now);
+        expect(db.lifts).toEqual([]);
+      });
+
+      it('keeps the note of a lift made now from a list read longer ago than that', async () => {
+        const seen = now - 40 * 24 * HOUR;
+        await post({ targetUuid: 'uuid-b', action: 'block_requests', chosenAt: seen - HOUR, device: 'tab', seq: 1 });
+        db.playerBlocks[0].writtenAt = new Date(seen - HOUR);
+        expect((await unblock({ chosenAt: now, device: 'phone', seq: 1, seen })).status).toBe(200);
+        // Ordered by what its maker had seen, and kept by when it was noted here
+        expect(db.lifts).toEqual([expect.objectContaining({ blockedId: 'b', createdAt: new Date(seen) })]);
+        expect(await blocked()).toEqual([]);
+      });
     });
 
     it('lifting a People list Block leaves the everyday Block', async () => {
@@ -296,7 +450,7 @@ describe('/api/friends', () => {
     it('stops everyone holding a chat address that two accounts hold', async () => {
       db.users.find((user) => user.uuid === 'uuid-b')!.matrixChatId = '@twice:chat';
       addUser('t', 'Twin', { matrixChatId: '@twice:chat' });
-      const byChat = (kind: string) => send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@twice:chat', action: kind });
+      const byChat = (kind: string) => send(act, '/action', 'POST', { userUuid: 'uuid-a', targetUuid: '@twice:chat', action: kind, ...inBrowser() });
       expect((await byChat('block_requests')).status).toBe(200);
       expect((await friendsOf('a')).requestBlocked).toEqual(expect.arrayContaining(['uuid-b', 'uuid-t']));
       expect((await byChat('unblock_requests')).status).toBe(200);
@@ -355,6 +509,9 @@ describe('/api/friends', () => {
     db.visits.push({ userId: 'a', worldId: 'w9', worldName: 'Cafe', accessedAt: new Date() });
     db.visits.push({ userId: 'b', worldId: 'w9', worldName: 'Cafe', accessedAt: new Date() });
     expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'request_sent' });
+    // Named beside the request only when they show it on their passport
+    expect((await friendsOf('b')).incoming[0].sharedWorld).toBeNull();
+    showsStamp('w9', 'Cafe');
     expect((await friendsOf('b')).incoming[0].sharedWorld).toBe('Cafe');
   });
 
@@ -405,6 +562,28 @@ describe('/api/friends', () => {
 
       await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-b', settings: { friendsSeeLocation: false } });
       expect((await friendsOf('a')).friends[0]).toEqual(expect.objectContaining({ shareLocation: false, lastSeenAt: null }));
+    });
+
+    it('turning the switch back on never shares with more than friends', async () => {
+      const room = () => db.preferences.find((p) => p.userId === 'b' && p.key === 'people.shareRoom')?.value;
+      db.preferences.push({ userId: 'b', key: 'people.shareRoom', value: 'friends' });
+      await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-b', settings: { friendsSeeLocation: false } });
+      expect(room()).toBe('nobody');
+      await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-b', settings: { friendsSeeLocation: true } });
+      expect(room()).toBe('friends');
+    });
+
+    it('turning the switch on leaves a choice saved in Sharing while it was running', async () => {
+      const row = { userId: 'b', key: 'people.shareRoom', value: 'nobody' as string };
+      db.preferences.push(row);
+      const real = (prisma.userPreference.findMany as jest.Mock).getMockImplementation()!;
+      (prisma.userPreference.findMany as jest.Mock).mockImplementationOnce(async (args: unknown) => {
+        const read = await real(args);
+        row.value = 'everyone';
+        return read;
+      });
+      await savePeopleSettings('b', { friendsSeeLocation: true });
+      expect(row.value).toBe('everyone');
     });
   });
 
@@ -575,5 +754,87 @@ describe('/api/friends', () => {
     expect((await (await get(getSettings, '/settings', { userUuid: 'uuid-a' })).json()).settings.ringFrom).toBe('friends_and_members');
     await send(putSettings, '/settings', 'PUT', { userUuid: 'uuid-a', settings: { ringFrom: 'friends' } });
     expect((await (await get(getSettings, '/settings', { userUuid: 'uuid-a' })).json()).settings.ringFrom).toBe('friends');
+  });
+});
+
+describe('/api/friends: words sent with a request ("Ask to meet")', () => {
+  const env = process.env.ADMIN_API_TOKEN;
+  beforeAll(() => { process.env.ADMIN_API_TOKEN = TOKEN; });
+  afterAll(() => { process.env.ADMIN_API_TOKEN = env; });
+
+  beforeEach(() => {
+    db.reset();
+    jest.clearAllMocks();
+    jest.mocked(wokaTexturesForMany).mockResolvedValue(new Map());
+    addUser('a', 'Adam');
+    addUser('l', 'Lina');
+  });
+
+  async function ask(from: string, to: string, reason: unknown, kind = 'request') {
+    const res = await send(act, '/action', 'POST', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}`, action: kind, reason });
+    return { status: res.status, body: await res.json() };
+  }
+
+  it('names a world beside a request only when the sender shows it and the person asked has been there', async () => {
+    shareWorld('a', 'l');
+    await ask('a', 'l', 'Hi Lina');
+    // Both are members, but Adam shows nothing: the world is not named
+    expect((await friendsOf('l')).incoming[0].sharedWorld).toBeNull();
+    jest.mocked(visibleStamps).mockResolvedValueOnce([
+      { worldId: 'w9', world: 'Elsewhere', universe: { id: 'u', name: 'U' }, visits: 1, since: '' },
+      { worldId: 'w1', world: 'Main Hall', universe: { id: 'u', name: 'U' }, visits: 1, since: '' },
+    ]);
+    expect((await friendsOf('l')).incoming[0].sharedWorld).toBe('Main Hall');
+    expect(visibleStamps).toHaveBeenLastCalledWith('l', 'a', expect.any(Number));
+  });
+
+  it('shows the words to the person asked, and to nobody as their own', async () => {
+    expect(await ask('a', 'l', '  Hi Lina,\n  I\u2019m Adam.\u202e ')).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+    expect((await friendsOf('l')).incoming[0].reason).toBe('Hi Lina, I\u2019m Adam.');
+    expect((await friendsOf('a')).outgoing[0]).not.toHaveProperty('reason');
+  });
+
+  it('keeps the words as the first thing between friends, saying whose they were', async () => {
+    await ask('a', 'l', 'Hi Lina');
+    await action('l', 'a', 'accept');
+    expect((await friendsOf('a')).friends[0].hello).toEqual({ text: 'Hi Lina', fromMe: true });
+    expect((await friendsOf('l')).friends[0].hello).toEqual({ text: 'Hi Lina', fromMe: false });
+  });
+
+  it('has no words for a plain request', async () => {
+    await action('a', 'l', 'request');
+    expect((await friendsOf('l')).incoming[0].reason).toBeNull();
+    await action('l', 'a', 'accept');
+    expect((await friendsOf('l')).friends[0].hello).toBeNull();
+  });
+
+  it('adds words to a waiting plain request once, and refuses other words after that', async () => {
+    await action('a', 'l', 'request');
+    expect((await ask('a', 'l', 'Hi Lina')).status).toBe(200);
+    expect((await ask('a', 'l', 'Hi Lina')).status).toBe(200);
+    expect(await ask('a', 'l', 'Other words')).toEqual({ status: 409, body: { error: 'already_asked' } });
+    expect((await friendsOf('l')).incoming[0].reason).toBe('Hi Lina');
+    expect(notifyFriendRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers the same after "Not now" as while waiting, and shows them nothing new', async () => {
+    await ask('a', 'l', 'Hi Lina');
+    await action('l', 'a', 'ignore');
+    expect((await ask('a', 'l', 'Hi Lina')).body).toEqual({ relationship: 'request_sent' });
+    expect((await friendsOf('l')).incoming).toEqual([]);
+  });
+
+  it('drops the words when either blocks', async () => {
+    await ask('a', 'l', 'Hi Lina');
+    await action('l', 'a', 'block');
+    expect(db.friendships[0].reason).toBeNull();
+  });
+
+  it('refuses words that are too long or not words, and stores nothing', async () => {
+    expect(await ask('a', 'l', 'x'.repeat(301))).toEqual({ status: 400, body: { error: 'reason_too_long' } });
+    expect(await ask('a', 'l', { text: 'hi' })).toEqual({ status: 400, body: { error: 'invalid_reason' } });
+    expect(db.friendships).toHaveLength(0);
+    // 300 characters outside the basic plane are 300, not 600.
+    expect((await ask('a', 'l', '\u{1F600}'.repeat(300))).status).toBe(200);
   });
 });

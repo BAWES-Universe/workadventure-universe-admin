@@ -9,12 +9,12 @@ jest.mock('@/lib/db', () => {
     universe: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     world: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     room: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
-    // A delete locks what goes (lib/bot-privacy.ts): no bot in it here, so it is just the delete
-    $transaction: (run: (tx: unknown) => unknown) => run(prisma),
-    $queryRaw: jest.fn(async () => []),
-    $executeRaw: jest.fn(),
     user: { findUnique: jest.fn() },
     ownershipOffer: { findUnique: jest.fn().mockResolvedValue(null) },
+    // A delete locks what goes and removes in one transaction (lib/bot-privacy.ts): no bot in it here, so it is just the delete
+    $queryRaw: jest.fn(async () => []),
+    $executeRaw: jest.fn(),
+    $transaction: jest.fn(async (run: ((tx: unknown) => unknown) | Promise<unknown>[]) => (typeof run === 'function' ? run(prisma) : Promise.all(run))),
     worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
     favorite: { groupBy: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), findFirst: jest.fn() },
   };

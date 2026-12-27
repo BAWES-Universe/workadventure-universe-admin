@@ -9,16 +9,19 @@ export type FakeFriendship = {
   user2Id: string;
   status: string;
   requestedById: string | null;
+  reason?: string | null;
   createdAt: Date;
   acceptedAt: Date | null;
 };
 
-type BlockRow = { blockerId: string; blockedId: string; kind: string; createdAt: Date };
-type HeldRow = { fromId: string; toId: string; createdAt: Date };
+type BlockRow = { blockerId: string; blockedId: string; kind: string; createdAt: Date; device?: string | null; counts?: unknown; writtenAt?: Date };
+type LiftRow = Omit<BlockRow, 'kind'>;
+type HeldRow = { fromId: string; toId: string; createdAt: Date; reason?: string | null; ignored?: boolean };
 
 export const db = {
   playerBlocks: [] as BlockRow[],
   held: [] as HeldRow[],
+  lifts: [] as LiftRow[],
   users: [] as FakeUser[],
   friendships: [] as FakeFriendship[],
   preferences: [] as { userId: string; key: string; value: unknown }[],
@@ -36,6 +39,7 @@ export const db = {
   reset() {
     this.playerBlocks.length = 0;
     this.held.length = 0;
+    this.lifts.length = 0;
     this.rooms.length = 0;
     this.users.length = 0;
     this.friendships.length = 0;
@@ -55,6 +59,7 @@ function matchValue(actual: unknown, expected: unknown): boolean {
     if ('in' in e) return (e.in as unknown[]).includes(actual);
     if ('not' in e) return actual !== e.not;
     if ('gte' in e) return (actual as Date) >= (e.gte as Date);
+    if ('lt' in e) return (actual as Date) < (e.lt as Date);
   }
   return actual === expected;
 }
@@ -87,10 +92,12 @@ export const fakePrisma = {
       const { preferences, NOT, name, ...rest } = where as Where & {
         preferences?: { some: { key: string; value: { equals: unknown } } };
         NOT?: { preferences: { some: { key: string; value: { equals: unknown } } } };
-        name?: { contains: string };
+        name?: { contains?: string; equals?: string; startsWith?: string };
       };
       let users = db.users.filter((u) => matches(u, rest));
-      if (name) users = users.filter((u) => (u.name ?? '').toLowerCase().includes(name.contains.toLowerCase()));
+      if (name?.contains !== undefined) users = users.filter((u) => (u.name ?? '').toLowerCase().includes(name.contains!.toLowerCase()));
+      if (name?.equals !== undefined) users = users.filter((u) => (u.name ?? '').toLowerCase() === name.equals!.toLowerCase());
+      if (name?.startsWith !== undefined) users = users.filter((u) => (u.name ?? '').toLowerCase().startsWith(name.startsWith!.toLowerCase()));
       if (preferences) {
         const { key, value } = preferences.some;
         users = users.filter((u) => db.preferences.some((p) => p.userId === u.id && p.key === key && p.value === value.equals));
@@ -126,6 +133,16 @@ export const fakePrisma = {
       else db.preferences.push({ ...create });
       return existing ?? create;
     }),
+    updateMany: jest.fn(async ({ where, data }: { where: { userId: string; key: string; value: { equals: unknown } }; data: { value: unknown } }) => {
+      const found = db.preferences.filter((p) => p.userId === where.userId && p.key === where.key && p.value === where.value.equals);
+      for (const row of found) row.value = data.value;
+      return { count: found.length };
+    }),
+    createMany: jest.fn(async ({ data }: { data: { userId: string; key: string; value: unknown }[] }) => {
+      const fresh = data.filter((row) => !db.preferences.some((p) => p.userId === row.userId && p.key === row.key));
+      db.preferences.push(...fresh.map((row) => ({ ...row })));
+      return { count: fresh.length };
+    }),
   },
   worldMember: {
     findMany: jest.fn(async ({ where }: { where: Where }) =>
@@ -160,7 +177,7 @@ export const fakePrisma = {
       if (db.friendships.some((f) => f.user1Id === data.user1Id && f.user2Id === data.user2Id)) {
         throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'test' });
       }
-      const row = { id: `f${++nextId}`, createdAt: new Date(Date.now() + nextId), acceptedAt: null, ...data };
+      const row = { id: `f${++nextId}`, createdAt: new Date(Date.now() + nextId), acceptedAt: null, reason: null, ...data };
       db.friendships.push(row);
       return { ...row };
     }),
@@ -185,21 +202,31 @@ export const fakePrisma = {
   playerBlock: {
     findFirst: jest.fn(async ({ where }: { where: Where }) => db.playerBlocks.find((b) => matches(b, where)) ?? null),
     findMany: jest.fn(async ({ where }: { where: Where }) => db.playerBlocks.filter((b) => matches(b, where))),
-    upsert: jest.fn(async ({ where, create }: { where: { blockerId_blockedId_kind: Where }; create: Omit<BlockRow, 'createdAt'> }) => {
+    upsert: jest.fn(async ({ where, create, update }: { where: { blockerId_blockedId_kind: Where }; create: Omit<BlockRow, 'createdAt'>; update?: Partial<BlockRow> }) => {
       const found = db.playerBlocks.find((b) => matches(b, where.blockerId_blockedId_kind));
-      if (found) return found;
-      const row = { createdAt: new Date(), ...create };
+      if (found) return Object.assign(found, update);
+      const row = { createdAt: new Date(), device: null, counts: {}, writtenAt: new Date(), ...create };
       db.playerBlocks.push(row);
       return row;
     }),
     deleteMany: jest.fn(async ({ where }: { where: Where }) => remove(db.playerBlocks, where)),
+  },
+  playerBlockLift: {
+    findMany: jest.fn(async ({ where }: { where: Where }) => db.lifts.filter((l) => matches(l, where))),
+    upsert: jest.fn(async ({ where, create, update }: { where: { blockerId_blockedId: Where }; create: LiftRow; update: Partial<LiftRow> }) => {
+      const found = db.lifts.find((l) => matches(l, where.blockerId_blockedId));
+      if (found) return Object.assign(found, update);
+      db.lifts.push({ ...create });
+      return create;
+    }),
+    deleteMany: jest.fn(async ({ where }: { where: Where }) => remove(db.lifts, where)),
   },
   heldFriendRequest: {
     findUnique: jest.fn(async ({ where }: { where: { fromId_toId: Where } }) => db.held.find((h) => matches(h, where.fromId_toId)) ?? null),
     findMany: jest.fn(async ({ where }: { where: Where }) => db.held.filter((h) => matches(h, where)).map((h) => ({ ...h }))),
     count: jest.fn(async ({ where }: { where: Where }) => db.held.filter((h) => matches(h, where)).length),
     create: jest.fn(async ({ data }: { data: Omit<HeldRow, 'createdAt'> }) => {
-      const row = { createdAt: new Date(), ...data };
+      const row = { createdAt: new Date(), reason: null, ...data };
       db.held.push(row);
       return row;
     }),

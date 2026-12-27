@@ -13,13 +13,13 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => nul
 
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { BOT_FILES_DELETE_LOCK, deleteWithBotData, FORGET_BATCH, forgetNotice, takeForgets } from '@/lib/bot-privacy';
+import { BOT_FILES_DELETE_LOCK, deleteWithBotData, FORGET_BATCH, forgetNotice, forgetsNotHeard, takeForgets } from '@/lib/bot-privacy';
 import { checkStore } from '@/lib/bot-files';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
 import { askForSentCopies, confirmFileRemovals, deleteSentFile, pendingFileRemovals, LISTS_HOLD_DAYS } from '@/lib/brick-files';
-import { forgetItemKey, saveMemoryRow } from '@/lib/bot-memory-person';
+import { forgetItemKey, lockForgetNumbers, saveMemoryRow } from '@/lib/bot-memory-person';
 import { POST as saveMemory } from '@/app/api/bots/memory/[id]/route';
 import { POST as saveConversation } from '@/app/api/bots/[id]/conversations/route';
 import { POST as saveMetrics } from '@/app/api/bots/metrics/route';
@@ -76,6 +76,8 @@ async function everythingFor(botId: string) {
   await prisma.botsMetric.create({ data: { botId, metricType: 'response_time', metricValue: 1 } });
   await prisma.botsTestResult.create({ data: { testId: randomUUID(), botId, results: {}, passed: true } });
 }
+
+const notesOf = (botId: string) => prisma.botMemoryForgetDone.count({ where: { botId } });
 
 async function rowsOf(botId: string): Promise<number[]> {
   const where = { botId };
@@ -145,6 +147,8 @@ run('bot data goes for good (real database)', () => {
     await deleteWithBotData({ id: gone }, (tx) => tx.bot.deleteMany({ where: { id: gone } }));
 
     expect(await rowsOf(gone)).toEqual(NOTHING);
+    // Nor the note the database writes as a Forget goes
+    expect(await notesOf(gone)).toBe(0);
     expect(await rowsOf(stays)).toEqual([1, 1, 1, 1, 1, 1]);
   });
 
@@ -842,6 +846,8 @@ run('bot data goes for good (real database)', () => {
 
     // Once it reports that, what they say next is remembered again
     await reportDropped(request(SERVICE_TOKEN, `/api/bots/memory/${botId}/forgotten`, 'POST', { ids: answer.forget!.rows.map((row) => row.id) }), params(botId));
+    // A save that arrives within a moment of the report still counts as sent before it
+    await settle();
     await save(botId, 'quiet');
     expect(await prisma.botsMemory.count({ where: { botId, userUuid: 'quiet' } })).toBe(1);
   });
@@ -867,13 +873,79 @@ run('bot data goes for good (real database)', () => {
     const botId = await newBot();
     await prisma.botMemoryForget.createMany({ data: Array.from({ length: FORGET_BATCH + 1 }, (_, index) => ({ botId, userUuid: `person-${index}` })) });
 
-    const first = forgetNotice(await takeForgets(botId))!;
+    const first = forgetNotice(await takeForgets(botId), { savedIds: true })!;
     expect(first.rows).toHaveLength(FORGET_BATCH);
     expect(first.userUuids).toHaveLength(FORGET_BATCH);
     const report = await reportDropped(request(SERVICE_TOKEN, `/api/bots/memory/${botId}/forgotten`, 'POST', { ids: first.rows.map((row) => row.id) }), params(botId));
 
     expect(report.status).toBe(200);
-    expect(forgetNotice(await takeForgets(botId))!.rows).toHaveLength(1);
+    expect(forgetNotice(await takeForgets(botId), { savedIds: true })!.rows).toHaveLength(1);
+  });
+
+  // A bot server that numbers Forgets must not take one it was not sent for heard (#1212)
+  it('never counts a Forget it left for the next batch as heard', async () => {
+    const botId = await newBot();
+    await prisma.botMemoryForget.createMany({ data: Array.from({ length: FORGET_BATCH + 1 }, (_, index) => ({ botId, userUuid: `person-${index}` })) });
+    const asker = { savedIds: true };
+
+    const first = await forgetsNotHeard(botId, asker, { number: 0 });
+    expect(first.forget!.rows).toHaveLength(FORGET_BATCH);
+    await reportDropped(request(SERVICE_TOKEN, `/api/bots/memory/${botId}/forgotten`, 'POST', { ids: first.forget!.rows.map((row) => row.id) }), params(botId));
+    const second = await forgetsNotHeard(botId, asker, { number: first.heard });
+
+    const told = new Set([...first.forget!.rows, ...second.forget!.rows].map((row) => row.userUuid));
+    expect(told.size).toBe(FORGET_BATCH + 1);
+  });
+
+  it('leaves no Forget for a row no bot server holds', async () => {
+    const botId = await newBot();
+    const longAgo = new Date(Date.now() - 90 * DAY);
+    await remember(botId, `apart-${tag}-${botId}`, longAgo);
+    await remember(botId, 'quiet', longAgo);
+
+    await clean('olderThanDays=30');
+
+    expect(await prisma.botsMemory.count({ where: { botId } })).toBe(0);
+    expect((await prisma.botMemoryForget.findMany({ where: { botId } })).map((row) => row.userUuid)).toEqual(['quiet']);
+  });
+
+  // A Forget takes the Brick's Forget numbers, then rows. The clean-up takes the numbers first too, so neither stops the other
+  it.each(['deleteAll=true', 'olderThanDays=30'])('lets a Forget being pressed finish before it cleans up (%s)', async (query) => {
+    const botId = await newBot();
+    await remember(botId, 'ann', new Date(Date.now() - 90 * DAY));
+
+    let cleaning: Promise<unknown> = Promise.resolve();
+    await prisma.$transaction(
+      async (tx) => {
+        await lockForgetNumbers(tx, botId);
+        cleaning = clean(query);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        await tx.botsMemory.deleteMany({ where: { botId } });
+        await tx.botMemoryForget.create({ data: { botId, userUuid: null } });
+      },
+      { timeout: 30_000 },
+    );
+    await cleaning;
+
+    expect(await prisma.botsMemory.count({ where: { botId } })).toBe(0);
+  });
+
+  // A rename holds the rooms and then asks for the world (lib/room-wam.ts)
+  it('takes a world\'s rooms before the world, as a rename does, so neither stops the other', async () => {
+    await newBot();
+    let deleting: Promise<unknown> = Promise.resolve();
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM rooms WHERE world_id = ${worldId} ORDER BY id FOR NO KEY UPDATE`;
+        deleting = deleteWithBotData({ worldId }, (run) => run.world.delete({ where: { id: worldId } }));
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        await tx.$queryRaw`SELECT id FROM worlds WHERE id = ${worldId} FOR UPDATE`;
+      },
+      { timeout: 30_000 },
+    );
+    await deleting;
+
+    expect(await prisma.world.count({ where: { id: worldId } })).toBe(0);
   });
 
   it('answers a save normally with more waiting Forgets than one notice holds, the one for everyone first', async () => {

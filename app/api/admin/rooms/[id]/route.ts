@@ -4,13 +4,14 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { deleteWithBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
-import { lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
+import { bindWam, lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
 import {
-  configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, reserveRoomAddress, retireRoomWams, RoomAddressError,
+  configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, keepBuiltAddress, reserveRoomAddress, retireRoomWams, RoomAddressError,
   roomBinding, roomWamAddresses,
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { isStaleSave, staleMessage } from '@/lib/stale-save';
 
 class MapSwitchError extends Error {}
 
@@ -21,6 +22,13 @@ const updateRoomSchema = z.object({
   mapUrl: z.string().url().optional().nullable().or(z.literal('')),
   templateMapId: z.string().uuid().optional().nullable(),
   isPublic: z.boolean().optional(),
+  // What the page loaded, for the settings a stale page must not put back (lib/stale-save.ts).
+  loaded: z.object({
+    slug: z.string(),
+    isPublic: z.boolean(),
+    mapUrl: z.string().nullable(),
+    templateMapId: z.string().nullable(),
+  }).partial().optional(),
 });
 
 // GET /api/admin/rooms/[id]
@@ -123,10 +131,10 @@ export async function GET(
         const addresses = roomWamAddresses(storage, domain, world.universe.slug, world.slug, slug, room.wamUrl);
         const file = await findRoomWam(storage, token, addresses);
         if (file && file.url !== room.wamUrl) {
-          await prisma.room.update({
+          await bindWam(prisma, {
             where: discoveryBinding(room, file.url, world.universe.slug, world.slug, file.url !== addresses[0].url),
             data: { wamUrl: file.url },
-          });
+          }, room.worldId, world.universe.slug, world.slug);
           room = { ...room, wamUrl: file.url };
         }
       } catch (error) {
@@ -265,6 +273,11 @@ export async function PATCH(
       }
     }
     
+    // Before the other checks, so a stale page hears that it is stale. The map is checked once it is resolved.
+    if (!isAdminToken && isStaleSave(data.loaded, existing, { slug: data.slug, isPublic: data.isPublic })) {
+      return NextResponse.json({ error: staleMessage('room', data.loaded) }, { status: 409 });
+    }
+    
     // Check if slug is being changed and already exists
     if (data.slug && data.slug !== existing.slug) {
       const slugExists = await prisma.room.findUnique({
@@ -323,18 +336,25 @@ export async function PATCH(
     }
     // If neither templateMapId nor mapUrl is provided, mapUrl stays undefined (won't update)
     
+    // Another map address with no template named takes the room off its template: that is a change to check too.
+    const clearsTemplate = templateMapId === undefined && mapUrl !== undefined && mapUrl !== existing.mapUrl;
+    if (!isAdminToken && isStaleSave(data.loaded, existing, { mapUrl, templateMapId: clearsTemplate ? null : templateMapId })) {
+      return NextResponse.json({ error: staleMessage('room', data.loaded) }, { status: 409 });
+    }
+    
     const updateData: typeof data = {};
     if (data.slug !== undefined && data.slug !== existing.slug) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;
     if (mapUrl !== undefined && mapUrl !== existing.mapUrl) {
       updateData.mapUrl = mapUrl;
-      if (templateMapId === undefined) updateData.templateMapId = null;
+      if (clearsTemplate) updateData.templateMapId = null;
     }
     if (templateMapId !== undefined) {
       updateData.templateMapId = templateMapId;
     }
-    if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
+    // Written only when it differs, so it cannot undo a change that lands between the read above and this write.
+    if (data.isPublic !== undefined && data.isPublic !== existing.isPublic) updateData.isPublic = data.isPublic;
     
     const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
     const play = configuredPlayUrl();
@@ -357,7 +377,7 @@ export async function PATCH(
     const selectsMap = data.mapUrl !== undefined || data.templateMapId !== undefined || updateData.slug !== undefined;
     const update = {
       // Even a template with the same URL must not attach to a different map after a concurrent switch.
-      where: selectsMap ? { id, slug: existing.slug, mapUrl: existing.mapUrl } : { id },
+      where: selectsMap ? { id, slug: existing.slug, mapUrl: existing.mapUrl, templateMapId: existing.templateMapId } : { id },
       data: updateData,
       include: {
         world: {
@@ -399,9 +419,16 @@ export async function PATCH(
           error: 'Save a map change separately. Changing the address does not move saved areas or objects.',
         }, { status: 409 });
       }
-      const { world } = existing;
-      const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug,
-        tx => tx.room.update({ ...update, data: { ...updateData, wamUrl: null } }), existing);
+      const { world, slug } = existing;
+      let leave: (() => Promise<void>) | undefined;
+      const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug, async tx => {
+        leave = await keepBuiltAddress(tx, { kind: 'room', id, slug, next: updateData.slug! }, async () => {
+          // Read under the lock: a visit may just have bound the room to a file under another host name.
+          const bound = await tx.room.findUnique({ where: { id }, select: { wamUrl: true } });
+          return [{ id, universe: world.universe.slug, world: world.slug, slug, wamUrl: bound?.wamUrl }];
+        });
+        return tx.room.update({ ...update, data: { ...updateData, wamUrl: null } });
+      }, existing, async () => leave?.());
       return NextResponse.json(renamed);
     }
     if (!changeMap || !storage || !token || !play) {
@@ -500,7 +527,7 @@ export async function PATCH(
       }, { status });
     }
     if (error instanceof RoomAddressError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
+      return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     }
     if (error instanceof MapSwitchError) {
       console.error('Map switch failed:', error);

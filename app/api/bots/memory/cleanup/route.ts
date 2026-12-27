@@ -1,3 +1,6 @@
+import { Prisma } from '@prisma/client';
+import { lockForgetNumbers } from '@/lib/bot-memory-person';
+import { isSetAsideId } from '@/lib/player-id';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getViewer, isPrivileged, unauthorizedResponse, forbiddenResponse } from '@/lib/access-scope';
@@ -61,16 +64,27 @@ export async function DELETE(request: NextRequest) {
     // meanwhile lands afterwards, sees the Forget and takes its row out again.
     const { deletedCount, botsAffected } = await prisma.$transaction(
       async (tx) => {
+        const old = Prisma.sql`"updated_at" < (${cutoff}::timestamptz AT TIME ZONE 'UTC')`;
+        const named = cutoff
+          ? (await tx.$queryRaw<{ bot_id: string }[]>(Prisma.sql`SELECT DISTINCT "bot_id" FROM "bots_memory" WHERE ${old}`)).map((row) => row.bot_id)
+          : (await tx.bot.findMany({ select: { id: true } })).map((bot) => bot.id);
+        // Every Brick that gets a Forget has its Forget numbers locked before any row or table lock, as each Forget does
+        // (lockForgetNumbers): one pressed at the same moment then waits here, and neither waits for the other. In one order,
+        // so two clean-ups take turns.
+        for (const botId of [...named].sort()) await lockForgetNumbers(tx, botId);
         if (!cutoff) await tx.$executeRaw`LOCK TABLE "bots_memory" IN EXCLUSIVE MODE`;
-        const gone = cutoff
-          ? await tx.$queryRaw<{ bot_id: string; user_uuid: string }[]>`DELETE FROM "bots_memory" WHERE "updated_at" < (${cutoff}::timestamptz AT TIME ZONE 'UTC') RETURNING "bot_id", "user_uuid"`
-          : await tx.$queryRaw<{ bot_id: string; user_uuid: string }[]>`DELETE FROM "bots_memory" RETURNING "bot_id", "user_uuid"`;
+        const gone = await tx.$queryRaw<{ bot_id: string; user_uuid: string }[]>(
+          cutoff
+            ? Prisma.sql`DELETE FROM "bots_memory" WHERE ${old} AND "bot_id" = ANY(${named}) RETURNING "bot_id", "user_uuid"`
+            : Prisma.sql`DELETE FROM "bots_memory" RETURNING "bot_id", "user_uuid"`,
+        );
         const botIds = [...new Set(gone.map((row) => row.bot_id))];
         // A row left over from a deleted bot needs no Forget: nothing holds it
-        const standing = new Set((await tx.bot.findMany({ where: deleteAll ? {} : { id: { in: botIds } }, select: { id: true } })).map((bot) => bot.id));
+        const standing = new Set((await tx.bot.findMany({ where: { id: { in: deleteAll ? named : botIds } }, select: { id: true } })).map((bot) => bot.id));
         const forgets = deleteAll
           ? [...standing].map((botId) => ({ botId, userUuid: null }))
-          : gone.filter((row) => standing.has(row.bot_id)).map((row) => ({ botId: row.bot_id, userUuid: row.user_uuid }));
+          : // None for a row set aside: no bot server holds it (#1212)
+            gone.filter((row) => standing.has(row.bot_id) && !isSetAsideId(row.user_uuid)).map((row) => ({ botId: row.bot_id, userUuid: row.user_uuid }));
         if (forgets.length > 0) await tx.botMemoryForget.createMany({ data: forgets });
         return { deletedCount: gone.length, botsAffected: botIds.length };
       },
