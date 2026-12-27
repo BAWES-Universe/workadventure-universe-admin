@@ -151,13 +151,16 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       for (const userUuid of addressesLast(names)) if (tell(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
+      // Deleted files first: one put back meanwhile is then there for the statements below
+      for (const name of names) {
+        // So putting one back never brings them back
+        if (name) await tx.$executeRaw`UPDATE "drive_trash" SET "row" = jsonb_set("row", '{seenBy}', ("row"->'seenBy') - ${name}::text) WHERE "bot_id" = ${id} AND jsonb_exists("row"->'seenBy', ${name}::text)`;
+      }
       for (const name of names) {
         if (name) await tx.botFile.deleteMany({ where: { AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles] } });
         // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
         // people still named on it
         if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
-        // Also in what waits in Deleted files, so putting one back never brings them back
-        if (name) await tx.$executeRaw`UPDATE "drive_trash" SET "row" = jsonb_set("row", '{seenBy}', ("row"->'seenBy') - ${name}::text) WHERE "bot_id" = ${id} AND jsonb_exists("row"->'seenBy', ${name}::text)`;
       }
       if (removed) return 'gone' as const;
       // One person, even where the row picked was folded into their other one a moment ago

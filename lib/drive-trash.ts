@@ -90,9 +90,13 @@ export async function trashSize(userId: string): Promise<{ bytes: number; count:
 /** Puts a deleted file back with its Brick, under its old short id. False when it is not theirs or has gone. */
 export async function restoreFile(userId: string, id: string, now: Date = new Date()): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
-    const entry = await tx.driveTrash.findFirst({ where: { id, ownerId: userId, deletedAt: { gt: since(now) } } });
+    const found = await tx.driveTrash.findFirst({ where: { id, ownerId: userId, deletedAt: { gt: since(now) } } });
+    if (!found) return false;
+    if (found.bucket && found.fileId) await lockStored(tx, found.bucket, found.fileId);
+    // Read again under the row's own lock: a Forget may have taken a name off it meanwhile, and it must stay off
+    await tx.$queryRaw`SELECT "id" FROM "drive_trash" WHERE "id" = ${id} FOR UPDATE`;
+    const entry = await tx.driveTrash.findFirst({ where: { id } });
     if (!entry) return false;
-    if (entry.bucket && entry.fileId) await lockStored(tx, entry.bucket, entry.fileId);
     const { count } = await tx.driveTrash.deleteMany({ where: { id } });
     if (count === 0) return false;
     const { parts = [], ...row } = entry.row as unknown as Kept;

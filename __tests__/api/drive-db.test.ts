@@ -22,7 +22,8 @@ import { getServerLimits, saveServerLimits } from '@/lib/bot-limits';
 import { setCopySourceForTests } from '@/lib/computer-browse';
 import { driveRoomCheck } from '@/lib/drive-room';
 import { copiesSize, removeCopies } from '@/lib/drive';
-import { purgeOldTrash, emptyTrash } from '@/lib/drive-trash';
+import { purgeOldTrash, emptyTrash, restoreFile } from '@/lib/drive-trash';
+import { storedPlayerId } from '@/lib/player-id';
 import { GET as drive } from '@/app/api/bricks/drive/route';
 import { GET as clearable, POST as clear } from '@/app/api/bricks/drive/clear/route';
 import { GET as bin, POST as binAct } from '@/app/api/bricks/drive/trash/route';
@@ -235,5 +236,27 @@ run('the Drive', () => {
     const after = await overview('sara');
     expect(after.asked).toBe(false);
     expect(after.limit).toBe(5 * 1024 ** 3);
+  });
+
+  it('saves who was there under their saved id, also when the upload is checked against a typed amount', async () => {
+    await saveServerLimits({ files: { drive: 10 } }, people.root.id);
+    const { file } = await addFile({ botId: brickId, person: { signedIn: true, identifier: people.sara.uuid, name: 'sara' }, chat: { kind: 'nearby', ref: 'room' }, others: ['bob@example.test'], source: 'person', kind: 'document', name: 'agenda.pdf', sizeBytes: 3, store: { bucket: 'chat', fileId: `${randomUUID()}.pdf` } });
+    const row = await prisma.botFile.findFirstOrThrow({ where: { botId: brickId, name: file.name } });
+    expect(row.seenBy).toEqual([people.sara.uuid, storedPlayerId('bob@example.test')]);
+  });
+
+  it('puts a deleted file back without a name that was taken off it while the restore waited', async () => {
+    const id = await sent('sara', brickId, 'minutes.pdf', 4);
+    await prisma.botFile.update({ where: { id }, data: { seenBy: [people.sara.uuid, 'guest-gone'] } });
+    expect(await deleteSentFile(brickId, people.sara.id, id)).toBe(true);
+    let restoring: Promise<boolean> | undefined;
+    // What a Forget does to the entry, held open while the person presses Restore
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`UPDATE "drive_trash" SET "row" = jsonb_set("row", '{seenBy}', ("row"->'seenBy') - 'guest-gone') WHERE "id" = ${id}`;
+      restoring = restoreFile(people.sara.id, id);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    });
+    expect(await restoring).toBe(true);
+    expect((await prisma.botFile.findUniqueOrThrow({ where: { id } })).seenBy).toEqual([people.sara.uuid]);
   });
 });
