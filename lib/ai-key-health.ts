@@ -523,7 +523,7 @@ export async function checkAndRecord(key: KeyRow, { afterReply = false, replaceO
   // Refusals are written only while the claim stands, in the same statement: a reply can end it after it was looked at. What a
   // reply ended is still evidence about each model, so those are asked again and then written without it
   const standing = () => (rechecked || !result.refused?.length ? ours : { ...claimed, ...ours });
-  // A failed check takes the key Down, so what is told about a model in it can't say there is nothing to do
+  // After a check that found nothing answering, what is told about a model can't say there is nothing to do
   const stuck = () => !result.ok && !('busy' in result);
   if (!(await markModels(key, result, { seen: refusedModels(key.settings), only: standing(), stuck: stuck() })) && (await lostClaim(result))) {
     result = await recheck(result);

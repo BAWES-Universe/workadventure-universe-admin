@@ -22,7 +22,7 @@ import { purgeBrick } from '@/lib/brick-purge';
 import { checkAndRecord, checkKey, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
 import { lockKeysOfRun } from '@/lib/ai-key-refusals';
-import { askModelNow, askRefusedModelsIfDue, markModels, modelNoticePrefix } from '@/lib/ai-key-model-marks';
+import { askSentModelIfDue, askModelNow, askRefusedModelsIfDue, markModels, modelNoticePrefix } from '@/lib/ai-key-model-marks';
 import { editSavedKey } from '@/lib/ai-key-edit';
 import { reportVoiceKeyCall } from '@/lib/voice-key-health';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
@@ -1210,6 +1210,18 @@ run('a key\'s refused replies, in a real database', () => {
     const botId = await brickOn(key.providerId, 'mine');
     if (nothing) await markModels(await key.read(), { refused: ['mine'] });
     else await recordReply(key.providerId, { ok: false, status: 404 }, botId, undefined, undefined, { sentModel: 'mine' });
+    const notice = await prisma.userNotice.findFirstOrThrow({ where: { dedupeKey: { startsWith: modelNoticePrefix(key.providerId, 'mine') } } });
+    expect(notice.body.startsWith('You don’t have to do anything.')).toBe(nothing);
+  });
+
+  it.each([
+    ['the check model is marked too', true, false],
+    ['the check model is fine', false, true],
+  ])('a refused reply asked about by itself says there is nothing to do only when the check model is not marked (%s)', async (_name, checkMarked, nothing) => {
+    const key = await listedKey('sara', ['mine', 'other'], () => gone);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'other', ifDown: 'stop' } });
+    if (checkMarked) await markModels(await key.read(), { refused: ['other'] });
+    expect(await askSentModelIfDue(await key.read(), 'mine')).toBe(true);
     const notice = await prisma.userNotice.findFirstOrThrow({ where: { dedupeKey: { startsWith: modelNoticePrefix(key.providerId, 'mine') } } });
     expect(notice.body.startsWith('You don’t have to do anything.')).toBe(nothing);
   });

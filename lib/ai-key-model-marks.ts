@@ -5,7 +5,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, probeChat, refusedTinyRequest, NORMAL_REPLY_TOKENS } from '@/lib/ai-key-models';
 import { RECHECK_MS } from '@/lib/key-recheck';
-import { refusedModels, standInOf } from '@/lib/ai-key-model-list';
+import { isRefusedModel, refusedModels, standInOf } from '@/lib/ai-key-model-list';
 import { keyConfigWhere } from '@/lib/ai-key-refusals';
 import { addNotice, clearNotices } from '@/lib/notices';
 
@@ -235,7 +235,8 @@ export async function askSentModelIfDue(key: MarkedKey & { model?: string | null
   if (!claimAsk(`${key.providerId}|${model}`, now)) return false;
   const chat = await ask(key, model);
   if (!chat || chat.ok || !(chat.reason === 'gone' || (chat.reason === 'rejected' && chat.status === 403))) return false;
-  await markModels(key, { refused: [model] });
+  // With the check model marked too, nothing here shows that the Bricks can still reply
+  await markModels(key, { refused: [model] }, { stuck: !!key.model && isRefusedModel(key.settings, key.model) });
   return true;
 }
 
