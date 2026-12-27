@@ -147,6 +147,13 @@ export async function lookAt(botId: string, from: SkillFrom): Promise<Checked<{ 
   return { ok: true, value: { id: row.id } };
 }
 
+/** One from Universe that this release withdrew is shown to nobody, so it goes before it can take a place in the list or hold a name. */
+async function dropWithdrawn(tx: Prisma.TransactionClient, botId: string): Promise<void> {
+  const rows = await tx.brickSkill.findMany({ where: { botId, status: 'added', source: 'universe' }, select: { id: true, name: true, source: true } });
+  const gone = rows.filter((row) => !asReleased(row).length).map((row) => row.id);
+  if (gone.length) await tx.brickSkill.deleteMany({ where: { id: { in: gone } } });
+}
+
 /** "Add to …": only a draft that passed the check, in place of one of the same name. */
 export async function addSkill(botId: string, id: string): Promise<'added' | 'full' | 'not_checked'> {
   const full = new Error('full');
@@ -158,6 +165,7 @@ export async function addSkill(botId: string, id: string): Promise<'added' | 'fu
       const { count } = await tx.brickSkill.updateMany({ where: { id, botId, status: 'checked' }, data: { status: 'added', on: true, createdAt: new Date() } });
       if (!count) return 'not_checked';
       await tx.brickSkill.deleteMany({ where: { botId, name: row.name, status: 'added', id: { not: id } } });
+      await dropWithdrawn(tx, botId);
       // A full list is left exactly as it was, the draft too
       if ((await tx.brickSkill.count({ where: { botId, status: 'added' } })) > MAX_SKILLS) throw full;
       return 'added';
@@ -193,6 +201,7 @@ async function addOwn(botId: string, data: { name: string; title: string; descri
     // skill that has the name stays, under the next free one. A taught job is the same only by its whole title: its name keeps Latin
     // letters alone, so titles in other letters can share one
     const same = data.source === 'taught' ? { title: data.title } : { name: data.name };
+    await dropWithdrawn(tx, botId);
     const mine = await tx.brickSkill.findFirst({ where: { botId, status: 'added', source: data.source, ...same }, select: { id: true, name: true } });
     // Said before anything is changed: a full list is left exactly as it was
     if (!mine && (await tx.brickSkill.count({ where: { botId, status: 'added' } })) >= MAX_SKILLS) return 'full';

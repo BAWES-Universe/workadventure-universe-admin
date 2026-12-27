@@ -214,6 +214,23 @@ run('a Brick’s skills', () => {
     expect((await enabledSkills([brick])).get(brick)?.map((skill) => [skill.name, skill.description])).toEqual([['make-a-clear-table-2', expect.stringContaining('clear table')]]);
   });
 
+  it('gives a withdrawn Universe skill no place in a full list and no hold on its name', async () => {
+    const gone = () => prisma.brickSkill.create({ data: { botId: brick, name: 'pdf', title: 'Gone', description: 'x', source: 'universe', files: [], status: 'added' } });
+    await prisma.brickSkill.createMany({ data: Array.from({ length: MAX_SKILLS - 1 }, (_, at) => ({ botId: brick, name: `other-${at}`, title: `Other ${at}`, description: 'x', source: 'link', files: [], status: 'added' })) });
+    await gone();
+    expect(await teachSkill(brick, 'pdf', 'Fill it.')).toBe('added');
+    expect(await prisma.brickSkill.findMany({ where: { botId: brick, title: { in: ['Gone', 'pdf'] } }, select: { name: true, title: true } })).toEqual([{ name: 'pdf', title: 'pdf' }]);
+
+    // The same for one added from a file
+    await prisma.brickSkill.deleteMany({ where: { botId: brick, title: 'pdf' } });
+    await gone();
+    await prisma.brickSkill.updateMany({ where: { botId: brick, title: 'Gone' }, data: { name: 'withdrawn' } });
+    const id = await look();
+    await takeVerdict(id, (await claim()).lease, true, '');
+    expect(await addSkill(brick, id)).toBe('added');
+    expect(await prisma.brickSkill.count({ where: { botId: brick, title: 'Gone' } })).toBe(0);
+  });
+
   it('teaching the same job again replaces it wherever its name went, and a full list is left as it was', async () => {
     await teachSkill(brick, 'pdf', 'First way.');
     await prisma.brickSkill.updateMany({ where: { botId: brick }, data: { name: 'pdf-2' } });
