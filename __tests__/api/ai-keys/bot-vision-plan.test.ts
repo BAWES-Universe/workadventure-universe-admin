@@ -80,6 +80,35 @@ describe('nothing picked', () => {
     expect((await ask()).vision).toEqual({ choice: 'universe-ai' });
   });
 
+  const at = '2026-12-26T00:00:00.000Z';
+  const marked = { kind: 'deepseek', refusedModels: { 'deepseek-v4-flash-vision-exp': at } };
+
+  it('with Stop replying, sends no picture to Universe AI because the key’s Vision model is marked Not working', async () => {
+    setRows(universeAiProvider, { ...deepseekKey, ifDown: 'stop', settings: marked });
+    bot.findUnique.mockResolvedValue(botOn('key-1'));
+    expect((await ask()).vision).toEqual({ choice: 'this', problem: 'key' });
+  });
+
+  it('with Use Universe AI, Universe AI looks while the Vision model is marked', async () => {
+    setRows(universeAiProvider, { ...deepseekKey, settings: marked });
+    bot.findUnique.mockResolvedValue(botOn('key-1'));
+    expect((await ask()).vision).toEqual({ choice: 'universe-ai' });
+  });
+
+  it('with Stop replying, keeps the usual default on a key that never had a model that sees, marks or not', async () => {
+    setRows(universeAiProvider, { ...groqKey, ifDown: 'stop', settings: { kind: 'groq', refusedModels: { 'other-model': at } } });
+    bot.findUnique.mockResolvedValue(botOn('key-4'));
+    expect((await ask()).vision).toEqual({ choice: 'universe-ai' });
+  });
+
+  it('with Stop replying, still sends none once a model that sees was replaced by one that doesn’t; Use Universe AI does as before', async () => {
+    setRows(universeAiProvider, { ...groqKey, ifDown: 'stop', settings: { kind: 'groq', lostSight: true } });
+    bot.findUnique.mockResolvedValue(botOn('key-4'));
+    expect((await ask()).vision).toEqual({ choice: 'this', problem: 'key' });
+    setRows(universeAiProvider, { ...groqKey, settings: { kind: 'groq', lostSight: true } });
+    expect((await ask()).vision).toEqual({ choice: 'universe-ai' });
+  });
+
   it('keeps the images on a key on the person’s own computer: no Universe AI unless the owner picks it', async () => {
     bot.findUnique.mockResolvedValue(botOn('key-2'));
     const body = await ask();
