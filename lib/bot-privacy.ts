@@ -176,6 +176,24 @@ async function lockBotsToDelete(tx: Prisma.TransactionClient, what: DeletedWithB
  * the words that person sent with notes to the Universe team.
  */
 export async function deleteWithBotData<T>(what: DeletedWithBots, remove: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  // A bot that came in while the locks were being taken and is moved again can cross this delete (the move holds the bot and
+  // asks for a room held here). The database then ends one of the two; where it is this one, nothing was deleted: go again
+  for (let again = 0; ; again++) {
+    try {
+      return await deleteOnce(what, remove);
+    } catch (error) {
+      if (again >= 2 || !isDeadlock(error)) throw error;
+    }
+  }
+}
+
+/** Whether the database ended the transaction as the loser of a deadlock. */
+function isDeadlock(error: unknown): boolean {
+  const { code, meta, message } = (error ?? {}) as { code?: unknown; meta?: unknown; message?: unknown };
+  return code === 'P2034' || /40P01|deadlock detected/i.test(`${JSON.stringify(meta ?? '')} ${String(message ?? '')}`);
+}
+
+function deleteOnce<T>(what: DeletedWithBots, remove: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
   return prisma.$transaction(
     async (tx) => {
       await tx.$executeRaw(BOT_FILES_DELETE_LOCK);
@@ -371,7 +389,10 @@ export async function forgetsNotHeard(botId: string, asker: BotServerAsker, from
   const rows = [...waiting, ...reported];
   const had = 'number' in from ? from.number : 0;
   let heard = Math.max(had, top._max.number ?? 0, ...waiting.map((row) => row.number ?? 0));
-  const forget = forgetNotice({ everyone: rows.some((row) => row.userUuid === null), userUuids: namedBy(rows), rows }, asker);
+  // Where one cannot be named to this bot server yet, `heard` stays below it and whatever was reported comes again: a batch
+  // would then never move past its first rows. So everything it can be told goes, as much as one report takes
+  const unnamed = rows.some((row) => row.userUuid !== null && nameForBotServer(row.userUuid, asker) === undefined);
+  const forget = forgetNotice({ everyone: rows.some((row) => row.userUuid === null), userUuids: namedBy(rows), rows }, asker, unnamed ? FORGET_REPORT_MAX : FORGET_BATCH);
   // Never past a notice left out of this answer (this bot server cannot be told it yet, or it waits for a later batch): a
   // later request gets it
   const told = new Set(forget?.rows.map((row) => row.id));
@@ -384,6 +405,9 @@ export async function forgetsNotHeard(botId: string, asker: BotServerAsker, from
 /** The most whole-person Forgets one notice carries, and so the most the bot server acknowledges in one report. */
 export const FORGET_BATCH = 500;
 
+/** The most Forgets one report from a bot server may acknowledge (app/api/bots/memory/[id]/forgotten/route.ts). */
+export const FORGET_REPORT_MAX = 20_000;
+
 /**
  * What the bot server is told to forget, or nothing when nobody was. Each row comes with its id: the same Forget is
  * repeated until the bot server reports it dropped (see acknowledgeForgets), so the bot server applies a row once by
@@ -394,6 +418,7 @@ export const FORGET_BATCH = 500;
 export function forgetNotice(
   forgetting: Forgetting,
   asker: BotServerAsker,
+  batch = FORGET_BATCH,
 ): { everyone: boolean; userUuids: string[]; rows: Forgetting['rows'] } | undefined {
   // A person who cannot be named to this bot server yet keeps their Forget, and their saves stay refused until then
   const nameFor = (userUuid: string) => nameForBotServer(userUuid, asker);
@@ -404,10 +429,10 @@ export function forgetNotice(
     return userUuid === undefined ? [] : [{ ...row, userUuid }];
   });
   if (!forgetting.everyone && userUuids.length === 0) return undefined;
-  if (rows.length <= FORGET_BATCH) return { everyone: forgetting.everyone, userUuids, rows };
+  if (rows.length <= batch) return { everyone: forgetting.everyone, userUuids, rows };
   // Everyone first: it covers the rest. Then the lowest numbers, so what is heard can stop just short of the first one left out
   const told = [...rows]
     .sort((a, b) => Number(a.userUuid !== null) - Number(b.userUuid !== null) || (a.number ?? 0) - (b.number ?? 0))
-    .slice(0, FORGET_BATCH);
+    .slice(0, batch);
   return { everyone: forgetting.everyone, userUuids: [...new Set(told.flatMap((row) => (row.userUuid === null ? [] : [row.userUuid])))], rows: told };
 }

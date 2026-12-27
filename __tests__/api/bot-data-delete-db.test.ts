@@ -14,7 +14,7 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => nul
 
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { BOT_FILES_DELETE_LOCK, deleteWithBotData, FORGET_BATCH, forgetNotice, forgetsNotHeard, takeForgets } from '@/lib/bot-privacy';
+import { BOT_FILES_DELETE_LOCK, deleteWithBotData, FORGET_BATCH, forgetNotice, forgetsNotHeard, takeForgets, acknowledgeForgets } from '@/lib/bot-privacy';
 import { checkStore } from '@/lib/bot-files';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick } from '@/lib/brick-delete';
@@ -1043,5 +1043,52 @@ run('bot data goes for good (real database)', () => {
     expect(await prisma.botsMemory.count({ where: { botId: { in: bots } } })).toBe(0);
     expect(await prisma.botMemoryForget.count({ where: { botId: { in: many }, userUuid: null } })).toBe(many.length);
     expect(await prisma.botMemoryForget.count({ where: { botId: left } })).toBe(0);
+  });
+
+  it('gets every Forget to a bot server that one it cannot be told holds back', async () => {
+    const botId = await newBot();
+    // Somebody this bot server cannot be named to yet, asked for first, and more others than one batch carries
+    await prisma.botMemoryForget.create({ data: { botId, userUuid: `unverified-${'b'.repeat(32)}` } });
+    await prisma.botMemoryForget.createMany({ data: Array.from({ length: FORGET_BATCH + 100 }, (_, i) => ({ botId, userUuid: `person-${i}` })) });
+    const told = new Set<string>();
+    let from = { number: 0 };
+    for (let round = 0; round < 3; round++) {
+      const answer = await forgetsNotHeard(botId, { savedIds: false }, from);
+      const ids = answer.forget?.rows.map((row) => row.id) ?? [];
+      ids.forEach((id) => told.add(id));
+      await acknowledgeForgets(botId, ids);
+      from = { number: answer.heard };
+    }
+    expect(told.size).toBe(FORGET_BATCH + 100);
+  });
+
+  it('deletes a world when a bot that came in moves again and crosses it', async () => {
+    const elsewhere = await prisma.world.create({ data: { universeId, slug: 'other', name: 'Other' } });
+    const outside = (await prisma.room.create({ data: { worldId: elsewhere.id, slug: 'out', name: 'Out' } })).id;
+    // Its id is the lowest, so the delete waits for it before it holds any room
+    const first = (await prisma.room.create({ data: { id: `00000000-${randomUUID().slice(9)}`, worldId, slug: 'first', name: 'First' } })).id;
+    const botId = await newBot();
+    await prisma.bot.update({ where: { id: botId }, data: { roomId: outside } });
+    await remember(botId, 'ann');
+    const release = await holding((tx) => tx.$queryRaw`SELECT 1 FROM "rooms" WHERE "id" = ${first} FOR UPDATE`);
+    const gone = deleteWithBotData({ worldId }, (tx) => tx.world.delete({ where: { id: worldId } }));
+    await settle();
+    // Comes in while the delete is taking its locks
+    await prisma.bot.update({ where: { id: botId }, data: { roomId } });
+    // And is moved again: the move holds the bot, then asks for the room it goes to
+    let move: () => void = () => undefined;
+    const go = new Promise<void>((resolve) => (move = resolve));
+    const moving = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "bots" WHERE "id" = ${botId} FOR UPDATE`;
+      await go;
+      await tx.bot.update({ where: { id: botId }, data: { roomId: first } });
+    });
+    await settle();
+    await release();
+    await settle();
+    move();
+    await Promise.all([moving, gone]);
+    expect(await prisma.world.count({ where: { id: worldId } })).toBe(0);
+    expect(await rowsOf(botId)).toEqual(NOTHING);
   });
 });

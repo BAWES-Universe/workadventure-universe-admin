@@ -18,7 +18,7 @@ DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM information_schema.columns
              WHERE table_schema = current_schema() AND table_name = 'bot_file_removal_queue' AND column_name = 'held_until') THEN
-    UPDATE "bot_file_removal_queue" SET "lists_hold_until" = COALESCE("held_until", "created_at" + interval '30 days') WHERE "waits_for_lists";
+    UPDATE "bot_file_removal_queue" SET "lists_hold_until" = COALESCE("held_until", "created_at" + interval '30 days') WHERE "waits_for_lists" OR "held_until" IS NOT NULL;
   END IF;
   IF EXISTS (SELECT 1 FROM information_schema.columns
              WHERE table_schema = current_schema() AND table_name = 'bot_file_removal_queue' AND column_name = 'asked_at') THEN
@@ -27,5 +27,8 @@ BEGIN
 END $$;
 
 UPDATE "bot_file_removal_queue" SET "waits_for_lists" = true WHERE "lists_hold_until" IS NOT NULL;
+-- A row queued before this rule does not say whose copy holds it, so it waits while any row opens the upload. A hold by the
+-- lists of what was shared nearby that already ended keeps it from waiting for those
+UPDATE "bot_file_removal_queue" SET "waits_for_lists" = true, "lists_hold_until" = "created_at" WHERE NOT "waits_for_lists";
 
 ALTER TABLE "bot_file_removal_queue" DROP COLUMN IF EXISTS "held_until", DROP COLUMN IF EXISTS "asked_at";
