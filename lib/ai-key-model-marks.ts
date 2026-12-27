@@ -5,7 +5,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, probeChat, refusedTinyRequest, NORMAL_REPLY_TOKENS } from '@/lib/ai-key-models';
 import { RECHECK_MS } from '@/lib/key-recheck';
-import { isRefusedModel, refusedModels, standInOf } from '@/lib/ai-key-model-list';
+import { isRefusedModel, lendModels, noModelWorks, refusedModels, standInOf } from '@/lib/ai-key-model-list';
 import { keyConfigWhere } from '@/lib/ai-key-refusals';
 import { addNotice, clearNotices } from '@/lib/notices';
 
@@ -128,8 +128,34 @@ export async function tellStillMarked(key: MarkedKey, model: string, { stuck = f
   }
 }
 
+/** How a notice starts once Bricks have stopped replying: what to press comes first. */
+const STOPPED_OPENING = 'To get these Bricks replying now, ';
+
+/**
+ * The Bricks on a "Stop replying" key that have stopped, with nothing they may use working, and that this model is part of
+ * the reason for. Null when none has. `lentOnly`: every one of them may use only some of the key's models.
+ */
+async function stoppedBricks(providerId: string, model: string): Promise<{ lentOnly: boolean } | null> {
+  const [key, bricks, lends] = await Promise.all([
+    prisma.botsAiProvider.findUnique({ where: { providerId }, select: { model: true, settings: true } }),
+    prisma.bot.findMany({ where: { aiProviderRef: providerId, deletedAt: null }, select: { aiModel: true, room: { select: { world: { select: { universeId: true } } } } } }),
+    prisma.aiKeyLend.findMany({ where: { providerId }, select: { universeId: true, models: true } }),
+  ]);
+  if (!key) return null;
+  const stopped = bricks.flatMap((brick) => {
+    const lend = brick.room ? lendModels(lends.find((one) => one.universeId === brick.room!.world.universeId)?.models) : null;
+    const uses = !lend || lend.includes(model) || brick.aiModel === model;
+    return uses && noModelWorks(brick, key, lend) ? [lend] : [];
+  });
+  return stopped.length > 0 ? { lentOnly: stopped.every((lend) => lend !== null) } : null;
+}
+
 /** What the owner is told about one model that isn't working: first whether there is anything for them to do. */
-function noticeBody(label: string, unpaid: boolean, stops: boolean, stuck: boolean): string {
+function noticeBody(label: string, unpaid: boolean, stops: boolean, stuck: boolean, stopped: { lentOnly: boolean } | null): string {
+  if (!unpaid && stopped) {
+    const who = label === 'The provider' ? 'the provider' : label;
+    return `${STOPPED_OPENING}${stopped.lentOnly ? 'allow' : 'pick'} another model on this key, or choose “Use Universe AI”, where each person uses their own replies. They’ve stopped replying, because ${who} isn’t answering with this model, and no other model we tried works. We won’t switch them to Universe AI without your choice. Universe checks again when someone writes to them, and they can reply on this key again once a model works.`;
+  }
   const ifNone = stops ? 'they stop replying until one works again' : 'they use Universe AI';
   const meanwhile = 'Bricks that use it reply with another model on this key';
   const after = 'Universe keeps trying, and Bricks set to it go back once it answers.';
@@ -143,16 +169,17 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
   const label = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.label ?? 'The provider';
   try {
     for (const model of back) await clearNotices(ownerId, NOTICE_KIND, modelNoticePrefix(key.providerId, model));
+    if (back.length > 0) await noLongerStopped(ownerId, key, label);
     // What the Bricks do when no model on the key can, as the owner has it set now
     const stops = added.length > 0 && (await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { ifDown: true } }))?.ifDown === 'stop';
-    const tell = (model: string, stamp: string) =>
+    const tell = async (model: string, stamp: string) =>
       addNotice({
         userId: ownerId,
         kind: NOTICE_KIND,
         dedupeKey: `${modelNoticePrefix(key.providerId, model)}${stamp}`,
         title: `${model} isn’t working on ${key.name ?? 'your key'}`.slice(0, 200),
         badge: 'Not working',
-        body: noticeBody(label, unpaid.includes(model), stops, stuck),
+        body: noticeBody(label, unpaid.includes(model), stops, stuck, stops ? await stoppedBricks(key.providerId, model) : null),
         href: '/admin/you/ai-keys',
       });
     for (const model of added) await tell(model, at);
@@ -168,6 +195,16 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
     }
   } catch (error) {
     console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+/** A model answered: an open notice for another one must not go on saying that Bricks have stopped when they reply again. */
+async function noLongerStopped(ownerId: string, key: MarkedKey, label: string): Promise<void> {
+  const row = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true, ifDown: true } });
+  for (const model of Object.keys(refusedModels(row?.settings))) {
+    const notice = { userId: ownerId, kind: NOTICE_KIND, dedupeKey: { startsWith: modelNoticePrefix(key.providerId, model) }, dismissedAt: null, body: { startsWith: STOPPED_OPENING } };
+    if (!(await prisma.userNotice.findFirst({ where: notice, select: { id: true } })) || (await stoppedBricks(key.providerId, model))) continue;
+    await prisma.userNotice.updateMany({ where: notice, data: { body: noticeBody(label, false, row?.ifDown === 'stop', true, null) } });
   }
 }
 

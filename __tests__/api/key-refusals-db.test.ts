@@ -982,6 +982,39 @@ run('a key\'s refused replies, in a real database', () => {
     await prisma.aiKeyLend.updateMany({ where: { providerId }, data: { models } });
   };
 
+  const stoppedNotice = async (providerId: string, model: string) =>
+    (await prisma.userNotice.findFirstOrThrow({ where: { dismissedAt: null, dedupeKey: { startsWith: modelNoticePrefix(providerId, model) } } })).body;
+
+  it('tells a Stop replying owner what to press once their Bricks have stopped, and takes that back when a model answers', async () => {
+    const key = await listedKey('sara', ['mine', 'other'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'other', ifDown: 'stop' } });
+    await brickOn(key.providerId, 'mine');
+    await markModels(await key.read(), { refused: ['other'] });
+    expect(await stoppedNotice(key.providerId, 'other')).not.toContain('stopped replying, because');
+    await markModels(await key.read(), { refused: ['mine'] });
+    expect(await stoppedNotice(key.providerId, 'mine')).toBe(
+      'To get these Bricks replying now, pick another model on this key, or choose “Use Universe AI”, where each person uses their own replies. They’ve stopped replying, because LM Studio isn’t answering with this model, and no other model we tried works. We won’t switch them to Universe AI without your choice. Universe checks again when someone writes to them, and they can reply on this key again once a model works.',
+    );
+    await markModels(await key.read(), { answered: ['other'] });
+    expect(await stoppedNotice(key.providerId, 'mine')).toMatch(/^LM Studio isn’t answering with this model on your key/);
+  });
+
+  it('says to allow another model when the Bricks that stopped may use only some of the key’s models', async () => {
+    const key = await listedKey('sara', ['gpt-x', 'mine', 'free'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'gpt-x', ifDown: 'stop' } });
+    await lentBotOn(key.providerId, 'mine', ['mine']);
+    await markModels(await key.read(), { refused: ['mine'] });
+    expect(await stoppedNotice(key.providerId, 'mine')).toMatch(/^To get these Bricks replying now, allow another model on this key,/);
+  });
+
+  it('keeps the Use Universe AI words for an owner who chose it', async () => {
+    const key = await listedKey('sara', ['mine'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'mine' } });
+    await brickOn(key.providerId, 'mine');
+    await markModels(await key.read(), { refused: ['mine'] });
+    expect(await stoppedNotice(key.providerId, 'mine')).toMatch(/^You don’t have to do anything\./);
+  });
+
   it('a room bot whose pick doesn’t work has the model its lend serves it asked before the key is judged Down', async () => {
     const listed = ['gpt-x', 'p1', 'p2', 'p3', 'p4'];
     const key = await listedKey('sara', [...listed, 'mine', 'free'], (model) => (model === 'free' ? ok : broke));
