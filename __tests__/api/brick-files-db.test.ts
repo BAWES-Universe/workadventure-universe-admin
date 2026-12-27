@@ -24,7 +24,7 @@ import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/ro
 import { POST as forget } from '@/app/api/bots/[id]/forget/route';
 import { confirmFileRemovals, deleteFileRows, deleteSentFile, dropRefusedCopy, goingCopies, idsALinkHolds, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
-import { emptyTrash } from '@/lib/drive-trash';
+import { emptyTrash, restoreFile } from '@/lib/drive-trash';
 import { addFile, passBotGate, pruneGoneFiles } from '@/lib/bot-files';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -270,6 +270,24 @@ run('a Brick’s files (real database)', () => {
     expect(await handedOut(shared)).toBe(0);
     // As a Forget or the days a nearby file is kept take a row: nothing is asked for again
     await deleteFileRows({ id: there.id });
+    expect(await handedOut(shared)).toBe(1);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
+  it.each(['under its id', 'as a link'])('keeps the copy while one row naming it waits in Deleted files, kept %s, and it can still come back', async (kept) => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const shared = `${uploaderId(kept === 'as a link' ? 941 : 940)}.pdf`;
+    const stored = kept === 'as a link' ? { bucket: null, fileId: null, url: `https://cdn.test/${shared}` } : { fileId: shared };
+    const here = await file(brickId, people.sara.id, { uploadProven: true, ...stored });
+    const there = await file(otherBrickId, people.sara.id, { uploadProven: true, ...stored });
+    expect((await deleteFile(as('sara', `/api/bricks/${brickId}/files/${here.id}`, 'DELETE'), fileParams(brickId, here.id))).status).toBe(200);
+    // The other row goes by itself (a Forget, days up): the one in Deleted files still opens the file
+    await deleteFileRows({ id: there.id });
+    expect(await handedOut(shared)).toBe(0);
+    expect(await restoreFile(people.sara.id, here.id)).toBe(true);
+    expect(await handedOut(shared)).toBe(0);
+    expect((await deleteFile(as('sara', `/api/bricks/${brickId}/files/${here.id}`, 'DELETE'), fileParams(brickId, here.id))).status).toBe(200);
+    await emptyTrash(people.sara.id);
     expect(await handedOut(shared)).toBe(1);
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   });
