@@ -44,6 +44,8 @@ model User {
   requestedFriendships Friendship[]   @relation("RequestedBy")
   playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
   blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
+  playerBlockLifts   PlayerBlockLift[]   @relation("PlayerBlockLifter")
+  liftedByPlayers    PlayerBlockLift[]   @relation("PlayerBlockLifted")
   heldRequestsSent   HeldFriendRequest[] @relation("HeldRequestFrom")
   heldRequestsToMe   HeldFriendRequest[] @relation("HeldRequestTo")
   roomAccesses      RoomAccess[]
@@ -897,6 +899,12 @@ model PlayerBlock {
   blockedId String   @map("blocked_id")
   kind      String   @default("requests")
   createdAt DateTime @default(now()) @map("created_at")
+  /// The one browser all of what stands here was chosen in; null when there were more, or one that does not say
+  device    String?
+  /// The highest count of choices taken in from each browser, Blocks and lifts alike: a choice at or below it was heard before
+  counts    Json     @default("{}")
+  /// When Orbit stored the latest choice: an unblock lifts only a Block stored before the list its maker had was read
+  writtenAt DateTime @default(now()) @map("written_at")
 
   blocker User @relation("PlayerBlocker", fields: [blockerId], references: [id], onDelete: Cascade)
   blocked User @relation("PlayerBlocked", fields: [blockedId], references: [id], onDelete: Cascade)
@@ -904,6 +912,24 @@ model PlayerBlock {
   @@id([blockerId, blockedId, kind])
   @@index([blockedId])
   @@map("player_blocks")
+}
+
+// When a person lifted their everyday Block of someone, so an older Block that arrives late does not put it back. It is no
+// Block, and is kept apart from them: an older Orbit reads every row of `player_blocks` as one.
+model PlayerBlockLift {
+  blockerId String   @map("blocker_id")
+  blockedId String   @map("blocked_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  device    String?
+  counts    Json     @default("{}")
+  writtenAt DateTime @default(now()) @map("written_at")
+
+  blocker User @relation("PlayerBlockLifter", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("PlayerBlockLifted", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("player_block_lifts")
 }
 
 // A friend request to someone who blocked its sender: the sender sees it as sent, the other person never gets it.
@@ -2393,6 +2419,12 @@ model BotsAiProvider {
   downSince         DateTime? @map("down_since")
   downReason        String?  @map("down_reason") @db.VarChar(20)
   failedReplies     Int      @default(0) @map("failed_replies")
+  // The name of the run failedReplies counts, given when the count starts
+  failedRun         String?  @map("failed_run")
+  // Replies in a row answered 402 that a passing check could not explain; five mark it Down. Here, not in a process's memory, so every
+  // copy of Orbit counts the same run. A reply that works, an edit and a change of state set it back to 0.
+  refusedInARow     Int      @default(0) @map("refused_in_a_row")
+  checkClaim        String?  @map("check_claim")
   healthCheckedAt   DateTime? @map("health_checked_at")
   // Replies in a row the provider turned down as a request it will not take (a 400, say), counted for each of the owner's
   // own Bricks: { "<brick id>": count }, for as many Bricks as the owner has. The key is not Down for it and nothing moves, but the key shows
@@ -3211,9 +3243,26 @@ model BotMemoryForget {
   userUuid   String?   @map("user_uuid") @db.VarChar(255)
   createdAt  DateTime  @default(now()) @map("created_at")
   reportedAt DateTime? @map("reported_at")
+  // Given by the database when the row is inserted (its migration's trigger), in order within a Brick
+  number     Int?
 
   @@index([botId])
   @@map("bot_memory_forgets")
+}
+
+// A whole Forget a bot server has reported, kept a while: a save made from what was held before it is not written (see
+// saveMemoryRow and forgetsNotHeard). No name or address: the saved id, or null for everyone, when it was reported, and
+// the Forget's own id and number
+model BotMemoryForgetDone {
+  id       String   @id @default(uuid())
+  botId    String   @map("bot_id") @db.VarChar(255)
+  userUuid String?  @map("user_uuid") @db.VarChar(255)
+  doneAt   DateTime @map("done_at")
+  number   Int
+
+  @@index([botId, doneAt])
+  @@index([botId, number])
+  @@map("bot_memory_forgets_done")
 }
 
 // One thing a person asked a bot to forget (game #2003), as the key of what it said (a hash: the words themselves are
@@ -3748,13 +3797,29 @@ model VoiceProvider {
   // Health of a person's key (#749). downSince is set while the key is Down (null = Working); downReason is why ("credit",
   // "rejected", "errors", "model", "stopped"). failedRecognition and failedSpeech count the calls of each job that failed in a row (a call that works for one job
   // does not clear the other's); two mark the key Down, and downPart says which job ("recognition", "speech"; null when the
-  // provider turned the whole key away). A Down key is
+  // provider turned the whole key away, or each job failed by itself: see downEachSince). A Down key is
   // tried again at most every 5 minutes: healthCheckedAt is when it last was. Server providers have none of this.
   downSince          DateTime? @map("down_since")
   downReason         String?  @map("down_reason") @db.VarChar(20)
   downPart           String?  @map("down_part") @db.VarChar(12)
   failedRecognition  Int      @default(0) @map("failed_recognition")
   failedSpeech       Int      @default(0) @map("failed_speech")
+  // Calls of each job answered 402 or 403 in a row, which the company's free call may not explain; five mark the key Down.
+  refusedRecognition Int      @default(0) @map("refused_recognition")
+  refusedSpeech      Int      @default(0) @map("refused_speech")
+  // When each job was last refused: a run whose last refusal is a day old is over
+  refusedRecognitionAt DateTime? @map("refused_recognition_at")
+  refusedSpeechAt      DateTime? @map("refused_speech_at")
+  // Each job failed by itself (downPart is null then, as for a key turned away whole): the downSince of that outage
+  downEachSince        DateTime? @map("down_each_since")
+  // How often each job has come back while the other kept the key Down
+  recoveredRecognition Int @default(0) @map("recovered_recognition")
+  recoveredSpeech      Int @default(0) @map("recovered_speech")
+  // ...and why each of the two failed, so the one that comes back last keeps its own reason
+  downReasonRecognition String?  @map("down_reason_recognition") @db.VarChar(20)
+  downReasonSpeech      String?  @map("down_reason_speech") @db.VarChar(20)
+  // Names the check a refused call has out with the company. A call that works, or a change of state, clears it, so that check's answer no longer counts
+  checkClaim         String?   @map("check_claim")
   healthCheckedAt    DateTime? @map("health_checked_at")
   // The limits its owner changed for bots that use their key (#783): only the values they set (turnSeconds, replyCharacters, replySeconds,
   // listenMinutesPerDay); anything not there follows the server's voice limits. Null = none changed.
