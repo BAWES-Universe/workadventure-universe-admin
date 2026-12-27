@@ -551,13 +551,27 @@ export async function sentCopiesOf(tx: Prisma.TransactionClient, botId: string):
   return () => queueSent(tx, files);
 }
 
+/** Which of these uploader ids a row of a nearby chat names, whichever bot's it is: by its id or at the end of its link. */
+async function namedNearby(tx: Prisma.TransactionClient, ids: string[]): Promise<Set<string>> {
+  const ours = uploaderHosts();
+  const named = new Set<string>();
+  for (let from = 0; from < ids.length; from += STORED_PART) {
+    const part = Prisma.join(ids.slice(from, from + STORED_PART));
+    const found = await tx.$queryRaw<{ id: string; link: string | null }[]>`
+      SELECT "file_id" AS "id", NULL AS "link" FROM "bot_files" WHERE "file_id" IN (${part}) AND "chat_kind" <> 'dm'
+      UNION SELECT ${ROW_LINK_ID}, ${ROW_LINK} FROM "bot_files" WHERE ${ROW_LINK_ID} IN (${part}) AND "chat_kind" <> 'dm'`;
+    for (const one of found) if (one.link === null || !isElsewhere(one.link, ours)) named.add(one.id);
+  }
+  return named;
+}
+
 /** How long a list of what was shared nearby can hold back the stored file of a deleted room bot: the usual month to carry out an erasure. */
 export const LISTS_HOLD_DAYS = 30;
 
 /**
  * The stored files people sent these bots in direct chats, for a delete of the bots themselves: read before the bots go, and
- * listed once their rows are gone. What a bot made stays, and so does a file one of these bots also has from a nearby chat,
- * for the others who were there.
+ * listed once their rows are gone. What a bot made stays, and so does a file any bot still has from a nearby chat, one of
+ * these or another, for the others who were there.
  * Nobody who sent them asked, so they also wait while a list of what was shared nearby names them, for LISTS_HOLD_DAYS at
  * most. Each is written down even while a row still names it: that row may later go in a way that lists nothing.
  * Call it inside `inStoredDeletes`, before any of the bots' rows go.
@@ -565,13 +579,20 @@ export const LISTS_HOLD_DAYS = 30;
 export async function copiesSentTo(tx: Prisma.TransactionClient, botIds: string[]): Promise<() => Promise<void>> {
   const rows = await tx.botFile.findMany({ where: { AND: [{ botId: { in: botIds }, source: 'person' }, STORED_IN_DM] }, select: STORED_SELECT });
   const sent = rows.flatMap((row) => storedOf(row) ?? []);
-  const nearby = sent.length === 0 ? [] : await tx.botFile.findMany({ where: { botId: { in: botIds }, chatKind: { not: 'dm' } }, select: { fileId: true, url: true } });
-  const seen = new Set(nearby.flatMap((row) => [row.fileId, ...idsALinkHolds(row.url)]));
-  const files = sent.filter((file) => !seen.has(file.fileId));
+  const nearby = await namedNearby(tx, sent.map((file) => file.fileId));
+  const files = sent.filter((file) => !nearby.has(file.fileId));
   return async () => {
     if (files.length === 0) return;
     const listsHoldUntil = new Date(Date.now() + LISTS_HOLD_DAYS * 86_400_000);
     await tx.botFileRemoval.createMany({ data: files.map((file) => ({ ...file, waitsForLists: true, listsHoldUntil })), skipDuplicates: true });
+    // One already listed by itself keeps its place, and gets the same end unless it has an earlier one
+    for (let from = 0; from < files.length; from += STORED_PART) {
+      const named = files.slice(from, from + STORED_PART).map(({ bucket, fileId }) => ({ bucket, fileId }));
+      await tx.botFileRemoval.updateMany({
+        where: { waitsForLists: true, AND: [{ OR: named }, { OR: [{ listsHoldUntil: null }, { listsHoldUntil: { gt: listsHoldUntil } }] }] },
+        data: { listsHoldUntil },
+      });
+    }
   };
 }
 

@@ -246,15 +246,19 @@ export async function saveMemoryRow<T>(
     // Under the lock a purge takes, after looking for its marker again: nothing is written for a Brick that was purged while this save ran, and a
     // purge that begins now waits for this write and deletes it. null: purged, nothing was written.
     if (await purgedUnderLock(tx, botId)) return null;
-    // Nor for a bot that was deleted
-    if (!(await botStands(tx, botId))) return null;
     await lockPeople(tx, botId, [userUuid]);
-    // A whole Forget already waiting, of this person or of everyone, asked for since this save was checked
-    const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
-    if (waiting) return false;
-    // After the look above: a report takes the Forget away and notes it in one go, so one of the two looks sees it
-    if (heard && (await unheard(tx, botId, userUuid, heard))) return false;
-    if (since !== undefined && (await reportedSince(tx, botId, userUuid, since))) return false;
+    // Nor for a bot that was deleted. After the person's lock, as everyone takes the two: a Forget holds that lock while it waits
+    // for a delete, and the delete waits for whoever holds the bot's row
+    if (!(await botStands(tx, botId))) return null;
+    const forgotten = async () => {
+      // A whole Forget already waiting, of this person or of everyone, asked for since this save was checked
+      const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
+      if (waiting) return true;
+      // After the look above: a report takes the Forget away and notes it in one go, so one of the two looks sees it
+      if (heard && (await unheard(tx, botId, userUuid, heard))) return true;
+      return since !== undefined && (await reportedSince(tx, botId, userUuid, since));
+    };
+    if (await forgotten()) return false;
     // Its age is looked at after the notes were read, so none of this save's could have been dropped before that read
     if (since !== undefined && waitedTooLong(since)) return false;
     const rows = memories ? await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } }) : [];
@@ -286,9 +290,19 @@ export async function saveMemoryRow<T>(
       onNewer?.(stands.stored);
       return false;
     }
-    return write(tx, clean);
-  }, { timeout: 70_000, maxWait: 10_000 });
+    const saved = await write(tx, clean);
+    // Looked at again: a clean-up of old rows takes no person's lock, so it can delete the row and put a Forget down between the
+    // look above and this write, which then puts the row back. Its Forget may already be reported too. Undone as a whole
+    if (await forgotten()) throw new ForgottenMeanwhile();
+    return saved;
+  }, { timeout: 70_000, maxWait: 10_000 }).catch((error: unknown) => {
+    if (error instanceof ForgottenMeanwhile) return false as const;
+    throw error;
+  });
 }
+
+/** Ends a save's transaction, so that nothing of it stays. */
+class ForgottenMeanwhile extends Error {}
 
 /**
  * Put a Forget down for good for these people, and drop its thing from their rows, in one go. Under the same lock as a
@@ -302,9 +316,9 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
   const ids = new Set(keys.keys());
   const people = [...new Set(userUuids)];
   await prisma.$transaction(async (tx) => {
+    await lockPeople(tx, botId, people);
     // A late report about a deleted bot writes nothing: its Forgets went with it
     if (!(await botStands(tx, botId))) return;
-    await lockPeople(tx, botId, people);
     // Taken once the lock is held: a Forget that waited for another one is not older than it
     const now = at ?? new Date();
     // Rows kept as history lose the thing too: those of the account this Forget is for
@@ -371,11 +385,11 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
   return prisma.$transaction(async (tx) => {
     await lockRowMoves(tx, botId);
     await lockForgetNumbers(tx, botId);
+    // Locked (with every save of theirs) and read again here, so what a save wrote a moment ago is forgotten too
+    await lockPeople(tx, botId, [...who.refs, ...found.map((row) => row.userUuid)]);
     // Then the Brick, which a delete holds: the two take turns, and no Forget is left for a Brick that is gone. After the locks
     // above, so nothing that waits for them holds the Brick's row meanwhile
     if (!(await botStands(tx, botId))) return 0;
-    // Locked (with every save of theirs) and read again here, so what a save wrote a moment ago is forgotten too
-    await lockPeople(tx, botId, [...who.refs, ...found.map((row) => row.userUuid)]);
     // Taken once the lock is held, and never older than a Forget another one wrote first
     const now = new Date();
     if (found.length > 0) await tx.$queryRaw`SELECT id FROM bots_memory WHERE id IN (${Prisma.join(found.map((row) => row.id))}) FOR UPDATE`;

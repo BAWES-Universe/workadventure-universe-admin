@@ -20,7 +20,7 @@ import { createBrick } from '@/lib/brick-create';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
 import { confirmFileRemovals, deleteSentFile, pendingFileRemovals, LISTS_HOLD_DAYS } from '@/lib/brick-files';
-import { forgetItemKey, forgetMyEverything, lockForgetNumbers, rememberingOf, saveMemoryRow } from '@/lib/bot-memory-person';
+import { forgetItemKey, forgetMyEverything, lockForgetNumbers, lockPeople, rememberingOf, saveMemoryRow } from '@/lib/bot-memory-person';
 import { POST as saveMemory } from '@/app/api/bots/memory/[id]/route';
 import { POST as saveConversation } from '@/app/api/bots/[id]/conversations/route';
 import { POST as saveMetrics } from '@/app/api/bots/metrics/route';
@@ -277,7 +277,7 @@ run('bot data goes for good (real database)', () => {
     const theirs = await brickOf(other);
     const gone = await newBot();
     const wanted = `${randomUUID()}.pdf`;
-    await rowFor(theirs, other, { bucket: 'chat', fileId: wanted });
+    await rowFor(theirs, other, { bucket: 'chat', fileId: wanted, chatKind: 'dm', chatRef: 'dm-2' });
     await rowFor(gone, ownerId, { bucket: 'chat', fileId: wanted, chatKind: 'dm', chatRef: 'dm-1' });
 
     await deleteWithBotData({ id: gone }, (tx) => tx.bot.deleteMany({ where: { id: gone } }));
@@ -1007,6 +1007,91 @@ run('bot data goes for good (real database)', () => {
     expect(response.status).toBe(500);
     expect((await response.json()).error).toBe('Only part of the memory was cleaned up. Run it again to do the rest.');
   });
+
+  it.each(['by its id', 'by a link'])('keeps a nearby file when the two bots that have it are deleted one at a time (nearby row %s)', async (how) => {
+    const direct = await newBot();
+    const around = await newBot();
+    const id = `${randomUUID()}.pdf`;
+    await file(direct, id);
+    const kept = how === 'by its id' ? { bucket: 'chat', fileId: id } : { url: `https://play.example/uploader/upload-file/${id}` };
+    await prisma.botFile.create({ data: { botId: around, number: ++fileNumber, source: 'person', kind: 'document', name: 'notes.txt', chatKind: 'nearby', chatRef: 'bubble', ...kept } });
+
+    await deleteNow(direct);
+    await deleteNow(around);
+
+    expect(await prisma.botFileRemoval.count({ where: { fileId: id } })).toBe(0);
+  });
+
+  it('gives a removal already listed the same month\'s end, keeps an earlier one, and leaves one a person asked for', async () => {
+    const gone = await newBot();
+    const [bare, sooner, asked] = ['bare', 'sooner', 'asked'].map((name) => `${name}-${randomUUID()}`);
+    for (const fileId of [bare, sooner, asked]) await file(gone, fileId);
+    const tomorrow = new Date(Date.now() + DAY);
+    await prisma.botFileRemoval.createMany({
+      data: [
+        { botId: gone, bucket: 'chat', fileId: bare, waitsForLists: true },
+        { botId: gone, bucket: 'chat', fileId: sooner, waitsForLists: true, listsHoldUntil: tomorrow },
+        { botId: gone, bucket: 'chat', fileId: asked },
+      ],
+    });
+
+    await deleteNow(gone);
+
+    const until = async (fileId: string) => (await prisma.botFileRemoval.findFirstOrThrow({ where: { fileId } })).listsHoldUntil;
+    expect(Math.round(((await until(bare))!.getTime() - Date.now()) / DAY)).toBe(LISTS_HOLD_DAYS);
+    expect(await until(sooner)).toEqual(tomorrow);
+    expect(await until(asked)).toBeNull();
+    await prisma.botFileRemoval.deleteMany({ where: { botId: gone } });
+  });
+
+  it.each(['waiting', 'already reported'])('writes nothing when a clean-up deletes the row after the save looked, its Forget %s', async (state) => {
+    const botId = await newBot();
+    await remember(botId, 'ann');
+    const saved = await saveMemoryRow(
+      botId,
+      'ann',
+      { personalInfo: { name: 'ann' } },
+      async (tx) => {
+        // The clean-up, between the save's look and its write: it takes no person's lock
+        await prisma.botsMemory.deleteMany({ where: { botId } });
+        if (state === 'waiting') await prisma.botMemoryForget.create({ data: { botId, userUuid: 'ann' } });
+        else await prisma.botMemoryForgetDone.create({ data: { botId, userUuid: 'ann', number: 1, doneAt: (await prisma.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AT TIME ZONE 'UTC' AS "now"`)[0].now } });
+        return tx.botsMemory.create({ data: { botId, userUuid: 'ann', memories: {} } });
+      },
+      performance.now(),
+    );
+    expect(saved).toBe(false);
+    expect(await prisma.botsMemory.count({ where: { botId } })).toBe(0);
+  });
+
+  it.each(['a save', 'a Forget of one thing', 'their own Forget'])('does not hold the Brick while %s waits for the person\'s lock', async (what) => {
+    const botId = await newBot();
+    const who = (await rememberingOf(ownerId))!;
+    const userUuid = who.refs[0];
+    await remember(botId, userUuid);
+    const release = await holding((tx) => lockPeople(tx, botId, [userUuid]));
+    const going =
+      what === 'a save'
+        ? saveMemoryRow(botId, userUuid, { personalInfo: { name: 'x' } }, async () => true)
+        : what === 'a Forget of one thing'
+          ? forgetItemKey(botId, userUuid, ITEM_KEY, 'fact')
+          : forgetMyEverything(botId, who);
+    await settle();
+    // What a delete of the bot does: whoever holds the person's lock may be waiting for that delete
+    await expect(prisma.$transaction((tx) => tx.$queryRaw`SELECT 1 FROM "bots" WHERE "id" = ${botId} FOR UPDATE NOWAIT`)).resolves.toHaveLength(1);
+    await release();
+    await going;
+  });
+
+  it('answers when a clean-up left more waiting Forgets than one call takes arguments', async () => {
+    const botId = await newBot();
+    await prisma.botMemoryForget.createMany({ data: Array.from({ length: 150_000 }, (_, index) => ({ botId, userUuid: `person-${index}` })) });
+
+    const answer = await forgetsNotHeard(botId, { savedIds: true }, { number: 0 });
+
+    expect(answer.forget!.rows).toHaveLength(FORGET_BATCH);
+    await prisma.botMemoryForget.deleteMany({ where: { botId } });
+  }, 60_000);
 
   it('gets every Forget to a bot server that one it cannot be told holds back', async () => {
     const botId = await newBot();

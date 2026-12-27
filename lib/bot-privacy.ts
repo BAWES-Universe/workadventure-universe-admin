@@ -341,7 +341,8 @@ export async function forgetsNotHeard(botId: string, asker: BotServerAsker, from
   );
   const rows = [...waiting, ...done];
   const had = 'number' in from ? from.number : 0;
-  let heard = Math.max(had, top._max.number ?? 0, ...waiting.map((row) => row.number ?? 0));
+  // One at a time: spread into one call, a clean-up's many Forgets are more arguments than a function takes
+  let heard = waiting.reduce((most, row) => Math.max(most, row.number ?? 0), Math.max(had, top._max.number ?? 0));
   // Where one cannot be named to this bot server yet, `heard` stays below it and whatever was reported comes again: a batch
   // would then never move past its first rows. So everything it can be told goes, as much as one report takes
   const unnamed = rows.some((row) => row.userUuid !== null && nameForBotServer(row.userUuid, asker) === undefined);
