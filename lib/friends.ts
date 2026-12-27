@@ -600,7 +600,7 @@ async function chooseEveryday(db: Db, me: Account, target: Account, block: boole
   const [lifted] = await db.playerBlockLift.findMany({ where: pair, select: fields });
   const { device, seq, seen } = from;
   const rows = [stored, lifted].filter((row) => row !== undefined);
-  const heard = countsWith(rows, {});
+  const heard = countsWith(rows, { device });
   const [same, opposite] = block ? [stored, lifted] : [lifted, stored];
 
   if (device !== undefined && seq !== undefined && Object.hasOwn(heard, device) && seq <= heard[device]) {

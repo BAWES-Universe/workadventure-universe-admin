@@ -141,6 +141,18 @@ run('friend changes at the same moment', () => {
       expect(await standing(a, b)).toEqual(['requests']);
     });
 
+    it('knows this browser’s own count also where a Block of an older Orbit stands beside a lift and both name many', async () => {
+      const [a, b] = [await person(), await person()];
+      const pair = { blockerId: a.id, blockedId: b.id };
+      const many = (name: string) => Object.fromEntries(Array.from({ length: 99 }, (_, i) => [`${name}-${i}`, 1000]));
+      await prisma.playerBlockLift.create({ data: { ...pair, device: null, counts: { ...many('lift'), phone: 5 } } });
+      await prisma.playerBlock.create({ data: { ...pair, kind: 'requests', device: null, counts: many('block') } });
+      const seen = await look(a);
+      // Heard before: sent again, it changes nothing
+      expect(await choose(a, b, 'unblock_requests', undefined, { device: 'phone', seq: 5, seen })).toBe('superseded');
+      expect(await standing(a, b)).toEqual(['requests', 'lifted']);
+    });
+
     it('nor when a third browser had blocked them too', async () => {
       const [a, b] = [await person(), await person()];
       const at = Date.now() - 1;
