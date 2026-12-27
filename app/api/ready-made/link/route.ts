@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
-import { checkAppUse } from '@/lib/app-connections';
+import { checkAppUse, stillAllowedUse } from '@/lib/app-connections';
 import { prisma } from '@/lib/db';
 import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
 import { adapterIsOn } from '@/lib/app-adapter';
@@ -8,6 +8,8 @@ import { linkReadyMade } from '@/lib/app-adapter/ready-made';
 import { linkGitHub } from '@/lib/github/link';
 
 export const runtime = 'nodejs';
+
+const LISTING = new Set(['initialize', 'notifications/initialized', 'tools/list']);
 
 export async function OPTIONS(request: NextRequest) {
   return preflight(request);
@@ -46,7 +48,9 @@ export async function POST(request: NextRequest) {
     const body = await readBody(request, bodySchema);
     if (body.response) return body.response;
     const { botId, serverId, requesterKey, forOwner, message, sessionId, callId, check } = body.data;
-    const verdict = await checkAppUse(botId, serverId, { requesterKey, forOwner });
+    // Reading what an App can do runs nothing: a map Brick reads it for everyone at once, naming nobody (lib/map-share.ts)
+    const listing = LISTING.has(String(message.method)) && !callId && !check;
+    const verdict = await checkAppUse(botId, serverId, { requesterKey, forOwner }, { listing });
     if (!verdict) return json(request, { allowed: false, reason: 'gone' }, 404);
     if (!verdict.allowed) return json(request, { allowed: false, reason: verdict.reason }, 403);
     // A check is only for Universe's own GitHub: any other server (a person's own server that happens to name a tool like one of GitHub's,
@@ -59,7 +63,7 @@ export async function POST(request: NextRequest) {
     const github = row.connection.source === 'github';
     if (check && (!github || message.method !== 'tools/call')) return refusedCheck();
     if (!github && !adapterIsOn()) return json(request, { error: 'Not found' }, 404);
-    const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null };
+    const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null, others: !!verdict.askOwner, stillAllowed: stillAllowedUse(botId, serverId, { requesterKey, forOwner }, !!verdict.askOwner) };
     const outcome = github ? await linkGitHub({ ...linkInput, serverId, ...(check ? { check: true } : {}) }) : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
     switch (outcome.status) {
       case 'done':
