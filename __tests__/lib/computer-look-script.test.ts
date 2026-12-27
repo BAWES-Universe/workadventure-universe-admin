@@ -797,6 +797,11 @@ describe('a password written in plain words, in notes, is hidden after the yes',
     ['after tags that say nothing', '<p>Password</p>\n<div>\n\nhunter22\n</div>\n'],
     ['under a heading written as a tag', '<h2>Passwords</h2>\nshop wifi\nit is hunter22 there\n'],
     ['written as one word inside tags', '<b>The-password-is-hunter22</b>\n'],
+    ['under a heading of several words written as a tag', '<h2>Wifi password</h2>\nhome net\nhunter22\n'],
+    ['under an escaped heading of several words', '&lt;h2&gt;Wifi password&lt;/h2&gt;\nhome net\nhunter22\n'],
+    ['after words in tags that end at the word', '<p>my wifi password</p>\n<p>hunter22</p>\n'],
+    ['beside a tag whose name alone speaks of it', '<password-for-wifi> it is hunter22 there\n'],
+    ['written in words inside a tag', '<x note="the password is hunter22">\n'],
   ])('hides a value %s, in a note', (_, text) => {
     expect(open('note.md', text)).not.toContain('hunter22');
   });

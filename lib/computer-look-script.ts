@@ -590,15 +590,24 @@ LINE_COMMENT = re.compile(r'\s*(?:#|//|/\*|\*|<!--|--)')
 # What is run or served. Only there is a line let through for looking like code: any other file read as notes may hold a password on any line
 PROGRAMS = ('.py', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.java', '.kt', '.go', '.rs', '.rb', '.php', '.c', '.h', '.cpp', '.hpp', '.cs', '.swift', '.sh', '.sql', '.html', '.vue', '.svelte')
 
-# A line of markup: tags from end to end, with no sentence between or inside them. What stands between its tags is what the line says
+# A tag, however a line holds it. What a line says is what stands beside its tags, and any words written inside them
 ONE_TAG = r'<[/!?]?[\w:.-]+(?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s"\'<>]*[^\s"\'<>/?]))*\s*[/?]?>'
 TAGS_ONLY = re.compile(r'(?:' + ONE_TAG + r'[^<>\s]*\s*)+$')
 EACH_TAG = re.compile(ONE_TAG)
+QUOTED = re.compile(r'"([^"]*)"|\'([^\']*)\'')
 HEADING_TAG = re.compile(r'(?i)\s*(?:<|&lt;)h[1-6]\b')
 
 def words_of(raw):
+    """(what a line says, whether it is a line of tags alone)"""
     flat = raw.strip().replace('&lt;', '<').replace('&gt;', '>')
-    return ' '.join(EACH_TAG.sub(' ', flat).split()) if TAGS_ONLY.match(flat) else raw
+    if '<' not in flat:
+        return raw, False
+    inside = []
+    def drop(tag):
+        inside.extend(value for pair in QUOTED.findall(tag.group(0)) for value in pair if len(value.split()) > 1)
+        return ' '
+    beside = EACH_TAG.sub(drop, flat)
+    return ' '.join([*beside.split(), *inside]), bool(TAGS_ONLY.match(flat))
 
 def of_notes(name):
     return os.path.splitext(name)[1].lower() in NOTES or bool(speaks(name))
@@ -722,7 +731,7 @@ def judged(handle, name):
                 if held:
                     found = dict(found, indent=min(found['indent'], held['indent']), next=found['next'] or held['next'], deeper=found['deeper'] or held['deeper'], items=held['items'])
                 held = found
-        said_here = raw if code else words_of(raw)
+        said_here, tags_alone = (raw, False) if code else words_of(raw)
         follows = bool(table and table in raw)
         if not follows:
             table = None
@@ -741,13 +750,18 @@ def judged(handle, name):
         # In a file named for passwords, a word on its own is one of them
         of_code = bool(code and not LINE_COMMENT.match(raw) and (CODE_LINE.match(raw) or CODE_SHAPE.search(raw)))
         follows = follows or (secrets_file and notes and bare(said_here) and not (code and CODE_SHAPE.search(raw)))
-        spoke = speaks(said_here) if notes and not (of_code or KEY_BEGIN.search(raw) or KEY_END.search(raw)) else None
+        judged_as, spoke = said_here, None
+        if notes and not (of_code or KEY_BEGIN.search(raw) or KEY_END.search(raw)):
+            spoke = speaks(said_here)
+            # A tag's own name may be what speaks of it, beside words that do not
+            if not spoke and not tags_alone:
+                judged_as, spoke = raw, speaks(raw)
         if spoke:
             table = table_mark(raw) or table
             # Under a heading, everything up to a blank line; under a line that ends at the word, the line after it
             if under != 'block':
-                heading = said_here.lstrip().startswith('#') or (not code and HEADING_TAG.match(raw))
-                under = ('heading' if heading else 'next') if announces(said_here, *spoke) else 'bare'
+                heading = judged_as.lstrip().startswith('#') or (not code and HEADING_TAG.match(raw))
+                under = ('heading' if heading else 'next') if announces(judged_as, *spoke) else 'bare'
         if begins or in_key:
             in_key = not KEY_END.search(raw, begins.end() if begins else 0)
             yield HIDDEN + end, ''
