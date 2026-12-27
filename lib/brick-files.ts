@@ -409,13 +409,13 @@ export async function deleteFileRowsIn(tx: Prisma.TransactionClient, where: Pris
  * A transaction that deletes file rows with stored copies. The turn is taken first, so it never waits on a delete that waits
  * on it.
  */
-export async function inStoredDeletes<T>(work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+export async function inStoredDeletes<T>(work: (tx: Prisma.TransactionClient) => Promise<T>, { maxWait }: { maxWait?: number } = {}): Promise<T> {
   return prisma.$transaction(
     async (tx) => {
       await lockStoredDeletes(tx);
       return work(tx);
     },
-    { timeout: 120_000 },
+    { timeout: 120_000, ...(maxWait ? { maxWait } : {}) },
   );
 }
 

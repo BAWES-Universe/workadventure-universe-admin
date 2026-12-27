@@ -15,6 +15,7 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 
 import { prisma } from '@/lib/db';
+import { storedPlayerId } from '@/lib/player-id';
 import { getSessionUser } from '@/lib/auth-session';
 import { createBrick } from '@/lib/brick-create';
 import { GET as listFiles } from '@/app/api/bricks/[id]/files/route';
@@ -704,7 +705,7 @@ run('a Brick’s files (real database)', () => {
     const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });
     const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
     const botId = (await prisma.bot.create({ data: { roomId: room.id, name: 'Melody', createdById: people.sara.id, hideConversations: true } })).id;
-    const memory = await prisma.botsMemory.create({ data: { botId, userUuid: people.sara.uuid, userName: 'Sara' } });
+    const memory = await prisma.botsMemory.create({ data: { botId, userUuid: people.sara.uuid, userId: people.sara.id, userName: 'Sara' } });
     const kept = await file(botId, people.sara.id, { personRef: people.sara.uuid });
     const state = async () => [
       await prisma.botMemoryForget.count({ where: { botId } }),
@@ -729,7 +730,9 @@ run('a Brick’s files (real database)', () => {
       await prisma.$executeRawUnsafe(`DROP FUNCTION refuse_removal()`);
     }
     expect(await press({ memoryId: memory.id })).toBe(200);
-    expect(await state()).toEqual([1, 0, 0]);
+    // One mark for each id their account is kept by: their own, and the code made from their address
+    expect(await state()).toEqual([2, 0, 0]);
+    expect((await prisma.botMemoryForget.findMany({ where: { botId } })).map((row) => row.userUuid).sort()).toEqual([people.sara.uuid, storedPlayerId(`sara-${tag}@example.test`)].sort());
     expect((await pendingFileRemovals(botId)).map((row) => row.fileId)).toEqual([kept.fileId]);
     await prisma.botMemoryForget.deleteMany({ where: { botId } });
     await prisma.botFileRemoval.deleteMany({ where: { botId } });
@@ -748,7 +751,7 @@ run('a Brick’s files (real database)', () => {
     const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });
     const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
     const botId = (await prisma.bot.create({ data: { roomId: room.id, name: 'Melody', createdById: people.sara.id, hideConversations: true } })).id;
-    const memory = await prisma.botsMemory.create({ data: { botId, userUuid: people.sara.uuid, userName: 'Sara' } });
+    const memory = await prisma.botsMemory.create({ data: { botId, userUuid: people.sara.uuid, userId: people.sara.id, userName: 'Sara' } });
     const add = () =>
       addFile({ botId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'dm', ref: 'dm-1' }, name: 'notes.txt', source: 'person', kind: 'file', store: { url: `https://example.test/${Math.random()}` } } as unknown as Parameters<typeof addFile>[0]).then(
         (added) => added.file.ref,
