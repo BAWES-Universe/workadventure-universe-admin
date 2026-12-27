@@ -262,7 +262,13 @@ async function eraseChatsAndMemory(person: Person): Promise<void> {
     const before = await tx.botMemoryForget.findMany({ where: { userUuid: { in: raw } }, select: { botId: true, userUuid: true } });
     const marks = new Map<string, { botId: string; userUuid: string }>();
     const mark = (botId: string, userUuid: string) => marks.set(JSON.stringify([botId, userUuid]), { botId, userUuid });
-    for (const botId of botIds) for (const name of names) mark(botId, name);
+    // Not where a Brick keeps another account's memory under it (one that had the address after them): its bot server would drop that one
+    const others = await tx.botsMemory.findMany({
+      where: { botId: { in: botIds }, userUuid: { in: names }, AND: [{ userId: { not: null } }, { userId: { not: person.userId } }] },
+      select: { botId: true, userUuid: true },
+    });
+    const held = new Set(others.map((row) => JSON.stringify([row.botId, row.userUuid])));
+    for (const botId of botIds) for (const name of names) if (!held.has(JSON.stringify([botId, name]))) mark(botId, name);
     for (const { botId, userUuid } of before) if (userUuid && !namesNobody(userUuid)) mark(botId, storedPlayerId(userUuid));
     await tx.botMemoryForget.deleteMany({ where: { userUuid: { in: raw } } });
     // The database notes each mark that goes, and a chat id holds the address: those notes go too. The saved ids get the

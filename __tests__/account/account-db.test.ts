@@ -536,6 +536,20 @@ run('a person’s data file and account deletion', () => {
     expect((await prisma.botMemoryForget.findMany({ where: { botId: off.id }, select: { userUuid: true } })).map((row) => row.userUuid)).toEqual([storedPlayerId(s.email)]);
   });
 
+  it('asks no bot server to forget the id a Brick keeps another account’s memory under', async () => {
+    const s = await seed();
+    const saved = storedPlayerId(s.email);
+    // The address was the other account's for a while: what the Brick keeps under it is theirs
+    await prisma.botsMemory.create({ data: { botId: s.roomBot.id, userUuid: saved, userId: s.other.id, memories: { facts: ['likes jazz'] } } });
+    await requestDeletion(s.leaver.id, 'erase', longAgo());
+    expect(await eraseAccount(s.leaver.id)).toBe('erased');
+    const told = async (botId: string) => (await prisma.botMemoryForget.findMany({ where: { botId }, select: { userUuid: true } })).map((row) => row.userUuid);
+    expect(await told(s.roomBot.id)).toContain(s.leaver.uuid);
+    expect(await told(s.roomBot.id)).not.toContain(saved);
+    expect(await told(s.otherBrick.id)).toContain(saved);
+    expect(await prisma.botsMemory.count({ where: { botId: s.roomBot.id, userUuid: saved, userId: s.other.id } })).toBe(1);
+  });
+
   it('leaves a visit that names another account, though it carries the address they have now', async () => {
     const s = await seed();
     const room = s.theirs.room;
