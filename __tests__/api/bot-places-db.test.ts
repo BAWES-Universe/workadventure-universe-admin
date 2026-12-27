@@ -93,6 +93,39 @@ run('rooms a Brick may show, in a real database', () => {
     expect(await names({ query: 'lounge' })).toEqual([]);
   });
 
+  it('finds the room the person may enter behind more rooms they may not than one read takes', async () => {
+    await startVisit(brickId, sara, first.roomUrl);
+    const world = await prisma.world.findFirstOrThrow({ where: { universeId: first.id } });
+    const many = (prefix: string, isPublic: boolean) =>
+      prisma.room.createMany({
+        data: Array.from({ length: 500 }, (_, i) => {
+          const number = String(i).padStart(3, '0');
+          return { worldId: world.id, slug: `${prefix}-${number}`, name: `${prefix} ${number}`, isPublic };
+        }),
+      });
+    try {
+      await many('Aaa', false);
+      expect(await names({ query: 'first' })).toEqual([`first ${tag}/Lounge`]);
+      // And behind more open rooms than that, the one asked for by its own name still comes first
+      await many('Abc hall', true);
+      await prisma.room.create({ data: { worldId: world.id, slug: 'hall', name: 'Hall' } });
+      expect((await names({ query: 'hall' }))[0]).toBe(`first ${tag}/Hall`);
+    } finally {
+      await prisma.room.deleteMany({ where: { worldId: world.id, slug: { notIn: ['lounge', 'vault'] } } });
+    }
+  });
+
+  it('leaves out a universe the person is banned from', async () => {
+    await startVisit(brickId, sara, first.roomUrl);
+    const ban = await prisma.ban.create({ data: { userId: sara, universeId: first.id } });
+    try {
+      expect(await names({ query: 'lounge' })).toEqual([]);
+      expect(await names({ roomUrl: first.roomUrl })).toEqual([]);
+    } finally {
+      await prisma.ban.delete({ where: { id: ban.id } });
+    }
+  });
+
   it("gives a template's picture only while the room still uses that template's map", async () => {
     await startVisit(brickId, sara, first.roomUrl);
     const picture = async () => (await findPlaces(brickId, saraUuid, { query: 'lounge', signedIn: true }))![0].pictureUrl;

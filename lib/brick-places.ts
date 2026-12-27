@@ -1,9 +1,10 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { universesOfBrick } from '@/lib/brick-visit';
-import { bansCoveringWorld } from '@/lib/moderation';
+import { notExpired } from '@/lib/moderation';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { hiddenSystemOwnerId } from '@/lib/system-user';
 import { buildPlayUri, parsePlayUri } from '@/lib/utils';
@@ -21,7 +22,10 @@ export interface Place {
 
 export const MAX_PLACES = 5;
 
-/** The most rooms one search reads before it ranks them: the database narrows by the words first, so this is never met by a normal ask. */
+/**
+ * The most rooms one read takes. The database leaves out what the person may not enter before this cuts, and when the
+ * cut is met the rooms that rank first are read by themselves.
+ */
 const MAX_CANDIDATES = 500;
 
 function playBaseUrl(): string {
@@ -79,60 +83,93 @@ export async function findPlaces(
     ...(viewer ? [{ ownerId: viewer.id }] : []),
     ...(memberWorldIds.size ? [{ worlds: { some: { id: { in: [...memberWorldIds] } } } }] : []),
   ];
-  const words = (ask.query ?? '').toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  const hidden = await hiddenSystemOwnerId();
-  const has = (word: string) => ({ contains: word, mode: 'insensitive' as const });
-  const rooms = await prisma.room.findMany({
-    where: one
-      ? { slug: one.room, world: { slug: one.world, universe: { slug: one.universe, OR: scope } } }
-      : {
-          world: { universe: { OR: scope } },
-          AND: words.map((word) => ({
-            OR: [{ name: has(word) }, { description: has(word) }, { world: { name: has(word) } }, { world: { universe: { name: has(word) } } }],
-          })),
-        },
-    orderBy: [{ name: 'asc' }, { id: 'asc' }],
-    take: MAX_CANDIDATES,
-    select: {
-      name: true,
-      slug: true,
-      description: true,
-      isPublic: true,
-      mapUrl: true,
-      templateMap: { select: { previewImageUrl: true, mapUrl: true } },
-      world: {
-        select: {
-          id: true,
-          name: true,
-          slug: true,
-          isPublic: true,
-          universeId: true,
-          universe: { select: { name: true, slug: true, isPublic: true, ownerId: true } },
-        },
-      },
-    },
-  });
-
-  // Bans are asked for once; each room is then checked against the ones covering its world
+  // Bans are asked for once. One from everywhere leaves nothing to look for
   const bans = user
     ? await prisma.ban.findMany({
-        where: {
-          AND: [
-            { userId: user.id },
-            { OR: [...new Map(rooms.map((room) => [room.world.id, room.world])).values()].map(bansCoveringWorld) },
-          ],
-        },
+        where: { userId: user.id, isActive: true, OR: notExpired() },
         select: { worldId: true, universeId: true },
       })
     : [];
+  if (bans.some((ban) => !ban.worldId && !ban.universeId)) return [];
+  const bannedWorlds = bans.flatMap((ban) => (ban.worldId ? [ban.worldId] : []));
+  const bannedUniverses = bans.flatMap((ban) => (!ban.worldId && ban.universeId ? [ban.universeId] : []));
   const banned = (world: { id: string; universeId: string }) =>
-    bans.some(
-      (ban) => ban.worldId === world.id || (!ban.worldId && (!ban.universeId || ban.universeId === world.universeId)),
+    bannedWorlds.includes(world.id) || bannedUniverses.includes(world.universeId);
+
+  const words = (ask.query ?? '').toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const asked = words.join(' ');
+  const hidden = await hiddenSystemOwnerId();
+  const has = (word: string) => ({ contains: word, mode: 'insensitive' as const });
+  const mine: Prisma.RoomWhereInput[] = viewer
+    ? [
+        { world: { universe: { ownerId: viewer.id } } },
+        ...(memberWorldIds.size ? [{ worldId: { in: [...memberWorldIds] } }] : []),
+      ]
+    : [];
+  // What canSeeRoom and the bans say, asked of the database too: a room the person may not enter never takes a place
+  // under the limit from one they may
+  const mayEnter: Prisma.RoomWhereInput[] = [
+    ...(viewer?.isSuperAdmin
+      ? []
+      : [{ OR: [{ isPublic: true, world: { isPublic: true, universe: { isPublic: true } } }, ...mine] }]),
+    ...(bannedWorlds.length ? [{ worldId: { notIn: bannedWorlds } }] : []),
+    ...(bannedUniverses.length ? [{ world: { universeId: { notIn: bannedUniverses } } }] : []),
+  ];
+  const where: Prisma.RoomWhereInput = one
+    ? { slug: one.room, world: { slug: one.world, universe: { slug: one.universe, OR: scope } }, AND: mayEnter }
+    : {
+        world: { universe: { OR: scope } },
+        AND: [
+          ...mayEnter,
+          // The built-in starting room is nobody's place, and System's spaces stay out of lists when they are hidden
+          { NOT: { slug: 'default', world: { slug: 'default', universe: { slug: 'default' } } } },
+          ...(hidden ? [{ world: { universe: { ownerId: { not: hidden } } } }] : []),
+          ...words.map((word) => ({
+            OR: [{ name: has(word) }, { description: has(word) }, { world: { name: has(word) } }, { world: { universe: { name: has(word) } } }],
+          })),
+        ],
+      };
+  const read = (also?: Prisma.RoomWhereInput) =>
+    prisma.room.findMany({
+      where: also ? { AND: [where, also] } : where,
+      orderBy: [{ name: 'asc' }, { world: { name: 'asc' } }, { id: 'asc' }],
+      take: MAX_CANDIDATES,
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        description: true,
+        isPublic: true,
+        mapUrl: true,
+        templateMap: { select: { previewImageUrl: true, mapUrl: true } },
+        world: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            isPublic: true,
+            universeId: true,
+            universe: { select: { name: true, slug: true, isPublic: true, ownerId: true } },
+          },
+        },
+      },
+    });
+
+  let rooms = await read();
+  if (rooms.length === MAX_CANDIDATES) {
+    // More matches than one read takes: ask for those that rank first by themselves, so the cut never loses them
+    const ranked = await Promise.all(
+      [
+        ...(asked ? [{ name: { equals: asked, mode: 'insensitive' as const } }] : []),
+        ...(botWorld ? [{ worldId: botWorld.id }] : []),
+        ...(mine.length ? [{ OR: mine }] : []),
+      ].map(read),
     );
+    rooms = [...new Map([...ranked.flat(), ...rooms].map((room) => [room.id, room])).values()];
+  }
 
   const found = rooms.filter((room) => {
     const { universe } = room.world;
-    // The built-in starting room is nobody's place, and System's spaces stay out of lists when they are hidden
     if (!one && universe.slug === 'default' && room.world.slug === 'default' && room.slug === 'default') return false;
     if (!one && hidden && universe.ownerId === hidden) return false;
     if (!canSeeRoom(room, viewer, memberWorldIds) || banned(room.world)) return false;
@@ -140,7 +177,6 @@ export async function findPlaces(
     return one !== undefined || words.every((word) => text.includes(word));
   });
 
-  const asked = words.join(' ');
   const rank = (room: (typeof found)[number]) =>
     (room.name.toLocaleLowerCase() === asked ? 4 : 0) +
     (botWorld && room.world.id === botWorld.id ? 2 : 0) +
