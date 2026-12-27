@@ -335,7 +335,7 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
     for (const row of fresh) {
       await tx.botsMemory.update({ where: { id: row.id }, data: { memories: (withoutItems(row.memories, ids, at ? asked.get(currentIdOf(row.userUuid)) : undefined).data ?? Prisma.DbNull) as Prisma.InputJsonValue } });
     }
-  });
+  }, { timeout: 70_000, maxWait: 10_000 });
 }
 
 /**
@@ -398,7 +398,7 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     await tx.fileReview.deleteMany({ where: { botId, personId: who.userId } });
     await clearOwnerCheckReferences(tx, botId, who.userId);
     return count;
-  });
+  }, { timeout: 70_000, maxWait: 10_000 });
 }
 
 /**
@@ -721,7 +721,7 @@ export async function adoptEmailRows(botId: string, keep?: number): Promise<stri
       await stripForgotten(tx, botId, userUuid, { OR: [{ userUuid }, ...(await historyRows(tx, botId, userUuid))] });
       if (aside) await stripForgotten(tx, botId, aside.to, { id: aside.rowId });
     }
-  });
+  }, { timeout: 70_000, maxWait: 10_000 });
   return keptOwner;
 }
 

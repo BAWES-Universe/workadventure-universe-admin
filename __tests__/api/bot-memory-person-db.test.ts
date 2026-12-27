@@ -2340,4 +2340,23 @@ run('what a bot remembers about a person (real database)', () => {
     expect(await prisma.botsMemory.findUnique({ where: { id: late.id }, select: { userUuid: true, emotions: true } })).toEqual({ userUuid: saved, emotions: { mood: 1 } });
     expect(await prisma.botsMemory.count({ where: { botId: melodyId, userUuid: { in: [email, saved] } } })).toBe(1);
   });
+
+  it('waits its turn behind a manager’s Forget that itself waits for a long delete, and still goes through', async () => {
+    const email = `behind-${tag}@example.test`;
+    const who = await rememberingOf(people.sara.id);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf() } });
+    let holding = () => undefined as void;
+    const held = new Promise<void>((resolve) => (holding = resolve));
+    const manager = prisma.$transaction(async (tx) => {
+      await lockRowMoves(tx, melodyId);
+      await lockForgetNumbers(tx, melodyId);
+      await lockPeople(tx, melodyId, who!.refs);
+      holding();
+      // Longer than the five seconds a transaction has when nothing else is said
+      await new Promise((resolve) => setTimeout(resolve, 5500));
+    }, { timeout: 30_000 });
+    await held;
+    await Promise.all([adoptEmailRows(melodyId), forgetKeys(melodyId, who!.refs, new Map([[memoryItemKey('pref', null, COFFEE), 'pref']])), forgetMyEverything(melodyId, who!), manager]);
+    expect(await rows(melodyId, email)).toBeNull();
+  }, 30_000);
 });
