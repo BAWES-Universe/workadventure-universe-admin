@@ -170,7 +170,7 @@ run('goals and tasks on the Usage page', () => {
     expect(await goOn()).toMatchObject({ ok: true });
     expect(await prisma.brickItemRun.count({ where: { itemId: held.id } })).toBe(0);
     const { runs } = await claimWork(new Date(), 500);
-    expect(runs.filter((one) => one.item.id === held.id)).toHaveLength(1);
+    expect(runs.filter((one) => one.itemId === held.id)).toHaveLength(1);
     expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: held.id } })).toMatchObject({ heldSince: null });
   });
 
@@ -215,11 +215,12 @@ run('goals and tasks on the Usage page', () => {
   it('puts the figures of the card on a held notice', async () => {
     const rami = await person('rami');
     await openWindow(rami);
-    const due = await item(rami, { nextDueAt: new Date(Date.now() - 60_000) });
+    const due = await item(rami, { nextDueAt: new Date(Date.now() - 60_000), statusLine: 'Found two of three hotels' });
     await replies(rami, share, { channel: 'task' });
     await replies(rami, 2);
     const { held } = await claimWork(new Date(), 500);
     expect(held.find((one) => one.itemId === due.id)?.facts).toEqual({ reason: 'share_full', used: share, share, held: 0, chatLeft: total - share - 2, eligibleAt: (await goalUsage(rami.id)).resumesAt });
+    expect(held.find((one) => one.itemId === due.id)?.status).toBe('Found two of three hotels');
   });
 
   it('holds a place for a run that is still going, and shows it', async () => {

@@ -915,6 +915,8 @@ export interface HeldNotice {
   noUsage?: true;
   /** The figures the card in chat shows (universe-ux #71). Left out when they can't be read: the notice still goes. */
   facts?: HeldFacts;
+  /** A goal's own line on how far it got, as its Brick wrote it: the card says it before when it goes on. */
+  status?: string;
   /**
    * The time the last notice named has passed and it still waits. `message`: said once more. `card`: no new message, only the card
    * already in the chat (`eventId`) takes the new time.
@@ -1241,7 +1243,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
     });
     if (!owed) return null;
     const owner = await tx.user.findUniqueOrThrow({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
-    return { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: room.resumesAt.toISOString(), waitId: since.toISOString(), ...(noUsage ? { noUsage: true as const } : {}), ...told, delivery };
+    return { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: room.resumesAt.toISOString(), waitId: since.toISOString(), ...(noUsage ? { noUsage: true as const } : {}), ...(item.statusLine ? { status: item.statusLine } : {}), ...told, delivery };
   };
 
   // Runs handed out and never reported
