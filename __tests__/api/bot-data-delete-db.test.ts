@@ -993,19 +993,39 @@ run('bot data goes for good (real database)', () => {
     expect(await prisma.botMemoryForget.count({ where: { botId: left } })).toBe(0);
   });
 
-  it('says to run it again when a later group of a clean-up fails', async () => {
-    const many = Array.from({ length: 1001 }, () => randomUUID());
+  it.each([
+    ['deleteAll=true', 'Only part of the memory was cleaned up. Running Delete all again starts over, so it also removes anything saved since.'],
+    ['olderThanDays=30', 'Only part of the memory was cleaned up. Run it again to do the rest.'],
+  ])('says what running it again does when a later group of a clean-up fails (%s)', async (query, message) => {
+    const many = Array.from({ length: 1001 }, () => randomUUID()).sort();
     await prisma.bot.createMany({ data: many.map((id) => ({ id, roomId, name: 'Guide', createdById: ownerId })) });
     bots.push(...many);
+    const old = new Date(Date.now() - 90 * DAY);
+    // One in the first group, one in the second
+    await remember(many[0], 'ann', old);
+    await remember(many[1000], 'bo', old);
+    // No rows other tests left
+    await prisma.botsMemory.deleteMany({ where: { botId: { notIn: [many[0], many[1000]] } } });
     const real = prisma.$transaction.bind(prisma);
     let calls = 0;
+    // The second group's transaction fails. An age clean-up takes only the Bricks with old rows, so it needs them all for two groups
+    if (query !== 'deleteAll=true') {
+      const between = many.slice(1, 1000);
+      await prisma.botsMemory.createMany({ data: between.map((botId) => ({ botId, userUuid: 'cy', memories: {}, updatedAt: old })) });
+    }
     const transaction = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: Parameters<typeof real>) => (++calls > 1 ? Promise.reject(new Error('gone away')) : real(...args))) as typeof prisma.$transaction);
     const quiet = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    const response = await cleanUp(request(ADMIN_TOKEN, '/api/bots/memory/cleanup?deleteAll=true', 'DELETE'));
+    const response = await cleanUp(request(ADMIN_TOKEN, `/api/bots/memory/cleanup?${query}`, 'DELETE'));
     transaction.mockRestore();
     quiet.mockRestore();
     expect(response.status).toBe(500);
-    expect((await response.json()).error).toBe('Only part of the memory was cleaned up. Run it again to do the rest.');
+    expect((await response.json()).error).toBe(message);
+
+    if (query === 'deleteAll=true') return;
+    // Saved since, where the clean-up had finished: running it again does the rest and leaves this
+    await remember(many[0], 'new');
+    await clean(query);
+    expect((await prisma.botsMemory.findMany({ where: { botId: { in: many } }, select: { userUuid: true } })).map((row) => row.userUuid)).toEqual(['new']);
   });
 
   it.each(['by its id', 'by a link'])('keeps a nearby file when the two bots that have it are deleted one at a time (nearby row %s)', async (how) => {

@@ -111,10 +111,15 @@ export async function DELETE(request: NextRequest) {
         console.error('Error cleaning up memory after some of it:', error);
         return null;
       });
-      // The groups before this one are done and stay done: the admin is told, and running it again does the rest
+      // The groups before this one are done and stay done, and the admin is told. Running an age clean-up again does the rest:
+      // what was saved since is not old. "Delete all" run again is a new one, of everything there then
       if (!done) {
         return NextResponse.json(
-          { error: 'Only part of the memory was cleaned up. Run it again to do the rest.' },
+          {
+            error: cutoff
+              ? 'Only part of the memory was cleaned up. Run it again to do the rest.'
+              : 'Only part of the memory was cleaned up. Running Delete all again starts over, so it also removes anything saved since.',
+          },
           { status: 500, headers: corsHeaders(request) },
         );
       }
