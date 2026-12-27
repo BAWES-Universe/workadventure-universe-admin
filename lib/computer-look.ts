@@ -95,6 +95,8 @@ export interface Look {
   now: boolean;
   notNow: NotNow | null;
   inventory?: Inventory | null;
+  /** True when `inventory` was read from the computer just now; otherwise it is the one kept from a job, dated by its `takenAt`. */
+  inventoryNow?: boolean;
   files?: LookedFiles;
   /** `needsYes`: it mentions a password, so it stays closed until the person says yes (it is in `closed`). `tooBig`: too large to check, so it stays closed. */
   file?: { path: string; missing?: boolean; folder?: boolean; binary?: boolean; withheld?: boolean; needsYes?: boolean; tooBig?: boolean; bytes?: number; modifiedAt?: string; seconds?: number; sha256?: string; text?: string; offset?: number; next?: number | null };
@@ -420,7 +422,9 @@ export async function lookAtComputer(botId: string, personId: string, input: Loo
   look.jobsOnRecord = found.onRecord;
   if (view === 'overview') {
     const system = live ? await lookNow(botId, { verb: 'system' }) : null;
-    look.inventory = (system && typeof system !== 'string' ? inventoryFrom(system, now) : null) ?? keptInventory(row?.filesList);
+    const read = system && typeof system !== 'string' ? inventoryFrom(system, now) : null;
+    look.inventoryNow = !!read;
+    look.inventory = read ?? keptInventory(row?.filesList);
   }
   look.files = timed(look.files, look.inventory ?? keptInventory(row?.filesList));
   return look;

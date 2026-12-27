@@ -112,6 +112,7 @@ run('a Brick looks at its own computer, in a real database', () => {
     expect(overview.files.source).toBe('now');
     expect(overview.files.items.map((item: { path: string }) => item.path).sort()).toEqual(['My Song.mp3', 'Outputs/notes.txt']);
     expect(overview.inventory).toMatchObject({ homeFiles: 2 });
+    expect(overview.inventoryNow).toBe(true);
     expect(overview.jobs).toMatchObject([{ title: 'Make a remix', status: 'running' }]);
 
     // The notes mention a password: nothing of them is read or quoted until the person says yes
@@ -150,6 +151,21 @@ run('a Brick looks at its own computer, in a real database', () => {
     expect(file.file).toMatchObject({ path: 'My Song.mp3', bytes: 6 });
     expect(file.file.text).toBeUndefined();
     expect(provider.commands.length).toBe(sent);
+  });
+
+  it('the files were listed but what runs could not be read: the list kept from the last job is given with its own time, not as now', async () => {
+    const khalid = await person('stale');
+    await finishJob((await working(khalid)).id, 'done', minutes(1));
+    await untilScreenWritten(khalid.brickId);
+    const kept = (await look(khalid)).inventory;
+    await working(khalid, 'Another remix');
+    const answer = provider.execAnswer!;
+    const system = Buffer.from(JSON.stringify({ verb: 'system' })).toString('base64');
+    provider.execAnswer = async (command: string) => (command.includes(system) ? {} : answer(command));
+    resetLooksForTests();
+    const overview = await look(khalid);
+    expect(overview).toMatchObject({ now: true, inventoryNow: false, files: { source: 'now' } });
+    expect(overview.inventory.takenAt).toBe(kept.takenAt);
   });
 
   it('says how long a file plays only while it is the file that was measured', async () => {
