@@ -64,6 +64,14 @@ export async function register() {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
       reportFailure("instrumentation", "Could not start the library sweep", error);
     }
+    // The notes of Forgets a bot server reported go once they are an hour old, also when no later report comes
+    try {
+      const { startForgetNotesSweep } = await import("./lib/forget-notes-sweep");
+      startForgetNotesSweep();
+    } catch (error) {
+      console.error("[Forget notes] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+      reportFailure('instrumentation', '[Forget notes] Could not start the sweep', error);
+    }
   }
   if (process.env.NEXT_RUNTIME === "edge") {
     await import("./sentry.edge.config");

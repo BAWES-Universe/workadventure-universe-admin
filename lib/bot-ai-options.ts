@@ -3,7 +3,7 @@ import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks } from '@/lib/ai-key-health';
 import { resolveUniverseAiProvider, UNIVERSE_AI_REF } from '@/lib/universe-ai';
-import { allowedModels, canCallTools, keyModels, lendModels, modelFactsOf, modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
+import { allowedModels, canCallTools, isRefusedModel, keyModels, lendModels, modelFactsOf, modelSupportsVision, servedModel, noModelWorks } from '@/lib/ai-key-model-list';
 import { getServerLimits, keyReplyLimits } from '@/lib/bot-limits';
 import { brickHasNoRoomText, isBrick, ownsBrick } from '@/lib/brick';
 import type { ReplyLimits } from '@/lib/bot-limit-values';
@@ -39,6 +39,8 @@ export interface KeyModelOption {
   context?: number;
   /** The longest reply it can write, in tokens (#673). */
   output?: number;
+  /** Its provider refused it: listed only when it is the Brick's own pick, and served as another until it answers. */
+  notWorking?: boolean;
 }
 
 export interface BotAiOptions {
@@ -65,10 +67,13 @@ export type BotAiOptionsResult = { ok: true; options: BotAiOptions } | { ok: fal
 /**
  * The replies in a row a key's model refused for THIS bot (3 or more is "refusing"): its own run, not the key's. A Brick whose own
  * replies work is never told its key is refusing, and a Brick refused once is not shown another's run. Nothing for a Down key, which
- * says Down.
+ * says Down, or for a Brick served another model because its own is marked Not working.
  */
-function refusedFor(key: { downSince: Date | null; refusedBricks?: unknown }, botId: string | undefined): number {
-  return key.downSince || !botId ? 0 : readRefusedBricks(key.refusedBricks)[botId] ?? 0;
+function refusedFor(key: { providerId: string; downSince: Date | null; refusedBricks?: unknown; settings?: unknown; model: string | null }, bot: { id: string; aiProviderRef: string | null; aiModel: string | null } | null): number {
+  if (key.downSince || !bot) return 0;
+  // A Brick whose own model is marked Not working is served another meanwhile: it is not told that nothing moves
+  const chosen = (bot.aiProviderRef === key.providerId ? bot.aiModel : null) ?? key.model;
+  return chosen && isRefusedModel(key.settings, chosen) ? 0 : readRefusedBricks(key.refusedBricks)[bot.id] ?? 0;
 }
 
 export async function botAiOptions(input: {
@@ -135,11 +140,14 @@ export async function botAiOptions(input: {
       const lend = lendModels(key.lends[0]?.models);
       const list = await keyModels(key).catch(() => ({ ok: false as const, message: 'Its models could not be loaded. Try again.' }));
       if (!list.ok) return { lend, models: null, problem: list.message };
-      return { lend, models: allowedModels(list.models, lend).map((id) => ({ id, ...modelFactsOf(key, id) })).filter(canCallTools), problem: null };
+      // A model its provider refused is not offered: only the Brick's own pick stays in the list, so it can be seen and changed
+      return { lend, models: allowedModels(list.models, lend).filter((id) => !isRefusedModel(key.settings, id) || (key.providerId === bot?.aiProviderRef && id === bot?.aiModel)).map((id) => ({ id, ...modelFactsOf(key, id), ...(isRefusedModel(key.settings, id) ? { notWorking: true } : {}) })).filter(canCallTools), problem: null };
     }),
   );
   const currentLend = current ? lendModels(current.lends[0]?.models) : null;
-  const currentModel = current && bot ? servedModel(bot, current, currentLend) : null;
+  // With every model the Brick may use refused it replies on none of this key's, so none is named
+  const noneWorks = !!current && !!bot && noModelWorks(bot, current, currentLend);
+  const currentModel = current && bot && !noneWorks ? servedModel(bot, current, currentLend) : null;
 
   const saved = readVisionPick(bot?.behaviorConfig);
   const savedKey = saved?.choice === 'another' && bot ? await savedVisionKey(saved, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, current?.ownerId ?? null, input.viewer.id) : null;
@@ -155,12 +163,12 @@ export async function botAiOptions(input: {
       keys: ownKeys.map((key, index) => {
         const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
         const { lend, models, problem } = keyLists[index];
-        return { id: key.providerId, name: key.name, kind: info?.kind ?? null, kindLabel: info?.label ?? 'AI', logo: info?.logo ?? null, plainIcon: info?.logo ? null : info?.plainIcon ?? 'chip', group: info?.group ?? null, addressTyped: isTypedEndpoint(info, key.endpoint), universeName: universe?.name ?? '', status: key.downSince ? 'down' : 'working', refusedReplies: refusedFor(key, bot?.id), ifDown: isIfDown(key.ifDown) ? key.ifDown : 'universe-ai', model: key.model, output: key.model ? modelFactsOf(key, key.model).output ?? null : null, supportsVision: key.supportsVision, visionModels: keyVisionModels(key).filter((model) => !lend || lend.includes(model)), models, modelsProblem: problem, limited: !!lend, limits: ceilingOf(keyReplyLimits(key)) };
+        return { id: key.providerId, name: key.name, kind: info?.kind ?? null, kindLabel: info?.label ?? 'AI', logo: info?.logo ?? null, plainIcon: info?.logo ? null : info?.plainIcon ?? 'chip', group: info?.group ?? null, addressTyped: isTypedEndpoint(info, key.endpoint), universeName: universe?.name ?? '', status: key.downSince ? 'down' : 'working', refusedReplies: refusedFor(key, bot), ifDown: isIfDown(key.ifDown) ? key.ifDown : 'universe-ai', model: key.model, output: key.model ? modelFactsOf(key, key.model).output ?? null : null, supportsVision: key.supportsVision, visionModels: keyVisionModels(key).filter((model) => !lend || lend.includes(model)), models, modelsProblem: problem, limited: !!lend, limits: ceilingOf(keyReplyLimits(key)) };
       }),
       // The model the bot is served, and the key's own Vision models, as the server reads them when it picks one for images
       currentKey:
         current && current.ownerId
-          ? { id: current.providerId, name: keyNameFor(current, input.viewer.id), ownerName: current.owner?.name ?? null, mine: current.ownerId === input.viewer.id, status: current.downSince ? 'down' : 'working', refusedReplies: refusedFor(current, bot?.id), ifDown: isIfDown(current.ifDown) ? current.ifDown : 'universe-ai', ...currentIcon(current.settings), group: kindInfo((current.settings as { kind?: unknown } | null)?.kind)?.group ?? null, addressTyped: isTypedEndpoint(kindInfo((current.settings as { kind?: unknown } | null)?.kind), current.endpoint), model: currentModel ?? current.model, output: (currentModel ?? current.model) ? modelFactsOf(current, (currentModel ?? current.model) as string).output ?? null : null, supportsVision: currentModel ? modelSupportsVision(current, currentModel) : current.supportsVision, visionModels: keyVisionModels(current).filter((model) => !currentLend || currentLend.includes(model)), limits: ceilingOf(keyReplyLimits(current)) }
+          ? { id: current.providerId, name: keyNameFor(current, input.viewer.id), ownerName: current.owner?.name ?? null, mine: current.ownerId === input.viewer.id, status: current.downSince ? 'down' : 'working', refusedReplies: refusedFor(current, bot), ifDown: isIfDown(current.ifDown) ? current.ifDown : 'universe-ai', ...currentIcon(current.settings), group: kindInfo((current.settings as { kind?: unknown } | null)?.kind)?.group ?? null, addressTyped: isTypedEndpoint(kindInfo((current.settings as { kind?: unknown } | null)?.kind), current.endpoint), model: noneWorks ? null : currentModel ?? current.model, output: !noneWorks && (currentModel ?? current.model) ? modelFactsOf(current, (currentModel ?? current.model) as string).output ?? null : null, supportsVision: noneWorks ? null : currentModel ? modelSupportsVision(current, currentModel) : current.supportsVision, visionModels: keyVisionModels(current).filter((model) => !currentLend || currentLend.includes(model)), limits: ceilingOf(keyReplyLimits(current)) }
           : null,
       vision: { saved, savedKey },
       providers: null,

@@ -1,4 +1,6 @@
+import type { Built } from './built-address';
 import type { Prisma, PrismaClient, Room } from '@prisma/client';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Map Storage Integration
@@ -69,6 +71,15 @@ export function validWamSegment(slug: string): boolean {
   return !!slug && slug !== '.' && !slug.includes('..') && !/[\\/#?%\t\r\n]/.test(slug);
 }
 
+// Only a .wam path is looked up as sent. map-storage decodes any other, so encode once more to reach the same file.
+function asLookedUp(url: string) {
+  const address = new URL(url);
+  if (!address.pathname.endsWith('.wam')) {
+    address.pathname = address.pathname.replace(/%/g, '%25').replace(/\+/g, '%2B');
+  }
+  return address.href;
+}
+
 // A redirect to a 404 is not evidence that the file at the original address is missing.
 function storageFetch(url: string, apiToken: string, init: RequestInit, deadline?: number) {
   const timeout = deadline === undefined ? 5_000 : Math.min(5_000, deadline - Date.now());
@@ -95,7 +106,8 @@ export async function checkWamExistsDirect(
   deadline?: number
 ): Promise<boolean> {
   const baseUrl = publicMapStorageUrl.replace(/\/$/, '');
-  const head = () => storageFetch(`${baseUrl}/${wamPath}`, apiToken, { method: 'HEAD' }, deadline);
+  const address = asLookedUp(`${baseUrl}/${wamPath}`);
+  const head = () => storageFetch(address, apiToken, { method: 'HEAD' }, deadline);
   let response = await head();
   if (response.status === 404) {
     if (answeredByMapStorage(response)) return false;
@@ -128,14 +140,20 @@ export async function safeWamExists(
   return checkWamExistsDirect(publicMapStorageUrl, wamPath, apiToken);
 }
 
-// Bypass CDN and editor memory: what is read is what is stored.
-export async function readStoredWam(url: string, apiToken: string, deadline?: number) {
-  const check = new URL(url);
-  check.searchParams.set('_wamCheck', crypto.randomUUID());
+async function readWam(url: string, param: string, apiToken: string, deadline?: number) {
+  const check = new URL(asLookedUp(url));
+  check.searchParams.set(param, crypto.randomUUID());
   const readback = await storageFetch(check.href, apiToken, { method: 'GET' }, deadline);
   if (!readback.ok) throw new Error(`Map confirmation failed (HTTP ${readback.status})`);
   return readback.json();
 }
+
+// Bypass CDN and editor memory: what is read is what is stored.
+export const readStoredWam = (url: string, apiToken: string, deadline?: number) =>
+  readWam(url, '_wamCheck', apiToken, deadline);
+
+// As a visitor gets it: the editor's copy while a room is being edited, which can be seconds ahead of the stored file.
+export const readLiveWam = (url: string, apiToken: string, deadline?: number) => readWam(url, '_', apiToken, deadline);
 
 /**
  * Nobody has built in this file: no areas, objects or room settings, and no editor change. A room that someone
@@ -186,21 +204,6 @@ export async function patchWamMapUrl(
 
 export interface WamOwner { roomId: string; worldId: string }
 
-/** Note in the file which room it belongs to. `vendor` is kept by map-storage and ignored by the game. */
-export async function stampWamOwner(url: string, owner: WamOwner, apiToken: string, deadline?: number) {
-  try {
-    const response = await storageFetch(url, apiToken, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json-patch+json' },
-      body: JSON.stringify([{ op: 'add', path: '/vendor/orbit', value: owner }]),
-    }, deadline);
-    if (!response.ok) throw new Error(`Map owner update failed (HTTP ${response.status})`);
-  } catch (error) {
-    // A lost reply can follow a committed PATCH.
-    if (!(await wamBelongsTo(url, owner, apiToken, deadline).catch(() => false))) throw error;
-  }
-}
-
 export async function wamBelongsTo(url: string, owner: WamOwner, apiToken: string, deadline?: number) {
   const stored = (await readStoredWam(url, apiToken, deadline))?.vendor?.orbit;
   return stored?.roomId === owner.roomId && stored?.worldId === owner.worldId;
@@ -223,6 +226,49 @@ export async function moveWam(publicMapStorageUrl: string, source: string, desti
   }
 }
 
+// What a new address would leave behind. A megaphone switched off again, or details left empty, are nothing.
+export function builtIn(wam: unknown): Built | undefined {
+  const { areas, entities, settings, metadata, vendor } = (wam ?? {}) as {
+    areas?: unknown; entities?: unknown; settings?: { megaphone?: { enabled?: boolean } } & Record<string, unknown>;
+    metadata?: Record<string, unknown> | null; vendor?: { tags?: unknown[] } | null;
+  };
+  // A room someone emptied has nothing left to lose, although it keeps the id of the last change.
+  if (!isBlankWam({ areas, entities })) return 'content';
+  const { megaphone, ...otherSettings } = settings ?? {};
+  const typed = [metadata?.name, metadata?.description, metadata?.thumbnail, metadata?.copyright, vendor?.tags?.length];
+  if (megaphone?.enabled || Object.keys(otherSettings).length || typed.some(Boolean)) return 'settings';
+}
+
+/**
+ * Where a room's map sits while it is moved off its address. The name is the record of the move: if it is interrupted,
+ * whoever looks at the address next finds the file there and puts it back.
+ */
+export const setAsidePath = (wamPath: string, roomId: string) => `${wamPath}.left-${roomId}`;
+
+/** The map set aside for this room at this address, if there is one, and what is built in it. */
+export async function readSetAside(
+  publicMapStorageUrl: string, wamPath: string, roomId: string, apiToken: string, deadline?: number
+): Promise<{ built?: Built } | undefined> {
+  const aside = setAsidePath(wamPath, roomId);
+  if (!await checkWamExistsDirect(publicMapStorageUrl, aside, apiToken, deadline)) return;
+  const url = `${publicMapStorageUrl.replace(/\/$/, '')}/${aside}`;
+  return { built: builtIn(await readStoredWam(url, apiToken, deadline)) };
+}
+
+/**
+ * Whether map-storage writes waiting edits into a file before it moves it. The version that does (the one shipped
+ * with game #2432) answers a move of nothing with "Source does not exist!". Older ones do not.
+ */
+export async function movesSaveFirst(publicMapStorageUrl: string, apiToken: string): Promise<boolean> {
+  const nothing = `missing-${crypto.randomUUID()}/map.wam`;
+  const response = await storageFetch(`${publicMapStorageUrl.replace(/\/$/, '')}/move`, apiToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: nothing, destination: `${nothing}.moved` }),
+  });
+  return response.status === 404 && (await response.text()) === 'Source does not exist!';
+}
+
 export class WamCreationRejected extends Error {}
 export class WamAddressChanged extends Error {}
 
@@ -236,6 +282,33 @@ export async function lockRoomParents(tx: Prisma.TransactionClient, worldId: str
   return parents.length > 0;
 }
 
+/** Stores a room's map link only while the address the file was found under still holds. */
+export async function bindWam(
+  db: PrismaClient, link: Parameters<PrismaClient['room']['update']>[0],
+  worldId: string, universe: string, world: string
+) {
+  return db.$transaction(async tx => {
+    // The room first, then its parents: the order a rename takes them in.
+    const room = await tx.room.update(link);
+    if (!await lockRoomParents(tx, worldId, universe, world)) throw new WamAddressChanged();
+    return room;
+  }, { timeout: 10_000 });
+}
+
+/** bindWam's check for a link the room already stores, without writing to the room. */
+export async function confirmWam(
+  db: PrismaClient, room: Pick<Room, 'id' | 'slug' | 'worldId'>, wamUrl: string, universe: string, world: string
+) {
+  await db.$transaction(async tx => {
+    // Waits for a rename that holds the room, then reads what it left.
+    const held = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM rooms
+      WHERE id = ${room.id} AND slug = ${room.slug} AND world_id = ${room.worldId} AND wam_url = ${wamUrl}
+      FOR SHARE`;
+    if (!held.length || !await lockRoomParents(tx, room.worldId, universe, world)) throw new WamAddressChanged();
+  }, { timeout: 10_000 });
+}
+
 // Called only after a direct 404. First visits and seed must both use the current
 // selection, including a switch committed while the check was in flight.
 export async function createWamFile(
@@ -244,7 +317,9 @@ export async function createWamFile(
   publicMapStorageUrl: string,
   wamPath: string,
   apiToken: string,
-  playUrl: string
+  playUrl: string,
+  // The room's other storage paths, where an interrupted move may have left its map.
+  alsoAt: string[] = []
 ): Promise<{ isPublic?: boolean }> {
   const address = `${publicMapStorageUrl.replace(/\/$/, '')}/${wamPath}`;
   const [, universe, world] = wamPath.split('/');
@@ -266,7 +341,31 @@ export async function createWamFile(
       const current = await tx.room.update({ ...link, select: { mapUrl: true, isPublic: true } });
       isPublic = current.isPublic;
       if (!await lockRoomParents(tx, room.worldId, universe, world)) throw new WamAddressChanged();
-      if (current.mapUrl) {
+      // A move that was interrupted may have left the room's own map aside. It comes back instead of a new one.
+      let aside: string | undefined;
+      for (const path of [wamPath, ...alsoAt]) {
+        if ((await readSetAside(publicMapStorageUrl, path, room.id, apiToken, deadline))?.built) {
+          aside = setAsidePath(path, room.id);
+          break;
+        }
+      }
+      if (aside) {
+        await moveWam(publicMapStorageUrl, aside, wamPath, apiToken);
+        if (current.mapUrl) {
+          try {
+            // Ends early enough to move the file back if the store does not take the change.
+            await patchWamMapUrl(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, deadline - 2_000);
+          } catch (error) {
+            // Aside again, so that the next visit restores it and writes the selection again.
+            await moveWam(publicMapStorageUrl, wamPath, aside, apiToken).catch(moveError => {
+              console.error('A restored room map kept its old map link:', wamPath, moveError);
+              reportFailure('lib/map-storage', 'A restored room map kept its old map link', moveError);
+            });
+            throw new WamCreationRejected(`Could not select the map of a restored room: ${String(error)}`);
+          }
+        }
+        confirmed = true;
+      } else if (current.mapUrl) {
         await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl, deadline);
         confirmed = true; // Created or already present (412).
       }
@@ -279,7 +378,7 @@ export async function createWamFile(
     }
     if (!confirmed) throw error;
     // The database rolled back, but the file exists. Repair the same room without another PUT.
-    isPublic = (await db.room.update(link)).isPublic;
+    isPublic = (await bindWam(db, link, room.worldId, universe, world)).isPublic;
   }
   return { isPublic };
 }

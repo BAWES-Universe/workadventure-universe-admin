@@ -3,8 +3,8 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
+import { bindWam, confirmWam, createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { reportFailure } from '@/lib/report-failure';
-import { createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 
@@ -221,7 +221,8 @@ export async function GET(request: NextRequest) {
           const existing = await findRoomWam(publicMapStorageUrl, mapStorageApiToken, addresses);
           if (!existing) {
             const created = await createOnce(`${roomData.id}:${wamUrl}`, () =>
-              createWamFile(prisma, roomData, publicMapStorageUrl, addresses[0].path, mapStorageApiToken, playUrl)
+              createWamFile(prisma, roomData, publicMapStorageUrl, addresses[0].path, mapStorageApiToken, playUrl,
+                addresses.slice(1).map(address => address.path))
             );
             // The new file carries the current selection. If the room was made private while this visit
             // waited, answer as for a private room, not from the visibility read before.
@@ -234,28 +235,49 @@ export async function GET(request: NextRequest) {
           } else {
             wamUrl = existing.url;
           }
-          if (existing && roomData.wamUrl !== wamUrl) {
-            await prisma.room.update({
+          // A rename can have moved the file aside since the room was read, so a stored link is checked too.
+          if (existing && roomData.wamUrl === existing.url) {
+            await confirmWam(prisma, roomData, existing.url, universeSlug, worldSlug);
+          } else if (existing) {
+            await bindWam(prisma, {
               where: discoveryBinding(roomData, existing.url, universeSlug, worldSlug, existing.url !== addresses[0].url),
               data: { wamUrl },
-            });
+            }, roomData.worldId, universeSlug, worldSlug);
           }
         } catch (error) {
-          if (error instanceof WamAddressChanged || (error instanceof Error && 'code' in error && error.code === 'P2025')) {
-            return NextResponse.json({
+          // These two answer 200: the game shows the message only from a successful answer, and on any other
+          // status it shows its own "Connection error" instead.
+          // P2028: the wait for a rename's lock outlasted the transaction, so this address may no longer be the room's.
+          if (error instanceof WamAddressChanged ||
+              (error instanceof Error && 'code' in error && (error.code === 'P2025' || error.code === 'P2028'))) {
+            // A map switch or another save during the visit ends here too, with the room still at this address.
+            const stillHere = await prisma.room.count({
+              where: { id: roomData.id, slug: roomSlug, world: { slug: worldSlug, universe: { slug: universeSlug } } },
+            });
+            return NextResponse.json(stillHere ? {
+              status: 'error', type: 'error', code: 'WAM_NOT_READY',
+              title: 'Room not ready', subtitle: 'Please try again.',
+              details: 'It was saved while you were opening it.',
+            } : {
               status: 'error', type: 'error', code: 'ROOM_CHANGED',
-              title: 'Room changed', subtitle: 'Please reload the room.',
-              details: 'This address changed while opening the room.',
-            }, { status: 409 });
+              title: 'Room changed', subtitle: 'This room\u2019s address just changed.',
+              details: 'Still not opening? Ask for the new link.',
+            });
           }
           // A refused creation needs a confirmed file before advertising it as ready.
           if (error instanceof WamCreationRejected) {
+            // The answer is a successful one (below), so the game reports nothing: say it here.
+            reportRoomStorage(
+              'Could not create a room map in map-storage. Check the token and the service.',
+              `${universeSlug}/${worldSlug}/${roomSlug}`,
+              { error: String(error) }
+            );
             const unavailable: ErrorApiData = {
               status: 'error', type: 'error', code: 'WAM_NOT_READY',
               title: 'Room not ready', subtitle: 'Please try again.',
               details: 'The room map could not be created.',
             };
-            return NextResponse.json(unavailable, { status: 503 });
+            return NextResponse.json(unavailable);
           }
           // Orbit's own settings and the storage behind them are checked here, on real visits.
           reportRoomStorage(

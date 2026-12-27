@@ -12,6 +12,8 @@ import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
+import { isStaleSave, staleMessage } from '@/lib/stale-save';
+import { keepBuiltAddress, RoomAddressError } from '@/lib/room-wam';
 import { reportFailure } from '@/lib/report-failure';
 
 const updateUniverseSchema = z.object({
@@ -27,6 +29,13 @@ const updateUniverseSchema = z.object({
   allowVoiceBots: z.boolean().optional(),
   // Visiting Bricks (game #2005): whether people may bring their own Brick along here.
   allowVisitingBricks: z.boolean().optional(),
+  // What the page loaded, for the settings a stale page must not put back (lib/stale-save.ts).
+  loaded: z.object({
+    slug: z.string(),
+    isPublic: z.boolean(),
+    hideBotConversations: z.boolean(),
+    allowVisitingBricks: z.boolean(),
+  }).partial().optional(),
 });
 
 // GET /api/admin/universes/[id] - Get a single universe
@@ -231,6 +240,15 @@ export async function PATCH(
       );
     }
 
+    if (!isAdminToken && isStaleSave(data.loaded, existing, {
+      slug: data.slug,
+      isPublic: data.isPublic,
+      hideBotConversations: data.hideBotConversations,
+      allowVisitingBricks: data.allowVisitingBricks,
+    })) {
+      return NextResponse.json({ error: staleMessage('universe', data.loaded) }, { status: 409 });
+    }
+
     if (refusesFeaturedChange(canFeature, data.featured, existing.featured)) {
       return NextResponse.json({ error: FEATURED_FORBIDDEN }, { status: 403 });
     }
@@ -275,21 +293,24 @@ export async function PATCH(
     }
     
     const updateData: any = {};
-    if (data.slug !== undefined) updateData.slug = data.slug;
+    // Address, visibility and the two switches are written only when they differ, so a page that did not mean to
+    // change them cannot undo a change that lands between the read above and this write.
+    if (data.slug !== undefined && data.slug !== existing.slug) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;
     if (data.ownerId !== undefined) updateData.ownerId = data.ownerId;
-    if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
+    if (data.isPublic !== undefined && data.isPublic !== existing.isPublic) updateData.isPublic = data.isPublic;
     if (data.featured !== undefined) updateData.featured = data.featured;
-    if (data.hideBotConversations !== undefined) updateData.hideBotConversations = data.hideBotConversations;
+    if (data.hideBotConversations !== undefined && data.hideBotConversations !== existing.hideBotConversations) updateData.hideBotConversations = data.hideBotConversations;
     if (data.allowVoiceBots !== undefined) updateData.allowVoiceBots = data.allowVoiceBots;
-    if (data.allowVisitingBricks !== undefined) updateData.allowVisitingBricks = data.allowVisitingBricks;
+    if (data.allowVisitingBricks !== undefined && data.allowVisitingBricks !== existing.allowVisitingBricks) updateData.allowVisitingBricks = data.allowVisitingBricks;
     if (data.thumbnailUrl !== undefined) {
       updateData.thumbnailUrl = data.thumbnailUrl || null;
     }
     
-    const universe = await prisma.universe.update({
-      where: { id },
+    const save = (db: Prisma.TransactionClient) => db.universe.update({
+      // A new address is only ever written over the one it was checked against.
+      where: updateData.slug === undefined ? { id } : { id, slug: existing.slug },
       data: updateData,
       include: {
         owner: {
@@ -301,11 +322,24 @@ export async function PATCH(
         },
       },
     });
+    const universe = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
+      const leave = await keepBuiltAddress(tx, { kind: 'universe', id, slug: existing.slug, next: updateData.slug as string }, async () =>
+        (await tx.room.findMany({
+          where: { world: { universeId: id } },
+          select: { id: true, slug: true, wamUrl: true, world: { select: { slug: true } } },
+        })).map(({ world, ...room }) => ({ ...room, universe: existing.slug, world: world.slug })));
+      const saved = await save(tx);
+      await leave();
+      return saved;
+    }, { timeout: 120_000 });
     
     return NextResponse.json(universe);
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    if (error instanceof RoomAddressError) {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     }
     if (error instanceof z.ZodError) {
       const errorMessages = error.issues.map(issue => 
@@ -384,7 +418,12 @@ export async function DELETE(
     // version in it). Super admins and the admin token may delete any.
     const mustStillOwn = userId !== null && !isAdminToken && !isSuperAdminSession;
     try {
-      await deleteWithHiddenBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: mustStillOwn && userId ? { id, ownerId: userId } : { id } }));
+      // Rooms, then worlds, then the universe, as a rename takes them, so neither waits for the other.
+      await deleteWithHiddenBotData({ room: { world: { universeId: id } } }, () => prisma.universe.delete({ where: mustStillOwn && userId ? { id, ownerId: userId } : { id } }), [
+        prisma.$queryRaw`SELECT r.id FROM rooms r JOIN worlds w ON w.id = r.world_id
+          WHERE w.universe_id = ${id} ORDER BY r.id FOR UPDATE OF r`,
+        prisma.$queryRaw`SELECT id FROM worlds WHERE universe_id = ${id} ORDER BY id FOR UPDATE`,
+      ]);
     } catch (error) {
       if (mustStillOwn && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
         return NextResponse.json({ error: 'Forbidden' }, { status: 403 });

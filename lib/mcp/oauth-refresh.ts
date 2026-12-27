@@ -35,6 +35,7 @@ import {
   type RefreshTokenResponse,
 } from '@/lib/mcp/oauth-token';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
+import { postToTokenEndpoint } from '@/lib/mcp/token-request';
 import { reportFailure } from '@/lib/report-failure';
 
 export type RefreshStatus = 'fresh' | 'refreshed' | 'reconnect_required' | 'unavailable';
@@ -453,13 +454,7 @@ async function performRefresh(
 
   let response: Response;
   try {
-    response = await fetch(config.tokenUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: body.toString(),
+    response = await postToTokenEndpoint(config.tokenUrl, body, {
       // A redirect would carry the refresh token and client secret to a destination the
       // check above never saw (a 307/308 re-sends the body), so it fails the request
       // instead. It surfaces as a transport error: retryable, tokens kept (#193 review).

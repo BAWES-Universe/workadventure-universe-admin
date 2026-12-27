@@ -18,11 +18,11 @@ import { reportFailure } from '@/lib/report-failure';
  * The replies a signed-in person has in each window: their exception's number, or `base` (Limits) when none reaches them.
  * Reading never fails a reply: if the rules cannot be read, the person has the base, and it is logged.
  */
-export async function repliesPerWindowFor(personId: string, base: number, now: Date = new Date()): Promise<number> {
+export async function repliesPerWindowFor(personId: string, base: number, now: Date = new Date(), db: Parameters<typeof currentRules>[0] & Parameters<typeof personFacts>[0] = prisma): Promise<number> {
   try {
-    const rules = (await currentRules(prisma, { categoryId: 'universe_ai', now })).filter((rule) => rule.programKind === 'exception');
+    const rules = (await currentRules(db, { categoryId: 'universe_ai', now })).filter((rule) => rule.programKind === 'exception');
     if (rules.length === 0) return base;
-    const person = await personFacts(prisma, personId);
+    const person = await personFacts(db, personId);
     if (!person) return base;
     const picked = pickBase(rules.filter((rule) => reaches(rule, person)));
     // A clash cannot be saved; if one exists anyway nobody gets a number by guesswork: they keep the base

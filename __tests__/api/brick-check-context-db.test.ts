@@ -5,13 +5,13 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 
 jest.mock('@/lib/brick-check-records', () => {
   const actual = jest.requireActual('@/lib/brick-check-records');
-  return { ...actual, checkpointsOf: jest.fn(actual.checkpointsOf), historyOf: jest.fn(actual.historyOf) };
+  return { ...actual, checkpointsOf: jest.fn(actual.checkpointsOf), historiesOf: jest.fn(actual.historiesOf) };
 });
 
 import { prisma } from '@/lib/db';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { changeItem, checkRun, claimDueRuns, createItem, finishRun, markDelivered } from '@/lib/brick-items';
-import { checkpointsOf, historyOf, MAX_HANDED_RECORDS, MAX_RECORDS_PER_CHECK } from '@/lib/brick-check-records';
+import { checkpointsOf, historiesOf, MAX_HANDED_RECORDS, MAX_RECORDS_PER_CHECK } from '@/lib/brick-check-records';
 
 const suite = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const at = (minute: number) => new Date(Date.parse('2026-12-07T06:00Z') + minute * 60_000);
@@ -85,7 +85,7 @@ suite('check context and delivery', () => {
       expect(second.checkpoint).toBeNull();
       expect(second.history?.lastRun?.outcome).toBe('quiet');
       await finishRun(second.runId, { ...done, outcome: 'quiet' }, at(121));
-      jest.mocked(historyOf).mockRejectedValueOnce(new Error('history unavailable'));
+      jest.mocked(historiesOf).mockRejectedValueOnce(new Error('history unavailable'));
       const [third] = await runs(180);
       expect(third.history).toBeNull();
       expect(third.checkpoint?.lastCompleteAt).toBe(at(120).toISOString());
@@ -311,7 +311,8 @@ suite('check context and delivery', () => {
     await prisma.brickCheckRecord.create({ data: { botId, ownerId, itemId, ...invoice, ref: rejected[1] } });
     await prisma.brickItemRun.update({ where: { id: run.id }, data: { result: fragment } });
     const point = (await checkpointsOf([itemId])).get(itemId);
-    const history = await historyOf({ itemId, runId: randomUUID() });
+    const runId = randomUUID();
+    const history = (await historiesOf([{ itemId, runId }])).get(runId)!;
     expect(history.lastMessage?.result).toBe('[hidden]');
     for (const text of [...rejected, expired]) expect(JSON.stringify({ run, saved, point, history })).not.toContain(text);
   });

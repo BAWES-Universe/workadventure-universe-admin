@@ -20,6 +20,8 @@ interface OAuthMetadata {
   /** Where the app takes a sign-in back (RFC 7009), when it says. */
   revocation_endpoint?: string | null;
   token_endpoint_auth_methods_supported: string[] | null;
+  /** What the app lists as the ways to get a token, when it says. */
+  grant_types_supported?: string[] | null;
 }
 
 interface RegistrationBody {
@@ -246,6 +248,7 @@ function extractOAuthMetadata(body: Record<string, unknown>): OAuthMetadata | nu
     scopes_supported: (errorData.scopes_supported as string[]) ?? null,
     revocation_endpoint: (errorData.revocation_endpoint as string) ?? null,
     token_endpoint_auth_methods_supported: (errorData.token_endpoint_auth_methods_supported as string[]) ?? null,
+    grant_types_supported: (errorData.grant_types_supported as string[]) ?? null,
   };
 }
 
@@ -551,18 +554,18 @@ export async function GET(request: NextRequest) {
         try {
           const preferredAuthMethod = getPreferredAuthMethod(authMethodsSupported);
 
+          // Renewal is asked for when the app lists it: an app that holds a client to what it registered gives no
+          // refresh token otherwise, and the person has to sign in again when the first token ends
+          const renews = Array.isArray(metadata.grant_types_supported) && metadata.grant_types_supported.includes('refresh_token');
+
           const registrationBody: RegistrationBody = {
             client_name: 'Universe',
             redirect_uris: [resolvedCallbackUrl!],
-            grant_types: ['authorization_code'],
+            grant_types: renews ? ['authorization_code', 'refresh_token'] : ['authorization_code'],
             response_types: ['code'],
+            // Always said, "none" too: left out, it means client_secret_basic (RFC 7591 2)
+            token_endpoint_auth_method: preferredAuthMethod,
           };
-
-          // For "none" auth method, don't include token_endpoint_auth_method
-          // (omitting it is equivalent). For other methods, set it explicitly.
-          if (preferredAuthMethod !== 'none') {
-            registrationBody.token_endpoint_auth_method = preferredAuthMethod;
-          }
 
           const registrationResponse = await safeFetch(registrationEndpoint, {
             method: 'POST',
