@@ -93,8 +93,10 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
     rest.windowUntil = new Date(now.getTime() + wake.paceMinutes * 60 * 1000);
   } else if (!manual && wake.event) {
     // Only while the look before was minutes ago: after a long wait (usage used up) this one is a first look again
-    more = !wake.catchUp && wake.arrivedAt !== null && wake.windowUntil !== null && wake.arrivedAt <= wake.windowUntil && now.getTime() - wake.windowUntil.getTime() <= LATE_LOOK;
-    const step = more ? Math.min(wake.windowStep + 1, GROUP_MINUTES.length - 1) : 0;
+    const follows = wake.arrivedAt !== null && wake.windowUntil !== null && wake.arrivedAt <= wake.windowUntil && now.getTime() - wake.windowUntil.getTime() <= LATE_LOOK;
+    // Only an arrival says more came in: a look that finishes what an earlier one left is paced the same and claims none
+    more = follows && !wake.catchUp;
+    const step = follows ? Math.min(wake.windowStep + 1, GROUP_MINUTES.length - 1) : 0;
     rest.windowStep = step;
     rest.windowUntil = new Date(now.getTime() + GROUP_MINUTES[step] * 60 * 1000);
   }
@@ -147,12 +149,12 @@ export async function owedAgain(tx: Prisma.TransactionClient, itemId: string, ru
 
 /**
  * A look that ran to its last step with drafts written may have left messages unread: the watch looks again once the time in
- * which what arrives is read together is over, as if they had just arrived.
+ * which what arrives is read together is over. Nothing arrived for that, so the run is not told that something did.
  */
 export async function owedMore(tx: Prisma.TransactionClient, itemId: string, now: Date): Promise<void> {
   const wake = await tx.brickWake.findUnique({ where: { itemId }, select: { event: true, windowUntil: true, arrivedAt: true } });
   if (!wake?.event) return;
-  if (!wake.arrivedAt) await tx.brickWake.update({ where: { itemId }, data: { arrivedAt: now, catchUp: false } });
+  if (!wake.arrivedAt) await tx.brickWake.update({ where: { itemId }, data: { arrivedAt: now, catchUp: true } });
   const until = wake.windowUntil && wake.windowUntil > now ? wake.windowUntil : now;
   await tx.brickItem.updateMany({ where: { id: itemId, state: 'on', nextDueAt: null }, data: { nextDueAt: until } });
 }
