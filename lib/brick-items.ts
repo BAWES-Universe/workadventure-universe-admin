@@ -12,6 +12,7 @@ import { noModelWorks } from '@/lib/ai-key-model-list';
 import { AI_KEY_KINDS } from '@/lib/ai-key-kinds';
 import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
+import { extraFor } from '@/lib/limit-extras';
 import { windowStart } from '@/lib/reply-limits';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
 import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
@@ -820,15 +821,17 @@ export type GoalsRoom = { ok: true } | { ok: false; resumesAt: Date; noUsage?: t
  */
 export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings, ownRunId = ''): Promise<GoalsRoom> {
   // A caller inside a transaction passes it, and the settings it has already read, so nothing here takes another connection from the pool
-  const [{ signedIn, windowHours }, { goalsShare }, extra] = await Promise.all([
+  const [{ signedIn, windowHours }, { goalsShare }, extra, more] = await Promise.all([
     settings ?? getUniverseAiReplyLimits(),
     settings ?? getBrickLimits(),
     runningExtra(ownerId, now, db),
+    extraFor(ownerId, 'replies', now, db),
   ]);
   // Extra usage a super admin gave (game #1999) raises the person's window while it runs, a multiple of the usual or no limit, so goals and
   // tasks and their share rise with it, exactly as chat does: a person with room on their usage bar is never held
   if (extra?.noLimit) return { ok: true };
-  const total = (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1);
+  // Replies given from the People page are in the window too, as the replies check counts them
+  const total = (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1) + more;
   // A person with none has none with or without a window running (`resumesAt` is only when it is looked at again)
   if (total <= 0) return { ok: false, resumesAt: new Date(now.getTime() + windowHours * 60 * MINUTE), noUsage: true };
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });

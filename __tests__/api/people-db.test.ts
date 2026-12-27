@@ -21,6 +21,7 @@ import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { memberUsage } from '@/lib/meter-usage';
 import { requestExtraUsage } from '@/lib/meter-ask';
 import { checkReplyAllowance } from '@/lib/reply-limits';
+import { goalsRoom } from '@/lib/brick-items';
 
 // The person's own number per window, so one test can make it 0, as a super admin's exception does
 jest.mock('@/lib/credit-replies', () => {
@@ -187,28 +188,36 @@ run('the People page', () => {
       expect((await memberUsage(lina)).chat).toMatchObject({ words: 'out', canAskForMore: true });
       await givePersonExtra({ grantKey: 'zero', personId: lina, what: 'replies', amount: '5', endsAt: soon }, admin, new Date());
       const chat = async () => (await memberUsage(lina)).chat;
-      // Before there is a window
-      expect(await chat()).toMatchObject({ left: 1, words: 'plenty', replies: { available: 5, total: 5, running: false } });
-      expect((await chat()).canAskForMore).toBeUndefined();
-      expect(await requestExtraUsage(lina, 'replies')).toEqual({ status: 'not_used_up' });
-      expect(await prisma.meterRequest.count({ where: { personId: lina, answeredAt: null } })).toBe(0);
-      // With a window that has ended
-      await prisma.replyWindow.create({ data: { key: `ua:person:${lina}`, startedAt: new Date(Date.now() - 30 * 3_600_000) } });
-      expect(await chat()).toMatchObject({ words: 'plenty', replies: { available: 5, total: 5, running: false } });
-      // The first reply is allowed, and once all five are used there is something to ask for
       const brick = await prisma.bot.create({ data: { ownerId: lina, name: 'Nora', createdById: lina, behaviorConfig: {} } });
-      await prisma.botsAiProvider.create({ data: { providerId: `p-${brick.id}`.slice(0, 50), name: `Server ${brick.id}`, type: 'openai', enabled: true } });
+      const providerId = `p-${brick.id}`.slice(0, 50);
+      await prisma.botsAiProvider.create({ data: { providerId, name: `Server ${brick.id}`, type: 'openai', enabled: true } });
       const asked = { userId: lina, isGuest: false, source: 'universe-ai' };
+      const open = () => prisma.meterRequest.count({ where: { personId: lina, answeredAt: null } });
       try {
-        expect(await checkReplyAllowance(brick.id, asked)).toEqual({ allowed: true });
-        await prisma.botsAiUsage.createMany({ data: Array.from({ length: 5 }, () => ({ botId: brick.id, providerId: `p-${brick.id}`.slice(0, 50), talkedUserId: lina, talkedPersonId: lina, talkedGuest: false, keyOwnerId: null })) });
+        // With no window yet, then with one that has ended: five show, a stale screen's ask is turned away, and the first reply is allowed
+        for (const ended of [false, true]) {
+          await prisma.replyWindow.deleteMany({ where: { key: `ua:person:${lina}` } });
+          if (ended) await prisma.replyWindow.create({ data: { key: `ua:person:${lina}`, startedAt: new Date(Date.now() - 30 * 3_600_000) } });
+          expect(await chat()).toMatchObject({ left: 1, words: 'plenty', replies: { available: 5, total: 5, running: false } });
+          expect((await chat()).canAskForMore).toBeUndefined();
+          expect(await requestExtraUsage(lina, 'replies')).toEqual({ status: 'not_used_up' });
+          expect(await open()).toBe(0);
+          expect(await checkReplyAllowance(brick.id, asked)).toEqual({ allowed: true });
+          // Goals and tasks count the same five, so they are not held while chat still has room
+          expect(await goalsRoom(lina)).toEqual({ ok: true });
+        }
+        // All five used: the screen and the replies check agree, and the ask is taken once
+        await prisma.botsAiUsage.createMany({ data: Array.from({ length: 5 }, () => ({ botId: brick.id, providerId, talkedUserId: lina, talkedPersonId: lina, talkedGuest: false, keyOwnerId: null })) });
         expect(await checkReplyAllowance(brick.id, asked)).toMatchObject({ allowed: false, limit: 'universe-ai' });
+        expect(await goalsRoom(lina)).toMatchObject({ ok: false });
         expect(await chat()).toMatchObject({ words: 'out', canAskForMore: true, replies: { available: 0, total: 5, running: true } });
         expect(await requestExtraUsage(lina, 'replies')).toMatchObject({ status: 'asked', created: true });
+        expect(await requestExtraUsage(lina, 'replies')).toMatchObject({ status: 'asked', created: false });
+        expect(await open()).toBe(1);
       } finally {
         await prisma.botsAiUsage.deleteMany({ where: { botId: brick.id } });
         await prisma.botReplyLimitHit.deleteMany({ where: { botId: brick.id } });
-        await prisma.botsAiProvider.deleteMany({ where: { providerId: `p-${brick.id}`.slice(0, 50) } });
+        await prisma.botsAiProvider.deleteMany({ where: { providerId } });
         await prisma.bot.delete({ where: { id: brick.id } });
       }
     } finally {
