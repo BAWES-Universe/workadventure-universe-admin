@@ -49,3 +49,5 @@ jobs:
         env:
           # The App facts harness makes its own throwaway database on this server (see __tests__/helpers/credit-books-db.ts) and runs on real Postgres.
           CREDIT_BOOKS_PG: postgresql://postgres:orbit-ci@localhost:5432/postgres
+      - name: The file list a job takes late, when a person still has the computer
+        run: npx jest --runInBand __tests__/api/computer-db.test.ts -t "late list|still at the computer"
