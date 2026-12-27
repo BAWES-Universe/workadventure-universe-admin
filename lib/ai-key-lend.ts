@@ -115,11 +115,18 @@ export async function moveBotsOffKey(
 
   // Only rows still on the key move, one by one in a single transaction, so a second request that ran at the same time can't be told about or counted twice
   // The key's row is taken first, the order an edit of the key takes it in, so the two never wait on each other's bots
-  const [, ...results] = await prisma.$transaction([
-    prisma.$executeRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${providerId} FOR UPDATE`,
-    ...bots.map((bot) => prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: providerId }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, aiAssignmentRev: { increment: 1 } } })),
-  ]);
-  const movedBots = bots.filter((_, index) => (results[index] as { count: number }).count > 0);
+  const results = await prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${providerId} FOR UPDATE`;
+      // A model that is gone moves nothing once its owner chose "Stop replying": read with the key's row held, so a choice made just now counts
+      if (options.why === 'models-gone' && (await tx.botsAiProvider.findUnique({ where: { providerId }, select: { ifDown: true } }))?.ifDown === 'stop') return [];
+      const done: { count: number }[] = [];
+      for (const bot of bots) done.push(await tx.bot.updateMany({ where: { id: bot.id, aiProviderRef: providerId }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, aiAssignmentRev: { increment: 1 } } }));
+      return done;
+    },
+    { timeout: 30_000 },
+  );
+  const movedBots = bots.filter((_, index) => (results[index]?.count ?? 0) > 0);
   if (movedBots.length === 0) return { count: 0, universes: [] };
 
   const byUniverse = new Map<string, MovedBots['universes'][number]>();

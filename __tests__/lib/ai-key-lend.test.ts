@@ -38,7 +38,7 @@ beforeEach(() => {
   db.universeMember.findMany.mockResolvedValue([]);
   db.universe.findMany.mockResolvedValue([]);
   db.bot.updateMany.mockResolvedValue({ count: 1 });
-  db.$transaction.mockImplementation((operations: Promise<unknown>[]) => Promise.all(operations));
+  db.$transaction.mockImplementation((work: (tx: unknown) => Promise<unknown>) => work(db));
 });
 
 describe('lendAccess', () => {
@@ -102,6 +102,16 @@ describe('moveBotsOffKey', () => {
     expect(notice.mock.calls[1][0].dedupeKey).toMatch(/^moved:key-1:sandbox:many:/);
     expect(notice.mock.calls[1][0]).toMatchObject({ userId: 'owner-sandbox', title: '2 Bricks moved to Universe AI' });
     expect(notice.mock.calls[1][0].body).toBe('Mishari revoked their AI key. The 2 Bricks now reply on Universe AI.');
+  });
+
+  it('moves nothing for a model that is gone once the owner chose Stop replying, read with the key’s row held', async () => {
+    db.bot.findMany.mockResolvedValue([bot('b1', 'Sam', bawes)]);
+    db.botsAiProvider.findUnique.mockResolvedValue({ ifDown: 'stop' });
+    expect(await moveBotsOffKey('key-1', { universeId: 'bawes', actor, why: 'models-gone' })).toEqual({ count: 0, universes: [] });
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
+    expect(notice).not.toHaveBeenCalled();
+    // Revoking the key is the owner's own removal of it: that still moves them
+    expect((await moveBotsOffKey('key-1', { actor, why: 'revoked' })).count).toBe(1);
   });
 
   it('pulling from one universe touches only that universe’s bots, and says where it was pulled from', async () => {
