@@ -74,7 +74,8 @@ export function stage(names: string[], extras: Array<{ name: string; from: strin
 export function deploy(db: Throwaway, config?: string): { status: number | null; out: string } {
   const result = spawnSync('npx', ['prisma', 'migrate', 'deploy', ...(config ? ['--config', config] : [])], {
     cwd: root,
-    env: { ...process.env, DATABASE_URL: db.url },
+    // Without the last one, a newer Prisma release prints its notice after the result, and the tests read the end of this output
+    env: { ...process.env, DATABASE_URL: db.url, PRISMA_HIDE_UPDATE_MESSAGE: '1' },
     encoding: 'utf8',
     timeout: 240_000,
   });
