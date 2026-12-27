@@ -667,6 +667,19 @@ describe('artifacts', () => {
       expect((await call(change, { ...mine, content: '<p>3</p>' }, { id })).status).toBe(200);
     });
 
+    it("changes nobody else's page when the change is asked for as only theirs", async () => {
+      const id = (await makeApp(person('owner'), DM)).artifact.id;
+      // Anyone who can open it may ask for changes, and it is open by a link showing a published version
+      Object.assign(db.artifacts.find((a) => a.id === id)!, { openScope: 'link', changeScope: 'openers', publishedVersion: 1 });
+      const asked = { botId: 'bot1', person: person('friend'), chat: DM, content: '<p>mine</p>' };
+      const refused = await call(change, { ...asked, onlyTheirOwn: true }, { id });
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toBe('shared_with_others');
+      expect(db.versions.filter((v) => v.artifactId === id)).toHaveLength(1);
+      // The same change is allowed when it is not asked for as only theirs
+      expect((await call(change, asked, { id })).status).toBe(200);
+    });
+
     describe('between bots', () => {
       beforeEach(() => addBot('bot2', 'Pixel'));
 

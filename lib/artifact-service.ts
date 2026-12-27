@@ -688,6 +688,8 @@ export async function changeArtifact(input: ChangeInput, ctx: Context = defaultC
   if (copying && input.onlyTheirOwn && input.chat.kind !== 'dm' && !isJustYou(artifact)) {
     throw new ArtifactError('shared_with_others', 409, 'Others would see this change, so it was not made.');
   }
+  // Written into someone else's artifact, its owner would see it too
+  if (input.onlyTheirOwn && !isOwner(artifact, who)) throw new ArtifactError('shared_with_others', 409, 'Others would see this change, so it was not made.');
   if (copying) return changeInACopy({ input, artifact, latestNumber: latest.number, who, botName, hidden, content, merged, title, ownerAsks: isOwner(artifact, reader) }, ctx);
 
   const next = artifact.latestVersion + 1;
