@@ -1,0 +1,45 @@
+/**
+ * One POST to an app's token endpoint. The client's secret goes in the form body first, as most apps take it. Some take it
+ * only in a Basic header (RFC 6749 2.3.1), which is also what a client is registered as when the app lists no method
+ * (RFC 7591 2), so a refusal of the client is asked once more that way. The secret is never sent twice in one request.
+ *
+ * Only a refusal of the client (401, or `invalid_client`) is asked again: there the app has not looked at the code or the
+ * refresh token yet, so sending it a second time cannot use it up.
+ */
+export async function postToTokenEndpoint(
+  url: string,
+  form: URLSearchParams,
+  init: Pick<RequestInit, 'signal' | 'redirect'>,
+): Promise<Response> {
+  const send = (headers: Record<string, string>, body: URLSearchParams) =>
+    fetch(url, {
+      ...init,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json', ...headers },
+      body: body.toString(),
+    });
+
+  const response = await send({}, form);
+  const clientId = form.get('client_id');
+  const clientSecret = form.get('client_secret');
+  if (response.ok || !clientId || !clientSecret || !(await refusedTheClient(response))) return response;
+
+  const withoutSecret = new URLSearchParams(form);
+  withoutSecret.delete('client_secret');
+  const basic = Buffer.from(`${formEncode(clientId)}:${formEncode(clientSecret)}`).toString('base64');
+  return send({ Authorization: `Basic ${basic}` }, withoutSecret);
+}
+
+async function refusedTheClient(response: Response): Promise<boolean> {
+  if (response.status === 401) return true;
+  if (response.status !== 400) return false;
+  try {
+    const body = (await response.clone().json()) as { error?: unknown } | null;
+    return body?.error === 'invalid_client';
+  } catch {
+    return false;
+  }
+}
+
+/** RFC 6749 2.3.1: each half is form-encoded before the two are joined. */
+const formEncode = (value: string) => new URLSearchParams({ v: value }).toString().slice(2);
