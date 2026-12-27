@@ -82,7 +82,7 @@ export async function DELETE(request: NextRequest) {
     // with its Forgets, and pressing again does the rest.
     for (let from = 0; from < inOrder.length; from += BOTS_AT_ONCE) {
       const group = inOrder.slice(from, from + BOTS_AT_ONCE);
-      const done = await prisma.$transaction(
+      const run = prisma.$transaction(
         async (tx) => {
           // Every Brick that gets a Forget has its Forget numbers locked before any row or table lock, as each Forget does
           // (lockForgetNumbers): one pressed at the same moment then waits here, and neither waits for the other. In one order,
@@ -106,6 +106,18 @@ export async function DELETE(request: NextRequest) {
         },
         { timeout: 60_000 },
       );
+      const done = await run.catch((error: unknown) => {
+        if (from === 0) throw error;
+        console.error('Error cleaning up memory after some of it:', error);
+        return null;
+      });
+      // The groups before this one are done and stay done: the admin is told, and running it again does the rest
+      if (!done) {
+        return NextResponse.json(
+          { error: 'Only part of the memory was cleaned up. Run it again to do the rest.' },
+          { status: 500, headers: corsHeaders(request) },
+        );
+      }
       deletedCount += done.deletedCount;
       botsAffected += done.botsAffected;
     }

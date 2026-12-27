@@ -39,7 +39,8 @@ jest.mock('@/lib/db', () => ({
     botMemoryForget: { findMany: jest.fn(), findFirst: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
     botMemoryForgetDone: { findFirst: jest.fn(), createMany: jest.fn(), deleteMany: jest.fn() },
     botMemoryItemForget: { findMany: jest.fn(), deleteMany: jest.fn(), updateMany: jest.fn() },
-    botFile: { deleteMany: jest.fn() },
+    botFile: { findMany: jest.fn(), deleteMany: jest.fn() },
+    botFileCounter: { upsert: jest.fn() },
     botsMetric: { deleteMany: jest.fn() },
     botsTestResult: { deleteMany: jest.fn() },
     brickPurge: { count: jest.fn() },
@@ -101,6 +102,11 @@ beforeEach(() => {
   db.botMemoryForget.findMany.mockResolvedValue([]);
   db.botMemoryItemForget.findMany.mockResolvedValue([]);
   db.bot.findMany.mockResolvedValue([]);
+  // Nobody here has a stored file (lib/brick-files deleteFileRows)
+  db.botFile.findMany.mockResolvedValue([]);
+  db.botFile.deleteMany.mockResolvedValue({ count: 0 });
+  // The counter a Forget holds while it takes the files out
+  db.botFileCounter.upsert.mockResolvedValue({ last: 8 });
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
 });
@@ -410,7 +416,21 @@ describe('Forget', () => {
     expect(db.botMemoryForget.create).toHaveBeenCalledWith({ data: { botId: 'bot-1', userUuid: null } });
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith({ where: { botId: 'bot-1' } });
     // The files it kept for them go too (game #1508); artifacts are not touched
-    expect(db.botFile.deleteMany).toHaveBeenCalledWith({ where: { botId: 'bot-1' } });
+    expect(db.botFile.deleteMany).toHaveBeenCalledWith({ where: { AND: [{ botId: 'bot-1' }, expect.anything()] } });
+    // Mark, memory and files are one transaction, and the last look for files has the counter held
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(db.botFileCounter.upsert.mock.invocationCallOrder[0]).toBeGreaterThan(db.botMemoryForget.create.mock.invocationCallOrder[0]);
+    expect(db.botMemoryForget.create.mock.invocationCallOrder[0]).toBeGreaterThan(db.$transaction.mock.invocationCallOrder[0]);
+    expect(db.botFile.deleteMany.mock.invocationCallOrder.at(-1)).toBeGreaterThan(db.botFileCounter.upsert.mock.invocationCallOrder[0]);
+  });
+
+  it('answers that Forget failed when the files could not be taken out', async () => {
+    botIs(true);
+    db.botMemoryForget.create.mockResolvedValue({});
+    db.botsMemory.deleteMany.mockResolvedValue({ count: 3 });
+    db.botFile.deleteMany.mockRejectedValueOnce(new Error('lock wait'));
+    expect((await call(forget, 'POST', { body: { everyone: true } })).status).toBe(500);
+    expect(await (await call(forget, 'POST', { body: { everyone: true } })).json()).toEqual({ forgotten: 3, everyone: true });
   });
 
   it('forgets one person by the id the list gave, never by a player id from the caller', async () => {
@@ -422,7 +442,7 @@ describe('Forget', () => {
     expect(db.botsMemory.findFirst).toHaveBeenCalledWith({ where: { id: 5, botId: 'bot-1' }, select: { id: true, userUuid: true, userId: true } });
     // Their files with this bot, by the id the bot server named them by and by their account (game #1508)
     expect(db.botFile.deleteMany).toHaveBeenCalledWith({
-      where: { AND: [{ botId: 'bot-1', OR: [{ personRef: 'bob@example.com' }, { ownerId: 'user-bob' }] }, { OR: [{ ownerId: null }, { ownerId: 'user-bob' }] }] },
+      where: { AND: [{ AND: [{ botId: 'bot-1', OR: [{ personRef: 'bob@example.com' }, { ownerId: 'user-bob' }] }, { OR: [{ ownerId: null }, { ownerId: 'user-bob' }] }] }, expect.anything()] },
     });
     expect(db.botMemoryForget.create).toHaveBeenCalledWith({ data: { botId: 'bot-1', userUuid: 'bob@example.com' } });
     expect(db.botsMemory.deleteMany).toHaveBeenCalledWith({ where: { id: 5 } });

@@ -339,7 +339,7 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
     for (const row of fresh) {
       await tx.botsMemory.update({ where: { id: row.id }, data: { memories: (withoutItems(row.memories, ids, at ? asked.get(currentIdOf(row.userUuid)) : undefined).data ?? Prisma.DbNull) as Prisma.InputJsonValue } });
     }
-  });
+  }, { timeout: 70_000, maxWait: 10_000 });
 }
 
 /**
@@ -369,9 +369,11 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
   await adoptEmailRows(botId);
   const found = await prisma.botsMemory.findMany({ where: rowsWhere(botId, who), select: { id: true, userUuid: true } });
   return prisma.$transaction(async (tx) => {
-    // First, as a delete of the Brick takes it first: the two take turns, and no Forget is left for a Brick that is gone
-    if (!(await botStands(tx, botId))) return 0;
+    await lockRowMoves(tx, botId);
     await lockForgetNumbers(tx, botId);
+    // Then the Brick, which a delete holds: the two take turns, and no Forget is left for a Brick that is gone. After the locks
+    // above, so nothing that waits for them holds the Brick's row meanwhile
+    if (!(await botStands(tx, botId))) return 0;
     // Locked (with every save of theirs) and read again here, so what a save wrote a moment ago is forgotten too
     await lockPeople(tx, botId, [...who.refs, ...found.map((row) => row.userUuid)]);
     // Taken once the lock is held, and never older than a Forget another one wrote first
@@ -403,7 +405,7 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     await tx.fileReview.deleteMany({ where: { botId, personId: who.userId } });
     await clearOwnerCheckReferences(tx, botId, who.userId);
     return count;
-  });
+  }, { timeout: 70_000, maxWait: 10_000 });
 }
 
 /**
@@ -726,7 +728,7 @@ export async function adoptEmailRows(botId: string, keep?: number): Promise<stri
       await stripForgotten(tx, botId, userUuid, { OR: [{ userUuid }, ...(await historyRows(tx, botId, userUuid))] });
       if (aside) await stripForgotten(tx, botId, aside.to, { id: aside.rowId });
     }
-  });
+  }, { timeout: 70_000, maxWait: 10_000 });
   return keptOwner;
 }
 

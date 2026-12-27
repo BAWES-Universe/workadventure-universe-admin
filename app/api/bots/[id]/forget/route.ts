@@ -8,7 +8,8 @@ import { isBotHidden } from '@/lib/bot-privacy';
 import { botStands } from '@/lib/brick-purge-lock';
 import { accountOfSaved, addressesLast, addressesStillKept, adoptEmailRows, idsOfAccount, lockPeople, lockForgetNumbers, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
-import { forgetFilesWhere } from '@/lib/bot-files';
+import { forgetFilesWhere, nextFileNumber } from '@/lib/bot-files';
+import { deleteFileRowsIn, inStoredDeletes } from '@/lib/brick-files';
 import { corsHeaders } from '@/lib/cors';
 
 export const runtime = 'nodejs';
@@ -57,17 +58,25 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return json(request, { error: 'Forget is for Bricks whose chat telemetry is off.' }, 409);
     }
 
+    // The mark, the memory and the files go together or not at all: a step that fails leaves everything, the button too
     if ('everyone' in parsed.data) {
-      const deleted = await prisma.$transaction(async (tx) => {
-        // First, as a delete of the Brick takes it first: the two take turns, and no Forget is left for a Brick that is gone
-        if (!(await botStands(tx, id))) return null;
+      const files = forgetFilesWhere(id, 'everyone');
+      const locks = async (tx: Prisma.TransactionClient) => {
         await lockRowMoves(tx, id);
         await lockForgetNumbers(tx, id);
+      };
+      const deleted = await inStoredDeletes(async (tx) => {
+        // A Brick deleted a moment ago gets no Forget. After the turn with the deletes, as a delete takes it before the Brick
+        if (!(await botStands(tx, id))) return null;
         await tx.botMemoryForget.create({ data: { botId: id, userUuid: null } });
-        const { count } = await tx.botsMemory.deleteMany({ where: { botId: id } });
-        await tx.botFile.deleteMany({ where: forgetFilesWhere(id, 'everyone') });
-        return count;
-      }, { timeout: 70_000, maxWait: 10_000 });
+        const rows = await tx.botsMemory.deleteMany({ where: { botId: id } });
+        await deleteFileRowsIn(tx, files);
+        // Again with the counter held, for one that was being added: it is written by now, or will see the mark. The first
+        // look takes out all the others, so the counter is not held for long
+        await nextFileNumber(tx, id);
+        await deleteFileRowsIn(tx, files);
+        return rows.count;
+      }, { first: locks });
       if (deleted === null) return json(request, { error: 'Brick not found' }, 404);
       return json(request, { forgotten: deleted, everyone: true });
     }
@@ -100,18 +109,21 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       const nowAs = now?.userUuid ?? pickedAs;
       return { gone, nowAs, ownerId, addresses, theirIds, names: [pickedAs, person.userUuid, who, nowAs, ...addresses, ...theirIds] };
     };
-    const forget = () => prisma.$transaction(async (tx) => {
-      // First, as above. A Brick deleted a moment ago remembers nobody
-      if (!(await botStands(tx, id))) return 'gone' as const;
+    let locked: string[] = [];
+    const locks = async (tx: Prisma.TransactionClient) => {
       await lockRowMoves(tx, id);
       await lockForgetNumbers(tx, id);
-      const before = await identify(tx);
+      locked = (await identify(tx)).names;
       // Taken before anything is deleted: a save waits, so the picked row is not set aside for a successor in between
-      await lockPeople(tx, id, before.names);
+      await lockPeople(tx, id, locked);
+    };
+    const forget = () => inStoredDeletes(async (tx) => {
+      // As above: a Brick deleted a moment ago remembers nobody
+      if (!(await botStands(tx, id))) return 'gone' as const;
       // Looked at again, now that nothing of theirs can change. Where they have a name that is not locked, all of it starts
       // over: a lock taken while others are held can cross their own Forget, which takes them in one order
       const { gone, nowAs, ownerId, addresses, theirIds, names: theirNames } = await identify(tx);
-      if (theirNames.some((name) => !before.names.includes(name))) return null;
+      if (theirNames.some((name) => !locked.includes(name))) return null;
       // Their rows under the saved id or an address, any kept as history, and every other row of their account or under one of
       // its ids: a Brick can hold one under the account's own id and one under its address
       const theirs = [...(history ? [{ userUuid: who }, { userUuid: { startsWith: history } }] : []), ...addresses.map((userUuid) => ({ userUuid })), ...theirIds.map((userUuid) => ({ userUuid })), ...(ownerId ? [{ userId: ownerId }] : [])];
@@ -146,16 +158,22 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       for (const userUuid of addressesLast(names)) if (tell(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
+      const deleteFiles = async () => {
+        for (const name of names) if (name) await deleteFileRowsIn(tx, { AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles] });
+      };
+      await deleteFiles();
+      // Again with the counter held, for one that was being added: it is written by now, or will see the marks
+      await nextFileNumber(tx, id);
+      await deleteFiles();
+      // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
+      // people still named on it
       for (const name of names) {
-        if (name) await tx.botFile.deleteMany({ where: { AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles] } });
-        // Nor that they were there when someone else's file was put in a chat (game #1993): that file stays with the
-        // people still named on it
         if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
       }
       if (removed) return 'gone' as const;
       // One person, even where the row picked was folded into their other one a moment ago
       return picked.count || Math.min(others.count, 1);
-    }, { timeout: 70_000, maxWait: 10_000 });
+    }, { maxWait: 10_000, first: locks });
     // It starts over only when a save named them in between, so once is the most that happens in practice
     let forgotten = await forget();
     for (let again = 0; forgotten === null && again < 2; again++) forgotten = await forget();
