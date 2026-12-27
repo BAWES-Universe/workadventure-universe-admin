@@ -72,7 +72,8 @@ const OBF_DOMAIN = /\S+\s*[\[(]\s*(?:\.|dot)\s*[\])]\s*\S+/giu;
  */
 const FILE_EXT = new Set(['js', 'ts', 'tsx', 'jsx', 'json', 'html', 'htm', 'css', 'md', 'txt', 'csv', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'mp3', 'mp4', 'py', 'sh', 'yml', 'yaml', 'zip', 'docx', 'xlsx', 'pptx']);
 /** Bounded by any script's letters and digits, not `\b` (which knows only a to z): пример.com and example.рф are web addresses too. */
-const DOMAIN = /(?<![\p{L}\p{M}\p{N}_-])[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)*\.(\p{L}[\p{L}\p{M}]{1,23})(?![\p{L}\p{M}\p{N}_-])(?:\/\S*)?/giu;
+// The ending has no longest length: with its marks one can be any length, and one that is not matched leaves the whole address
+const DOMAIN = /(?<![\p{L}\p{M}\p{N}_-])[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)*\.(\p{L}[\p{L}\p{M}]+)(?![\p{L}\p{M}\p{N}_-])(?:\/\S*)?/giu;
 // A mark is not left out of what may stand before the @: the word before it can end in one (से@sara)
 const AT_NAME = /(^|[^\p{L}\p{N}_])(?:@[\p{L}\p{M}\p{N}_]+(?:[.-][\p{L}\p{M}\p{N}_]+)*)+/gu;
 /** 16 or more letters, digits and _-+/= mixing letters and digits: keys, tokens and ids. */

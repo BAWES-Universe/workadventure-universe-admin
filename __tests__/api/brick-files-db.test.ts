@@ -300,8 +300,8 @@ run('a Brick’s files (real database)', () => {
   });
 
   describe('a reference that comes while a stored copy is on its way out', () => {
-    const add = (fileId: string, as: 'id' | 'link') =>
-      addFile({ botId: otherBrickId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'dm', ref: 'dm-1' }, name: 'again.pdf', source: 'person', kind: 'document', store: as === 'id' ? { bucket: 'refs', fileId } : { url: `https://cdn.test/${fileId}` } } as unknown as Parameters<typeof addFile>[0]).then(
+    const add = (fileId: string, as: 'id' | 'link' | { url: string }) =>
+      addFile({ botId: otherBrickId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'dm', ref: 'dm-1' }, name: 'again.pdf', source: 'person', kind: 'document', store: as === 'id' ? { bucket: 'refs', fileId } : as === 'link' ? { url: `https://cdn.test/${fileId}` } : as } as unknown as Parameters<typeof addFile>[0]).then(
         () => 'added',
         (error) => error.code as string,
       );
@@ -333,6 +333,14 @@ run('a Brick’s files (real database)', () => {
       await pendingFileRemovals(brickId);
       expect(await add(fileId, 'id')).toBe('gone');
       expect(await add(fileId, 'link')).toBe('gone');
+    });
+
+    it('refuses a link written another way that the handout would have counted', async () => {
+      const fileId = await deleted(934);
+      expect(await handedOut(fileId)).toBe(1);
+      for (const url of [`https://cdn.test./${fileId}`, `http://cdn.test//${fileId}?x=1`]) expect(await add(fileId, { url })).toBe('gone');
+      // Somebody else's file of the same name is theirs
+      expect(await add(fileId, { url: `https://elsewhere.test/${fileId}` })).toBe('added');
     });
 
     it('refuses a copy the older list asked for, also after the bot server confirmed it', async () => {

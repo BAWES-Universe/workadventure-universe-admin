@@ -4,7 +4,7 @@ import type { Prisma } from '@prisma/client';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { deleteFileRows, dropCopyForPurged, dropRefusedCopy, goingCopies, linkedFileId, UPLOADER_FILE_ID } from '@/lib/brick-files';
+import { deleteFileRows, dropCopyForPurged, dropRefusedCopy, goingCopies, idsALinkHolds, UPLOADER_FILE_ID } from '@/lib/brick-files';
 import { storedPlayerId } from '@/lib/player-id';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
@@ -403,8 +403,8 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
       if (purged) return null;
       // Before the Brick and the counter: this holds neither while it waits for a Forget, which may itself wait for a delete
       // of the Brick, and takes the counter after its turn too
-      const stored = 'fileId' in store ? store.fileId : linkedFileId(store.url);
-      if (stored && (await goingCopies(tx, [stored])).size > 0) throw gone();
+      const stored = 'fileId' in store ? [store.fileId] : idsALinkHolds(store.url);
+      if (stored.length > 0 && (await goingCopies(tx, stored)).size > 0) throw gone();
       await tx.$executeRaw`SELECT 1 FROM "bots" WHERE "id" = ${input.botId} FOR KEY SHARE`;
       const number = await nextFileNumber(tx, input.botId);
       if (await isForgotten(input.botId, who, tx)) return null;

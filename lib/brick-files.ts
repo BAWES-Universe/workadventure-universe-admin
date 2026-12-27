@@ -322,6 +322,19 @@ function isElsewhere(url: string, ours: Set<string> | null): boolean {
   }
 }
 
+/**
+ * The ids a new entry's link would hold a file by: as the uploader's own link reads as an address (linkedFileId), and as the
+ * handout reads a kept one (namedAmong), which takes more spellings of the uploader's host. For refusing an entry of a file
+ * that is going; what may be listed for removal is linkedFileId's alone. `listed`: the link of a shared list.
+ */
+export function idsALinkHolds(url: string | null, listed = false): string[] {
+  if (!url) return [];
+  // As ROW_LINK_ID and LISTED_LINK_ID read it
+  const kept = url.split('#')[0].split('?')[0];
+  const last = (listed ? kept.replace(/\\/g, '/') : kept).replace(/^[\s\S]*\//, '').slice(0, 300);
+  return [linkedFileId(url), isElsewhere(url, uploaderHosts()) ? null : last].flatMap((id) => (id ? [id] : []));
+}
+
 // The last part of a kept link or listed id, as the indexes hold it (migration bot_file_removal_turns): these read exactly as
 // there, or every look reads both tables whole
 const ROW_LINK_ID = Prisma.sql`left(regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', ''), 300)`;

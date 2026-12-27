@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
-import { goingCopies, linkedFileId } from '@/lib/brick-files';
+import { goingCopies, idsALinkHolds } from '@/lib/brick-files';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import {
@@ -152,8 +152,8 @@ export async function POST(request: NextRequest) {
   try {
     const { saved, gone } = await prisma.$transaction(async (tx) => {
       // One whose stored file is already being removed would open nothing: it is left out
-      // A link counts only when it is the uploader's: somebody else's file may end in the same name
-      const named = valid.map((item) => ({ item, ids: [linkedFileId(item.link), item.fileId?.split(/[?#]/)[0].replace(/^.*\//, '')].flatMap((id) => (id ? [id] : [])) }));
+      // A link holds only when it may be the uploader's: somebody else's file may end in the same name
+      const named = valid.map((item) => ({ item, ids: [...idsALinkHolds(item.link, true), item.fileId?.split(/[?#]/)[0].replace(/^.*\//, '')].flatMap((id) => (id ? [id] : [])) }));
       const going = await goingCopies(tx, [...new Set(named.flatMap((one) => one.ids))]);
       const kept = named.filter((one) => !one.ids.some((id) => going.has(id))).map((one) => one.item);
       const result = await tx.nearbySharedItem.createMany({ data: kept.map((item) => ({ ...item, userId: user.id })), skipDuplicates: true });
