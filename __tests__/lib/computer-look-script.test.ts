@@ -3,7 +3,7 @@
  */
 /** @jest-environment node */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -85,6 +85,29 @@ describe('a look at the computer', () => {
       expect(run({ verb: 'files', path })).toEqual({ missing: true });
       expect(run({ verb: 'search', query: 'reverb', path })).toEqual({ missing: true });
     }
+  });
+
+  describe('a file with more than one name', () => {
+    const made = ['.config/browser/prefs.txt', 'Outputs/prefs-copy.txt', 'Outputs/copy.txt', 'Outputs/clip.wav'];
+    beforeAll(() => {
+      mkdirSync(join(home, '.config/browser'), { recursive: true });
+      writeFileSync(join(home, '.config/browser/prefs.txt'), 'visited=reverb.example\nprofile=default\n');
+      linkSync(join(home, '.config/browser/prefs.txt'), join(home, 'Outputs/prefs-copy.txt'));
+      linkSync(join(home, '.universe/relay.json'), join(home, 'Outputs/copy.txt'));
+      linkSync(join(home, '.config/browser/prefs.txt'), join(home, 'Outputs/clip.wav'));
+    });
+    afterAll(() => made.forEach((path) => rmSync(join(home, path), { force: true })));
+
+    it.each(['Outputs/prefs-copy.txt', 'Outputs/copy.txt', 'Outputs/clip.wav'])('is not read: %s', (path) => {
+      expect(look({ verb: 'read', path })).toEqual({ missing: true });
+    });
+
+    it('is not listed, counted or searched, and the files with one name still are', () => {
+      expect(paths(run({ verb: 'files' }))).toEqual(['Inputs/job/My Song.mp3', 'Outputs/notes.txt']);
+      expect(run({ verb: 'search', query: 'reverb' }).matches).toEqual([{ path: 'Outputs/notes.txt', line: 2, text: 'plenty of reverb' }]);
+      expect(look({ verb: 'search', query: 'key' })).toMatchObject({ matches: [], closed: [] });
+      expect(inventoryFrom(run({ verb: 'system' }), new Date())).toMatchObject({ homeFiles: 2, media: [] });
+    });
   });
 
   it('searches inside the files it may read only', () => {

@@ -4,7 +4,7 @@
  * It is a FIXED program with four verbs (system, files, read, search). No command of the person's or of the model's is ever run: a folder, a file name or a word to
  * search for travels as base64 data and is only ever compared or opened. It only reads. It runs as the computer's own user, never root, and keeps to the home folder:
  * hidden files and folders (the agent's settings and keys, the browser's profile with its sign-ins) are never listed, read or searched, and a link that leads out of
- * the home folder or into a hidden one is refused. It travels with the command, so computers made before it need no new image.
+ * the home folder or into a hidden one is refused. Only a file with one name is looked at. It travels with the command, so computers made before it need no new image.
  *
  * Passwords and keys are taken out HERE, on whole lines of the whole file, before anything is cut into a page or a match: a filter that only sees the cut piece can
  * miss the words that mark a secret. A file that is a key by its name is never opened. Orbit filters what comes back once more (lib/computer-redact).
@@ -1010,6 +1010,10 @@ def inside(relative):
         return None
     return real
 
+def only_name(info):
+    # A file that may be looked at: an ordinary one, with this as its only name
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
 def walk(base, state):
     seen = 0
     # The folder asked for is opened the checked way, and each one under it from the one above: a link put in the way is not followed
@@ -1032,7 +1036,7 @@ def walk(base, state):
                     info = os.stat(name, dir_fd=here, follow_symlinks=False)
                 except OSError:
                     continue
-                if stat.S_ISREG(info.st_mode):
+                if only_name(info):
                     yield full, os.path.relpath(full, HOME), info
     finally:
         os.close(top)
@@ -1120,7 +1124,7 @@ def read(path, offset):
         return {'missing': True}
     with os.fdopen(descriptor, 'rb') as handle:
         info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode):
+        if not only_name(info):
             return {'missing': True}
         out = {'bytes': info.st_size, 'modifiedAt': int(info.st_mtime)}
         if KEY_FILE.search(os.path.basename(real)):
@@ -1195,7 +1199,7 @@ def search(query, path):
         try:
             with os.fdopen(open_inside(full), 'rb') as handle:
                 opened_as = os.fstat(handle.fileno())
-                if not stat.S_ISREG(opened_as.st_mode) or opened_as.st_size > 2000000:
+                if not only_name(opened_as) or opened_as.st_size > 2000000:
                     continue
                 data = handle.read(2000001)
         except OSError:
@@ -1312,7 +1316,8 @@ def system():
     for changed, size, full, relative in media[:30]:
         try:
             with os.fdopen(open_inside(full), 'rb') as handle:
-                length = seconds_of(handle, full, size)
+                # Asked again of what was opened: the name may stand for another file since it was listed
+                length = seconds_of(handle, full, size) if only_name(os.fstat(handle.fileno())) else None
         except OSError:
             continue
         if length is not None:
