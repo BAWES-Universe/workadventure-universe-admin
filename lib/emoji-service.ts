@@ -3,7 +3,8 @@
  * - Everyone in the game may see and use them, guests included.
  * - Adding needs Add emojis (Members have it to begin with): a signed-in person who joined the universe, or owns it, and
  *   isn't banned from it.
- * - The person who added one may remove it, and so may the owner, an Admin or an Administrator.
+ * - The person who added one may remove it, and so may the owner, an Admin or an Administrator; from Orbit's own screen,
+ *   a super admin too.
  * - A removed emoji's file leaves the bucket (a database trigger lists it for the sweep).
  */
 import { randomUUID } from 'node:crypto';
@@ -130,7 +131,7 @@ export interface EmojiList {
 
 type Row = Prisma.UniverseEmojiGetPayload<{ include: { addedBy: { select: { name: true } } } }>;
 
-function view(row: Row, files: ArtifactFiles, userId: string | null, rights: EmojiRights): EmojiView {
+function view(row: Row, files: ArtifactFiles, userId: string | null, rights: EmojiRights, superAdmin = false): EmojiView {
   return {
     id: row.id,
     name: row.name,
@@ -138,12 +139,17 @@ function view(row: Row, files: ArtifactFiles, userId: string | null, rights: Emo
     animated: row.animated,
     addedByName: row.addedBy?.name ?? null,
     createdAt: row.createdAt.toISOString(),
-    canRemove: rights.manage || (!!userId && row.addedById === userId && rights.add),
+    canRemove: superAdmin || rights.manage || (!!userId && row.addedById === userId && rights.add),
   };
 }
 
 /** A universe's emojis, for anyone in it. `userId` is null for a guest or someone not signed in. */
-export async function listEmojis(universeId: string, userId: string | null, files: ArtifactFiles = artifactFiles): Promise<EmojiList> {
+export async function listEmojis(
+  universeId: string,
+  userId: string | null,
+  files: ArtifactFiles = artifactFiles,
+  { superAdmin = false }: { superAdmin?: boolean } = {},
+): Promise<EmojiList> {
   const universe = await prisma.universe.findUnique({ where: { id: universeId }, select: { id: true } });
   if (!universe) throw notFound();
   const [rows, rights, limits] = await Promise.all([
@@ -152,7 +158,7 @@ export async function listEmojis(universeId: string, userId: string | null, file
     getEmojiLimits(),
   ]);
   // With none there is no address to build, so a universe without emojis works on an Orbit without the bucket
-  return { emojis: rows.map((row) => view(row, files, userId, rights)), canAdd: rights.add, limits };
+  return { emojis: rows.map((row) => view(row, files, userId, rights, superAdmin)), canAdd: rights.add, limits };
 }
 
 function checkRoom(limits: EmojiLimits, animated: boolean, held: number) {
@@ -180,15 +186,20 @@ export async function addEmoji(
   if (await prisma.universeEmoji.findUnique({ where: { universeId_name: { universeId, name } }, select: { id: true } })) throw nameTaken(name);
 
   const limits = await getEmojiLimits();
+  const still = await prisma.universeEmoji.count({ where: { universeId, animated: false } });
+  const moving = await prisma.universeEmoji.count({ where: { universeId, animated: true } });
+  // Full of both: the picture is not even read
+  if (still >= limits.maxStill && moving >= limits.maxAnimated) {
+    throw new EmojiError('full', 409, 'This universe has all the emojis it can hold. Remove one to add another.');
+  }
   let image;
   try {
-    image = await makeEmojiImage(input.picture, limits);
+    image = await makeEmojiImage(input.picture, limits, (animated) => checkRoom(limits, animated, animated ? moving : still));
   } catch (error) {
     if (error instanceof EmojiImageError) throw new EmojiError(error.code, 400, error.message);
     throw error;
   }
   const { bytes, animated } = image;
-  checkRoom(limits, animated, await prisma.universeEmoji.count({ where: { universeId, animated } }));
 
   const id = randomUUID();
   const key = `emoji/${universeId}/${id}.webp`;
@@ -241,16 +252,19 @@ export async function addEmoji(
   }
 }
 
-export async function removeEmoji(input: { universeId: string; emojiId: string; userId: string }): Promise<void> {
+/** `superAdmin`: set by Orbit's own route alone, so that an abusive one can be taken out of any universe. */
+export async function removeEmoji(input: { universeId: string; emojiId: string; userId: string; superAdmin?: boolean }): Promise<void> {
   await prisma.$transaction(async (tx) => {
     const emoji = await tx.universeEmoji.findFirst({
       where: { id: input.emojiId, universeId: input.universeId },
       select: { id: true, addedById: true },
     });
     if (!emoji) throw notFound();
-    const rights = await rightsToWrite(tx, input.universeId, input.userId);
-    if (!rights.manage && !(rights.add && emoji.addedById === input.userId)) {
-      throw new EmojiError('forbidden', 403, 'Only the person who added it or an admin can remove it.');
+    if (!input.superAdmin) {
+      const rights = await rightsToWrite(tx, input.universeId, input.userId);
+      if (!rights.manage && !(rights.add && emoji.addedById === input.userId)) {
+        throw new EmojiError('forbidden', 403, 'Only the person who added it or an admin can remove it.');
+      }
     }
     // Removed by someone else a moment ago is removed
     await tx.universeEmoji.deleteMany({ where: { id: emoji.id } });

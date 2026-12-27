@@ -23,8 +23,14 @@ export interface EmojiImage {
 }
 
 const notAPicture = () => new EmojiImageError('not_a_picture', 'Use a PNG, JPG, GIF or WebP picture.');
+const tooManyPixels = () => new EmojiImageError('too_big', 'That picture is too large to read. Use a smaller one.');
 
-export async function makeEmojiImage(upload: Buffer, limits: Pick<EmojiLimits, 'maxDimension' | 'maxKilobytes'>): Promise<EmojiImage> {
+/** `beforeResize` hears whether the picture moves before the costly part, and may refuse it there. */
+export async function makeEmojiImage(
+  upload: Buffer,
+  limits: Pick<EmojiLimits, 'maxDimension' | 'maxKilobytes'>,
+  beforeResize?: (animated: boolean) => void,
+): Promise<EmojiImage> {
   const open = () => sharp(upload, { animated: true, limitInputPixels: MAX_INPUT_PIXELS });
   let animated: boolean;
   try {
@@ -33,8 +39,11 @@ export async function makeEmojiImage(upload: Buffer, limits: Pick<EmojiLimits, '
     animated = (metadata.pages ?? 1) > 1;
   } catch (error) {
     if (error instanceof EmojiImageError) throw error;
+    // Said already while only the header is read
+    if (error instanceof Error && /exceeds pixel limit/i.test(error.message)) throw tooManyPixels();
     throw notAPicture();
   }
+  beforeResize?.(animated);
 
   const largest = limits.maxKilobytes * 1024;
   // Full quality first; a picture that is still too heavy is tried lighter, then smaller
@@ -53,7 +62,7 @@ export async function makeEmojiImage(upload: Buffer, limits: Pick<EmojiLimits, '
       bytes = await image.resize(side, side, { fit: 'inside', withoutEnlargement: true }).webp({ quality, effort: 4 }).toBuffer();
     } catch {
       // Too many pixels to decode, or a damaged file
-      throw new EmojiImageError('too_big', 'That picture is too large to read. Use a smaller one.');
+      throw tooManyPixels();
     }
     if (bytes.length <= largest) return { bytes, animated };
   }

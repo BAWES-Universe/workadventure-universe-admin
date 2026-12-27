@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { emojiFailed, readEmojiForm } from '@/lib/emoji-http';
+import { takeAdd } from '@/lib/emoji-rate';
 import { addEmoji, listEmojis } from '@/lib/emoji-service';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { universeContext } from '@/lib/universe-route';
@@ -12,7 +13,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const { id } = await params;
     const context = await universeContext(request, id);
     if (!context.ok) return context.response;
-    const list = await listEmojis(id, context.user.id);
+    const list = await listEmojis(id, context.user.id, undefined, { superAdmin: isSuperAdmin(context.user.email) });
     return NextResponse.json({
       ...list,
       universeName: context.universe.name,
@@ -30,6 +31,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const { id } = await params;
     const context = await universeContext(request, id);
     if (!context.ok) return context.response;
+    if (!takeAdd(context.user.id)) {
+      return NextResponse.json({ error: 'too_many', message: 'That is a lot of emojis at once. Try again in a minute.' }, { status: 429 });
+    }
     const { fields, picture } = await readEmojiForm(request);
     const name = String(fields.get('name') ?? '');
     return NextResponse.json(await addEmoji({ universeId: id, userId: context.user.id, name, picture }), { status: 201 });

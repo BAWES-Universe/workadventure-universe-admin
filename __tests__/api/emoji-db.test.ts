@@ -156,6 +156,27 @@ run('universe emojis', () => {
     await expect(removeEmoji({ universeId: universe, emojiId: mine.id, userId: people.ben.id })).rejects.toMatchObject({ status: 404 });
   });
 
+  it('lets a super admin take any one out, from Orbit’s own screen', async () => {
+    const theirs = await add(universe, 'ben', 'rude_one', await png());
+    const seen = await listEmojis(universe, people.outsider.id, fakeFiles, { superAdmin: true });
+    expect(seen.emojis.find((emoji) => emoji.id === theirs.id)?.canRemove).toBe(true);
+    await removeEmoji({ universeId: universe, emojiId: theirs.id, userId: people.outsider.id, superAdmin: true });
+    expect(await prisma.universeEmoji.count({ where: { id: theirs.id } })).toBe(0);
+  });
+
+  it('says full without reading the picture when there is no room for either kind', async () => {
+    const other = await makeUniverse('both-full');
+    await setEmojiLimits({ ...DEFAULT_EMOJI_LIMITS, maxStill: 1, maxAnimated: 1 }, people.owner.id);
+    await add(other, 'owner', 'tea_one', await png());
+    await add(other, 'owner', 'tea_moves', await movingGif());
+    await expect(add(other, 'owner', 'tea_more', Buffer.from('not a picture'))).rejects.toMatchObject({ code: 'full', status: 409 });
+    await setEmojiLimits(DEFAULT_EMOJI_LIMITS, people.owner.id);
+  });
+
+  it('says a picture with too many pixels is too large', async () => {
+    await expect(add(universe, 'amy', 'huge', await png(8000, 7000))).rejects.toMatchObject({ code: 'too_big' });
+  });
+
   describe('when something changes while the picture is being stored', () => {
     /** The bucket, doing one thing in the middle of an upload. */
     const during = (change: () => Promise<unknown>) => ({
