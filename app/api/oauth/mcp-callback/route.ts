@@ -10,6 +10,7 @@ import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
 import { tellCodesEnded } from '@/lib/app-codes-ended';
 import { sameSite } from '@/lib/mcp/sites';
+import { postToTokenEndpoint } from '@/lib/mcp/token-request';
 
 export const runtime = 'nodejs';
 
@@ -457,14 +458,8 @@ async function exchangeCodeForTokens(
       body.set('resource', resource);
     }
 
-    const response = await fetch(tokenEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Accept': 'application/json',
-        ...clientHeaders,
-      },
-      body: body.toString(),
+    const response = await postToTokenEndpoint(tokenEndpoint, body, {
+      headers: clientHeaders,
       // A redirect would carry the code and client secret to a destination the
       // destination check never saw (a 307/308 re-sends the body), so it fails the
       // exchange instead (#193 review).

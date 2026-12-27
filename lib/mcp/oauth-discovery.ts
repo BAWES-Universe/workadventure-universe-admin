@@ -16,6 +16,8 @@ export interface OAuthMetadata {
   /** Where the app takes a sign-in back (RFC 7009), when it says. */
   revocation_endpoint?: string | null;
   token_endpoint_auth_methods_supported: string[] | null;
+  /** What the app lists as the ways to get a token, when it says. */
+  grant_types_supported?: string[] | null;
 }
 
 interface RegistrationBody {
@@ -33,6 +35,8 @@ export interface FoundSignIn {
   registrationEndpoint: string | null;
   scopesSupported: string[] | null;
   authMethodsSupported: string[] | null;
+  /** The ways to get a token the app lists, when it says. */
+  grantTypesSupported: string[] | null;
   /** Only over https: the sign-in and the client secret are sent there. */
   revocationUrl: string | null;
   /** The app's page for developers, when its metadata names one (RFC 8414 `service_documentation`). Only https. */
@@ -179,6 +183,7 @@ function extractOAuthMetadata(body: Record<string, unknown>): PublishedMetadata 
     scopes_supported: (errorData.scopes_supported as string[]) ?? null,
     revocation_endpoint: (errorData.revocation_endpoint as string) ?? null,
     token_endpoint_auth_methods_supported: (errorData.token_endpoint_auth_methods_supported as string[]) ?? null,
+    grant_types_supported: (errorData.grant_types_supported as string[]) ?? null,
     issuer: errorData.issuer,
   };
 }
@@ -392,6 +397,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
   const registrationEndpoint = metadata.registration_endpoint || null;
   const scopesSupported = metadata.scopes_supported || null;
   const authMethodsSupported = metadata.token_endpoint_auth_methods_supported || null;
+  const grantTypesSupported = Array.isArray(metadata.grant_types_supported) ? metadata.grant_types_supported : null;
 
   // Validate discovered OAuth URLs are external before returning them.
   // An attacker-controlled OAuth server could return internal URLs, which
@@ -421,7 +427,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
 
   const documentationUrl = webPage((metadata as unknown as { service_documentation?: unknown }).service_documentation);
 
-  return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, revocationUrl, documentationUrl, issuer, source: metadataSource! };
+  return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, grantTypesSupported, revocationUrl, documentationUrl, issuer, source: metadataSource! };
 }
 
 /**
@@ -429,7 +435,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
  * does not: a person then brings their own client.
  */
 export async function registerClient(serverUrl: string, found: FoundSignIn, callbackUrl: string, fetcher: DiscoveryFetch): Promise<{ clientId: string; clientSecret: string | null; authMethod: string } | null> {
-  const { registrationEndpoint, authMethodsSupported, source: metadataSource } = found;
+  const { registrationEndpoint, authMethodsSupported, grantTypesSupported, source: metadataSource } = found;
   if (!registrationEndpoint) return null;
   const parsedServerUrl = new URL(serverUrl);
   // SSRF protection for registration endpoint:
@@ -456,10 +462,13 @@ export async function registerClient(serverUrl: string, found: FoundSignIn, call
 
   try {
     const preferredAuthMethod = getPreferredAuthMethod(authMethodsSupported);
+    // Renewal is asked for when the app lists it: an app that holds a client to what it registered gives no refresh token
+    // otherwise, and the person has to sign in again when the first token ends
+    const renews = !!grantTypesSupported?.includes('refresh_token');
     const registrationBody: RegistrationBody = {
       client_name: 'Universe',
       redirect_uris: [callbackUrl],
-      grant_types: ['authorization_code'],
+      grant_types: renews ? ['authorization_code', 'refresh_token'] : ['authorization_code'],
       response_types: ['code'],
     };
     // Always said, "none" too: left out, it means client_secret_basic (RFC 7591)

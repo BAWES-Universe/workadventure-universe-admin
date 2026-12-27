@@ -114,6 +114,7 @@ describe('registering at an App', () => {
     registrationEndpoint: 'https://acme.com/register',
     scopesSupported: null,
     authMethodsSupported: ['none'],
+    grantTypesSupported: null,
     revocationUrl: null,
     documentationUrl: null,
     issuer: null,
