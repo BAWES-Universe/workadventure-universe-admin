@@ -653,8 +653,31 @@ describe('artifacts', () => {
       expect((await call(mine, { person: guest }, asGame)).body.artifacts).toEqual([]);
     });
 
+    it('lands a change asked for as only theirs where nobody else sees it, judged as it is written', async () => {
+      const mine = { botId: 'bot1', person: person('owner'), chat: DM, onlyTheirOwn: true };
+      const id = (await makeApp(person('owner'), DM)).artifact.id;
+      expect((await call(change, { ...mine, content: '<p>2</p>' }, { id })).status).toBe(200);
+      // A link that follows every change shows it to others: the write is refused
+      Object.assign(db.artifacts.find((a) => a.id === id)!, { openScope: 'link', followsLatest: true, publishedVersion: null });
+      const refused = await call(change, { ...mine, content: '<p>3</p>' }, { id });
+      expect(refused.status).toBe(409);
+      expect(db.versions.filter((v) => v.artifactId === id)).toHaveLength(2);
+      // A link showing a published version does not show the next one
+      Object.assign(db.artifacts.find((a) => a.id === id)!, { followsLatest: false, publishedVersion: 1 });
+      expect((await call(change, { ...mine, content: '<p>3</p>' }, { id })).status).toBe(200);
+    });
+
     describe('between bots', () => {
       beforeEach(() => addBot('bot2', 'Pixel'));
+
+      it('makes no copy in a chat others read when the change is asked for as only theirs', async () => {
+        const made = await makeApp();
+        const other = { botId: 'bot2', person: person('owner'), chat: NEARBY, content: '<p>x</p>', onlyTheirOwn: true };
+        const refused = await call(change, other, { id: made.artifact.id });
+        expect(refused.status).toBe(409);
+        expect(refused.body.error).toBe('shared_with_others');
+        expect(db.artifacts).toHaveLength(1);
+      });
 
       it("lets any bot in the chat read the owner's artifact when the owner asks it, whichever bot made it, but a change from another bot is made on its own copy (Orbit #800)", async () => {
         const made = await makeApp();
