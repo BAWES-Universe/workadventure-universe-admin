@@ -10,6 +10,7 @@ import { voiceKeyCompanyInfo } from '@/lib/voice-key-companies';
 import { useAiKeys } from '../hooks/use-ai-keys';
 import { useVoiceKeys } from '../hooks/use-voice-keys';
 import { ProviderLogo } from './ds/provider-logo';
+import { modelsNotWorking } from '../you/ai-keys/key-text';
 
 /** The providers the card shows someone with no key yet: what they can bring. */
 const SHOWN_KINDS = ['openrouter', 'claude', 'openai', 'gemini', 'deepseek', 'lmstudio'];
@@ -45,6 +46,8 @@ interface Row {
   name: string;
   logo: Parameters<typeof ProviderLogo>[0]['info'];
   down: boolean;
+  /** Models not working on a key that is up. */
+  notWorking: number;
   downSince: string | null;
   downReason: keyof typeof DOWN_PHRASE | null;
   lentTo: { universeName: string; bots: string[] }[];
@@ -60,6 +63,7 @@ const textRow = (key: AiKeySummary): Row => ({
   name: key.name,
   logo: key.kind ? kindInfo(key.kind) : undefined,
   down: key.status === 'down',
+  notWorking: key.status === 'down' ? 0 : (key.notWorking?.length ?? 0),
   downSince: key.downSince,
   downReason: key.downReason,
   lentTo: key.lentTo.map((lent) => ({ universeName: lent.universeName, bots: lent.bots.map((bot) => bot.name) })),
@@ -74,6 +78,7 @@ const voiceRow = (key: VoiceKeySummary): Row => ({
   name: key.name,
   logo: { logo: voiceKeyCompanyInfo(key.adapter)?.logo },
   down: key.health.status === 'down',
+  notWorking: 0,
   downSince: key.health.downSince,
   downReason: key.health.downReason,
   lentTo: key.lentTo.map((lent) => ({ universeName: lent.universeName, bots: lent.bots.map((bot) => bot.name) })),
@@ -158,6 +163,8 @@ export function AiKeysCard() {
   }
 
   const down = keys.filter((key) => key.down).length;
+  const notWorking = keys.reduce((total, key) => total + key.notWorking, 0);
+  const amber = down > 0 || notWorking > 0;
   const replies = keys.reduce((total, key) => total + key.replies, 0);
   const more = keys.length - MAX_SHOWN;
   // A down key is always among the ones listed, so the card never says "1 down" without showing which.
@@ -173,8 +180,8 @@ export function AiKeysCard() {
       }
       status={
         <span className="flex items-center gap-1.5 text-[13px] font-semibold" data-testid="ai-keys-card-status">
-          <Dot down={down > 0} />
-          <span className={down > 0 ? 'text-[#92400E] dark:text-[#F5C451]' : undefined}>{down > 0 ? `${down} down` : keys.length === 1 ? 'Working' : 'All working'}</span>
+          <Dot down={amber} />
+          <span className={amber ? 'text-[#92400E] dark:text-[#F5C451]' : undefined}>{down > 0 ? `${down} down` : notWorking > 0 ? modelsNotWorking(notWorking) : keys.length === 1 ? 'Working' : 'All working'}</span>
         </span>
       }
     >

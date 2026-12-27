@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
-import { cleanFacts, isRefusedModel, lendModels, modelFactsOf, noModelWorks, refusedModels, servedModel } from '@/lib/ai-key-model-list';
+import { cleanFacts, isRefusedModel, lendModels, modelFactsOf, noModelWorks, refusedModels, servedModel, wantedModel } from '@/lib/ai-key-model-list';
 import { readReplyLimits, type ReplyLimits } from '@/lib/bot-limit-values';
 
 export type { AiKeyKind };
@@ -55,6 +55,8 @@ export interface AiKeySummary {
   bricks: { id: string; name: string; model: string | null }[];
   /** Models its provider refuses on this key: offered to nobody and served to no Brick until each answers again. */
   notWorking: string[];
+  /** The one model every Brick set to a Not working model replies with meanwhile; null when they differ, one of them has none, or no Brick is set to one. */
+  repliesWith: string | null;
   /** What its bots do while it is down. */
   ifDown: 'universe-ai' | 'stop';
   /** The reply limits of bots on this key (#666), the recommended value for any its owner never changed. */
@@ -83,6 +85,17 @@ export function startOfMonth(now = new Date()): Date {
 }
 
 /** The caller's own keys, oldest first, each with what it spent this month. */
+/** `bricks`: each Brick on the key with what it may use where it replies (`lend`, null for all of the key's models). */
+function oneStandIn(key: { model: string | null; settings: unknown }, bricks: { aiModel: string | null; lend: string[] | null }[]): string | null {
+  const served = bricks
+    .filter(({ aiModel, lend }) => {
+      const wanted = wantedModel({ aiModel }, key, lend);
+      return wanted !== null && isRefusedModel(key.settings, wanted);
+    })
+    .map(({ aiModel, lend }) => (noModelWorks({ aiModel }, key, lend) ? null : servedModel({ aiModel }, key, lend)));
+  return new Set(served).size === 1 ? served[0] : null;
+}
+
 export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
   // The keys (with each Brick's run of refused replies) and the owner's Bricks (with the model each is on) are read in ONE repeatable-read snapshot: a
   // model saved between two separate reads would show the new model with the count the save just cleared (a statement of its own is not enough)
@@ -143,6 +156,15 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     const refusedBricks = refused.map((brick) => ({ id: brick.id, name: brick.name, model: brick.model }));
     const info = kindInfo(settings.kind);
     const sum = spent.get(row.providerId);
+    // Where Bricks reply on this key: the owner's own (on all its models, and for other people on what each lend allows) and each lent universe's
+    const lentHere = lends.filter((lend) => lend.providerId === row.providerId);
+    const own = bricks.filter((brick) => brick.aiProviderRef === row.providerId);
+    const replying = [
+      ...own.flatMap((brick) => [null, ...lentHere.map((lend) => lendModels(lend.models))].map((lend) => ({ aiModel: brick.aiModel, lend }))),
+      ...lentHere.flatMap((lend) =>
+        bots.filter((bot) => bot.aiProviderRef === row.providerId && bot.room?.world.universeId === lend.universe.id).map((bot) => ({ aiModel: bot.aiModel, lend: lendModels(lend.models) })),
+      ),
+    ];
     return {
       id: row.providerId,
       name: row.name,
@@ -154,8 +176,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       address: info?.group === 'own-computer' ? hostOf(row.endpoint) : null,
       last4: row.apiKeyLast4,
       month: { replies: Number(sum?.apiCalls ?? 0), tokens: Number(sum?.tokensUsed ?? 0) },
-      lentTo: lends
-        .filter((lend) => lend.providerId === row.providerId)
+      lentTo: lentHere
         .map((lend) => {
           const models = lendModels(lend.models);
           return {
@@ -179,6 +200,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       refusedReplies: refused.length > 0 ? Math.max(...refused.map((brick) => brick.count)) : 0,
       bricks: refusedBricks,
       notWorking: Object.keys(refusedModels(row.settings)).sort(),
+      repliesWith: oneStandIn(row, replying),
       ifDown: isIfDown(row.ifDown) ? row.ifDown : 'universe-ai',
       limits: readReplyLimits(row.replyLimits),
       createdAt: row.createdAt.toISOString(),

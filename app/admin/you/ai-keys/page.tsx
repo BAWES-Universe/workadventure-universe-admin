@@ -348,7 +348,7 @@ export default function AiKeysPage() {
                   <ProviderLogo info={key.kind ? kindInfo(key.kind) : undefined} />
                   <h2 className="orbit-display text-lg font-bold [overflow-wrap:anywhere]">{key.name}</h2>
                   <RenameButton name={key.name} onClick={() => setRenaming(key.id)} />
-                  <StatusPill down={key.status === 'down'} refusing={isRefusing(key)} />
+                  <StatusPill down={key.status === 'down'} refusing={isRefusing(key)} notWorking={key.notWorking?.length ?? 0} />
                 </>
               )}
             </div>
@@ -366,7 +366,10 @@ export default function AiKeysPage() {
           )}
           {key.status !== 'down' && (key.notWorking?.length ?? 0) > 0 && (
             <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
-              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key. Until {key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use {key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or {key.ifDown === 'stop' ? 'stop replying' : 'with Universe AI'} if none can.
+              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key.{' '}
+              {key.repliesWith
+                ? `Bricks that use ${key.notWorking.length === 1 ? 'it' : 'them'} reply with ${key.repliesWith} until ${key.notWorking.length === 1 ? 'it answers' : 'they answer'}.`
+                : `Until ${key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use ${key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or ${key.ifDown === 'stop' ? 'stop replying' : 'with Universe AI'} if none can.`}
             </p>
           )}
           {isRefusing(key) && (

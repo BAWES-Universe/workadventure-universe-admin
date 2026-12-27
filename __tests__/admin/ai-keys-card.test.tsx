@@ -63,6 +63,12 @@ describe('AI keys card', () => {
     expect(screen.getByRole('heading').textContent).toBe('AI keys 2');
   });
 
+  it('does not say all is well while a model is not working', async () => {
+    answer({ ok: true, keys: [{ ...claude, notWorking: ['a'] }, router] });
+    render(<AiKeysCard />);
+    expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('1 model not working');
+  });
+
   it('says Working for one key, and counts the keys past three', async () => {
     answer({ ok: true, keys: [claude] });
     const { unmount } = render(<AiKeysCard />);

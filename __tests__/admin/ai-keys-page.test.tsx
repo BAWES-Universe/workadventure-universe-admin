@@ -144,6 +144,24 @@ function serve(keys: unknown[], universes: unknown[] = [], models: unknown = { o
 }
 const calls = (method: string) => fetchMock.mock.calls.filter(([, init]) => init?.method === method);
 
+describe('A model that is not working', () => {
+  const key = { ...deepseek, notWorking: ['deepseek-v4-pro'] };
+
+  it('is counted on the badge, and the card names the model its Bricks reply with meanwhile', async () => {
+    answer([{ ...key, repliesWith: 'deepseek-v4-flash' }]);
+    render(<AiKeysPage />);
+    expect((await screen.findByTestId('ai-key-not-working')).textContent).toBe('Not working: deepseek-v4-pro. DeepSeek doesn’t answer with it on this key. Bricks that use it reply with deepseek-v4-flash until it answers.');
+    expect(screen.getByTestId('ai-key-status').textContent).toBe('1 model not working');
+  });
+
+  it('says it in general words when there is no one model to name', async () => {
+    answer([{ ...key, repliesWith: null, notWorking: ['a', 'b'] }]);
+    render(<AiKeysPage />);
+    expect((await screen.findByTestId('ai-key-not-working')).textContent).toContain('Until they answer, Bricks that use them reply with another model on this key, or with Universe AI if none can.');
+    expect(screen.getByTestId('ai-key-status').textContent).toBe('2 models not working');
+  });
+});
+
 describe('Limits (#666)', () => {
   it('says the key’s longest reply and steps on its card, recommended until changed', async () => {
     answer([lmStudio, { ...deepseek, limits: { ...deepseek.limits, reply: 64000 } }]);
