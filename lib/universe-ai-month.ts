@@ -13,8 +13,8 @@ import { superAdminEmails } from '@/lib/super-admin';
  *
  * Counted: every model call and every heard voice note Universe paid for in the chat pool this calendar month (UTC), greetings
  * and image looks among them. A call whose price is not known has no number to add, so those are counted apart. Speech in live
- * voice calls is not in the books yet (nothing reports it to POST /api/meter/events), so it is not counted here. Apps and
- * computers have limits of their own.
+ * voice calls has no price yet: where its time is reported (POST /api/meter/events) it is counted apart with them, and it adds
+ * nothing to the total. Apps and computers have limits of their own.
  */
 
 type Db = Pick<typeof prisma, '$queryRaw' | 'appSetting'>;
