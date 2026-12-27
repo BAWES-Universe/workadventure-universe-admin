@@ -133,6 +133,8 @@ export const fakePrisma: any = {
   bot: {
     findUnique: async ({ where }: { where: { id: string } }) => db.bots.find((bot) => bot.id === where.id) ?? null,
   },
+  // No grant here is a shared App (lib/map-share.ts)
+  botMcpServer: { findFirst: async () => null },
   botActionRequest: {
     ...requests,
     findUnique: async ({ where, include }: { where: { botId_proposalKey: { botId: string; proposalKey: string } }; include?: Row }) => {

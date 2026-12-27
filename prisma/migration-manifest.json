@@ -175,7 +175,7 @@
   ],
   "shipping": {
     "lastMigration": "20261226200000_player_block_order",
-    "count": 264,
+    "count": 266,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -429,10 +429,12 @@
       "20261217111000_discover_facts_actions",
       "20261217112000_discover_facts_actions_validate",
       "20261217113000_check_records_remind_index",
+      "20261218130000_map_app_connections",
       "20261222120000_bot_rows_without_email",
       "20261222120500_bot_memory_forgets_done",
       "20261222170000_friend_request_reason",
       "20261224090000_bot_file_upload_proven",
+      "20261224090000_map_app_audience",
       "20261224120000_brick_item_held_no_usage",
       "20261224160000_artifact_work_identity",
       "20261224160050_daily_publication_work_index",
