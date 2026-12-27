@@ -11,7 +11,7 @@ export async function OPTIONS(request: NextRequest) {
   return preflight(request, METHODS);
 }
 
-/** POST /api/me/apps/pages/:jobId/refunds - ask the payment service whether this page's newest paid orders were refunded. { refunded: [orderId] }. Only theirs. */
+/** POST /api/me/apps/pages/:jobId/refunds - ask the payment service whether this page's newest paid orders were refunded. { refunded: [orderId], unread?: [orderId] }. Only theirs. */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ jobId: string }> }) {
   return appsRoute(request, METHODS, 'looking for refunds', async (user, respond) => {
     const { jobId } = await params;

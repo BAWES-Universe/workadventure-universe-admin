@@ -12,7 +12,11 @@ export const runtime = 'nodejs';
  * was asked about a moment ago, or the hour's budget is spent) the answer is 429 with when to come back, so the service's own retry makes the
  * look that nobody else may: a buyer who has closed the page cannot be what finishes the order. The same goes for an order whose start is not
  * finished, a service answer that names no state, and a failure of our own (503): none of them says "handled".
+ * The same holds for a refund: 429 when the look for it had to wait, 503 when the service gave nothing that could be read.
  */
+const later = (status: 429 | 503, seconds: number) =>
+  NextResponse.json({ ok: false, retry: true }, { status, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(Math.max(1, seconds)) } });
+
 async function notice(params: Promise<{ orderId: string }>) {
   const { orderId } = await params;
   try {
@@ -20,10 +24,15 @@ async function notice(params: Promise<{ orderId: string }>) {
       const view = await verifyOrder(orderId);
       if (view && isWaiting(view)) {
         const { paymentCheckSeconds } = await getBrickLimits();
-        return NextResponse.json({ ok: false, retry: true }, { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(Math.max(1, paymentCheckSeconds)) } });
+        return later(429, paymentCheckSeconds);
       }
       // A notice about a payment already counted may be about money given back: looked at the same way, from the service's own record
-      if (view?.status === 'paid') await lookForRefund(orderId, (await getBrickLimits()).paymentCheckSeconds);
+      if (view?.status === 'paid') {
+        const { paymentCheckSeconds } = await getBrickLimits();
+        const look = await lookForRefund(orderId, paymentCheckSeconds);
+        if (look === 'wait') return later(429, paymentCheckSeconds);
+        if (look === 'unanswered') return later(503, paymentCheckSeconds);
+      }
     }
   } catch (error) {
     console.error('[PagePayments] A notice could not be checked:', error instanceof Error ? error.message : 'unknown');
