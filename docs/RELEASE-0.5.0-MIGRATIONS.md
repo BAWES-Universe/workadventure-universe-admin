@@ -164,6 +164,12 @@ UPDATE "brick_check_records" r
 
 Two things to know once it is live: disconnecting one App marks every check that used it as cleared, so an in-flight run of such a check, even one that only read another App, is stopped (its report is "changed") and the next run reads everything again, while the kept records of the other Apps still stop repeats, and a goal run that began before the clear cannot close its goal; and disconnecting does not clear records whose source is a legacy short name (an App from before grants), only Forget does.
 
+**Deleted files and a rollback (`20261226110000_bot_file_removal_queue`, `20261226140000_bot_file_removal_held_for`, `20261226170000_bot_file_removal_same_copy`, `20261226180000_bot_file_removal_queue_index_name`).** The queue's unique rule covers `(bucket, file_id, held_for)` under the name `bot_file_removal_queue_bucket_file_id_key`, so another change's migration that creates an index of that name only if it is free leaves the rule alone, whichever runs first. New file removals are written to `bot_file_removal_queue`, which an older Orbit does not read. After a rollback, what is queued there stays in the uploader until the roll-forward: nothing is lost, but the erasure is late. Roll forward promptly. Before rolling back, see how much is waiting: `SELECT count(*) FROM bot_file_removal_queue;`.
+
+**What holds a queued removal back.** A file from the same sender that another row still has. For one deleted file, also anyone's row opening the same bucket and id, as before this release. For a deleted room bot's files, anyone's row, and a list of nearby chat for 30 days at most. For a file kept only as a link, anyone's row or list. Rows in the older table `bot_file_removals` are handed out at once, as before this release.
+
+**Set `UPLOADER_URL` on Orbit (same release).** The uploader's public address, as the uploader has it (and `S3_CDN_USER_REFS_PUBLIC_URL` / `S3_CDN_BOT_GENS_PUBLIC_URL` where the uploader's buckets have public addresses). Without it, deleting does not ask for files kept only as a link, as before this release.
+
 ## One owner for each obligation (old and new versions side by side)
 
 While 0.5.0 rolls out, the old version and the new one run together on one database. An obligation (money that must be given back, a receipt that must
@@ -188,7 +194,7 @@ when a path that must share one writer stops sharing it. Adding a writer is allo
 | A refund of credit a failed job drew, owed until the books acknowledge it | `computer_refund_obligations` | `lib/computer-refunds.ts` | unique hold key; the amount and the refund key are fixed when it is written, so every retry is the same refund; it outlives the job and the Brick |
 | An effect a job planned outside | `computer_effects` | `lib/computer.ts` | unique (job, effect), planned before it is sent and never repeated |
 | A stored copy and the deletion of its object | `computer_archives` | `lib/computer-archives.ts` (and `lib/computer-cold.ts`, which marks a proof that failed inside its own claim) | state guards on every update; the copy is taken for deletion (and its wait written down) before its object is touched; the pack-away claim on the Brick's computer |
-| What is left to delete outside for a deleted Brick | `brick_purges`, `bot_file_removals` | `lib/brick-purge.ts`; `lib/brick-files.ts` | one row per Brick / per file (primary key, unique file); retried with a next-try time |
+| What is left to delete outside for a deleted Brick | `brick_purges`, `bot_file_removal_queue`, `bot_file_removals` | `lib/brick-purge.ts`; `lib/brick-files.ts`; `lib/bot-privacy.ts` (files of a deleted bot) | one row per Brick / per file (primary key, unique file); retried with a next-try time. New removals go to the queue; `bot_file_removals` holds what the release before listed, read and finished but never added to |
 | A voice note's files at the provider | `voice_note_cleanups` | `lib/voice-note-cleanups.ts` | unique (provider, kind, object), a lease per row |
 | A usage report | `bots_ai_usage` | `app/api/bots/ai-usage/route.ts` | one `report_key` per report, written once |
 | Extra usage granted; an App use counted | `meter_grants`, `app_uses` | `lib/meter-grants.ts`; `lib/app-uses.ts` | unique grant key; advisory lock per connection and universe |
@@ -461,14 +467,19 @@ the statements it sends keep working against the new columns, which are all null
 253. `20261222120000_bot_rows_without_email`
 254. `20261222120500_bot_memory_forgets_done`
 255. `20261222170000_friend_request_reason`
-256. `20261224120000_brick_item_held_no_usage`
-257. `20261224160000_artifact_work_identity`
-258. `20261224160050_daily_publication_work_index`
-259. `20261224160100_artifact_version_work_index`
-260. `20261224170000_player_blocks`
-261. `20261226160000_held_friend_request_reason`
-262. `20261226160100_held_friend_request_ignored`
-263. `20261226200000_player_block_order`
+256. `20261224120000_bot_files_file_id_index`
+257. `20261224120000_brick_item_held_no_usage`
+258. `20261224160000_artifact_work_identity`
+259. `20261224160050_daily_publication_work_index`
+260. `20261224160100_artifact_version_work_index`
+261. `20261224170000_player_blocks`
+262. `20261226110000_bot_file_removal_queue`
+263. `20261226140000_bot_file_removal_held_for`
+264. `20261226160000_held_friend_request_reason`
+265. `20261226160100_held_friend_request_ignored`
+266. `20261226170000_bot_file_removal_same_copy`
+267. `20261226180000_bot_file_removal_queue_index_name`
+268. `20261226200000_player_block_order`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. A restored database backup needs the numbers moved above any a bot server has heard, before Orbit is up again. (1) Stop every bot server before the restore and start none until step 3 is done: what a running one has heard goes with it, except what it leaves beside its copies in Redis. (2) Read the highest number left there, with the bot server's Redis address, password and database (`REDIS_DB_NUMBER`, 1 unless set); no output means none: `redis-cli -n 1 HVALS bots:memory:held | grep -o '"heard":[0-9]*' | cut -d: -f2 | sort -n | tail -1`. (3) On the restored database, with that number in place of the `0`: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), 0, floor(extract(epoch FROM now()))::bigint - 1700000000));`. The clock alone is not enough: after a second restore of one backup, numbers given since the first can be above it. A restart of the bot servers does not clear what is in Redis.

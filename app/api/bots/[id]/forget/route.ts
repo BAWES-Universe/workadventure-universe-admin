@@ -5,6 +5,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
+import { botStands } from '@/lib/brick-purge-lock';
 import { accountOfSaved, addressesLast, addressesStillKept, adoptEmailRows, idsOfAccount, lockPeople, lockForgetNumbers, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere } from '@/lib/bot-files';
@@ -57,14 +58,18 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     if ('everyone' in parsed.data) {
-      const [, , , deleted] = await prisma.$transaction([
-        lockRowMoves(prisma, id),
-        lockForgetNumbers(prisma, id),
-        prisma.botMemoryForget.create({ data: { botId: id, userUuid: null } }),
-        prisma.botsMemory.deleteMany({ where: { botId: id } }),
-        prisma.botFile.deleteMany({ where: forgetFilesWhere(id, 'everyone') }),
-      ]);
-      return json(request, { forgotten: deleted.count, everyone: true });
+      const deleted = await prisma.$transaction(async (tx) => {
+        // First, as a delete of the Brick takes it first: the two take turns, and no Forget is left for a Brick that is gone
+        if (!(await botStands(tx, id))) return null;
+        await lockRowMoves(tx, id);
+        await lockForgetNumbers(tx, id);
+        await tx.botMemoryForget.create({ data: { botId: id, userUuid: null } });
+        const { count } = await tx.botsMemory.deleteMany({ where: { botId: id } });
+        await tx.botFile.deleteMany({ where: forgetFilesWhere(id, 'everyone') });
+        return count;
+      }, { timeout: 70_000, maxWait: 10_000 });
+      if (deleted === null) return json(request, { error: 'Brick not found' }, 404);
+      return json(request, { forgotten: deleted, everyone: true });
     }
 
     const person = await prisma.botsMemory.findFirst({ where: { id: parsed.data.memoryId, botId: id }, select: { id: true, userUuid: true, userId: true } });
@@ -96,6 +101,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return { gone, nowAs, ownerId, addresses, theirIds, names: [pickedAs, person.userUuid, who, nowAs, ...addresses, ...theirIds] };
     };
     const forget = () => prisma.$transaction(async (tx) => {
+      // First, as above. A Brick deleted a moment ago remembers nobody
+      if (!(await botStands(tx, id))) return 'gone' as const;
       await lockRowMoves(tx, id);
       await lockForgetNumbers(tx, id);
       const before = await identify(tx);

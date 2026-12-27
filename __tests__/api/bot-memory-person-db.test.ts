@@ -2051,7 +2051,8 @@ run('what a bot remembers about a person (real database)', () => {
   });
 
   it('says a thing is forgotten once it is kept, even when the move after it fails', async () => {
-    const query = jest.spyOn(prisma, '$queryRaw').mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('down'));
+    // In turn: the look for rows to move, the look that the bot is still there, then the second look for rows to move
+    const query = jest.spyOn(prisma, '$queryRaw').mockResolvedValueOnce([]).mockResolvedValueOnce([{}]).mockRejectedValueOnce(new Error('down'));
     const answer = await forgetByKey(asBotServer(`/api/bots/memory/${melodyId}/items`, { userUuid: people.sara.uuid, itemKey: 'e'.repeat(32), kind: 'fact' }), params(melodyId));
     query.mockRestore();
     expect(answer.status).toBe(200);
