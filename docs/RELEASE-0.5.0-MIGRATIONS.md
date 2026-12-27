@@ -249,6 +249,10 @@ the statements it sends keep working against the new columns, which are all null
 - `POST /api/meter/events` accepts any event id from the bot server, including one that begins `instant:` (the family Orbit writes for Instant runs). The game does
   not send one as far as the code that was read shows (the game repository was not searched beyond its default branch); reserving the prefix at that route would make
   the single writer a rule rather than a habit.
+- **Instant Apps: the day-old rule is this version's only.** This version never charges a run whose person's side is still open a day after it started. An older Orbit has no
+  such rule: while one still serves (during a rolling deploy, or after a rollback) its sweep can charge such a run, including one this version has marked old and the
+  credit books have not yet confirmed. Let the rollout finish before relying on the rule. **Before rolling back**, read
+  `SELECT id FROM instant_runs WHERE customer_state = 'held' AND detail->>'old' = 'true';` and, if it returns rows, call this version's `/api/instant/sweep` until it returns none.
 
 ## The list
 
