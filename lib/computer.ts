@@ -3190,6 +3190,9 @@ async function keepFilesList(botId: string, providerRef: string, taken: FilesLis
   await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${JSON.stringify(taken)}::jsonb ELSE jsonb_set(${JSON.stringify(taken)}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef}`;
 }
 
+/** How far the computer's clock may be ahead of ours when a file's time is held against the moment a job ended. */
+const CLOCK_SLACK_MS = 2_000;
+
 /** How many more times a list that had to wait for the person to leave the computer asks for it back, each as long as their input can run. */
 const LATE_LIST_TRIES = 4;
 
@@ -3217,7 +3220,11 @@ async function listOnceBricks(botId: string, jobId: string, providerRef: string,
     });
     if (!taken) return;
     await keepFilesList(botId, providerRef, taken);
-    await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endFiles: taken as unknown as Prisma.InputJsonValue } });
+    // They had the computer after the job ended: what changed on it since is not the job's, so it stays off the job's record (the computer's own list has it)
+    const ended = (await prisma.computerJob.findUnique({ where: { id: jobId }, select: { endedAt: true } }))?.endedAt;
+    if (!ended) return;
+    const endFiles = { ...taken, items: taken.items.filter((entry) => Date.parse(entry.modifiedAt) <= ended.getTime() + CLOCK_SLACK_MS) };
+    await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endFiles: endFiles as unknown as Prisma.InputJsonValue } });
   } catch (error) {
     console.error('[Computer] Could not list the files after a job, later:', error instanceof Error ? error.message : 'unknown');
   }
