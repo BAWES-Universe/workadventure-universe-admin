@@ -85,6 +85,9 @@ COPY --from=builder /app/config ./config
 # Copy built application
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/public ./public
+# The one-off scripts/add-page-links.ts, run by hand in the container (tsconfig.json resolves its @/ imports)
+COPY --from=builder /app/tsconfig.json ./tsconfig.json
+COPY scripts/add-page-links.ts ./scripts/add-page-links.ts
 # The start script: applies the database migrations, then starts the app (see CMD below)
 COPY scripts/start.sh ./scripts/start.sh
 RUN chmod +x ./scripts/start.sh
