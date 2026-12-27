@@ -71,9 +71,13 @@ export interface SentFile {
   size: number;
 }
 
-/** What they sent in chats, a page at a time, joined back into one list of chats. */
-export async function chatMessages(person: ChatPerson): Promise<SentChat[]> {
+/**
+ * What they sent in chats, a page at a time, joined back into one list of chats. `partial`: the game left out an account that
+ * may be theirs.
+ */
+export async function chatMessages(person: ChatPerson): Promise<{ chats: SentChat[]; partial: boolean }> {
   const chats = new Map<string, SentChat>();
+  let partial = false;
   let cursor: unknown;
   do {
     const page = await answer({ ...person, action: 'messages', ...(cursor ? { cursor } : {}) });
@@ -82,13 +86,15 @@ export async function chatMessages(person: ChatPerson): Promise<SentChat[]> {
       if (found) found.messages.push(...chat.messages);
       else chats.set(chat.id, chat);
     }
+    partial ||= page.partial === true;
     cursor = page.next;
   } while (cursor);
-  return [...chats.values()];
+  return { chats: [...chats.values()], partial };
 }
 
-export async function chatFiles(person: ChatPerson): Promise<SentFile[]> {
-  return (await answer({ ...person, action: 'files' })).files as SentFile[];
+export async function chatFiles(person: ChatPerson): Promise<{ files: SentFile[]; partial: boolean }> {
+  const data = await answer({ ...person, action: 'files' });
+  return { files: data.files as SentFile[], partial: data.partial === true };
 }
 
 export async function chatFile(person: ChatPerson, id: string): Promise<Uint8Array> {

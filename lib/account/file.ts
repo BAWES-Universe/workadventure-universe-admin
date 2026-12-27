@@ -90,9 +90,10 @@ const SENT_FILES = 50_000;
  * What they sent in chats. When the chat server cannot be reached this throws, so the file is made again later rather than
  * handed over without it. An account the chat server does not tie to them is said so in the file instead: it will not change.
  */
-async function chatsOf(who: ChatPerson): Promise<{ chats: SentChat[]; files: SentFile[] } | null> {
+async function chatsOf(who: ChatPerson): Promise<{ chats: SentChat[]; files: SentFile[]; partial: boolean } | null> {
   try {
-    return { chats: await chatMessages(who), files: await chatFiles(who) };
+    const [said, uploaded] = [await chatMessages(who), await chatFiles(who)];
+    return { chats: said.chats, files: uploaded.files, partial: said.partial || uploaded.partial };
   } catch (error) {
     if (error instanceof ChatNotTheirs) return null;
     throw error;
@@ -130,6 +131,7 @@ async function* contents(person: Person, now: Date): AsyncGenerator<ZipEntry> {
   const room = (size: number) => (total += size) <= SENT_FILES_BYTES && ++taken <= SENT_FILES;
   if (!sent) notes.push('Your chats could not be checked as yours, so they are not in this file. Ask us about them.');
   else {
+    if (sent.partial) notes.push('Some of your chats could not be checked as yours, so they are not in this file. Ask us about them.');
     yield { name: 'chats.json', bytes: Buffer.from(json(sent.chats.map(({ name, messages }) => ({ chat: name || 'Chat without a name', messages })))) };
     for (const [index, sentFile] of sent.files.entries()) {
       const name = `files/chats/${index + 1}-${safe(sentFile.name)}`;

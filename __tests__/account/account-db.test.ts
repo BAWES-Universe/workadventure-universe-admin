@@ -328,6 +328,27 @@ run('a person’s data file and account deletion', () => {
     expect(stored).toEqual(expect.arrayContaining([{ bucket: 'chat', fileId: `tree-${s.tag}` }, { bucket: 'chat', fileId: `plan-${s.tag}` }]));
   });
 
+  it('says so in the file when the game left out a chat account that may be theirs', async () => {
+    const s = await seed();
+    const answering = global.fetch;
+    global.fetch = jest.fn(async (url: URL | string, init?: RequestInit) => {
+      if (!String(url).endsWith('/chat-account')) return new Response('a cat');
+      const { action } = JSON.parse(String(init?.body)) as { action: string };
+      return Response.json(action === 'messages' ? { state: 'done', chats: [], partial: true } : { state: 'done', files: [] });
+    }) as unknown as typeof fetch;
+    try {
+      await requestFile(s.leaver.id);
+      expect(await makeFile(s.leaver.id)).toBe('ready');
+      const chunks: Buffer[] = [];
+      for await (const chunk of (await openFile(s.leaver.id))!.body) chunks.push(Buffer.from(chunk));
+      const entries = unzip(Buffer.concat(chunks));
+      expect(entries.has('chats.json')).toBe(true);
+      expect(entries.get('about.txt')!.toString()).toContain('Some of your chats could not be checked as yours');
+    } finally {
+      global.fetch = answering;
+    }
+  });
+
   it('waits rather than hand over a file without the chats, and says so when the chat account is not theirs', async () => {
     const s = await seed();
     const answering = global.fetch;
