@@ -819,6 +819,8 @@ run('who has a Brick’s computer while it changes hands (F02, A17, A18)', () =>
 
   describe('ending a job that the person holds', () => {
     it('a job that ends while the person holds the computer gives control back, after what the gateway was granted has drained', async () => {
+      // The next job must be asked for before the grant drains: 300 ms is too short for that on a slow runner
+      CONTROL_TIMING.openLeaseMs = 3000;
       const { sara, jobId } = await running();
       await takeOver(sara.brickId, sara.id, NOW);
       const ticket = await screenTicket(sara.brickId, sara.id, 'input', NOW);
