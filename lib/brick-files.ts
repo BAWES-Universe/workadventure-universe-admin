@@ -584,15 +584,18 @@ export async function copiesSentTo(tx: Prisma.TransactionClient, botIds: string[
   return async () => {
     if (files.length === 0) return;
     const listsHoldUntil = new Date(Date.now() + LISTS_HOLD_DAYS * 86_400_000);
-    await tx.botFileRemoval.createMany({ data: files.map((file) => ({ ...file, waitsForLists: true, listsHoldUntil })), skipDuplicates: true });
-    // One already listed by itself keeps its place, and gets the same end unless it has an earlier one
-    for (let from = 0; from < files.length; from += STORED_PART) {
-      const named = files.slice(from, from + STORED_PART).map(({ bucket, fileId }) => ({ bucket, fileId }));
-      await tx.botFileRemoval.updateMany({
-        where: { waitsForLists: true, AND: [{ OR: named }, { OR: [{ listsHoldUntil: null }, { listsHoldUntil: { gt: listsHoldUntil } }] }] },
-        data: { listsHoldUntil },
-      });
+    // One already listed by itself keeps its place, and gets the same end unless it has an earlier one. Before the others are
+    // written, so there is little to change; by bucket and in parts, which is what the table's index reads
+    for (const bucket of new Set(files.map((file) => file.bucket))) {
+      const ids = files.filter((file) => file.bucket === bucket).map((file) => file.fileId);
+      for (let from = 0; from < ids.length; from += STORED_PART) {
+        await tx.botFileRemoval.updateMany({
+          where: { bucket, fileId: { in: ids.slice(from, from + STORED_PART) }, waitsForLists: true, OR: [{ listsHoldUntil: null }, { listsHoldUntil: { gt: listsHoldUntil } }] },
+          data: { listsHoldUntil },
+        });
+      }
     }
+    await tx.botFileRemoval.createMany({ data: files.map((file) => ({ ...file, waitsForLists: true, listsHoldUntil })), skipDuplicates: true });
   };
 }
 

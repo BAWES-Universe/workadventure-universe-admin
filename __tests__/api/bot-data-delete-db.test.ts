@@ -419,7 +419,8 @@ run('bot data goes for good (real database)', () => {
 
     expect(await prisma.botFileRemoval.count({ where: { botId: roomBot } })).toBe(18_000);
     await prisma.botFileRemoval.deleteMany({ where: { botId: roomBot } });
-  });
+    // Eighteen thousand rows are put in and taken out: more than the usual ten seconds on a shared runner
+  }, 60_000);
 
   // What a person deletes leaves storage also when somebody lists it: their own delete is not held by a list
   it.each(['the file', 'the Brick'])('hands it out all the same once a person deletes %s that also named it', async (what) => {
