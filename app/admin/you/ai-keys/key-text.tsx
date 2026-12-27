@@ -28,6 +28,9 @@ export function StatusPill({ down, refusing = false }: { down: boolean; refusing
   );
 }
 
+/** The models of a list, saying which don't work: "a (not working), b". */
+export const withNotWorking = (models: string[], notWorking: string[] = []): string => models.map((model) => (notWorking.includes(model) ? `${model} (not working)` : model)).join(', ');
+
 export const DOWN_PHRASE = {
   stopped: 'stopped answering',
   rejected: 'didn’t accept the key',
