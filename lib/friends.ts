@@ -448,7 +448,7 @@ export interface PlaceNames {
   universe: string;
   world: string;
   room: string;
-  /** Open to chosen roles only, and not to the person asked for: the game then gives neither its name nor its address. */
+  /** The person asked for may not go in: the game then says nothing of the place. */
   restricted?: true;
 }
 
@@ -489,8 +489,10 @@ export async function placeNames(playUris: string[], viewerUuid?: string): Promi
     const found = rooms.find((room) =>
       room.slug === wanted.room && room.world.slug === wanted.world && room.world.universe.slug === wanted.universe);
     if (!found) continue;
-    const names = { universe: found.world.universe.name, world: found.world.name };
-    result[playUri] = kept.has(found.id) ? { ...names, room: 'Private room', restricted: true } : { ...names, room: found.name };
+    // A room kept from the viewer says nothing of where it is: not its world or universe either
+    result[playUri] = kept.has(found.id)
+      ? { universe: '', world: '', room: 'Private room', restricted: true }
+      : { universe: found.world.universe.name, world: found.world.name, room: found.name };
   }
   return result;
 }

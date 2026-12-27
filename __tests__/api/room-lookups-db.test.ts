@@ -211,6 +211,9 @@ run('room lookups on PostgreSQL', () => {
     expect(await of('stranger')).toEqual(['open', 'Private room']);
     expect(await of('member')).toEqual(['open', 'closed']);
     expect(await of('owner')).toEqual(['open', 'closed']);
+    // Kept from them, the answer says nothing of where the room is either
+    const kept = (await placeNames(links, `uuid-stranger-${tag}`))[link('closed')];
+    expect(kept).toEqual({ universe: '', world: '', room: 'Private room', restricted: true });
   });
 
   it('leaves a room since closed to them out of the previous location', async () => {

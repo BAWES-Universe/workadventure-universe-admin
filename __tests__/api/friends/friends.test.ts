@@ -534,7 +534,7 @@ describe('/api/friends', () => {
     });
   });
 
-  it('places keeps a room open to chosen roles from everyone who may not go in', async () => {
+  it('places says nothing of where a kept room is to anyone who may not go in', async () => {
     const link = 'https://play.example/@/bawes/hub/finance';
     const finance = {
       id: 'finance', slug: 'finance', name: 'Finance', isPublic: false, enterRoleIds: ['r-accountant'],
@@ -543,7 +543,7 @@ describe('/api/friends', () => {
     const find = jest.mocked(fakePrisma.room.findMany);
     find.mockResolvedValueOnce([finance] as never);
     expect(await (await send(places, '/places', 'POST', { playUris: [link] })).json()).toEqual({
-      places: { [link]: { universe: 'Bawes', world: 'Hub', room: 'Private room', restricted: true } },
+      places: { [link]: { universe: '', world: '', room: 'Private room', restricted: true } },
     });
     // Its universe's owner is named it
     const owner = db.users[0];
