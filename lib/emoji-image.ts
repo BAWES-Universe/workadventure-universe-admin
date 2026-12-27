@@ -29,7 +29,7 @@ const tooManyPixels = () => new EmojiImageError('too_big', 'That picture is too 
 export async function makeEmojiImage(
   upload: Buffer,
   limits: Pick<EmojiLimits, 'maxDimension' | 'maxKilobytes'>,
-  beforeResize?: (animated: boolean) => void,
+  beforeResize?: (animated: boolean) => void | Promise<void>,
 ): Promise<EmojiImage> {
   const open = () => sharp(upload, { animated: true, limitInputPixels: MAX_INPUT_PIXELS });
   let animated: boolean;
@@ -43,7 +43,7 @@ export async function makeEmojiImage(
     if (error instanceof Error && /exceeds pixel limit/i.test(error.message)) throw tooManyPixels();
     throw notAPicture();
   }
-  beforeResize?.(animated);
+  await beforeResize?.(animated);
 
   const largest = limits.maxKilobytes * 1024;
   // Full quality first; a picture that is still too heavy is tried lighter, then smaller

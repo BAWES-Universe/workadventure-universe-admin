@@ -164,6 +164,16 @@ run('universe emojis', () => {
     expect(await prisma.universeEmoji.count({ where: { id: theirs.id } })).toBe(0);
   });
 
+  it('asks a member with nothing of their own there to see an admin when it is full', async () => {
+    const full = await makeUniverse('ask-admin');
+    await join(full, 'amy');
+    await setEmojiLimits({ ...DEFAULT_EMOJI_LIMITS, maxStill: 1 }, people.owner.id);
+    await add(full, 'owner', 'tea_one', await png());
+    await expect(add(full, 'amy', 'tea_two', await png())).rejects.toThrow('This universe has all 1 still emojis it can hold. Ask an admin to make room.');
+    await expect(add(full, 'owner', 'tea_two', await png())).rejects.toThrow('Remove one to add another.');
+    await setEmojiLimits(DEFAULT_EMOJI_LIMITS, people.owner.id);
+  });
+
   it('says full without reading the picture when there is no room for either kind', async () => {
     const other = await makeUniverse('both-full');
     await setEmojiLimits({ ...DEFAULT_EMOJI_LIMITS, maxStill: 1, maxAnimated: 1 }, people.owner.id);
