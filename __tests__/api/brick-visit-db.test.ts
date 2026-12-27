@@ -964,6 +964,19 @@ run('bringing a Brick along, in a real database', () => {
       await prisma.artifact.deleteMany({ where: { id: { in: [open, linked, draft] } } });
     });
 
+    it('shows nothing to a person banned where it visits, or for a Brick whose owner is banned there', async () => {
+      as(sara);
+      expect((await save({ tryFirst: 'Make a loop', work: [] })).status).toBe(200);
+      await startVisit(brickId, sara.id, universes.open.roomUrl);
+      for (const banned of [omar, sara]) {
+        as(omar);
+        expect((await card()).status).toBe(200);
+        const ban = await prisma.ban.create({ data: { userId: banned.id, universeId: universes.open.id } });
+        expect((await card()).status).toBe(404);
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+    });
+
     it('answers nobody the Brick is not visiting for, and drops a piece that is narrowed after it was picked', async () => {
       const open = await piece('Study table', 'public', 1);
       as(sara);

@@ -1390,20 +1390,30 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         const overdue = behind > LATE_GRACE;
         const reminderLike = item.kind === 'reminder' || item.kind === 'schedule';
 
+        // A try that ran out of time and was then refused for usage, or put down outside the check's hours, may have sent its message without saying so: the check is taken back as that
+        // same run, so it carries the same chat transaction and is never said twice. A new try, so the old one can no longer report.
+        const lost = await tx.brickItemRun.findFirst({ where: { itemId: id, manual: false, itemReminder: false }, orderBy: { claimedAt: 'desc' } });
+        const takeBack = lost && lost.state === 'dropped' && lost.revision === item.revision && !lost.deliveredEventId && (lost.error === NO_USAGE || lost.error === NO_ROOM || lost.error === NO_HOURS) && lost.finishedAt && (lost.attempts > 1 || lost.leaseUntil <= lost.finishedAt) && (!item.recordsClearedAt || lost.claimedAt > item.recordsClearedAt) ? lost : null;
+
         // A check that keeps to hours never starts outside them: one that comes late (an outage, a wait for usage) waits for the next hours,
         // and that run looks over the whole gap. A snooze is the person's own time, so it runs when they said, if taken up then. Looked at
         // before the usage, so nobody is told at night that a check is waiting.
         const windowed = cadence && hasHours(cadence) ? cadence : null;
         if (windowed && !withinHours(windowed, item.timeZone, now) && !(behind <= HOURS_SLACK && item.heldSince === null && (item.regularDueAt !== null || withinHours(windowed, item.timeZone, dueAt)))) {
           const next = item.regularDueAt && item.regularDueAt.getTime() > now.getTime() ? item.regularDueAt : nextDue(windowed, item.timeZone, item.regularDueAt ?? dueAt, now);
-          await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...NOT_SNOOZED, ...NOT_HELD } });
+          // A wait already under way goes on while its reason still holds: cleared here, the owner would be told of it a second time
+          let waits = false;
+          if (item.heldSince !== null) {
+            const bot = await tx.bot.findUniqueOrThrow({ where: { id: item.botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } });
+            if (await paidByUniverse(tx, bot)) {
+              const room = await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id);
+              waits = !room.ok && !!room.noUsage === item.heldNoUsage;
+            }
+          }
+          await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...NOT_SNOOZED, ...(waits ? {} : NOT_HELD) } });
           return null;
         }
 
-        // A try that ran out of time and was then refused for usage, or put down outside the check's hours, may have sent its message without saying so: the check is taken back as that
-        // same run, so it carries the same chat transaction and is never said twice. A new try, so the old one can no longer report.
-        const lost = await tx.brickItemRun.findFirst({ where: { itemId: id, manual: false, itemReminder: false }, orderBy: { claimedAt: 'desc' } });
-        const takeBack = lost && lost.state === 'dropped' && lost.revision === item.revision && !lost.deliveredEventId && (lost.error === NO_USAGE || lost.error === NO_ROOM || lost.error === NO_HOURS) && lost.finishedAt && (lost.attempts > 1 || lost.leaseUntil <= lost.finishedAt) && (!item.recordsClearedAt || lost.claimedAt > item.recordsClearedAt) ? lost : null;
 
         // Usage: a watch, briefing or goal that runs on Universe AI uses the owner's usage, inside the share goals and tasks may use. When it
         // is used up the item waits, with its work saved, and is due again the moment it is back; Brick says so once per wait. A reminder
@@ -1502,8 +1512,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   // (A caller that looks at no waiting items, a page of 0, is still handed what is owed)
   const owedPage = Math.max(1, waitingPage);
   while (resent < limit) {
-    const owing = await prisma.$queryRaw<{ id: string; bot_id: string; owner_id: string; held_since: Date }[]>(Prisma.sql`
-      SELECT i."id", i."bot_id", i."owner_id", i."held_since" FROM "brick_items" i
+    const owing = await prisma.$queryRaw<{ id: string; bot_id: string; owner_id: string; held_since: Date; cadence: unknown; time_zone: string }[]>(Prisma.sql`
+      SELECT i."id", i."bot_id", i."owner_id", i."held_since", i."cadence", i."time_zone" FROM "brick_items" i
       JOIN "bots" b ON b."id" = i."bot_id"
       WHERE i."state" = 'on' AND i."held_since" IS NOT NULL AND i."held_told_at" IS NULL AND i."next_due_at" > ${now} AND (i."held_since", i."id") > (${afterOwed.since}, ${afterOwed.id})
         AND (i."held_notice_at" IS NULL OR i."held_notice_at" <= ${new Date(now.getTime() - noticeRetry)})
@@ -1513,8 +1523,11 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         ${ofKinds}
       ORDER BY i."held_since" ASC, i."id" ASC
       LIMIT ${owedPage}`);
-    for (const { id, bot_id: botId, owner_id: ownerId } of owing) {
+    for (const { id, bot_id: botId, owner_id: ownerId, cadence: kept, time_zone: zone } of owing) {
       if (resent >= limit) break;
+      // Outside its check's hours: passed over here, so a night of kept-back notices costs no lock each on every ask
+      const hours = readCadence(kept);
+      if (hours && hasHours(hours) && !withinHours(hours, zone, now)) continue;
       try {
         const notice = await prisma.$transaction(async (tx) => {
           // The Brick is looked at again under a lock held to the end: it may have been switched off, deleted or handed over since it was chosen

@@ -1561,6 +1561,19 @@ run('goals and tasks, in a real database', () => {
       await prisma.bot.update({ where: { id: who.brickId }, data: { aiProviderRef: keyId } });
     }
 
+    it('a wait picked up late, outside the check’s hours, is the same wait and is not said again', async () => {
+      const lina = await person('gslina-late');
+      await ownNumber(lina, null);
+      const watch = await set(lina, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:05' } });
+      const told = (work: { held: { itemId: string; waitId: string }[] }) => work.held.filter((one) => one.itemId === watch.id);
+      const [said] = told(await claimWork(at(HOUR + 2 * MIN), 20, undefined, undefined, NEW_SERVER));
+      expect(await markHeldTold(watch.id, said.waitId)).toEqual({ ok: true, told: true });
+      // The bot server is away, and asks again after the next day's hours
+      expect(told(await claimWork(at(26 * HOUR), 20, undefined, undefined, NEW_SERVER))).toEqual([]);
+      expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).heldSince?.toISOString()).toBe(said.waitId);
+      expect(told(await claimWork(at(47 * HOUR + 2 * MIN), 20, undefined, undefined, NEW_SERVER))).toEqual([]);
+    });
+
     it('a person with no usage: nothing runs, the words for it go only to a server that has them, and Run now says so without a time', async () => {
       const gsnone = await person('gsnone');
       await ownNumber(gsnone, null);
