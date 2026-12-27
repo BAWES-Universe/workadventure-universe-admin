@@ -14,7 +14,10 @@ export async function tellGameFriendsChanged(userUuids: string[]): Promise<void>
       body: JSON.stringify({ userUuids }),
       signal: AbortSignal.timeout(5000),
     });
-    if (!response.ok) console.error(`The game did not take the friends list change (${response.status})`);
+    if (!response.ok) {
+      console.error(`The game did not take the friends list change (${response.status})`);
+      reportFailure('lib/friends-game', 'The game did not take the friends list change', { status: response.status });
+    }
   } catch (error) {
     console.error('Could not tell the game that friends lists changed:', error);
     reportFailure('lib/friends-game', 'Could not tell the game that friends lists changed', error);

@@ -360,6 +360,7 @@ export async function reportVoiceKeyCall(
     // health as it was read is answered instead
     if (outcome.ok || (outcome.status !== 402 && outcome.status !== 403)) throw error;
     console.error('[VoiceKeys] Could not read the key after a refused call:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/voice-key-health', '[VoiceKeys] Could not read the key after a refused call', error);
     return healthOf(key);
   }
 }
