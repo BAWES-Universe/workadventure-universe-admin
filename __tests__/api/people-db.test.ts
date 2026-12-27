@@ -91,6 +91,15 @@ run('the People page', () => {
     expect((await prisma.meterRequest.findUniqueOrThrow({ where: { id: apps.id } })).answeredAt).toBeNull();
   });
 
+  it('an ask for replies is shown as replies, and giving more replies answers it, not the computer ask', async () => {
+    await prisma.meterRequest.create({ data: { personId: lina, what: 'replies', createdAt: new Date(now.getTime() - 7_200_000) } });
+    await prisma.meterRequest.create({ data: { personId: lina, what: 'computer', createdAt: new Date(now.getTime() - 3_600_000) } });
+    expect((await listPeople('stopped', '', new Date())).people.map((person) => [person.stop?.kind, person.askedAt !== null])).toEqual([['replies', true]]);
+    await givePersonExtra({ grantKey: randomUUID(), personId: lina, what: 'replies', amount: '20', endsAt: soon }, admin, new Date());
+    expect((await prisma.meterRequest.findMany({ where: { personId: lina, answeredAt: null } })).map((ask) => ask.what)).toEqual(['computer']);
+    expect((await personDetail(lina, admin.id, new Date()))?.stop?.kind).toBe('computer');
+  });
+
   it('with more waiting than the list shows, the ones who waited longest are the ones listed', async () => {
     const ids = Array.from({ length: 101 }, (_, index) => `people-queue-${String(index).padStart(3, '0')}-${randomUUID()}`);
     await prisma.user.createMany({ data: ids.map((id) => ({ id, uuid: id, name: 'Queue Test', email: `${id}@example.test`, isGuest: false })) });

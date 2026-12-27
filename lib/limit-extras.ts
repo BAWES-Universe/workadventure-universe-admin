@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { answerRequests } from '@/lib/meter-requests';
 
 /**
  * Extra a super admin gives one person on a limit that is counted, until a day: more AI replies in each reply window, more money of
@@ -69,6 +70,8 @@ export async function giveExtra(input: { grantKey: string; personId: string; wha
     const same = !again && (await tx.limitExtra.findFirst({ where: { personId: input.personId, what: input.what, amount: BigInt(input.amount), endsAt: input.endsAt, endedAt: null }, select: { grantKey: true } }));
     if (same) throw new ExtraAlreadyRunning();
     await tx.limitExtra.create({ data: { ...input, amount: BigInt(input.amount), startsAt: now } });
+    // More replies is what an ask for replies asked for: answered in the same save
+    if (input.what === 'replies') await answerRequests(input.personId, input.grantKey, now, now, 'replies', tx);
     return true;
   });
 }

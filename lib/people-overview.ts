@@ -73,7 +73,7 @@ async function withExtra(now: Date): Promise<Map<string, Date>> {
 
 /** What a person who waits is shown as stopped by: what they asked for, so "Say no" and "Give extra" are about that. */
 function askedStop(what: string, askedAt: Date, newest: Stop | undefined): { kind: StopKind; at: Date } {
-  const kind: StopKind = what === 'apps' ? 'instant' : 'computer';
+  const kind: StopKind = what === 'apps' ? 'instant' : what === 'replies' ? 'replies' : 'computer';
   return { kind, at: newest?.kind === kind ? newest.at : askedAt };
 }
 

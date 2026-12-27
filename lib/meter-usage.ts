@@ -36,6 +36,9 @@ export interface UsageBar {
   extra?: { multiplier: number | null; noLimit: boolean; until: string };
   /** The numbers could not be read. */
   unavailable?: true;
+  /** On the replies bar only, and only while they are used up: "Ask for more" can be offered, and whether an ask waits for an answer. */
+  canAskForMore?: true;
+  asked?: boolean;
 }
 
 export interface ComputerBar {
@@ -133,6 +136,11 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
     console.error('[Usage] Could not read the chat bar:', error instanceof Error ? error.message : 'unknown');
     return { left: 0, words: 'out', fullAgainAt: null, unavailable: true };
   });
+  // Used up: they can ask for more, and are told whether an ask of theirs already waits
+  if (chat.words === 'out' && !chat.unavailable) {
+    const open = await openRequestFor(personId, 'replies').catch(() => null);
+    Object.assign(chat, { canAskForMore: true, asked: open !== null });
+  }
   const money = await creditUsage(personId, now);
   let computer: ComputerBar | null = null;
   let storage: MemberUsage['storage'] = null;
