@@ -80,6 +80,7 @@ export function ModelPicker({
   onChange,
   label,
   open: openFirst = [],
+  notWorking = [],
 }: {
   models: string[];
   facts: Record<string, ModelCapFacts>;
@@ -89,6 +90,8 @@ export function ModelPicker({
   label: string;
   /** Makers shown open at first. */
   open?: string[];
+  /** Models the provider refuses on this key, said on their row. */
+  notWorking?: string[];
 }) {
   const [find, setFind] = useState('');
   const [tools, setTools] = useState(false);
@@ -129,6 +132,13 @@ export function ModelPicker({
     else onChange(pickedSet.has(id) ? picked.filter((entry) => entry !== id) : [...picked, id]);
   }
 
+  const broken = (id: string) =>
+    notWorking.includes(id) && (
+      <span className="ml-2 whitespace-nowrap text-xs font-semibold text-[#F5C451]" data-testid="model-not-working">
+        Not working
+      </span>
+    );
+
   function row(id: string, groupShared = { tools: false, vision: false }) {
     const on = pickedSet.has(id);
     const title = grouped ? shortId(id) : id;
@@ -137,6 +147,7 @@ export function ModelPicker({
       return (
         <div key={id} className="min-h-11 rounded-xl px-3 py-2.5 text-sm [overflow-wrap:anywhere]" data-testid="model-row">
           <span className="font-medium">{title}</span>
+          {broken(id)}
           {caps}
         </div>
       );
@@ -156,6 +167,7 @@ export function ModelPicker({
       >
         <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
           {title}
+          {broken(id)}
           {caps}
         </span>
         {mode === 'many' && <Tick on={on} />}
