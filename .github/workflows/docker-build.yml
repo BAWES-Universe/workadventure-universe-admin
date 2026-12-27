@@ -15,6 +15,14 @@ on:
       - develop
   workflow_dispatch:
 
+# Releases go one at a time, from the version to the deploy: two pushes to main would otherwise
+# both work out the same version before either had tagged it. GitHub keeps only the newest waiting
+# run of a group, which holds the older one's commits. Every other run has a group to itself, so
+# nothing else waits or takes a waiting release's place.
+concurrency:
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'orbit-release' || format('orbit-run-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -49,8 +57,10 @@ jobs:
             exit 0
           fi
           PKG_VERSION=$(node -p "require('./package.json').version")
-          # Asked of the remote: the checkout is one commit deep and holds no tags
-          LATEST_TAG=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          # Asked of the remote: the checkout is one commit deep and holds no tags.
+          # On its own line, so a lookup that fails stops the build instead of reading as "no tags".
+          REMOTE_TAGS=$(git ls-remote --tags --refs origin 'v*')
+          LATEST_TAG=$(printf '%s\n' "$REMOTE_TAGS" | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
           LATEST_VERSION="${LATEST_TAG#v}"
 
           echo "Package.json: $PKG_VERSION"

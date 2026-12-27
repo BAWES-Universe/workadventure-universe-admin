@@ -100,9 +100,10 @@ export default function LoginPage() {
         signal: controller.signal,
       });
       // An answer that isn't JSON (a proxy's error page) is an invalid answer, not a parse error to show people.
+      // Anything else (a connection dropped or given up while the answer was read) is retried like a failed call.
       data = await response.json().catch((cause: unknown) => {
-        if (isTimeout(cause)) throw cause;
-        return null;
+        if (cause instanceof SyntaxError) return null;
+        throw cause;
       });
     } finally {
       clearTimeout(timeout);

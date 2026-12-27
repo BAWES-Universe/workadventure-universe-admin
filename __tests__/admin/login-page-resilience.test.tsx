@@ -47,6 +47,16 @@ describe('signing in when Orbit does not answer properly', () => {
     expect(screen.queryByText(/Unexpected token/)).toBeNull();
   });
 
+  it('asks the game again when the connection drops while the answer is read', async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => { throw new TypeError('network error'); } } as unknown as Response);
+    render(<LoginPage />);
+    await wait(0);
+    gameSends('token');
+    await wait(2_000);
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/Invalid login response/)).toBeNull();
+  });
+
   it('gives up on a call that never answers, and asks the game again', async () => {
     fetchMock.mockImplementation((_url, init) => new Promise((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
