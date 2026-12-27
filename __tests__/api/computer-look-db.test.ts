@@ -358,7 +358,8 @@ run('a Brick looks at its own computer, in a real database', () => {
       await underLookLock('idle-brick', async () => { held = await marks(); second = (await holder()) ?? 0; return 'again'; });
       expect(held).toBe(1);
       expect(second).not.toBe(first);
-      expect(await marks()).toBe(0);
+      // The lock is let go after the look returns
+      await settled(0);
     } finally {
       LOOK_TIMING.idleMs = before;
     }

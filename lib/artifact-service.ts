@@ -689,7 +689,8 @@ export async function changeArtifact(input: ChangeInput, ctx: Context = defaultC
     throw new ArtifactError('shared_with_others', 409, 'Others would see this change, so it was not made.');
   }
   // Written into someone else's artifact, its owner would see it too
-  if (input.onlyTheirOwn && !isOwner(artifact, who)) throw new ArtifactError('shared_with_others', 409, 'Others would see this change, so it was not made.');
+  // A reply everyone here reads shows what it made to them all, so it is not theirs alone either
+  if (input.onlyTheirOwn && (input.everyoneHere === true || !isOwner(artifact, who))) throw new ArtifactError('shared_with_others', 409, 'Others would see this change, so it was not made.');
   if (copying) return changeInACopy({ input, artifact, latestNumber: latest.number, who, botName, hidden, content, merged, title, ownerAsks: isOwner(artifact, reader) }, ctx);
 
   const next = artifact.latestVersion + 1;

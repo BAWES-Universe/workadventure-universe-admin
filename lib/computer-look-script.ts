@@ -125,10 +125,10 @@ def login(run, unpadded):
         return False
     try:
         data = base64.b64decode(run, validate=True)
-        decoded = data.decode('utf-8')
     except ValueError:
         return False
-    return base64.b64encode(data).decode() == run and ':' in decoded and not re.search(r'[\x00-\x08\x0b-\x1f\x7f]', decoded)
+    # Any encoding that keeps ASCII as it is: a login need not be UTF-8
+    return base64.b64encode(data).decode() == run and b':' in data and not re.search(rb'[\x00-\x08\x0b-\x1f\x7f]', data)
 
 def basic_credential(text):
     low = text.casefold()
@@ -659,6 +659,8 @@ def judged(handle, name):
     notes, secrets_file = of_notes(name), bool(speaks(name))
     # A program read as notes for its name (login.py): there a line that only looks like code is left to the shapes
     code = os.path.splitext(name)[1].lower() in PROGRAMS
+    # A file whose name says it holds passwords: any line of it may be one, however it is written, so none is shown. A program is judged line by line
+    sealed = secrets_file and not code
     # What a line that spoke of a password leaves to hide under it: the rows of its table, the lines it announced, or one word on its own
     table, under = None, None
     handle.seek(0)
@@ -731,6 +733,11 @@ def judged(handle, name):
                 if held:
                     found = dict(found, indent=min(found['indent'], held['indent']), next=found['next'] or held['next'], deeper=found['deeper'] or held['deeper'], items=held['items'])
                 held = found
+        if sealed and raw.strip():
+            # Only the word that names a secret can be searched for
+            first = KEYWORD.search(raw)
+            yield HIDDEN + end, first.group(0) if first else ''
+            continue
         said_here, tags_alone = (raw, False) if code else words_of(raw)
         follows = bool(table and table in raw)
         if not follows:
@@ -747,9 +754,9 @@ def judged(handle, name):
             else:
                 follows = True
                 under = 'block'
-        # In a file named for passwords, a word on its own is one of them
+        # In a program named for passwords, a word on its own that no code would write is one of them
         of_code = bool(code and not LINE_COMMENT.match(raw) and (CODE_LINE.match(raw) or CODE_SHAPE.search(raw)))
-        follows = follows or (secrets_file and notes and bare(said_here) and not (code and CODE_SHAPE.search(raw)))
+        follows = follows or (secrets_file and code and bare(said_here) and not CODE_SHAPE.search(raw))
         judged_as, spoke = said_here, None
         if notes and not (of_code or KEY_BEGIN.search(raw) or KEY_END.search(raw)):
             spoke = speaks(said_here)

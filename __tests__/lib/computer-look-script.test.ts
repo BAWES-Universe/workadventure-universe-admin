@@ -163,15 +163,15 @@ describe('passwords and keys are taken out on the computer, before anything is c
   const matches = (query: string) => run({ verb: 'search', query, path: 'Outputs' }).matches as { line: number; text: string }[];
 
   afterEach(() => {
-    for (const name of ['secret.txt', 'long.json', 'server.pem', 'id_rsa', 'prod.env']) rmSync(join(home, 'Outputs', name), { force: true });
+    for (const name of ['shown.txt', 'long.json', 'server.pem', 'id_rsa', 'prod.env']) rmSync(join(home, 'Outputs', name), { force: true });
   });
 
   it('a private key in an ordinary file: not by search, not by reading into the middle of it', () => {
-    write('secret.txt', `notes\n-----BEGIN RSA PRIVATE KEY-----\n${body}\n${body}\n-----END RSA PRIVATE KEY-----\nafter\n`);
+    write('shown.txt', `notes\n-----BEGIN RSA PRIVATE KEY-----\n${body}\n${body}\n-----END RSA PRIVATE KEY-----\nafter\n`);
     expect(matches('MIIB')).toEqual([]);
-    const whole = run({ verb: 'read', path: 'Outputs/secret.txt' });
+    const whole = run({ verb: 'read', path: 'Outputs/shown.txt' });
     expect(whole.text).toBe(`notes\n${HIDDEN_LINE}\nafter\n`);
-    for (const offset of [6, 10, 30, 70]) expect(said(run({ verb: 'read', path: 'Outputs/secret.txt', offset }))).not.toContain('MIIB');
+    for (const offset of [6, 10, 30, 70]) expect(said(run({ verb: 'read', path: 'Outputs/shown.txt', offset }))).not.toContain('MIIB');
   });
 
   it('a long line with its clue far before the match shows none of it', () => {
@@ -183,12 +183,12 @@ describe('passwords and keys are taken out on the computer, before anything is c
 
   it('a page ends where a line does, so a value is never cut off from its name', () => {
     const filler = 'a line of notes\n'.repeat(749);
-    write('secret.txt', `${filler}password: hunter2hunter2\nlast\n`);
-    const first = run({ verb: 'read', path: 'Outputs/secret.txt' }) as unknown as { text: string; next: number };
-    const second = run({ verb: 'read', path: 'Outputs/secret.txt', offset: first.next });
+    write('shown.txt', `${filler}password: hunter2hunter2\nlast\n`);
+    const first = run({ verb: 'read', path: 'Outputs/shown.txt' }) as unknown as { text: string; next: number };
+    const second = run({ verb: 'read', path: 'Outputs/shown.txt', offset: first.next });
     expect(first.text.endsWith('\n')).toBe(true);
     expect(first.text + second.text).toBe(`${filler}${HIDDEN_LINE}\nlast\n`);
-    for (let offset = first.next - 30; offset < first.next + 30; offset += 3) expect(said(run({ verb: 'read', path: 'Outputs/secret.txt', offset }))).not.toContain('hunter');
+    for (let offset = first.next - 30; offset < first.next + 30; offset += 3) expect(said(run({ verb: 'read', path: 'Outputs/shown.txt', offset }))).not.toContain('hunter');
   });
 
   it.each([
@@ -202,14 +202,14 @@ describe('passwords and keys are taken out on the computer, before anything is c
     'maps AIzaSyA1234567890abcdefghijklmnopqrs',
     'git glpat-AbCdEfGhIjKlMnOp',
   ])('hides %s, on the computer and in Orbit', (line) => {
-    write('secret.txt', `before\n${line}\n`);
-    expect(run({ verb: 'read', path: 'Outputs/secret.txt' }).text).toBe(`before\n${HIDDEN_LINE}\n`);
+    write('shown.txt', `before\n${line}\n`);
+    expect(run({ verb: 'read', path: 'Outputs/shown.txt' }).text).toBe(`before\n${HIDDEN_LINE}\n`);
     expect(redactFileText(line)).toBe(HIDDEN_LINE);
   });
 
   it.each(['max_tokens: 4000', 'bypass: true', 'the compass = north', 'total=5'])('leaves %s alone', (line) => {
-    write('secret.txt', `${line}\n`);
-    expect(run({ verb: 'read', path: 'Outputs/secret.txt' }).text).toBe(`${line}\n`);
+    write('shown.txt', `${line}\n`);
+    expect(run({ verb: 'read', path: 'Outputs/shown.txt' }).text).toBe(`${line}\n`);
     expect(redactFileText(line)).toBe(line);
   });
 
@@ -225,10 +225,19 @@ describe('passwords and keys are taken out on the computer, before anything is c
 
 describe('secrets a page or a line break could let through', () => {
   const read = (content: string, offset?: number) => {
-    writeFileSync(join(home, 'Outputs/secret.txt'), content);
-    return run({ verb: 'read', path: 'Outputs/secret.txt', offset }).text;
+    writeFileSync(join(home, 'Outputs/shown.txt'), content);
+    return run({ verb: 'read', path: 'Outputs/shown.txt', offset }).text;
   };
-  afterAll(() => rmSync(join(home, 'Outputs/secret.txt'), { force: true }));
+  afterAll(() => rmSync(join(home, 'Outputs/shown.txt'), { force: true }));
+
+  it('hides a Basic login that is not written in UTF-8, and keeps words after "Basic"', () => {
+    // "u:ä" as Latin-1
+    for (const shown of [read('Basic dTrk\nBasic settings\n'), redactFileText('Basic dTrk\nBasic settings\n')]) {
+      expect(shown).not.toContain('dTrk');
+      expect(shown).toContain('Basic settings');
+    }
+    expect(JSON.stringify(run({ verb: 'search', query: 'dTrk', path: 'Outputs' }))).not.toMatch(/"text": ?"[^"]*dTrk/);
+  });
 
   it('hides a short Basic login wherever a page starts', () => {
     const content = 'Basic dTpw\nBasic information\n';
@@ -288,10 +297,10 @@ describe('secrets a page or a line break could let through', () => {
 });
 
 describe('hidden lines, long lines and swapped files', () => {
-  const write = (content: string) => writeFileSync(join(home, 'Outputs/secret.txt'), content);
-  const read = () => run({ verb: 'read', path: 'Outputs/secret.txt' }).text;
+  const write = (content: string) => writeFileSync(join(home, 'Outputs/shown.txt'), content);
+  const read = () => run({ verb: 'read', path: 'Outputs/shown.txt' }).text;
   const found = (query: string) => run({ verb: 'search', query, path: 'Outputs' }).matches as { line: number; text: string }[];
-  afterAll(() => rmSync(join(home, 'Outputs/secret.txt'), { force: true }));
+  afterAll(() => rmSync(join(home, 'Outputs/shown.txt'), { force: true }));
 
   it('does not let a search confirm a guess at what a hidden line holds', () => {
     write('export DB_PASSWORD=hunter22\ntoken: "abc123def"\nhunter\n');
@@ -767,9 +776,13 @@ describe('a password written in plain words, in notes, is hidden after the yes',
     expect(open('note.md', text)).not.toContain('hunter');
   });
 
-  it('hides a word on its own in a file named for passwords, and leaves the rest', () => {
-    expect(open('passwords.txt', 'the shop wifi\nhunter22\n')).toBe('the shop wifi\n[a line with a password or key is not shown]\n');
+  it('shows no line of a file named for passwords, however the line is written', () => {
+    const hidden = '[a line with a password or key is not shown]';
+    for (const name of ['passwords.txt', 'passwords', 'secrets.yaml']) {
+      expect(open(name, 'the shop wifi\norchid\n\nnetflix: orchid\ncorrect horse battery staple\nab1\n')).toBe(`${hidden}\n\n${hidden}\n`);
+    }
   });
+
 
   // A password may hold the signs of code, and a sentence may begin with a word a program uses
   it.each([
@@ -864,8 +877,17 @@ describe('a file that mentions a password is asked about first', () => {
     expect(answer).toMatchObject({ needsYes: true, canonical: path, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(answer).not.toHaveProperty('text');
     const found = look({ verb: 'search', query: '5432', path: 'Asked' });
-    expect(found.closed).toEqual(expect.arrayContaining([{ path, sha256: answer.sha256 }]));
+    // In a file named for passwords a search can match nothing on these lines, so it has nothing to ask about
+    if (!/^(passwords|token)/.test(name)) expect(found.closed).toEqual(expect.arrayContaining([{ path, sha256: answer.sha256 }]));
     expect(found.matches).not.toEqual(expect.arrayContaining([expect.objectContaining({ path })]));
+  });
+
+  it('finds nothing by search in a file named for passwords but the word that names a secret', () => {
+    const path = put('passwords.txt', 'orchid\nmy password is orchid\n');
+    const asked = look({ verb: 'read', path });
+    const allow = [{ path, sha256: asked.sha256! }];
+    expect(look({ verb: 'search', query: 'orchid', path: 'Asked', allow }).matches).not.toEqual(expect.arrayContaining([expect.objectContaining({ path })]));
+    expect(look({ verb: 'search', query: 'password', path: 'Asked', allow }).matches).toEqual(expect.arrayContaining([expect.objectContaining({ path })]));
   });
 
   it('reads it after the yes, still without the password lines, and asks again once it changed', () => {

@@ -665,6 +665,11 @@ describe('artifacts', () => {
       // A link showing a published version does not show the next one
       Object.assign(db.artifacts.find((a) => a.id === id)!, { followsLatest: false, publishedVersion: 1 });
       expect((await call(change, { ...mine, content: '<p>3</p>' }, { id })).status).toBe(200);
+      // A reply everyone here reads would put what was made in front of them
+      const forAll = await call(change, { ...mine, content: '<p>4</p>', everyoneHere: true }, { id });
+      expect(forAll.status).toBe(409);
+      expect(forAll.body.error).toBe('shared_with_others');
+      expect(db.versions.filter((v) => v.artifactId === id)).toHaveLength(3);
     });
 
     it("changes nobody else's page when the change is asked for as only theirs", async () => {

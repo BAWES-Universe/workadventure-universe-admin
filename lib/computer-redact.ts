@@ -70,12 +70,11 @@ function login(found: string, unpadded: boolean): boolean {
   if (!/^[A-Za-z0-9+/]+$/.test(bare) || run.length % 4 !== 0 || run.length - bare.length > 2) return false;
   try {
     const bytes = Buffer.from(run, 'base64');
-    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     // Canonical: the run is exactly what that text encodes to (a word whose last character carries stray bits is not an encoding of anything, and "Basic Zm9v" style words are not mistaken for one)
     if (bytes.toString('base64') !== run) return false;
-    return decoded.includes(':') && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(decoded);
+    // Any encoding that keeps ASCII as it is: a login need not be UTF-8
+    return bytes.includes(0x3a) && !bytes.some((byte) => byte <= 0x08 || (byte >= 0x0b && byte <= 0x1f) || byte === 0x7f);
   } catch {
-    // Not text: a word that happens to be made of Base64 characters
     return false;
   }
 }
