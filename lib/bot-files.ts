@@ -114,13 +114,14 @@ export async function resolvePerson(person: Person): Promise<Who> {
 
 /**
  * Files the release before #505 kept under their email while this one was going out move to the saved id, so they are
- * still theirs to open and are dropped with a Forget. A failure only leaves them to the next call.
+ * still theirs to open and are dropped with a Forget. A failure only leaves them to the next call, and so does a row somebody
+ * else holds: this never waits, or it and a Forget of several rows could wait on each other.
  */
 async function adoptEarlierFiles(botId: string, identifier: string | null | undefined, personRef: string | null): Promise<void> {
   const sentAs = identifier?.trim();
   if (!sentAs || !personRef || sentAs === personRef) return;
   try {
-    await prisma.$executeRaw`UPDATE "bot_files" SET "person_ref" = CASE WHEN "person_ref" = ${sentAs} THEN ${personRef} ELSE "person_ref" END, "seen_by" = array_replace("seen_by", ${sentAs}, ${personRef}) WHERE "bot_id" = ${botId} AND ("person_ref" = ${sentAs} OR ${sentAs} = ANY("seen_by"))`;
+    await prisma.$executeRaw`UPDATE "bot_files" SET "person_ref" = CASE WHEN "person_ref" = ${sentAs} THEN ${personRef} ELSE "person_ref" END, "seen_by" = array_replace("seen_by", ${sentAs}, ${personRef}) WHERE "id" IN (SELECT "id" FROM "bot_files" WHERE "bot_id" = ${botId} AND ("person_ref" = ${sentAs} OR ${sentAs} = ANY("seen_by")) FOR UPDATE SKIP LOCKED)`;
   } catch (error) {
     console.error('Error moving earlier files to the saved id:', error instanceof Error ? error.message : 'unknown');
   }
@@ -396,14 +397,15 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   let purged = false;
   const row = await prisma.$transaction(
     async (tx) => {
-      // The purge's lock, then the Brick, then its counter: the order a purge takes them in. A file is added before the purge
+      // The purge's lock, the turn with the deletes, then the Brick and its counter: the order a purge takes them in. A file is added before the purge
       // reads what it has to take out of the uploader, or not at all
       purged = await purgedUnderLock(tx, input.botId);
       if (purged) return null;
-      await tx.$executeRaw`SELECT 1 FROM "bots" WHERE "id" = ${input.botId} FOR KEY SHARE`;
-      // Before the counter: a Forget takes its turn with the deletes first, then the counter
+      // Before the Brick and the counter: this holds neither while it waits for a Forget, which may itself wait for a delete
+      // of the Brick, and takes the counter after its turn too
       const stored = 'fileId' in store ? store.fileId : linkedFileId(store.url);
       if (stored && (await goingCopies(tx, [stored])).size > 0) throw gone();
+      await tx.$executeRaw`SELECT 1 FROM "bots" WHERE "id" = ${input.botId} FOR KEY SHARE`;
       const number = await nextFileNumber(tx, input.botId);
       if (await isForgotten(input.botId, who, tx)) return null;
       return tx.botFile.create({

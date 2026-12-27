@@ -24,7 +24,7 @@ import { GET as pending, POST as confirm } from '@/app/api/bot-files/removals/ro
 import { POST as forget } from '@/app/api/bots/[id]/forget/route';
 import { confirmFileRemovals, deleteFileRows, dropRefusedCopy, linkedFileId, pendingFileRemovals, FILES_PAGE, MADE_SHOWN, SEARCH_MAX_LENGTH } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
-import { addFile, pruneGoneFiles } from '@/lib/bot-files';
+import { addFile, passBotGate, pruneGoneFiles } from '@/lib/bot-files';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const session = getSessionUser as jest.Mock;
@@ -784,6 +784,55 @@ run('a Brick’s files (real database)', () => {
     const added = await addFile({ botId: brickId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'nearby', ref: 'room-1' }, others: [` ${address} `, storedPlayerId(address)], name: 'notes.txt', source: 'person', kind: 'file', store: { url: `https://example.test/${randomUUID()}` } } as unknown as Parameters<typeof addFile>[0]);
     const row = await prisma.botFile.findFirstOrThrow({ where: { botId: brickId, number: Number(added.file.ref.slice(1)) } });
     expect(row.seenBy).toEqual([people.sara.uuid, storedPlayerId(address)]);
+  });
+
+  it('starts a delete over when the database ended it as the loser of a deadlock', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const kept = await file(brickId, people.sara.id);
+    // Once only: a sequence keeps its count when the rest is undone
+    await prisma.$executeRawUnsafe(`CREATE SEQUENCE lose_once`);
+    await prisma.$executeRawUnsafe(`CREATE FUNCTION lose_once() RETURNS trigger AS $$ BEGIN IF nextval('lose_once') = 1 THEN RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
+    await prisma.$executeRawUnsafe(`CREATE TRIGGER lose_once BEFORE INSERT ON "bot_file_removal_queue" FOR EACH ROW EXECUTE FUNCTION lose_once()`);
+    try {
+      expect(await deleteFileRows({ id: kept.id })).toBe(1);
+      expect(await listed()).toEqual([kept.fileId]);
+    } finally {
+      await prisma.$executeRawUnsafe(`DROP TRIGGER lose_once ON "bot_file_removal_queue"`);
+      await prisma.$executeRawUnsafe(`DROP FUNCTION lose_once()`);
+      await prisma.$executeRawUnsafe(`DROP SEQUENCE lose_once`);
+      await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    }
+  });
+
+  it('moves earlier files to the saved id without waiting for one somebody else holds', async () => {
+    const email = `sara-${tag}@example.test`;
+    const [held, free] = [await file(brickId, people.sara.id, { personRef: email }), await file(brickId, people.sara.id, { personRef: email })];
+    const refs = async () => (await prisma.botFile.findMany({ where: { id: { in: [held.id, free.id] } }, select: { id: true, personRef: true } })).filter((row) => row.personRef === email).map((row) => row.id);
+    const gate = () => passBotGate({ botId: brickId, person: { signedIn: true, identifier: email }, chat: { kind: 'dm', ref: 'dm-1' } });
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT 1 FROM "bot_files" WHERE "id" = ${held.id} FOR UPDATE`;
+      await gate();
+      expect(await refs()).toEqual([held.id]);
+    });
+    await gate();
+    expect(await refs()).toEqual([]);
+    await prisma.botFile.deleteMany({ where: { id: { in: [held.id, free.id] } } });
+  });
+
+  it('holds nothing of the Brick while a file being added waits for a delete', async () => {
+    let added: Promise<unknown> | undefined;
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0))`;
+      added = addFile({ botId: brickId, person: { signedIn: true, identifier: people.sara.uuid }, chat: { kind: 'dm', ref: 'dm-1' }, name: 'waits.txt', source: 'person', kind: 'document', store: { bucket: 'refs', fileId: `${randomUUID()}.txt` } });
+      for (let tries = 0, waits = 0; waits === 0; tries++) {
+        if (tries === 100) throw new Error('nothing waited');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        [{ n: waits }] = await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
+      }
+      await tx.$executeRaw`SELECT 1 FROM "bots" WHERE "id" = ${brickId} FOR UPDATE NOWAIT`;
+    }, { timeout: 30_000 });
+    expect(await added).toMatchObject({ file: { name: 'waits.txt' } });
+    await prisma.botFile.deleteMany({ where: { botId: brickId, name: 'waits.txt' } });
   });
 
   // Each side stands still in the database, where the other can overtake it, for as long as the test likes

@@ -407,22 +407,33 @@ export async function deleteFileRowsIn(tx: Prisma.TransactionClient, where: Pris
 
 /**
  * One transaction that takes files out, under the lock every file delete shares. `first` takes the locks of one Brick: all
- * waiting on them is over before the shared one is taken, so a wait there holds up no other Brick's files. It writes
- * nothing. Everyone takes the two in this order: what holds the shared lock never waits for a Brick's.
+ * waiting on them is over before the shared one is taken, so a wait there holds up no other Brick's. It only takes locks and
+ * reads. Everyone takes the two in this order: what holds the shared lock never waits for a Brick's. Rows `work` needs may
+ * still be held by something else that touches several (a bot being deleted, files being moved to a saved id): where the two
+ * wait on each other and this one is ended, both run again from the start.
  */
 export async function inStoredDeletes<T>(
   work: (tx: Prisma.TransactionClient) => Promise<T>,
   { maxWait, first }: { maxWait?: number; first?: (tx: Prisma.TransactionClient) => Promise<unknown> } = {},
 ): Promise<T> {
-  return prisma.$transaction(
-    async (tx) => {
-      await first?.(tx);
-      await lockStoredDeletes(tx);
-      return work(tx);
-    },
-    { timeout: 120_000, ...(maxWait ? { maxWait } : {}) },
-  );
+  for (let again = 0; ; again++) {
+    try {
+      return await prisma.$transaction(
+        async (tx) => {
+          await first?.(tx);
+          await lockStoredDeletes(tx);
+          return work(tx);
+        },
+        { timeout: 120_000, ...(maxWait ? { maxWait } : {}) },
+      );
+    } catch (error) {
+      if (again === 2 || !lostDeadlock(error)) throw error;
+    }
+  }
 }
+
+/** The database ended this one as the loser of a deadlock: all of it was undone, so all of it may be done again. */
+const lostDeadlock = (error: unknown) => /40P01|deadlock detected/i.test(JSON.stringify((error as { meta?: unknown })?.meta ?? '') + String((error as { message?: unknown })?.message ?? ''));
 
 /** Takes one part of the matching rows that have a stored copy to list, and says how many that was. */
 async function deleteStoredPart(tx: Prisma.TransactionClient, where: Prisma.BotFileWhereInput): Promise<number> {
