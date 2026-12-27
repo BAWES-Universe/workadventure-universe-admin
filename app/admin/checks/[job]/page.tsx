@@ -173,6 +173,7 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
   const words = w.jobs[job];
   const [main] = views;
   const live = main?.live ?? null;
+  const resting = screen.resting[job];
   const tried = views.filter((view) => view.candidate);
   const candidate = tried[0]?.candidate ?? null;
   const back = views.filter((view) => view.rollbackTo);
@@ -229,7 +230,7 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
       {failure && <p role="alert" className="text-sm text-destructive">{failure}</p>}
 
       <section className={card} data-testid="in-use">
-        <h2 className="flex items-center gap-2 text-sm font-semibold">{live && <Dot tone="on" />}{w.inUse}</h2>
+        <h2 className="flex items-center gap-2 text-sm font-semibold">{live && <Dot tone={resting ? 'trying' : 'on'} />}{w.inUse}</h2>
         {live ? (
           <div>
             <p className="text-base font-semibold"><bdi>{modelOf(screen.connections, live).name}</bdi></p>
@@ -240,6 +241,13 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
           </div>
         ) : (
           <p className="text-sm text-muted-foreground">{words.none}</p>
+        )}
+        {resting && (
+          <div data-testid="resting">
+            <p className="text-sm font-semibold text-amber-700 dark:text-amber-300">{w.resting}</p>
+            {/* An overcharge has its own line below */}
+            {resting.problem !== 'overcharged' && <p className="text-sm text-muted-foreground">{resting.problem ? w.problems[resting.problem] : w.nothingToDo}</p>}
+          </div>
         )}
         {views.some((view) => view.overcharged) && <p role="alert" className="text-sm text-destructive">{w.overcharged}</p>}
         {job === 'community' && <p className="text-xs text-muted-foreground">{w.pageLimits}</p>}

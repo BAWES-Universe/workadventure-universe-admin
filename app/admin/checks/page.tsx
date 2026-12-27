@@ -21,6 +21,7 @@ function CheckRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
   const words = w.jobs[job];
   const slot = JOBS[job][0];
   const on = isOn(screen, job);
+  const resting = screen.resting[job];
   const count = (value: number) => value.toLocaleString(locale);
   const unsure = screen.unsureToday[slot] ?? 0;
   const said = job === 'community' && screen.slots.find((view) => view.slot === slot)?.live?.fallback ? w.unsureSecond : w.unsure[job];
@@ -34,11 +35,13 @@ function CheckRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
         <span className="grid min-w-0 flex-1 gap-0.5">
           <strong className="text-[15px] font-semibold">{words.question}</strong>
           <span className="text-sm text-muted-foreground">
-            {on ? `${w.today(count(screen.today[slot] ?? 0))} ${unsure ? said(unsure, count(unsure)) : w.noneUnsure}` : words.none}
+            {resting
+              ? (resting.problem ? w.problems[resting.problem] : w.nothingToDo)
+              : on ? `${w.today(count(screen.today[slot] ?? 0))} ${unsure ? said(unsure, count(unsure)) : w.noneUnsure}` : words.none}
           </span>
         </span>
-        <span className={'shrink-0 rounded-full px-3 py-1 text-xs font-semibold ' + (on ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-foreground/10 text-muted-foreground')}>
-          {on ? w.working : w.off}
+        <span className={'shrink-0 rounded-full px-3 py-1 text-xs font-semibold ' + (resting ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : on ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-foreground/10 text-muted-foreground')}>
+          {resting ? w.resting : on ? w.working : w.off}
         </span>
       </Link>
     </li>

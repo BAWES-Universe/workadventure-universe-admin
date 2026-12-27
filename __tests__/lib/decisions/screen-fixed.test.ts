@@ -1,19 +1,32 @@
-/** What the Automatic checks page says Universe fixed by itself, read from the last two days. */
+/** What the Automatic checks page says is resting now, and what Universe fixed by itself in the last two days. */
 import { decisionScreen } from '@/lib/decisions/screen';
 
 const events = jest.fn();
 const lines = jest.fn();
 const pages = jest.fn();
+const views = jest.fn();
+const selfTest = jest.fn();
+const overcharged = jest.fn();
+type Query = { take?: number; where: { revisionId?: string; createdAt?: unknown; reason?: { in: string[] } } };
+const asked: Query[] = [];
 jest.mock('@/lib/db', () => ({
   prisma: {
     decisionEvent: { findMany: (query: { where: { slot: string } }) => events(query.where.slot) },
-    decisionLog: { count: async () => 0, findMany: () => pages() },
-    voiceDecisionLog: { count: async () => 0, findMany: () => lines() },
+    decisionLog: { count: async () => 0, findMany: async (query: Query) => { asked.push(query); return (await pages()).slice(0, query.take); } },
+    voiceDecisionLog: {
+      count: async () => 0,
+      findMany: async (query: Query) => {
+        asked.push(query);
+        const rows: Array<{ reason: string }> = await lines();
+        return rows.filter((row) => !query.where.reason || query.where.reason.in.includes(row.reason)).slice(0, query.take);
+      },
+    },
   },
 }));
 jest.mock('@/lib/meter', () => ({ getMeterSettings: async () => ({ voiceCallsPerMinute: null }) }));
 jest.mock('@/lib/decisions/connections', () => ({ listConnections: async () => [], targetOf: async () => null }));
-jest.mock('@/lib/decisions/index', () => ({ decisionConfig: { views: async () => [] } }));
+jest.mock('@/lib/decisions/index', () => ({ decisionConfig: { views: () => views() } }));
+jest.mock('@/lib/decisions/store-prisma', () => ({ prismaDecisionStore: { isOvercharged: (id: string) => overcharged(id), lastSelfTest: (slot: string) => selfTest(slot) } }));
 jest.mock('@/lib/decisions/setup', () => ({ ceilingOf: () => null }));
 
 const NOW = new Date('2026-12-25T15:00:00Z');
@@ -25,6 +38,10 @@ beforeEach(() => {
   events.mockResolvedValue([]);
   lines.mockResolvedValue([]);
   pages.mockResolvedValue([]);
+  views.mockResolvedValue(['discover-check', 'voice-check'].map((slot) => ({ slot, live: { id: `${slot}-live`, providerId: 'conn' } })));
+  selfTest.mockResolvedValue(null);
+  overcharged.mockResolvedValue(false);
+  asked.length = 0;
 });
 
 const fixed = async () => (await decisionScreen(NOW)).fixed;
@@ -51,4 +68,48 @@ it('tells when a model got its test wrong, until a later run passed', async () =
     ? [{ evidence: { passed: null }, createdAt: at('08:00') }, { evidence: { passed: false }, createdAt: at('08:02') }, { evidence: { passed: true }, createdAt: at('12:00') }]
     : []));
   expect(await fixed()).toEqual([{ job: 'voice', why: 'wrong', from: at('08:02').toISOString(), back: at('12:00').toISOString() }]);
+});
+
+const resting = async () => (await decisionScreen(NOW)).resting;
+const failures = (reason: string) => voice(['09:00', 'addressed'], ['09:01', reason], ['09:02', reason], ['09:03', reason]);
+
+it('is resting after three lines in a row got no answer, and asks nothing of anyone', async () => {
+  lines.mockResolvedValue(failures('timeout'));
+  expect(await resting()).toEqual({ voice: { problem: null } });
+  // Read for the model in use, however long ago it was last asked
+  const last = asked.find((query) => query.where.revisionId === 'voice-check-live')!;
+  expect(last.where.createdAt).toBeUndefined();
+});
+
+it('is not resting once it answers again, or after it got its test right since', async () => {
+  lines.mockResolvedValue(voice(['09:01', 'timeout'], ['09:02', 'timeout'], ['09:03', 'timeout'], ['09:04', 'not_addressed']));
+  expect(await resting()).toEqual({});
+  lines.mockResolvedValue(failures('timeout'));
+  selfTest.mockImplementation(async (slot) => (slot === 'voice-check' ? { passed: true, finished: true, doubt: false, at: at('10:00') } : null));
+  const after = await decisionScreen(NOW);
+  expect(after.resting).toEqual({});
+  // Nothing says it is being fixed when it is not resting
+  expect(after.fixed).toEqual([]);
+});
+
+it('names what only the super admin can put right, and does not say it is being fixed by itself', async () => {
+  lines.mockResolvedValue(failures('key_refused'));
+  const page = (time: string) => ({ provider: 'fake-a', errorCode: 'provider_http_402', createdAt: at(time) });
+  pages.mockResolvedValue([page('09:03'), page('09:02'), page('09:01')]);
+  const screen = await decisionScreen(NOW);
+  expect(screen.resting).toEqual({ community: { problem: 'provider_http_402' }, voice: { problem: 'key_refused' } });
+  expect(screen.fixed).toEqual([]);
+});
+
+it('is resting while its made-up test is wrong, and while the model is left alone for charging too much', async () => {
+  selfTest.mockImplementation(async (slot) => (slot === 'discover-check' ? { passed: false, finished: true, doubt: false, at: at('10:00') } : null));
+  expect(await resting()).toEqual({ community: { problem: null } });
+  overcharged.mockResolvedValue(true);
+  expect(await resting()).toEqual({ community: { problem: 'overcharged' }, voice: { problem: 'overcharged' } });
+});
+
+it('says nothing is resting before a model is in use', async () => {
+  views.mockResolvedValue([]);
+  lines.mockResolvedValue(failures('timeout'));
+  expect(await resting()).toEqual({});
 });

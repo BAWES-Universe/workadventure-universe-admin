@@ -27,7 +27,7 @@ const reply = (data: unknown) => ({ ok: true, status: 200, json: async () => dat
 
 const slots = (extra: Partial<Record<string, Record<string, unknown>>> = {}) => ['discover-check', 'picture-check', 'voice-check'].map((slot) => view(slot, extra[slot]));
 const data = (extra: Record<string, unknown> = {}) => ({
-  slots: slots(), connections: [connection], today: {}, unsureToday: {}, fixed: [], testMicros: { conn: { 'voice-check': 900, 'discover-check': 700, 'picture-check': 800 } },
+  slots: slots(), connections: [connection], today: {}, unsureToday: {}, resting: {}, fixed: [], testMicros: { conn: { 'voice-check': 900, 'discover-check': 700, 'picture-check': 800 } },
   voicePerMinute: { value: 600, typed: false }, termsChecked: '2026-12-23', ...extra,
 });
 
@@ -80,6 +80,23 @@ describe('the Automatic checks page', () => {
     expect(screen.getByText('One step, once')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Add a decision model' }));
     expect(await screen.findByRole('dialog')).toBeTruthy();
+  });
+
+  it('never says Working about a check that is stopped', async () => {
+    answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), resting: { community: { problem: null }, voice: { problem: 'key_refused' } } }));
+    render(<AutomaticChecksPage />);
+    const community = await screen.findByTestId('decision-job-community');
+    expect(community.textContent).toContain('Resting');
+    expect(community.textContent).toContain('Nothing for you to do.');
+    expect(screen.getByTestId('decision-job-voice').textContent).toContain('The company refused the key.');
+    expect(screen.queryByText('Working')).toBeNull();
+  });
+
+  it('says a resting check is resting on its own page too', async () => {
+    params.job = 'voice';
+    answer(data({ slots: slots({ 'voice-check': live }), resting: { voice: { problem: null } } }));
+    render(<DecisionJobPage />);
+    expect((await screen.findByTestId('resting')).textContent).toBe('RestingNothing for you to do.');
   });
 
   it('tells what it fixed by itself, after the fact', async () => {
