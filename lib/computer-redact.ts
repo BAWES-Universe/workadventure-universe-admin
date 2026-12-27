@@ -39,8 +39,8 @@ const SECRET_SHAPES: readonly RegExp[] = [
   /(?<![A-Za-z0-9_])--?(?:password|passwd|token|secret|api-key|apikey|auth)\b(?:[=\s]+)\S/i,
   // curl -u name:password
   /(?:--user|-u)\s+\S+:\S/i,
-  // A login in an address: scheme://user:password@host
-  /[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+(?::[^\s/@]*)?@/i,
+  // A login in an address: scheme://user:password@host. Read from where the scheme's run of characters begins only, so a long word is walked once, not once from each of its letters
+  /(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/(?:[^\s/@:]+(?::[^\s/@]*)?|:[^\s/@]+)@/i,
 ];
 
 /** A long unbroken run of letters and digits with both: what keys and tokens look like, and also some file names, so only the run is hidden, never the whole label. */
@@ -58,23 +58,30 @@ const LINE_BREAKS = /\r\n?|[\u000b\u000c\u0085\u2028\u2029\t]/g;
  * a word; an ordinary word after "Basic" is nearly never padded Base64 of readable text with a colon, so "Basic information" and "Basic data" stay visible (CodeRabbit on #1025, d522f4b3 pass, N16).
  */
 const BASIC_RUN = /\bbasic\s+([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
-function basicCredential(text: string): boolean {
-  for (const found of text.matchAll(BASIC_RUN)) {
-    const run = found[1].replace(/-/g, '+').replace(/_/g, '/');
-    const bare = run.replace(/=+$/, '');
-    // Valid Base64: whole groups of four, with the padding the length needs (a run that is not is a word)
-    if (!/^[A-Za-z0-9+/]+$/.test(bare) || run.length % 4 !== 0 || run.length - bare.length > 2) continue;
-    try {
-      const bytes = Buffer.from(run, 'base64');
-      const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      // Canonical: the run is exactly what that text encodes to (a word whose last character carries stray bits is not an encoding of anything, and "Basic Zm9v" style words are not mistaken for one)
-      if (bytes.toString('base64') !== run) continue;
-      if (decoded.includes(':') && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(decoded)) return true;
-    } catch {
-      // Not text: a word that happens to be made of Base64 characters
-    }
+// A registry login kept as "auth": "..." or _auth=..., also with its value on the next line; often written without its padding
+const AUTH_RUN = /(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*["']?([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/=_-])/gi;
+const AUTH_OPEN = /(?<![A-Za-z0-9])_?auth["']?\s*[:=]\s*(?:(?:["']|[|>][0-9+-]{0,4})\s*)?(?:#.*)?$/i;
+
+function login(found: string, unpadded: boolean): boolean {
+  let run = found.replace(/-/g, '+').replace(/_/g, '/');
+  if (unpadded && !run.includes('=')) run += '='.repeat((4 - (run.length % 4)) % 4);
+  const bare = run.replace(/=+$/, '');
+  // Valid Base64: whole groups of four, with the padding the length needs (a run that is not is a word)
+  if (!/^[A-Za-z0-9+/]+$/.test(bare) || run.length % 4 !== 0 || run.length - bare.length > 2) return false;
+  try {
+    const bytes = Buffer.from(run, 'base64');
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    // Canonical: the run is exactly what that text encodes to (a word whose last character carries stray bits is not an encoding of anything, and "Basic Zm9v" style words are not mistaken for one)
+    if (bytes.toString('base64') !== run) return false;
+    return decoded.includes(':') && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(decoded);
+  } catch {
+    // Not text: a word that happens to be made of Base64 characters
+    return false;
   }
-  return false;
+}
+
+function basicCredential(text: string): boolean {
+  return [...text.matchAll(BASIC_RUN)].some((found) => login(found[1], false)) || [...text.matchAll(AUTH_RUN)].some((found) => login(found[1], true));
 }
 
 /** True when the text carries a shape that is a secret whatever else is around it (a key, a token, a credential in a header, flag or address, or a shell assignment, at the start of any of its lines). */
@@ -104,4 +111,512 @@ export function cleanStepLabel(label: string | null | undefined): string | null 
   const shown = oneLine.replace(TOKEN_LIKE, '…');
   const letters = Array.from(shown);
   return letters.length > STEP_LABEL_MAX ? `${letters.slice(0, STEP_LABEL_MAX - 1).join('').trimEnd()}…` : shown;
+}
+
+/** A secret's name, one definition for every rule here (lib/computer-look-script says the same). Every repeat has a limit, so a very long line stays quick. */
+const NAMES_SOURCE = String.raw`(?:(?:(?:password|passwd|passphrase|passcode|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key|(?:encryption|signing|master|session|jwt|stripe|client)[_-]?key)s?|token|authorization|x-auth-token|(?<![a-z])auth_config|(?:docker|registry)[_-]?auth[_-]?config|dockerconfigjson|dockercfg)\d{0,4}(?![a-z0-9])[A-Za-z0-9_-]{0,200}|(?<![a-z])(?:pass|pwd|pin|pw)(?![a-z0-9]))`;
+
+/** A password or key written as a setting in a file (`password: x`, `API_KEY = "x"`, `"token": "x"`, `PIN: 4821`), which the shapes above do not catch outside a command. */
+const NAMED_SECRET = new RegExp(NAMES_SOURCE + String.raw`["']?(?:\s{0,20}\])?\s*(?::|=>|=)\s*["']?[^\s"']`, 'i');
+/** Other ways a file writes one: a quoted name with its value after a comma, a Dockerfile setting, an environment variable such as STRIPE_KEY, a netrc login (lib/computer-look-script says the same). */
+const OTHER_SHAPES: readonly RegExp[] = [
+  new RegExp(NAMES_SOURCE + String.raw`["']\s{0,20},\s{0,20}["'][^\s"']`, 'i'),
+  new RegExp(String.raw`^\s{0,20}(?:ENV|ARG)\s+[A-Za-z0-9_.-]{0,80}?(?:` + NAMES_SOURCE + String.raw`|_key)\s+[^\s=]`, 'i'),
+  /[A-Z0-9]_KEY["']?(?:\s{0,20}\])?\s{0,20}[:=]\s{0,20}["']?[^\s"'=]/,
+  /^\s*password\s+\S+\s*$|\b(?:machine|login)\s+\S{1,200}\s+password\s+\S/i,
+];
+/** The header of an exported list of passwords: every line under it holds one. */
+const PASSWORD_LIST = /^\ufeff?(?:"?[A-Za-z0-9_ .-]{0,40}"?[,;\t]){0,30}"?(?:login[_ ]?)?password"?(?:[,;\t]"?[A-Za-z0-9_ .-]{0,40}"?){0,30}\s*$/i;
+/** Keys of services the label shapes above do not name. */
+const MORE_KEYS = /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|\bwhsec_[A-Za-z0-9]{8,}|\bglpat-[A-Za-z0-9_-]{8,}|\bAIza[A-Za-z0-9_-]{20,}|\bnpm_[A-Za-z0-9]{20,}/;
+const PRIVATE_KEY_BLOCK = /-----BEGIN[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]*?(?:-----END[A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|$)/g;
+
+/** A secret written over several lines: after a line that names one, what its value leaves open is hidden to its end. */
+const ASSIGNED = new RegExp(NAMES_SOURCE + String.raw`["']?\]?\s*(?::=|=>|=(?!=))`, 'gi');
+const MAPPED_AT = new RegExp(NAMES_SOURCE + String.raw`["']?(?:\s{0,20}\])?\s*:(?!=)`, 'gi');
+const FLAG_AT = /(?<![a-z0-9_])--?(?:password|passwd|token|secret|api-key|apikey|auth)\b(?:\s*=|\s)/gi;
+const CODE_LINE = /^\s*(?:if|elif|while|for|with|else|def|class|return|except|match|case)\b/;
+/** A value that starts on a later line: nothing, or only what opens one (asked of a value with no space around it). */
+const NO_VALUE = /^(?:[|>][0-9+-]{0,4}|"""|'''|["'`([{]|\\)?\s*(?:(?:#|\/\/).*)?$/;
+/** A setting written at the start of its line can run on to deeper lines. */
+const SETTING = new RegExp(String.raw`^\s*(?:-\s+)?["']?[A-Za-z0-9_.-]{0,200}` + NAMES_SOURCE + String.raw`["']?\s*[:=]`, 'i');
+const STRING_PREFIX = /(?<![A-Za-z0-9_])(?:[rbfu]|rb|br|fr|rf)$/i;
+/** What may follow a quote that only ends the text a name stands in, as in input("Password: "). */
+const CLEAN_END = /^(?:$|[\s)\],;}+.%:|&<>\\])/;
+
+/** What is still open of a secret's value, and which later lines belong to it. */
+interface Held {
+  indent: number;
+  quote: string | null;
+  depth: number;
+  next: boolean;
+  deeper: boolean;
+  items: boolean;
+}
+
+/** Reads on through a value: the quote still open, how many brackets are and where it stopped. It ends at a comma or a closing bracket that is not its own. With `until`, only the quotes are followed, up to there. */
+function leftOpen(text: string, quote: string | null, depth: number, at = 0, until?: number): { quote: string | null; depth: number; at: number } {
+  const end = until ?? text.length;
+  while (at < end) {
+    const mark = text[at];
+    if (quote) {
+      if (mark === '\\') at += 2;
+      else if (text.startsWith(quote, at)) {
+        at += quote.length;
+        quote = null;
+      } else at += 1;
+      continue;
+    }
+    // A quote inside a word is an apostrophe, unless the word is a string's prefix
+    if (`"'\``.includes(mark) && (at === 0 || !/[A-Za-z0-9]/.test(text[at - 1]) || STRING_PREFIX.test(text.slice(Math.max(0, at - 3), at)))) {
+      quote = text.startsWith(mark.repeat(3), at) ? mark.repeat(3) : mark;
+      at += quote.length;
+      continue;
+    }
+    if (until === undefined) {
+      if ((mark === '#' || text.startsWith('//', at)) && (at === 0 || /\s/.test(text[at - 1]))) break;
+      if ('([{'.includes(mark)) depth += 1;
+      else if (')]}'.includes(mark)) {
+        if (!depth) break;
+        depth -= 1;
+      } else if (mark === ',' && !depth) break;
+    }
+    at += 1;
+  }
+  return { quote, depth, at };
+}
+
+const indentOf = (line: string): number => line.length - line.trimStart().length;
+
+/** What one more line does to a secret being held: whether it is part of the secret, and what is held after it. */
+function carriedOn(held: Held, line: string): { part: boolean; held: Held | null } {
+  const slash = line.trimEnd().endsWith('\\');
+  if (held.quote || held.depth) {
+    const { quote, depth } = leftOpen(line, held.quote, held.depth);
+    return { part: true, held: { ...held, quote, depth, next: slash } };
+  }
+  if (!line.trim()) return { part: false, held };
+  const indent = indentOf(line);
+  const item = line.trimStart().startsWith('-') && indent === held.indent;
+  if (held.next || (held.deeper && indent > held.indent) || (held.items && item)) {
+    const { quote, depth } = leftOpen(line.trim(), null, 0);
+    return { part: true, held: { ...held, quote, depth, next: slash, items: held.items || (held.next && item) } };
+  }
+  return { part: false, held: null };
+}
+
+/** Where each secret's name on a line, with its separator, ends. */
+function namedEnds(line: string): number[] {
+  const ends = [ASSIGNED, FLAG_AT].flatMap((shape) => [...line.matchAll(shape)].map((found) => found.index + found[0].length));
+  if (!CODE_LINE.test(line)) {
+    const equals = line.indexOf('=');
+    ends.push(...[...line.matchAll(MAPPED_AT)].filter((found) => equals < 0 || found.index < equals).map((found) => found.index + found[0].length));
+  }
+  return ends.sort((a, b) => a - b);
+}
+
+/** A line that names a secret: whether it already holds part of a value that runs on, and what is left to hide after it. Every name on the line counts. */
+function opened(line: string): { part: boolean; held: Held | null } {
+  const ends = namedEnds(line);
+  if (ends.length === 0) return { part: false, held: null };
+  const last = ends[ends.length - 1];
+  let open: { quote: string | null; depth: number } = { quote: null, depth: 0 };
+  let begun = last;
+  let around: string | null = null;
+  let followed = 0;
+  let readTo = 0;
+  for (const end of ends) {
+    if (end < readTo) continue;
+    ({ quote: around, at: followed } = leftOpen(line, around, 0, followed, end));
+    let value = leftOpen(line, around, 0, end);
+    // A quote that does not end cleanly may as well open the value: read it both ways
+    const closer: number = around ? line.indexOf(around, end) : -1;
+    if (!(value.quote || value.depth) && around && closer >= 0 && !CLEAN_END.test(line.slice(closer + around.length, closer + around.length + 1))) value = leftOpen(line, null, 0, end);
+    open = { quote: value.quote, depth: value.depth };
+    readTo = value.at;
+    if (value.quote || value.depth) {
+      begun = end;
+      break;
+    }
+  }
+  const empty = NO_VALUE.test(line.slice(last).trim());
+  const slash = line.trimEnd().endsWith('\\');
+  const part = Boolean(open.quote || open.depth || slash) && !NO_VALUE.test(line.slice(begun).trim());
+  return { part, held: { indent: indentOf(line), ...open, next: slash || (empty && !open.quote && !open.depth), deeper: empty || SETTING.test(line), items: false } };
+}
+
+/** A setting written as two entries of one record, as `- name: DB_PASSWORD` then `value: x`, or in JSON: the value is hidden, whichever of the two comes first. */
+const PAIR_NAME = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?[A-Za-z0-9_-]{0,40}?(name|key|label)["']?\s*[:=]\s*["']?([^"'\n,{}]{1,200})/gi;
+const PAIR_VALUE = /(?:^\s*(?:-\s+)?|[{,]\s*)["']?[A-Za-z0-9_-]{0,40}?value["']?\s*[:=]/gi;
+/** Lines that say nothing about where a record ends: comments, and the lines of a template. */
+const ASIDE = /^\s*(?:#|\/\/|\/\*|\*|<!--|--(?!\S)|;|\{\{)/;
+/** A line that opens a record of its own with a bracket. */
+const OPENS = /^\s*(?:\},?\s*)?\{/;
+/** Request headers that carry a login, written as such a pair. */
+const HEADER_NAME = /^(?:(?:set-)?cookie2?|(?:proxy-)?authorization)$/i;
+/** How far a record is followed from its name, each way, and how many lines are walked that way in all: past either, where the record ends is not known, so every value written as a pair is hidden. */
+const RECORD_LINES = 200;
+const WALKED_LINES = 200_000;
+
+const secretNamed = (word: string): boolean => namesSecret(word.trim()) || HEADER_NAME.test(word.trim());
+
+type Line = { indent: number; aside: boolean; names: Set<string>; value: number | null; braces: number };
+
+const braces = (text: string): number => text.split('{').length - text.split('}').length;
+const contentOf = (line: string): number => line.length - line.replace(/^[ \t-]+/, '').length;
+
+function pairLines(lines: string[]): Set<number> {
+  const hidden = new Set<number>();
+  const seen = new Map<number, Line>();
+  let walked = 0;
+  let lost = false;
+  // The line of the value, and the lines it runs on to
+  const valueAt = (at: number, end: number) => {
+    if (hidden.has(at)) return;
+    hidden.add(at);
+    const rest = lines[at].slice(end);
+    let { quote, depth } = leftOpen(rest, null, 0);
+    const deeper = NO_VALUE.test(rest.trim());
+    const indent = indentOf(lines[at]);
+    let after = at + 1;
+    if (!rest.trim()) {
+      // Nothing beside it: a quoted value or a bracket on the next line is it, however far that is indented
+      let next = after;
+      while (next < lines.length && !lines[next].trim()) next++;
+      if (next < lines.length && /^["'`[{]/.test(lines[next].trim())) {
+        ({ quote, depth } = leftOpen(lines[next].trim(), null, 0));
+        for (; after <= next; after++) hidden.add(after);
+      }
+    }
+    for (; after < lines.length && !hidden.has(after) && (quote || depth || (deeper && (!lines[after].trim() || indentOf(lines[after]) > indent))); after++) {
+      if (quote || depth) ({ quote, depth } = leftOpen(lines[after], quote, depth));
+      hidden.add(after);
+    }
+  };
+  // A line's indent, whether it is aside, the kinds of name and the first value written on it, and how many more brackets it opens than it closes
+  const read = (at: number): Line => {
+    let found = seen.get(at);
+    if (!found) {
+      const line = lines[at];
+      const value = /value/i.test(line) ? line.matchAll(PAIR_VALUE).next().value : undefined;
+      found = {
+        indent: indentOf(line),
+        aside: ASIDE.test(line),
+        names: new Set(/name|key|label/i.test(line) ? [...line.matchAll(PAIR_NAME)].map((one) => one[1].toLowerCase()) : []),
+        value: value ? value.index + value[0].length : null,
+        braces: braces(line),
+      };
+      seen.set(at, found);
+    }
+    return found;
+  };
+  // From a name, through the lines of its record one way. Brackets only ever make a record longer: while more are open than closed, a name of the same kind is one inside it
+  const walk = (at: number, word: string, step: 1 | -1, open: number) => {
+    const column = contentOf(lines[at]);
+    let depth = open;
+    for (let other = at + step, far = 0; far < RECORD_LINES && other >= 0 && other < lines.length; other += step, far++) {
+      walked++;
+      const text = lines[other].trim();
+      if (!text) continue;
+      const line = read(other);
+      // Going back, the item's own first line is the last of it
+      const first = step < 0 && text.startsWith('-') && contentOf(lines[other]) === column;
+      if (!line.aside && !first) {
+        if (line.indent < column) return;
+        if (depth <= 0 && line.indent <= column && line.names.has(word)) return;
+      }
+      if (line.value !== null) valueAt(other, line.value);
+      if (first) return;
+      depth = Math.max(0, depth + step * line.braces);
+    }
+    // Out of reach with more of the text still to go: the end of the record was never found
+    const beyond = at + step * (RECORD_LINES + 1);
+    if (beyond >= 0 && beyond < lines.length) lost = true;
+  };
+  for (const [at, line] of lines.entries()) {
+    if (!/name|key|label/i.test(line)) continue;
+    const named = [...line.matchAll(PAIR_NAME)].filter((found) => secretNamed(found[2]));
+    if (!named.length) continue;
+    const beside = line.matchAll(PAIR_VALUE).next().value;
+    if (beside) valueAt(at, beside.index + beside[0].length);
+    for (const found of named.length > 1 ? [named[0], named[named.length - 1]] : named) {
+      const word = found[1].toLowerCase();
+      const before = line.slice(0, found.index + found[0].toLowerCase().indexOf(word));
+      walk(at, word, 1, Math.max(0, braces(line.slice(found.index + found[0].length))));
+      if (!line.trimStart().startsWith('-') && !OPENS.test(line)) walk(at, word, -1, Math.max(0, -braces(before)));
+    }
+    if (lost || walked > WALKED_LINES) {
+      lines.forEach((one, other) => {
+        const found = one.matchAll(PAIR_VALUE).next().value;
+        if (found) valueAt(other, found.index + found[0].length);
+      });
+      break;
+    }
+  }
+  return hidden;
+}
+
+/**
+ * Secrets written as markup are found in the text as a whole, never line by line: a tag or an element is one unit, and an element reaches past its line only to its own closing tag
+ * (lib/computer-look-script says the same).
+ */
+// The name is taken whole before anything after it is tried, so a long run that never closes is read once
+const MARKUP = /<(\/?)([\p{L}_][\p{L}\p{N}_.:-]*)(?![\p{L}\p{N}_.:-])([^<>"']*(?:(?:"[^"<]*"|'[^'<]*')[^<>"']*)*)>/gu;
+const ATTRIBUTE = /(?<![\p{L}\p{N}_.:-])([\p{L}\p{N}_.:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>]+)/gu;
+/** A closed comment; one that never closes is only text, and each try stops at the next one, so many of them stay quick. */
+const COMMENT = /<!--[^<-]*(?:(?:<(?!!--)|-(?!->))[^<-]*)*-->/g;
+const ENTITY = /&(?:(lt|#0{0,6}60|#x0{0,6}3c)|(gt|#0{0,6}62|#x0{0,6}3e)|(quot|#0{0,6}34|#x0{0,6}22));/gi;
+const QUOTED = /=\s*(?:"[^"\n]*"|'[^'\n]*')/g;
+const SECRET_WORD = new RegExp(NAMES_SOURCE, 'i');
+const CAMEL = /(?<=[a-z])(?=[A-Z])/g;
+const ONE_WORD_LINE = /[^\s<]+[ \t\r]*(?=\n|$)/y;
+/** Parts of a web page: one of these named for a password box holds the page's words, not the password. */
+/** Elements that are a value: named by their id for a secret, their own words are it. And those inside such a one that carry its value. */
+const CARRIERS = ['constructor-arg', 'string', 'value'];
+const PAGE_TAGS = ['a', 'article', 'aside', 'body', 'br', 'button', 'dialog', 'div', 'fieldset', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'html', 'img', 'input', 'label', 'li', 'link', 'main', 'meta',
+  'nav', 'ol', 'p', 'section', 'select', 'span', 'svg', 'table', 'tbody', 'td', 'textarea', 'tr', 'ul'];
+
+interface Tag {
+  kind: 'open' | 'close' | 'self';
+  start: number;
+  end: number;
+  name: string;
+  attributes: string;
+}
+
+/** What an id can name without what is inside being a setting's value: parts of a page, of a drawing or of a written work. */
+const PAGE_PARTS = new Set([...PAGE_TAGS, ...('abbr blockquote canvas caption chapter circle defs desc details em figcaption figure g head iframe legend line marker mask menu meter noscript optgroup output path pattern progress rect '
+  + 'small strong summary symbol tbody template tfoot th thead title tspan use video audio').split(' ')]);
+/** A value that only names another: a resource or a template's variable; unquoted, an expression in page code. */
+const REFERENCE = /^(?:@\+?(?:[\w.]+:)?[a-z]+\/[\w.]+|\{\{\s*[\w.]*\s*\}\}|\$\{[A-Za-z_][\w.]*\})$/;
+const EXPRESSION = /^\{[A-Za-z_$][\w$.?]*\}$/;
+const points = (value: string, quoted: boolean): boolean => REFERENCE.test(value) || (!quoted && EXPRESSION.test(value.replace(/\/+$/, '')));
+
+/** Also when the word is joined on in camel case, as passwordHash. */
+const namesSecret = (word: string): boolean => SECRET_WORD.test(word) || SECRET_WORD.test(word.replace(CAMEL, '_'));
+const localName = (name: string): string => name.slice(name.lastIndexOf(':') + 1).toLowerCase();
+
+function lineBreaks(text: string): number[] {
+  const ends: number[] = [];
+  for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) ends.push(at);
+  return ends;
+}
+
+/** The line a place is on. */
+function lineOf(ends: number[], place: number): number {
+  let low = 0;
+  let high = ends.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (ends[middle] < place) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+/**
+ * The stretches of a text that hold a secret written as markup. It is read as it is, with escaped markup read as markup, and with signs inside quoted values set aside (every place
+ * stays where it was).
+ */
+function markupSpans(text: string): [number, number][] {
+  const readings = [text];
+  const unescaped = text.replace(ENTITY, (whole: string, less?: string, more?: string) => {
+    const pad = ' '.repeat(whole.length - 1);
+    return `${pad}${less ? '<' : more ? '>' : '"'}`;
+  });
+  if (unescaped !== text) readings.push(unescaped);
+  for (const reading of [...readings]) {
+    const plain = reading.replace(QUOTED, (value) => value.replace(/[<>]/g, '_'));
+    if (plain !== reading) readings.push(plain);
+  }
+  const ends = lineBreaks(text);
+  const spans: [number, number][] = [];
+  for (const reading of readings) {
+    for (const span of tagSpans(reading.replace(COMMENT, (comment) => ' '.repeat(comment.length)), ends)) spans.push(span);
+    // What was commented out is read too, on its own
+    for (const comment of reading.matchAll(COMMENT)) {
+      const at = comment.index + 4;
+      const inner = comment[0].slice(4, -3);
+      for (const [start, end] of tagSpans(inner, lineBreaks(inner))) spans.push([at + start, at + end]);
+    }
+  }
+  return spans;
+}
+
+function tagSpans(flat: string, ends: number[]): [number, number][] {
+  const tags: Tag[] = [];
+  for (const found of flat.matchAll(MARKUP)) {
+    const [all, slash, name, attributes] = found;
+    tags.push({ kind: slash ? 'close' : attributes.trimEnd().endsWith('/') ? 'self' : 'open', start: found.index, end: found.index + all.length, name, attributes });
+  }
+  const waiting = new Map<string, number[]>();
+  const partner = new Map<number, number>();
+  tags.forEach((tag, at) => {
+    if (tag.kind === 'open') {
+      const same = waiting.get(tag.name);
+      if (same) same.push(at);
+      else waiting.set(tag.name, [at]);
+    } else if (tag.kind === 'close') {
+      const open = waiting.get(tag.name)?.pop();
+      if (open !== undefined) partner.set(open, at);
+    }
+  });
+  const parent = new Map<number, number>();
+  const values = new Map<number, number[]>();
+  const around: number[] = [];
+  tags.forEach((tag, at) => {
+    while (around.length && partner.get(around[around.length - 1])! <= at) around.pop();
+    if (tag.kind === 'close') return;
+    const holder = around[around.length - 1];
+    if (holder !== undefined) {
+      parent.set(at, holder);
+      if (localName(tag.name) === 'value') {
+        const same = values.get(holder);
+        if (same) same.push(at);
+        else values.set(holder, [at]);
+      }
+    }
+    if (partner.has(at)) around.push(at);
+  });
+  const whole = (at: number): [number, number] => {
+    const closing = partner.get(at);
+    return [tags[at].start, closing === undefined ? tags[at].end : tags[closing].end];
+  };
+  // How many stretches of bare words lie before each tag
+  const words = [0];
+  tags.forEach((tag, at) => {
+    const gap = at + 1 < tags.length ? flat.slice(tag.end, tags[at + 1].start) : '';
+    words.push(words[at] + (gap.trim() && gap.replace(COMMENT, '').replace(/\{\s*[A-Za-z_$][\w$.?]*\s*\}/g, '').trim() ? 1 : 0));
+  });
+  const spans: [number, number][] = [];
+  const seen = new Set<number>();
+  // The elements named by their id for a secret, and the tags inside one
+  const byId = new Set<number>();
+  const under = new Set<number>();
+  tags.forEach(({ kind, start, end, name, attributes }, at) => {
+    if (kind === 'close') return;
+    const closing = partner.get(at);
+    const last = closing === undefined ? null : tags[closing].end;
+    const leaf = closing === at + 1;
+    const inner = leaf ? flat.slice(end, tags[at + 1].start) : '';
+    const oneWord = inner.trim().length > 0 && !/\s/.test(inner.trim());
+    const local = localName(name);
+    const pairs = [...attributes.matchAll(ATTRIBUTE)].map((found) => ({ key: localName(found[1]), written: found[1], value: found[2].replace(/^["']+|["']+$/g, ''), quoted: /^["']/.test(found[2]) }));
+    const literal = pairs.filter((pair) => pair.value && !points(pair.value, pair.quoted));
+    // An element named for a secret, as <password>...</password>
+    if (SECRET_WORD.test(name)) {
+      if (last !== null) spans.push([start, last]);
+      else {
+        // Never closed: the one word written straight after it, when the tag begins its line
+        const line = lineOf(ends, start);
+        ONE_WORD_LINE.lastIndex = end;
+        if (ONE_WORD_LINE.test(flat) && !flat.slice(line ? ends[line - 1] + 1 : 0, start).trim()) spans.push([start, ONE_WORD_LINE.lastIndex]);
+      }
+      if (pairs.length) spans.push([start, end]);
+    } else if (leaf && inner.trim() && last !== null && namesSecret(name)) spans.push([start, last]);
+    // A tag that carries one: password="x", or a password box with its value
+    const holds = pairs.some((pair) => pair.key === 'value' && pair.value);
+    const boxed = holds && pairs.some((pair) => pair.key === 'type' && pair.value.toLowerCase() === 'password');
+    if (boxed || pairs.some((pair) => pair.value && namesSecret(pair.written))) spans.push([start, end]);
+    // A tag that says it is one: key="password", with the value beside it or inside it. An id names what it is on: a value beside it is hidden, and so is all that a data element holds.
+    // An id that only points at a resource names a control, so it hides a value written beside it and no more
+    const called = pairs.some((pair) => (pair.key === 'name' || pair.key === 'key') && namesSecret(pair.value));
+    const named = pairs.some((pair) => pair.key === 'id' && namesSecret(pair.value));
+    const known = literal.some((pair) => pair.key === 'id' && namesSecret(pair.value));
+    const carries = literal.some((pair) => pair.key === 'value' || pair.key === 'text');
+    const holder = parent.get(at);
+    if (holder !== undefined && (byId.has(holder) || under.has(holder))) {
+      under.add(at);
+      if (carries) spans.push([start, end]);
+      if (CARRIERS.includes(local)) spans.push(whole(at));
+    }
+    if (known) byId.add(at);
+    if (called || (named && carries)) spans.push([start, end]);
+    // A part of a page or of a picture, and a component that holds no words of its own, stay readable
+    const part = (PAGE_PARTS.has(local) && !(local === 'template' && leaf && inner.trim())) || (/^\p{Lu}/u.test(name) && closing !== undefined && words[closing] === words[at]);
+    if (last !== null && ((called && (!PAGE_TAGS.includes(local) || oneWord)) || (known && (oneWord || !part)))) spans.push([start, last]);
+    // A name and then its value, as <key>password</key><string>x</string>; also a <value> anywhere beside it
+    if ((local === 'key' || local === 'name') && leaf && last !== null && namesSecret(inner)) {
+      spans.push([start, last]);
+      const next = tags[at + 2];
+      if (next && next.kind !== 'close' && !flat.slice(last, next.start).trim()) {
+        if (partner.has(at + 2)) spans.push(whole(at + 2));
+        else {
+          const value = /\S/g;
+          value.lastIndex = next.end;
+          if (value.test(flat)) {
+            const line = lineOf(ends, value.lastIndex - 1);
+            spans.push([next.start, line < ends.length ? ends[line] : flat.length]);
+          } else spans.push(whole(at + 2));
+        }
+      }
+      if (holder !== undefined && !seen.has(holder) && !PAGE_TAGS.includes(localName(tags[holder].name))) {
+        seen.add(holder);
+        for (const one of values.get(holder) ?? []) spans.push(whole(one));
+      }
+    }
+  });
+  return spans;
+}
+
+/** The numbers of the lines of a text that hold a secret written as markup. */
+function markupLines(text: string): Set<number> {
+  const ends = lineBreaks(text);
+  const lines = new Set<number>();
+  let done = 0;
+  for (const [start, end] of markupSpans(text).sort((a, b) => a[0] - b[0])) {
+    const last = lineOf(ends, Math.max(start, end - 1));
+    for (let line = Math.max(lineOf(ends, start), done); line <= last; line++) lines.add(line);
+    done = Math.max(done, last + 1);
+  }
+  return lines;
+}
+
+/** What stands in place of a line that is not shown. */
+export const HIDDEN_LINE = '[a line with a password or key is not shown]';
+
+/**
+ * Text read from a file on a Brick's computer, with every line that carries a password or a key left out. Unlike a step's label, one such line never hides the rest:
+ * this is the owner's own file, and code full of plain assignments (`total=5`) stays readable. A secret written over several lines is left out to its end.
+ */
+export function redactFileText(text: string): string {
+  let held: Held | null = null;
+  const readable = text.replace(PRIVATE_KEY_BLOCK, HIDDEN_LINE);
+  const markup = markupLines(readable);
+  for (const number of pairLines(readable.split('\n'))) markup.add(number);
+  // The line after an "auth": that holds its login
+  let authOpen = false;
+  let listed = false;
+  return readable
+    .split('\n')
+    .map((line, number) => {
+      // A line may end the Windows way: it is judged without that
+      const ending = line.endsWith('\r') ? '\r' : '';
+      const bare = line.slice(0, line.length - ending.length);
+      let carried = false;
+      if (authOpen && bare.trim()) {
+        carried = basicCredential(`auth: ${bare.trim().replace(/^["']+/, '')}`);
+        authOpen = false;
+      }
+      if (AUTH_OPEN.test(bare)) authOpen = true;
+      if (held) {
+        const on = carriedOn(held, bare);
+        carried ||= on.part;
+        held = on.held;
+      }
+      if (!held?.quote && !held?.depth) {
+        const start = opened(bare.replace(CAMEL, '-'));
+        if (start.held) {
+          carried ||= start.part;
+          held = held ? { ...start.held, indent: Math.min(start.held.indent, held.indent), next: start.held.next || held.next, deeper: start.held.deeper || held.deeper, items: held.items } : start.held;
+        }
+      }
+      // A name joined on in camel case, as secretKey, is read as its words as well
+      const words = bare.replace(CAMEL, '-');
+      const shaped = SECRET_SHAPES.slice(1).some((shape) => shape.test(bare)) || [bare, words].some((one) => NAMED_SECRET.test(one) || OTHER_SHAPES.some((shape) => shape.test(one))) || MORE_KEYS.test(bare) || basicCredential(bare);
+      const hide = listed || markup.has(number) || carried || shaped;
+      if (number === 0 && /[,;\t]/.test(bare) && PASSWORD_LIST.test(bare)) listed = true;
+      return hide ? HIDDEN_LINE + ending : line;
+    })
+    .join('\n');
 }
