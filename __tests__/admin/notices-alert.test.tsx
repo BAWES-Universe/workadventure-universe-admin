@@ -159,10 +159,11 @@ describe('NoticesAlert', () => {
       open.mockRestore();
     });
 
-    it('leads a rejected key to the bot’s page instead, with no Reconnect button', async () => {
+    it('leads a refused key to the bot’s page instead, with no Reconnect button', async () => {
       answer([{ ...lost([server('s3', 'Tavily', 'key', '2026-11-05T09:54:00.000Z')], '/admin/bots/bot-1/mcp-servers'), badge: 'Key rejected' }]);
       render(<NoticesAlert />);
-      expect(await screen.findByText('Key rejected')).toBeTruthy();
+      // The words are made from the servers on the notice, so a notice written before reads the same as a new one
+      expect(await screen.findByText('Key refused')).toBeTruthy();
       expect(screen.getByRole('link', { name: /Tavily Researcher can’t use Tavily/ }).getAttribute('href')).toBe('/admin/bots/bot-1/mcp-servers');
       expect(screen.queryByRole('button', { name: /Reconnect/ })).toBeNull();
     });

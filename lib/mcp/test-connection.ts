@@ -1,7 +1,9 @@
 import { decryptApiKey } from '@/lib/encryption';
-import { extractErrorCode, readBodyWithLimit, truncateDetail, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
+import { extractErrorCode, readBodyWithLimit, truncateDetail, MAX_ERROR_BODY_BYTES, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
 import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
+import { keyHeaderFor } from '@/lib/mcp/key-header';
+import { DOWN, readsAsRefusal, refusedAtTheDoor, refusedOnFailure, saysOnlyDown } from '@/lib/mcp/refusal';
 
 interface McpToolDescriptor {
   name?: string;
@@ -245,6 +247,11 @@ interface McpTestFailureDetail {
   errorCode?: string | null;
   wwwAuthenticate?: string | null;
   errorBody?: string | null;
+  /** For a busy or gateway code only: whether the whole answer says nothing but that (see saysOnlyDown). Not stored. */
+  downOnly?: boolean;
+  /** Read from the whole body before it was cut: a call, or the door (opening and list), turned the caller away. Not stored. */
+  refusedOnCall?: boolean;
+  refusedAtDoor?: boolean;
 }
 
 /**
@@ -258,6 +265,8 @@ function failureFields(source: McpTestFailureDetail) {
     errorCode: source.errorCode ?? null,
     wwwAuthenticate: source.wwwAuthenticate ?? null,
     errorBody: source.errorBody ?? null,
+    ...(source.downOnly === undefined ? {} : { downOnly: source.downOnly }),
+    ...(source.refusedAtDoor ? { refusedAtDoor: true } : {}),
   };
 }
 
@@ -282,12 +291,17 @@ async function describeFailure(
   errorCode: string | null;
   wwwAuthenticate: string | null;
   errorBody: string | null;
+  downOnly?: boolean;
+  refusedOnCall?: boolean;
+  refusedAtDoor?: boolean;
 }> {
   // Read through a byte cap: this is a server the operator configured but does not
   // control, and a failing endpoint that streams megabytes would otherwise be buffered
   // in full before truncateDetail ever sees it. Covers both failure call sites, the
   // direct response and the followed redirect, which both land here without a body.
-  const rawBody = withoutSecrets(responseBody ?? (await readBodyWithLimit(response)), secrets);
+  let whole = true;
+  const read = responseBody ?? (await readBodyWithLimit(response, undefined, () => (whole = false)));
+  const rawBody = withoutSecrets(read, secrets);
   // What is read out of the body is cleaned again: a secret written in JSON's own spelling is plain text once it is read out
   const readCode = extractErrorCode(rawBody);
   const errorCode = readCode === null ? null : withoutSecrets(readCode, secrets);
@@ -296,9 +310,15 @@ async function describeFailure(
   // endpoint can echo credential material there, and it can be arbitrarily long. This
   // also sanitises the value embedded in `error`, which is what the panel displays.
   const statusText = truncateDetail(withoutSecrets(response.statusText, secrets)) || '';
+  const error = `HTTP ${response.status}${statusText ? `: ${statusText}` : ''}${errorCode ? ` \u2014 ${errorCode}` : ''}`;
   return {
     success: false,
-    error: `HTTP ${response.status}${statusText ? `: ${statusText}` : ''}${errorCode ? ` \u2014 ${errorCode}` : ''}`,
+    error,
+    // Judged here, before the body is cut to what is kept
+    // Never for an answer that was not read to its end: what was left out may be about the caller
+    ...(DOWN.has(response.status) ? { downOnly: whole && saysOnlyDown(error, rawBody) } : {}),
+    ...(refusedOnFailure(rawBody, response.status) ? { refusedOnCall: true } : {}),
+    ...(refusedAtTheDoor(rawBody, response.status) ? { refusedAtDoor: true } : {}),
     status: response.status,
     statusText,
     errorCode,
@@ -309,12 +329,42 @@ async function describeFailure(
   };
 }
 
-/** What a server's error answer says, redacted and cut like every other text a server sends back: it may echo the credentials it was sent. */
-function rpcErrorText(error: unknown, secrets: Secrets): string {
+/** What a server's error answer says, redacted and bounded but not yet cut to what is kept: whether it is a refusal is read from this. */
+function rpcErrorWords(error: unknown, secrets: Secrets): string {
   const message = error && typeof error === 'object' ? (error as { message?: unknown }).message : undefined;
   // The message is cleaned as it reads; the JSON of the whole error is cleaned in its own spelling (the secret's JSON form), then again as text
   const text = typeof message === 'string' && message ? message : withoutSecrets(JSON.stringify(error), secrets);
-  return truncateDetail(withoutSecrets(text, secrets)) ?? 'unknown error';
+  return withoutSecrets(text, secrets).slice(0, MAX_ERROR_BODY_BYTES);
+}
+
+/** The same, redacted and cut like every other text a server sends back: it may echo the credentials it was sent. */
+function rpcErrorText(error: unknown, secrets: Secrets): string {
+  return truncateDetail(rpcErrorWords(error, secrets)) ?? 'unknown error';
+}
+
+/** Marks a list or opening that answered with an error whose words, in whole, turn the caller away. */
+const doorMark = (error: unknown, secrets: Secrets): { refusedAtDoor?: boolean } => (refusedAtTheDoor(rpcErrorWords(error, secrets), undefined) ? { refusedAtDoor: true } : {});
+
+/** Reads the answer of one tool call for whether the app accepted who asked. Its words are cleaned of the secrets like every other. */
+function outcomeOfCall(answer: { success: boolean; data?: Record<string, unknown>; status?: number; errorBody?: string | null; refusedOnCall?: boolean }, secrets: Secrets): McpCallOutcome {
+  if (!answer.success) {
+    // 401 says who asked was not accepted. A 403 may be a permission for that one thing, so it counts only when the words say the key is wrong
+    const refused = answer.status === 401 || !!answer.refusedOnCall || refusedOnFailure(answer.errorBody ?? '', answer.status);
+    return { result: refused ? 'refused' : 'other', status: answer.status ?? null, errorBody: answer.errorBody ?? null };
+  }
+  const data = answer.data;
+  if (data?.error) {
+    return { result: readsAsRefusal(rpcErrorWords(data.error, secrets)) ? 'refused' : 'other', errorBody: rpcErrorText(data.error, secrets) };
+  }
+  const result = data?.result as { isError?: unknown; content?: unknown } | undefined;
+  if (!result || typeof result !== 'object') return { result: 'other' };
+  if (result.isError !== true) return { result: 'ok' };
+  const words = (Array.isArray(result.content) ? result.content : [])
+    .map((item) => (item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string' ? (item as { text: string }).text : ''))
+    .join(' ')
+    .trim();
+  const cleaned = truncateDetail(withoutSecrets(words, secrets));
+  return { result: readsAsRefusal(words) ? 'refused' : 'other', errorBody: cleaned };
 }
 
 /** How long closing a session may take, the whole of it: the check of the address, the name lookup and the request. */
@@ -344,13 +394,51 @@ async function closeSession(session: { id: string; origin: string; url: string }
   }
 }
 
-/** Calls initialize and tools/list on an app's link with its stored sign-in (decrypted here only), through the same address guards at every hop. */
-export async function testMcpConnection(server: { serverUrl: string; authType: string; authConfig: string | null; headers?: Record<string, string> | null }): Promise<{
+/** What one real call to the app came to. `refused`: the app did not accept who asked. `other`: it says nothing about that. */
+export interface McpCallOutcome {
+  result: 'ok' | 'refused' | 'other';
+  status?: number | null;
+  errorBody?: string | null;
+}
+
+// The app's label alone is its own word for itself: the name has to say reading too, and name nothing that changes things
+const READING = new Set(['whoami', 'who', 'me', 'get', 'list', 'search', 'read', 'find', 'describe', 'show', 'fetch', 'count', 'view', 'lookup', 'ping']);
+const CHANGING = new Set(['create', 'delete', 'remove', 'update', 'send', 'add', 'set', 'write', 'insert', 'upsert', 'execute', 'run', 'publish', 'generate', 'start', 'stop', 'cancel', 'reset', 'rotate', 'revoke', 'clear', 'purge', 'destroy', 'drop']);
+
+/** Whether the name is a reading one: a reading word first (or second, after the app's own prefix) and no changing word. */
+function namedAsReading(name: string): boolean {
+  const words = name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return words.slice(0, 2).some((word) => READING.has(word)) && !words.some((word) => CHANGING.has(word));
+}
+
+/** A tool that only reads and needs nothing typed in: safe to call to see whether a key is accepted. */
+function onlyReads(tool: McpToolDescriptor, shape: McpToolShape): boolean {
+  const notes = tool.annotations as { readOnlyHint?: unknown; destructiveHint?: unknown } | undefined;
+  return notes?.readOnlyHint === true && notes.destructiveHint !== true && namedAsReading(shape.name) && !shape.inputs.some((input) => input.required);
+}
+
+/** The tool to call among those that only read: one that asks who or what there is, when the app has one. */
+const probeOf = (names: readonly string[]): string | undefined => names.find((name) => /^(whoami|who_am_i|me|get_me|get_current\w*|list[_-]\w*)$/i.test(name)) ?? names[0];
+
+/**
+ * Calls initialize and tools/list on an app's link with its stored sign-in (decrypted here only), through the same address guards at
+ * every hop. With `call`, that tool is also called once, with nothing typed in, and `called` says whether the app accepted who asked.
+ */
+export async function testMcpConnection(
+  server: { serverUrl: string; authType: string; authConfig: string | null; headers?: Record<string, string> | null; keyHeader?: string | null },
+  options: { call?: string } = {},
+): Promise<{
   success: boolean;
   toolCount: number;
   toolNames: string[];
   /** What each tool takes and gives back, by field name (see McpToolShape). */
   tools?: McpToolShape[];
+  /** A tool that only reads and takes no input, when the app lists one (see onlyReads). */
+  probe?: string;
+  /** The words of the failed answer, read whole, turn the caller away (see refusedAtTheDoor). Not stored. */
+  refusedAtDoor?: boolean;
+  /** What the call asked for with `call` came to. */
+  called?: McpCallOutcome;
   /** True when the app has more pages of tools than are read: the list is the first pages, not everything. */
   incomplete?: boolean;
   /** Something to say beside a result that worked (an app that names a protocol version this check does not know). */
@@ -361,6 +449,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
   errorCode?: string | null;
   wwwAuthenticate?: string | null;
   errorBody?: string | null;
+  downOnly?: boolean;
 }> {
   // Decrypt authConfig if present
   let authValue: string | null = null;
@@ -406,8 +495,6 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
   const headers: Record<string, string> = { ...FIXED_HEADERS };
   if ((server.authType === 'bearer' || server.authType === 'oauth') && authValue) {
     headers['Authorization'] = `Bearer ${authValue}`;
-  } else if (server.authType === 'api-key' && authValue) {
-    headers['X-API-Key'] = authValue;
   }
 
   // Merge user-configured custom headers (e.g., multi-tenancy, versioning, Cloudflare bypass)
@@ -417,6 +504,12 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         headers[key] = value;
       }
     }
+  }
+
+  // The key goes under the App's own header name. An extra header of that name (any capitals) is what the person set for it, and stays.
+  if (server.authType === 'api-key' && authValue) {
+    const name = keyHeaderFor(server.serverUrl, server.keyHeader);
+    if (!Object.keys(headers).some((key) => key.toLowerCase() === name.toLowerCase())) headers[name] = authValue;
   }
 
   const secrets: string[] = [authValue, ...Object.values(server.headers ?? {})].filter((value): value is string => typeof value === 'string' && value.length > 0);
@@ -595,6 +688,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         toolNames: [],
         error: `Initialize error: ${rpcErrorText(initResult.data.error, secrets)}`,
         ...failureFields(initResult),
+        ...doorMark(initResult.data.error, secrets),
       };
     }
 
@@ -618,6 +712,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
     // Step 2: Call tools/list, every page of it
     const toolNames: string[] = [];
     const shapes: McpToolShape[] = [];
+    const readers: string[] = [];
     const seenNames = new Set<string>();
     let cursor: string | undefined;
     const seenCursors = new Set<string>();
@@ -652,6 +747,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
           toolNames: [],
           error: `MCP error: ${rpcErrorText(data.error, secrets)}`,
           ...failureFields(resultResponse),
+          ...doorMark(data.error, secrets),
         };
       }
 
@@ -669,7 +765,9 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         if (!seenNames.has(named)) {
           seenNames.add(named);
           toolNames.push(named);
-          shapes.push(shapeOfTool(tool, named));
+          const shape = shapeOfTool(tool, named);
+          shapes.push(shape);
+          if (onlyReads(tool, shape)) readers.push(named);
         }
       }
       const next = (result as { nextCursor?: unknown }).nextCursor;
@@ -683,11 +781,26 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
       seenCursors.add(next);
       cursor = next;
     }
+    // One real call, when asked: what the list alone cannot show is whether the app accepts who is asking
+    let called: McpCallOutcome | undefined;
+    // Only a tool that still only reads is called: the list is read anew, and the tool may have changed since it was picked
+    if (options.call && !readers.includes(options.call)) called = { result: 'other' };
+    else if (options.call) {
+      try {
+        const answer = await sendMcpRequest(JSON.stringify({ jsonrpc: '2.0', id: 'call', method: 'tools/call', params: { name: options.call, arguments: {} } }), 'call');
+        called = outcomeOfCall(answer, secrets);
+      } catch {
+        called = { result: 'other' };
+      }
+    }
+    const probe = probeOf(readers);
     return {
       success: true,
       toolCount: toolNames.length,
       toolNames,
       tools: shapes,
+      ...(probe ? { probe } : {}),
+      ...(called ? { called } : {}),
       ...(incomplete ? { incomplete: true } : {}),
       ...(unknownVersion ? { note: `The app answered with protocol version ${unknownVersion}, which this check does not know. What it can do was read anyway.` } : {}),
     };
