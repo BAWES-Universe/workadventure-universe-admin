@@ -159,7 +159,9 @@ async function main() {
       assert.deepEqual(await send(stop), { ok: true, status: 'stopped' });
       await mustFail(end(stopped));
       await mustFail(model(stopped));
-      await mustFail({ op: 'retry', ...stopped });
+      // The stopped run can only say its calls are over: the job does not go back in the queue
+      await mustPass({ op: 'retry', ...stopped });
+      assert.equal((await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: stopped.id } })).status, 'stopped');
       await receipt('stopped');
 
       // Stop from the owner's screen: same close as Stop in chat, and the outcome is still told in chat.
@@ -331,6 +333,48 @@ async function main() {
       await receipt(null);
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
 
+      if (db.kind === 'postgres') {
+        const { Client } = await import('pg');
+        const holder = new Client({ connectionString: db.url });
+        await holder.connect();
+        const soon = () => new Promise(resolve => setTimeout(resolve, 500));
+        try {
+          // The wait for a place in the shared AI outlasts the run: no call is allowed once it has
+          await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
+          const slow = await start();
+          await holder.query('BEGIN');
+          await holder.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['brick-runs:' + ownerId]);
+          await prisma.brickWorkCard.update({ where: { id: slow.id }, data: { leaseUntil: new Date(Date.now() + 800) } });
+          const late_call = send(model(slow));
+          await soon();
+          await soon();
+          await holder.query('COMMIT');
+          assert.deepEqual(await late_call, { ok: false });
+          await receipt('dead_run');
+
+          // The list takes every Brick it needs in id order, so it never holds a higher one while it waits for a lower
+          const [low, high] = [randomUUID(), randomUUID()].sort();
+          await prisma.bot.createMany({ data: [
+            { id: high, ownerId, name: 'Order high', aiProviderRef: 'demo-design' },
+            { id: low, ownerId, name: 'Order low', aiProviderRef: 'demo-design' },
+          ] });
+          for (const toName of ['Order high', 'Order low']) assert('id' in await send({ ...ask(), toName }));
+          await holder.query('BEGIN');
+          await holder.query('SELECT id FROM bots WHERE id = $1 FOR UPDATE', [low]);
+          const listing = send({ op: 'list', ...origin });
+          await soon();
+          const free = await holder.query('SELECT id FROM bots WHERE id = $1 FOR UPDATE NOWAIT', [high]).then(() => true, () => false);
+          await holder.query('COMMIT');
+          const listed = await listing;
+          assert(free, 'the higher Brick is not held while the lower one is awaited');
+          assert('cards' in listed && listed.cards);
+          assert.equal(listed.cards.length, 2);
+          await prisma.bot.deleteMany({ where: { id: { in: [low, high] } } });
+        } finally {
+          await holder.end();
+        }
+      }
+
       // Stop takes back permission, not the place of a call that may still be running: it is kept until the worker hands
       // the run back, the call is reported or the lease ends
       const nearlyFull = () => prisma.botsAiUsage.createMany({ data: Array.from({ length: share - 1 }, () => ({
@@ -351,6 +395,25 @@ async function main() {
       const after = await start();
       await mustPass(model(after));
       await mustPass(end(after));
+      await receipt(null);
+      // A stopped run hands its place back without waiting for the lease: only that run, and the outcome is still sent once
+      const let_go = await start();
+      await mustPass(model(let_go));
+      await send({ ...stop, id: let_go.id });
+      const kept_place = () => prisma.brickWorkCard.findUniqueOrThrow({ where: { id: let_go.id } });
+      await mustFail({ op: 'end', ...let_go, claim: randomUUID(), reason: 'no_answer' });
+      await mustFail({ op: 'end', ...let_go, toId: fromId, reason: 'no_answer' });
+      await mustFail(model(let_go));
+      await mustFail(end(let_go));
+      assert((await kept_place()).heldUntil);
+      const telling = (await poll()).notice!;
+      await mustPass({ op: 'end', ...let_go, reason: 'no_answer' });
+      const freed = await kept_place();
+      assert.deepEqual([freed.status, freed.reason, freed.heldUntil, freed.claim], ['stopped', 'stopped', null, telling.claim]);
+      await mustPass({ op: 'delivered', id: telling.id, claim: telling.claim, eventId: '$told' });
+      const room = await start();
+      await mustPass(model(room));
+      await mustPass(end(room));
       await receipt(null);
       // A run the worker handed back keeps nothing
       const handed = await start();

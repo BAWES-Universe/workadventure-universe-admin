@@ -43,7 +43,8 @@ async function participants(tx: Tx, row: Card) {
 // All exits run under the card lock. Revoke the run and any pending OK in the
 // same transaction. Nothing supplied by a user, an App or a model is logged.
 // A shared-AI place (heldUntil) is not a permission. Ending a job here leaves it held: a model call admitted earlier
-// may still be running. Only the worker handing the run back, its reported usage or its lease ending frees it.
+// may still be running. Only the worker handing the run back (even after the job closed), its reported usage or its
+// lease ending frees it.
 async function close(tx: Tx, row: Card, reason: string, now: Date, status: 'ended' | 'stopped' = 'ended') {
   if (!row.pairKey) return;
   const effects = [...new Set([...row.effects, ...await cancelWorkActions(tx, row.id)])];
@@ -93,9 +94,14 @@ async function origin(tx: Tx, input: Origin) {
     AND (job_key = ${jobKey} OR (pair_key IS NOT NULL AND (from_id = ${fromId} OR to_id = ${fromId})))
     ORDER BY id FOR UPDATE`;
   if (input.op === 'list') {
+    const rows = await tx.brickWorkCard.findMany({ where: { ...scope, pairKey: { not: null } }, orderBy: { createdAt: 'asc' } });
+    // Every Brick the checks below will lock, taken first and in the id order each check uses. Taken pair by pair,
+    // a later job could wait for a lower id while a higher one is held, and cross another transaction.
+    await tx.$queryRaw`SELECT id FROM bots WHERE owner_id = ${ownerId} AND room_id IS NULL AND deleted_at IS NULL
+      AND id IN (${Prisma.join([fromId, ...rows.map(row => row.toId)])}) ORDER BY id FOR UPDATE`;
     if (!await privateStarter(tx, ownerId, fromId)) return denied;
     const cards = [];
-    for (const row of await tx.brickWorkCard.findMany({ where: { ...scope, pairKey: { not: null } }, orderBy: { createdAt: 'asc' } })) {
+    for (const row of rows) {
       if (!await participants(tx, row)) {
         await close(tx, row, 'access', new Date());
         continue;
@@ -180,14 +186,23 @@ async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
     if (!room.ok) return 'usage';
     await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
   }
-  const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route };
+  // `held` names the run the place below is kept for, so that run can hand it back after the job closed
+  const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route, held: row.claim };
   await tx.brickWorkCard.update({ where: { id: row.id }, data: { toRoute: route, admitted, heldUntil: row.leaseUntil } });
   return null;
 }
 
 async function step(tx: Tx, input: Step) {
   const row = await lock(tx, input.id);
-  if (!row || row.status !== 'claimed' || row.claim !== input.claim || row.toId !== input.toId) return denied;
+  if (!row || row.toId !== input.toId) return denied;
+  if (row.status !== 'claimed' || row.claim !== input.claim) {
+    // Stop, or Orbit itself, closed the job under this run. The run can still say its calls are over and give back
+    // its place in the shared AI. Nothing else changes: no permission, no new try, no change to a delivery lease.
+    if ((input.op !== 'end' && input.op !== 'retry') || row.pairKey ||
+        (row.admitted as Prisma.JsonObject).held !== input.claim) return denied;
+    await tx.brickWorkCard.update({ where: { id: row.id }, data: { heldUntil: null } });
+    return accepted;
+  }
   const owner = await participants(tx, row);
   const now = new Date();
   if (!owner || !row.leaseUntil || row.leaseUntil <= now) {
@@ -214,7 +229,8 @@ async function step(tx: Tx, input: Step) {
       case 'answer': return accepted;
       case 'model':
         if (input.route) {
-          const reason = await admit(tx, row, input.route, now);
+          // Waiting for a place in the shared AI can outlast the run, so the clock is read again before the call is allowed
+          const reason = await admit(tx, row, input.route, now) ?? (row.leaseUntil <= new Date() ? 'dead_run' : null);
           if (reason === null) return accepted;
           await close(tx, row, reason, now);
           return denied;
