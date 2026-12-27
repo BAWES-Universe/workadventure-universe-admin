@@ -39,11 +39,14 @@ function rowsWhere(botId: string, who: Remembering): Prisma.BotsMemoryWhereInput
   return { botId, OR: [{ userId: who.userId }, { userUuid: { in: who.refs }, userId: null }] };
 }
 
-/** Their ids, less any under which the Brick keeps another account's memory: nothing is forgotten in that one's name. */
+/**
+ * Their ids, less any under which the Brick keeps another account's memory: nothing is forgotten in that one's name. A bot
+ * server that matches saved ids reads an address as the saved id made from it, so an id is left out where either is held.
+ */
 async function refsNotHeldByOthers(db: Pick<MemoryTx, 'botsMemory'>, botId: string, who: Remembering): Promise<string[]> {
-  const held = await db.botsMemory.findMany({ where: { botId, userUuid: { in: who.refs }, AND: [{ userId: { not: null } }, { userId: { not: who.userId } }] }, select: { userUuid: true } });
+  const held = await db.botsMemory.findMany({ where: { botId, userUuid: { in: who.refs.flatMap((ref) => [ref, storedPlayerId(ref)]) }, AND: [{ userId: { not: null } }, { userId: { not: who.userId } }] }, select: { userUuid: true } });
   const taken = new Set(held.map((row) => row.userUuid));
-  return who.refs.filter((ref) => !taken.has(ref));
+  return who.refs.filter((ref) => !taken.has(ref) && !taken.has(storedPlayerId(ref)));
 }
 
 /** What was forgotten for the people these rows of this bot are kept under, by that id. */

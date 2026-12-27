@@ -422,6 +422,21 @@ run('what a bot remembers about a person (real database)', () => {
     expect(ids).not.toContain(storedPlayerId(own));
   });
 
+  it('forgets nothing under an account’s own email-shaped id while another account holds the saved id made from it', async () => {
+    const own = `twice-${tag}@example.test`;
+    const [mine, theirs] = await Promise.all(
+      [
+        { uuid: own, email: `twice-new-${tag}@example.test` },
+        { uuid: `twice-other-${tag}`, email: `twice-other-${tag}@example.test` },
+      ].map((account) => prisma.user.create({ data: { ...account, name: 'Twice', isGuest: false } }))
+    );
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: storedPlayerId(own), userId: theirs.id, isGuest: false, memories: memoryOf() } });
+    await forgetMyEverything(melodyId, (await rememberingOf(mine.id))!);
+    const told = await prisma.botMemoryForget.findMany({ where: { botId: melodyId, userUuid: { in: [own, storedPlayerId(own)] } } });
+    expect(told).toEqual([]);
+    expect(await rows(melodyId, storedPlayerId(own))).not.toBeNull();
+  });
+
   it('keeps a Forget waiting for someone a bot server from before #505 only knows by email, and names them both ways as each needs', async () => {
     const email = `wait-${tag}@example.test`;
     const saved = storedPlayerId(email);
