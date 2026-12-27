@@ -16,10 +16,13 @@ export interface SharedLimit {
   used: number;
 }
 
-/** How many ran out of what each person gets, and how much most people used. */
+/**
+ * How what each person gets compares with use. With `of`: of the people who used any of it, how many used the amount saved now or
+ * more. Without: how many were turned away, as recorded.
+ */
 export interface RanOut {
-  ranOut: number;
-  /** People who used any of it; null when only those turned away are known. */
+  count: number;
+  /** People who used any of it; null when `count` is of those turned away. */
   of: number | null;
   period: 'last month' | 'this month';
   /** The middle person's share of the limit, 0 to 1; null when not known. */
@@ -64,10 +67,12 @@ export function bytesWords(bytes: number | null): string {
   return `${+(bytes / 1024 ** 2).toFixed(1)} MB`;
 }
 
-/** "2 of 140 people ran out last month." and, when known, how much most used. */
+/** "2 of 140 people used this much or more last month." and how much most used; or "1 person ran out this month." */
 export function ranOutWords(stat: RanOut): string {
-  const people = stat.of === null ? `${stat.ranOut.toLocaleString('en')} ${stat.ranOut === 1 ? 'person' : 'people'}` : `${stat.ranOut.toLocaleString('en')} of ${stat.of.toLocaleString('en')} people`;
-  const first = `${people} ran out ${stat.period}.`;
+  const first =
+    stat.of === null
+      ? `${stat.count.toLocaleString('en')} ${stat.count === 1 ? 'person' : 'people'} ran out ${stat.period}.`
+      : `${stat.count.toLocaleString('en')} of ${stat.of.toLocaleString('en')} people used this much or more ${stat.period}.`;
   if (stat.middleShare === null) return first;
   const most = stat.middleShare < 1 / 3 ? 'Most used less than a third.' : stat.middleShare < 1 / 2 ? 'Most used less than half.' : stat.middleShare < 1 ? 'Most used more than half.' : 'Most used all of it.';
   return `${first} ${most}`;

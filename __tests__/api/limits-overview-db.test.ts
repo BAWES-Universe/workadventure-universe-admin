@@ -7,6 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { getLimitsOverview } from '@/lib/limits-overview';
+import { ranOutWords } from '@/lib/limits-overview-view';
 import { recordLimitStop } from '@/lib/limit-stops';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -40,7 +41,7 @@ run('the short Limits page’s figures', () => {
     expect(overview.stats).toEqual({ aiReplies: undefined, computers: undefined, appUses: undefined });
   });
 
-  it('shows what is saved, this month’s shared use and how many ran out last month', async () => {
+  it('shows what is saved, this month’s shared use and who used that much last month', async () => {
     await prisma.appSetting.create({ data: { key: 'meter', value: { appUseCeilingMicros: 10_000, appUseMemberCeilingMicros: 1_000 } } });
     await use('a', 1_000, lastMonth);
     await use('b', 100, lastMonth);
@@ -51,7 +52,26 @@ run('the short Limits page’s figures', () => {
     const overview = await getLimitsOverview(now);
     expect(overview.each.appUses).toBe(1_000);
     expect(overview.together[0]).toEqual({ key: 'apps', limit: 10_000, used: 2_500 });
-    expect(overview.stats.appUses).toEqual({ ranOut: 1, of: 3, period: 'last month', middleShare: 0.2 });
-    expect(overview.stats.aiReplies).toEqual({ ranOut: 1, of: null, period: 'this month', middleShare: null });
+    expect(overview.stats.appUses).toEqual({ count: 1, of: 3, period: 'last month', middleShare: 0.2 });
+    expect(overview.stats.aiReplies).toEqual({ count: 1, of: null, period: 'this month', middleShare: null });
+  });
+
+  it('compares last month with the amount saved now, and never calls that running out', async () => {
+    // "extra" spent the whole 1,000 and still had extra on top; "near" was turned away at 950, short of it
+    await prisma.appSetting.create({ data: { key: 'meter', value: { appUseCeilingMicros: 10_000, appUseMemberCeilingMicros: 1_000 } } });
+    await use('extra', 1_000, lastMonth);
+    await use('near', 950, lastMonth);
+    await recordLimitStop({ product: 'apps', personId: 'near', botId: 'brick-1', reason: 'person' }, lastMonth);
+    const words = async () => ranOutWords((await getLimitsOverview(now)).stats.appUses!);
+    expect(await words()).toBe('1 of 2 people used this much or more last month. Most used more than half.');
+
+    // A new amount is compared afresh, and the words are still true of it
+    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseCeilingMicros: 10_000, appUseMemberCeilingMicros: 900 } } });
+    expect(await words()).toBe('2 of 2 people used this much or more last month. Most used all of it.');
+  });
+
+  it('counts for replies only people their own limit turned away', async () => {
+    await recordLimitStop({ product: 'replies', personId: 'a', botId: 'brick-1', reason: 'month' }, now);
+    expect((await getLimitsOverview(now)).stats.aiReplies).toBeUndefined();
   });
 });

@@ -6,7 +6,7 @@ import { monthOf } from '@/lib/meter-values';
 import { getCodeJobLimits } from '@/lib/workbench/state';
 import type { LimitsOverview, RanOut } from '@/lib/limits-overview-view';
 
-/** What the short Limits page shows: what each person gets, what everyone shares, and how many ran out. Reads only. */
+/** What the short Limits page shows: what each person gets, what everyone shares, and how last month compares with it. Reads only. */
 
 type Spent = { total: bigint };
 
@@ -17,10 +17,14 @@ function middleShare(totals: number[], limit: number): number | null {
   return sorted[Math.floor((sorted.length - 1) / 2)] / limit;
 }
 
-function ranOut(rows: Spent[], limit: number | null): RanOut | undefined {
+/**
+ * How last month's use compares with the amount saved now. It says who used that much or more, never who was stopped: the amount
+ * may have been another then, a person may have had extra on top of it, and a use can be turned away before the amount is reached.
+ */
+function comparedWithNow(rows: Spent[], limit: number | null): RanOut | undefined {
   if (limit === null || limit <= 0 || rows.length === 0) return undefined;
   const totals = rows.map((row) => Number(row.total));
-  return { ranOut: totals.filter((total) => total >= limit).length, of: totals.length, period: 'last month', middleShare: middleShare(totals, limit) };
+  return { count: totals.filter((total) => total >= limit).length, of: totals.length, period: 'last month', middleShare: middleShare(totals, limit) };
 }
 
 export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsOverview> {
@@ -49,7 +53,7 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
     GROUP BY "person_id"`;
   const [replies] = await prisma.$queryRaw<{ people: bigint }[]>`
     SELECT COUNT(DISTINCT "person_id")::bigint AS people FROM "limit_stops"
-    WHERE "product" = 'replies' AND "person_id" <> '' AND "day" >= ${month.start.toISOString().slice(0, 10)}::date`;
+    WHERE "product" = 'replies' AND "reason" = 'person' AND "person_id" <> '' AND "day" >= ${month.start.toISOString().slice(0, 10)}::date`;
 
   const repliesOut = Number(replies?.people ?? 0);
 
@@ -70,9 +74,9 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
     ],
     stats: {
       // Only those turned away are known for replies; nothing is said when the records hold none
-      aiReplies: repliesOut > 0 ? { ranOut: repliesOut, of: null, period: 'this month', middleShare: null } : undefined,
-      computers: ranOut(computersLast, settings.memberAllowanceMicros),
-      appUses: ranOut(appsLast, settings.appUseMemberCeilingMicros),
+      aiReplies: repliesOut > 0 ? { count: repliesOut, of: null, period: 'this month', middleShare: null } : undefined,
+      computers: comparedWithNow(computersLast, settings.memberAllowanceMicros),
+      appUses: comparedWithNow(appsLast, settings.appUseMemberCeilingMicros),
     },
   };
 }
