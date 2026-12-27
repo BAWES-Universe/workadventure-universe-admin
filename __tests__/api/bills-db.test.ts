@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
-import { POST, PUT } from '@/app/api/bots/[id]/bill/route';
+import { GET, POST, PUT } from '@/app/api/bots/[id]/bill/route';
 import { billSaid, runningBills, takeBillToSay } from '@/lib/bills';
 import { recordGrant } from '@/lib/meter-grants';
 import { memberUsage } from '@/lib/meter-usage';
@@ -66,6 +66,9 @@ run('a bill, said once', () => {
     const bot = await prisma.bot.create({ data: { name: 'Scout', ownerId: owner.id, createdById: owner.id } });
     const ask = async (userId: string) => (await (await POST(new NextRequest('http://x/api', { method: 'POST', body: JSON.stringify({ userId }) }), { params: Promise.resolve({ id: bot.id }) })).json()).bill;
     expect(await ask(other.uuid)).toBeNull();
+    const list = async (userId: string) => (await (await GET(new NextRequest(`http://x/api?userId=${userId}`), { params: Promise.resolve({ id: bot.id }) })).json()).bills;
+    expect(await list(other.uuid)).toEqual([]);
+    expect(await list(owner.uuid)).toEqual([{ grantKey: expect.any(String), until: expect.any(String), price: '$20' }]);
     const bill = await ask(owner.uuid);
     expect(bill).toMatchObject({ price: '$20' });
     const told = await PUT(new NextRequest('http://x/api', { method: 'PUT', body: JSON.stringify({ userId: owner.uuid, billKey: bill.billKey, priceCents: 2000 }) }), { params: Promise.resolve({ id: bot.id }) });
