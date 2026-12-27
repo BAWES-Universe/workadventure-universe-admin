@@ -7,7 +7,8 @@ import { readCopy } from '@/lib/computer-browse';
 import { readFilesList } from '@/lib/computer-files';
 import { driveLimitBytes } from '@/lib/drive-limits';
 import { driveUsage, type DriveParts } from '@/lib/drive-usage';
-import { lockStored, moveToTrash, trashSize } from '@/lib/drive-trash';
+import { moveToTrash, trashSize } from '@/lib/drive-trash';
+import { inStoredDeletes } from '@/lib/brick-files';
 import { openRequestFor } from '@/lib/meter-requests';
 
 /**
@@ -194,8 +195,7 @@ export async function removeCopies(userId: string, now: Date = new Date()): Prom
   const copies = await prisma.$queryRaw<Copy[]>(copiesOf(userId, await findableSince(now)));
   let removed = 0;
   for (const copy of copies) {
-    removed += await prisma.$transaction(async (tx) => {
-      if (copy.bucket && copy.file_id) await lockStored(tx, copy.bucket, copy.file_id);
+    removed += await inStoredDeletes(async (tx) => {
       await tx.$executeRaw`
         UPDATE "bot_files" k SET "seen_by" = ARRAY(SELECT DISTINCT unnest(k."seen_by" || c."seen_by"))
         FROM "bot_files" c WHERE k."id" = ${copy.keep_id} AND c."id" = ${copy.id}`;

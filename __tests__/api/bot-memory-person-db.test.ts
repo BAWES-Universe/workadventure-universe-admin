@@ -1055,6 +1055,23 @@ run('what a bot remembers about a person (real database)', () => {
     expect((await prisma.botMemoryForget.findMany({ where: { botId: melodyId }, select: { userUuid: true } })).map((one) => one.userUuid).sort()).toEqual([email, saved].sort());
   });
 
+  it('a manager’s Forget lists the stored copies of direct files, under every id the person is kept by, to leave the uploader', async () => {
+    const email = `stored-${tag}@example.test`;
+    const saved = storedPlayerId(email);
+    const row = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, memories: memoryOf() } });
+    const file = { botId: melodyId, source: 'person', kind: 'file', chatKind: 'dm', chatRef: 'r', bucket: 'refs' } as const;
+    await prisma.botFile.create({ data: { ...file, number: 9103, name: 'saved.txt', personRef: saved, fileId: `saved-${tag}` } });
+    await prisma.botFile.create({ data: { ...file, number: 9104, name: 'emailed.txt', personRef: email, fileId: `emailed-${tag}` } });
+    await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: true } });
+    const answer = await managerForget(as('omar', `/api/bots/${melodyId}/forget`, { memoryId: row.id }), params(melodyId));
+    await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
+    expect(await answer.json()).toEqual({ forgotten: 1, everyone: false });
+    expect(await prisma.botFile.count({ where: { botId: melodyId, number: { in: [9103, 9104] } } })).toBe(0);
+    const listed = await prisma.botFileRemoval.findMany({ where: { botId: melodyId }, select: { fileId: true } });
+    expect(listed.map((one) => one.fileId).sort()).toEqual([`emailed-${tag}`, `saved-${tag}`]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: melodyId } });
+  });
+
   it('keeps what an email row forgot out of a restore that could not move it, and gives one row with what either holds', async () => {
     const email = `both-ways-${tag}@example.test`;
     const saved = storedPlayerId(email);
@@ -2379,4 +2396,23 @@ run('what a bot remembers about a person (real database)', () => {
       expect(await waiting(saraBrick)).toEqual([elsewhere]);
     });
   });
+
+  it('waits its turn behind a manager’s Forget that itself waits for a long delete, and still goes through', async () => {
+    const email = `behind-${tag}@example.test`;
+    const who = await rememberingOf(people.sara.id);
+    await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: email, memories: memoryOf() } });
+    let holding = () => undefined as void;
+    const held = new Promise<void>((resolve) => (holding = resolve));
+    const manager = prisma.$transaction(async (tx) => {
+      await lockRowMoves(tx, melodyId);
+      await lockForgetNumbers(tx, melodyId);
+      await lockPeople(tx, melodyId, who!.refs);
+      holding();
+      // Longer than the five seconds a transaction has when nothing else is said
+      await new Promise((resolve) => setTimeout(resolve, 5500));
+    }, { timeout: 30_000 });
+    await held;
+    await Promise.all([adoptEmailRows(melodyId), forgetKeys(melodyId, who!.refs, new Map([[memoryItemKey('pref', null, COFFEE), 'pref']])), forgetMyEverything(melodyId, who!), manager]);
+    expect(await rows(melodyId, email)).toBeNull();
+  }, 30_000);
 });
