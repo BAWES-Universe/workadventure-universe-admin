@@ -26,6 +26,7 @@ function CheckRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
   const unsure = screen.unsureToday[slot] ?? 0;
   const said = job === 'community' && screen.slots.find((view) => view.slot === slot)?.live?.fallback ? w.unsureSecond : w.unsure[job];
   const Icon = job === 'voice' ? Mic : ShieldCheck;
+  const counts = `${w.today(count(screen.today[slot] ?? 0))} ${unsure ? said(unsure, count(unsure)) : w.noneUnsure}`;
   return (
     <li>
       <Link href={jobPath(job)} className="flex min-h-[72px] items-center gap-3.5 px-4 py-3.5 hover:bg-foreground/[.03]" data-testid={'decision-job-' + job}>
@@ -35,9 +36,7 @@ function CheckRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
         <span className="grid min-w-0 flex-1 gap-0.5">
           <strong className="text-[15px] font-semibold">{words.question}</strong>
           <span className="text-sm text-muted-foreground">
-            {resting
-              ? (resting.problem ? w.problems[resting.problem] : w.nothingToDo)
-              : on ? `${w.today(count(screen.today[slot] ?? 0))} ${unsure ? said(unsure, count(unsure)) : w.noneUnsure}` : words.none}
+            {resting ? `${resting.problem ? w.problems[resting.problem] : w.nothingToDo} ${counts}` : on ? counts : words.none}
           </span>
         </span>
         <span className={'shrink-0 rounded-full px-3 py-1 text-xs font-semibold ' + (resting ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : on ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-foreground/10 text-muted-foreground')}>

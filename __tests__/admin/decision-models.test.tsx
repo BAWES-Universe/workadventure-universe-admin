@@ -83,11 +83,12 @@ describe('the Automatic checks page', () => {
   });
 
   it('never says Working about a check that is stopped', async () => {
-    answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), resting: { community: { problem: null }, voice: { problem: 'key_refused' } } }));
+    answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), today: { 'discover-check': 312 }, unsureToday: { 'discover-check': 9 }, resting: { community: { problem: null }, voice: { problem: 'key_refused' } } }));
     render(<AutomaticChecksPage />);
     const community = await screen.findByTestId('decision-job-community');
     expect(community.textContent).toContain('Resting');
-    expect(community.textContent).toContain('Nothing for you to do.');
+    // Today's count stays on a resting row
+    expect(community.textContent).toContain('Nothing for you to do. 312 today. 9 were unsure');
     expect(screen.getByTestId('decision-job-voice').textContent).toContain('The company refused the key.');
     expect(screen.queryByText('Working')).toBeNull();
   });
