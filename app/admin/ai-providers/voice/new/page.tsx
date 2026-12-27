@@ -317,7 +317,7 @@ export default function NewVoiceProviderPage() {
             {options ? (
               <>
                 <p className={FIELD_HINT}>
-                  {info.label} lists these for this key, each with what {info.label} says about it, and all are on. Untick any bots shouldn’t use and it stays off. New ones {info.label} adds later show up by themselves. The first ticked is what bots start on.
+                  {info.label} lists these for this key, each with what {info.label} says about it, and all are on. Untick any Bricks shouldn’t use and it stays off. New ones {info.label} adds later show up by themselves. The first ticked is what bots start on.
                 </p>
                 <VoiceModelPicker
                   models={options}
@@ -337,7 +337,7 @@ export default function NewVoiceProviderPage() {
                       ? `Tick the models Universe knows for ${info.label}, or type one as ${info.label} writes it.`
                       : `Couldn’t read ${info.label}’s list of models. Tick the ones Universe knows for it, or type one as ${info.label} writes it.`
                     : `${info.label} doesn’t share a list of its models. Tick the ones Universe knows for it, or type one as ${info.label} writes it.`}{' '}
-                  Bots on Universe AI, and people’s own {info.label} keys, can use only the models listed here. The first one is what bots start on.
+                  Bricks on Universe AI, and people’s own {info.label} keys, can use only the models listed here. The first one is what Bricks start on.
                 </p>
                 {known.length > 0 && (
                   <VoiceModelPicker
@@ -362,7 +362,7 @@ export default function NewVoiceProviderPage() {
           </Part>
           <Part n={part++} title="Name it">
             <Input aria-label="Name" value={name} maxLength={255} onChange={(event) => setTypedName(event.target.value)} className="h-11 rounded-xl" />
-            <p className={FIELD_HINT}>Shown here and on bot pages.</p>
+            <p className={FIELD_HINT}>Shown here and on Brick pages.</p>
           </Part>
           <button type="button" aria-expanded={showAddress} className="flex h-11 w-fit items-center gap-1.5 text-sm font-semibold text-muted-foreground" onClick={() => setShowAddress((open) => !open)}>
             <ChevronDown size={16} aria-hidden="true" className={showAddress ? 'rotate-180' : ''} />

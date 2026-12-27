@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
+import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
+import { isStaleSave, staleMessage } from '@/lib/stale-save';
+import { keepBuiltAddress, RoomAddressError } from '@/lib/room-wam';
 
 const updateWorldSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -14,6 +18,8 @@ const updateWorldSchema = z.object({
   isPublic: z.boolean().optional(),
   featured: z.boolean().optional(),
   thumbnailUrl: z.string().url().optional().nullable().or(z.literal('')),
+  // What the page loaded, for the settings a stale page must not put back (lib/stale-save.ts).
+  loaded: z.object({ slug: z.string(), isPublic: z.boolean() }).partial().optional(),
 });
 
 // GET /api/admin/worlds/[id]
@@ -180,6 +186,7 @@ export async function PATCH(
         universe: {
           select: {
             ownerId: true,
+            slug: true,
           },
         },
       },
@@ -200,12 +207,19 @@ export async function PATCH(
       );
     }
 
+    if (!isAdminToken && isStaleSave(data.loaded, existing, { slug: data.slug, isPublic: data.isPublic })) {
+      return NextResponse.json({ error: staleMessage('world', data.loaded) }, { status: 409 });
+    }
+    
     if (refusesFeaturedChange(canFeature, data.featured, existing.featured)) {
       return NextResponse.json({ error: FEATURED_FORBIDDEN }, { status: 403 });
     }
-    
+
     // Check if slug is being changed and already exists
     if (data.slug && data.slug !== existing.slug) {
+      if (!validWamSegment(data.slug)) {
+        return NextResponse.json({ error: 'Invalid address.' }, { status: 400 });
+      }
       const slugExists = await prisma.world.findUnique({
         where: {
           universeId_slug: {
@@ -223,18 +237,21 @@ export async function PATCH(
       }
     }
     
-    const updateData: any = {};
-    if (data.slug !== undefined) updateData.slug = data.slug;
+    const updateData: Prisma.WorldUpdateInput = {};
+    // Address and visibility are written only when they differ, so a page that did not mean to change them cannot
+    // undo a change that lands between the read above and this write.
+    if (data.slug !== undefined && data.slug !== existing.slug) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;
-    if (data.isPublic !== undefined) updateData.isPublic = data.isPublic;
+    if (data.isPublic !== undefined && data.isPublic !== existing.isPublic) updateData.isPublic = data.isPublic;
     if (data.featured !== undefined) updateData.featured = data.featured;
     if (data.thumbnailUrl !== undefined) {
       updateData.thumbnailUrl = data.thumbnailUrl || null;
     }
     
-    const world = await prisma.world.update({
-      where: { id },
+    const save = (db: Prisma.TransactionClient) => db.world.update({
+      // A new address is only ever written over the one it was checked against.
+      where: updateData.slug === undefined ? { id } : { id, slug: existing.slug },
       data: updateData,
       include: {
         universe: {
@@ -246,11 +263,23 @@ export async function PATCH(
         },
       },
     });
+    const world = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
+      const universe = { id: existing.universeId, slug: existing.universe.slug };
+      const leave = await keepBuiltAddress(tx, { kind: 'world', id, slug: existing.slug, next: updateData.slug as string, universe }, async () =>
+        (await tx.room.findMany({ where: { worldId: id }, select: { id: true, slug: true, wamUrl: true } }))
+          .map(room => ({ ...room, universe: existing.universe.slug, world: existing.slug })));
+      const saved = await save(tx);
+      await leave();
+      return saved;
+    }, { timeout: 120_000 });
     
     return NextResponse.json(world);
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    if (error instanceof RoomAddressError) {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     }
     if (error instanceof z.ZodError) {
       const errorMessages = error.issues.map(issue => 
@@ -328,7 +357,10 @@ export async function DELETE(
       );
     }
     
-    await deleteWithHiddenBotData({ room: { worldId: id } }, () => prisma.world.delete({ where: { id } }));
+    // Rooms before their world, as a rename takes them, so neither waits for the other.
+    await deleteWithHiddenBotData({ room: { worldId: id } }, () => prisma.world.delete({ where: { id } }), [
+      prisma.$queryRaw`SELECT id FROM rooms WHERE world_id = ${id} ORDER BY id FOR UPDATE`,
+    ]);
     
     return NextResponse.json({ success: true });
   } catch (error) {

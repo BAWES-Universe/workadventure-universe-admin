@@ -1,4 +1,5 @@
-import { artifactRoute, shareSchema } from '@/lib/artifact-http';
+import { measuredRoute } from '@/lib/artifact-analytics/routes';
+import { shareSchema } from '@/lib/artifact-http';
 import { setSharing } from '@/lib/artifact-service';
 
 export const runtime = 'nodejs';
@@ -15,6 +16,6 @@ export const runtime = 'nodejs';
  * 503 old_files_remain: it is "me" now, but the bucket would not remove a file it had before, so an address that was
  * handed out still opens. Not answered as done; sending "me" again tries again.
  */
-export const PUT = artifactRoute('PUT /api/artifacts/:id/share', 'game', shareSchema, (body, params) =>
+export const PUT = measuredRoute('share', 'PUT /api/artifacts/:id/share', 'game', shareSchema, (body, params) =>
   setSharing(params.id, body.viewer, body),
 );

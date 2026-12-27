@@ -11,6 +11,11 @@ import { NextRequest } from 'next/server';
 
 const mockUser: { current: { id: string; isGuest?: boolean } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
+const mockCheck: { current: null | ((input: unknown) => Promise<{ code: string; message: string } | null>) } = { current: null };
+jest.mock('@/lib/app-link-check', () => {
+  const actual = jest.requireActual('@/lib/app-link-check');
+  return { ...actual, checkLink: jest.fn((input: unknown) => (mockCheck.current ? mockCheck.current(input) : actual.checkLink(input))) };
+});
 jest.mock('@/lib/mcp/outbound-guard', () => ({
   ...jest.requireActual('@/lib/mcp/outbound-guard'),
   checkOutboundUrl: jest.fn(async () => ({ allowed: true })),
@@ -43,6 +48,7 @@ run('adding an app by its link twice, in a real database', () => {
   });
   afterEach(async () => {
     mockUser.current = null;
+    mockCheck.current = null;
     await prisma.appConnection.deleteMany({ where: { ownerId: { in: [sara, omar] } } });
   });
   afterAll(async () => {
@@ -65,6 +71,33 @@ run('adding an app by its link twice, in a real database', () => {
     expect(row).toMatchObject({ ownerId: sara, name: 'Firecrawl', source: 'link', requestKey: 'sheet-1' });
     expect(decryptApiKey(row.authConfig!)).toBe('fc-key');
     expect(JSON.stringify(await (await myApps(new NextRequest('http://localhost/api/me/apps'))).json())).not.toContain('fc-key');
+  });
+
+  it('answers the App another request with the same key made while this one was trying the address, refuses a key used for another App, and says why when none was made', async () => {
+    mockUser.current = { id: sara };
+    const notMcp = { code: 'not_mcp', message: 'That address is not an MCP server.' };
+    // The other request saves the App while this one is still trying the address, and the try then fails (the address stopped answering)
+    let saved = '';
+    mockCheck.current = async () => {
+      saved = (await connectByLink(sara, { name: 'Firecrawl', serverUrl: LINK, authType: 'bearer', authConfig: 'fc-key' }, 'sheet-race')).id;
+      return notMcp;
+    };
+    const raced = await post(body({ requestKey: 'sheet-race', check: true }));
+    expect(raced.status).toBe(200);
+    expect(await raced.json()).toEqual({ id: saved, name: 'Firecrawl' });
+    expect(await count(sara)).toBe(1);
+    // The same key, used meanwhile for a different App: refused
+    mockCheck.current = async () => {
+      await connectByLink(sara, { name: 'Other', serverUrl: 'https://other.example.com/mcp', authType: 'bearer', authConfig: 'x' }, 'sheet-other');
+      return notMcp;
+    };
+    expect((await post(body({ requestKey: 'sheet-other', check: true }))).status).toBe(409);
+    // Nothing made with the key: the reason the address failed
+    mockCheck.current = async () => notMcp;
+    const failed = await post(body({ requestKey: 'sheet-none', check: true }));
+    expect(failed.status).toBe(422);
+    expect(await failed.json()).toEqual({ error: 'not_mcp', message: notMcp.message });
+    expect(await count(sara)).toBe(2);
   });
 
   it('answers the first app to a repeat that comes after the person renamed it, without touching it', async () => {

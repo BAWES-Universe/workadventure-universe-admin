@@ -19,6 +19,10 @@ export const db = {
   passes: [] as Row[],
   /** Files listed to be removed from the bucket. */
   retired: [] as Row[],
+  /** The daily record (lib/daily-publishing): one row for each thing an owner did. */
+  publications: [] as Row[],
+  /** Profile pins of published versions. */
+  pins: [] as Row[],
   /** Make the next version insert fail, to see that its file does not stay behind. */
   failNextVersionCreate: false,
   /** Make a copy inside the bucket fail when the file it copies from has this in its key. */
@@ -42,6 +46,8 @@ export const db = {
     this.files.clear();
     this.passes.length = 0;
     this.retired.length = 0;
+    this.publications.length = 0;
+    this.pins.length = 0;
     this.failNextVersionCreate = false;
     this.failCopyOf = null;
     this.failRemove = false;
@@ -70,6 +76,11 @@ export const fakeFiles: ArtifactFiles = {
     const body = db.files.get(key);
     if (body === undefined) throw new Error(`no file ${key}`);
     return typeof body === 'string' ? body : Buffer.from(body).toString('utf8');
+  },
+  async etag(key) {
+    const body = db.files.get(key);
+    if (body === undefined) throw new Error(`no file ${key}`);
+    return typeof body === 'string' ? body : Buffer.from(body).toString('base64');
   },
   async read(key, range) {
     const body = db.files.get(key);
@@ -103,6 +114,8 @@ function matches(row: Row, where: Row): boolean {
     }
     // A moment is the same moment, as in the real database, whichever object holds it
     if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
+    // A column the row does not carry is null, as in the database
+    if (expected === null) return row[key] === null || row[key] === undefined;
     return row[key] === expected;
   });
 }
@@ -133,7 +146,7 @@ const client: Row = {
     create: async ({ data, include }: Row) => {
       const { versions, ...fields } = data;
       const now = new Date();
-      const row = { ownerId: null, chatKind: null, chatRef: null, openScope: 'chat', changeScope: 'owner', latestVersion: 1, publishedVersion: null, publishedTitle: null, publishedAt: null, copiedFromId: null, expiresAt: null, createdAt: now, updatedAt: now, ...fields };
+      const row = { ownerId: null, chatKind: null, chatRef: null, openScope: 'chat', changeScope: 'owner', latestVersion: 1, publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, copiedFromId: null, copyAncestors: [], expiresAt: null, createdAt: now, updatedAt: now, ...fields };
       db.artifacts.push(row);
       if (versions?.create) createVersion({ artifactId: row.id, ...versions.create });
       return withOwner(row, include);
@@ -145,26 +158,45 @@ const client: Row = {
     findMany: async ({ where = {}, include, orderBy, skip, take, select }: Row) => {
       let rows = db.artifacts.filter((a) => matches(a, where));
       const order: Row[] = Array.isArray(orderBy) ? orderBy : orderBy ? [orderBy] : [];
-      if (order.some((one) => one.updatedAt === 'desc')) {
-        rows = [...rows].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime() || (order.some((one) => one.id === 'desc') ? String(b.id).localeCompare(String(a.id)) : 0));
+      // Every key in turn, as the database orders them: a moment by its time, the id as text, and empty values where `nulls` puts them (last by default when descending here)
+      if (order.length) {
+        const valueOf = (value: unknown) => (value instanceof Date ? value.getTime() : value);
+        rows = [...rows].sort((a, b) => {
+          for (const entry of order) {
+            const [column, how] = Object.entries(entry)[0] as [string, string | { sort: string; nulls?: string }];
+            const sort = typeof how === 'string' ? how : how.sort;
+            const nulls = typeof how === 'string' ? 'last' : (how.nulls ?? 'last');
+            const x = valueOf(a[column]);
+            const y = valueOf(b[column]);
+            if (x === y) continue;
+            if (x === null || x === undefined) return nulls === 'last' ? 1 : -1;
+            if (y === null || y === undefined) return nulls === 'last' ? -1 : 1;
+            const cmp = typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y));
+            return sort === 'desc' ? -cmp : cmp;
+          }
+          return 0;
+        });
       }
       if (skip) rows = rows.slice(skip);
       if (take) rows = rows.slice(0, take);
       return rows.map((row) => {
-        if (select) return { id: row.id, versions: db.versions.filter((v) => v.artifactId === row.id).map((v) => ({ fileKey: v.fileKey, media: v.media })) };
+        if (select?.versions) return { id: row.id, versions: db.versions.filter((v) => v.artifactId === row.id).map((v) => ({ fileKey: v.fileKey, media: v.media })) };
+        // Only the columns asked for, as the database gives them
+        if (select) return Object.fromEntries(Object.keys(select).filter((key) => select[key]).map((key) => [key, row[key]]));
         return withOwner(row, include);
       });
     },
     count: async ({ where = {} }: Row) => db.artifacts.filter((a) => matches(a, where)).length,
     updateMany: async ({ where, data }: Row) => {
       const rows = db.artifacts.filter((a) => matches(a, where));
-      rows.forEach((row) => Object.assign(row, data, { updatedAt: new Date() }));
+      // As the real client does for an @updatedAt column: now, unless the call wrote it itself
+      rows.forEach((row) => Object.assign(row, { updatedAt: new Date() }, data));
       return { count: rows.length };
     },
     update: async ({ where, data, include }: Row) => {
       const row = db.artifacts.find((a) => a.id === where.id);
       if (!row) throw new Error('not found');
-      Object.assign(row, data, { updatedAt: new Date() });
+      Object.assign(row, { updatedAt: new Date() }, data);
       return withOwner(row, include);
     },
     deleteMany: async ({ where }: Row) => {
@@ -204,6 +236,8 @@ const client: Row = {
       return { count: rows.length };
     },
   },
+  // The team Library's passes (lib/library-service.ts): the artifact tests make none, so an address that is no artifact pass is looked for here and not found
+  libraryPass: { findUnique: async () => null },
   artifactPass: {
     create: async ({ data }: Row) => {
       if (db.passes.some((pass) => pass.tokenHash === data.tokenHash)) throw new Error('unique violation');
@@ -236,14 +270,44 @@ const client: Row = {
       return { count: before - db.retired.length };
     },
   },
-  // Holding a row is all the service asks of a query written out by hand
-  $queryRaw: async () => [],
+  // The Library's own list of files whose write may not land: only the team Library writes it, and its tests use a real database
+  libraryPendingFile: { createMany: async () => ({ count: 0 }), findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
+  dailyPublication: {
+    findUnique: async ({ where }: Row) => db.publications.find((row) => matches(row, where.userId_requestId)) ?? null,
+    findFirst: async ({ where }: Row) => db.publications.find((row) => matches(row, where)) ?? null,
+    findMany: async ({ where }: Row) => db.publications.filter((row) => matches(row, where)),
+    create: async ({ data }: Row) => {
+      const row = { id: nextId(), ...data };
+      db.publications.push(row);
+      return row;
+    },
+  },
+  dailyPublisher: { update: async () => ({}) },
+  // What a team Library already holds of a page: the artifact tests give a team nothing
+  libraryItemVersion: { findFirst: async () => null, findMany: async () => [] },
+  dailyWorkTie: { findMany: async () => [] },
+  dailyProfilePin: {
+    deleteMany: async ({ where }: Row) => {
+      const before = db.pins.length;
+      db.pins = db.pins.filter((row) => !matches(row, where)) as typeof db.pins;
+      return { count: before - db.pins.length };
+    },
+  },
+  // Holding a row is all the service asks of a query written out by hand, except the daily record, which reads the zone back
+  $queryRaw: async (sql: TemplateStringsArray) => (String(sql?.[0]).includes('daily_publishers') ? [{ timeZone: 'UTC' }] : []),
+  // The advisory lock Discover takes before it moves a listing, and "no Discover setting for this artifact": nothing to move
+  // (the listing rules have their own tests against a real database: __tests__/api/discover-listing-db.test.ts)
+  $executeRaw: async () => 0,
+  discoverItem: { findUnique: async () => null },
   // As the database does: a step that fails leaves no row changed. (The bucket is no part of it, as in real life.)
   $transaction: async (fn: (tx: Row) => Promise<unknown>) => {
     const how = db.nextSteps.shift();
     if (how === 'down') throw new Error('the database cannot be reached');
     const copyOf = (rows: Row[]) => rows.map((row) => ({ ...row }));
-    const before = { artifacts: copyOf(db.artifacts), versions: copyOf(db.versions), passes: copyOf(db.passes), retired: copyOf(db.retired) };
+    const before = {
+      artifacts: copyOf(db.artifacts), versions: copyOf(db.versions), passes: copyOf(db.passes), retired: copyOf(db.retired),
+      publications: copyOf(db.publications), pins: copyOf(db.pins),
+    };
     try {
       const result = await fn(client);
       if (how === 'undone') throw new Error('the step ran out of time as it ended');
@@ -261,3 +325,13 @@ const client: Row = {
 };
 
 export const fakePrisma = client;
+
+/**
+ * An artifact the way it was before Publish had a first step (Orbit migration 20261208220000): shared by link and never published, so its
+ * link shows every change. Sharing by link from now on starts as not published yet; tests of the older behaviour call this after sharing.
+ */
+export function legacyLink(id: string) {
+  const row = db.artifacts.find((a) => a.id === id);
+  if (!row || row.openScope !== 'link') throw new Error('legacyLink needs an artifact shared by link');
+  row.followsLatest = true;
+}

@@ -1,4 +1,5 @@
-import { artifactRoute, openSchema } from '@/lib/artifact-http';
+import { measuredRoute } from '@/lib/artifact-analytics/routes';
+import { openSchema } from '@/lib/artifact-http';
 import { openArtifact } from '@/lib/artifact-service';
 
 export const runtime = 'nodejs';
@@ -16,6 +17,6 @@ export const runtime = 'nodejs';
  * Someone who may not open it hears 404, the same as for one that is not there; for a "Just you" artifact asked for from
  * its own chat the code is `kept_private`.
  */
-export const POST = artifactRoute('POST /api/artifacts/:id/open', 'game', openSchema, (body, params) =>
+export const POST = measuredRoute('open', 'POST /api/artifacts/:id/open', 'game', openSchema, (body, params) =>
   openArtifact(params.id, body.viewer, body.version),
 );

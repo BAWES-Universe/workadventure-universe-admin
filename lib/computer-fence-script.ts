@@ -196,6 +196,8 @@ OPENBOX_RUNS = ("--startup", "--config-file", "--exec")
 INTERPRETERS = re.compile(r"^(python3(\.\d+)?|sh|dash|bash)$")
 OWN_SCRIPTS = {os.path.join(SCRIPTS_DIR, name) for name in ("universe-proxy", "universe-supervise", "universe-up", "universe-visits")}
 X11VNC_ARGS = ["-display", ":99", "-rfbport", "5900", "-localhost", "-forever", "-shared", "-nopw", "-quiet"]
+# The same with -threads (how universe-up starts it now, so a new viewer is answered at once). A screen program started before that, without it, is still ours
+X11VNC_ARGS_THREADS = X11VNC_ARGS + ["-threads"]
 WEBSOCKIFY_ARGS = ["--web", "/usr/share/novnc", "6901", "127.0.0.1:5900"]
 CHROMIUM_FLAGS = ["--user-data-dir=" + PROFILE, "--remote-debugging-port=9222", "--remote-debugging-address=127.0.0.1"]
 GATEWAY_PORTS = {3737, 8642}
@@ -216,7 +218,7 @@ def desktop_part(pid):
     if name == "openbox":
         return not any(part.split("=")[0] in OPENBOX_RUNS for part in args[1:])
     if name == "x11vnc":
-        return args[1:] == X11VNC_ARGS
+        return args[1:] in (X11VNC_ARGS, X11VNC_ARGS_THREADS)
     if name in ("chromium", "chrome"):
         return all(flag in args for flag in CHROMIUM_FLAGS)
     if INTERPRETERS.match(name) and len(args) >= 2 and os.path.isabs(args[1]):

@@ -82,6 +82,15 @@ export function hasSecretShape(text: string): boolean {
   return SECRET_SHAPES.some((shape) => shape.test(text)) || LINE_ASSIGNMENT.test(text.replace(LINE_BREAKS, '\n')) || basicCredential(text);
 }
 
+// Commands, local paths and environment references can be machine output without containing a key.
+// Keep ordinary links and prose such as "Checking the Git repository" intact.
+export function hasMachineDetail(text: string): boolean {
+  const path = /(?:^|[\s("'=:`])(?:[a-z]:[\\/]|\\\\|(?:~|\.\.?)?\/(?!\/)\S)/i;
+  const variable = /\$\{?[A-Za-z_][A-Za-z_0-9]*\b/;
+  const command = /(?:^|[\s;|`])(?:(?:curl|wget|sudo|bash|sh|powershell|python3?|node)\s+(?:-|\S+\.)|git\s+(?:clone|push|pull|fetch|checkout|status|commit)\b)/i;
+  return path.test(text) || variable.test(text) || command.test(text);
+}
+
 /**
  * The label a job may show for its step: null when there is none, the plain phrase when the words carry a secret shape, and otherwise the words on one line, with only a long key-like run hidden
  * (as `…`) and cut between whole characters at 200.
@@ -91,7 +100,7 @@ export function cleanStepLabel(label: string | null | undefined): string | null 
   const oneLine = label.replace(CONTROL, ' ').replace(/\s+/g, ' ').trim();
   if (!oneLine) return null;
   // Judged on the words as they were written (a command begins where a line does) AND on the one line they make (a command after `;` or `&&` on a line)
-  if (hasSecretShape(label) || hasSecretShape(oneLine)) return STEP_LABEL_FALLBACK;
+  if (hasSecretShape(label) || hasSecretShape(oneLine) || hasMachineDetail(oneLine)) return STEP_LABEL_FALLBACK;
   const shown = oneLine.replace(TOKEN_LIKE, '…');
   const letters = Array.from(shown);
   return letters.length > STEP_LABEL_MAX ? `${letters.slice(0, STEP_LABEL_MAX - 1).join('').trimEnd()}…` : shown;

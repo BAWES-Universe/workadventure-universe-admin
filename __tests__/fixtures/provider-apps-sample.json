@@ -1,0 +1,1259 @@
+[
+ {
+  "name": "Gmail",
+  "slug": "gmail",
+  "type": "native",
+  "app": "Gmail",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2",
+   "S2S_OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 2,
+   "tools_count": 61,
+   "description": "Gmail is Google\u2019s email service, featuring spam protection, search functions, and seamless integration with other G Suite apps for productivity",
+   "logo": "https://logos.composio.dev/api/gmail",
+   "app_url": "https://mail.google.com",
+   "categories": [
+    {
+     "id": "email",
+     "name": "email"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T02:59:22.666Z",
+   "version": "20261125_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "a90e7d79-4f7a-4ff2-bd7d-19c78640b8f8"
+  }
+ },
+ {
+  "name": "Google Calendar",
+  "slug": "googlecalendar",
+  "type": "native",
+  "app": "Google Calendar",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2",
+   "S2S_OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 6,
+   "tools_count": 47,
+   "description": "Google Calendar is a time management tool providing scheduling features, event reminders, and integration with email and other apps for streamlined organization",
+   "logo": "https://logos.composio.dev/api/googlecalendar",
+   "app_url": "https://calendar.google.com",
+   "categories": [
+    {
+     "id": "scheduling-&-booking",
+     "name": "scheduling & booking"
+    }
+   ],
+   "created_at": "2024-05-10T15:48:44.899Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261125_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "3dac6ad0-5ab3-4cb0-9c10-34dc08e89b46"
+  }
+ },
+ {
+  "name": "GitHub",
+  "slug": "github",
+  "type": "native",
+  "app": "GitHub",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 46,
+   "tools_count": 883,
+   "description": "GitHub is a code hosting platform for version control and collaboration, offering Git-based repository management, issue tracking, and continuous integration features",
+   "logo": "https://logos.composio.dev/api/github",
+   "app_url": "https://github.com/",
+   "categories": [
+    {
+     "id": "developer-tools",
+     "name": "developer tools"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T02:59:22.666Z",
+   "version": "20261129_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "01e22f33-dc3f-46ae-b58d-050e4d2d1909"
+  }
+ },
+ {
+  "name": "GitHub MCP",
+  "slug": "github_mcp",
+  "type": "native",
+  "app": "GitHub",
+  "toolkit_type": "mcp",
+  "auth_schemes": [
+   "API_KEY"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 44,
+   "description": "GitHub MCP lets agents work with repositories, issues, pull requests, users, actions, projects, notifications, code security, and other authorized GitHub surfaces.",
+   "logo": "https://logos.composio.dev/api/github_mcp",
+   "app_url": "https://api.githubcopilot.com/mcp/",
+   "categories": [
+    {
+     "id": "model-context-protocol",
+     "name": "model context protocol"
+    },
+    {
+     "id": "developer-tools",
+     "name": "developer tools"
+    },
+    {
+     "id": "project-management",
+     "name": "project management"
+    },
+    {
+     "id": "security-&-identity-tools",
+     "name": "security & identity tools"
+    }
+   ],
+   "created_at": "2026-09-01T18:48:31.059Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261018_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "80e4b387-5ced-4f15-aab2-eff26d003037"
+  }
+ },
+ {
+  "name": "Notion",
+  "slug": "notion",
+  "type": "native",
+  "app": "Notion",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2",
+   "API_KEY"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 8,
+   "tools_count": 59,
+   "description": "Notion centralizes notes, docs, wikis, and tasks in a unified workspace, letting teams build custom workflows for collaboration and knowledge management",
+   "logo": "https://logos.composio.dev/api/notion",
+   "app_url": "https://www.notion.so",
+   "categories": [
+    {
+     "id": "notes",
+     "name": "notes"
+    },
+    {
+     "id": "documents",
+     "name": "documents"
+    },
+    {
+     "id": "project-management",
+     "name": "project management"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T02:59:22.666Z",
+   "version": "20261123_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "dbfb6202-e358-4271-8a80-a8b6d53a717b"
+  }
+ },
+ {
+  "name": "Notion MCP",
+  "slug": "notion_mcp",
+  "type": "native",
+  "app": "Notion",
+  "toolkit_type": "mcp",
+  "auth_schemes": [
+   "DCR_OAUTH"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 42,
+   "description": "Notion MCP gives agents authenticated read and write access to pages, databases, workspace search, tasks, documentation, and reporting workflows.",
+   "logo": "https://logos.composio.dev/api/notion_mcp",
+   "app_url": "https://mcp.notion.com/mcp",
+   "categories": [
+    {
+     "id": "model-context-protocol",
+     "name": "model context protocol"
+    },
+    {
+     "id": "notes",
+     "name": "notes"
+    },
+    {
+     "id": "documents",
+     "name": "documents"
+    },
+    {
+     "id": "productivity",
+     "name": "productivity"
+    }
+   ],
+   "created_at": "2026-09-01T01:46:11.949Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261018_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "5a03e62a-1f50-478c-8b8d-79ce82ec220b"
+  }
+ },
+ {
+  "name": "1password",
+  "slug": "_1password",
+  "type": "native",
+  "app": "1password",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "API_KEY"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 6,
+   "description": "Password manager and digital vault for secure credential storage and team collaboration",
+   "logo": "https://logos.composio.dev/api/1password",
+   "app_url": "https://1password.com",
+   "categories": [
+    {
+     "id": "security-&-identity-tools",
+     "name": "security & identity tools"
+    },
+    {
+     "id": "developer-tools",
+     "name": "developer tools"
+    }
+   ],
+   "created_at": "2026-03-13T21:40:05.341Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261118_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "344237d4-2a7d-47ef-9dbb-c490cf0e546f"
+  }
+ },
+ {
+  "name": "2chat",
+  "slug": "_2chat",
+  "type": "native",
+  "app": "2chat",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "API_KEY"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 5,
+   "description": "2Chat provides a programmable API for integrating WhatsApp and other text channels, enabling developers to send and receive messages, manage groups, and automate workflows.",
+   "logo": "https://logos.composio.dev/api/_2chat",
+   "app_url": "https://2chat.co/",
+   "categories": [
+    {
+     "id": "communication",
+     "name": "communication"
+    },
+    {
+     "id": "developer-tools",
+     "name": "developer tools"
+    }
+   ],
+   "created_at": "2025-07-22T04:09:34.920Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20260211_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "f124645c-1917-4d2d-9828-9824558aa177"
+  }
+ },
+ {
+  "name": "2Chat MCP",
+  "slug": "_2chat_mcp",
+  "type": "native",
+  "app": "2Chat",
+  "toolkit_type": "mcp",
+  "auth_schemes": [
+   "DCR_OAUTH"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 75,
+   "description": "Manage 2Chat WhatsApp, WhatsApp Business API, SMS, voice numbers, contacts, tags, and conversations through 2Chat's hosted MCP server.",
+   "logo": "https://logos.composio.dev/api/_2chat",
+   "app_url": "https://mcp.2chat.io/mcp",
+   "categories": [
+    {
+     "id": "model-context-protocol",
+     "name": "model context protocol"
+    },
+    {
+     "id": "communication",
+     "name": "communication"
+    }
+   ],
+   "created_at": "2026-11-25T20:30:27.932Z",
+   "updated_at": "2026-12-01T21:09:22.934Z",
+   "version": "00000000_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "66851c15-338e-4840-9af9-766bc8dec8d7"
+  }
+ },
+ {
+  "name": "Buffer",
+  "slug": "buffer",
+  "type": "native",
+  "app": "Buffer",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 11,
+   "description": "Buffer is a social media management platform for planning, creating, scheduling, and publishing content across connected channels.",
+   "logo": "https://logos.composio.dev/api/buffer",
+   "app_url": "https://buffer.com",
+   "categories": [
+    {
+     "id": "social-media-accounts",
+     "name": "social media accounts"
+    },
+    {
+     "id": "social-media-marketing",
+     "name": "social media marketing"
+    }
+   ],
+   "created_at": "2026-08-12T04:26:35.713Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261101_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "66c9e19e-cc51-4b60-9cc7-948046ea0258"
+  }
+ },
+ {
+  "name": "Twitter",
+  "slug": "twitter",
+  "type": "native",
+  "app": "Twitter",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 87,
+   "description": "Twitter, Inc. was an American social media company based in San Francisco, California, which operated and was named for named for its flagship social media network prior to its rebrand as X.",
+   "logo": "https://logos.composio.dev/api/twitter",
+   "app_url": "https://x.com",
+   "categories": [
+    {
+     "id": "social-media-accounts",
+     "name": "social media accounts"
+    },
+    {
+     "id": "social-media-marketing",
+     "name": "social media marketing"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261125_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "b3a9602b-731b-4044-9c9a-d0137ef5c887"
+  }
+ },
+ {
+  "name": "Tiktok",
+  "slug": "tiktok",
+  "type": "native",
+  "app": "Tiktok",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 9,
+   "description": "TikTok short-form video platform + creation tools + social sharing",
+   "logo": "https://logos.composio.dev/api/tiktok",
+   "app_url": "https://www.tiktok.com",
+   "categories": [
+    {
+     "id": "social-media-accounts",
+     "name": "social media accounts"
+    },
+    {
+     "id": "social-media-marketing",
+     "name": "social media marketing"
+    }
+   ],
+   "created_at": "2025-08-11T12:09:50.874Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261101_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "7bc7a3e0-341d-47e8-88a7-7e72f8aac61c"
+  }
+ },
+ {
+  "name": "Stripe",
+  "slug": "stripe",
+  "type": "native",
+  "app": "Stripe",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "API_KEY",
+   "OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 40,
+   "tools_count": 428,
+   "description": "Stripe offers online payment infrastructure, fraud prevention, and APIs enabling businesses to accept and manage payments globally",
+   "logo": "https://logos.composio.dev/api/stripe",
+   "app_url": "https://stripe.com",
+   "categories": [
+    {
+     "id": "payment-processing",
+     "name": "payment processing"
+    },
+    {
+     "id": "ecommerce",
+     "name": "ecommerce"
+    }
+   ],
+   "created_at": "2024-12-23T11:46:33.925Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261116_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "3ff781de-0918-4e8c-801c-e6b1c1d0b1c7"
+  }
+ },
+ {
+  "name": "Shopify",
+  "slug": "shopify",
+  "type": "native",
+  "app": "Shopify",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2",
+   "S2S_OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 45,
+   "tools_count": 386,
+   "description": "Shopify is an e-commerce platform. This toolkit is GraphQL-first for new Admin API automations while retaining legacy REST compatibility actions for older workflows and numeric-ID interoperability",
+   "logo": "https://logos.composio.dev/api/shopify",
+   "app_url": "https://www.shopify.com",
+   "categories": [
+    {
+     "id": "ecommerce",
+     "name": "ecommerce"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T02:59:22.666Z",
+   "version": "20261116_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "b891031b-1f9a-4f9a-a301-1495302585a5"
+  }
+ },
+ {
+  "name": "Composio",
+  "slug": "composio",
+  "type": "native",
+  "app": "Composio",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "NO_AUTH"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 17,
+   "description": "Composio enables AI Agents and LLMs to authenticate and integrate with various tools via function calling.",
+   "logo": "https://logos.composio.dev/api/composio",
+   "app_url": "https://composio.dev",
+   "categories": [
+    {
+     "id": "ai-agents",
+     "name": "ai agents"
+    },
+    {
+     "id": "developer-tools",
+     "name": "developer tools"
+    }
+   ],
+   "created_at": "2024-05-14T08:48:17.389Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20260917_00"
+  },
+  "no_auth": true,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "784908aa-9ff2-4d6b-995c-fc63787e2dbd"
+  }
+ },
+ {
+  "name": "Hacker News",
+  "slug": "hackernews",
+  "type": "native",
+  "app": "Hacker News",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "NO_AUTH"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 14,
+   "description": "Hacker News is a tech-focused news aggregator by Y Combinator, featuring user-submitted stories and discussions on startups, programming, and emerging trends",
+   "logo": "https://logos.composio.dev/api/hackernews",
+   "app_url": "https://news.ycombinator.com/",
+   "categories": [
+    {
+     "id": "news-&-lifestyle",
+     "name": "news & lifestyle"
+    }
+   ],
+   "created_at": "2024-06-14T12:12:24.632Z",
+   "updated_at": "2026-12-02T02:59:22.666Z",
+   "version": "20261101_00"
+  },
+  "no_auth": true,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "7e180336-f7f8-4bb2-a1d5-ed5d8be0c779"
+  }
+ },
+ {
+  "name": "0xArchive MCP",
+  "slug": "0xarchive_mcp",
+  "type": "native",
+  "app": "0xArchive",
+  "toolkit_type": "mcp",
+  "auth_schemes": [
+   "DCR_OAUTH"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 193,
+   "description": "0xArchive MCP lets agents query historical and live crypto market data for Hyperliquid, HIP-3, HIP-4, spot and Lighter markets, check data quality, and manage 0xArchive webhooks.",
+   "logo": "https://logos.composio.dev/api/0xarchive_mcp",
+   "app_url": "https://mcp.0xarchive.io/mcp",
+   "categories": [
+    {
+     "id": "model-context-protocol",
+     "name": "model context protocol"
+    },
+    {
+     "id": "analytics",
+     "name": "analytics"
+    },
+    {
+     "id": "developer-tools",
+     "name": "developer tools"
+    }
+   ],
+   "created_at": "2026-11-25T10:14:04.611Z",
+   "updated_at": "2026-12-02T10:59:23.115Z",
+   "version": "00000000_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "2eab8097-d6fb-462c-96d3-86ef7ff7e6ce"
+  }
+ },
+ {
+  "name": "Memelord MCP",
+  "slug": "memelord_mcp",
+  "type": "native",
+  "app": "Memelord",
+  "toolkit_type": "mcp",
+  "auth_schemes": [
+   "DCR_OAUTH",
+   "API_KEY"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 19,
+   "description": "Search meme templates, generate and edit image and video memes, upload media, and use Jester through Memelord\u2019s hosted MCP server. Generation and editing tools spend the connected account\u2019s usage bala",
+   "logo": "https://logos.composio.dev/api/memelord_mcp",
+   "app_url": "https://www.memelord.com/api/mcp",
+   "categories": [
+    {
+     "id": "model-context-protocol",
+     "name": "model context protocol"
+    },
+    {
+     "id": "ai-content-generation",
+     "name": "ai content generation"
+    },
+    {
+     "id": "ai-agents",
+     "name": "ai agents"
+    }
+   ],
+   "created_at": "2026-10-18T08:36:41.913Z",
+   "updated_at": "2026-12-02T12:12:22.321Z",
+   "version": "20261201_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "1a951d12-fd7b-4fb9-9eb8-11abc84ee3a6"
+  }
+ },
+ {
+  "name": "vidIQ MCP",
+  "slug": "vidiq_mcp",
+  "type": "native",
+  "app": "vidIQ",
+  "toolkit_type": "mcp",
+  "auth_schemes": [
+   "DCR_OAUTH",
+   "API_KEY"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 67,
+   "description": "vidIQ MCP lets authorized agents research YouTube and Instagram creators, videos, trends, comments, thumbnails, titles, and connected-channel analytics, with explicitly annotated media and account-man",
+   "logo": "https://logos.composio.dev/api/vidiq_mcp",
+   "app_url": "https://mcp.vidiq.com/mcp",
+   "categories": [
+    {
+     "id": "model-context-protocol",
+     "name": "model context protocol"
+    },
+    {
+     "id": "social-media-accounts",
+     "name": "social media accounts"
+    },
+    {
+     "id": "analytics",
+     "name": "analytics"
+    },
+    {
+     "id": "marketing-automation",
+     "name": "marketing automation"
+    }
+   ],
+   "created_at": "2026-09-28T12:10:13.619Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261030_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "69fd06cb-ac01-4087-9f65-327989f211b2"
+  }
+ },
+ {
+  "name": "SerpApi",
+  "slug": "serpapi",
+  "type": "native",
+  "app": "SerpApi",
+  "toolkit_type": "api",
+  "instant": {
+   "supported": true
+  },
+  "auth_schemes": [
+   "API_KEY"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 59,
+   "description": "SerpApi provides a real-time API for structured search engine results, allowing developers to scrape, parse, and analyze SERP data for SEO and research",
+   "logo": "https://logos.composio.dev/api/serpapi",
+   "app_url": "https://serpapi.com/",
+   "categories": [
+    {
+     "id": "web-search-&-research",
+     "name": "web search & research"
+    },
+    {
+     "id": "analytics",
+     "name": "analytics"
+    },
+    {
+     "id": "ai-web-scraping",
+     "name": "ai web scraping"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261101_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "9826af81-71be-4381-9aa4-ac3d750973c4"
+  }
+ },
+ {
+  "name": "Metricool MCP",
+  "slug": "metricool_mcp",
+  "type": "native",
+  "app": "Metricool",
+  "toolkit_type": "mcp",
+  "auth_schemes": [
+   "DCR_OAUTH"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 9,
+   "description": "Analyze social media performance, inspect scheduled posts, identify optimal publishing times, and create or update scheduled content through Metricool's official hosted MCP server.",
+   "logo": "https://logos.composio.dev/api/metricool_mcp",
+   "app_url": "https://ai.metricool.com/mcp",
+   "categories": [
+    {
+     "id": "social-media-marketing",
+     "name": "social media marketing"
+    },
+    {
+     "id": "analytics",
+     "name": "analytics"
+    },
+    {
+     "id": "model-context-protocol",
+     "name": "model context protocol"
+    }
+   ],
+   "created_at": "2026-11-12T18:10:52.719Z",
+   "updated_at": "2026-12-01T19:49:23.185Z",
+   "version": "00000000_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "e8b74bd3-b01b-4877-b3e0-73227352bef4"
+  }
+ },
+ {
+  "name": "Instagram",
+  "slug": "instagram",
+  "type": "native",
+  "app": "Instagram",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 33,
+   "description": "Instagram is a social media platform for sharing photos, videos, and stories. Only supports Instagram Business and Creator accounts, not Instagram Personal accounts.",
+   "logo": "https://logos.composio.dev/api/instagram",
+   "app_url": "https://www.instagram.com",
+   "categories": [
+    {
+     "id": "social-media-accounts",
+     "name": "social media accounts"
+    },
+    {
+     "id": "social-media-marketing",
+     "name": "social media marketing"
+    }
+   ],
+   "created_at": "2025-08-12T14:08:34.271Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261125_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "b44fc01f-80e1-4063-aa28-a66334d14904"
+  }
+ },
+ {
+  "name": "Slack",
+  "slug": "slack",
+  "type": "native",
+  "app": "Slack",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 9,
+   "tools_count": 165,
+   "description": "Slack is a channel-based messaging platform. With Slack, people can work together more effectively, connect all their software tools and services, and find the information they need to do their best w",
+   "logo": "https://logos.composio.dev/api/slack",
+   "app_url": "https://slack.com/intl/en-in//",
+   "categories": [
+    {
+     "id": "team-chat",
+     "name": "team chat"
+    },
+    {
+     "id": "team-collaboration",
+     "name": "team collaboration"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T02:59:22.666Z",
+   "version": "20261116_01"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "933dfc28-17b1-4764-95b3-ecd134a9bb06"
+  }
+ },
+ {
+  "name": "Linear",
+  "slug": "linear",
+  "type": "native",
+  "app": "Linear",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2",
+   "API_KEY"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 12,
+   "tools_count": 47,
+   "description": "Linear is a streamlined issue tracking and project planning tool for modern teams, featuring fast workflows, keyboard shortcuts, and GitHub integrations",
+   "logo": "https://logos.composio.dev/api/linear",
+   "app_url": "https://linear.app",
+   "categories": [
+    {
+     "id": "project-management",
+     "name": "project management"
+    },
+    {
+     "id": "task-management",
+     "name": "task management"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T02:59:22.666Z",
+   "version": "20261116_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "1614fd24-d056-465e-b5a1-714ef9e1a960"
+  }
+ },
+ {
+  "name": "Linear MCP",
+  "slug": "linear_mcp",
+  "type": "native",
+  "app": "Linear",
+  "toolkit_type": "mcp",
+  "auth_schemes": [
+   "DCR_OAUTH"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 78,
+   "description": "Linear MCP lets agents find, create, and update issues, projects, comments, and related planning objects in a Linear workspace.",
+   "logo": "https://logos.composio.dev/api/linear_mcp",
+   "app_url": "https://mcp.linear.app/mcp",
+   "categories": [
+    {
+     "id": "model-context-protocol",
+     "name": "model context protocol"
+    },
+    {
+     "id": "project-management",
+     "name": "project management"
+    },
+    {
+     "id": "product-management",
+     "name": "product management"
+    },
+    {
+     "id": "developer-tools",
+     "name": "developer tools"
+    }
+   ],
+   "created_at": "2026-09-01T01:40:16.174Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261018_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "6903a34e-3adb-49ac-b5c3-8adad80107ae"
+  }
+ },
+ {
+  "name": "Telegram",
+  "slug": "telegram",
+  "type": "native",
+  "app": "Telegram",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "API_KEY"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 18,
+   "description": "Telegram is a cloud-based messaging app with a focus on security and speed. Build bots to send messages, manage chats, and interact with users.",
+   "logo": "https://logos.composio.dev/api/telegram",
+   "app_url": "https://telegram.org/",
+   "categories": [
+    {
+     "id": "team-chat",
+     "name": "team chat"
+    },
+    {
+     "id": "notifications",
+     "name": "notifications"
+    }
+   ],
+   "created_at": "2025-08-19T13:39:12.771Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261116_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "3ff8b3e3-7354-4c5c-b958-489209b75b19"
+  }
+ },
+ {
+  "name": "Rillet",
+  "slug": "rillet",
+  "type": "native",
+  "app": "Rillet",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "API_KEY",
+   "OAUTH2",
+   "DCR_OAUTH"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 174,
+   "description": "Rillet is an ERP that automates accounting workflows, including revenue recognition, close management, reporting, accounts receivable, and accounts payable.",
+   "logo": "https://logos.composio.dev/api/rillet",
+   "app_url": "https://www.rillet.com",
+   "categories": [
+    {
+     "id": "accounting",
+     "name": "accounting"
+    }
+   ],
+   "created_at": "2026-10-26T07:38:05.768Z",
+   "updated_at": "2026-12-02T10:59:23.115Z",
+   "version": "20261111_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "da0ba25c-001f-40f1-85a5-1f5fa7860f9e"
+  }
+ },
+ {
+  "name": "Mailchimp",
+  "slug": "mailchimp",
+  "type": "native",
+  "app": "Mailchimp",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 4,
+   "tools_count": 275,
+   "description": "Mailchimp is an email marketing and automation platform providing campaign templates, audience segmentation, and performance analytics to drive engagement and conversions",
+   "logo": "https://logos.composio.dev/api/mailchimp",
+   "app_url": "https://mailchimp.com/",
+   "categories": [
+    {
+     "id": "email-newsletters",
+     "name": "email newsletters"
+    },
+    {
+     "id": "marketing-automation",
+     "name": "marketing automation"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T02:59:22.666Z",
+   "version": "20261129_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "f9e6c5a2-f611-4fd5-a8e1-ab6ead8e962d"
+  }
+ },
+ {
+  "name": "Salesforce",
+  "slug": "salesforce",
+  "type": "native",
+  "app": "Salesforce",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2",
+   "S2S_OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 7,
+   "tools_count": 556,
+   "description": "Salesforce is a leading CRM platform integrating sales, service, marketing, and analytics to build customer relationships and drive business growth",
+   "logo": "https://logos.composio.dev/api/salesforce",
+   "app_url": "https://www.salesforce.com/in/",
+   "categories": [
+    {
+     "id": "crm",
+     "name": "crm"
+    },
+    {
+     "id": "contact-management",
+     "name": "contact management"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T02:59:22.666Z",
+   "version": "20261124_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "edd1e300-a402-4dc9-b91c-8f54e3254166"
+  }
+ },
+ {
+  "name": "QuickBooks",
+  "slug": "quickbooks",
+  "type": "native",
+  "app": "QuickBooks",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 119,
+   "description": "Quickbooks is a cloud-based accounting software that helps you manage your finances, track your income and expenses, and get insights into your business",
+   "logo": "https://logos.composio.dev/api/quickbooks",
+   "app_url": "https://quickbooks.intuit.com",
+   "categories": [
+    {
+     "id": "accounting",
+     "name": "accounting"
+    },
+    {
+     "id": "payment-processing",
+     "name": "payment processing"
+    }
+   ],
+   "created_at": "2025-04-08T13:09:22.581Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261120_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "7249fc93-504b-4aa1-8dc6-60e87bd96ec6"
+  }
+ },
+ {
+  "name": "OpenAI",
+  "slug": "openai",
+  "type": "native",
+  "app": "OpenAI",
+  "toolkit_type": "api",
+  "instant": {
+   "supported": true
+  },
+  "auth_schemes": [
+   "API_KEY"
+  ],
+  "composio_managed_auth_schemes": [],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 0,
+   "tools_count": 128,
+   "description": "Toolkit for OpenAI APIs: manage Assistants, Threads/Messages; upload/list/delete Files; list/retrieve Models (including vision/multimodal); and view fine-tune listings and events.",
+   "logo": "https://logos.composio.dev/api/openai",
+   "app_url": "https://platform.openai.com/signup",
+   "categories": [
+    {
+     "id": "artificial-intelligence",
+     "name": "artificial intelligence"
+    },
+    {
+     "id": "ai-models",
+     "name": "ai models"
+    },
+    {
+     "id": "ai-content-generation",
+     "name": "ai content generation"
+    }
+   ],
+   "created_at": "2025-07-11T14:23:22.226Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261111_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "a1216c75-f0d8-4a19-9916-ab7c9c6c438d"
+  }
+ },
+ {
+  "name": "Zendesk",
+  "slug": "zendesk",
+  "type": "native",
+  "app": "Zendesk",
+  "toolkit_type": "api",
+  "auth_schemes": [
+   "OAUTH2"
+  ],
+  "composio_managed_auth_schemes": [
+   "OAUTH2"
+  ],
+  "is_local_toolkit": false,
+  "meta": {
+   "triggers_count": 2,
+   "tools_count": 483,
+   "description": "Zendesk provides customer support software with ticketing, live chat, and knowledge base features, enabling efficient helpdesk operations and customer engagement",
+   "logo": "https://logos.composio.dev/api/zendesk",
+   "app_url": "https://www.zendesk.com/",
+   "categories": [
+    {
+     "id": "crm",
+     "name": "crm"
+    },
+    {
+     "id": "customer-support",
+     "name": "customer support"
+    }
+   ],
+   "created_at": "2024-05-03T11:44:32.061Z",
+   "updated_at": "2026-12-02T13:02:22.432Z",
+   "version": "20261120_00"
+  },
+  "no_auth": false,
+  "auth_guide_url": null,
+  "deprecated": {
+   "toolkitId": "f28d98aa-3d96-406c-a060-96d3e0d876ae"
+  }
+ }
+]

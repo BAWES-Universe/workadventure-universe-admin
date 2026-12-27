@@ -396,7 +396,7 @@ export async function createVoiceKey(ownerId: string, input: z.infer<typeof crea
 }
 
 /** A key or address changed: its record of failures starts clean, so it is tried at once, not after the old one's wait. */
-const CLEAN_HEALTH = { downSince: null, downReason: null, downPart: null, failedRecognition: 0, failedSpeech: 0, healthCheckedAt: null };
+const CLEAN_HEALTH = { downSince: null, downReason: null, downPart: null, failedRecognition: 0, failedSpeech: 0, refusedRecognition: 0, refusedSpeech: 0, checkClaim: null, healthCheckedAt: null };
 
 /**
  * Where an own speech server now answers (a cloudflared tunnel gets a new address when it restarts). Nothing is saved until the
@@ -524,7 +524,7 @@ export async function lendVoiceKey(ownerId: string, id: string, universeId: stri
   if (!parsed.ok) throw new VoiceKeyRefused(parsed.message);
   const key = await owned(id, ownerId);
   if (!key) throw new VoiceKeyRefused('Key not found', 404);
-  if (!(await lendAccess(ownerId, universeId))) throw new VoiceKeyRefused('You need Manage bots in that universe to lend a key to it.', 403);
+  if (!(await lendAccess(ownerId, universeId))) throw new VoiceKeyRefused('You need Manage Bricks in that universe to lend a key to it.', 403);
   let models = parsed.models;
   if (models) {
     const listed = new Set(readModels(key.models).map(lendModelId));

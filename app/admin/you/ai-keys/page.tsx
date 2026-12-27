@@ -23,7 +23,8 @@ import { kindInfo } from '@/lib/ai-key-kinds';
 import { PickCard, Radio, Segmented } from '@/components/ui/choice';
 import { AiKeyFailure, aiKeyError, aiKeyFailureText, useAiKeys } from '../../hooks/use-ai-keys';
 import { RenameButton, RenameKey } from './rename-key';
-import { DOWN_PHRASE, StatusPill, names, sinceText } from './key-text';
+import { DOWN_PHRASE, StatusPill, isRefusing, names, sinceText, withNotWorking } from './key-text';
+import { RefusingActions, refusingText } from './refusing';
 import { VoiceKeyCard } from './voice-key-card';
 import { ChangeSpeechAddress } from './change-speech-address';
 import { repliesInText, type VoiceLent } from './voice-key-text';
@@ -81,10 +82,10 @@ function revokeEffect(key: AnyKey): string {
 /** The Danger zone's line under Revoke. */
 function dangerLine(key: AnyKey): string {
   const bots = botsOn(key);
-  if (isVoiceKey(key)) return bots === 0 ? 'Deletes it everywhere. No bot uses it now.' : `Deletes it everywhere. ${bots === 1 ? 'Its bot replies' : `Its ${bots} bots reply`} in text.`;
-  if (bots === 0) return 'Deletes it everywhere. No bot runs on it now.';
+  if (isVoiceKey(key)) return bots === 0 ? 'Deletes it everywhere. No Brick uses it now.' : `Deletes it everywhere. ${bots === 1 ? 'Its Brick replies' : `Its ${bots} Bricks reply`} in text.`;
+  if (bots === 0) return 'Deletes it everywhere. No Brick runs on it now.';
   const told = key.lentTo.some((lent) => lent.bots.length > 0 && !lent.ownedByYou);
-  return `Deletes it everywhere. ${bots === 1 ? 'Its bot moves' : `Its ${bots} bots move`} to Universe AI${told ? ' and each universe owner is told' : ''}.`;
+  return `Deletes it everywhere. ${bots === 1 ? 'Its Brick moves' : `Its ${bots} Bricks move`} to Universe AI${told ? ' and each universe owner is told' : ''}.`;
 }
 
 /** The sentence under a Down key, in the mock's words: since when, why, what its bots do meanwhile, and the 5-minute recheck. */
@@ -100,15 +101,15 @@ function downText(key: AiKeySummary): string {
       : key.ifDown === 'stop'
         ? ` ${names(bots)} ${one ? 'rests' : 'rest'} until it’s back.`
         : ` ${names(bots)} ${one ? 'replies' : 'reply'} on Universe AI until it’s back${own ? `, so ${one ? 'its' : 'their'} conversations leave your computer meanwhile` : ''}.`;
-  return `Down since ${sinceText(key.downSince ?? new Date().toISOString())}: ${subject} ${phrase}.${meanwhile} Universe checks again, at most every 5 minutes, whenever a bot needs it, and switches back as soon as the key answers.`;
+  return `Down since ${sinceText(key.downSince ?? new Date().toISOString())}: ${subject} ${phrase}.${meanwhile} Universe checks again, at most every 5 minutes, whenever a Brick needs it, and switches back as soon as the key answers.`;
 }
 
 /** The line under "If this is down", for the choice that is picked. */
 function ifDownHelp(key: AiKeySummary): string {
-  if (key.ifDown === 'stop') return 'Bots rest until it’s back. Visitors see one line saying so, and nothing goes to another AI.';
+  if (key.ifDown === 'stop') return 'Bricks rest until it’s back. Visitors see one line saying so, and nothing goes to another AI.';
   return key.address !== null
-    ? 'Bots keep replying on Universe AI until it’s back, so their conversations leave your computer meanwhile. Pick Stop replying to keep them only on yours.'
-    : 'Bots keep replying on Universe AI until it’s back.';
+    ? 'Bricks keep replying on Universe AI until it’s back, so their conversations leave your computer meanwhile. Pick Stop replying to keep them only on yours.'
+    : 'Bricks keep replying on Universe AI until it’s back.';
 }
 
 /**
@@ -277,7 +278,7 @@ export default function AiKeysPage() {
     <div className="grid gap-6" data-testid="ai-keys-page">
       <PageHeader icon={<KeyRound size={30} aria-hidden="true" />} title="AI keys">
         <p className="max-w-[60ch] text-[15px] text-muted-foreground">
-          Your own AI, hosted or on your own computer. Bots you manage can run on it.
+          Your own AI, hosted or on your own computer. Bricks you manage can run on it.
         </p>
         <Button asChild className="h-11 w-fit px-5">
           <Link href="/admin/you/ai-keys/new">
@@ -326,7 +327,7 @@ export default function AiKeysPage() {
       ) : (
         <article
           key={key.id}
-          className={`grid gap-4 rounded-2xl border bg-foreground/[.03] p-4 ${key.status === 'down' ? 'border-[rgb(245_196_81/0.55)]' : 'border-foreground/10'}`}
+          className={`grid gap-4 rounded-2xl border bg-foreground/[.03] p-4 ${key.status === 'down' || isRefusing(key) ? 'border-[rgb(245_196_81/0.55)]' : 'border-foreground/10'}`}
           data-testid="ai-key"
         >
           <header className="grid gap-1">
@@ -347,7 +348,7 @@ export default function AiKeysPage() {
                   <ProviderLogo info={key.kind ? kindInfo(key.kind) : undefined} />
                   <h2 className="orbit-display text-lg font-bold [overflow-wrap:anywhere]">{key.name}</h2>
                   <RenameButton name={key.name} onClick={() => setRenaming(key.id)} />
-                  <StatusPill down={key.status === 'down'} />
+                  <StatusPill down={key.status === 'down'} refusing={isRefusing(key)} />
                 </>
               )}
             </div>
@@ -362,6 +363,25 @@ export default function AiKeysPage() {
             <p className="text-[15px] leading-snug text-muted-foreground" data-testid="ai-key-down-text">
               {downText(key)}
             </p>
+          )}
+          {key.status !== 'down' && (key.notWorking?.length ?? 0) > 0 && (
+            <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
+              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key. Until {key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use {key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or {key.ifDown === 'stop' ? 'stop replying' : 'with Universe AI'} if none can.
+            </p>
+          )}
+          {isRefusing(key) && (
+            <div className="grid gap-3" data-testid="ai-key-refusing">
+              <p className="text-[15px] leading-snug text-muted-foreground" data-testid="ai-key-refusing-text">
+                {refusingText(key)}
+              </p>
+              <RefusingActions
+                keyItem={key}
+                onChanged={(message) => {
+                  retry();
+                  addToast({ description: message, variant: 'success', duration: 2500 });
+                }}
+              />
+            </div>
           )}
           <div className="grid gap-1">
             <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">This month</h3>
@@ -396,9 +416,14 @@ export default function AiKeysPage() {
                 <div className="flex items-center gap-2 rounded-xl bg-foreground/[.04] py-1 pl-3 pr-1">
                   <span className="min-w-0 flex-1 text-[13px]" data-testid="lent-models">
                     <span className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Models</span>
-                    <span className="block [overflow-wrap:anywhere]">{lent.models ? `Only ${lent.models.join(', ')}` : 'All models'}</span>
+                    <span className="block [overflow-wrap:anywhere]">{lent.models ? `Only ${withNotWorking(lent.models, key.notWorking)}` : 'All models'}</span>
+                    {key.status !== 'down' && lent.models && lent.models.length > 0 && lent.models.every((model) => key.notWorking?.includes(model)) && (
+                      <span className="block text-[#F5C451]" data-testid="lent-none-working">
+                        None of these works, so Bricks there {key.ifDown === 'stop' ? 'have stopped replying' : 'reply on Universe AI'}.
+                      </span>
+                    )}
                   </span>
-                  <Button variant="outline" className="h-11 shrink-0 px-4" onClick={() => setLending({ key, universeId: lent.universeId })} data-testid="lent-edit-models" aria-label={`Change the models bots in ${lent.universeName} may use`}>
+                  <Button variant="outline" className="h-11 shrink-0 px-4" onClick={() => setLending({ key, universeId: lent.universeId })} data-testid="lent-edit-models" aria-label={`Change the models Bricks in ${lent.universeName} may use`}>
                     Change
                   </Button>
                 </div>
@@ -459,7 +484,7 @@ export default function AiKeysPage() {
       {(() => {
         const key = textKeys.find((entry) => entry.id === limitsFor) ?? null;
         return (
-          <FormSheet open={key !== null} onOpenChange={(open) => !open && setLimitsFor(null)} title={key ? `Limits for ${key.name}` : 'Limits'} description="For bots that run on this key. Each bot’s editors can lower them for that bot.">
+          <FormSheet open={key !== null} onOpenChange={(open) => !open && setLimitsFor(null)} title={key ? `Limits for ${key.name}` : 'Limits'} description="For Bricks that run on this key. Each Brick’s editors can lower them for that Brick.">
             {key && (
               <LimitGroup
                 title="Replies"
@@ -487,7 +512,7 @@ export default function AiKeysPage() {
       {(() => {
         const key = voiceKeys.find((entry) => entry.id === voiceLimitsFor) ?? null;
         return (
-          <FormSheet open={key !== null} onOpenChange={(open) => !open && setVoiceLimitsFor(null)} title={key ? `Limits for ${key.name}` : 'Limits'} description="For bots that use this key.">
+          <FormSheet open={key !== null} onOpenChange={(open) => !open && setVoiceLimitsFor(null)} title={key ? `Limits for ${key.name}` : 'Limits'} description="For Bricks that use this key.">
             {key && (
               <LimitGroup
                 title="Voice"
@@ -694,11 +719,11 @@ function LendSheet({
     }
     authenticatedFetch(`/api/me/ai-keys/${encodeURIComponent(keyToLend.id)}/models`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
       .then(async (response) => {
-        const data = (await response.json().catch(() => ({}))) as { ok?: boolean; models?: string[]; facts?: Record<string, { tools?: boolean; vision?: boolean }>; message?: string; noList?: boolean };
+        const data = (await response.json().catch(() => ({}))) as { ok?: boolean; models?: string[]; facts?: Record<string, { tools?: boolean; vision?: boolean }>; notWorking?: string[]; message?: string; noList?: boolean };
         if (cancelled) return;
         if (data.ok && Array.isArray(data.models)) {
           const listed = data.models;
-          setModels({ status: 'ready', models: listed, facts: data.facts ?? {} });
+          setModels({ status: 'ready', models: listed, facts: data.facts ?? {}, notWorking: data.notWorking });
           // A model the provider no longer has can't be ticked off, so it is dropped from the ones kept
           setOnly((kept) => kept.filter((id) => listed.includes(id)));
         }
@@ -763,8 +788,8 @@ function LendSheet({
         <>
           <p className="text-sm text-muted-foreground">
             {voice
-              ? 'Universes where you can manage bots. Lending moves no bot: in a bot you made there, pick this key under Voice.'
-              : 'Universes where you can manage bots. Lending moves no bot: in a bot you manage there, pick this key under Runs on.'}
+              ? 'Universes where you can manage Bricks. Lending moves no Brick: in a Brick you made there, pick this key under Voice.'
+              : 'Universes where you can manage Bricks. Lending moves no Brick: in a Brick you manage there, pick this key under Runs on.'}
           </p>
           {universes === null && !loadFailed && <p className="text-sm text-muted-foreground">Loading your universes…</p>}
           {loadFailed && (
@@ -774,7 +799,7 @@ function LendSheet({
           )}
           {universes !== null && universes.length === 0 && (
             <p className="text-sm text-muted-foreground" data-testid="lend-none">
-              You can’t manage bots in any universe yet.
+              You can’t manage Bricks in any universe yet.
             </p>
           )}
           {universes !== null && universes.length > 0 && (
@@ -796,7 +821,7 @@ function LendSheet({
                         {universe.name}
                       </span>
                     }
-                    description={already ? 'Already lent' : universe.access === 'owner' ? 'You own it' : 'You have Manage bots here'}
+                    description={already ? 'Already lent' : universe.access === 'owner' ? 'You own it' : 'You have Manage Bricks here'}
                   />
                 );
               })}
@@ -806,7 +831,7 @@ function LendSheet({
       )}
       {canLimit && (
         <section className="grid gap-2" aria-labelledby="lend-models" data-testid="lend-models">
-          <h3 id="lend-models" className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Models bots there may use</h3>
+          <h3 id="lend-models" className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Models Bricks there may use</h3>
           <Segmented
             aria-labelledby="lend-models"
             value={limit}
@@ -819,13 +844,13 @@ function LendSheet({
           <p className="text-sm text-muted-foreground">
             {limit === 'all'
               ? voice
-                ? 'Every model on this key’s list. Each bot picks one on its page.'
-                : `Every model ${provider} has, including new ones it adds later. Each bot picks one on its page.`
-              : `Bots there may only pick the models you tick. New ones ${provider} adds later are not added.`}
+                ? 'Every model on this key’s list. Each Brick picks one on its page.'
+                : `Every model ${provider} has, including new ones it adds later. Each Brick picks one on its page.`
+              : `Bricks there may only pick the models you tick. New ones ${provider} adds later are not added.`}
           </p>
-          {limit === 'only' && voice && <VoiceModelPicker models={voice.models} mode="many" picked={only} onChange={setOnly} label="Models bots there may use" />}
+          {limit === 'only' && voice && <VoiceModelPicker models={voice.models} mode="many" picked={only} onChange={setOnly} label="Models Bricks there may use" />}
           {limit === 'only' && !voice && models.status === 'ready' && (
-            <ModelPicker models={models.models} facts={models.facts} mode="many" picked={only} onChange={setOnly} label="Models bots there may use" />
+            <ModelPicker models={models.models} facts={models.facts} mode="many" picked={only} onChange={setOnly} label="Models Bricks there may use" notWorking={models.notWorking} />
           )}
           {limit === 'only' && !voice && models.status === 'loading' && <p className="text-sm text-muted-foreground">Loading the models…</p>}
           {limit === 'only' && !voice && models.status === 'failed' && (
@@ -867,10 +892,10 @@ function LendSheet({
 const SEARCH_FROM = 8;
 const SHOWN = 30;
 
-type ModelList = { status: 'loading' } | { status: 'ready'; models: string[]; facts: Record<string, { tools?: boolean; vision?: boolean }> } | { status: 'failed'; message: string } | { status: 'typed' };
+type ModelList = { status: 'loading' } | { status: 'ready'; models: string[]; facts: Record<string, { tools?: boolean; vision?: boolean }>; notWorking?: string[] } | { status: 'failed'; message: string } | { status: 'typed' };
 
 /** A key saved before models with no tools were refused (#706): bots on its one model never reply. */
-const NO_TOOLS = 'This model can’t use tools, so bots on it don’t reply.';
+const NO_TOOLS = 'This model can’t use tools, so Bricks on it don’t reply.';
 
 /**
  * Change a saved key's address (#374). The key stays the same key, so it stays lent and its bots stay on it: a free
@@ -982,7 +1007,7 @@ function EditKeySheet({
       }}
       title={target ? `Change address of ${target.name}` : 'Change address'}
     >
-      <p className="text-sm text-muted-foreground">It is checked before it is saved. The key stays lent and its bots stay on it.</p>
+      <p className="text-sm text-muted-foreground">It is checked before it is saved. The key stays lent and its Bricks stay on it.</p>
       {target && (
         <div className="grid gap-1.5">
           <Label htmlFor="ai-key-new-address">New address</Label>

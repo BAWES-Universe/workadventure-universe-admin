@@ -3,6 +3,8 @@ import { NextRequest } from 'next/server';
 import { POST as ticketRoute } from '@/app/api/bricks/[id]/computer/screen/route';
 import { POST as openRoute } from '@/app/api/computer/screen/open/route';
 import { POST as checkRoute } from '@/app/api/computer/screen/check/route';
+import { POST as switchRoute } from '@/app/api/computer/screen/switch/route';
+import { POST as releaseRoute } from '@/app/api/computer/screen/release/route';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { resolveUsagePerson } from '@/lib/usage-person';
@@ -71,12 +73,14 @@ describe('asking for a ticket', () => {
 
 describe('opening and checking a socket', () => {
   it('is for the bot server only: no token or a person’s own session gets nothing, and nothing is looked at', async () => {
-    for (const route of [openRoute, checkRoute]) {
+    for (const route of [openRoute, checkRoute, switchRoute, releaseRoute]) {
       expect((await route(call('/x', { ticket: 't' }))).status).toBe(401);
       expect((await route(call('/x', { ticket: 't' }, 'a-persons-token'))).status).toBe(401);
     }
     expect(lib.openScreen).not.toHaveBeenCalled();
     expect(lib.checkScreen).not.toHaveBeenCalled();
+    expect(lib.switchScreen).not.toHaveBeenCalled();
+    expect(lib.releaseScreen).not.toHaveBeenCalled();
   });
 
   it('hands the ticket to the library and answers what it says, never cached', async () => {
@@ -84,10 +88,38 @@ describe('opening and checking a socket', () => {
     const opened = await openRoute(call('/x', { ticket: 't' }, TOKEN));
     expect(opened.headers.get('Cache-Control')).toBe('no-store');
     expect(await opened.json()).toMatchObject({ ok: true, mode: 'watch' });
-    expect(lib.openScreen).toHaveBeenCalledWith('t');
+    expect(lib.openScreen).toHaveBeenCalledWith('t', expect.any(Date), undefined);
     lib.checkScreen.mockResolvedValue({ ok: false, reason: 'not_taken_over' });
     expect(await (await checkRoute(call('/x', { ticket: 't' }, TOKEN))).json()).toEqual({ ok: false, reason: 'not_taken_over' });
     await openRoute(call('/x', undefined, TOKEN));
-    expect(lib.openScreen).toHaveBeenLastCalledWith(undefined);
+    expect(lib.openScreen).toHaveBeenLastCalledWith(undefined, expect.any(Date), undefined);
+  });
+
+  it('passes on the name of a socket (a string of 1 to 64 characters) and nothing else, for an open and a check', async () => {
+    lib.openScreen.mockResolvedValue({ ok: false, reason: 'invalid' });
+    lib.checkScreen.mockResolvedValue({ ok: false, reason: 'invalid' });
+    await openRoute(call('/x', { ticket: 't', socket: 'abc-0' }, TOKEN));
+    expect(lib.openScreen).toHaveBeenLastCalledWith('t', expect.any(Date), 'abc-0');
+    await checkRoute(call('/x', { ticket: 't', socket: 'abc-0' }, TOKEN));
+    expect(lib.checkScreen).toHaveBeenLastCalledWith('t', expect.any(Date), 'abc-0');
+    for (const bad of ['', 'x'.repeat(65), 7, null, {}]) {
+      await openRoute(call('/x', { ticket: 't', socket: bad }, TOKEN));
+      expect(lib.openScreen).toHaveBeenLastCalledWith('t', expect.any(Date), undefined);
+      await checkRoute(call('/x', { ticket: 't', socket: bad }, TOKEN));
+      expect(lib.checkScreen).toHaveBeenLastCalledWith('t', expect.any(Date), undefined);
+    }
+  });
+
+  it('takes the keyboard on an open watch socket, and releases an input socket, for the bot server only', async () => {
+    lib.switchScreen.mockResolvedValue({ ok: true, mode: 'input', checkEveryMs: 5000 });
+    const switched = await switchRoute(call('/x', { ticket: 'in', from: 'watch', socket: 'abc-1' }, TOKEN));
+    expect(switched.headers.get('Cache-Control')).toBe('no-store');
+    expect(await switched.json()).toMatchObject({ ok: true, mode: 'input' });
+    expect(lib.switchScreen).toHaveBeenCalledWith('in', 'watch', 'abc-1');
+    lib.releaseScreen.mockResolvedValue({ ok: true });
+    expect(await (await releaseRoute(call('/x', { ticket: 'in', socket: 'abc-1' }, TOKEN))).json()).toEqual({ ok: true });
+    expect(lib.releaseScreen).toHaveBeenCalledWith('in', 'abc-1');
+    await switchRoute(call('/x', undefined, TOKEN));
+    expect(lib.switchScreen).toHaveBeenLastCalledWith(undefined, undefined, undefined);
   });
 });

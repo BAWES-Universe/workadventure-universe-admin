@@ -36,6 +36,7 @@ import { Agent37Error, Agent37Unreached, TurnNotSent } from '@/lib/agent37/clien
 import { fenceMachine, finishJob, finishJobUnder, recordFinishIntent, settleTurnHold, underTurnHold, wakeIfStopped, setLeaderStopTimesForTests, giveComputer, handBack, runnableJobs, runnableJobsPage, startJob, stopJobFor, sweepComputers, takeOver } from '@/lib/computer';
 import { verifyJobToken } from '@/lib/computer-token';
 import { cutoffLockKey, lockCutoff, readFaultRows, recordFaults } from '@/lib/computer-faults';
+import { removeCommand, strayListCommand } from '@/lib/computer-job-files';
 import { cancelJobTurn, prepareJob, reattachJobTurn, startTurn } from '@/lib/computer-broker';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -109,6 +110,68 @@ run('the broker, the fence and keep-awake, in a real database', () => {
   });
 
   describe('getting the machine ready for a model', () => {
+    it('takes off the chat-file copies an earlier job of this Brick left (one stopped while paused cannot) before this job works on the machine', async () => {
+      const { sara, jobId: old } = await running();
+      // an earlier job of the same Brick that is over, whose copy is still on the list (its machine could not take it off when it ended)
+      const left = await prisma.computerJobInput.create({ data: { jobId: old, botFileId: randomUUID(), name: 'a.zip', bytes: 5, state: 'copied' } });
+      fake.failExec = true;
+      await finishJob(old, 'done');
+      fake.failExec = false;
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: left.id } })).state).toBe('copied');
+      const next = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Next' }, NOW);
+      if (!next.ok) throw new Error('the next job did not start');
+      fake.commands.length = 0;
+      expect(await prepareJob(next.job.id, RELAY, NOW)).toMatchObject({ ok: true });
+      expect(fake.commands.some((entry) => entry.command === removeCommand(old))).toBe(true);
+      expect((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: left.id } })).state).toBe('removed');
+    });
+
+    it('takes off the copy folders no job still going owns before the key is written (a restored snapshot can bring one back), and the key write is still the last command', async () => {
+      const { jobId } = await running();
+      fake.commands.length = 0;
+      expect(await prepareJob(jobId, RELAY, NOW)).toMatchObject({ ok: true });
+      const strayAt = fake.commands.findIndex((entry) => entry.command === strayListCommand());
+      expect(strayAt).toBeGreaterThanOrEqual(0);
+      expect(fake.commands.at(-1)?.command).toContain('relay.json');
+      expect(strayAt).toBeLessThan(fake.commands.length - 1);
+      // a machine that does not confirm the folders are gone (exit 3, or no answer) is no machine to work on: the prepare fails BEFORE any key is made, so the key the job already had still works (nothing was ended), nothing is written
+      for (const answer of ['exit', 'throw'] as const) {
+        const again = await running();
+        expect(await prepareJob(again.jobId, RELAY, NOW)).toMatchObject({ ok: true });
+        const earlier = /"token":"(cjt_[A-Za-z0-9_-]+)"/.exec(fake.commands.at(-1)?.command ?? '')?.[1] ?? '';
+        expect(await verifyJobToken(earlier, 'model', NOW)).toMatchObject({ ok: true });
+        fake.execAnswer = (command) => {
+          if (command !== strayListCommand()) return {};
+          if (answer === 'throw') throw new Error('no answer');
+          return { exitCode: 3 };
+        };
+        fake.commands.length = 0;
+        expect(await prepareJob(again.jobId, RELAY, NOW)).toEqual({ ok: false, reason: 'failed' });
+        expect(fake.commands.some((entry) => entry.command.includes('relay.json'))).toBe(false);
+        expect(await verifyJobToken(earlier, 'model', NOW)).toMatchObject({ ok: true });
+        fake.execAnswer = () => ({});
+        // and once the machine confirms, the same job is prepared
+        expect(await prepareJob(again.jobId, RELAY, NOW)).toMatchObject({ ok: true });
+      }
+    });
+
+    it('a failing look at the job\'s Brick cannot skip the sweeps: the Brick is the one the prepare already read', async () => {
+      const { jobId } = await running();
+      const original = prisma.computerJob.findUnique.bind(prisma.computerJob);
+      // any separate look that selects only the Brick fails (as a database that blinks would)
+      const spy = jest.spyOn(prisma.computerJob, 'findUnique').mockImplementation(((args: { select?: Record<string, unknown> }) => {
+        if (args?.select && Object.keys(args.select).length === 1 && args.select.botId) return Promise.reject(new Error('the database blinked'));
+        return original(args as never);
+      }) as never);
+      fake.commands.length = 0;
+      try {
+        expect(await prepareJob(jobId, RELAY, NOW)).toMatchObject({ ok: true });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fake.commands.some((entry) => entry.command === strayListCommand())).toBe(true);
+    });
+
     it('writes a new key and the relay’s address onto the machine, and the key is good', async () => {
       const { sara, jobId } = await running();
       const done = await prepareJob(jobId, RELAY, NOW);
@@ -1936,7 +1999,10 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       const taken = await takeOver(sara.brickId, sara.id, NOW);
       expect(taken.ok).toBe(true);
       expect(fake.cancelledTurns).toEqual(['resp-5']);
-      expect(fake.commands.map((entry) => (isFenceCheckCommand(entry.command) ? 'check' : isPlainFence(entry.command) ? 'fence' : entry.command))).toEqual(['fence', 'check']);
+      // Nothing else runs on the machine before the proof. After it, the computer's Home page is told, without the take-over waiting for that
+      const ran = fake.commands.map((entry) => (isFenceCheckCommand(entry.command) ? 'check' : isPlainFence(entry.command) ? 'fence' : entry.command.includes('/.universe/screen') ? 'home page' : entry.command));
+      expect(ran.slice(0, 2)).toEqual(['fence', 'check']);
+      expect(ran.slice(2).filter((one) => one !== 'home page')).toEqual([]);
       expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('working');
       expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).agentResponseId).toBeNull();
     });
@@ -2028,9 +2094,11 @@ run('the broker, the fence and keep-awake, in a real database', () => {
     it('does nothing on a machine that is not working, and handing back does not run it', async () => {
       const { sara } = await running();
       await takeOver(sara.brickId, sara.id, NOW);
-      const before = fake.commands.length;
+      // What the fence runs (its stop and its check), not the Home page's status write (the take over writes it once the person has the computer)
+      const fenceRuns = () => fake.commands.filter((entry) => isFenceCommand(entry.command)).length;
+      const before = fenceRuns();
       await handBack(sara.brickId, sara.id);
-      expect(fake.commands.length).toBe(before);
+      expect(fenceRuns()).toBe(before);
       await stopJobFor(sara.brickId, sara.id, NOW);
       expect(await fenceMachine(sara.brickId)).toBe('skipped');
     });
@@ -2135,7 +2203,7 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       // never part of what the owner is shown
       expect(JSON.stringify(started.job)).not.toContain('Kuwait visa');
       const mine = (await runnableJobs()).filter((job) => job.botId === sara.brickId);
-      expect(mine).toEqual([{ jobId: started.job.id, botId: sara.brickId, title: 'Visa form', brief: 'Fill the Kuwait visa form for two people', writes: true, hasTurn: false, continuesJobId: null }]);
+      expect(mine).toEqual([{ jobId: started.job.id, botId: sara.brickId, title: 'Visa form', brief: 'Fill the Kuwait visa form for two people', writes: true, hasTurn: false, continuesJobId: null, files: [] }]);
       await stopJobFor(sara.brickId, sara.id, NOW);
       expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: started.job.id } })).brief).toBeNull();
       expect((await runnableJobs()).filter((job) => job.botId === sara.brickId)).toEqual([]);

@@ -225,13 +225,24 @@ export async function templateLists(viewerId: string): Promise<TemplateLists> {
   };
 }
 
-/** Universe picks a template for the "a few picks" list, or takes it off. Only a template that is shared with everyone can be picked. */
-export async function pickTemplate(templateId: string, adminId: string, picked: boolean): Promise<'ok' | 'not_found' | 'not_for_everyone'> {
-  const template = await prisma.brickTemplate.findFirst({ where: { id: templateId, ...OPEN }, select: { id: true, audience: true } });
-  if (!template) return 'not_found';
-  if (picked && template.audience !== 'everyone') return 'not_for_everyone';
-  await prisma.brickTemplate.update({ where: { id: template.id }, data: picked ? { pickedAt: new Date(), pickedById: adminId } : { pickedAt: null, pickedById: null } });
-  return 'ok';
+/**
+ * Universe picks a template for the "a few picks" list, or takes it off. Only a template that is shared with everyone can be picked, and a Pick
+ * is for the exact version the admin looked at: `version` must still be the version shared now, checked under the same lock a new share takes,
+ * so a Pick can never land on a version that was not reviewed ('changed'). Taking a Pick off needs no version.
+ */
+export async function pickTemplate(templateId: string, adminId: string, picked: boolean, version?: number): Promise<'ok' | 'not_found' | 'not_for_everyone' | 'changed'> {
+  const found = await prisma.brickTemplate.findFirst({ where: { id: templateId, ...OPEN }, select: { botId: true } });
+  if (!found) return 'not_found';
+  return prisma.$transaction(async (tx) => {
+    // The lock sharing a new version takes (lib/brick-templates.ts shareTemplate): a Pick and a new version cannot cross
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-template:${found.botId}`}))`;
+    const template = await tx.brickTemplate.findFirst({ where: { id: templateId, ...OPEN }, select: { id: true, audience: true, currentVersion: true } });
+    if (!template) return 'not_found' as const;
+    if (picked && template.audience !== 'everyone') return 'not_for_everyone' as const;
+    if (picked && version !== template.currentVersion) return 'changed' as const;
+    await tx.brickTemplate.update({ where: { id: template.id }, data: picked ? { pickedAt: new Date(), pickedById: adminId } : { pickedAt: null, pickedById: null } });
+    return 'ok' as const;
+  });
 }
 
 /* ------------------------------ routines that arrive switched off ------------------------------ */

@@ -114,7 +114,7 @@ export async function transformBotToServerFormat(
 
   // This shape is a room bot's: it is built around the room's URL. A Brick (game #1992) has none, and the callers answer
   // for a Brick before they get here.
-  if (!bot.room) throw new Error('A bot with no room has no configuration in the room bot shape');
+  if (!bot.room) throw new Error('A Brick with no room has no configuration in the room Brick shape');
   
   // Get behaviorConfig and ensure assignedSpace exists
   const behaviorConfig = bot.behaviorConfig as any;
@@ -152,7 +152,8 @@ export async function transformBotToServerFormat(
     behaviorType: bot.behaviorType as 'idle' | 'patrol' | 'social',
     behaviorConfig: {
       ...behaviorConfig,
-      showToolCalls: behaviorConfig.showToolCalls === true,
+      // "Show app use" is on unless its owner turned it off: a bot that never had the setting shows it
+      showToolCalls: behaviorConfig.showToolCalls !== false,
       behaviorType: bot.behaviorType,
       assignedSpace: behaviorConfig.assignedSpace,
     },
@@ -209,7 +210,9 @@ export function transformBrickToServerFormat(
     | 'maxSteps'
     | 'deletedAt'
   >,
-  isDefault: boolean
+  isDefault: boolean,
+  /** The owner's WorkAdventure uuid (what a chat names a person by); `ownerId` is Orbit's own id for them. */
+  ownerUuid?: string | null
 ) {
   const config = bot.behaviorConfig;
   const stored: Record<string, unknown> = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
@@ -217,13 +220,13 @@ export function transformBrickToServerFormat(
   return {
     botId: bot.id,
     name: bot.name,
-    brick: { ownerId: bot.ownerId, isDefault, deleted: bot.deletedAt !== null },
+    brick: { ownerId: bot.ownerId, ...(ownerUuid ? { ownerUuid } : {}), isDefault, deleted: bot.deletedAt !== null },
     roomUrl: null,
     worldUrl: null,
     universeUrl: null,
     userId: bot.ownerId,
     behaviorType: 'idle',
-    behaviorConfig: { ...stored, showToolCalls: stored.showToolCalls === true, behaviorType: 'idle', assignedSpace },
+    behaviorConfig: { ...stored, showToolCalls: stored.showToolCalls !== false, behaviorType: 'idle', assignedSpace },
     assignedSpace,
     // The database keeps a deleted Brick off; said here too, so the answer never depends on that alone
     enabled: bot.enabled && bot.deletedAt === null,

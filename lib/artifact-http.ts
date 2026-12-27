@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { validateServiceToken } from '@/lib/service-tokens';
+import { DiscoverError } from '@/lib/discover-shelves';
+import { discoverFields } from '@/lib/discover';
 import { ARTIFACT_KINDS, ArtifactError, CHAT_KINDS, LARGEST_ARTIFACT_BYTES, tooLarge, tooMuchMedia, type ArtifactKind, type MediaUpload } from '@/lib/artifacts';
 import { artifactBytes, artifactMediaBytes } from '@/lib/bot-limit-values';
 import { getServerLimits } from '@/lib/bot-limits';
@@ -47,15 +49,19 @@ interface Body {
  * images or videos comes as multipart/form-data instead: the same JSON in a `request` part, and one `media` part per
  * file, named as the page uses it (`song.mp3`). Only routes that take media accept the form.
  */
-async function readBody(request: NextRequest, takesMedia: boolean): Promise<Body> {
-  const limits = (await getServerLimits()).artifacts;
-  const maxBytes = artifactBytes(limits);
-  const maxMediaBytes = artifactMediaBytes(limits);
+async function readBody(request: NextRequest, takesMedia: boolean, bodyBytes?: number): Promise<Body> {
+  // A route whose body is a few short text fields names its own room: it never reads a page's worth of bytes
+  const limits = bodyBytes === undefined ? (await getServerLimits()).artifacts : undefined;
+  const maxBytes = limits ? artifactBytes(limits) : 0;
+  const maxMediaBytes = limits ? artifactMediaBytes(limits) : 0;
   const contentType = request.headers.get('content-type') ?? '';
-  const isForm = takesMedia && /^multipart\/form-data/i.test(contentType);
-  const room = maxBytes * BODY_ROOM + (isForm ? maxMediaBytes + FORM_ROOM : 0);
+  const isForm = bodyBytes === undefined && takesMedia && /^multipart\/form-data/i.test(contentType);
+  const room = bodyBytes ?? maxBytes * BODY_ROOM + (isForm ? maxMediaBytes + FORM_ROOM : 0);
   // A form that is too big may be over on its page or on its media: the answer names both limits
-  const over = () => (isForm && maxMediaBytes > 0 ? new ArtifactError('too_large', 413, `${tooLarge(maxBytes).message} ${tooMuchMedia(maxMediaBytes).message}`) : tooLarge(maxBytes));
+  const over = () => {
+    if (bodyBytes !== undefined) return new ArtifactError('too_large', 413, 'That request is too large.');
+    return isForm && maxMediaBytes > 0 ? new ArtifactError('too_large', 413, `${tooLarge(maxBytes).message} ${tooMuchMedia(maxMediaBytes).message}`) : tooLarge(maxBytes);
+  };
   if (Number(request.headers.get('content-length')) > room) throw over();
   if (!request.body) return { json: null, media: [] };
   const reader = request.body.getReader();
@@ -99,26 +105,29 @@ function parseJson(text: string): unknown {
 /**
  * Wraps one artifact route: the caller's token, the JSON body, and the answer for each way it can end. A route that
  * passes `{ media: true }` also takes songs, images and videos as a form (see readBody); its handler gets them third.
+ * `{ bodyBytes }` is the most bytes the JSON body may carry, for a route of short text fields (it replaces the room of a page).
  */
 export function artifactRoute<B extends z.ZodType>(
   name: string,
   caller: ArtifactCaller,
   bodySchema: B,
-  handler: (body: z.infer<B>, params: Record<string, string>, media: MediaUpload[]) => Promise<unknown>,
-  options: { media?: boolean } = {},
+  handler: (body: z.infer<B>, params: Record<string, string>, media: MediaUpload[], headers: Headers) => Promise<unknown>,
+  options: { media?: boolean; bodyBytes?: number } = {},
 ) {
-  return async (request: NextRequest, context?: { params: Params }) => {
+  return async (request: NextRequest, context?: { params?: Params }) => {
     try {
       if (!authorised(request, caller)) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-      const body = await readBody(request, options.media === true);
+      const body = await readBody(request, options.media === true, options.bodyBytes);
       const parsed = bodySchema.safeParse(body.json);
       if (!parsed.success) return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues.map((issue) => ({ path: issue.path, message: issue.message })) }, { status: 400 });
-      const answer = await handler(parsed.data, context ? await context.params : {}, body.media);
+      // A built app passes `params: undefined` for an address with no [id] in it
+      const answer = await handler(parsed.data, (await context?.params) ?? {}, body.media, request.headers);
       return NextResponse.json(answer, { headers: { 'Cache-Control': 'no-store' } });
     } catch (error) {
       if (error instanceof ArtifactError) {
         return NextResponse.json({ error: error.code, message: error.message, ...(error.extra ?? {}) }, { status: error.status });
       }
+      if (error instanceof DiscoverError) return NextResponse.json({ error: error.code, message: error.message }, { status: error.status });
       // Never the content: only where it broke
       Sentry.captureException(error, { tags: { area: 'artifacts', route: name } });
       console.error(`Error in ${name}:`, error instanceof Error ? error.message : 'unknown');
@@ -161,7 +170,7 @@ export const makeSchema = z
 
 /** A version number fits the database's 32-bit column, so a bigger one is turned down here instead of failing there. */
 const MAX_VERSION_NUMBER = 2147483647;
-const versionNumber = z.number().int().min(1).max(MAX_VERSION_NUMBER);
+export const versionNumber = z.number().int().min(1).max(MAX_VERSION_NUMBER);
 
 /**
  * The artifacts the person pointed at in their own message (game #1781): the one way a bot reaches another bot's work.
@@ -203,8 +212,17 @@ export const viewerOnlySchema = z.object({ viewer: viewerSchema }).strict();
 
 export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional() }).strict();
 
+/**
+ * The IANA zone of the person's browser, for the daily record, as the Game sends it. A header and not part of the body, so an
+ * Orbit from before the record ignores it. Anything unusable is dropped, never a reason to refuse.
+ */
+export const gameZone = (headers: Pick<Headers, 'get'>): string | undefined => headers.get('x-time-zone')?.slice(0, 100) || undefined;
+
 /** `version`: the one the owner was looking at when they pressed Publish; the latest when left out. */
 export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
+
+/** `shelf`: "auto" (Universe chooses), "none" (New only) or a shelf id. */
+export const discoverSchema = z.object({ viewer: viewerSchema, ...discoverFields }).strict();
 
 export const deleteSchema = z.object({ viewer: viewerSchema }).strict();
 

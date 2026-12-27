@@ -9,6 +9,7 @@ datasource db {
 // Users
 model User {
   id           String   @id @default(uuid())
+  appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
   email        String?  @unique
   name         String?
@@ -41,6 +42,12 @@ model User {
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
+  playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
+  blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
+  playerBlockLifts   PlayerBlockLift[]   @relation("PlayerBlockLifter")
+  liftedByPlayers    PlayerBlockLift[]   @relation("PlayerBlockLifted")
+  heldRequestsSent   HeldFriendRequest[] @relation("HeldRequestFrom")
+  heldRequestsToMe   HeldFriendRequest[] @relation("HeldRequestTo")
   roomAccesses      RoomAccess[]
   visitCard         VisitCard?
   membershipInvitationsSent MembershipInvitation[] @relation("InvitedBy")
@@ -54,8 +61,10 @@ model User {
   bricksMet         BrickMet[]
   brickOffers       BrickOffer[]
   brickItems        BrickItem[] @relation("BrickItemOwner")
+  brickCheckRecords BrickCheckRecord[]
   brickTemplates    BrickTemplate[] @relation("BrickTemplateMaker")
   brickTemplatesPicked BrickTemplate[] @relation("BrickTemplatePickedBy")
+  discoverShelfLocks DiscoverItem[] @relation("DiscoverShelfLockedBy")
   brickTemplateStars BrickTemplateStar[]
   brickTemplateMadeBy BrickTemplateUse[] @relation("BrickTemplateUseMaker")
   guestBrickHandovers GuestBrickHandover[]
@@ -86,7 +95,12 @@ model User {
   artifacts        Artifact[]        @relation("ArtifactOwner")
   computerResults  ComputerJobFile[] @relation("ComputerResultOwner")
   artifactAsks     ArtifactVersion[] @relation("ArtifactAsker")
+  dailyPublisher   DailyPublisher?
   artifactPasses   ArtifactPass[]    @relation("ArtifactPassHolder")
+  libraryItemsAdded    LibraryItem[]        @relation("LibraryItemAdder")
+  libraryItemsWithdrawn LibraryItem[]       @relation("LibraryItemWithdrawer")
+  libraryVersionsAdded LibraryItemVersion[] @relation("LibraryVersionAdder")
+  libraryPasses        LibraryPass[]        @relation("LibraryPassHolder")
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
@@ -241,7 +255,14 @@ model Artifact {
   publishedVersion Int?      @map("published_version")
   publishedTitle   String?   @map("published_title") @db.VarChar(120)
   publishedAt      DateTime? @map("published_at")
+  // An older page shared by link, from before Publish had a first step: its link shows the latest version, every change goes
+  // live. Only pages that were shared that way when this shipped have it (migration 20261208220000); Publish, Unpublish and
+  // sharing any other way turn it off for good, and a page shared by link from now on opens for visitors only once published.
+  followsLatest    Boolean   @default(false) @map("follows_latest")
   copiedFromId  String?   @map("copied_from_id")
+  // Every page this one descends from, nearest last (copied_from_id has no foreign key and a page in between may be gone). Empty for an original
+  // and for copies made before this was kept: those are followed through copied_from_id.
+  copyAncestors String[]  @default([]) @map("copy_ancestors")
   expiresAt     DateTime? @map("expires_at")
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
@@ -250,10 +271,13 @@ model Artifact {
   versions ArtifactVersion[]
   passes   ArtifactPass[]
   pageJobs AppPageJob[]
+  discover DiscoverItem?
 
   @@index([ownerId, updatedAt])
   @@index([makerBotId])
   @@index([expiresAt])
+  @@index([copiedFromId])
+  @@index([copyAncestors], type: Gin)
   @@map("artifacts")
 }
 
@@ -263,6 +287,15 @@ model ArtifactVersion {
   number       Int
   // What changed, in a line
   summary      String?  @db.VarChar(300)
+  // The title the artifact had when this version was made, so Restore brings it back with the version. Null for a version
+  // from before this was kept: restoring one of those keeps the title it has now.
+  title        String?  @db.VarChar(120)
+  // The last time this version was published (Publish round 2): "Was published <time>" in Version history. Null for one that never was.
+  publishedAt  DateTime? @map("published_at")
+  // The version row this work first appeared in, on a restore or a copy of one's own page; null: this row (lib/daily-publishing)
+  workId       String?   @map("work_id")
+  // People could already see this work before this row: publishing it is not new work
+  shownBefore  Boolean   @default(false) @map("shown_before")
   // Who asked for this version: the person (null for a guest) and the name they had then
   askedById    String?  @map("asked_by_id")
   askedByName  String?  @map("asked_by_name") @db.VarChar(100)
@@ -279,6 +312,7 @@ model ArtifactVersion {
 
   @@unique([artifactId, number])
   @@index([askedById])
+  @@index([workId])
   @@map("artifact_versions")
 }
 
@@ -309,11 +343,148 @@ model ArtifactPass {
 // A file in the artifacts bucket whose address was handed out before its artifact became "Just you" (game #1994). It is
 // removed from the bucket at once; it stays listed here until the bucket has confirmed, so a restart never forgets one.
 model ArtifactRetiredFile {
-  key       String   @id @db.VarChar(255)
-  createdAt DateTime @default(now()) @map("created_at")
+  key       String    @id @db.VarChar(255)
+  createdAt DateTime  @default(now()) @map("created_at")
 
   @@index([createdAt])
   @@map("artifact_retired_files")
+}
+
+/// Files of a team copy whose write may or may not land (they are written to the bucket before the database row): listed BEFORE they are
+/// written, deleted by the write that lands, removed after notBefore when no version names them. Never the list above, which an older Orbit
+/// empties without asking what a team copy names.
+model LibraryPendingFile {
+  key       String   @id @db.VarChar(255)
+  notBefore DateTime @map("not_before")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([notBefore])
+  @@map("library_pending_files")
+}
+
+// The team Library of a Universe: copies of one exact version of an artifact that its members share with each other. A team
+// copy belongs to the Universe, not to the person who added it: it stays when they leave, and it is a copy of its own, so
+// the personal artifact it came from can change, be shared another way or be deleted without touching it. Nothing in these
+// tables is sent to an outside model or counted in a public ranking. lib/library-service.ts keeps every rule.
+model LibraryItem {
+  id               String    @id @default(uuid())
+  universeId       String    @map("universe_id")
+  // The title and kind of the newest team version, kept here so a list needs no second read
+  title            String    @db.VarChar(120)
+  kind             String    @db.VarChar(20)
+  // Credit stays with the work: the Brick that made it and the person who added it, by the names they had then
+  makerBotId       String    @map("maker_bot_id") @db.VarChar(255)
+  makerName        String    @map("maker_name") @db.VarChar(100)
+  addedById        String?   @map("added_by_id")
+  addedByName      String    @map("added_by_name") @db.VarChar(100)
+  // The personal artifact the copy was made from, by id only (no link: it may be deleted). One team copy of it per Universe.
+  sourceArtifactId String?   @map("source_artifact_id")
+  latestVersion    Int       @default(1) @map("latest_version")
+  // Access withdrawn (its own action, apart from taking it off a shelf): nobody opens it until it is restored
+  withdrawnAt      DateTime? @map("withdrawn_at")
+  withdrawnById    String?   @map("withdrawn_by_id")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  universe   Universe             @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  addedBy    User?                @relation("LibraryItemAdder", fields: [addedById], references: [id], onDelete: SetNull)
+  withdrawnBy User?               @relation("LibraryItemWithdrawer", fields: [withdrawnById], references: [id], onDelete: SetNull)
+  versions   LibraryItemVersion[]
+  shelfItems LibraryShelfItem[]
+  passes     LibraryPass[]
+
+  @@unique([universeId, sourceArtifactId])
+  @@index([universeId, createdAt])
+  @@map("library_items")
+}
+
+// One version of a team copy: its own files in the bucket, at addresses that are never handed out (Orbit serves them for a
+// member, lib/library-service.ts), so a member who is removed cannot keep opening an old link.
+model LibraryItemVersion {
+  id            String   @id @default(uuid())
+  itemId        String   @map("item_id")
+  number        Int
+  title         String   @db.VarChar(120)
+  summary       String?  @db.VarChar(300)
+  // Which version of the personal artifact this was copied from
+  sourceVersion Int?     @map("source_version")
+  // The work that version holds, kept here so it outlives the personal page (lib/daily-publishing)
+  workId        String?  @map("work_id")
+  addedById     String?  @map("added_by_id")
+  addedByName   String   @map("added_by_name") @db.VarChar(100)
+  fileKey       String   @map("file_key") @db.VarChar(255)
+  sizeBytes     Int      @map("size_bytes")
+  media         Json     @default("[]")
+  // The keys of `media` as a list the database can look up (which version names this file?): always written with `media`, from the same files
+  mediaKeys     String[] @default([]) @map("media_keys")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  item    LibraryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  addedBy User?       @relation("LibraryVersionAdder", fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@unique([itemId, number])
+  @@index([addedById])
+  @@index([fileKey])
+  @@index([mediaKeys], type: Gin)
+  @@map("library_item_versions")
+}
+
+// "Start here" (kind start_here, one per Universe) and the named collections. A shelf only says where a copy is shown: taking a
+// copy off a shelf never changes who may open it.
+model LibraryShelf {
+  id         String   @id @default(uuid())
+  universeId String   @map("universe_id")
+  kind       String   @default("collection") @db.VarChar(20)
+  name       String   @db.VarChar(60)
+  // The name in lower case: the one place two names that differ only in case are kept apart, for any two requests at once
+  nameKey    String   @map("name_key")
+  position   Int      @default(0)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  universe Universe           @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  items    LibraryShelfItem[]
+
+  @@unique([universeId, nameKey])
+  @@index([universeId, position])
+  @@map("library_shelves")
+}
+
+model LibraryShelfItem {
+  shelfId  String   @map("shelf_id")
+  itemId   String   @map("item_id")
+  position Int      @default(0)
+  addedAt  DateTime @default(now()) @map("added_at")
+
+  shelf LibraryShelf @relation(fields: [shelfId], references: [id], onDelete: Cascade)
+  item  LibraryItem  @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@id([shelfId, itemId])
+  @@index([itemId])
+  @@map("library_shelf_items")
+}
+
+// One opening of a team copy by a member: the address its files are served at, by Orbit itself (/af/<pass>/..., like a
+// "Just you" artifact). Unlike ArtifactPass it is checked against the Universe's members on every request, not against an owner.
+model LibraryPass {
+  id         String    @id @default(uuid())
+  // SHA-256 of the random part of the address. The address itself is never stored, so this table opens nothing.
+  tokenHash  String    @unique @map("token_hash") @db.VarChar(64)
+  itemId     String    @map("item_id")
+  userId     String    @map("user_id")
+  // The one version this address was made for: it serves that version's page and media and no other
+  versionNumber Int    @map("version_number")
+  cookieHash String?   @map("cookie_hash") @db.VarChar(64)
+  redeemedAt DateTime? @map("redeemed_at")
+  expiresAt  DateTime  @map("expires_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  item LibraryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  user User        @relation("LibraryPassHolder", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([itemId])
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("library_passes")
 }
 
 // Universes
@@ -354,6 +525,8 @@ model Universe {
   appConnections AppConnection[]
   appLends AppLend[]
   voiceKeyLends VoiceKeyLend[]
+  libraryItems  LibraryItem[]
+  libraryShelves LibraryShelf[]
   ownershipOffer OwnershipOffer?
 
   @@map("universes")
@@ -705,6 +878,8 @@ model Friendship {
   requestedById String? @map("requested_by")
   createdAt  DateTime  @default(now()) @map("created_at")
   acceptedAt DateTime? @map("accepted_at")
+  // The requester's own words with the request ("Ask to meet"); shown to the two of them only.
+  reason     String?   @db.VarChar(300)
 
   // Relations
   user1       User   @relation("User1", fields: [user1Id], references: [id], onDelete: Cascade)
@@ -715,6 +890,64 @@ model Friendship {
   @@index([user1Id])
   @@index([user2Id])
   @@map("friendships")
+}
+
+// A Block kept beside the pair's one row. `kind` is `requests` for the everyday one (from a person's card or a chat: their
+// friend requests stop, nothing else changes here), or `person` for a People list Block of someone who blocked first.
+model PlayerBlock {
+  blockerId String   @map("blocker_id")
+  blockedId String   @map("blocked_id")
+  kind      String   @default("requests")
+  createdAt DateTime @default(now()) @map("created_at")
+  /// The one browser all of what stands here was chosen in; null when there were more, or one that does not say
+  device    String?
+  /// The highest count of choices taken in from each browser, Blocks and lifts alike: a choice at or below it was heard before
+  counts    Json     @default("{}")
+  /// When Orbit stored the latest choice: an unblock lifts only a Block stored before the list its maker had was read
+  writtenAt DateTime @default(now()) @map("written_at")
+
+  blocker User @relation("PlayerBlocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("PlayerBlocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId, kind])
+  @@index([blockedId])
+  @@map("player_blocks")
+}
+
+// When a person lifted their everyday Block of someone, so an older Block that arrives late does not put it back. It is no
+// Block, and is kept apart from them: an older Orbit reads every row of `player_blocks` as one.
+model PlayerBlockLift {
+  blockerId String   @map("blocker_id")
+  blockedId String   @map("blocked_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  device    String?
+  counts    Json     @default("{}")
+  writtenAt DateTime @default(now()) @map("written_at")
+
+  blocker User @relation("PlayerBlockLifter", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("PlayerBlockLifted", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("player_block_lifts")
+}
+
+// A friend request to someone who blocked its sender: the sender sees it as sent, the other person never gets it.
+model HeldFriendRequest {
+  fromId    String   @map("from_id")
+  toId      String   @map("to_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  // The sender's words with it, as on `Friendship`, so a held request answers like a waiting one.
+  reason    String?  @db.VarChar(300)
+  // They had said "Not now": sent after all, it stays ignored and notifies nobody.
+  ignored   Boolean  @default(false)
+
+  from User @relation("HeldRequestFrom", fields: [fromId], references: [id], onDelete: Cascade)
+  to   User @relation("HeldRequestTo", fields: [toId], references: [id], onDelete: Cascade)
+
+  @@id([fromId, toId])
+  @@index([toId])
+  @@map("held_friend_requests")
 }
 
 // Visit Cards
@@ -882,6 +1115,10 @@ model Bot {
   // The model the bot replies with when it runs on a person's own key (#575): one of that key's models, and one its lend
   // allows. Null = the key's check model (BotsAiProvider.model). Not read for Universe AI or a server provider.
   aiModel             String?  @map("ai_model") @db.VarChar(255)
+  // Which choice of key and model the bot is on: goes up by one each time what it replies with changes (a move to another key or model, the
+  // key's model it follows being replaced, a move to Universe AI). A Brick's run of refused replies counts only a report that names the same
+  // number, so a late report from before it moved away and back never counts for the choice it is on now.
+  aiAssignmentRev     Int      @default(0) @map("ai_assignment_rev")
   // How long the bot waits for a tool to answer, in seconds. Null = the bot server's default (90 s).
   toolTimeoutSeconds  Int?     @map("tool_timeout_seconds")
   // The companion (pet) that walks with the bot: a companion texture id from the room's companion list, or none.
@@ -931,8 +1168,13 @@ model Bot {
   updatedAt           DateTime @updatedAt @map("updated_at")
   createdById         String?  @map("created_by_id")
   updatedById          String?  @map("updated_by_id")
+  // The Brick of the same owner that made this Brick when its owner asked for it in their chat with it ("made by" in its hello). Written only by makeBrickFromChat, from the Brick that asked, never from a request body. Null for every
+  // other Brick, and null again when the maker is gone.
+  madeByBrickId       String?  @map("made_by_brick_id")
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  madeByBrick Bot? @relation("BrickMadeBy", fields: [madeByBrickId], references: [id], onDelete: SetNull)
+  madeBricks  Bot[] @relation("BrickMadeBy")
   owner User? @relation("BotOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   createdBy User? @relation("BotCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   updatedBy User? @relation("BotUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
@@ -940,6 +1182,7 @@ model Bot {
   accessRules BotAccessRule[]
   replyLimitHits BotReplyLimitHit[]
   files          BotFile[]
+  fileReviews    FileReview[]
   fileCounter    BotFileCounter?
   actionRequests BotActionRequest[]
   actionGrants   BotActionGrant[]
@@ -956,13 +1199,19 @@ model Bot {
   computerCommands ComputerJobCommand[]
   home            BrickHome?
   brickItems      BrickItem[]
+  brickCheckRecords BrickCheckRecord[]
   template        BrickTemplate?
   madeFrom        BrickTemplateUse?
+  reportNotes     BrickReportNote[]
+
+  // When this Brick first delivered the line about working while its owner chats. Independent of devices and computer replacement.
+  sideBySideToldAt DateTime? @map("side_by_side_told_at")
 
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
   @@index([ownerId])
   @@index([goneAt])
+  @@index([madeByBrickId])
   @@map("bots")
 }
 
@@ -1189,6 +1438,8 @@ model BrickItem {
   heldSince   DateTime?   @map("held_since")
   heldToldAt  DateTime?   @map("held_told_at")
   heldNoticeAt  DateTime? @map("held_notice_at")
+  // The wait is for a person with no Universe AI usage at all: nothing says when it carries on
+  heldNoUsage   Boolean   @default(false) @map("held_no_usage")
   // When the bot server was last asked to tell the person about a run that was given up without a report (handed out again until it confirms with markTold)
   failureNoticeAt DateTime? @map("failure_notice_at")
   createdAt     DateTime  @default(now()) @map("created_at")
@@ -1199,12 +1450,16 @@ model BrickItem {
   parent BrickItem?     @relation("BrickItemChecks", fields: [parentId], references: [id], onDelete: Cascade)
   checks BrickItem[]    @relation("BrickItemChecks")
   runs   BrickItemRun[]
+  records BrickCheckRecord[]
 
   @@index([ownerId, state])
   @@index([botId])
   @@index([state, nextDueAt])
   @@index([parentId])
   @@map("brick_items")
+
+  // A report from before Forget or disconnect must not repopulate the list.
+  recordsClearedAt DateTime? @map("records_cleared_at")
 }
 
 // One run of an item at one due time. The unique pair (itemId, dueAt) is what makes a run happen once: whoever writes the row
@@ -1231,6 +1486,8 @@ model BrickItemRun {
   requestKey String?   @map("request_key") @db.VarChar(64)
   /// Whether the run used Universe AI (set when it is made, or handed out): only those count in the runs a day, whatever key the Brick uses later.
   universeAi Boolean   @default(true) @map("universe_ai")
+  /// The try (`attempts`) that was checked against its owner's usage for Universe AI. `universeAi` says any try used it
+  universeAttempt Int?      @map("universe_attempt")
   // What it came to: quiet, spoke, waiting, or empty while it runs
   outcome    String?   @db.VarChar(10)
   // The result in a line, for "Everything Brick did"
@@ -1244,6 +1501,10 @@ model BrickItemRun {
   // How the run was to be reported, kept with the delivery (what a goal that reached its outcome said, its progress, whether it waits): a
   // run handed out again after a restart reports that, not a plain "said". Null for a reminder and for a run from before this.
   deliveredReport  Json?     @map("delivered_report")
+  /// Set when that message left news for the next one, to the report's own outcome. Kept beside the report, which an older Orbit reads strictly.
+  deliveredMore    String?   @map("delivered_more") @db.VarChar(10)
+  /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.
+  complete         Boolean   @default(false)
 
   item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
 
@@ -1251,6 +1512,54 @@ model BrickItemRun {
   @@index([itemId, claimedAt])
   @@index([state, leaseUntil])
   @@map("brick_item_runs")
+
+  // An extra occurrence for just the references the person asked to hear about again.
+  itemReminder Boolean @default(false) @map("item_reminder")
+}
+
+// What a check has already raised with its person, one row per thing (mock "tell once" 6 Dec, step 2): the source's own stable id for it,
+// never its subject or words. It is what lets the next run of the same check leave out what was already told, and say so when the thing
+// changed. Scoped to the owner, their Brick and the one check, so nothing is suppressed across checks. It goes with the check, the Brick
+// or the person (cascade). No time-based expiry is set: that is the owner's to choose.
+model BrickCheckRecord {
+  id          String    @id @default(uuid())
+  itemId      String    @map("item_id")
+  ownerId     String    @map("owner_id")
+  botId       String    @map("bot_id")
+  // Which app the id is from ("mail"): the same id in two apps is two things
+  source      String    @db.VarChar(40)
+  // The source's own id for the thing: opaque
+  ref         String    @db.VarChar(200)
+  // What it was last seen as (a short word like "failed" or "paid"), and how many times that changed
+  state       String    @default("seen") @db.VarChar(24)
+  version     Int       @default(1)
+  // What was last told to the person and when: set only once the message that carried it was delivered. A run that finished is not a message that was sent
+  toldState   String?   @map("told_state") @db.VarChar(24)
+  toldAt      DateTime? @map("told_at")
+  toldRunId   String?   @map("told_run_id")
+  firstSeenAt DateTime  @default(now()) @map("first_seen_at")
+  lastSeenAt  DateTime  @default(now()) @map("last_seen_at")
+
+  item  BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  owner User      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  bot   Bot       @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, source, ref])
+  @@index([itemId, lastSeenAt])
+  @@map("brick_check_records")
+
+  // The person's response to this version, separate from what the App said and what reached chat.
+  settlement   String   @default("open") @db.VarChar(8)
+  settledAt    DateTime? @map("settled_at")
+  remindAt     DateTime? @map("remind_at")
+  // The newest action on this version, an Undo included: the value a request names, so one that was made before an Undo can never
+  // be accepted after it. null until the first action. `undoId` is the action an Undo would undo (null when there is none).
+  lastActionId String?  @map("last_action_id")
+  undoId       String?  @map("undo_id")
+  toldIndex    Int?     @map("told_index")
+  actions      BrickCheckAction[]
+
+  @@index([remindAt, itemId])
 }
 
 // A Brick shared as a template (game #2008, Brick 17). One row per Brick that was ever shared: sharing again after "Stop
@@ -1283,6 +1592,7 @@ model BrickTemplate {
   versions BrickTemplateVersion[]
   uses     BrickTemplateUse[]
   stars    BrickTemplateStar[]
+  discover DiscoverItem?
 
   @@index([audience, stoppedAt])
   @@index([pickedAt])
@@ -1314,6 +1624,7 @@ model BrickTemplateVersion {
   template BrickTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
 
   @@id([templateId, number])
+  @@index([contentHash])
   @@map("brick_template_versions")
 }
 
@@ -1467,6 +1778,9 @@ model AppConnection {
   // A ready-made app made through the adapter (source = ready_made, OFF until Khalid says): which app, and the adapter's id for this person's sign-in
   providerToolkit    String? @map("provider_toolkit") @db.VarChar(60)
   providerAccountId  String? @map("provider_account_id") @db.VarChar(255)
+  // How it was connected when it was made: none | signIn | key | setup. The App's kind can change at the provider; what a use is priced at
+  // and whether it counts toward the monthly ceiling follow how THIS connection was made. Null on older rows (the App's kind then).
+  connectKind        String? @map("connect_kind") @db.VarChar(10)
   // Set once the provider says the person finished signing in; until then the app is not connected and tapping Connect starts the sign-in again
   providerConfirmedAt DateTime? @map("provider_confirmed_at")
   // The one ticket a sign-in page may bring back: set when a sign-in starts, cleared when it is used, so a replayed return, or
@@ -1512,13 +1826,34 @@ model AppConnection {
   keyCalls    AppKeyCall[]
   pageJobs    AppPageJob[]
   pageOrders  AppPageOrder[]
+  repoKeys    GitHubRepoKey[]
 
   @@unique([ownerId, catalogKey])
   @@unique([ownerId, providerToolkit])
+  @@index([providerToolkit])
   @@unique([ownerId, requestKey])
   @@index([ownerId])
   @@index([universeId])
   @@map("app_connections")
+}
+
+// A key for one GitHub repository (Brick permission card, mock approved 7 Dec 2026): a token the person made on GitHub for just this
+// repository, used for it instead of the sign-in. Kept encrypted, never shown again and never given to a Brick or the bot server. It goes
+// with the GitHub connection (Disconnect deletes it) and with Remove on the GitHub page. `repo` is owner/name in lower case.
+model GitHubRepoKey {
+  id           String   @id @default(uuid())
+  connectionId String   @map("connection_id")
+  repo         String   @db.VarChar(140)
+  keyCipher    String   @map("key_cipher") @db.Text
+  // The GitHub account the key belongs to, as GitHub said when it was saved
+  login        String?  @db.VarChar(100)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  connection AppConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+
+  @@unique([connectionId, repo])
+  @@map("github_repo_keys")
 }
 
 // A person's own app lent to a universe (#2001 step 7), like an AI key: with limits, taken back at any time. Lending moves no bot;
@@ -1771,6 +2106,89 @@ model AppUseOutcome {
   @@map("app_use_outcomes")
 }
 
+// Brick reports (mock "Brick reports inbox"): a problem many Bricks hit, counted. Notes that read alike (same kind and area, close
+// titles) join one problem; nothing here says who sent them. `state` is the inbox tab it is on.
+model BrickReportProblem {
+  id          String            @id @default(uuid())
+  // problem | cant_do | friction | idea
+  kind        String            @db.VarChar(20)
+  // apps | computer | pages | chat | voice | map | memory | files | credit | other
+  area        String            @db.VarChar(20)
+  // The Brick's own tool, `app:<catalog key>`, `app` or `none`: what was running (see lib/brick-reports.ts). 64: `app:` and a catalog key
+  // of up to 60
+  operation   String            @db.VarChar(64)
+  // failed | signed_out | timed_out | not_allowed | no_result | missing_ability | corrected | idea
+  failure     String            @db.VarChar(20)
+  // Built from the fixed words above, never from a chat
+  title       String            @db.VarChar(80)
+  // new | working | fixed
+  state       String            @default("new") @db.VarChar(20)
+  // A note came in after it was marked fixed: it went back to New, ranked higher
+  cameBack    Boolean           @default(false) @map("came_back")
+  // New because a note came in after the fix, and nobody has moved it by hand since: taking back every note from after the fix puts it
+  // back to Fixed. Set and read only under the problem's lock, so it never depends on clocks or on which note goes last
+  reopenedByNote Boolean        @default(false) @map("reopened_by_note")
+  stateAt     DateTime?         @map("state_at")
+  firstSeenAt DateTime          @default(now()) @map("first_seen_at")
+  lastSeenAt  DateTime          @default(now()) @map("last_seen_at")
+  notes       BrickReportNote[]
+
+  @@unique([kind, area, operation, failure])
+  @@index([state])
+  @@map("brick_report_problems")
+}
+
+// One note a Brick sent to the Universe team: product-only (kind, area, what ran, how it failed, tried again), from fixed lists. `words` holds
+// a person's own words only when they pressed Send on the exact cleaned words the chat showed them. `ref` is the bot server's reference
+// (the chat's message and what the note is about): the same note sent again answers this row's receipt. `botId` is kept only so the Brick
+// can later tell its owner a fix shipped; no screen shows it, and it goes when the Brick is deleted (the note stays, counted). `personKey`
+// is a one-way hash (marked g: for a guest, p: otherwise), only to count different people. A note taken back is emptied: no words, context
+// or person are left, only the row for the day's count. `takeBackHash` checks the key the chat holds; `takeBackSealed` is that key sealed,
+// to hand the same receipt back when the note is sent again.
+model BrickReportNote {
+  id           String              @id @default(uuid())
+  // Empty once its problem goes (every note of it taken back): the emptied row stays only for the Brick's count of the day
+  problemId    String?             @map("problem_id")
+  problem      BrickReportProblem? @relation(fields: [problemId], references: [id], onDelete: SetNull)
+  botId        String?             @map("bot_id")
+  bot          Bot?                @relation(fields: [botId], references: [id], onDelete: SetNull)
+  ref          String              @db.VarChar(64)
+  personKey    String?             @map("person_key") @db.VarChar(64)
+  kind         String              @db.VarChar(20)
+  area         String              @db.VarChar(20)
+  operation    String              @db.VarChar(64)
+  failure      String              @db.VarChar(20)
+  // The title its receipt showed when it was kept (fixed words only): the same note sent again answers it, whatever was renamed since.
+  // Empty on notes kept before it was stored
+  title        String?             @db.VarChar(80)
+  retried      Boolean             @default(false)
+  // The person's own words, cleaned, only when they pressed Send on them
+  words        String              @default("") @db.VarChar(280)
+  wordsAt      DateTime?           @map("words_at")
+  // stopped | slowed | idea
+  effect       String              @db.VarChar(20)
+  // What the bot server already knew, with no words in it: the model, own key or not, the game version, the tools it had
+  context      Json?
+  // Sent after the latest fix: it took a problem marked fixed back to New, or joined it while it stood reopened by a note. Set under the
+  // problem's lock, cleared when a person marks it fixed again. Once no such note is left (and nobody moved the problem by hand), the
+  // problem goes back to Fixed
+  reopened     Boolean             @default(false)
+  takeBackHash   String            @map("take_back_hash") @db.VarChar(64)
+  takeBackSealed String            @map("take_back_sealed")
+  takenBackAt    DateTime?         @map("taken_back_at")
+  // When the bot server said the chat message carrying its receipt went out; never set within 15 minutes, the note is withdrawn
+  deliveredAt    DateTime?         @map("delivered_at")
+  // The day (UTC) it was sent: a Brick sends at most so many a day
+  day          DateTime            @db.Date
+  createdAt    DateTime            @default(now()) @map("created_at")
+
+  @@unique([botId, ref])
+  @@index([problemId, createdAt])
+  @@index([botId, day])
+  @@index([deliveredAt, createdAt])
+  @@map("brick_report_notes")
+}
+
 // "Asked for, not available yet": an App name a Brick looked for and did not find, counted per day and per person. ONLY the name
 // is kept (short, and cleaned of anything that reads like a sentence), never what a person wrote. `personKey` is a one-way hash,
 // kept only so "by 41 people" can count different people; nothing per person is ever shown.
@@ -1993,7 +2411,18 @@ model BotsAiProvider {
   downSince         DateTime? @map("down_since")
   downReason        String?  @map("down_reason") @db.VarChar(20)
   failedReplies     Int      @default(0) @map("failed_replies")
+  // The name of the run failedReplies counts, given when the count starts
+  failedRun         String?  @map("failed_run")
+  // Replies in a row answered 402 that a passing check could not explain; five mark it Down. Here, not in a process's memory, so every
+  // copy of Orbit counts the same run. A reply that works, an edit and a change of state set it back to 0.
+  refusedInARow     Int      @default(0) @map("refused_in_a_row")
+  checkClaim        String?  @map("check_claim")
   healthCheckedAt   DateTime? @map("health_checked_at")
+  // Replies in a row the provider turned down as a request it will not take (a 400, say), counted for each of the owner's
+  // own Bricks: { "<brick id>": count }, for as many Bricks as the owner has. The key is not Down for it and nothing moves, but the key shows
+  // "Refusing requests" for a Brick from its third. One reply that works for a Brick, or the owner changing its model or key,
+  // takes it out.
+  refusedBricks     Json     @default("{}") @map("refused_bricks")
   ifDown            String   @default("universe-ai") @map("if_down") @db.VarChar(20)
   // A personal key's reply limits (#666), set by its owner: only the ones they changed (lib/bot-limits.ts fills in the
   // rest with the recommended values). A server provider has none: Universe AI's are saved in app_settings.
@@ -2073,6 +2502,10 @@ model BotsAiUsage {
   // usage, but it is never counted against the person it greeted: not in their Universe AI window, not in a bot's own limit per
   // person and not in the guests' pool.
   greeting        Boolean  @default(false)
+  // A look at an image Universe AI's vision took for this bot (a model that can't see, on Universe AI or on a person's own key, sent or
+  // opened an image). Universe pays for it and it is that person's Universe AI use, but it is not a reply: it is never counted in their
+  // Universe AI window, a bot's own limit per person, the guests' pool or a goal's share, and it never limits anyone's own key.
+  imageRead       Boolean  @default(false) @map("image_read")
   // The run of a goal or task this call was made for (game #2002), when the bot server says. A run with a call here has started using its
   // room, so it no longer holds a place in it. Null for chat and for a bot server that does not send it.
   brickRunId      String?  @map("brick_run_id") @db.VarChar(36)
@@ -2306,6 +2739,9 @@ model MeterRequest {
   answeredAt DateTime? @map("answered_at")
   // The extra usage that answered it
   grantKey   String?   @map("grant_key") @db.VarChar(255)
+
+  // Null for a personal tap. A record of the original asker, never a new permission or a copy of a chat message.
+  askedByBrickId String? @map("asked_by_brick_id")
 
   // The migration also makes a partial unique index (one open request per person and thing: person_id, what WHERE answered_at
   // IS NULL), which Prisma cannot write here. The code does not need it to be right, it only closes the same-moment race.
@@ -2600,6 +3036,22 @@ model CreditLot {
   @@map("credit_lots")
 }
 
+// A person who was due a default and was not given it this UTC month because the month's budget would be passed: one row per person,
+// program and month, so the Limits screen can say how many people the rollout budget left out ("N people not given credit this month").
+// Written by issuing, never read by it.
+model CreditIssueSkip {
+  personId  String   @map("person_id")
+  programId String   @map("program_id")
+  // A UTC month, "2026-12"
+  monthKey  String   @map("month_key") @db.VarChar(7)
+  reason    String   @db.VarChar(20)
+  firstAt   DateTime @default(now()) @map("first_at")
+
+  @@id([personId, programId, monthKey])
+  @@index([monthKey])
+  @@map("credit_issue_skips")
+}
+
 // Room kept for a paid step against a person's credit, once per operation + attempt, and the ledger line it becomes. The customer's
 // amount and the provider's cost are different columns on purpose. A hold never goes away: it ends settled or released.
 model CreditHold {
@@ -2783,9 +3235,26 @@ model BotMemoryForget {
   userUuid   String?   @map("user_uuid") @db.VarChar(255)
   createdAt  DateTime  @default(now()) @map("created_at")
   reportedAt DateTime? @map("reported_at")
+  // Given by the database when the row is inserted (its migration's trigger), in order within a Brick
+  number     Int?
 
   @@index([botId])
   @@map("bot_memory_forgets")
+}
+
+// A whole Forget a bot server has reported, kept a while: a save made from what was held before it is not written (see
+// saveMemoryRow and forgetsNotHeard). No name or address: the saved id, or null for everyone, when it was reported, and
+// the Forget's own id and number
+model BotMemoryForgetDone {
+  id       String   @id @default(uuid())
+  botId    String   @map("bot_id") @db.VarChar(255)
+  userUuid String?  @map("user_uuid") @db.VarChar(255)
+  doneAt   DateTime @map("done_at")
+  number   Int
+
+  @@index([botId, doneAt])
+  @@index([botId, number])
+  @@map("bot_memory_forgets_done")
 }
 
 // One thing a person asked a bot to forget (game #2003), as the key of what it said (a hash: the words themselves are
@@ -2833,6 +3302,8 @@ model BotFile {
   bucket    String?   @db.VarChar(255)
   fileId    String?   @map("file_id") @db.VarChar(255)
   url       String?   @db.VarChar(2048)
+  // The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender
+  uploadProven Boolean @default(false) @map("upload_proven")
   // One line about it, for the bot's notes and for search
   line      String?   @db.VarChar(300)
   // For a file a bot made: the tool it used and what it asked that tool for, so it can make one like it again
@@ -2857,12 +3328,15 @@ model BotFile {
   bot   Bot           @relation(fields: [botId], references: [id], onDelete: Cascade)
   owner User?         @relation("BotFileOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   parts BotFilePart[]
+  /// The reviews of this file (file reading, step 8): gone with the file, so Forget and removing the file also remove their notes
+  reviews FileReview[]
 
   @@unique([botId, number])
   @@index([botId, ownerId, createdAt])
   @@index([botId, chatKind, chatRef])
   @@index([botId, personRef])
   @@index([expiresAt])
+  @@index([fileId])
   @@map("bot_files")
 }
 
@@ -2880,6 +3354,32 @@ model BrickRemoval {
 }
 
 model BotFileRemoval {
+  id        String   @id @default(uuid())
+  botId     String   @map("bot_id") @db.VarChar(255)
+  bucket    String   @db.VarChar(255)
+  fileId    String   @map("file_id") @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at")
+  // Listed by itself (a Forget, days up, a refused add) rather than asked for: it also waits while a list of what was
+  // shared nearby names it
+  waitsForLists Boolean @default(false) @map("waits_for_lists")
+  // First handed to the bot server: from then on nothing may come to name the stored file
+  handedAt      DateTime? @map("handed_at")
+  // Confirmed gone: the row stays, so nothing comes to name the stored file again
+  removedAt     DateTime? @map("removed_at")
+  // When a handout last looked at it, or when it was listed: the longest waiting is looked at first
+  turnAt        DateTime  @default(now()) @map("turn_at")
+
+  @@unique([bucket, fileId])
+  @@index([createdAt])
+  @@index([removedAt, createdAt])
+  @@index([fileId])
+  @@index([removedAt, turnAt])
+  @@map("bot_file_removal_queue")
+}
+
+// The removals the release before the table above listed. That release hands out every row of this table, also while an
+// old and a new server run side by side or after going back, so a row that may have to wait is never added here.
+model BotFileRemovalEarlier {
   id        String   @id @default(uuid())
   botId     String   @map("bot_id") @db.VarChar(255)
   bucket    String   @db.VarChar(255)
@@ -3191,6 +3691,8 @@ model BotActionRequest {
   argumentsDigest String    @map("arguments_digest") @db.VarChar(64)
   // What "allow more" would remember if tapped, fixed by the bot server when it makes the card; null = not offered.
   rememberScope   Json?     @map("remember_scope")
+  // The card also said "This changes a GitHub Actions workflow" (Change workflow files, consensus 9 Dec 2026): its tap is that OK too.
+  coversWorkflows Boolean   @default(false) @map("covers_workflows")
   status          String    @default("waiting") @db.VarChar(20)
   closedReason    String?   @map("closed_reason") @db.VarChar(20)
   // Goes up with every change; a tap carries the one it saw.
@@ -3316,13 +3818,29 @@ model VoiceProvider {
   // Health of a person's key (#749). downSince is set while the key is Down (null = Working); downReason is why ("credit",
   // "rejected", "errors", "model", "stopped"). failedRecognition and failedSpeech count the calls of each job that failed in a row (a call that works for one job
   // does not clear the other's); two mark the key Down, and downPart says which job ("recognition", "speech"; null when the
-  // provider turned the whole key away). A Down key is
+  // provider turned the whole key away, or each job failed by itself: see downEachSince). A Down key is
   // tried again at most every 5 minutes: healthCheckedAt is when it last was. Server providers have none of this.
   downSince          DateTime? @map("down_since")
   downReason         String?  @map("down_reason") @db.VarChar(20)
   downPart           String?  @map("down_part") @db.VarChar(12)
   failedRecognition  Int      @default(0) @map("failed_recognition")
   failedSpeech       Int      @default(0) @map("failed_speech")
+  // Calls of each job answered 402 or 403 in a row, which the company's free call may not explain; five mark the key Down.
+  refusedRecognition Int      @default(0) @map("refused_recognition")
+  refusedSpeech      Int      @default(0) @map("refused_speech")
+  // When each job was last refused: a run whose last refusal is a day old is over
+  refusedRecognitionAt DateTime? @map("refused_recognition_at")
+  refusedSpeechAt      DateTime? @map("refused_speech_at")
+  // Each job failed by itself (downPart is null then, as for a key turned away whole): the downSince of that outage
+  downEachSince        DateTime? @map("down_each_since")
+  // How often each job has come back while the other kept the key Down
+  recoveredRecognition Int @default(0) @map("recovered_recognition")
+  recoveredSpeech      Int @default(0) @map("recovered_speech")
+  // ...and why each of the two failed, so the one that comes back last keeps its own reason
+  downReasonRecognition String?  @map("down_reason_recognition") @db.VarChar(20)
+  downReasonSpeech      String?  @map("down_reason_speech") @db.VarChar(20)
+  // Names the check a refused call has out with the company. A call that works, or a change of state, clears it, so that check's answer no longer counts
+  checkClaim         String?   @map("check_claim")
   healthCheckedAt    DateTime? @map("health_checked_at")
   // The limits its owner changed for bots that use their key (#783): only the values they set (turnSeconds, replyCharacters, replySeconds,
   // listenMinutesPerDay); anything not there follows the server's voice limits. Null = none changed.
@@ -3429,6 +3947,8 @@ model BrickComputer {
   // The last saved copy of its home folder: what Files shows when Computer is off, and which day a restore came from
   filesBytes    BigInt    @default(0) @map("files_bytes")
   filesSavedAt  DateTime? @map("files_saved_at")
+  // When the plain save that wrote files_saved_at BEGAN (files_saved_at is when its copy was published): the cold copies it can replace are those made before this moment
+  filesSaveBeganAt DateTime? @map("files_save_began_at")
   restoredFrom  DateTime? @map("restored_from")
   // What was on the computer's home folder when the last job ended (names, sizes, days; newest first), for the Files list. Null until a job has ended.
   filesList     Json?     @map("files_list")
@@ -3447,6 +3967,8 @@ model BrickComputer {
   controlEpoch      Int       @default(0) @map("control_epoch")
   controlLeaseUntil DateTime? @map("control_lease_until")
   humanInputUntil   DateTime? @map("human_input_until")
+  // When the person last got the screen for real (the fence was proved): a screen that was never opened, or one whose sockets are all long gone, is told apart from one that is still being opened
+  humanReadyAt      DateTime? @map("human_ready_at")
   /// The honest check before a take over (post 0.5.0, 1B). `blocked`: the fence ran and a program the agent left behind is still running (the person is asked: Restart first, or Take over anyway); `restarting`: the person chose Restart first and the computer is being restarted;
   /// `running`: the person took over anyway, with such a program still running. Null otherwise. Cleared when control goes back to Brick.
   takeOverCheck     String?   @map("take_over_check") @db.VarChar(10)
@@ -3490,6 +4012,23 @@ model BrickComputer {
   bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
 
   @@map("brick_computers")
+}
+
+// One open screen socket that is allowed to send the person's input to a Brick's computer (lib/computer-control.ts). The bot server names each socket and asks for its
+// lease again every second or so; a hand back waits until every socket here has been told no, has said it is closed (and proved nothing is left on its way to the
+// computer), or has run out of time. A socket the bot server never closes (it died) simply runs out: the wait is then as long as it always was.
+model BrickInputSocket {
+  id        String   @db.VarChar(64)
+  botId     String   @map("bot_id")
+  epoch     Int
+  until     DateTime
+  // Set when the socket said it is closed: a closed socket is never granted again (its lease is only the short settle)
+  closedAt  DateTime? @map("closed_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  // A name is only unique within its Brick: two Bricks may send the same one and neither can touch the other's row
+  @@id([botId, id])
+  @@map("brick_input_sockets")
 }
 
 // One versioned, encrypted copy of a Brick computer's home folder, made when the computer is packed away into cold storage. The newest two that were
@@ -3634,6 +4173,9 @@ model ComputerJob {
   stepLabel      String?   @map("step_label") @db.VarChar(200)
   // What it waits for: details, signin, upload, pay, submit or answer
   waitingFor     String?   @map("waiting_for") @db.VarChar(10)
+  /// The job waited for its person at a step where something of theirs goes out or is paid (details, upload, pay, submit) at least once. Never cleared: Brick's report says "nothing was
+  /// sent or paid" only for a job like that, or one with an effect row, never for a job that sending or paying was never part of (a render, a search on its own computer).
+  outwardStep    Boolean   @default(false) @map("outward_step")
   // What Brick is ready to put in at the hand-over, and where: "Your name, passport number…" and "visa-portal.example". Brick
   // names it before it hands over; the person's one tap fills in exactly this and nothing else.
   readyWhat      String?   @map("ready_what") @db.VarChar(150)
@@ -3760,6 +4302,8 @@ model ComputerJob {
   tokens  ComputerJobToken[]
   visits  ComputerJobVisit[]
   files   ComputerJobFile[]
+  /// The chat file the person said yes to copy onto the computer for this job (file reading, step 5): at most one in this first version
+  inputs  ComputerJobInput[]
   notes   ComputerJobNote[]
   steps   ComputerJobStep[]
   pauseRows ComputerJobPause[]
@@ -3852,7 +4396,7 @@ model ComputerJobTelling {
   id              String    @id @default(uuid())
   jobId           String    @map("job_id")
   seq             Int
-  /// paused | carried_on | can_carry_on
+  /// paused | carried_on | can_carry_on | back_in_line | screen_back | reminder
   kind            String    @db.VarChar(16)
   /// allowance | rule (for `paused`); null otherwise
   why             String?   @db.VarChar(10)
@@ -4195,6 +4739,7 @@ model InstantRun {
   @@index([providerState, createdAt])
   @@index([personId, createdAt])
   @@index([personId, argsHash, state])
+  @@index([personId, taskKey])
   @@map("instant_runs")
 }
 
@@ -4258,6 +4803,33 @@ model ComputerJobToken {
 
   @@index([jobId, revokedAt])
   @@map("computer_job_tokens")
+}
+
+/// A file the person sent their Brick in chat and said yes to copy onto the Brick's computer for ONE job (file reading, step 5). The row is made WITH the job, in the same
+/// transaction, from Orbit's own record of the file (never from what the game says about it). `botFileId` names the file in `bot_files`; it has no foreign key on purpose:
+/// the person may remove the file later, and the job must then find it gone instead of losing its own row. The copy on the machine is removed when the job ends.
+/// (Not `ComputerJobFile`: that table is what a job MADE and handed back to the person.)
+model ComputerJobInput {
+  id         String    @id @default(uuid())
+  jobId      String    @map("job_id")
+  botFileId  String    @map("bot_file_id")
+  // The file's own name and size as Orbit recorded them when the person said yes (a name is only text: it is never put in a command as it is)
+  name       String    @db.VarChar(255)
+  bytes      Int
+  // pending (not copied yet) | copying (one copy is running now: claimed at `copyingAt`, so a second ask never starts a second copy) | copied | failed (could not be copied: `failWhy`) | removed (the copy was taken off the machine at the end of the job)
+  state      String    @default("pending") @db.VarChar(10)
+  copyingAt  DateTime? @map("copying_at")
+  // The id of the request that claimed the copy: only it records how the copy went (a request that was slow to come back after its claim went stale does not settle a row another one is copying)
+  claimId    String?   @map("claim_id") @db.VarChar(40)
+  failWhy    String?   @map("fail_why") @db.VarChar(20)
+  createdAt  DateTime  @default(now()) @map("created_at")
+  copiedAt   DateTime? @map("copied_at")
+
+  job ComputerJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, botFileId])
+  @@index([jobId])
+  @@map("computer_job_inputs")
 }
 
 /// One start the person asked for, kept BEFORE its job row exists (GPT round 5, S2): a delayed writer whose attempt was settled (made, expired or superseded) can never make a second job, and a reworded retry
@@ -4440,4 +5012,598 @@ model ComputerFinishIntent {
 
   @@index([createdAt])
   @@map("computer_finish_intents")
+}
+
+// Every App the provider lists (about 2,100), kept here so nothing reads the whole list per call. Read from the provider about once a day
+// (lib/provider-apps/refresh.ts) and NEVER deleted from: an App the provider stops listing only gets `missingSince`, and stays listed and
+// usable, so one bad answer can never switch off connected Apps. `key` is the provider's own name for the App (its slug). `connect`:
+// none (no sign-in), signIn (one tap), key (the person pastes their own key) or setup (needs a one-time developer app from a super admin).
+model ProviderApp {
+  key           String    @id @db.VarChar(60)
+  name          String    @db.VarChar(255)
+  // The name in lower case without accents, and the key with only letters and digits: what an ask for an App by name is matched on
+  nameKey       String    @map("name_key") @db.VarChar(255)
+  slugKey       String    @map("slug_key") @db.VarChar(60)
+  blurb         String    @default("") @db.VarChar(300)
+  categories    String[]
+  groups        String[]
+  connect       String    @db.VarChar(8)
+  authSchemes   String[]  @map("auth_schemes")
+  logoUrl       String?   @map("logo_url") @db.VarChar(500)
+  actionsCount  Int       @default(0) @map("actions_count")
+  providerOrder Int       @map("provider_order")
+  // Two rows with one cleaned name show once: the weaker one points at the one shown. It still works by its key.
+  duplicateOf   String?   @map("duplicate_of") @db.VarChar(60)
+  firstSeenAt   DateTime  @default(now()) @map("first_seen_at")
+  lastSeenAt    DateTime  @default(now()) @map("last_seen_at")
+  missingSince  DateTime? @map("missing_since")
+
+  @@index([nameKey])
+  @@index([slugKey])
+  @@index([providerOrder])
+  @@map("provider_apps")
+}
+
+// One row: when the list was last read and who is reading it now (a claim, the way lib/app-actions/catalog.ts holds an App's list).
+model ProviderAppSync {
+  id            String    @id @default("main") @db.VarChar(10)
+  refreshedAt   DateTime? @map("refreshed_at")
+  claimedUntil  DateTime? @map("claimed_until")
+  retryAfter    DateTime? @map("retry_after")
+  // How many Apps the last good read had, and how many the last read that was held back had (for the super admin)
+  lastCount     Int       @default(0) @map("last_count")
+  heldBackCount Int?      @map("held_back_count")
+  // A list much shorter than the one kept is not believed at once (the way an App's actions are held, lib/app-actions/catalog.ts): when the
+  // provider keeps answering it, on enough reads in a row over enough time, it is believed
+  shrunkSince   DateTime? @map("shrunk_since")
+  shrunkReads   Int       @default(0) @map("shrunk_reads")
+
+  @@map("provider_app_syncs")
+}
+
+// "Ask for it": a person asking for an App that needs a one-time setup by a super admin. Kept apart from AppAsk (names of Apps that are
+// NOT there at all), so an App that is listed is never counted as missing. One row for a person and an App; `readyAt` is set when the
+// super admin has set it up, so the game can tell the person.
+model AppSetupAsk {
+  id        String    @id @default(uuid())
+  appKey    String    @map("app_key") @db.VarChar(60)
+  personId  String    @map("person_id")
+  person    User      @relation("AppSetupAskPerson", fields: [personId], references: [id], onDelete: Cascade)
+  createdAt DateTime  @default(now()) @map("created_at")
+  readyAt   DateTime? @map("ready_at")
+  // When the person was told in chat that it is ready: set only when the Brick confirms the note really went out. Null: not told yet.
+  notifiedAt DateTime? @map("notified_at")
+  // A Brick took this ask to tell the person (a lease of 10 minutes): until it confirms (notifiedAt), releases, or the lease ends, no other Brick takes it
+  claimedAt  DateTime? @map("claimed_at")
+
+  @@unique([appKey, personId])
+  @@index([personId])
+  @@index([appKey])
+  @@map("app_setup_asks")
+}
+
+// What a super admin did to an App's sign-in setup: who, when, which App, what. Never a secret.
+model AppSetupAudit {
+  id        String   @id @default(uuid())
+  appKey    String   @map("app_key") @db.VarChar(60)
+  userId    String   @map("user_id")
+  action    String   @db.VarChar(20)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([appKey, createdAt])
+  @@map("app_setup_audits")
+}
+
+// Universe AI "Decisions" (Discover check, Picture check). One slot per kind of check; each slot has numbered revisions of its setting (provider, model,
+// protocol, policy version), a Current live one and a Candidate that only watches. Nothing here holds a person's content (lib/decisions/).
+model DecisionSlot {
+  slot                String   @id @db.VarChar(30)
+  // The revision that decides for real today. Null: "Choose provider", nothing is approved automatically
+  liveRevisionId      String?  @map("live_revision_id")
+  // The one revision that only watches (its answers are logged, never acted on)
+  candidateRevisionId String?  @map("candidate_revision_id")
+  // The last live revision before the current one that passed its checks: where Roll back goes
+  previousLiveRevisionId String? @map("previous_live_revision_id")
+  // Counts up on every change of the three pointers: a settings read compares it, so a change and its undoing between two reads cannot pass as no change
+  generation          Int      @default(0)
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  @@map("decision_slots")
+}
+
+model DecisionRevision {
+  id            String    @id @default(uuid())
+  slot          String    @db.VarChar(30)
+  number        Int
+  // Saved, Validating, Candidate, Live, Retired (a Live one that was replaced)
+  state         String    @db.VarChar(20)
+  // A server provider of Universe AI (bots_ai_providers with no owner): never a Brick's or a person's key
+  providerId    String    @map("provider_id")
+  // The wire shape: "decision" (a native decision endpoint) or "structured-chat" (chat with a validated schema)
+  protocol      String    @db.VarChar(30)
+  model         String    @db.VarChar(200)
+  policyVersion String    @map("policy_version") @db.VarChar(40)
+  // Optional "when unsure, ask a second model": { providerId, protocol, model }
+  fallback      Json?
+  // What the route was proven to read (per modality), from its validation
+  capabilities  Json?
+  // The route tests: when, per test result. No content
+  validation    Json?
+  createdById   String?   @map("created_by_id")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  validatedAt   DateTime? @map("validated_at")
+  // When the route tests started: a setting stuck in Validating (a request that died) is taken again after a few minutes
+  validatingSince DateTime? @map("validating_since")
+
+  @@unique([slot, number])
+  @@index([slot, state])
+  @@map("decision_revisions")
+}
+
+// Every change a super admin made to a slot, with who and when, and the evidence a promotion rested on. Never content.
+model DecisionEvent {
+  id         String   @id @default(uuid())
+  slot       String   @db.VarChar(30)
+  revisionId String?  @map("revision_id")
+  action     String   @db.VarChar(30)
+  actorId    String?  @map("actor_id")
+  evidence   Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([slot, createdAt])
+  @@map("decision_events")
+}
+
+// One check of one version of one thing. The revision is pinned when the job takes a live route, so a retry runs the same setting.
+model DecisionJob {
+  id          String    @id @default(uuid())
+  slot        String    @db.VarChar(30)
+  // live: its verdict is handed on. shadow: a Candidate watching, its verdict is only logged
+  mode        String    @db.VarChar(10)
+  // What is checked: an id and the fingerprint of the exact version, so a newer version makes an older result stale
+  subjectRef  String    @map("subject_ref") @db.VarChar(120)
+  fingerprint String    @db.VarChar(120)
+  dedupeKey   String    @unique @map("dedupe_key") @db.VarChar(400)
+  revisionId  String?   @map("revision_id")
+  // queued, running, waiting (no live route yet), done, stale, failed
+  status      String    @db.VarChar(10)
+  // Tries in this life of the job (backoff and the cap); reset when the job is asked for again
+  attempts    Int       @default(0)
+  // The claim a worker took: counts up on every claim and is never reset, so a worker that lost its job can never match a later claim
+  claim       Int       @default(0)
+  // The verdict once it is settled and waits only to be handed on (a failed hand-over is retried without asking the route again). Codes only, never content
+  verdict     Json?
+  runAfter    DateTime  @default(now()) @map("run_after")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  @@index([slot, status, runAfter])
+  @@map("decision_jobs")
+}
+
+// The restricted decision log: what was decided and by which route, never what was read. Super admins only (no API reads it yet).
+model DecisionLog {
+  id         String   @id @default(uuid())
+  jobId      String   @map("job_id")
+  slot       String   @db.VarChar(30)
+  revisionId String?  @map("revision_id")
+  mode       String   @db.VarChar(10)
+  subjectRef String   @map("subject_ref") @db.VarChar(120)
+  // eligible, wait, not_listed, stale
+  verdict    String   @db.VarChar(20)
+  reasonCode String   @map("reason_code") @db.VarChar(60)
+  provider   String?  @db.VarChar(100)
+  model      String?  @db.VarChar(200)
+  usage      Json?
+  latencyMs  Int?     @map("latency_ms")
+  errorCode  String?  @map("error_code") @db.VarChar(60)
+  // A second model was asked after the first was unsure
+  usedFallback Boolean @default(false) @map("used_fallback")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([jobId])
+  @@index([slot, createdAt])
+  @@map("decision_logs")
+}
+
+// ---- Discover (10 Dec 2026, listing core) -----------------------------------------------------------------------
+// "On Discover" is a setting of the item (an artifact or a Brick template), never a submission. Only the exact version that is
+// published now can ever be a candidate, and every published version is checked on its own (DiscoverListing). Nothing here is
+// shown to anyone yet: the game's Discover screens come later and read through lib/discover.ts.
+
+// A shelf of Discover (Games, Other, ...): a stable id and slug, a label in each language and safe aliases. Renaming changes a
+// label only. A retired shelf is never deleted: its items show in New until someone moves them on purpose.
+model DiscoverShelf {
+  id        String    @id @default(uuid())
+  // Never changes: addresses and filters use it
+  slug      String    @unique @db.VarChar(60)
+  labelEn   String    @map("label_en") @db.VarChar(80)
+  labelAr   String    @map("label_ar") @db.VarChar(80)
+  aliases   String[]  @default([])
+  order     Int       @default(0)
+  // Games is for playable games, never for templates for making games: a shelf like it holds artifacts only
+  artifactsOnly Boolean @default(false) @map("artifacts_only")
+  retiredAt DateTime? @map("retired_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  autoItems  DiscoverItem[] @relation("DiscoverShelfAuto")
+  makerItems DiscoverItem[] @relation("DiscoverShelfMaker")
+  lockItems  DiscoverItem[] @relation("DiscoverShelfLock")
+
+  @@map("discover_shelves")
+}
+
+// What the maker and Universe chose for one artifact or one template (exactly one of the two ids is set: discover_items_one_subject).
+// The shelf is one primary shelf per item. Precedence: an admin lock beats the maker's choice, which beats the automatic one.
+// "none" (New only) is an explicit answer, different from "unanswered". A new version clears the automatic shelf only.
+model DiscoverItem {
+  id              String    @id @default(uuid())
+  artifactId      String?   @unique @map("artifact_id")
+  brickTemplateId String?   @unique @map("brick_template_id")
+  // The maker's switch for the item. Turning it on sends nothing anywhere by itself: it makes the published version a candidate.
+  onDiscover      Boolean   @default(false) @map("on_discover")
+  // The automatic suggestion (null = unsure or not run yet)
+  shelfAutoId     String?   @map("shelf_auto_id")
+  // unanswered | shelf | none
+  makerShelfState String    @default("unanswered") @map("maker_shelf_state") @db.VarChar(12)
+  makerShelfId    String?   @map("maker_shelf_id")
+  // Universe took the item off Discover (a needs-changes reason): it stays held through new versions and renames until Universe releases it
+  universeHold    String?   @map("universe_hold") @db.VarChar(40)
+  // unlocked | shelf | none
+  lockState       String    @default("unlocked") @map("lock_state") @db.VarChar(12)
+  lockShelfId     String?   @map("lock_shelf_id")
+  lockedById      String?   @map("locked_by_id")
+  lockedAt        DateTime? @map("locked_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  artifact      Artifact?       @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  brickTemplate BrickTemplate?  @relation(fields: [brickTemplateId], references: [id], onDelete: Cascade)
+  shelfAuto     DiscoverShelf?  @relation("DiscoverShelfAuto", fields: [shelfAutoId], references: [id], onDelete: Restrict)
+  makerShelf    DiscoverShelf?  @relation("DiscoverShelfMaker", fields: [makerShelfId], references: [id], onDelete: Restrict)
+  lockShelf     DiscoverShelf?  @relation("DiscoverShelfLock", fields: [lockShelfId], references: [id], onDelete: Restrict)
+  lockedBy      User?           @relation("DiscoverShelfLockedBy", fields: [lockedById], references: [id], onDelete: SetNull)
+  listings      DiscoverListing[]
+
+  @@map("discover_items")
+}
+
+// One published version of one item and where it stands: checking | on_discover | needs_changes | cant_verify | off.
+// `reasonCode` is one of the fixed codes in lib/discover-reasons.ts (never model prose). `epoch` counts how many times this
+// version entered Checking: a check result carries the epoch it was asked for and is refused when it is not the current one.
+model DiscoverListing {
+  id            String    @id @default(uuid())
+  itemId        String    @map("item_id")
+  versionNumber Int       @map("version_number")
+  state         String    @db.VarChar(20)
+  reasonCode    String?   @map("reason_code") @db.VarChar(40)
+  epoch         Int       @default(1)
+  // The title Discover shows for this version, as it was when it was last checked. If the published title changes under the same
+  // version number (publishing it again after the artifact was renamed), it is a new check: what is checked is what is shown.
+  shownTitle    String    @map("shown_title") @db.VarChar(200)
+  // A "needs changes" verdict (from a check, or Universe taking it off) that sticks to this version and title: turning the setting off and
+  // on, unpublishing or narrowing and widening again never asks the check again. Only a new version, a changed title or Universe lifts it.
+  heldReason    String?   @map("held_reason") @db.VarChar(40)
+  // When it may be asked of the check engine: now for a new version, later for a version that keeps coming back (a growing wait)
+  checkQueuedAt DateTime? @map("check_queued_at")
+  // The publication counter (DiscoverGate) this listing was asked or approved at: a listing whose counter differs went through an end of its
+  // publication (an older Orbit unpublished and published it again, narrowed it and widened it) and is treated like an Off listing.
+  gateGen       Int       @default(0) @map("gate_gen")
+  // The number of the release clock (DiscoverClock) this listing's check was asked for at, or its approval given at: read BEFORE anything else
+  // was. A released hold that reaches the item with a higher number is newer than that: the question or the approval is asked again.
+  askedGen      Int?      @map("asked_gen")
+  // When it became On Discover: the order of New
+  listedAt      DateTime? @map("listed_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  item DiscoverItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, versionNumber])
+  @@index([state, listedAt])
+  @@index([state, checkQueuedAt])
+  @@map("discover_listings")
+}
+
+// Universe's hold, remembered beyond the item it was put on, so a copy or a re-share cannot undo it and deleting the original does not free its
+// copies. kind "artifact": key = the held page's id, so every copy of it (copied_from_id, any depth) is held. kind "content": key = the content
+// hash of a held template's version, so a Brick with the same content is held. source_id = the item the hold was put on (no foreign key: it
+// outlives it). Lifted by releaseHold; one whose item is gone can be lifted from a copy.
+model DiscoverHold {
+  kind      String   @db.VarChar(10)
+  key       String   @db.VarChar(64)
+  sourceId  String   @map("source_id")
+  reason    String   @db.VarChar(40)
+  createdAt DateTime @default(now()) @map("created_at")
+  // When Universe released it. A released hold keeps its row: what it reached (a copy, a Brick with the same content) must not go back to an
+  // approval it had before the release, and nothing may depend on a step that can fail after the release to remember that. An approval
+  // older than this release (by releasedGen, not by the date) is asked again; one given after it stands. Only a row with no date holds anything. The rows are kept (they are tiny): an old one may still be what hides an approval whose repair keeps failing.
+  releasedAt DateTime? @map("released_at")
+  // The number of the release clock this hold was released at (see DiscoverClock): what tells a release from an approval, never the time.
+  releasedGen Int? @map("released_gen")
+
+  @@id([kind, key, sourceId])
+  @@index([sourceId])
+  @@index([releasedAt])
+  @@map("discover_holds")
+}
+
+// One row for each subject (artifact, brick_template or bot) that had a publication end or change: moved by triggers on artifacts, brick_templates
+// and bots, so it holds whatever code writes them (an older Orbit included). Discover only reads it. A missing row reads as 0.
+model DiscoverGate {
+  kind      String @db.VarChar(20)
+  subjectId String @map("subject_id")
+  gen       Int
+
+  @@id([kind, subjectId])
+  @@map("discover_gates")
+}
+
+// One row, id "release": the number of the last release of a hold. A release moves it forward and keeps the row locked until it commits, so a
+// reader sees either the number from before the release or the one after it, never one that a release has not committed. Every approval and every
+// check asked reads it first and keeps it (DiscoverListing.askedGen); a release marks its holds with its number (DiscoverHold.releasedGen).
+model DiscoverClock {
+  id    String @id
+  value Int
+
+  @@map("discover_clock")
+}
+
+// What changed in Discover and who changed it (a listing moved, a shelf moved, a lock set). Ids and codes only: never titles,
+// content, pictures or allegations.
+model DiscoverEvent {
+  id        String   @id @default(uuid())
+  itemId    String?  @map("item_id")
+  listingId String?  @map("listing_id")
+  // listing | shelf | lock | shelf_record | setting | hold
+  kind      String   @db.VarChar(20)
+  // The person who did it; null when Orbit did it by itself
+  actorId   String?  @map("actor_id")
+  data      Json     @default("{}")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([itemId, createdAt])
+  @@map("discover_events")
+}
+
+/// A long review of one chat file (file reading, step 8), kept so it can show how far it got and carry on without reading again. `found` / `read` / `reviewed` are always told apart:
+/// found = the files in it, read = the ones the Brick can read, reviewed = the ones it has really gone through. Only the person's own file, sent in their direct chat with this Brick.
+/// The notes are short and are the person's own material: they belong to this review and nothing else reads them, and they go with the file (Forget, removing the file, deleting the Brick).
+/// status: running | finished (every promised file reviewed) | stopped (not finished: `stopReason` says why).
+model FileReview {
+  id          String   @id @default(uuid())
+  botId       String   @map("bot_id")
+  personId    String   @map("person_id")
+  botFileId   String   @map("bot_file_id")
+  // The file as Orbit recorded it when the review began: a name, a size and a signature of where it is kept, so "the same one you sent" can be checked later
+  fileName    String   @map("file_name") @db.VarChar(255)
+  fileBytes   Int      @map("file_bytes")
+  fileSig     String   @map("file_sig") @db.VarChar(64)
+  title       String   @db.VarChar(120)
+  status      String   @default("running") @db.VarChar(10)
+  stopReason  String?  @map("stop_reason") @db.VarChar(20)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at")
+
+  bot   Bot             @relation(fields: [botId], references: [id], onDelete: Cascade)
+  botFile BotFile       @relation(fields: [botFileId], references: [id], onDelete: Cascade)
+  items FileReviewItem[]
+
+  @@index([botId, personId, status])
+  @@index([botFileId])
+  @@map("file_reviews")
+}
+
+/// One file inside a reviewed file. state: pending (to review) | reviewed | unreadable (`reason` says why: locked, old_format, too_big, damaged, other).
+model FileReviewItem {
+  id         String   @id @default(uuid())
+  reviewId   String   @map("review_id")
+  ordinal    Int
+  // Which member it is: the hash of its name as the Brick listed it (two names that read alike once cleaned are two members); `name` is the cleaned one that is shown
+  key        String   @db.VarChar(64)
+  // True for a row made before `key` was the hash of the listed name: its key is the hash of its cleaned name (see the migration), so a name listed again is matched to it by that
+  legacyKey  Boolean  @default(false) @map("legacy_key")
+  name       String   @db.VarChar(255)
+  state      String   @default("pending") @db.VarChar(10)
+  reason     String?  @db.VarChar(12)
+  // What the Brick found in it, in a few lines (capped in code), and how many problems
+  note       String?  @db.VarChar(600)
+  findings   Int      @default(0)
+  reviewedAt DateTime? @map("reviewed_at")
+
+  review FileReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  @@unique([reviewId, ordinal])
+  @@unique([reviewId, key])
+  @@map("file_review_items")
+}
+
+// Daily publishing. Keep the local date at success even after the maker travels.
+// A separate account row also serializes competing actions by the same person.
+model DailyPublisher {
+  userId   String @id @map("user_id")
+  timeZone String @map("time_zone")
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  history  DailyPublication[]
+  notes    DailyLearningNote[]
+  pins     DailyProfilePin[]
+  ties     DailyWorkTie[]
+
+  @@map("daily_publishers")
+}
+
+// Which work a deleted version was, so what was recorded or left waiting under its id still finds it (lib/daily-publishing)
+model DailyWorkTie {
+  userId    String         @map("user_id")
+  name      String
+  workId    String         @map("work_id")
+  publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@id([userId, name])
+  @@index([userId, workId])
+  @@map("daily_work_ties")
+}
+
+// Receipt of a successful action. Deliberately no cascading FK to an artifact:
+// withdrawal removes access to the work, not the earned day.
+model DailyPublication {
+  userId      String @map("user_id")
+  requestId   String @map("request_id")
+  artifactId  String @map("artifact_id")
+  version     Int
+  // The work that version holds (ArtifactVersion.workId or its own id), kept here so it outlives the page
+  workId      String? @map("work_id")
+  trigger     String
+  action      String
+  destination String
+  teamId      String? @map("team_id")
+  teamCopyId  String? @map("team_copy_id")
+  teamCopyVersion Int? @map("team_copy_version")
+  succeededAt DateTime @map("succeeded_at") @db.Timestamptz(3)
+  timeZone    String @map("time_zone")
+  localDate   String @map("local_date") @db.VarChar(10)
+  personal    Boolean
+  team        Boolean
+  dayEarned   Boolean @map("day_earned")
+  teamDayEarned Boolean @map("team_day_earned")
+  // Credit not yet given or refused: earlier work this may repeat, while that cannot be told (lib/daily-publishing)
+  personalWaits String[] @default([]) @map("personal_waits")
+  teamWaits     String[] @default([]) @map("team_waits")
+  publisher   DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@id([userId, requestId])
+  @@index([userId, artifactId, version])
+  @@index([userId, workId])
+  @@index([userId, localDate])
+  @@index([teamId, localDate, userId])
+  @@map("daily_publications")
+}
+
+model DailyLearningNote {
+  userId String @map("user_id")
+  localDate String @map("local_date") @db.VarChar(10)
+  note String
+  publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@id([userId, localDate])
+  @@map("daily_learning_notes")
+}
+
+model DailyProfilePin {
+  userId String @map("user_id")
+  artifactId String @map("artifact_id")
+  version Int
+  why String
+  // When the owner published the version this pin was made for (artifacts.published_at). A later publication is a new
+  // moment, so a pin never comes back by itself after the page was withdrawn and published again.
+  publishedAt DateTime? @map("published_at")
+  publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@id([userId, artifactId])
+  @@map("daily_profile_pins")
+}
+
+/// Actions are scoped by the parent record. Undo restores its previous state, never the text of the message.
+model BrickCheckAction {
+  id               String    @id @default(uuid())
+  recordId         String    @map("record_id")
+  version          Int
+  actorId          String    @map("actor_id")
+  via              String    @db.VarChar(5)
+  action           String    @db.VarChar(8)
+  at               DateTime  @default(now())
+  remindAt         DateTime? @map("remind_at")
+  previousId       String?   @map("previous_id")
+  previous         String    @db.VarChar(8)
+  previousAt       DateTime? @map("previous_at")
+  previousRemindAt DateTime? @map("previous_remind_at")
+  undoneAt         DateTime? @map("undone_at")
+  // The delivery (run) the owner acted on: a later re-delivery of the same record changes the record's told run, never this.
+  runId            String?   @map("run_id")
+
+  record BrickCheckRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+
+  @@index([recordId, version])
+  @@map("brick_check_actions")
+}
+
+// Apps measurement (#1818). A fact describes an action that already succeeded. As with DiscoverEvent, the ids
+// are historical, independent of live records. No names, URLs, chat details, content or browser identifiers.
+// For an opening, id is the single-use opening id. Keep anonymous loads separate even if a guest signs in later.
+model ArtifactFact {
+  id                  String    @id @default(uuid())
+  artifactId          String    @map("artifact_id")
+  version             Int
+  action              String    @db.VarChar(20)
+  userId              String?   @map("user_id")
+  occurredAt          DateTime  @map("occurred_at")
+  surface             String?   @db.VarChar(20)
+  viewer              String?   @db.VarChar(20)
+  verifiedRenderedAt  DateTime? @map("verified_rendered_at")
+  anonymousRenderedAt DateTime? @map("anonymous_rendered_at")
+  fromScope           String?   @map("from_scope") @db.VarChar(20)
+  toScope             String?   @map("to_scope") @db.VarChar(20)
+  fromChange          String?   @map("from_change") @db.VarChar(20)
+  toChange            String?   @map("to_change") @db.VarChar(20)
+  byOwner             Boolean?  @map("by_owner")
+  sourceId            String?   @map("source_id")
+  sourceVersion       Int?      @map("source_version")
+
+  @@index([artifactId, version, occurredAt])
+  @@index([verifiedRenderedAt, artifactId, version])
+  @@index([sourceId, sourceVersion, occurredAt])
+  @@index([occurredAt])
+  @@index([userId])
+  @@map("artifact_facts")
+}
+
+// No row or no time means unknown. Each verified opening still belongs to its own version in ArtifactFact.
+model ArtifactRender {
+  artifactId                   String    @id @map("artifact_id")
+  lastVerifiedNonOwnerRenderAt DateTime? @map("last_verified_non_owner_render_at")
+
+  @@map("artifact_renders")
+}
+
+// One private save. Delete triggers in the migration clean up both ends without
+// changing the shared User or Artifact model. Losing access alone keeps the row.
+model ArtifactStar {
+  userId     String   @map("user_id")
+  artifactId String   @map("artifact_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@id([userId, artifactId])
+  @@index([userId, createdAt, artifactId])
+  @@index([artifactId])
+  @@map("artifact_stars")
+}
+
+// Private Discover reports. Like DiscoverEvent, a case survives deletion of its subject.
+// Only a super admin may read the case. No back reference on a user or public listing.
+model DiscoverCase {
+  number         Int       @id @default(autoincrement())
+  itemId         String    @map("item_id")
+  listingId      String    @map("listing_id")
+  reporterId     String?   @map("reporter_id")
+  reason         String    @db.VarChar(20)
+  text           String?   @db.VarChar(300)
+  createdAt      DateTime  @default(now()) @map("created_at")
+  nextAlertAt    DateTime? @default(now()) @map("next_alert_at")
+  alertedAt      DateTime? @map("alerted_at")
+  heldAt         DateTime? @map("held_at")
+  heldRev        String?   @map("held_rev")
+  // The listing an appeal is about when it is not listingId (the report's); null: listingId
+  reviewListingId String?  @map("review_listing_id")
+  reviewAt       DateTime? @map("review_at")
+  acknowledgedAt DateTime? @map("acknowledged_at")
+  handledBy      String?   @map("handled_by")
+  closedAt       DateTime? @map("closed_at")
+
+  @@index([nextAlertAt, number])
+  @@index([itemId, heldAt])
+  @@index([closedAt, number])
+  @@index([listingId])
+  @@index([reporterId, createdAt])
+  @@map("discover_cases")
 }

@@ -517,10 +517,10 @@ run('code jobs for Apps, in a real database', () => {
       // An action's own choice decides over its heading's, both ways
       const list = await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_LIST` } });
       for (const setting of ['asksFirst', 'off']) {
-        await prisma.botMcpTool.update({ where: { id: list.id }, data: { setting } });
+        await prisma.botMcpTool.update({ where: { id: list.id }, data: { setting, settingByPerson: true } });
         await refused(`${U}_LIST`);
       }
-      await prisma.botMcpTool.update({ where: { id: list.id }, data: { setting: null } });
+      await prisma.botMcpTool.update({ where: { id: list.id }, data: { setting: null, settingByPerson: false } });
       await prisma.botMcpServer.update({ where: { id: serverId }, data: { enabled: false } });
       await refused(`${U}_LIST`);
       await prisma.botMcpServer.update({ where: { id: serverId }, data: { enabled: true } });
@@ -536,14 +536,14 @@ run('code jobs for Apps, in a real database', () => {
       // A look-up whose heading asks first runs when its own choice is Right away
       await prisma.botMcpServer.update({ where: { id: serverId }, data: { lookUpSetting: 'asksFirst' } });
       const get = await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: `${U}_GET` } });
-      await prisma.botMcpTool.update({ where: { id: get.id }, data: { setting: 'rightAway' } });
+      await prisma.botMcpTool.update({ where: { id: get.id }, data: { setting: 'rightAway', settingByPerson: true } });
       try {
         await refused(`${U}_LIST`);
         jobOf(await start({ code: 'x', reads: [{ tool: `${U}_GET` }] }, { read }));
         await finishAll();
         expect(read).toHaveBeenCalledTimes(2);
       } finally {
-        await prisma.botMcpTool.update({ where: { id: get.id }, data: { setting: null } });
+        await prisma.botMcpTool.update({ where: { id: get.id }, data: { setting: null, settingByPerson: false } });
         await prisma.botMcpServer.update({ where: { id: serverId }, data: { lookUpSetting: 'rightAway' } });
       }
     });

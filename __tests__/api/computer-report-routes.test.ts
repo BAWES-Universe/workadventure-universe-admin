@@ -107,6 +107,17 @@ describe('POST /api/computer/jobs/reports', () => {
     expect((await POST(call({ body: { jobId: 'gone', kind: 'late', seq: 1 } }))).status).toBe(404);
   });
 
+  it('says the same plain thing for every kind of report that is confirmed by its number, naming none of the old "paused job" wording', async () => {
+    for (const kind of ['paused', 'carried_on', 'can_carry_on', 'back_in_line', 'screen_back', 'reminder']) {
+      const response = await POST(call({ body: { jobId: 'j', kind } }));
+      expect(response.status).toBe(400);
+      const text = JSON.stringify(await response.json());
+      expect(text).toContain('A confirmation of this report names its number (seq)');
+      expect(text).not.toContain('paused job');
+    }
+    expect(lib.keepReportTold).not.toHaveBeenCalled();
+  });
+
   it('refuses what it does not understand, and says not found for a job that is not there', async () => {
     expect((await POST(call({ body: { jobId: 'j', kind: 'sold' } }))).status).toBe(400);
     expect((await POST(call({ body: { kind: 'done' } }))).status).toBe(400);

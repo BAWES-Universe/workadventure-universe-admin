@@ -104,7 +104,7 @@ function withInclude(row: Row, include?: Row): Row {
 const requests = table(
   db.requests,
   'req',
-  () => ({ status: 'waiting', closedReason: null, revision: 1, approvedAt: null, startBy: null, finishedAt: null, connectionRef: null, rememberScope: null }),
+  () => ({ status: 'waiting', closedReason: null, revision: 1, approvedAt: null, startBy: null, finishedAt: null, connectionRef: null, rememberScope: null, coversWorkflows: false }),
   (row, rows) => {
     if (rows.some((other) => other.botId === row.botId && other.proposalKey === row.proposalKey)) {
       throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });

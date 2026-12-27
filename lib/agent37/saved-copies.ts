@@ -79,6 +79,14 @@ export interface Sealed {
   sha256: string;
 }
 
+/** The stored copy is not in the bucket (the object is gone): about that copy, not about the way to it, so a restore may go on to an older one. */
+export class SavedCopyMissing extends Error {
+  constructor() {
+    super('The saved copy is not in the bucket');
+    this.name = 'SavedCopyMissing';
+  }
+}
+
 /** The copy into place was given up on before it answered: whether it landed, or will, is not known. */
 export class CopyOutcomeUnknown extends Error {
   constructor() {
@@ -243,13 +251,31 @@ function decryptor(key: Buffer): Transform {
 }
 
 /** A stored copy, decrypted as a stream, and its size. Nothing is checked until the end: a copy that fails its tag ends the stream with an error. */
-export async function openSealedStream(key: string): Promise<{ stream: Readable; bytes: number }> {
+export async function openSealedStream(key: string, signal?: AbortSignal): Promise<{ stream: Readable; bytes: number }> {
   const { s3, bucket } = artifactBucket();
-  const found = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-  if (!found.Body) throw new Error('The saved copy could not be read');
+  let found;
+  try {
+    // `signal` ends the request (a caller that gives up on an answer that never comes lets go of the socket too)
+    found = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }), signal ? { abortSignal: signal } : undefined);
+  } catch (error) {
+    // Only an answer that says the object is not there is about the copy; any other failure (the bucket is down, a key is wrong) says nothing about it and is thrown as it is
+    const name = (error as { name?: string }).name;
+    // R2 answers 404 for a missing bucket too: that is the bucket's trouble (every copy is out of reach), not a copy that is missing, and an older copy would not be there either
+    if (name === 'NoSuchBucket') throw error;
+    if (name === 'NoSuchKey' || name === 'NotFound' || (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 404) throw new SavedCopyMissing();
+    throw error;
+  }
+  if (!found.Body) throw new SavedCopyMissing();
   const bytes = Math.max(0, (found.ContentLength ?? 0) - COPY_OVERHEAD);
   const body = found.Body as Readable;
-  const stream = body.pipe(decryptor(derivedKey(PURPOSE)));
+  let stream: Readable;
+  try {
+    stream = body.pipe(decryptor(derivedKey(PURPOSE)));
+  } catch (error) {
+    // The bucket answered but the copy cannot be read (no key to open it with): the response is let go, not left holding its connection
+    body.destroy();
+    throw error;
+  }
   body.on('error', (error) => stream.destroy(error));
   // A download that is cancelled, or that fails its check, destroys the decrypted stream; pipe() does not pass that back, so the response from the bucket is let go here
   // (otherwise its connection stays checked out of the pool until the bucket's idle timeout)

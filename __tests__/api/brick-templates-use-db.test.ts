@@ -28,6 +28,7 @@ import { GET as forBrick } from '@/app/api/brick-templates/for-brick/[botId]/rou
 import { GET as getMadeFrom } from '@/app/api/bricks/[id]/made-from/route';
 import { POST as postUpdate } from '@/app/api/bricks/[id]/made-from/update/route';
 import { PUT as putPick, DELETE as deletePick } from '@/app/api/admin/brick-templates/[id]/pick/route';
+import { PUT as putPickVersion } from '@/app/api/admin/brick-templates/[id]/pick/[version]/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -45,6 +46,9 @@ const ids = (id: string) => ({ params: Promise.resolve({ id }) });
 const call = (method: string, url: string, body?: unknown) =>
   new NextRequest(`http://localhost${url}`, { method, headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 const json = async (response: Response) => response.json();
+/** A Pick says the version in the path: PUT /pick/:version (0.5.7 has no such route and answers 404). */
+const pickVersion = (id: string, version: string | number) =>
+  putPickVersion(call('PUT', `/api/admin/brick-templates/${id}/pick/${version}`), { params: Promise.resolve({ id, version: String(version) }) });
 
 /** Sara shares her Brick with these choices, as the maker does: read the look, then share what was read. */
 const share = async (choices: Record<string, unknown> = {}) => {
@@ -538,12 +542,12 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
     it('lists picks picked by Universe, only those shared with everyone, and only a super admin can pick', async () => {
       const id = await share();
       as(omar);
-      const refused = await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`), ids(id));
+      const refused = await pickVersion(id, 1);
       expect(refused.status).toBe(403);
       expect((await lists()).picks).toEqual([]);
 
       session.mockResolvedValue({ id: lina.id, email: `team-${tag}@example.test`, name: 'team', isSuperAdmin: true });
-      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`), ids(id))).status).toBe(200);
+      expect((await pickVersion(id, 1)).status).toBe(200);
       as(omar);
       expect((await lists()).picks.map((card: { id: string }) => card.id)).toEqual([id]);
 
@@ -558,11 +562,36 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
       as(sara);
       await share({ audience: 'link' });
       session.mockResolvedValue({ id: lina.id, email: `team-${tag}@example.test`, name: 'team', isSuperAdmin: true });
-      expect((await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`), ids(id))).status).toBe(409);
+      expect((await pickVersion(id, 1)).status).toBe(409);
       expect((await deletePick(call('DELETE', `/api/admin/brick-templates/${id}/pick`), ids(id))).status).toBe(200);
       as(omar);
       const shown = await lists();
       expect([shown.picks, shown.met]).toEqual([[], []]);
+    });
+
+    it('a Pick says which version the admin looked at in the path: a bad version is a 400, a version that moved on is a 409 "changed", the old path never picks, and nothing is picked by a refusal', async () => {
+      const id = await share();
+      session.mockResolvedValue({ id: lina.id, email: `team-${tag}@example.test`, name: 'team', isSuperAdmin: true });
+      const picked = async () => (await prisma.brickTemplate.findUniqueOrThrow({ where: { id } })).pickedAt;
+      // The old path (what a 0.5.7 client sends) never picks: not bodyless, not with a version in the body
+      for (const body of [undefined, {}, { version: 1 }]) {
+        const old = await putPick(call('PUT', `/api/admin/brick-templates/${id}/pick`, body));
+        expect(old.status).toBe(400);
+        expect(await json(old)).toMatchObject({ code: 'version_in_path' });
+      }
+      for (const bad of ['one', '0', '01', '-1', '1.5', '99999999999', '2147483648']) expect((await pickVersion(id, bad)).status).toBe(400);
+      expect(await picked()).toBeNull();
+      // A newer version is shared while the admin is still looking at version 1
+      as(sara);
+      await prisma.bot.update({ where: { id: brickId }, data: { description: 'A newer line' } });
+      await share();
+      session.mockResolvedValue({ id: lina.id, email: `team-${tag}@example.test`, name: 'team', isSuperAdmin: true });
+      const stale = await pickVersion(id, 1);
+      expect(stale.status).toBe(409);
+      expect(await json(stale)).toMatchObject({ code: 'changed' });
+      expect(await picked()).toBeNull();
+      expect((await pickVersion(id, 2)).status).toBe(200);
+      expect(await picked()).not.toBeNull();
     });
 
     it('does not list a Brick as met when its template became link-only after the list was read', async () => {

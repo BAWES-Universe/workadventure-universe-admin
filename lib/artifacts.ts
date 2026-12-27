@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { observeCheck } from './artifact-analytics/observation';
 
 /**
  * Live artifacts (game #1422, Orbit #622): the rules that need no database. What a bot may make, how a change is
@@ -326,6 +327,15 @@ export function seesPublishedOnly(artifact: Pick<ArtifactRules, 'ownerId' | 'cha
   return !(asker.inChat && artifact.chatRef !== null);
 }
 
+/**
+ * An older page whose link shows the latest version, as every link did before Publish (Orbit migration 20261208220000): only
+ * for "Anyone with the link" and only while nothing is published. Every other page shared by link opens for visitors only once
+ * its owner has published it.
+ */
+export function linkFollowsLatest(artifact: { openScope: string; followsLatest: boolean; publishedVersion: number | null }): boolean {
+  return artifact.openScope === 'link' && artifact.followsLatest && artifact.publishedVersion === null;
+}
+
 /** "Just you": its owner keeps it to themselves. Nobody else opens it, in its chat or by a link. */
 export function isJustYou(artifact: Pick<ArtifactRules, 'openScope'>): boolean {
   return artifact.openScope === 'me';
@@ -338,6 +348,7 @@ export function isJustYou(artifact: Pick<ArtifactRules, 'openScope'>): boolean {
  * opens a door.
  */
 export function canOpen(artifact: ArtifactRules, asker: Asker, now: Date): boolean {
+  observeCheck(artifact, asker);
   if (hasExpired(artifact, now)) return false;
   if (isOwner(artifact, asker)) return true;
   if (isOpenByLink(artifact)) return true;
@@ -351,6 +362,7 @@ export function canOpen(artifact: ArtifactRules, asker: Asker, now: Date): boole
  * anyone in its chat may change it while it is kept.
  */
 export function canAskForChange(artifact: ArtifactRules, asker: Asker, inThisChat: boolean, now: Date): boolean {
+  observeCheck(artifact, asker);
   if (hasExpired(artifact, now)) return false;
   if (isOwner(artifact, asker)) return true;
   // "Everyone who can open it" is nobody else while it is "Just you", whatever was allowed before

@@ -1,9 +1,16 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, type ModelFactsById } from '@/lib/ai-key-models';
+import { cleanModelId, keyTarget, modelCaps, probeChat, probeModels, refusedTinyRequest, NORMAL_REPLY_TOKENS, type ModelFactsById } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
-import { canCallTools, forgetKeyModels, keyModels, lendModels, noToolsWords, slimFacts, toolModels } from '@/lib/ai-key-model-list';
+import { modelNoticePrefix, tellStillMarked } from '@/lib/ai-key-model-marks';
+import { clearNotices } from '@/lib/notices';
+import { clearBricksRefusals } from '@/lib/ai-key-refusals';
+import { canCallTools, forgetKeyModels, isRefusedModel, keyModels, lendModels, noToolsWords, slimFacts, toolModels, refusedModels } from '@/lib/ai-key-model-list';
+
+/** The most the second, normal-sized ask of a saved key may take, so the person's save is not left waiting on it. */
+const SECOND_ASK_MS = 20_000;
 
 /**
  * Changing where a saved key points, or which model it uses (#374). The row stays the same row, so its lends and the
@@ -68,7 +75,7 @@ export async function listModelsForSavedKey(
   ownerId: string,
   id: string,
   input: { address?: unknown },
-): Promise<{ ok: true; models: string[]; facts: ModelFactsById } | { ok: false; status: 400 | 404 | 500; message: string; noList?: true }> {
+): Promise<{ ok: true; models: string[]; facts: ModelFactsById; notWorking?: string[] } | { ok: false; status: 400 | 404 | 500; message: string; noList?: true }> {
   const key = await loadOwnKey(ownerId, id);
   if (!key) return { ok: false, status: 404, message: 'Key not found' };
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
@@ -81,7 +88,10 @@ export async function listModelsForSavedKey(
     const kept = await keyModels(key, { fresh: true });
     if (!kept.ok) return { ok: false, status: 400, message: kept.message };
     if (!kept.listed) return { ok: false, status: 400, message: `${info.label} doesn’t share a list of its models. Type the model name.`, noList: true };
-    return withTools(kept, info.label);
+    const listed = withTools(kept, info.label);
+    // Which of them the provider refuses on this key: marked, so a lend is not made on one that doesn't work without saying so
+    const notWorking = listed.ok ? listed.models.filter((model) => isRefusedModel(key.settings, model)) : [];
+    return listed.ok && notWorking.length > 0 ? { ...listed, notWorking } : listed;
   }
   const result = await probeModels({ kind: info.kind, address: addressToTry(input.address, key.endpoint), apiKey: savedApiKey(key) });
   return result.ok ? withTools(result, info.label) : { ok: false, status: 400, message: result.message, ...(result.noList ? { noList: true as const } : {}) };
@@ -89,9 +99,14 @@ export async function listModelsForSavedKey(
 
 function withTools(list: { models: string[]; facts: ModelFactsById }, label: string): { ok: true; models: string[]; facts: ModelFactsById } | { ok: false; status: 400; message: string } {
   const kept = toolModels(list.models, list.facts);
-  if (kept.models.length === 0 && list.models.length > 0) return { ok: false, status: 400, message: `None of ${label}’s models here can use tools, which bots need.` };
+  if (kept.models.length === 0 && list.models.length > 0) return { ok: false, status: 400, message: `None of ${label}’s models here can use tools, which Bricks need.` };
   return { ok: true, ...kept };
 }
+
+/** What a key's settings remember about single models (lib/ai-key-model-marks.ts, lib/ai-key-health.ts). */
+const MODEL_MEMORY = ['refusedModels', 'tripped', 'failedOn'] as const;
+/** Remembered of the key's models as one value each: gone with a new address, else kept as the row has it. */
+const KEY_MEMORY = ['standIn', 'lostSight'] as const;
 
 export async function editSavedKey(ownerId: string, id: string, input: KeyEditInput): Promise<KeyEditResult> {
   const key = await loadOwnKey(ownerId, id);
@@ -109,6 +124,10 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   const target = keyTarget({ kind: info.kind, address });
   if (!target.ok) return { ok: false, status: 400, message: target.message };
   const apiKey = savedApiKey(key);
+  // The marks as they were before anything was asked: a reply below takes off only the mark that was there then
+  const seen = refusedModels(key.settings);
+  // The model picked was refused again while this change was being checked: that is newer word than the reply got here
+  let refusedSince = false;
 
   const probed = await probeModels({ kind: info.kind, address, apiKey });
   if (!probed.ok && !probed.noList) return { ok: false, status: 400, message: probed.message };
@@ -126,7 +145,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (picked && !canCallTools(models.facts[model])) return { ok: false, status: 400, message: noToolsWords(model) };
   const chat = await probeChat({ kind: info.kind, address, apiKey, model, ...(probed.ok ? {} : { noList: true }), ...(picked ? { withTool: true } : {}) });
   // Refused with the tool: the same tiny request without it tells a model that calls no tools from one that wants a bigger cap
-  if (picked && !chat.ok && chat.reason === 'request') {
+  if (picked && !chat.ok && refusedTinyRequest(chat)) {
     const plain = await probeChat({ kind: info.kind, address, apiKey, model, ...(probed.ok ? {} : { noList: true }) });
     if (plain.ok) return { ok: false, status: 400, message: noToolsWords(model) };
     // The plain request fails for a reason of its own (a bad key, a model that is gone): that is the answer, not a refused tiny request
@@ -139,15 +158,21 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
     // The model is there and the provider only refused this tiny request (a reasoning model that wants a bigger cap, say):
     // nothing is wrong with the key or the model, so the change is saved, the same as the health check lets it pass
     // A model with no list behind it (the provider has none) is saved only on a real reply
-    if (chat.reason !== 'request' || missing || !probed.ok) {
+    if (!refusedTinyRequest(chat) || missing || !probed.ok) {
       return { ok: false, status: 400, message: missing ? `That address doesn’t have ${model}. Pick a model it has.` : chat.message, ...(missing ? { code: 'model-missing' as const } : {}) };
     }
   }
+
+  // Saved although the tiny request was refused: asked once more at a normal size, and marked tested only on a real reply
+  const again = chat.ok ? chat : await probeChat({ kind: info.kind, address, apiKey, model, withTool: true, maxTokens: NORMAL_REPLY_TOKENS, startedAt: Date.now(), timeoutMs: SECOND_ASK_MS });
+  const answered = again.ok;
 
   // What the provider says about the model now in use. A saved model the list misses keeps what it had.
   const onList = models.models.includes(model);
   const caps = modelCaps(models.facts, model);
   const settings = { ...(isRecord(key.settings) ? key.settings : {}) };
+  // Whether this save moves the key to an address it is not on, said once its row is held
+  let newAddress = false;
   if (onList) {
     if (Object.keys(caps).length > 0) settings.caps = caps;
     else delete settings.caps;
@@ -169,42 +194,96 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   const count = await prisma.$transaction(async (tx) => {
     // Another Change model may have saved while this one was checked: bots it moved are on its model, so they move too. The
     // row is locked first, so a save at the same moment waits for this one and then reads the model it saved.
-    if (movesBots) await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${id} AND "owner_id" = ${ownerId} FOR UPDATE`;
-    const before = movesBots ? await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { model: true } }) : null;
+    await tx.$queryRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${id} AND "owner_id" = ${ownerId} FOR UPDATE`;
+    const before = await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { model: true, endpoint: true } });
+    // A change of model alone was checked at the address the key had: another edit that moved it since is not undone
+    if (before && typedAddress === null && before.endpoint !== key.endpoint) return 0;
+    // At a new address the key starts over: what was refused was refused at the old one. A change of model alone leaves what is
+    // known of the other models as it is, and takes off only what was kept about the one that has just been asked. Another edit
+    // that saved this same address since the key was read has its marks, made there, kept
+    newAddress = typedAddress !== null && before?.endpoint !== target.target.endpoint;
+    if (newAddress) for (const field of [...MODEL_MEMORY, ...KEY_MEMORY]) delete settings[field];
+    // What the row remembers of single models is read under its lock: a mark made while this change was checked is kept
+    else {
+      const row = await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { settings: true } });
+      const now = isRecord(row?.settings) ? row.settings : {};
+      const mark = refusedModels(now)[model];
+      refusedSince = mark !== undefined && mark !== seen[model];
+      for (const field of MODEL_MEMORY) {
+        const kept = isRecord(now[field]) ? { ...now[field] } : {};
+        // What is known against the model goes only once it has replied: a save with no reply is no proof it works
+        if (answered && !refusedSince) delete kept[model];
+        if (Object.keys(kept).length > 0) settings[field] = kept;
+        else delete settings[field];
+      }
+      for (const field of KEY_MEMORY) {
+        if (now[field] === undefined) delete settings[field];
+        else settings[field] = now[field];
+      }
+      // The owner picked another model: where pictures go is their choice again
+      if (typedModel !== null && before?.model !== model) delete settings.lostSight;
+      // The model picked is still marked (it gave no reply): the one the key had until now stands in for it, so Bricks keep replying
+      if (before?.model && before.model !== model && isRefusedModel(settings, model) && !isRefusedModel(settings, before.model)) settings.standIn = before.model;
+    }
     const saved = await tx.botsAiProvider.updateMany({
       where: { providerId: id, ownerId, ...(typedModel === null ? { model: key.model } : {}) },
       data: {
         endpoint: target.target.endpoint,
         model,
-        tested: true,
-        testedAt: new Date(),
+        tested: answered,
+        testedAt: answered ? new Date() : null,
         healthCheckedAt: new Date(),
-        ...(probed.ok ? { settings } : {}),
+        // The edited key starts its run of refused replies again
+        refusedInARow: 0,
+        checkClaim: null,
+        settings: settings as Prisma.InputJsonValue,
         ...(onList ? { supportsVision: caps.vision ?? null } : {}),
       },
     });
+    // A new address, or a key saved without a reply to show for it, is a new choice for every bot on it: what a reply sent before reports
+    // no longer counts for it
+    if (saved.count > 0 && before && (before.endpoint !== target.target.endpoint || !answered)) await tx.bot.updateMany({ where: { aiProviderRef: id }, data: { aiAssignmentRev: { increment: 1 } } });
     // Only the model the key has now, read under the lock: one it had when this edit was opened may have been left since,
     // and a bot put on it on purpose afterwards keeps it
-    const from = before?.model && before.model !== model ? before.model : null;
+    const from = movesBots && before?.model && before.model !== model ? before.model : null;
     if (saved.count > 0 && from) {
       const lends = await tx.aiKeyLend.findMany({ where: { providerId: id }, select: { universeId: true, models: true } });
       const closed = lends.filter((lend) => !(lendModels(lend.models)?.includes(model) ?? true)).map((lend) => lend.universeId);
       // A Brick (game #1992) stands in no universe, so no lend closes a model to it: it follows its owner's key
-      await tx.bot.updateMany({
-        where: {
-          aiProviderRef: id,
-          aiModel: from,
-          ...(closed.length > 0 ? { OR: [{ roomId: null }, { NOT: { room: { world: { universeId: { in: closed } } } } }] } : {}),
-        },
-        data: { aiModel: model },
-      });
+      const where = {
+        aiProviderRef: id,
+        aiModel: from,
+        ...(closed.length > 0 ? { OR: [{ roomId: null }, { NOT: { room: { world: { universeId: { in: closed } } } } }] } : {}),
+      };
+      // The key is locked, so the bots found are the bots moved. Their run of refusals was on the model they leave: the new one starts clean, in the same step
+      // That is the Bricks on the old model and the Bricks with no model of their own, which follow the key's model and so change with it (CodeRabbit)
+      const moving = await tx.bot.findMany({ where: { aiProviderRef: id, roomId: null, OR: [{ aiModel: from }, { aiModel: null }] }, select: { id: true } });
+      await tx.bot.updateMany({ where, data: { aiModel: model } });
+      const moved = moving.map((brick) => brick.id);
+      // Their choice has a new number: a report of a reply sent before this save is not the new choice's (including those that follow the key's model)
+      await tx.bot.updateMany({ where: { id: { in: moved } }, data: { aiAssignmentRev: { increment: 1 } } });
+      // This key's own row only, which this transaction already holds. A Brick's run is only ever on the key it runs on (a report names its key, and
+      // a move to another key clears every key's run in its own save), so nothing is swept on other keys afterwards: such a sweep could take out a
+      // refusal the Brick's NEW key recorded between the two steps
+      await clearBricksRefusals(moved, tx, { onlyKey: id });
     }
     return saved.count;
   });
   if (count === 0) return { ok: false, status: 409, message: 'This key changed while it was checked. Open Edit again.' };
   // A new address can list other models: the list kept for the old one is asked again next time
   forgetKeyModels(id);
-  // It just answered a real chat call, so a key that was Down is Working again
-  if (key.downSince) await markWorking({ providerId: key.providerId, ownerId });
+  // Where a mark went, its notice goes too
+  try {
+    if (newAddress || (answered && !refusedSince)) await clearNotices(ownerId, 'ai-key-down', newAddress ? modelNoticePrefix(id) : modelNoticePrefix(id, model));
+    // A model refused again since this change was saved keeps its notice
+    const row = await prisma.botsAiProvider.findUnique({ where: { providerId: id }, select: { providerId: true, name: true, ownerId: true, endpoint: true, apiKeyEncrypted: true, settings: true } });
+    for (const marked of row ? Object.keys(refusedModels(row.settings)) : []) {
+      if (newAddress || marked === model) await tellStillMarked(row!, marked);
+    }
+  } catch (error) {
+    console.error('[AiKeys] Could not clear the model notices:', error instanceof Error ? error.message : 'unknown');
+  }
+  // Only a real reply brings a Down key back. A refused request, a busy provider or no answer proves nothing: the next check decides.
+  if (key.downSince && again.ok) await markWorking({ providerId: key.providerId, ownerId });
   return { ok: true, model, endpoint: target.target.endpoint };
 }

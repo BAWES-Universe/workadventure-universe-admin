@@ -33,6 +33,19 @@ import { cancelJob, moveJobFirst, pauseJob } from '@/lib/computer-job-controls';
 import { POST as control } from '@/app/api/bots/[id]/computer-jobs/control/route';
 import { GET as getRunnerJob, POST as runnerAction } from '@/app/api/bots/[id]/computer-jobs/[jobId]/route';
 
+/** The Home page statuses written to a pretend machine so far, oldest first (the writes run behind the call that asked, so a test waits for the one it expects). */
+const homeStatuses = (machine: { commands: { command: string }[] }): Array<{ state: string; title: string | null }> =>
+  machine.commands
+    .filter((entry) => entry.command.includes('now.js'))
+    .map((entry) => JSON.parse(/= (\{.*\});/.exec(Buffer.from(/printf %s '([^']+)'/.exec(entry.command)![1], 'base64').toString())![1]));
+const untilHomeStatus = async (machine: { commands: { command: string }[] }, wanted: (status: { state: string; title: string | null }) => boolean, from: number = 0): Promise<boolean> => {
+  for (let tries = 0; tries < 100; tries++) {
+    if (homeStatuses(machine).slice(from).some(wanted)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+};
+
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
 const tag = randomUUID().slice(0, 8);
@@ -217,6 +230,25 @@ run('notes to a running job, Activity, and Brick’s door (computers full plan, 
       expect(await renewJob(jobId, minutes(3), { epoch })).toMatchObject({ ok: true });
     });
 
+    it('an answer that ends the wait refreshes the Home page: it stops saying Waiting', async () => {
+      const { sara, jobId, epoch } = await running('n-home');
+      await requestHandoverAs(jobId, 'answer', minutes(1), null, { epoch, generation: 0 });
+      expect(await untilHomeStatus(fake, (status) => status.state === 'waiting')).toBe(true);
+      const seen = homeStatuses(fake).length;
+      expect(await addJobNote(sara.brickId, sara.id, jobId, 'Yes, the cheaper one', minutes(2))).toMatchObject({ ok: true, note: { delivery: 'answer' } });
+      expect(await untilHomeStatus(fake, (status) => status.state === 'working', seen)).toBe(true);
+    });
+
+    it('a note to a job that was not waiting writes nothing more to Home', async () => {
+      const { sara, jobId } = await running('n-home-quiet');
+      // The claim's own write lands first
+      expect(await untilHomeStatus(fake, (status) => status.state === 'working')).toBe(true);
+      const seen = homeStatuses(fake).length;
+      expect(await addJobNote(sara.brickId, sara.id, jobId, 'Use 12 March', minutes(1))).toMatchObject({ ok: true });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(homeStatuses(fake).length).toBe(seen);
+    });
+
     it('waiting for the person to step in (a sign-in), not taken over: the words reach the job at once, the wait ends (delivery now)', async () => {
       const { sara, jobId, epoch } = await running('n-signin');
       await requestHandoverAs(jobId, 'signin', minutes(1), null, { epoch, generation: 0 });
@@ -325,8 +357,11 @@ run('notes to a running job, Activity, and Brick’s door (computers full plan, 
         [3, 'Checking the form'],
       ]);
       const activity = await jobActivity(sara.brickId, sara.id, jobId);
-      expect(activity).toMatchObject({ ok: true, job: { id: jobId, title: 'Visa form', status: 'running' } });
+      expect(activity).toMatchObject({ ok: true, job: { id: jobId, title: 'Visa form', status: 'running', endedBy: null } });
       if (activity.ok) expect(activity.steps).toHaveLength(3);
+      // A job that was stopped says who or what stopped it, so the game can tell the person's own Stop from a job that did not work
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'stopped', endedBy: 'error' } });
+      expect(await jobActivity(sara.brickId, sara.id, jobId)).toMatchObject({ ok: true, job: { status: 'stopped', endedBy: 'error' } });
     });
 
     it('shows the person’s own notes and the pauses between the steps, in time order, each with a stable key; a job paused while in line shows its pause', async () => {

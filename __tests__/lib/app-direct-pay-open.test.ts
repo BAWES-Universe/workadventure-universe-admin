@@ -11,11 +11,18 @@ describe('isOpenByLink', () => {
   // The published version's row is there unless a test says it is gone
   beforeEach(() => mockVersion.mockResolvedValue({ id: 'v' }));
 
-  it('is yes for a link, published or not', async () => {
-    row({});
-    await expect(isOpenByLink('a')).resolves.toBe(true);
+  it('is yes for a link once a version is published, or for an older link whose page shows every change', async () => {
     row({ publishedVersion: 2 });
     await expect(isOpenByLink('a')).resolves.toBe(true);
+    row({ followsLatest: true });
+    await expect(isOpenByLink('a')).resolves.toBe(true);
+  });
+
+  it('is no for a link that was never published or was unpublished, so nobody pays on a page the visitor cannot see (Publish round 2)', async () => {
+    row({});
+    await expect(isOpenByLink('a')).resolves.toBe(false);
+    row({ followsLatest: false, publishedVersion: null });
+    await expect(isOpenByLink('a')).resolves.toBe(false);
   });
 
   it('is yes for Public only once a version is published, so nobody pays on a page they cannot see', async () => {
@@ -32,8 +39,8 @@ describe('isOpenByLink', () => {
     row({ openScope: 'public', publishedVersion: 2 });
     await expect(isOpenByLink('a')).resolves.toBe(false);
     expect(mockVersion).toHaveBeenLastCalledWith({ where: { artifactId_number: { artifactId: 'a', number: 2 } }, select: { id: true } });
-    // A link that was never published has no version to lose
-    row({});
+    // An older link that shows every change has no published version to lose
+    row({ followsLatest: true });
     await expect(isOpenByLink('a')).resolves.toBe(true);
   });
 

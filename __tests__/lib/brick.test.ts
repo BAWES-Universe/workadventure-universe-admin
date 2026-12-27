@@ -45,7 +45,7 @@ jest.mock('@/lib/db', () => {
     worldMember: { findFirst: noRoomReads('a world membership') },
     universeMember: { findUnique: noRoomReads('a universe membership') },
     role: { findUnique: noRoomReads('a role'), findMany: noRoomReads('roles') },
-    botAccessRule: { findMany: noRoomReads('bot rules') },
+    botAccessRule: { findMany: noRoomReads('Brick rules') },
   };
   // A Brick and its starting access are written in one transaction: here the same stand-in, handed over as a separate object like a real one
   prisma.$transaction = jest.fn(async (work: (tx: unknown) => unknown) => work({ ...prisma }));
@@ -107,8 +107,8 @@ describe('what a Brick is', () => {
   it('tells its owner and the bot server why a room part is not there, and is not there at all for anyone else', () => {
     expect(brickHasNoRoomText(BRICK, { userId: SARA.id })).toBe(BRICK_HAS_NO_ROOM);
     expect(brickHasNoRoomText(BRICK, { isAdminToken: true })).toBe(BRICK_HAS_NO_ROOM);
-    expect(brickHasNoRoomText(BRICK, { userId: OMAR.id })).toBe('Bot not found');
-    expect(brickHasNoRoomText(BRICK, { userId: null })).toBe('Bot not found');
+    expect(brickHasNoRoomText(BRICK, { userId: OMAR.id })).toBe('Brick not found');
+    expect(brickHasNoRoomText(BRICK, { userId: null })).toBe('Brick not found');
   });
 
   it('is left out of the lists that are about rooms', () => {
@@ -259,7 +259,7 @@ describe('a Brick its owner deleted, while it waits for Undo (game #1996)', () =
   });
 
   it('is not there for its owner where a room part is asked for, as for anyone else', () => {
-    expect(brickHasNoRoomText(DELETED, { userId: SARA.id })).toBe('Bot not found');
+    expect(brickHasNoRoomText(DELETED, { userId: SARA.id })).toBe('Brick not found');
   });
 
   it('is its owner’s again the moment the mark is gone', async () => {

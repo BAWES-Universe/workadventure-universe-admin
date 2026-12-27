@@ -26,17 +26,25 @@ const runsNoAction = (name: string): boolean => {
 };
 
 /**
- * The App actions a call runs: the call's own name when it is an action, or every action inside a batch, at any depth. A batch nested
- * past the bound, or one whose list cannot be read (not a list, an entry without an action's name), counts as the batch itself and is
- * judged as an action the App's list does not have: never trusted as empty.
+ * Every tool a call names: the call's own name, or every tool inside a batch, at any depth, the link's own tools included. A batch nested
+ * past the bound, or one whose list cannot be read (not a list, an entry without a tool's name), counts as the batch itself.
  */
-export function actionsOfCall(name: string, args: unknown, depth = 0): string[] {
+export function toolsOfCall(name: string, args: unknown, depth = 0): string[] {
   const tool = name.trim();
-  if (tool.toUpperCase() !== BATCH_TOOL) return runsNoAction(tool) ? [] : [tool];
+  if (tool.toUpperCase() !== BATCH_TOOL) return [tool];
   if (depth >= BATCH_DEPTH) return [tool];
   const list = isObject(args) ? args.tools : undefined;
   if (!Array.isArray(list)) return [tool];
-  return list.flatMap((entry) => (isObject(entry) && typeof entry.tool_slug === 'string' ? actionsOfCall(entry.tool_slug, entry.arguments ?? entry.parameters, depth + 1) : [tool]));
+  return list.flatMap((entry) => (isObject(entry) && typeof entry.tool_slug === 'string' ? toolsOfCall(entry.tool_slug, entry.arguments ?? entry.parameters, depth + 1) : [tool]));
+}
+
+/**
+ * The App actions a call runs: the call's own name when it is an action, or every action inside a batch, at any depth (the link's own
+ * tools, which run no App action, left out). A batch nested past the bound, or one whose list cannot be read, counts as the batch itself
+ * and is judged as an action the App's list does not have: never trusted as empty.
+ */
+export function actionsOfCall(name: string, args: unknown, depth = 0): string[] {
+  return toolsOfCall(name, args, depth).filter((tool) => !runsNoAction(tool));
 }
 
 /** The actions of a call that are Off for this Brick, each once, in the order they were asked. */

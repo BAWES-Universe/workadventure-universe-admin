@@ -2,10 +2,11 @@ import { prisma } from '@/lib/db';
 import { connectedState, confirmIfPending } from '@/lib/app-connections';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { getAdapter } from '@/lib/app-adapter';
-import { readReadyMadeApps } from '@/lib/app-adapter/settings';
+import { readyMadeToOffer } from '@/lib/provider-apps/offers';
 import { getGitHubApp } from '@/lib/github/app';
 import { GITHUB_BLURB, GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
-import { ownCopyWorks, sameApp } from '@/lib/app-same';
+import { brickOwnRowsOf, ownCopyWorks, sameApp } from '@/lib/app-same';
+import { topicKey } from '@/lib/brick-offers';
 
 /** One app on the list as the bot server needs it to tell a Brick what it may offer its owner. Never the link or the sign-in. */
 export interface OfferableApp {
@@ -36,14 +37,45 @@ const nameKey = (name: string) => name.trim().toLowerCase();
  *  - never an App the person already added themselves, by its link or with their key (lib/app-same.ts): their own copy comes first.
  * Each comes with the owner's own connection of it. Only for the owner of Brick `viaBrickId`; for anyone else, and for a room
  * bot, null, the same as for a Brick that does not exist.
+ *
+ * The ready-made Apps are the ones the owner has, plus at most 20 of the most connected in Universe, or the first 20 matches of `query`:
+ * there are about two thousand, and none of them is ever offered all at once.
  */
-export async function offerableForBrick(viaBrickId: string, userId: string): Promise<OfferableApp[] | null> {
+export async function offerableForBrick(viaBrickId: string, userId: string, query?: string): Promise<OfferableApp[] | null> {
   const ownerId = await ownerAskingThrough(viaBrickId, userId);
   if (!ownerId) return null;
+  return offersOfOwner(viaBrickId, ownerId, query);
+}
+
+/** The first chat uses the same list as offer_app. Its owner comes only from the signed-in account, never a query parameter. */
+export async function firstChatApps(viaBrickId: string, ownerId: string) {
+  const brick = await prisma.bot.findFirst({
+    where: { id: viaBrickId, ownerId, roomId: null, enabled: true, deletedAt: null },
+    select: { id: true },
+  });
+  if (!brick) return null;
+  const [all, previous] = await Promise.all([
+    offersOfOwner(viaBrickId, ownerId),
+    prisma.brickOffer.findMany({ where: { userId: ownerId }, select: { topic: true } }),
+  ]);
+  // A previous suggestion (including “Not now”) is never made again without an explicit request.
+  const seen = new Set(previous.map((row) => row.topic));
+  const apps = all.filter((app) => !app.usable && !seen.has(topicKey(`app ${app.key}`) ?? ''));
+  if (apps.length) return { apps, hasApps: true };
+  // An empty offer list can also mean the person has already connected their Apps.
+  const grants = await prisma.botMcpServer.findMany({
+    where: { botId: viaBrickId, enabled: true, connection: { ownerId }, signInLostAt: null, noAnswerAt: null },
+    select: { connection: true },
+  });
+  const hasApps = grants.some(({ connection }) => connection && connectedState(connection).connected) ||
+    (await brickOwnRowsOf(viaBrickId)).length > 0;
+  return { apps, hasApps };
+}
+
+async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string): Promise<OfferableApp[]> {
   const adapterOn = getAdapter() !== null;
-  const [entries, readyMade, githubApp, mine] = await Promise.all([
+  const [entries, githubApp, mine] = await Promise.all([
     prisma.appCatalogEntry.findMany({ where: { enabled: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
-    adapterOn ? readReadyMadeApps() : Promise.resolve([]),
     getGitHubApp(),
     prisma.appConnection.findMany({
       where: { ownerId, OR: [{ catalogKey: { not: null } }, { providerToolkit: { not: null } }] },
@@ -51,6 +83,9 @@ export async function offerableForBrick(viaBrickId: string, userId: string): Pro
       orderBy: { createdAt: 'asc' },
     }),
   ]);
+  // The ready-made Apps to offer: the ones the person has, and the most connected in Universe (or the first matches of what they look for), at
+  // most a short list, never the two thousand there are. Read by key from the cached list. None while the adapter is off.
+  const readyMade = adapterOn ? await readyMadeToOffer(mine.flatMap((row) => (row.providerToolkit ? [row.providerToolkit] : [])), query) : [];
   // The Apps the person added themselves, by their link or with their key, that work: a listed or ready-made App that is the same App (lib/app-same.ts) is
   // never suggested, so the Brick never pushes another copy (one Universe may pay for) of an App the person already has
   // Only one that works counts (ownCopyWorks): a signed-out link, a key the service stopped taking or a server that stopped answering

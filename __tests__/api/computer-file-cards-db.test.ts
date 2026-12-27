@@ -31,6 +31,7 @@ import { setOutputStoreForTests, type OutputStore } from '@/lib/workbench/store'
 import { saveCodeJobLimits } from '@/lib/workbench/state';
 import { resultsOfSource } from '@/lib/owned-results';
 import { listBrickFiles } from '@/lib/brick-files';
+import { FILES_LIST_COMMAND } from '@/lib/computer-files';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -75,7 +76,7 @@ function machine(command: string) {
       .map(([path, file]) => `${file.data.length}\t${file.at}\t${path}`);
     return { stdout: lines.length > 0 ? `${lines.join('\n')}\n` : '' };
   }
-  if (command === 'universe-files') {
+  if (command === FILES_LIST_COMMAND) {
     const lines = [...machineFiles].sort((a, b) => b[1].at - a[1].at).map(([path, file]) => `${file.data.length}\t${file.at}\t${path}`);
     return { stdout: `${lines.join('\n')}\n` };
   }
@@ -518,7 +519,7 @@ run('The files a finished computer job made reach the chat as cards, in a real d
     const sara = await person('sara');
     const id = await started(sara);
     out(id, 'a.pdf', 'a', 5);
-    provider.execAnswer = (command) => (command === 'universe-files' || command.includes('find "$d"') || command.includes('stat -L -c %s') ? { exitCode: 1 } : machine(command));
+    provider.execAnswer = (command) => (command === FILES_LIST_COMMAND || command.includes('find "$d"') || command.includes('stat -L -c %s') ? { exitCode: 1 } : machine(command));
     await finishJob(id, 'done', minutes(9));
     const [done] = await mine([id]);
     expect(done.handed).toEqual([]);

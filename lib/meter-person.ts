@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra } from '@/lib/meter-grants';
-import { openRequestFor } from '@/lib/meter-requests';
+import { askingBricks, openRequestFor } from '@/lib/meter-requests';
 import { monthOf } from '@/lib/meter-values';
 
 /**
@@ -39,7 +39,8 @@ export interface PersonUsage {
   /** The usual allowance is not set yet, so there is nothing to count against. */
   allowanceSet: boolean;
   keptBytes: number;
-  asked: { at: string } | null;
+  asked: { at: string; askedByBrick?: string } | null;
+  appsAsked?: { at: string; askedByBrick?: string };
   extra: PersonGrant | null;
 }
 
@@ -54,7 +55,7 @@ export async function personUsage(personId: string, now: Date = new Date(), view
   // by an admin in between can never give a card from one grant and a figure from another
   const snapshot = await prisma.$transaction(
     async (tx) => {
-      const [chat, computer, bricks, kept, open, extra, allowance] = await Promise.all([
+      const [chat, computer, bricks, kept, open, apps, extra, allowance] = await Promise.all([
         tx.meterEvent.aggregate({ where: { personKey, pool: 'chat', payerKind: 'universe', occurredAt: { gte: new Date(now.getTime() - WEEK), lte: now } }, _sum: { costMicros: true } }),
         tx.meterEvent.aggregate({ where: { personKey, pool: 'computer', payerKind: 'universe', occurredAt: { gte: month.start, lt: month.end } }, _sum: { costMicros: true } }),
         tx.bot.count({ where: { ownerId: personId, deletedAt: null } }),
@@ -66,16 +67,18 @@ export async function personUsage(personId: string, now: Date = new Date(), view
           ) latest`),
         // Read inside the snapshot too: asked through the pool while this transaction holds its connection, it would wait on a connection that is not free
         openRequestFor(personId, 'computer', tx),
+        openRequestFor(personId, 'apps', tx),
         runningExtra(personId, now, tx),
         memberAllowance(personId, now, settings, tx),
       ]);
       const row = extra ? await tx.meterGrant.findUnique({ where: { grantKey: extra.grantKey } }) : null;
       const held = !allowance || allowance.unlimited ? 0 : await heldRoom(personId, now, tx);
-      return { chat, computer, bricks, kept, open, extra, allowance, row, held };
+      const attribution = await askingBricks([...(open ? [open] : []), ...(apps ? [apps] : [])], tx);
+      return { chat, computer, bricks, kept, open, apps, attribution, extra, allowance, row, held };
     },
     { isolationLevel: 'RepeatableRead' },
   );
-  const { chat, computer, bricks, kept, open, extra, allowance, row, held } = snapshot;
+  const { chat, computer, bricks, kept, open, apps, attribution, extra, allowance, row, held } = snapshot;
   let grant: PersonGrant | null = null;
   if (extra && row) {
     const giver = await prisma.user.findUnique({ where: { id: row.givenById }, select: { name: true, email: true } });
@@ -105,7 +108,8 @@ export async function personUsage(personId: string, now: Date = new Date(), view
     noLimit,
     allowanceSet: base !== null,
     keptBytes: Number(kept[0]?.bytes ?? 0),
-    asked: open ? { at: open.createdAt.toISOString() } : null,
+    asked: open ? { at: open.createdAt.toISOString(), ...attribution(open) } : null,
+    ...(apps ? { appsAsked: { at: apps.createdAt.toISOString(), ...attribution(apps) } } : {}),
     extra: grant,
   };
 }

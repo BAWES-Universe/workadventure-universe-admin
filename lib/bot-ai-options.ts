@@ -1,9 +1,9 @@
 import { prisma } from '@/lib/db';
 import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
-import { kindInfo } from '@/lib/ai-key-kinds';
-import { isIfDown } from '@/lib/ai-key-health';
+import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
+import { isIfDown, readRefusedBricks } from '@/lib/ai-key-health';
 import { resolveUniverseAiProvider, UNIVERSE_AI_REF } from '@/lib/universe-ai';
-import { allowedModels, canCallTools, keyModels, lendModels, modelFactsOf, modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
+import { allowedModels, canCallTools, isRefusedModel, keyModels, lendModels, modelFactsOf, modelSupportsVision, servedModel, noModelWorks } from '@/lib/ai-key-model-list';
 import { getServerLimits, keyReplyLimits } from '@/lib/bot-limits';
 import { brickHasNoRoomText, isBrick, ownsBrick } from '@/lib/brick';
 import type { ReplyLimits } from '@/lib/bot-limit-values';
@@ -39,6 +39,8 @@ export interface KeyModelOption {
   context?: number;
   /** The longest reply it can write, in tokens (#673). */
   output?: number;
+  /** Its provider refused it: listed only when it is the Brick's own pick, and served as another until it answers. */
+  notWorking?: boolean;
 }
 
 export interface BotAiOptions {
@@ -51,9 +53,9 @@ export interface BotAiOptions {
   maker: { id: string; name: string | null } | null;
   viewerIsMaker: boolean;
   /** The viewer's own keys lent to this bot's universe. */
-  keys: { id: string; name: string; kind: string | null; kindLabel: string; /** The provider's logo file in `public/ai-providers/` (without `.svg`), or what is drawn instead. */ logo: string | null; plainIcon: 'plug' | 'chip' | null; group: 'own-computer' | 'hosted' | null; universeName: string; status: 'working' | 'down'; ifDown: 'universe-ai' | 'stop'; model: string | null; /** The longest reply its check model can write, when known (#673). */ output: number | null; supportsVision: boolean | null; visionModels: string[]; /** The models the lend here allows (null when the provider's list could not be loaded, with why). */ models: KeyModelOption[] | null; modelsProblem: string | null; /** The lend here allows only some models. */ limited: boolean; limits: BotLimitCeiling }[];
+  keys: { id: string; name: string; kind: string | null; kindLabel: string; /** The provider's logo file in `public/ai-providers/` (without `.svg`), or what is drawn instead. */ logo: string | null; plainIcon: 'plug' | 'chip' | null; group: 'own-computer' | 'hosted' | null; /** The person typed the key's address (their own computer, or their own server for a hosted kind): images never leave it unless they pick it (the Vision default). */ addressTyped: boolean; universeName: string; status: 'working' | 'down'; /** Replies in a row its provider turned down as a request it will not take; 3 or more is "refusing" (still Working, nothing moves). */ refusedReplies: number; ifDown: 'universe-ai' | 'stop'; model: string | null; /** The longest reply its check model can write, when known (#673). */ output: number | null; supportsVision: boolean | null; visionModels: string[]; /** The models the lend here allows (null when the provider's list could not be loaded, with why). */ models: KeyModelOption[] | null; modelsProblem: string | null; /** The lend here allows only some models. */ limited: boolean; limits: BotLimitCeiling }[];
   /** The key the bot is on now, when it is a personal key: whose it is and what it is called (its own name for the viewer's own key, "Sara’s DeepSeek" for anyone else's). */
-  currentKey: { id: string; name: string; ownerName: string | null; mine: boolean; status: 'working' | 'down'; ifDown: 'universe-ai' | 'stop'; logo: string | null; plainIcon: 'plug' | 'chip' | null; group: 'own-computer' | 'hosted' | null; model: string | null; /** The longest reply the bot's model can write, when known (#673). */ output: number | null; supportsVision: boolean | null; visionModels: string[]; limits: BotLimitCeiling } | null;
+  currentKey: { id: string; name: string; ownerName: string | null; mine: boolean; status: 'working' | 'down'; /** Replies in a row its provider turned down as a request it will not take; 3 or more is "refusing" (still Working, nothing moves). */ refusedReplies: number; ifDown: 'universe-ai' | 'stop'; logo: string | null; plainIcon: 'plug' | 'chip' | null; group: 'own-computer' | 'hosted' | null; addressTyped: boolean; model: string | null; /** The longest reply the bot's model can write, when known (#673). */ output: number | null; supportsVision: boolean | null; visionModels: string[]; limits: BotLimitCeiling } | null;
   /** What the owner picked for the bot's images (null = nothing picked), and, for "Another model", the key picked and whether it can be used now. */
   vision: { saved: VisionPick | null; savedKey: { name: string; problem: AnotherProblem | null } | null };
   /** Always null now. The field stays so a game build that still reads it shows no pin choice. */
@@ -61,6 +63,18 @@ export interface BotAiOptions {
 }
 
 export type BotAiOptionsResult = { ok: true; options: BotAiOptions } | { ok: false; status: 403 | 404; error: string };
+
+/**
+ * The replies in a row a key's model refused for THIS bot (3 or more is "refusing"): its own run, not the key's. A Brick whose own
+ * replies work is never told its key is refusing, and a Brick refused once is not shown another's run. Nothing for a Down key, which
+ * says Down, or for a Brick served another model because its own is marked Not working.
+ */
+function refusedFor(key: { providerId: string; downSince: Date | null; refusedBricks?: unknown; settings?: unknown; model: string | null }, bot: { id: string; aiProviderRef: string | null; aiModel: string | null } | null): number {
+  if (key.downSince || !bot) return 0;
+  // A Brick whose own model is marked Not working is served another meanwhile: it is not told that nothing moves
+  const chosen = (bot.aiProviderRef === key.providerId ? bot.aiModel : null) ?? key.model;
+  return chosen && isRefusedModel(key.settings, chosen) ? 0 : readRefusedBricks(key.refusedBricks)[bot.id] ?? 0;
+}
 
 export async function botAiOptions(input: {
   viewer: { id: string; isSuperAdmin: boolean };
@@ -73,7 +87,7 @@ export async function botAiOptions(input: {
         select: { id: true, roomId: true, ownerId: true, deletedAt: true, aiProviderRef: true, aiModel: true, behaviorConfig: true, createdById: true, createdBy: { select: { id: true, name: true } } },
       })
     : null;
-  if (input.botId && !bot) return { ok: false, status: 404, error: 'Bot not found' };
+  if (input.botId && !bot) return { ok: false, status: 404, error: 'Brick not found' };
   // A Brick (game #1992) has no room, so no universe lends it keys and no room's rules say who may choose. Only its owner
   // chooses, and only from their own keys, all of them, with all of each key's models. To anyone else, a super admin
   // included, it is a bot that does not exist.
@@ -97,7 +111,7 @@ export async function botAiOptions(input: {
       ? await canManageThisBot(input.viewer.id, null, { id: bot.id, createdById: bot.createdById, roomId: roomId ?? null, ownerId: null, deletedAt: null }, { creatorPasses: false })
       : await canManageBots(input.viewer.id, roomId as string));
   if (!allowed) {
-    return { ok: false, status: 403, error: 'You do not have permission to manage bots in this room' };
+    return { ok: false, status: 403, error: 'You do not have permission to manage Bricks in this room' };
   }
   // A Brick stands in no universe: its keys are not lent anywhere, and nothing is limited by a lend
   const universe = room ? room.world.universe : null;
@@ -111,10 +125,10 @@ export async function botAiOptions(input: {
     prisma.botsAiProvider.findMany({
       where: { ownerId: input.viewer.id, ...(universe ? { lends: { some: { universeId: universe.id } } } : {}) },
       orderBy: { createdAt: 'asc' },
-      select: { providerId: true, name: true, endpoint: true, apiKeyEncrypted: true, settings: true, model: true, supportsVision: true, downSince: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } },
+      select: { providerId: true, name: true, endpoint: true, apiKeyEncrypted: true, settings: true, model: true, supportsVision: true, downSince: true, refusedBricks: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } },
     }),
     bot?.aiProviderRef && bot.aiProviderRef !== UNIVERSE_AI_REF
-      ? prisma.botsAiProvider.findUnique({ where: { providerId: bot.aiProviderRef }, select: { providerId: true, name: true, ownerId: true, owner: { select: { name: true } }, settings: true, model: true, supportsVision: true, downSince: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } } })
+      ? prisma.botsAiProvider.findUnique({ where: { providerId: bot.aiProviderRef }, select: { providerId: true, name: true, ownerId: true, owner: { select: { name: true } }, endpoint: true, settings: true, model: true, supportsVision: true, downSince: true, refusedBricks: true, ifDown: true, replyLimits: true, lends: { where: { universeId: universe?.id ?? '' }, select: { models: true } } } })
       : Promise.resolve(null),
     getServerLimits(),
   ]);
@@ -126,11 +140,14 @@ export async function botAiOptions(input: {
       const lend = lendModels(key.lends[0]?.models);
       const list = await keyModels(key).catch(() => ({ ok: false as const, message: 'Its models could not be loaded. Try again.' }));
       if (!list.ok) return { lend, models: null, problem: list.message };
-      return { lend, models: allowedModels(list.models, lend).map((id) => ({ id, ...modelFactsOf(key, id) })).filter(canCallTools), problem: null };
+      // A model its provider refused is not offered: only the Brick's own pick stays in the list, so it can be seen and changed
+      return { lend, models: allowedModels(list.models, lend).filter((id) => !isRefusedModel(key.settings, id) || (key.providerId === bot?.aiProviderRef && id === bot?.aiModel)).map((id) => ({ id, ...modelFactsOf(key, id), ...(isRefusedModel(key.settings, id) ? { notWorking: true } : {}) })).filter(canCallTools), problem: null };
     }),
   );
   const currentLend = current ? lendModels(current.lends[0]?.models) : null;
-  const currentModel = current && bot ? servedModel(bot, current, currentLend) : null;
+  // With every model the Brick may use refused it replies on none of this key's, so none is named
+  const noneWorks = !!current && !!bot && noModelWorks(bot, current, currentLend);
+  const currentModel = current && bot && !noneWorks ? servedModel(bot, current, currentLend) : null;
 
   const saved = readVisionPick(bot?.behaviorConfig);
   const savedKey = saved?.choice === 'another' && bot ? await savedVisionKey(saved, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, current?.ownerId ?? null, input.viewer.id) : null;
@@ -146,12 +163,12 @@ export async function botAiOptions(input: {
       keys: ownKeys.map((key, index) => {
         const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
         const { lend, models, problem } = keyLists[index];
-        return { id: key.providerId, name: key.name, kind: info?.kind ?? null, kindLabel: info?.label ?? 'AI', logo: info?.logo ?? null, plainIcon: info?.logo ? null : info?.plainIcon ?? 'chip', group: info?.group ?? null, universeName: universe?.name ?? '', status: key.downSince ? 'down' : 'working', ifDown: isIfDown(key.ifDown) ? key.ifDown : 'universe-ai', model: key.model, output: key.model ? modelFactsOf(key, key.model).output ?? null : null, supportsVision: key.supportsVision, visionModels: keyVisionModels(key).filter((model) => !lend || lend.includes(model)), models, modelsProblem: problem, limited: !!lend, limits: ceilingOf(keyReplyLimits(key)) };
+        return { id: key.providerId, name: key.name, kind: info?.kind ?? null, kindLabel: info?.label ?? 'AI', logo: info?.logo ?? null, plainIcon: info?.logo ? null : info?.plainIcon ?? 'chip', group: info?.group ?? null, addressTyped: isTypedEndpoint(info, key.endpoint), universeName: universe?.name ?? '', status: key.downSince ? 'down' : 'working', refusedReplies: refusedFor(key, bot), ifDown: isIfDown(key.ifDown) ? key.ifDown : 'universe-ai', model: key.model, output: key.model ? modelFactsOf(key, key.model).output ?? null : null, supportsVision: key.supportsVision, visionModels: keyVisionModels(key).filter((model) => !lend || lend.includes(model)), models, modelsProblem: problem, limited: !!lend, limits: ceilingOf(keyReplyLimits(key)) };
       }),
       // The model the bot is served, and the key's own Vision models, as the server reads them when it picks one for images
       currentKey:
         current && current.ownerId
-          ? { id: current.providerId, name: keyNameFor(current, input.viewer.id), ownerName: current.owner?.name ?? null, mine: current.ownerId === input.viewer.id, status: current.downSince ? 'down' : 'working', ifDown: isIfDown(current.ifDown) ? current.ifDown : 'universe-ai', ...currentIcon(current.settings), group: kindInfo((current.settings as { kind?: unknown } | null)?.kind)?.group ?? null, model: currentModel ?? current.model, output: (currentModel ?? current.model) ? modelFactsOf(current, (currentModel ?? current.model) as string).output ?? null : null, supportsVision: currentModel ? modelSupportsVision(current, currentModel) : current.supportsVision, visionModels: keyVisionModels(current).filter((model) => !currentLend || currentLend.includes(model)), limits: ceilingOf(keyReplyLimits(current)) }
+          ? { id: current.providerId, name: keyNameFor(current, input.viewer.id), ownerName: current.owner?.name ?? null, mine: current.ownerId === input.viewer.id, status: current.downSince ? 'down' : 'working', refusedReplies: refusedFor(current, bot), ifDown: isIfDown(current.ifDown) ? current.ifDown : 'universe-ai', ...currentIcon(current.settings), group: kindInfo((current.settings as { kind?: unknown } | null)?.kind)?.group ?? null, addressTyped: isTypedEndpoint(kindInfo((current.settings as { kind?: unknown } | null)?.kind), current.endpoint), model: noneWorks ? null : currentModel ?? current.model, output: !noneWorks && (currentModel ?? current.model) ? modelFactsOf(current, (currentModel ?? current.model) as string).output ?? null : null, supportsVision: noneWorks ? null : currentModel ? modelSupportsVision(current, currentModel) : current.supportsVision, visionModels: keyVisionModels(current).filter((model) => !currentLend || currentLend.includes(model)), limits: ceilingOf(keyReplyLimits(current)) }
           : null,
       vision: { saved, savedKey },
       providers: null,

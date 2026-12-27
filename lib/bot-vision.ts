@@ -2,7 +2,9 @@ import type { BotsAiProvider, Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { checkKeyForBot, KEY_FOR_BOT_TEXT, type BotForKey } from '@/lib/ai-key-pay';
-import { recheckIfDue } from '@/lib/ai-key-health';
+import { isRefusedModel } from '@/lib/ai-key-model-list';
+import { checkAndRecord, recheckIfDue } from '@/lib/ai-key-health';
+import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
 import { resolveVisionSupport } from '@/lib/vision-models';
 import { UNIVERSE_AI_MISSING, resolveUniverseAiProvider } from '@/lib/universe-ai';
 
@@ -45,23 +47,27 @@ export function keyVisionModels(key: { model: string | null; supportsVision: boo
   if (key.model && resolveVisionSupport(key.model, key.supportsVision)) models.push(key.model);
   const facts = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.knownFacts ?? {};
   for (const [model, fact] of Object.entries(facts)) if (fact.vision === true && !models.includes(model)) models.push(model);
-  return models;
+  // One its provider refused is not offered until it answers
+  return models.filter((model) => !isRefusedModel(key.settings, model));
 }
 
 /**
  * Where images go when the owner picked nothing. A model that sees looks at them itself. One that can't, on a person's own
  * key, uses a Vision model on that same key when the provider has one, so the images stay on the key; otherwise Universe AI
- * looks at them. The page shows this as the picked choice and the owner can change it. Only a person's own key is ever
- * given a different default: Universe AI and server providers keep behaving exactly as they did.
+ * looks at them, except for a key on the person's own computer or at an address they typed (self-hosted, or their own server
+ * for a hosted kind such as their own NIM): its images never leave that computer
+ * unless they pick Universe AI, so the default there is "This model". The page shows this as the picked choice and the owner can
+ * change it. Only a person's own key is ever given a different default: Universe AI and server providers keep behaving exactly as they did.
  */
 export type AutoVision =
   | { choice: 'this' }
   | { choice: 'universe-ai' }
   | { choice: 'another'; keyId: string; model: string };
 
-export function autoVision(main: { ownKeyId: string | null; sees: boolean; sameKeyModel: string | null }): AutoVision {
+export function autoVision(main: { ownKeyId: string | null; sees: boolean; sameKeyModel: string | null; ownComputer?: boolean }): AutoVision {
   if (main.sees) return { choice: 'this' };
   if (main.ownKeyId && main.sameKeyModel) return { choice: 'another', keyId: main.ownKeyId, model: main.sameKeyModel };
+  if (main.ownKeyId && main.ownComputer) return { choice: 'this' };
   return { choice: 'universe-ai' };
 }
 
@@ -84,6 +90,8 @@ export async function usableVisionKey(
   if (options.mainKeyOwnerId && options.mainKeyOwnerId !== key.ownerId) return { ok: false, problem: 'other-owner', key };
   const verdict = await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot });
   if (!verdict.ok) return { ok: false, problem: verdict.reason, key };
+  // A key used only for images may be asked for by nothing else: a refused picture model is asked again from here
+  if (options.recheck && isRefusedModel(key.settings, pick.model)) void askRefusedModelsIfDue(key, new Date(), () => checkAndRecord(key, { replaceOnly: true }));
   // A model the lend there leaves out (#575) is not one this bot may use, for images either
   if (!keyVisionModels(key).includes(pick.model) || (verdict.lendModels && !verdict.lendModels.includes(pick.model))) return { ok: false, problem: 'no-model', key };
   if (key.downSince) {
@@ -138,7 +146,7 @@ export async function checkVisionPick(
   }
 }
 
-const OTHER_OWNER_TEXT = 'This bot runs on someone else’s key, so its images can’t go to your key. Move it to your key first.';
+const OTHER_OWNER_TEXT = 'This Brick runs on someone else’s key, so its images can’t go to your key. Move it to your key first.';
 
 /** The same check for a bot's whole behavior config as it arrives on a save: only a `vision` key in it is judged here. */
 export async function checkConfigVision(

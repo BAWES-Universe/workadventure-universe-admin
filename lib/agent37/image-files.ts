@@ -15,14 +15,19 @@
  *   universe-clean    clears the browser's sign-in state between jobs.
  *   universe-mark     run by Orbit as root once a computer is ready: records the moment from which everything that runs is the agent's (see the fence).
  *
+ * and two plain data files: the Home page the browser opens on (universe-home.html, at /usr/local/share/universe/home/index.html, see lib/agent37/home-page.ts)
+ * and the browser policy that makes the start page, the Home button and new tabs open it (universe-policy.json, in /etc/chromium/policies/managed).
+ *
  * Nothing here is written under /home/node at build time (it is masked at runtime): the scripts run from /usr/local/bin and write
  * their state under the home folder when they run.
  *
  * The scripts avoid backticks and dollar-braces on purpose, so they sit in plain template strings without escaping.
  */
 
+import { HOME_FALLBACK_URL, HOME_PAGE, HOME_PAGE_PATH, HOME_POLICY } from '@/lib/agent37/home-page';
+
 /** Goes up when anything in the image changes; the machine's own set-up (`universe-up`) is redone when it differs from the one it saw. */
-export const IMAGE_SETUP_VERSION = '4';
+export const IMAGE_SETUP_VERSION = '6';
 
 /** The base image. A dated tag is better for reproducible builds; the registered image is pinned by digest at build anyway. */
 export const BASE_IMAGE = 'ghcr.io/agent37-platform/hermes-base';
@@ -35,11 +40,16 @@ export const RELAY_FILE = '.universe/relay.json';
 export const DOCKERFILE = String.raw`FROM ${BASE_IMAGE}:${BASE_TAG}
 
 USER root
+# fonts-noto-core carries Noto Sans Arabic (and the other scripts a website may be in): without it the Home page in Arabic has no font of its own
 RUN apt-get update \
- && apt-get install -y --no-install-recommends xvfb x11vnc novnc websockify chromium x11-utils procps python3 fonts-liberation fonts-noto-color-emoji ca-certificates \
+ && apt-get install -y --no-install-recommends xvfb x11vnc novnc websockify chromium x11-utils procps python3 fonts-liberation fonts-noto-core fonts-noto-color-emoji ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY universe-up universe-supervise universe-proxy universe-fence universe-clean universe-files universe-mark universe-visits universe-cold /usr/local/bin/
 RUN chmod 0755 /usr/local/bin/universe-up /usr/local/bin/universe-supervise /usr/local/bin/universe-proxy /usr/local/bin/universe-fence /usr/local/bin/universe-clean /usr/local/bin/universe-files /usr/local/bin/universe-mark /usr/local/bin/universe-visits /usr/local/bin/universe-cold
+# The Home page the browser opens on (never a blank tab) and the policy that makes the start page, the Home button and new tabs open it. Both are the image's own: read-only for the agent.
+COPY universe-home.html ${HOME_PAGE_PATH}
+COPY universe-policy.json /etc/chromium/policies/managed/universe.json
+RUN chmod 0644 ${HOME_PAGE_PATH} /etc/chromium/policies/managed/universe.json
 # What the image holds at the moment it is built: the software it was made with, and when. Cold storage compares a computer with these to know what the
 # agent added (universe-cold).
 RUN mkdir -p /usr/local/share/universe \
@@ -68,6 +78,8 @@ CHILD=0
 [ "$1" = "--child" ] && CHILD=1
 
 mkdir -p "$STATE" "$HOME_DIR/.hermes" "$HOME_DIR/.config" 2>/dev/null || { echo "ready=0 reason=state_folder"; exit 1; }
+# Where files the agent makes are kept for the person (the Home page's "Files it made" opens it): there from the first start, so the link never meets a missing folder
+mkdir -p "$HOME_DIR/Outputs" 2>/dev/null
 LOGS="$STATE/logs"
 mkdir -p "$LOGS" 2>/dev/null
 
@@ -155,12 +167,18 @@ if [ ! -S /tmp/.X11-unix/X99 ]; then
   i=0
   while [ ! -S /tmp/.X11-unix/X99 ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
 fi
-run x11vnc x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -nopw -quiet
+# -threads: without it x11vnc waits about 2.3 seconds before it answers each NEW viewer (timed 6 Dec on a real computer: 2.3 s, and 0.1 s with it), and every
+# screen that opens pays that wait
+run x11vnc x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -nopw -quiet -threads
 run websockify websockify --web /usr/share/novnc 6901 127.0.0.1:5900
+# The browser always starts on Home: this runs again after every clean-up and every restart of the browser, so every job starts on it. A machine whose Home file is
+# missing still opens on a small page of ours (never a blank tab)
+HOME_URL="file://__HOME_PAGE_PATH__"
+[ -f "__HOME_PAGE_PATH__" ] || HOME_URL="__HOME_FALLBACK_URL__"
 if ! pgrep -x chromium >/dev/null 2>&1; then
   nohup setsid chromium --user-data-dir="$HOME_DIR/.config/universe-chromium" --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
     --no-sandbox --test-type --disable-dev-shm-usage --no-first-run --no-default-browser-check --hide-crash-restore-bubble --start-maximized \
-    about:blank >>"$LOGS/chromium.log" 2>&1 </dev/null &
+    --window-position=0,0 --window-size="$WIDTH,$HEIGHT" "$HOME_URL" >>"$LOGS/chromium.log" 2>&1 </dev/null &
 fi
 if ! pgrep -f universe-proxy >/dev/null 2>&1; then
   nohup setsid python3 /usr/local/bin/universe-proxy >>"$LOGS/proxy.log" 2>&1 </dev/null &
@@ -201,7 +219,9 @@ echo "ready=1 restart=$restart"
 exit 0
 `
   .replace(/__VERSION__/g, IMAGE_SETUP_VERSION)
-  .replace(/__PORT__/g, String(LOCAL_MODEL_PORT));
+  .replace(/__PORT__/g, String(LOCAL_MODEL_PORT))
+  .replace(/__HOME_PAGE_PATH__/g, HOME_PAGE_PATH)
+  .replace(/__HOME_FALLBACK_URL__/g, () => HOME_FALLBACK_URL);
 
 export const UNIVERSE_PROXY = String.raw`#!/usr/bin/env python3
 # The model address on this computer: 127.0.0.1:__PORT__. Hermes talks to it as if it were any OpenAI-format server and holds no real key.
@@ -845,6 +865,8 @@ OPENBOX_RUNS = ("--startup", "--config-file", "--exec")
 INTERPRETERS = re.compile(r"^(python3(\.\d+)?|sh|dash|bash)$")
 OWN_SCRIPTS = {os.path.join(SCRIPTS_DIR, name) for name in ("universe-proxy", "universe-supervise", "universe-up", "universe-fence", "universe-visits")}
 X11VNC_ARGS = ["-display", ":99", "-rfbport", "5900", "-localhost", "-forever", "-shared", "-nopw", "-quiet"]
+# The same with -threads (how universe-up starts it now, so a new viewer is answered at once). A screen program started before that, without it, is still ours
+X11VNC_ARGS_THREADS = X11VNC_ARGS + ["-threads"]
 WEBSOCKIFY_ARGS = ["--web", "/usr/share/novnc", "6901", "127.0.0.1:5900"]
 CHROMIUM_FLAGS = ["--user-data-dir=" + PROFILE, "--remote-debugging-port=9222", "--remote-debugging-address=127.0.0.1"]
 # The agent's gateway answers on these ports; whoever listens there stays, and so does everything above it
@@ -918,7 +940,7 @@ def desktop_part(pid):
     if name == "openbox":
         return not any(part.split("=")[0] in OPENBOX_RUNS for part in args[1:])
     if name == "x11vnc":
-        return args[1:] == X11VNC_ARGS
+        return args[1:] in (X11VNC_ARGS, X11VNC_ARGS_THREADS)
     if name in ("chromium", "chrome"):
         # The browser the supervisor starts: on its own profile and its own debugging address. Its helper processes are kept as its children.
         return all(flag in args for flag in CHROMIUM_FLAGS)
@@ -1220,7 +1242,7 @@ find . -maxdepth 5 \( -path './.*' -o -name node_modules -o -name __pycache__ \)
 export const COLD_CTIME_MARGIN_S = 120;
 
 export const UNIVERSE_COLD = String.raw`#!/usr/bin/env python3
-import errno, fcntl, hashlib, json, os, pwd, re, shutil, stat as statmod, subprocess, sys, tarfile, threading, time, urllib.request
+import errno, fcntl, hashlib, json, os, pwd, re, shutil, socket, stat as statmod, subprocess, sys, tarfile, threading, time, urllib.error, urllib.request
 
 try:
     NODE = pwd.getpwnam("node")
@@ -1765,17 +1787,87 @@ def prefix_for(names):
 
 def restore():
     cfg = json.load(sys.stdin)
+    # How long a request or a read may wait for the other side: five minutes (the tests that run it in a folder of their own shorten it)
+    WAIT = 300.0
+    if os.environ.get("UNIVERSE_COLD_HOME"):
+        try:
+            WAIT = min(300.0, max(0.5, float(os.environ.get("UNIVERSE_COLD_WAIT", "300"))))
+        except ValueError:
+            WAIT = 300.0
     # Straight to Orbit: the computer has the open internet and no proxy, so whatever proxy settings the environment carries are not used
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # Its own name on all three downloads: the stock Python client name (Python-urllib) is refused at Cloudflare's edge in front of Orbit (error 1010) before Orbit sees the request
     def fetch():
-        return opener.open(urllib.request.Request(cfg["url"], headers={"Authorization": "Bearer " + cfg["token"]}), timeout=300)
-    def fail(reason):
-        print("restored=0 reason=" + reason)
+        return opener.open(urllib.request.Request(cfg["url"], headers={"Authorization": "Bearer " + cfg["token"], "User-Agent": "UniverseCold/1"}), timeout=WAIT)
+    # Which download was being asked for when it failed, so a refusal says where it happened (peek, unpack, compare)
+    state = {"phase": "peek"}
+    def edge_code(error):
+        # Only Cloudflare's own four-digit code from a short, COMPLETE answer that says nothing else ("error code: 1010"): never any other text of an answer, and never from one that stalls or breaks off
+        try:
+            if not isinstance(error, urllib.error.HTTPError):
+                return ""
+            if "cloudflare" not in str(error.headers.get("Server", "")).lower():
+                return ""
+            # The note is optional: it gets a short wait of its own, not the five minutes a copy gets, and the status is reported without it when the answer does not come
+            box = {}
+            def grab():
+                try:
+                    # One byte more than the longest answer that counts, so an answer with more after it is seen as longer
+                    box["body"] = error.read(65)
+                except Exception:
+                    pass
+            reader = threading.Thread(target=grab, daemon=True)
+            reader.start()
+            reader.join(min(2.0, WAIT))
+            if reader.is_alive() or "body" not in box:
+                # Not closed here: closing waits for the reader that holds the socket, which is the five minutes this wait is meant to skip. The process ends right after the report
+                return ""
+            body = box["body"]
+            if len(body) > 64:
+                return ""
+            # An answer that declares more than it sent was cut off: it counts for nothing
+            declared = error.headers.get("Content-Length")
+            if declared is not None and int(declared) != len(body):
+                return ""
+            found = re.fullmatch(r"error code: (\d{4})\s*", body.decode("ascii"))
+            return " note=cf_" + found.group(1) if found else ""
+        except Exception:
+            return ""
+    def reached(error):
+        # What a request that got no good answer says about the way to Orbit: the status it was refused with, or the kind of network failure. Only a request that failed
+        # when it was made counts (an answer that broke off half way is ambiguous: a copy that does not check out ends its answer that way too), so None for anything else
+        if isinstance(error, urllib.error.HTTPError):
+            return "http_%d" % error.code
+        if isinstance(error, urllib.error.URLError):
+            inner = error.reason
+            if isinstance(inner, socket.gaierror):
+                return "dns"
+            if isinstance(inner, (socket.timeout, TimeoutError)):
+                return "timeout"
+            return "unreachable"
+        return None
+    def fail(reason, error=None):
+        way = reached(error) if error is not None else None
+        if way is not None:
+            print("restored=0 reason=" + way + " phase=" + state["phase"] + edge_code(error))
+        else:
+            print("restored=0 reason=" + reason + " phase=" + state["phase"])
         return 1
+    def request():
+        # Asking for the copy is the way to it: a request that fails (refused, no route, no answer within the time, a broken answer line) says so as a way failure, whichever download it is.
+        # Only the reading of the answer after it started (below) is about the copy
+        try:
+            return fetch(), 0
+        except (socket.timeout, TimeoutError) as error:
+            return None, fail("timeout", error)
+        except Exception as error:
+            return None, fail("unreachable", error)
     # Where the copy's names start (the home folder itself, or inside it): read from its first entries
     base = HOME
+    resp, bad = request()
+    if bad:
+        return bad
     try:
-        resp = fetch()
         names = []
         with tarfile.open(fileobj=resp, mode="r|gz") as archive:
             for member in archive:
@@ -1785,13 +1877,15 @@ def restore():
         resp.close()
         if names:
             base = prefix_for(names)
-    except OSError:
-        return fail("unreachable")
     except Exception:
+        # An answer that began and then broke off or does not read as a copy: about the copy, not the way to it
         return fail("unreadable")
     # 1. Unpack while hashing: the bytes must be the ones that were stored
+    state["phase"] = "unpack"
+    resp, bad = request()
+    if bad:
+        return bad
     try:
-        resp = fetch()
         length = resp.headers.get("Content-Length")
         digest = hashlib.sha256()
         total = 0
@@ -1816,8 +1910,11 @@ def restore():
     if code != 0:
         return fail("unpack")
     # 2. Compare every file on this computer with the copy (the copy is read again, so nothing is trusted from the first pass)
+    state["phase"] = "compare"
+    resp, bad = request()
+    if bad:
+        return bad
     try:
-        resp = fetch()
         compare = subprocess.Popen(
             ["tar", "-dzf", "-", "-C", base, "--wildcards", "--exclude=*.universe/logs*", "--exclude=*.universe/up.lock*", "--exclude=*.universe/relay*", "--exclude=*.universe/restart.pending", "--exclude=*.cache/*", "--exclude=*.hermes/logs*", "--exclude=*gateway.heartbeat*", "--exclude=*.config/universe-chromium*"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -2356,5 +2453,7 @@ export function imageFiles(): Array<{ name: string; mode: number; text: string }
     { name: 'universe-mark', mode: 0o755, text: UNIVERSE_MARK },
     { name: 'universe-visits', mode: 0o755, text: UNIVERSE_VISITS },
     { name: 'universe-cold', mode: 0o755, text: UNIVERSE_COLD },
+    { name: 'universe-home.html', mode: 0o644, text: HOME_PAGE },
+    { name: 'universe-policy.json', mode: 0o644, text: HOME_POLICY },
   ];
 }

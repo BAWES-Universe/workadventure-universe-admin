@@ -1,4 +1,5 @@
-import { artifactRoute, changeSchema } from '@/lib/artifact-http';
+import { measuredRoute } from '@/lib/artifact-analytics/routes';
+import { changeSchema } from '@/lib/artifact-http';
 import { changeArtifact } from '@/lib/artifact-service';
 
 export const runtime = 'nodejs';
@@ -22,7 +23,8 @@ export const runtime = 'nodejs';
  * `everyoneHere: true` (with `referencedArtifactIds`, as for a read) is for a reply other people in the chat read too
  * (game #1993): the new version's card lands in front of all of them, so only an artifact all of them may open is changed.
  */
-export const POST = artifactRoute(
+export const POST = measuredRoute(
+  'change',
   'POST /api/artifacts/:id/change',
   'bot',
   changeSchema,

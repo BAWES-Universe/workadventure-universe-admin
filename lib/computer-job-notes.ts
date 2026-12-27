@@ -6,6 +6,7 @@ import { hasFinishIntent, hasPoolCutoff } from '@/lib/computer-faults';
 import { epochMatches, lockJob, SUPERSEDED, type EpochSaid } from '@/lib/computer-owner';
 import { isOver } from '@/lib/computer-values';
 import type { Prisma } from '@prisma/client';
+import { showJobOnScreen } from '@/lib/computer-screen-home';
 import { claimCommandIn, commandRow, keepOutcome, seenCommand, type Claimed, type Command } from '@/lib/computer-commands';
 
 /**
@@ -48,7 +49,7 @@ export const NOTE_MAX = 4000;
 type Decided =
   | { kind: 'over' }
   | { kind: 'ending' }
-  | { kind: 'kept'; seq: number; delivery: NoteDelivery; cancel: { responseId: string } | null }
+  | { kind: 'kept'; seq: number; delivery: NoteDelivery; cancel: { responseId: string } | null; waitEnded?: boolean }
   | { kind: 'seen'; seen: Exclude<Claimed, { fresh: true }> };
 
 /**
@@ -86,6 +87,8 @@ export async function addJobNote(botId: string, ownerId: string, jobId: string, 
   if (decided.kind === 'ending') return { ok: false, reason: 'ending' };
   // After the write, outside any lock, and only for the turn that write read (Rule C)
   if (decided.cancel) await cancelTurnFor(botId, decided.cancel.responseId);
+  // The answer ended the wait: the Home page stops saying Waiting (written after the transaction, never inside it)
+  if (decided.waitEnded) void showJobOnScreen(jobId);
   const view = await computerView(botId, ownerId, now);
   if (!view) return { ok: false, reason: 'not_found' };
   return { ok: true, view, note: { seq: decided.seq, delivery: decided.delivery } };
@@ -128,7 +131,7 @@ async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNulla
           data: { status: 'running', waitingFor: null, readyWhat: null, readyWhere: null, leaseVersion: { increment: 1 } },
         });
         const answered = ended.count === 1 ? (detail?.waitingFor === 'answer' ? ('answer' as const) : ('now' as const)) : ('after_hand_back' as const);
-        return { kind: 'kept' as const, seq, delivery: answered, cancel: null };
+        return { kind: 'kept' as const, seq, delivery: answered, cancel: null, waitEnded: ended.count === 1 };
       }
       if (row.status === 'waiting') return { kind: 'kept' as const, seq, delivery: 'after_hand_back' as const, cancel: null };
       return { kind: 'kept' as const, seq, delivery: 'when_it_starts' as const, cancel: null };

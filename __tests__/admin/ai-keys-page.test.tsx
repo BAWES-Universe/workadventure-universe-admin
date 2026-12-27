@@ -204,7 +204,7 @@ describe('A model that stops sooner (#673)', () => {
     ]);
     render(<AiKeysPage />);
     fireEvent.click(await screen.findByTestId('ai-key-limits-change'));
-    const line = 'Sam runs on gpt-4o-mini, which stops at 16,384 tokens. Sam gets 16,384; your other bots get the full limit.';
+    const line = 'Sam runs on gpt-4o-mini, which stops at 16,384 tokens. Sam gets 16,384; your other Bricks get the full limit.';
     expect((await screen.findByTestId('limit-reply-cap')).textContent).toBe(line);
     expect(screen.queryByTestId('limit-steps-cap')).toBeNull();
     fireEvent.click(screen.getByTestId('limit-reply'));
@@ -257,7 +257,7 @@ describe('modelCapOf', () => {
     ];
     expect(modelCapOf(bots, 32000)?.line).toBe('Ann runs on gpt-4o-mini, which stops at 16,384 tokens. Ann gets 16,384.');
     expect(modelCapOf([...bots, { id: 'd', name: 'Dee', model: 'x/big', output: 64000 }], 32000)?.line).toBe(
-      'Ann runs on gpt-4o-mini, which stops at 16,384 tokens. Ann gets 16,384; your other bots get the full limit.',
+      'Ann runs on gpt-4o-mini, which stops at 16,384 tokens. Ann gets 16,384; your other Bricks get the full limit.',
     );
   });
 });
@@ -286,7 +286,7 @@ describe('Lent to', () => {
     const lines = (await screen.findAllByTestId('lent-models')).map((line) => line.textContent);
     expect(lines).toEqual(['ModelsOnly deepseek-v4-flash', 'ModelsAll models']);
     expect(screen.getByText('Sam · deepseek-v4-flash · 1,240 replies')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Change the models bots in BAWES Universe may use' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change the models Bricks in BAWES Universe may use' })).toBeTruthy();
   });
 
   it('says plainly when a key is lent nowhere, and offers Lend to a universe', async () => {
@@ -300,14 +300,14 @@ describe('Lent to', () => {
     serve([lentKey, lmStudio]);
     render(<AiKeysPage />);
     await screen.findByText('Revoke My DeepSeek');
-    expect(screen.getByText('Deletes it everywhere. Its bot moves to Universe AI and each universe owner is told.')).toBeTruthy();
-    expect(screen.getByText('Deletes it everywhere. No bot runs on it now.')).toBeTruthy();
+    expect(screen.getByText('Deletes it everywhere. Its Brick moves to Universe AI and each universe owner is told.')).toBeTruthy();
+    expect(screen.getByText('Deletes it everywhere. No Brick runs on it now.')).toBeTruthy();
   });
 
   it('does not say an owner is told when the bots are in the key owner’s own universe', async () => {
     serve([{ ...deepseek, lentTo: [{ universeId: 'sandbox', universeName: 'Sandbox Universe', ownedByYou: true, bots: [sam] }] }]);
     render(<AiKeysPage />);
-    expect(await screen.findByText('Deletes it everywhere. Its bot moves to Universe AI.')).toBeTruthy();
+    expect(await screen.findByText('Deletes it everywhere. Its Brick moves to Universe AI.')).toBeTruthy();
   });
 
   it('says in the revoke confirm who moves, who is told, and that adding it again won’t move them back', async () => {
@@ -332,9 +332,9 @@ describe('Lend sheet', () => {
     render(<AiKeysPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'Lend to a universe' }));
     const dialog = await screen.findByRole('dialog');
-    expect(await within(dialog).findByText('You have Manage bots here')).toBeTruthy();
+    expect(await within(dialog).findByText('You have Manage Bricks here')).toBeTruthy();
     expect(within(dialog).getAllByText('Already lent')).toHaveLength(2);
-    expect(within(dialog).getByText(/Lending moves no bot/)).toBeTruthy();
+    expect(within(dialog).getByText(/Lending moves no Brick/)).toBeTruthy();
     const radios = within(within(dialog).getByRole('radiogroup', { name: 'Universe' })).getAllByRole('radio');
     expect(radios.map((radio) => (radio as HTMLButtonElement).disabled)).toEqual([false, true, true]);
     // The first one still free is picked
@@ -380,7 +380,7 @@ describe('Lend sheet', () => {
     };
     serve([limited], universes, { ok: true, models: ['deepseek-v4-flash', 'deepseek-chat-lite', 'deepseek-v4-pro'], facts: { 'deepseek-chat-lite': { tools: false } } });
     render(<AiKeysPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Change the models bots in BAWES Universe may use' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Change the models Bricks in BAWES Universe may use' }));
     const dialog = await screen.findByRole('dialog');
     fireEvent.click(within(dialog).getByRole('radio', { name: 'Only these' }));
     fireEvent.click(await within(dialog).findByRole('checkbox', { name: /deepseek-chat-lite/ }));
@@ -395,7 +395,7 @@ describe('Lend sheet', () => {
     };
     serve([limited], universes);
     render(<AiKeysPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Change the models bots in BAWES Universe may use' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Change the models Bricks in BAWES Universe may use' }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('Models for BAWES Universe')).toBeTruthy();
     // No universe list: the sheet is about this one
@@ -418,7 +418,7 @@ describe('Lend sheet', () => {
     };
     serve([limited], universes);
     render(<AiKeysPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Change the models bots in BAWES Universe may use' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Change the models Bricks in BAWES Universe may use' }));
     const dialog = await screen.findByRole('dialog');
     fireEvent.click(await within(dialog).findByRole('checkbox', { name: /deepseek-v4-flash/ }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
@@ -431,7 +431,7 @@ describe('Lend sheet', () => {
   it('says there is nothing to limit on a key whose provider lists no models', async () => {
     serve([{ ...lmStudio, lentTo: [{ universeId: 'bawes', universeName: 'BAWES Universe', ownedByYou: true, models: null, bots: [] }] }], universes, { ok: false, noList: true, message: 'No list' });
     render(<AiKeysPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Change the models bots in BAWES Universe may use' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Change the models Bricks in BAWES Universe may use' }));
     const dialog = await screen.findByRole('dialog');
     expect((await within(dialog).findByTestId('lend-one-model')).textContent).toMatch(/bots there use qwen3-8b/);
     expect(within(dialog).queryByTestId('lend-models')).toBeNull();
@@ -447,7 +447,7 @@ describe('Lend sheet', () => {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ keys: [limited] }) });
     });
     render(<AiKeysPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Change the models bots in BAWES Universe may use' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Change the models Bricks in BAWES Universe may use' }));
     const dialog = await screen.findByRole('dialog');
     fireEvent.click(within(dialog).getByRole('radio', { name: 'Only these' }));
     await act(async () => answerModels({ ok: true, status: 200, json: () => Promise.resolve({ ok: false, noList: true, message: 'No list' }) }));
@@ -471,7 +471,7 @@ describe('Lend sheet', () => {
   it('shows the server’s reason when it refuses, and keeps the sheet open', async () => {
     fetchMock.mockImplementation((url: string, init?: RequestInit) => {
       if (url === '/api/me/ai-keys/universes') return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ universes }) });
-      if (init?.method === 'POST') return Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: 'You need Manage bots in that universe to lend a key to it.' }) });
+      if (init?.method === 'POST') return Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: 'You need Manage Bricks in that universe to lend a key to it.' }) });
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ keys: [deepseek] }) });
     });
     render(<AiKeysPage />);
@@ -479,7 +479,7 @@ describe('Lend sheet', () => {
     const dialog = await screen.findByRole('dialog');
     await within(dialog).findByText('You own it');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Lend' }));
-    expect((await within(dialog).findByRole('alert')).textContent).toMatch(/Manage bots in that universe/);
+    expect((await within(dialog).findByRole('alert')).textContent).toMatch(/Manage Bricks in that universe/);
   });
 });
 
@@ -548,7 +548,7 @@ describe('Working, Down and "If this is down"', () => {
     expect((await screen.findByTestId('ai-key-status')).textContent).toBe('Working');
     expect(screen.queryByTestId('ai-key-down-text')).toBeNull();
     expect(screen.queryByRole('button', { name: /Check now/ })).toBeNull();
-    expect(screen.getByTestId('ai-key-if-down-help').textContent).toBe('Bots keep replying on Universe AI until it’s back.');
+    expect(screen.getByTestId('ai-key-if-down-help').textContent).toBe('Bricks keep replying on Universe AI until it’s back.');
   });
 
   it('says a key is down: why, what its bots do meanwhile (own-computer wording), and the 5-minute recheck', async () => {
@@ -558,7 +558,7 @@ describe('Working, Down and "If this is down"', () => {
     const text = screen.getByTestId('ai-key-down-text').textContent ?? '';
     expect(text).toMatch(/^Down since .+: lm\.example\.com stopped answering\./);
     expect(text).toContain('Guide and Nora reply on Universe AI until it’s back, so their conversations leave your computer meanwhile.');
-    expect(text).toContain('Universe checks again, at most every 5 minutes, whenever a bot needs it, and switches back as soon as the key answers.');
+    expect(text).toContain('Universe checks again, at most every 5 minutes, whenever a Brick needs it, and switches back as soon as the key answers.');
     expect(screen.getByRole('button', { name: /Check now/ })).toBeTruthy();
   });
 
@@ -719,7 +719,7 @@ describe('Models that cannot use bot tools', () => {
     await screen.findByText('My DeepSeek', { selector: 'h2' });
     const warnings = screen.getAllByTestId('ai-key-no-tools');
     expect(warnings).toHaveLength(1);
-    expect(warnings[0].textContent).toBe('This model can’t use tools, so bots on it don’t reply.');
+    expect(warnings[0].textContent).toBe('This model can’t use tools, so Bricks on it don’t reply.');
   });
 
   it('says nothing about the check model on a key with a list of models: each bot has its own (#575)', async () => {
@@ -741,5 +741,94 @@ describe('Models that cannot use bot tools', () => {
     render(<AiKeysPage />);
     await screen.findByText('My LM Studio', { selector: 'h2' });
     expect(screen.queryByTestId('ai-key-no-tools')).toBeNull();
+  });
+});
+
+describe('A key whose model refuses requests (8 Dec)', () => {
+  const refusing = { ...deepseek, refusedReplies: 3, bricks: [{ id: 'brick-1', name: 'Mishari’s Brick', model: 'gpt-6.2-sol' }] };
+
+  /** Answers the list, the key's model list and the Brick change, and remembers what was sent to the Brick. */
+  function answerWith(keys: unknown[]) {
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/bricks/')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+      if (url.endsWith('/models')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, models: ['gpt-6.2-sol', 'gpt-5-mini', 'no-tools-one'], facts: { 'no-tools-one': { tools: false } } }) });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ keys }) });
+    });
+  }
+  const sent = () => fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/bricks/'));
+
+  it('shows "Refusing requests" in amber instead of Working, with the plain sentence and both buttons', async () => {
+    answerWith([refusing]);
+    render(<AiKeysPage />);
+    expect((await screen.findByTestId('ai-key-status')).textContent).toBe('Refusing requests');
+    expect(screen.getByTestId('ai-key').className).toContain('border-[rgb(245_196_81/0.55)]');
+    expect(screen.getByTestId('ai-key-refusing-text').textContent).toBe('The model refused the last 3 replies. Pick another model, or let this Brick use Universe AI. Nothing moves unless you press.');
+    expect(screen.getByText('Pick another model')).toBeTruthy();
+    expect(screen.getByText('Use Universe AI for this Brick')).toBeTruthy();
+  });
+
+  it('is still Working with fewer than three refusals, and says nothing extra', async () => {
+    answerWith([{ ...refusing, refusedReplies: 2 }]);
+    render(<AiKeysPage />);
+    expect((await screen.findByTestId('ai-key-status')).textContent).toBe('Working');
+    expect(screen.queryByTestId('ai-key-refusing')).toBeNull();
+  });
+
+  it('a Down key says Down, never Refusing', async () => {
+    answerWith([{ ...refusing, status: 'down', downSince: '2026-12-08T10:00:00.000Z', downReason: 'rejected', refusedReplies: 0 }]);
+    render(<AiKeysPage />);
+    expect((await screen.findByTestId('ai-key-status')).textContent).toBe('Down');
+    expect(screen.queryByTestId('ai-key-refusing')).toBeNull();
+  });
+
+  it('moves the Brick to Universe AI only after the owner presses the button and confirms', async () => {
+    answerWith([refusing]);
+    render(<AiKeysPage />);
+    fireEvent.click(await screen.findByTestId('ai-key-use-universe-ai'));
+    // Pressing the first button changes nothing: the confirm says what moves and what it costs
+    expect(sent()).toHaveLength(0);
+    expect(await screen.findByText(/Universe AI’s limits and budget, not your key/)).toBeTruthy();
+    // The move also clears the Brick's own model pick, and the sheet says so
+    expect(await screen.findByText(/pick its model again there/)).toBeTruthy();
+    fireEvent.click(screen.getByTestId('ai-key-use-universe-ai-confirm'));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0][0]).toBe('/api/bricks/brick-1');
+    expect(sent()[0][1]).toMatchObject({ method: 'PATCH', body: JSON.stringify({ aiProviderRef: 'universe-ai', aiModel: null }) });
+    await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith(expect.objectContaining({ description: 'Mishari’s Brick now replies on Universe AI' })));
+  });
+
+  it('picks another model from the key’s own list, without the refusing one or one that calls no tools', async () => {
+    answerWith([refusing]);
+    render(<AiKeysPage />);
+    fireEvent.click(await screen.findByTestId('ai-key-pick-model'));
+    expect(await screen.findByText('gpt-5-mini')).toBeTruthy();
+    expect(screen.queryByText('gpt-6.2-sol')).toBeNull();
+    expect(screen.queryByText('no-tools-one')).toBeNull();
+    expect((screen.getByTestId('ai-key-pick-model-confirm') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByText('gpt-5-mini'));
+    fireEvent.click(screen.getByTestId('ai-key-pick-model-confirm'));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0][1]).toMatchObject({ method: 'PATCH', body: JSON.stringify({ aiModel: 'gpt-5-mini' }) });
+  });
+
+  it('says why when the Brick could not be moved, and keeps the sheet open', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.startsWith('/api/bricks/')) return Promise.resolve({ ok: false, status: 400, json: () => Promise.resolve({ error: 'Universe AI has no enabled provider.' }) });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ keys: [refusing] }) });
+    });
+    render(<AiKeysPage />);
+    fireEvent.click(await screen.findByTestId('ai-key-use-universe-ai'));
+    fireEvent.click(await screen.findByTestId('ai-key-use-universe-ai-confirm'));
+    expect(await screen.findByText('Universe AI has no enabled provider.')).toBeTruthy();
+  });
+
+  it('names each Brick when several run on the key', async () => {
+    answerWith([{ ...refusing, bricks: [...refusing.bricks, { id: 'brick-2', name: 'Second', model: null }] }]);
+    render(<AiKeysPage />);
+    expect((await screen.findByTestId('ai-key-refusing-text')).textContent).toBe('Replies for Mishari’s Brick and Second keep being refused. Pick another model for each, or let any of them use Universe AI. Nothing moves unless you press.');
+    // Each Brick has its own run and may be on its own model: no one count is told for them
+    expect(screen.getByTestId('ai-key-refusing-text').textContent).not.toMatch(/\d/);
+    expect(screen.getByText('Use Universe AI for Mishari’s Brick')).toBeTruthy();
+    expect(screen.getByText('Use Universe AI for Second')).toBeTruthy();
   });
 });

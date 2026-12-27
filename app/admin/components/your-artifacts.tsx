@@ -22,6 +22,9 @@ export interface OwnedArtifact {
   version: number;
   openScope: string;
   updatedAt: string;
+  /** What the owner published, and for an older page whether its link shows every change (Publish round 2). */
+  published?: { version: number; at: string } | null;
+  followsLatest?: boolean;
 }
 
 interface Page {
@@ -83,6 +86,18 @@ async function loadPage(offset: number): Promise<Page> {
   };
 }
 
+/**
+ * What a row says about who sees it (Publish round 2), in the words of the game's window: Just you, Every change goes live (an older
+ * page), Published, Published · Unpublished changes, or Not published. A page shared only with its chat says nothing here.
+ */
+export function publishLine(artifact: OwnedArtifact): string | null {
+  if (artifact.openScope === 'me') return 'Just you';
+  if (artifact.openScope !== 'link' && artifact.openScope !== 'public') return null;
+  if (artifact.followsLatest) return 'Every change goes live';
+  if (!artifact.published) return 'Not published';
+  return artifact.published.version < artifact.version ? 'Published · Unpublished changes' : 'Published';
+}
+
 function Row({ artifact, inGame }: { artifact: OwnedArtifact; inGame: boolean }) {
   const [label, colour] = BADGE[artifact.kind] ?? ['APP', '#5b6b82'];
   const body = (
@@ -93,7 +108,7 @@ function Row({ artifact, inGame }: { artifact: OwnedArtifact; inGame: boolean })
       <span className={styles.artifactText}>
         <b>{artifact.title}</b>
         <span>
-          By {artifact.makerName} · Version {artifact.version} · {changedLabel(new Date(artifact.updatedAt))}
+          By {artifact.makerName} · {publishLine(artifact) ?? changedLabel(new Date(artifact.updatedAt))}
         </span>
       </span>
     </>
@@ -124,9 +139,9 @@ function NoArtifactsYet() {
   return (
     <div className={styles.artifactEmpty} data-testid="no-artifacts">
       <div className={styles.artifactEmptyIntro}>
-        <strong>Pages and mini apps your bots make you</strong>
+        <strong>Pages and mini apps your Bricks make you</strong>
         <span>
-          Ask any bot in a chat for a page, a mini app, a doc or a drawing. It arrives in the chat as a card like this one, and
+          Ask any Brick in a chat for a page, a mini app, a doc or a drawing. It arrives in the chat as a card like this one, and
           every one you get is kept here.
         </span>
       </div>
@@ -146,7 +161,7 @@ function NoArtifactsYet() {
         </li>
         <li>
           <History size={18} aria-hidden="true" />
-          Ask the bot to change it. Every version is kept.
+          Ask the Brick to change it. Every version is kept.
         </li>
         <li>
           <Link2 size={18} aria-hidden="true" />
@@ -154,7 +169,7 @@ function NoArtifactsYet() {
         </li>
       </ul>
       <div className={styles.artifactTry}>
-        <span>Try asking a bot</span>
+        <span>Try asking a Brick</span>
         <q data-testid="artifact-example">{example}</q>
       </div>
     </div>

@@ -3,8 +3,10 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { computerTimeInBooks, providerFor } from '@/lib/computer';
 import { recordKeptBytes } from '@/lib/computer-disk';
-import { deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
+import { coldHoldKey, coldProofPendingKey, deleteAllArchives, removeBrickObjects } from '@/lib/computer-archives';
 import { lockPurgeAlone } from '@/lib/brick-purge-lock';
+import { clearBrickRefusals, KeyMoved, lockKeysOfRun, whileKeyMoves } from '@/lib/ai-key-refusals';
+import { sentCopiesOf } from '@/lib/brick-files';
 
 /**
  * The final purge of a deleted Brick (audit F08, GPT 6.10; Khalid, 17 Nov: when a Brick is deleted, delete EVERYTHING, keep nothing).
@@ -58,18 +60,26 @@ export type Purged = 'purged' | 'books' | 'not_due';
 export async function purgeBrick(id: string, now: Date = new Date()): Promise<Purged> {
   if (!(await computerTimeInBooks(id, now))) return 'books';
   const where = { id, roomId: null, goneAt: { lte: now } };
-  const done = await prisma.$transaction(
+  // The key it runs on is taken with the keys that hold its run, even with no run on it yet (a refusal that is its first on it and a purge that holds the
+  // Brick's row would wait for each other's rows): a Brick that moved to another key meanwhile goes round again with that key
+  const done = await whileKeyMoves(id, (lockRef) =>
+    prisma.$transaction(
     async (tx) => {
       // Alone against every save a bot server makes for this Brick: one that began first is finished before this goes on (and its rows are
       // deleted below), one that comes after waits for the marker written below and then finds it
       await lockPurgeAlone(tx, id);
-      const brick = await tx.bot.findFirst({ where, select: { ownerId: true } });
+      // A key edit takes its key's row and then its Bricks' rows: the keys holding this Brick's run are taken first, before the Brick's row goes below,
+      // in the same order, so a purge and an edit of its key never wait on each other
+      const owner = (await tx.bot.findFirst({ where, select: { ownerId: true } }))?.ownerId ?? undefined;
+      await lockKeysOfRun(id, tx, lockRef, owner);
+      const brick = await tx.bot.findFirst({ where, select: { ownerId: true, aiProviderRef: true } });
       if (!brick) return false;
+      if (brick.aiProviderRef !== lockRef) throw new KeyMoved(brick.aiProviderRef);
       // What is read here is read before the Brick goes: its machine, and the files people sent it that live at the uploader. The computer row is held
       // while it is read: a machine asked for at this moment either has its mark written before it (and is looked for) or finds the row gone and makes none
       await tx.$queryRaw`SELECT 1 FROM "brick_computers" WHERE "bot_id" = ${id} FOR UPDATE`;
       const computer = await tx.brickComputer.findUnique({ where: { botId: id }, select: { provider: true, providerRef: true, machine: true, makeTriedAt: true } });
-      const sent = await tx.botFile.findMany({ where: { botId: id, source: 'person', bucket: { not: null }, fileId: { not: null } }, select: { bucket: true, fileId: true } });
+      const sent = await sentCopiesOf(tx, id);
       // The delete itself decides: a Brick Undo took back at this moment is not touched (nothing below runs for it)
       const { count } = await tx.bot.deleteMany({ where });
       if (count === 0) return false;
@@ -78,9 +88,12 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       // of it on the sweeps of the next days (lib/brick-delete.ts `recentlyRemovedBricks`), so an id is never lost to a request nobody read
       await tx.brickRemoval.upsert({ where: { botId: id }, create: { botId: id, removedAt: now }, update: { removedAt: now } });
       const botId = { botId: id };
+      // Its owner's keys forget its refusal count
+      await clearBrickRefusals(id, tx);
       await tx.botsConversation.deleteMany({ where: botId });
       await tx.botsMemory.deleteMany({ where: botId });
       await tx.botMemoryForget.deleteMany({ where: botId });
+      await tx.botMemoryForgetDone.deleteMany({ where: botId });
       await tx.botMemoryItemForget.deleteMany({ where: botId });
       await tx.botsMetric.deleteMany({ where: botId });
       await tx.botsTestResult.deleteMany({ where: botId });
@@ -99,9 +112,7 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       await tx.ownedResult.updateMany({ where: { makerBotId: id }, data: { makerName: DELETED_MAKER_NAME } });
       await tx.codeJob.updateMany({ where: botId, data: { result: Prisma.DbNull } });
       // Files people sent it are taken out of the uploader by the bot server, from the list that already exists for it (a restart never forgets one)
-      if (sent.length > 0) {
-        await tx.botFileRemoval.createMany({ data: sent.map((file) => ({ botId: id, bucket: file.bucket as string, fileId: file.fileId as string })), skipDuplicates: true });
-      }
+      await sent();
       // What is left outside Orbit. A computer record means a machine may exist (also one made and never written down) and a saved copy may be in the bucket;
       // a save under way (its row is written before it starts) means a copy may land whatever the record says
       const saving = (await tx.savedCopyWrite.count({ where: botId })) > 0;
@@ -119,6 +130,7 @@ export async function purgeBrick(id: string, now: Date = new Date()): Promise<Pu
       return true;
     },
     { timeout: 60_000 },
+    ),
   );
   return done ? 'purged' : 'not_due';
 }
@@ -157,6 +169,8 @@ export async function finishOutside(botId: string, now: Date = new Date()): Prom
       }
     }
   }
+  // A Brick with no copy left to delete has nothing to hold either (a row left by an earlier clean-up of its copies)
+  if (!note.copyPending) await prisma.appSetting.deleteMany({ where: { key: { in: [coldHoldKey(botId), coldProofPendingKey(botId)] } } }).catch(() => undefined);
   if (note.copyPending) {
     // The copies cold storage keeps (rows and their objects) go with the saved copy; a Brick that never was cold has none
     let coldGone = true;

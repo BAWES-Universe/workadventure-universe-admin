@@ -34,4 +34,10 @@ describe('the list of files on a computer', () => {
     expect(readFilesList({ items: 'no', listedAt: 'x' })).toBeNull();
     expect(readFilesList({ items: [{ path: 'a', bytes: 1, modifiedAt: 'x' }, { path: 5 }], more: true, listedAt: 'y' })).toEqual({ items: [{ path: 'a', bytes: 1, modifiedAt: 'x' }], more: true, listedAt: 'y' });
   });
+
+  it('lists what the shell lists: the pruning of chat copies is the shell\'s (Inputs/<job id> holding Orbit\'s mark), the parser never guesses by name', () => {
+    const job = '0b8f3c1e-5d2a-4c7b-9e11-3a6f2d8c4b70';
+    const list = parseFilesList(`3\t1794679000.1\tnotes.txt\n7\t1794679001.1\tInputsAndMore/a.txt\n4\t1794679002.1\tInputs/notes.txt\n6\t1794679003.1\tInputs/mine/data.csv\n9\t1794679004.1\tInputs/${job}/my-own.txt\n`, NOW);
+    expect(list.items.map((entry) => entry.path)).toEqual(['notes.txt', 'InputsAndMore/a.txt', 'Inputs/notes.txt', 'Inputs/mine/data.csv', `Inputs/${job}/my-own.txt`]);
+  });
 });

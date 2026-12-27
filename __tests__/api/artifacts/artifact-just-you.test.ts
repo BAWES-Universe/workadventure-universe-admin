@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { withLinkOpener } from '@/lib/page-links';
 import { POST as make } from '@/app/api/artifacts/route';
 import { POST as mine } from '@/app/api/artifacts/mine/route';
 import { POST as inChat } from '@/app/api/artifacts/in-chat/route';
@@ -19,7 +20,7 @@ import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { getSessionUser } from '@/lib/auth-session';
 import { moveStepMs, openByLink, pruneExpired, resetPruneClock } from '@/lib/artifact-service';
 import { hashOf, passCookieValue } from '@/lib/artifact-pass';
-import { addBot, addUser, db, fakeFiles, fakePrisma } from '../../helpers/artifacts-db';
+import { addBot, addUser, db, fakeFiles, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../../helpers/artifacts-db').fakeFiles }));
@@ -290,6 +291,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
     it('never falls back to a link: the public page has nothing, whether it was shared by link before or not', async () => {
       const id = await makePage();
       expect((await shareAs(person('owner'), id, { openScope: 'link' })).status).toBe(200);
+      legacyLink(id);
       await expect(openByLink(id)).resolves.toMatchObject({ title: 'Trip budget' });
       await justYou(id);
       await expect(openByLink(id)).rejects.toMatchObject({ code: 'not_found', status: 404 });
@@ -525,7 +527,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       expect(db.retired).toEqual([]);
       expect(bucketKeys()).toEqual(versionRows(id).flatMap((row) => [row.fileKey, row.media[0].key]).sort());
       expect((await openAs(person('friend'), id)).body.error).toBe('kept_private');
-      expect((await fetchPrivate(await ownerAddress(id), inFrame)).text).toBe(PAGE.replace('Trip', 'Our trip'));
+      expect((await fetchPrivate(await ownerAddress(id), inFrame)).text).toBe(withLinkOpener(PAGE.replace('Trip', 'Our trip')));
     });
 
     it('removes the copies when the step was taken back as it ended: it stays as it was, with no stray file', async () => {
@@ -563,7 +565,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       expect(db.retired).toEqual([]);
       await expectWhole(id, [PAGE]);
       expect((await openAs(person('friend'), id)).body.error).toBe('kept_private');
-      expect((await fetchPrivate(await ownerAddress(id), inFrame)).text).toBe(PAGE);
+      expect((await fetchPrivate(await ownerAddress(id), inFrame)).text).toBe(withLinkOpener(PAGE));
     });
 
     it('removes no copy either when the step did not land and the database cannot say so: nothing a version names is touched', async () => {
@@ -724,7 +726,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
 
       const first = await fetchPrivate(address, inFrame);
       expect(first.status).toBe(200);
-      expect(first.text).toBe(PAGE);
+      expect(first.text).toBe(withLinkOpener(PAGE));
       expect(first.headers.get('content-type')).toBe('text/html; charset=utf-8');
       expect(first.headers.get('cache-control')).toBe('private, no-store');
       expect(first.headers.get('x-content-type-options')).toBe('nosniff');
@@ -758,7 +760,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       // The browser that opened it shows it again (a reload inside the frame)
       const again = await fetchPrivate(address, { ...inFrame, cookie: `other=1; ${cookieOf(first.headers)}` });
       expect(again.status).toBe(200);
-      expect(again.text).toBe(PAGE);
+      expect(again.text).toBe(withLinkOpener(PAGE));
       expect(again.headers.get('set-cookie')).toBeNull();
       // The page itself, which a cookie opens, is never readable from another page; nor is a refusal
       for (const answer of [first, again, forwarded]) expect(answer.headers.get('access-control-allow-origin')).toBeNull();
@@ -791,7 +793,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       firstSecondsOver(3);
       const again = await fetchPrivate(address, inFrame);
       expect(again.status).toBe(200);
-      expect(again.text).toBe(PAGE);
+      expect(again.text).toBe(withLinkOpener(PAGE));
       expect(cookieOf(again.headers)).toMatch(/^af_[^=]+=.{43}$/);
       // The same cookie, never a new one, and nothing about the pass is written again
       expect(cookieOf(again.headers)).toBe(cookieOf(lost.headers));
@@ -897,7 +899,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       });
       const second = await fetchPrivate(address, inFrame);
       expect(second.status).toBe(200);
-      expect(second.text).toBe(PAGE);
+      expect(second.text).toBe(withLinkOpener(PAGE));
       // The one that lost writes nothing: it reads the pass again and is given the cookie the other one was given
       expect(spy).toHaveBeenCalledTimes(1);
       expect(fakePrisma.artifactPass.updateMany).not.toBe(real);
@@ -1150,8 +1152,8 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       expect(one).not.toBe(two);
       const older = await ownerAddress(id, 1);
       expect(older).toContain('/1/index.html');
-      expect((await fetchPrivate(older, inFrame)).text).toBe(PAGE);
-      expect((await fetchPrivate(one, inFrame)).text).toBe('<p>two</p>');
+      expect((await fetchPrivate(older, inFrame)).text).toBe(withLinkOpener(PAGE));
+      expect((await fetchPrivate(one, inFrame)).text).toBe(withLinkOpener('<p>two</p>'));
       // Each is tied to its own first browser
       expect((await fetchPrivate(two, { ...inFrame, cookie: 'af_x=y' })).status).toBe(200);
       firstSecondsOver();
@@ -1192,7 +1194,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       const own = await openMine('owner');
       expect(own.status).toBe(200);
       expect(own.body.url).toMatch(new RegExp(`^${ORBIT}/af/[A-Za-z0-9_-]{43}/1/index\\.html$`));
-      expect((await fetchPrivate(own.body.url, inFrame)).text).toBe(PAGE);
+      expect((await fetchPrivate(own.body.url, inFrame)).text).toBe(withLinkOpener(PAGE));
       expect((await openMine('friend')).status).toBe(404);
       expect((await openMine(null)).status).toBe(401);
     });
@@ -1245,6 +1247,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       expect(res.body.version.url).toBe(`${BUCKET}${versionRows(id)[0].fileKey}`);
       expect((await openAs(person('stranger'), id, false)).body.error).toBe('not_found');
       expect((await shareAs(person('owner'), id, { openScope: 'link' })).body.artifact.openScope).toBe('link');
+      legacyLink(id);
       expect((await openAs(person('stranger'), id, false)).status).toBe(200);
       expect(bucketKeys()).toEqual(before);
       expect(db.passes).toEqual([]);

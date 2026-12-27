@@ -107,7 +107,7 @@ describe('counting and summaries', () => {
     // A new universe's Everyone: the three bot permissions
     const bots = toWire(fromKeys(['CHAT_BOTS_NEARBY', 'DM_BOTS', 'SUMMON_BOTS']));
     expect(roleLine(role({ key: 'everyone', builtIn: true, people: null, permissions: bots }))).toBe(
-      'Every visitor · Chat with bots nearby, DM bots, summon bots',
+      'Every visitor · Chat with Bricks nearby, DM Bricks, summon Bricks',
     );
   });
 });

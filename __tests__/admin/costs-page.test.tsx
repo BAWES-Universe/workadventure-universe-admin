@@ -51,7 +51,7 @@ const report = (over: Partial<CostsReport> = {}): CostsReport => ({
   ],
   guests: [{ universeKey: 'u1', name: 'BAWES Universe', guests: 61, replies: 148, costMicros: 1_320_000 }],
   days: [{ day: '2026-11-10', people: 31, costMicros: 8_900_000 }],
-  asked: [{ personId: 'sara', name: 'Sara', woka: [], askedAt: new Date().toISOString() }],
+  asked: [{ personId: 'sara', name: 'Sara', woka: [], askedAt: new Date().toISOString(), category: 'computer' }],
   askedMore: 0,
   given: [
     { grantKey: 'g1', personId: 'sara', name: 'Sara', woka: [], multiplier: 5, noLimit: false, startsAt: localNoon(2026, 11, 10), endsAt: localNoon(2026, 11, 30), ended: false, givenByName: 'Khalid', settlement: 'to_bill', billedAt: null, note: null, aboveUsualMicros: 4_200_000 },
@@ -108,6 +108,15 @@ describe('the Costs page', () => {
     expect(within(bricks).getByText('111 replies on their own key')).toBeTruthy();
     expect(within(bricks).getByText('Paid by someone else')).toBeTruthy();
     expect(within(bricks).getByText(/55 more Bricks · /)).toBeTruthy();
+  });
+
+  it('never calls an ask computer time when the answer does not say what was asked for', async () => {
+    const { category: _category, ...row } = report().asked[0] as CostsReport['asked'][number] & { category?: string };
+    answer(report({ asked: [row] }));
+    render(<CostsPage />);
+    const asked = await screen.findByTestId('costs-asked');
+    expect(within(asked).getByRole('link', { name: 'Sara' })).toBeTruthy();
+    expect(asked.textContent).not.toContain('used up');
   });
 
   it('shows who asked for more and nobody waiting when none did', async () => {
@@ -271,4 +280,16 @@ describe('the Costs page', () => {
     render(<CostsPage />);
     expect(await screen.findByText(/We couldn’t load the costs/)).toBeTruthy();
   });
+});
+
+it('separates Apps from computer requests and names the asking Brick only on its own request', async () => {
+  const row = report().asked[0];
+  answer(report({ asked: [{ ...row, category: 'apps', askedByBrick: 'Lilac' }, { ...row, category: 'computer' }] }));
+  render(<CostsPage />);
+  const panel = await screen.findByTestId('costs-asked');
+  expect(panel.textContent).toContain('Instant Apps credit is used up · Asked by Lilac');
+  // The reader is the Universe team, so the line never says the request was made "for you"
+  expect(panel.textContent).not.toContain('for you');
+  expect(panel.textContent).toContain('Computer time is used up for this month');
+  expect(panel.textContent?.match(/Asked by/g)).toHaveLength(1);
 });

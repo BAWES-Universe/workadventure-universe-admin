@@ -132,6 +132,55 @@ run('Brick tells the person how a computer job went, in a real database', () => 
     expect(done.effects).toEqual([{ kind: 'details', state: 'done', where: 'visa-portal.example' }]);
   });
 
+  // 5 Dec (Khalid): "nothing was sent or paid" after a render read as if the computer time cost nothing. Orbit says whether sending or paying was part of the job.
+  it('says sending or paying was not part of a job that never had anything to send or pay, nor waited at such a step', async () => {
+    const sara = await person('sara');
+    const id = await started(sara, 'Blender live view');
+    // A question for the person is not a step where anything of theirs goes out
+    await requestHandover(id, 'answer', minutes(1));
+    await finishJob(id, 'done', minutes(18));
+    const [done] = await mine([id]);
+    expect(done).toMatchObject({ kind: 'done', effects: [], outward: false });
+  });
+
+  it('remembers for good that a job waited at a step where something goes out or is paid, after the wait is over', async () => {
+    for (const waitingFor of ['details', 'upload', 'pay', 'submit'] as const) {
+      const sara = await person('sara');
+      const id = await started(sara, `Visa form ${waitingFor}`);
+      await requestHandover(id, waitingFor, minutes(1), waitingFor === 'details' ? { what: 'Your name', where: 'visa-portal.example' } : null);
+      // The wait itself is gone by the time the job ends: only the remembered step says it was part of the job
+      await prisma.computerJob.update({ where: { id }, data: { waitingFor: null } });
+      expect((await prisma.computerJob.findUniqueOrThrow({ where: { id } })).outwardStep).toBe(true);
+      await finishJob(id, 'failed', minutes(3), 'The site stopped answering');
+      const [failed] = await mine([id]);
+      expect({ waitingFor, kind: failed.kind, outward: failed.outward }).toEqual({ waitingFor, kind: 'failed', outward: true });
+    }
+  });
+
+  it('counts any record of something to send or pay as part of the job, even one never tried or confirmed not done', async () => {
+    const sara = await person('sara');
+    const id = await started(sara);
+    await planEffect(id, { key: 'mail', kind: 'send' });
+    await prisma.computerEffect.updateMany({ where: { jobId: id, effectKey: 'mail' }, data: { state: 'failed' } });
+    await finishJob(id, 'done', minutes(5));
+    const [done] = await mine([id]);
+    // Nothing went out (so nothing is listed), but sending was part of it: "nothing was sent or paid" is worth saying
+    expect(done).toMatchObject({ effects: [], outward: true });
+  });
+
+  it('says it for a wait that is still open too', async () => {
+    const sara = await person('sara');
+    const id = await started(sara);
+    await requestHandover(id, 'pay', minutes(1));
+    const [needs] = await mine([id]);
+    expect(needs).toMatchObject({ kind: 'needs', waitingFor: 'pay', outward: true });
+    const omar = await person('omar');
+    const other = await started(omar, 'Render');
+    await requestHandover(other, 'signin', minutes(1));
+    const [signin] = await mine([other]);
+    expect(signin).toMatchObject({ kind: 'needs', waitingFor: 'signin', outward: false });
+  });
+
   it('lists the files the job made, not what was there before and not hidden ones', async () => {
     const sara = await person('sara');
     const id = await started(sara);
@@ -358,7 +407,7 @@ run('Brick tells the person how a computer job went, in a real database', () => 
     expect((await prisma.computerJob.findUniqueOrThrow({ where: { id } })).endClosedAt).toEqual(expect.any(Date));
   });
 
-  it('does not tell a wait the person already took over, and tells nothing of a job that is over for a wait it never told', async () => {
+  it('does not tell a wait the person already took over to a reader that does not know `screen_yours`, and tells nothing of a job that is over for a wait it never told', async () => {
     const sara = await person('sara');
     const id = await started(sara);
     await requestHandover(id, 'upload', minutes(1));
@@ -366,6 +415,18 @@ run('Brick tells the person how a computer job went, in a real database', () => 
     expect(await mine([id])).toEqual([]);
     await finishJob(id, 'done', minutes(8));
     expect((await mine([id])).map((report) => report.kind)).toEqual(['done']);
+  });
+
+  it('tells that wait once to a reader that knows `screen_yours` (8 Dec: the phone notice is what brings the person back), saying the screen is theirs', async () => {
+    const sara = await person('sara');
+    const id = await started(sara);
+    await requestHandover(id, 'upload', minutes(1));
+    await takeOver(sara.brickId, sara.id, minutes(2));
+    const told = (await reportsToTell(200, new Date(), { accepts: ['screen_yours'] })).filter((report) => report.jobId === id);
+    expect(told.map((report) => report.kind)).toEqual(['needs']);
+    expect(told[0]).toMatchObject({ waitingFor: 'upload', screenYours: true });
+    await keepReportTold(id, 'needs', told[0].seq);
+    expect((await reportsToTell(200, new Date(), { accepts: ['screen_yours'] })).filter((report) => report.jobId === id)).toEqual([]);
   });
 
   it('offers a person with no chat with no chat id, so the bot server can say it cannot, and offers nothing of a deleted Brick', async () => {

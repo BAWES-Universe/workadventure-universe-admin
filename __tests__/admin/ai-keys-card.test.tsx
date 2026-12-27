@@ -43,7 +43,7 @@ describe('AI keys card', () => {
   it('with no key yet says what a key does and shows what you can bring, and the card opens the AI keys page', async () => {
     answer({ ok: true, keys: [] });
     render(<AiKeysCard />);
-    expect(await screen.findByText(/Bots you make run on Universe AI/)).toBeTruthy();
+    expect(await screen.findByText(/Bricks you make run on Universe AI/)).toBeTruthy();
     const card = screen.getByTestId('ai-keys-card');
     expect(card.getAttribute('href')).toBe('/admin/you/ai-keys');
     expect(within(screen.getByTestId('ai-keys-card-logos')).getAllByTestId('provider-logo')).toHaveLength(6);
@@ -57,7 +57,7 @@ describe('AI keys card', () => {
     render(<AiKeysCard />);
     expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('All working');
     const [first, second] = screen.getAllByTestId('ai-keys-card-key');
-    expect(first.textContent).toContain('Lent to Sandbox Universe and BAWES Universe · 3 bots');
+    expect(first.textContent).toContain('Lent to Sandbox Universe and BAWES Universe · 3 Bricks');
     expect(second.textContent).toContain('Not lent to a universe yet');
     expect(screen.getByText('508 replies on your keys this month')).toBeTruthy();
     expect(screen.getByRole('heading').textContent).toBe('AI keys 2');

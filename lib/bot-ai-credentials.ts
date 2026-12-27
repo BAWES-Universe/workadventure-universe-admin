@@ -1,16 +1,18 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { providerPayload } from '@/lib/ai-provider-payload';
 import { checkKeyForBot, checkKeyForOthers, type KeyForBot } from '@/lib/ai-key-pay';
 import { whereIsBrick } from '@/lib/brick-visit';
 import { isTakenOff, standingMeeting } from '@/lib/brick-met';
 import { addNotice } from '@/lib/notices';
-import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
+import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider, OWN_KEY_PREFIX } from '@/lib/universe-ai';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
-import { RESTING_LINE, recheckIfDue } from '@/lib/ai-key-health';
+import { RESTING_LINE, checkAndRecord, recheckIfDue, waitForCheck } from '@/lib/ai-key-health';
 import { autoVision, keyVisionModels, readVisionPick, usableVisionKey, type VisionPick } from '@/lib/bot-vision';
 import { resolveVisionSupport } from '@/lib/vision-models';
-import { lendModels, modelFactsOf, modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
+import { lendModels, modelFactsOf, modelSupportsVision, noModelWorks, servedModel, wantedModel, modelSees, lostSight } from '@/lib/ai-key-model-list';
+import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
+import { keyVersionOf } from '@/lib/ai-key-refusals';
 import { getServerLimits, keyReplyLimits, servedLimits, type ServedLimits } from '@/lib/bot-limits';
 
 /**
@@ -51,6 +53,10 @@ type ServedProvider = ReturnType<typeof providerPayload> & {
   forOthers?: boolean;
   vision?: VisionPlan;
   limits?: ServedLimits;
+  /** Own key only: the number of the bot's choice of key and model this answer is for (`bots.ai_assignment_rev`); a report of the reply names it back. */
+  assignment?: number;
+  /** Own key only: which address and secret of the key this answer is for; a report of the reply names it back. */
+  keyVersion?: string;
 } & Partial<OwnKeyFacts>;
 
 export type BotAiCredentials =
@@ -89,9 +95,6 @@ const MOVED_BECAUSE: Record<Exclude<KeyForBot, { ok: true }>['reason'] | 'gone',
   gone: 'The key it ran on was removed.',
 };
 
-/** Every personal key's id starts with this (app/api/me/ai-keys/route.ts); a server provider's never does. */
-const OWN_KEY_PREFIX = 'key-';
-
 type BotForCredentials = NonNullable<Awaited<ReturnType<typeof loadBot>>>;
 
 const loadBot = (botId: string) =>
@@ -102,6 +105,7 @@ const loadBot = (botId: string) =>
       name: true,
       aiProviderRef: true,
       aiModel: true,
+      aiAssignmentRev: true,
       behaviorConfig: true,
       createdById: true,
       roomId: true,
@@ -115,10 +119,10 @@ const loadBot = (botId: string) =>
 
 export async function credentialsForBot(botId: string, options: { asker?: string | null; roomUrl?: string | null } = {}): Promise<BotAiCredentials> {
   const bot = await loadBot(botId);
-  if (!bot) return { status: 404, error: 'Bot not found' };
+  if (!bot) return { status: 404, error: 'Brick not found' };
   // A Brick its owner deleted runs on nothing while it waits for Undo (game #1996): no key is served for it, Universe
   // AI's included, so a reply that was about to start for it cannot
-  if (bot.deletedAt !== null) return { status: 404, error: 'Bot not found' };
+  if (bot.deletedAt !== null) return { status: 404, error: 'Brick not found' };
   // A Brick asked for by someone other than its owner (game #2005): only while it walks beside its owner in a place
   // that takes visiting Bricks, and then on what it runs on there. `asker` is who is about to be answered, by their
   // WorkAdventure id, email or Orbit id; the bot server names the owner for the Brick's own small calls. While a visit is live a call
@@ -142,7 +146,7 @@ export async function credentialsForBot(botId: string, options: { asker?: string
       // no room) and not visiting is the Brick's own business, as it always was. A call that names a room is not that: the Brick is not visiting that room, so it is
       // answered for nobody, and the owner's key is never served to a call from a room the Brick is not in. The room is judged by the one lookup above, never looked up
       // again (a visit that ran out between two lookups would read as "nowhere" and serve the key).
-      else if (options.asker || options.roomUrl) return { status: 404, error: 'Bot not found' };
+      else if (options.asker || options.roomUrl) return { status: 404, error: 'Brick not found' };
     }
   }
   const main = await mainCredentials(bot, others);
@@ -168,12 +172,13 @@ async function withLimits(bot: BotForCredentials, body: ServedProvider): Promise
  * Where this bot's images go. What the owner picked, or, when nothing is picked, the default (`autoVision`): none of the
  * three says anything new for a bot whose own model sees, or for Universe AI, so those return nothing and behave as before.
  * A key picked for images that can't be used now (taken away, unlent, Down, or its model changed) never falls back to Universe
- * AI on its own: the images are then left to the bot's own model, and `problem: 'key'` says so.
+ * AI or to the bot's own model on its own: nobody looks at the images until the owner picks again, and `problem: 'key'` says so.
  */
-async function visionPlan(bot: BotForCredentials, main: ServedProvider, others: Others | null = null): Promise<VisionPlan | undefined> {
+export async function visionPlan(bot: BotForCredentials, main: ServedProvider, others: Others | null = null): Promise<VisionPlan | undefined> {
   const picked = readVisionPick(bot.behaviorConfig);
-  // Another of the owner's keys describes images only for the owner: for other people the images are left to the model that answers (game #2005)
-  if (others && picked?.choice === 'another') return { choice: 'this' };
+  // Another of the owner's keys describes images only for the owner (game #2005). For other people the pick can't be used, and an
+  // image never goes to a place the owner did not pick (the model that answers, or Universe AI): nobody looks, as for any pick that can't be used
+  if (others && picked?.choice === 'another') return { choice: 'this', problem: 'key' };
   const own = main.source === 'own-key';
   // Another model on the same key only when the lend there allows it (#575). A Brick stands in no universe: its
   // owner's key runs it with all of its models (lib/ai-key-pay.ts), so there is no lend to narrow them.
@@ -183,7 +188,7 @@ async function visionPlan(bot: BotForCredentials, main: ServedProvider, others: 
   // A bot on its own model still has the key's check model to look at images when that one sees (#575)
   const key =
     own && !picked && !mainSees
-      ? ((await prisma.botsAiProvider.findUnique({ where: { providerId: main.providerId }, select: { model: true, supportsVision: true, settings: true } })) ?? main)
+      ? ((await prisma.botsAiProvider.findUnique({ where: { providerId: main.providerId }, select: { model: true, supportsVision: true, settings: true, ifDown: true } })) ?? main)
       : main;
   const choice: VisionPick | null =
     picked ??
@@ -191,6 +196,9 @@ async function visionPlan(bot: BotForCredentials, main: ServedProvider, others: 
       ? autoVision({
           ownKeyId: main.providerId,
           sees: mainSees,
+          // A key at an address the person typed (their own computer, or their own server for a hosted kind such as their own NIM)
+          // never sends images to Universe AI unless they pick it: they would leave that computer or server
+          ownComputer: main.keyGroup === 'own-computer' || main.keyAddressTyped === true,
           sameKeyModel:
             keyVisionModels({ model: key.model, supportsVision: key.supportsVision, settings: key.settings }).find(
               (model) => model !== main.model && (!lend || lend.includes(model)),
@@ -198,6 +206,8 @@ async function visionPlan(bot: BotForCredentials, main: ServedProvider, others: 
         })
       : null);
   if (!choice || (!picked && choice.choice === 'this')) return undefined;
+  // "Stop replying": no picture goes to Universe AI because a model on the key that would have looked at it stopped answering
+  if (!picked && choice.choice === 'universe-ai' && 'ifDown' in key && key.ifDown === 'stop' && (lostSight(key.settings) || looksWithNoMarks(bot, key, lend))) return { choice: 'this', problem: 'key' };
   if (choice.choice !== 'another') return choice;
   const usable = await usableVisionKey(choice, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, { recheck: true, mainKeyOwnerId: own ? main.keyOwnerId ?? null : null });
   if (!usable.ok) return { choice: 'this', problem: 'key' };
@@ -214,6 +224,14 @@ async function visionPlan(bot: BotForCredentials, main: ServedProvider, others: 
   };
 }
 
+/** Whether, were no model of the key marked, its pictures would be looked at on it: by the model the bot wants, or another that sees. */
+function looksWithNoMarks(bot: { aiModel: string | null }, key: { model: string | null; supportsVision: boolean | null; settings: unknown }, lend: string[] | null): boolean {
+  const unmarked = { ...key, settings: { ...((key.settings as Record<string, unknown> | null) ?? {}), refusedModels: {} } };
+  const wanted = wantedModel(bot, unmarked, lend);
+  if (wanted && modelSees(unmarked, wanted)) return true;
+  return keyVisionModels(unmarked).some((model) => !lend || lend.includes(model));
+}
+
 /** The models a key's lend to this universe allows (null: all of them). */
 async function lentModelsHere(providerId: string, universeId: string): Promise<string[] | null> {
   const lent = await prisma.aiKeyLend.findUnique({ where: { providerId_universeId: { providerId, universeId } }, select: { models: true } });
@@ -222,7 +240,7 @@ async function lentModelsHere(providerId: string, universeId: string): Promise<s
 
 async function mainCredentials(bot: BotForCredentials, others: Others | null = null): Promise<BotAiCredentials> {
   const ref = bot.aiProviderRef;
-  if (!ref) return { status: 404, error: 'This bot has no AI provider' };
+  if (!ref) return { status: 404, error: 'This Brick has no AI provider' };
 
   if (ref === UNIVERSE_AI_REF) return universeAi();
 
@@ -256,11 +274,39 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
       return answer.status === 200 && answer.body.source === 'universe-ai' ? { status: 200, body: { ...answer.body, standingInFor: ref } } : answer;
     }
     // A recheck that just brought the key back may have moved it to a new check model (#575): the bot gets the key as it is now
-    const key = health === provider ? provider : ((await prisma.botsAiProvider.findUnique({ where: { providerId: ref } })) ?? provider);
+    // (the key and the bot's choice are read together, so the number served is the one the model was recovered under: a recheck that moved the
+    // check model bumped it, and a report naming the older number would be dropped)
+    let key = provider;
+    let chosen: { aiModel: string | null; aiAssignmentRev: number } = bot;
+    const readAgain = async () => {
+      const [again, now] = await prisma.$transaction(
+        [prisma.botsAiProvider.findUnique({ where: { providerId: ref } }), prisma.bot.findUnique({ where: { id: bot.id }, select: { aiProviderRef: true, aiModel: true, aiAssignmentRev: true } })],
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      );
+      key = again ?? key;
+      // Only while the bot is still on this key: moved meanwhile, the number it was loaded with stays, and its report is dropped as old
+      if (now && now.aiProviderRef === ref) chosen = now;
+    };
+    if (health !== provider) await readAgain();
     const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
     // The bot's own model on this key; the bot server reads `model` and `supportsVision`, so it needs nothing new
     // For other people the lend to this universe decides which of the key's models may run (#575), as for any bot
-    const model = servedModel(bot, key, lent?.ok ? lent.lendModels : verdict.lendModels) ?? key.model;
+    const mayUse = lent?.ok ? lent.lendModels : verdict.lendModels;
+    // Models their provider refused are asked again now and then; the Brick is served another meanwhile and does not wait
+    const asking = askRefusedModelsIfDue(key, new Date(), () => checkAndRecord(key, { replaceOnly: true }));
+    // With "Stop replying" and nothing left to serve, the reply waits for that ask, as it does for a Down key: a model that is
+    // back answers the first person who writes
+    if (key.ifDown === 'stop' && noModelWorks(chosen, key, mayUse)) {
+      await waitForCheck(asking);
+      await readAgain();
+    } else void asking;
+    // Every model this Brick may use here is refused: the key can't answer it, so the owner's choice for a Down key applies
+    if (noModelWorks(chosen, key, mayUse)) {
+      if (key.ifDown === 'stop') return { status: 200, body: { source: 'resting', keyOwnerId: provider.ownerId, restingLine: RESTING_LINE } };
+      const answer = await universeAi();
+      return answer.status === 200 && answer.body.source === 'universe-ai' ? { status: 200, body: { ...answer.body, standingInFor: ref } } : answer;
+    }
+    const model = servedModel(chosen, key, mayUse) ?? key.model;
     return {
       status: 200,
       body: {
@@ -271,6 +317,9 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
           settings: model && model !== key.model ? settingsForModel(key, model) : key.settings,
         }),
         source: 'own-key',
+        // The number of the bot's choice of key and model this answer is for: a report of how the reply went names it back (POST /api/bots/:id/ai-health)
+        assignment: chosen.aiAssignmentRev,
+        keyVersion: keyVersionOf(key),
         keyOwnerId: provider.ownerId,
         keyKind: info?.kind ?? null,
         keyGroup: info?.group ?? null,
@@ -314,7 +363,7 @@ async function moveToUniverseAi(
   reason: keyof typeof MOVED_BECAUSE,
   keyOwner: string | null = null,
 ): Promise<BotAiCredentials> {
-  const moved = await prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: ref }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null } });
+  const moved = await prisma.bot.updateMany({ where: { id: bot.id, aiProviderRef: ref }, data: { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, aiAssignmentRev: { increment: 1 } } });
   // Who is told, and where the notice leads: the universe's owner and its page, or a Brick's owner and their AI keys
   const universe = bot.room?.world.universe ?? null;
   const tell = universe ? { userId: universe.ownerId, href: `/admin/universes/${universe.id}` } : bot.ownerId ? { userId: bot.ownerId, href: '/admin/you/ai-keys' } : null;

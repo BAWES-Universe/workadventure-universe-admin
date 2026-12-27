@@ -43,7 +43,7 @@ jest.mock('@/lib/app-connections', () => ({
 }));
 jest.mock('@/lib/brick-make', () => ({ ownerAskingThrough: jest.fn(async () => state.owner) }));
 jest.mock('@/lib/app-adapter', () => ({ getAdapter: () => (state.adapter ? {} : null) }));
-jest.mock('@/lib/app-adapter/settings', () => ({ readReadyMadeApps: jest.fn(async () => state.readyMade) }));
+jest.mock('@/lib/provider-apps/offers', () => ({ readyMadeToOffer: jest.fn(async () => state.readyMade) }));
 jest.mock('@/lib/github/app', () => ({ getGitHubApp: jest.fn(async () => (state.github ? { appId: 1 } : null)) }));
 
 import { offerableForBrick } from '@/lib/app-offerable';

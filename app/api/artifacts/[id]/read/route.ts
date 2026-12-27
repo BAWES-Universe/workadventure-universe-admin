@@ -1,4 +1,5 @@
-import { artifactRoute, readSchema } from '@/lib/artifact-http';
+import { measuredRoute } from '@/lib/artifact-analytics/routes';
+import { readSchema } from '@/lib/artifact-http';
 import { readArtifact } from '@/lib/artifact-service';
 
 export const runtime = 'nodejs';
@@ -12,6 +13,6 @@ export const runtime = 'nodejs';
  * `everyoneHere: true` is for a reply other people in the chat read too (game #1993): it reads only what all of them may
  * open, so its owner's "Just you" and what they have in another chat answer as if they were not there.
  */
-export const POST = artifactRoute('POST /api/artifacts/:id/read', 'bot', readSchema, (body, params) =>
+export const POST = measuredRoute('read', 'POST /api/artifacts/:id/read', 'bot', readSchema, (body, params) =>
   readArtifact({ ...body, artifactId: params.id }),
 );

@@ -15,7 +15,8 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => nul
 import { prisma } from '@/lib/db';
 import { seedGiveBackLimits, clearGiveBackLimits } from '../helpers/give-back-limits';
 import { memoryStore } from '../helpers/archive-store';
-import { setArchiveStoreForTests } from '@/lib/computer-archives';
+import { setArchiveStoreForTests, coldHoldKey, heldArchiveIds } from '@/lib/computer-archives';
+import { dropColdCopiesIfNewer } from '@/lib/computer-cold';
 import { createBrick } from '@/lib/brick-create';
 import { deleteBrick, removeGoneBricks, undoBrickDelete } from '@/lib/brick-delete';
 import { sweepPurges } from '@/lib/brick-purge';
@@ -43,7 +44,9 @@ import { CONTROL_TIMING } from '@/lib/computer-control';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { pauseJob } from '@/lib/computer-job-controls';
 import { controlInternals } from '@/lib/computer';
+import { showOwnersScreens, untilScreenWritten } from '@/lib/computer-screen-home';
 import { setPowerTimingForTests } from '@/lib/computer-power';
+import { FILES_LIST_COMMAND } from '@/lib/computer-files';
 import {
   computerView,
   continueWindDown,
@@ -76,6 +79,19 @@ import {
   takeOver,
   turnOffComputer,
 } from '@/lib/computer';
+
+/** The Home page statuses written to a pretend machine so far, oldest first (the writes run behind the call that asked, so a test waits for the one it expects). */
+const homeStatuses = (machine: { commands: { command: string }[] }): Array<{ state: string; title: string | null }> =>
+  machine.commands
+    .filter((entry) => entry.command.includes('now.js'))
+    .map((entry) => JSON.parse(/= (\{.*\});/.exec(Buffer.from(/printf %s '([^']+)'/.exec(entry.command)![1], 'base64').toString())![1]));
+const untilHomeStatus = async (machine: { commands: { command: string }[] }, wanted: (status: { state: string; title: string | null }) => boolean, from: number = 0): Promise<boolean> => {
+  for (let tries = 0; tries < 100; tries++) {
+    if (homeStatuses(machine).slice(from).some(wanted)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+};
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -445,10 +461,47 @@ run('a Brick’s computer, in a real database', () => {
       expect(names.indexOf('exec')).toBeLessThan(names.indexOf('rest'));
     });
 
+    it('writes the Home page again in the owner’s language once their game says it, on a computer that is awake', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' }, NOW);
+      if (!started.ok) throw new Error('did not start');
+      const seen = homeStatuses(provider).length;
+      await prisma.userPreference.create({ data: { userId: sara.id, key: 'language', value: 'ar-SA' } });
+      await showOwnersScreens(sara.id);
+      expect(await untilHomeStatus(provider, (status) => (status as { lang?: string }).lang === 'ar', seen)).toBe(true);
+    });
+
+    it('writes the Home page again in the owner’s language on an awake computer with no job', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' }, NOW);
+      if (!started.ok) throw new Error('did not start');
+      await finishJob(started.job.id, 'done', minutes(1));
+      await untilScreenWritten(sara.brickId);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { machine: 'working' } });
+      const seen = homeStatuses(provider).length;
+      await prisma.userPreference.create({ data: { userId: sara.id, key: 'language', value: 'ar-SA' } });
+      await showOwnersScreens(sara.id);
+      expect(await untilHomeStatus(provider, (status) => (status as { lang?: string }).lang === 'ar', seen)).toBe(true);
+    });
+
+    it('refreshes the Home page when a job ends while another job still holds the machine: it shows the one that holds it, not the one that ended', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const first = await startJob({ botId: sara.brickId, personId: sara.id, title: 'First job', writes: false }, NOW);
+      const second = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Second job', writes: false }, NOW);
+      if (!first.ok || !second.ok) throw new Error('did not start');
+      const seen = homeStatuses(provider).length;
+      await finishJob(first.job.id, 'done', minutes(1));
+      expect(await untilHomeStatus(provider, (status) => status.state === 'working' && status.title === 'Second job', seen)).toBe(true);
+      expect(homeStatuses(provider).slice(seen).some((status) => status.title === 'First job')).toBe(false);
+    });
+
     it('lists what is on the computer when the last job ends, for the Files list, and keeps the last list when a later listing fails', async () => {
       const sara = await person('sara');
       await giveComputer(sara.brickId, sara.id);
-      provider.execAnswer = (command) => (command === 'universe-files' ? { stdout: '12\t1794679965.5\tvisa/form.pdf\n3\t1794679000\tnotes.txt\n' } : {});
+      provider.execAnswer = (command) => (command === FILES_LIST_COMMAND ? { stdout: '12\t1794679965.5\tvisa/form.pdf\n3\t1794679000\tnotes.txt\n' } : {});
       const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
       if (!job.ok) throw new Error('no');
       expect((await computerView(sara.brickId, sara.id))?.files.list).toBeNull();
@@ -982,14 +1035,49 @@ run('a Brick’s computer, in a real database', () => {
       const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
       const b = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, NOW);
       if (!a.ok || !b.ok) throw new Error('no');
-      await finishJob(a.job.id, 'done', minutes(1));
+      // The first job is over without finishJob (which would start the waiting one itself): B stays queued and eligible until the two sweeps begin
+      await prisma.computerJob.update({ where: { id: a.job.id }, data: { status: 'done', endedAt: minutes(1) } });
+      const waiting = await prisma.computerJob.findUniqueOrThrow({ where: { id: b.job.id } });
+      expect(waiting.status).toBe('queued');
+      expect(await prisma.meterReservation.count({ where: { jobId: b.job.id, state: 'held' } })).toBe(0);
+      // A barrier at the job-start boundary (the first read of the try that starts a queued job): neither sweep goes on until both are there, so the two really race for the one room
+      // (Promise.all alone lets one sweep finish before the other begins). If the sweeps are ever serialised before this point the barrier gives up after a second and the test says so.
+      const original = prisma.computerJob.findUnique.bind(prisma.computerJob);
+      let arrived = 0;
+      let gaveUp = false;
+      let release: () => void = () => undefined;
+      const both = new Promise<void>((resolve) => (release = resolve));
+      const spy = jest.spyOn(prisma.computerJob, 'findUnique').mockImplementation(((args: { where?: { id?: string }; select?: Record<string, unknown> }) => {
+        const atStart = args?.where?.id === b.job.id && args.select !== undefined && Object.keys(args.select).join() === 'queueRank';
+        if (!atStart) return original(args as never);
+        arrived += 1;
+        if (arrived === 2) release();
+        return Promise.race([
+          both,
+          new Promise<void>((resolve) =>
+            setTimeout(() => {
+              // The give-up only counts when it fires before both sweeps arrived; after the release it is harmless
+              if (arrived < 2) gaveUp = true;
+              resolve();
+            }, 1000),
+          ),
+        ]).then(() => original(args as never));
+      }) as never);
+      try {
+        await Promise.all([sweepComputers(minutes(2)), sweepComputers(minutes(2))]);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(arrived).toBe(2);
+      // Neither sweep went on by the give-up: both were at the boundary together, so the race was real and not a sequential run
+      expect(gaveUp).toBe(false);
+      // Exactly one of the two started it, and its room is held once, not taken from the one that won by the one that lost
       const settled = await prisma.computerJob.findUniqueOrThrow({ where: { id: b.job.id } });
       expect(settled.status).toBe('running');
       expect(settled.reservationKey).not.toBeNull();
-      const room = await prisma.meterReservation.findUniqueOrThrow({ where: { reservationKey: settled.reservationKey as string } });
-      expect(room.state).toBe('held');
-      await Promise.all([sweepComputers(minutes(2)), sweepComputers(minutes(2))]);
-      expect((await prisma.meterReservation.findUniqueOrThrow({ where: { reservationKey: settled.reservationKey as string } })).state).toBe('held');
+      expect(await prisma.meterReservation.count({ where: { jobId: b.job.id, state: 'held' } })).toBe(1);
+      // The room that is held is the winner's own for this job: a sweep that lost and gave its room back must not have taken the shared one with it
+      expect(await prisma.meterReservation.findUniqueOrThrow({ where: { reservationKey: settled.reservationKey as string } })).toMatchObject({ state: 'held', jobId: b.job.id });
     });
 
     it('a Brick turned off while its machine was still being made does not end up awake with nobody holding it', async () => {
@@ -1164,11 +1252,22 @@ run('a Brick’s computer, in a real database', () => {
       if (!a.ok) throw new Error('no');
       // A rest that threw can still land for the provider's margin (shortened here): the row stays `resting`, claimed, and the stuck-rest sweep lets it go only once nothing of ours can land
       setPowerTimingForTests({ marginMs: 100 });
-      provider.failNext.rest = true;
-      await finishJob(a.job.id, 'done', minutes(1));
-      expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('resting');
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      setPowerTimingForTests(null);
+      try {
+        provider.failNext.rest = true;
+        await finishJob(a.job.id, 'done', minutes(1));
+        const resting = await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } });
+        expect(resting.machine).toBe('resting');
+        // The rest's own operation closes by itself once the margin is past: waited for on the operation's `done_at` (a bounded poll), not guessed from a delay, so a slow database cannot make the sweep find it still open
+        const closeBy = Date.now() + 10_000;
+        for (;;) {
+          const open = await prisma.$queryRaw<Array<{ n: bigint }>>`SELECT count(*) AS n FROM computer_power_ops WHERE provider_ref = ${resting.providerRef} AND done_at IS NULL`;
+          if (Number(open[0].n) === 0) break;
+          if (Date.now() > closeBy) throw new Error('The rest that threw never closed its operation');
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      } finally {
+        setPowerTimingForTests(null);
+      }
       await backdate([sara.brickId]);
       await sweepComputers(minutes(10));
       expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('resting');
@@ -1325,6 +1424,139 @@ run('a Brick’s computer, in a real database', () => {
       const again = await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(3));
       expect(again.ok && again.restoredFrom).toEqual(savedAt);
       expect(provider.calls.filter((call) => call.name === 'create')).toHaveLength(1);
+    });
+  });
+
+  describe('a computer that 0.5.7 brought back on an older copy', () => {
+    it('is remembered by a hold on the copies it skipped before the flag is cleared by a start after a save, so the clean-up keeps them (the copies made before the one it used, and after the return, are not held)', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!a.ok) throw new Error('no');
+      await finishJob(a.job.id, 'done', minutes(1));
+      const at = (ms: number) => new Date(Date.now() + ms);
+      const copy = async (generation: number, createdAt: Date) =>
+        (await prisma.computerArchive.create({ data: { botId: sara.brickId, generation, state: 'verified', objectKey: `computer-cold/${sara.brickId}/${generation}.x.ubc`, sha256: 'a'.repeat(64), verifiedAt: createdAt, createdAt } })).id;
+      const before = await copy(1, at(-3 * 3_600_000));
+      const used = await copy(2, at(-2 * 3_600_000));
+      const skipped = await copy(3, at(-90 * 60_000));
+      const after = await copy(4, at(-10 * 60_000));
+      // The return (by an Orbit that wrote no hold) was on the second copy; the files were saved since
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { olderCopyUsed: true, restoredFrom: at(-2 * 3_600_000), returnedAt: at(-60 * 60_000), filesSavedAt: at(-1000) } });
+      expect(await prisma.appSetting.count({ where: { key: coldHoldKey(sara.brickId) } })).toBe(0);
+      const b = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(3));
+      expect(b.ok).toBe(true);
+      // The flag is cleared (the files were saved after the return), and what it stood for is held
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false, restoredFrom: null });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
+      // So a clean-up after the next plain save leaves it, and takes the others (the copies it used and from before it, and the one made after the return: a plain save replaces those)
+      const saveBegan = at(60_000);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesSaveBeganAt: saveBegan } });
+      await dropColdCopiesIfNewer(sara.brickId, saveBegan);
+      const left = (await prisma.computerArchive.findMany({ where: { botId: sara.brickId }, select: { id: true } })).map((row) => row.id);
+      expect(left).toEqual([skipped]);
+      expect([before, used, after]).not.toContain(skipped);
+    });
+  });
+
+  // CodeRabbit on cd179a92 (Major): the wake from `broken` writes the files' date and clears the flag too, so it holds the skipped copies first
+  describe('a broken computer that 0.5.7 had brought back on an older copy', () => {
+    const brokenOnOlder = async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!a.ok) throw new Error('no');
+      await finishJob(a.job.id, 'done', minutes(1));
+      const at = (ms: number) => new Date(Date.now() + ms);
+      const copy = async (generation: number, createdAt: Date) =>
+        (await prisma.computerArchive.create({ data: { botId: sara.brickId, generation, state: 'verified', objectKey: `computer-cold/${sara.brickId}/${generation}.x.ubc`, sha256: 'a'.repeat(64), verifiedAt: createdAt, createdAt } })).id;
+      const usedAt = at(-2 * 3_600_000);
+      const used = await copy(1, usedAt);
+      const skipped = await copy(2, at(-90 * 60_000));
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { olderCopyUsed: true, restoredFrom: usedAt, returnedAt: at(-60 * 60_000) } });
+      // A later failed start marks the computer broken without touching what the return wrote
+      provider.failNext.wake = true;
+      expect(await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(2))).toEqual({ ok: false, reason: 'broken_start' });
+      expect((await computerView(sara.brickId, sara.id))?.machine).toBe('broken');
+      // The saved copy's date stands as the return left it (the newest copy's, from before the return): no save since, so only the wake from broken clears the flag
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesSavedAt: at(-100 * 60_000) } });
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: true });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([]);
+      return { sara, used, skipped, usedAt };
+    };
+
+    it('holds the skipped copy before the wake clears the flag, so a plain save after it does not take it', async () => {
+      const { sara, used, skipped } = await brokenOnOlder();
+      const again = await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(3));
+      expect(again.ok).toBe(true);
+      // The wake from broken says which day its files are from (the last saved copy's) and no longer says the return was on an older copy
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
+      const saveBegan = new Date(Date.now() + 60_000);
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesSaveBeganAt: saveBegan } });
+      await dropColdCopiesIfNewer(sara.brickId, saveBegan);
+      const left = (await prisma.computerArchive.findMany({ where: { botId: sara.brickId }, select: { id: true } })).map((row) => row.id);
+      expect(left).toEqual([skipped]);
+      expect(left).not.toContain(used);
+    });
+
+    it('keeps the flag and the date of the older copy together when the hold cannot be written, and the next wake holds and clears', async () => {
+      const { sara, skipped, usedAt } = await brokenOnOlder();
+      type Tx = { appSetting: { upsert: unknown } };
+      const through = prisma.$transaction.bind(prisma) as unknown as (fn: (tx: Tx) => Promise<unknown>) => Promise<unknown>;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: (tx: Tx) => Promise<unknown>) => through((tx) => fn(new Proxy(tx, {
+        get: (target, key, receiver) => (key === 'appSetting' ? new Proxy(target.appSetting, { get: (inner, name, innerReceiver) => (name === 'upsert' ? () => Promise.reject(new Error('the database is busy')) : Reflect.get(inner, name, innerReceiver)) }) : Reflect.get(target, key, receiver)),
+      })))) as never);
+      let c;
+      try {
+        c = await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(3));
+        if (!c.ok) throw new Error('no');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: true, restoredFrom: usedAt });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([]);
+      // The next start that clears it (a stop and a start after a save) holds first
+      await finishJob(c.job.id, 'done', minutes(4));
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesSavedAt: new Date(Date.now() - 500) } });
+      expect((await startJob({ botId: sara.brickId, personId: sara.id, title: 'D' }, minutes(6))).ok).toBe(true);
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
+    });
+  });
+
+  describe('a hold that cannot be written for a computer 0.5.7 brought back on an older copy', () => {
+    it('keeps the flag (and the date of the files) for the next start, which holds the copies and then clears it', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const a = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!a.ok) throw new Error('no');
+      await finishJob(a.job.id, 'done', minutes(1));
+      const at = (ms: number) => new Date(Date.now() + ms);
+      const usedAt = at(-2 * 3_600_000);
+      await prisma.computerArchive.create({ data: { botId: sara.brickId, generation: 1, state: 'verified', objectKey: `computer-cold/${sara.brickId}/1.x.ubc`, sha256: 'a'.repeat(64), verifiedAt: usedAt, createdAt: usedAt } });
+      const skipped = (await prisma.computerArchive.create({ data: { botId: sara.brickId, generation: 2, state: 'verified', objectKey: `computer-cold/${sara.brickId}/2.x.ubc`, sha256: 'a'.repeat(64), verifiedAt: at(-90 * 60_000), createdAt: at(-90 * 60_000) } })).id;
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { olderCopyUsed: true, restoredFrom: usedAt, returnedAt: at(-60 * 60_000), filesSavedAt: at(-1000) } });
+      // The hold is written inside a transaction: its client answers a write of the hold with an error
+      type Tx = { appSetting: { upsert: unknown } };
+      const through = prisma.$transaction.bind(prisma) as unknown as (fn: (tx: Tx) => Promise<unknown>) => Promise<unknown>;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((fn: (tx: Tx) => Promise<unknown>) => through((tx) => fn(new Proxy(tx, {
+        get: (target, key, receiver) => (key === 'appSetting' ? new Proxy(target.appSetting, { get: (inner, name, innerReceiver) => (name === 'upsert' ? () => Promise.reject(new Error('the database is busy')) : Reflect.get(inner, name, innerReceiver)) }) : Reflect.get(target, key, receiver)),
+      })))) as never);
+      let b;
+      try {
+        b = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(3));
+        if (!b.ok) throw new Error('no');
+      } finally {
+        spy.mockRestore();
+      }
+      await finishJob(b.job.id, 'done', minutes(4));
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesSavedAt: at(-500) } });
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: true, restoredFrom: usedAt });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([]);
+      expect((await startJob({ botId: sara.brickId, personId: sara.id, title: 'C' }, minutes(6))).ok).toBe(true);
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ olderCopyUsed: false });
+      expect(await heldArchiveIds(sara.brickId)).toEqual([skipped]);
     });
   });
 
@@ -2836,7 +3068,8 @@ run('a Brick’s computer, in a real database', () => {
       provider.failNext.wake = true;
       const second = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B', writes: false }, minutes(1));
       expect(second).toEqual({ ok: false, reason: 'broken_start' });
-      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ machine: 'waking' });
+      // The wake that failed may have started the machine, so it is stopped under the start's own ticket (Opus on #1040); the first job is not ended by the second start's failure
+      expect(await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).toMatchObject({ machine: 'stopped' });
       expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: first.job.id } })).toMatchObject({ status: 'running' });
     });
 
