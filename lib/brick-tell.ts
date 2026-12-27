@@ -27,6 +27,8 @@ export interface TellInput {
   card?: TellCard;
   /** Not said after this: for news that stops being true. */
   expiresAt?: Date;
+  /** The Brick in whose chat it was said, when this answers it: tried first, before the person's own Bricks. */
+  botId?: string;
 }
 
 export type TellingState = 'waiting' | 'said' | 'could-not';
@@ -37,10 +39,10 @@ const BRICKS_TRIED = 10;
 /** A person's own Brick that can speak to them. */
 const OWN_BRICK = { roomId: null, deletedAt: null, enabled: true } as const;
 
-export async function tellPerson(input: TellInput, db: Prisma.TransactionClient = prisma): Promise<void> {
+export async function tellPerson(input: TellInput, db: Pick<Prisma.TransactionClient, 'brickTelling'> = prisma): Promise<void> {
   const card = input.card ? { ...input.card, buttons: input.card.buttons.slice(0, 2) } : undefined;
   await db.brickTelling.createMany({
-    data: [{ userId: input.userId, key: input.key.slice(0, 200), text: input.text.slice(0, 1000), card: card as Prisma.InputJsonValue | undefined, expiresAt: input.expiresAt }],
+    data: [{ userId: input.userId, key: input.key.slice(0, 200), text: input.text.slice(0, 1000), card: card as Prisma.InputJsonValue | undefined, expiresAt: input.expiresAt, botId: input.botId }],
     skipDuplicates: true,
   });
 }
@@ -85,7 +87,7 @@ export async function tellingsToSay(now: Date = new Date(), limit = 50): Promise
     where: { saidAt: null, failedWhy: null, user: { matrixChatId: { not: null }, bricks: { some: OWN_BRICK } } },
     orderBy: { createdAt: 'asc' },
     take: limit,
-    select: { id: true, userId: true, text: true, card: true, user: { select: { matrixChatId: true } } },
+    select: { id: true, userId: true, text: true, card: true, botId: true, user: { select: { matrixChatId: true } } },
   });
   if (rows.length === 0) return [];
   const bricks = await prisma.bot.findMany({
@@ -94,7 +96,8 @@ export async function tellingsToSay(now: Date = new Date(), limit = 50): Promise
     select: { id: true, ownerId: true },
   });
   return rows.flatMap((row) => {
-    const botIds = bricks.filter((brick) => brick.ownerId === row.userId).slice(0, BRICKS_TRIED).map((brick) => brick.id);
+    const own = bricks.filter((brick) => brick.ownerId === row.userId).map((brick) => brick.id);
+    const botIds = [...(row.botId ? [row.botId] : []), ...own.filter((id) => id !== row.botId)].slice(0, BRICKS_TRIED);
     if (botIds.length === 0 || !row.user.matrixChatId) return [];
     return [{ id: row.id, matrixUserId: row.user.matrixChatId, botIds, text: row.text, card: (row.card ?? null) as TellCard | null }];
   });

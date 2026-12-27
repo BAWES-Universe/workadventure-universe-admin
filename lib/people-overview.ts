@@ -5,6 +5,9 @@ import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { getCodeJobLimits } from '@/lib/workbench/state';
 import { getMeterSettingsStrict } from '@/lib/meter';
 import { everyoneWaiting } from '@/lib/meter-requests';
+import { tellPerson } from '@/lib/brick-tell';
+import { noWords } from '@/lib/say-no';
+import { SHOWN_DAYS } from '@/lib/assistance';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
 import { peopleWithExtras, readExtraFor, type ExtraKind } from '@/lib/limit-extras';
@@ -12,7 +15,7 @@ import { usd } from '@/lib/grants-view';
 import { monthOf } from '@/lib/meter-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
 import { aloneFor } from '@/lib/people-extra';
-import { LOT_KEY, type PeopleList, type PeopleTab, type PersonDetail, type PersonRow, type StopKind } from '@/lib/people-overview-view';
+import { LOT_KEY, helpWords, type HelpView, type PeopleList, type PeopleTab, type PersonDetail, type PersonRow, type StopKind } from '@/lib/people-overview-view';
 
 /**
  * The People page: who a limit stopped lately, who is waiting for an answer, who has extra, and one person's limits. Reads only,
@@ -98,6 +101,36 @@ async function withExtra(now: Date): Promise<Map<string, Date>> {
   return until;
 }
 
+/**
+ * Requests for assistance that wait, or were answered lately: longest waiting first, then the latest answered. One the team began
+ * ("Message") is only listed once the person writes back.
+ */
+async function helpRequests(now: Date, personId?: string) {
+  const since = new Date(now.getTime() - SHOWN_DAYS * DAY);
+  const rows = await prisma.assistanceRequest.findMany({
+    where: { ...(personId ? { personId } : {}), OR: [{ waitingSince: { not: null } }, { answeredAt: { gte: since }, NOT: { ref: { startsWith: 'ask:' } } }] },
+    orderBy: [{ waitingSince: { sort: 'asc', nulls: 'last' } }, { answeredAt: 'desc' }],
+    include: { messages: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } },
+    take: 200,
+  });
+  const ids = [...new Set(rows.flatMap((row) => (row.answeredById ? [row.answeredById] : [])))];
+  const admins = ids.length ? await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, email: true } }) : [];
+  const names = new Map(admins.map((admin) => [admin.id, admin.name?.trim() || admin.email || 'Someone']));
+  return rows.map((row) => ({ ...row, answeredBy: row.waitingSince || !row.answeredById ? null : (names.get(row.answeredById) ?? 'Someone') }));
+}
+
+const helpView = (row: Awaited<ReturnType<typeof helpRequests>>[number]): HelpView => ({
+  id: row.id,
+  words: helpWords(row.about, row.app, row.ref),
+  wordsAr: helpWords(row.about, row.app, row.ref, true),
+  title: row.title,
+  line: row.line,
+  askedAt: (row.waitingSince ?? row.createdAt).toISOString(),
+  waitingSince: row.waitingSince?.toISOString() ?? null,
+  answeredBy: row.answeredBy,
+  messages: row.messages.map((message) => ({ fromTeam: message.fromTeam, text: message.text, at: message.createdAt.toISOString() })),
+});
+
 /** What a person who waits is shown as stopped by: what they asked for, so "Say no" and "Give extra" are about that. */
 function askedStop(what: string, askedAt: Date, newest: Stop | undefined): { kind: StopKind; at: Date } {
   const kind: StopKind = what === 'apps' ? 'instant' : what === 'replies' || what === 'storage' || what === 'tasks' ? what : 'computer';
@@ -105,10 +138,19 @@ function askedStop(what: string, askedAt: Date, newest: Stop | undefined): { kin
 }
 
 export async function listPeople(tab: PeopleTab, search: string, now: Date = new Date()): Promise<PeopleList> {
-  const [stops, extra, asks] = await Promise.all([recentStops(now), withExtra(now), everyoneWaiting()]);
+  const [stops, extra, asks, help] = await Promise.all([recentStops(now), withExtra(now), everyoneWaiting(), helpRequests(now)]);
   // Someone still waiting for an answer is listed however old the stop that made them ask. A person with two asks shows the older one
-  const waiting = new Map(asks.map((ask) => [ask.personId, { at: ask.createdAt, what: ask.what }]));
-  const stopped = new Set<string>([...stops.keys(), ...waiting.keys()]);
+  const waiting = new Map<string, { at: Date; what: string }>();
+  for (const ask of asks) if (!waiting.has(ask.personId)) waiting.set(ask.personId, { at: ask.createdAt, what: ask.what });
+  // The request each row speaks of: the longest waiting one, else the latest answered. One that has waited longer than their ask for more
+  // is what the row is about
+  const helped = new Map<string, (typeof help)[number]>();
+  for (const row of help) if (!helped.has(row.personId)) helped.set(row.personId, row);
+  const waitingSince = (id: string) => {
+    const times = [waiting.get(id)?.at, helped.get(id)?.waitingSince].filter((at): at is Date => !!at);
+    return times.length ? new Date(Math.min(...times.map((at) => at.getTime()))) : null;
+  };
+  const stopped = new Set<string>([...stops.keys(), ...waiting.keys(), ...helped.keys()]);
 
   const term = search.trim().slice(0, 100);
   const matches: Prisma.UserWhereInput = term ? { OR: [{ name: { contains: term, mode: 'insensitive' } }, { email: { contains: term, mode: 'insensitive' } }] } : {};
@@ -117,8 +159,8 @@ export async function listPeople(tab: PeopleTab, search: string, now: Date = new
   const users = await prisma.user.findMany({ where, select: { id: true, name: true, email: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...(ids ? {} : { take: PAGE + 1 }) });
   // Waiting people first, whoever has waited longest at the top, so more than one page of them never hides the oldest; then the newest
   // stop. The whole list is in order of name otherwise
-  const rank = (id: string) => (waiting.has(id) ? 0 : 1);
-  const order = (id: string) => waiting.get(id)?.at.getTime() ?? -(stops.get(id)?.at.getTime() ?? 0);
+  const rank = (id: string) => (waitingSince(id) ? 0 : 1);
+  const order = (id: string) => waitingSince(id)?.getTime() ?? -Math.max(stops.get(id)?.at.getTime() ?? 0, helped.get(id)?.answeredAt?.getTime() ?? 0);
   if (tab === 'stopped') users.sort((a, b) => rank(a.id) - rank(b.id) || order(a.id) - order(b.id));
   const shown = users.slice(0, PAGE);
   const wokas = await wokaLayersForMany(shown.map((user) => user.id)).catch(() => new Map<string, string[]>());
@@ -126,13 +168,17 @@ export async function listPeople(tab: PeopleTab, search: string, now: Date = new
   const people = shown.map((user): PersonRow => {
     const ask = waiting.get(user.id);
     const stop = ask ? askedStop(ask.what, ask.at, stops.get(user.id)) : stops.get(user.id);
+    const request = helped.get(user.id);
+    // Their ask for more speaks for the row only while it has waited longer than the request
+    const showHelp = !!request && !(ask && (!request.waitingSince || ask.at < request.waitingSince));
     return {
       id: user.id,
       name: user.name?.trim() || user.email || 'Someone',
       woka: wokas.get(user.id) ?? [],
       stop: stop ? { kind: stop.kind, at: stop.at.toISOString() } : null,
-      askedAt: ask?.at.toISOString() ?? null,
+      askedAt: waitingSince(user.id)?.toISOString() ?? null,
       extraUntil: extra.get(user.id)?.toISOString() ?? null,
+      help: showHelp ? { words: helpWords(request.about, request.app, request.ref), wordsAr: helpWords(request.about, request.app, request.ref, true), answeredBy: request.answeredBy } : null,
     };
   });
   // The heading speaks of this week; someone who has waited longer is listed and counted on the tab, not there
@@ -195,7 +241,7 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
   const person = await prisma.user.findFirst({ where: { id, isGuest: false }, select: { id: true, name: true, email: true, createdAt: true } });
   if (!person) return null;
   const month = monthOf(now);
-  const [usage, limits, code, settings, kept, apps, bricks, given, stops, extra, ask, wokas] = await Promise.all([
+  const [usage, limits, code, settings, kept, apps, bricks, given, stops, extra, ask, wokas, help] = await Promise.all([
     personUsage(id, now, viewerId),
     getUniverseAiReplyLimits(),
     getCodeJobLimits(),
@@ -212,6 +258,7 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
     // The one that has waited longest, as in the list
     prisma.meterRequest.findFirst({ where: { personId: id, answeredAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }),
     wokaLayersForMany([id]).catch(() => new Map<string, string[]>()),
+    helpRequests(now, id),
   ]);
 
   // Replies count in the window the person's first one opened; a window that has ended has nothing in it
@@ -232,6 +279,7 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
     stop: stop ? { kind: stop.kind, at: stop.at.toISOString() } : null,
     askedAt: ask?.createdAt.toISOString() ?? null,
     askId: ask?.id ?? null,
+    help: help.map(helpView),
     used: {
       replies: extra?.noLimit ? null : share(replies, perWindow),
       // From what is left, where it is known: spending drawn on an extra that has since ended used none of the usual allowance
@@ -246,8 +294,18 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
   };
 }
 
-/** "Say no": closes the one ask on screen, giving nothing; any other they have stays waiting. Answers 0 when it was answered already. */
+/**
+ * "Say no": closes the one ask on screen, giving nothing, and their Brick tells them once; any other ask of theirs stays waiting.
+ * Answers 0 when it was answered already.
+ */
 export async function sayNo(personId: string, askId: string, now: Date = new Date()): Promise<number> {
-  const { count } = await prisma.meterRequest.updateMany({ where: { id: askId, personId, answeredAt: null }, data: { answeredAt: now } });
-  return count;
+  const ask = await prisma.meterRequest.findFirst({ where: { id: askId, personId, answeredAt: null } });
+  if (!ask) return 0;
+  const { text, buttons } = await noWords(personId, ask.what, ask.timeZone, now);
+  return prisma.$transaction(async (tx) => {
+    const { count } = await tx.meterRequest.updateMany({ where: { id: askId, personId, answeredAt: null }, data: { answeredAt: now } });
+    // In the same save: an ask closed with "no" is one the person is told about
+    if (count) await tellPerson({ userId: personId, key: `no:${askId}`, text, card: buttons.length ? { buttons } : undefined, botId: ask.chatBotId ?? ask.askedByBrickId ?? undefined }, tx);
+    return count;
+  });
 }

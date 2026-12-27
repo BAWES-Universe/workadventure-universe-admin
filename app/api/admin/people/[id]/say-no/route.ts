@@ -5,7 +5,7 @@ import { sayNo } from '@/lib/people-overview';
 
 export const runtime = 'nodejs';
 
-/** POST /api/admin/people/:id/say-no `{ ask }` - closes that one ask of theirs, giving nothing. */
+/** POST /api/admin/people/:id/say-no `{ ask }` - closes that one ask of theirs, giving nothing; their Brick tells them. */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });

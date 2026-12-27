@@ -272,6 +272,10 @@ run('the People page', () => {
     expect(await endPersonExtra(noor, row.endKey!, admin)).toBe(false);
     expect(await endPersonExtra(lina, row.endKey!, admin)).toBe(true);
     expect(await endPersonExtra(lina, row.endKey!, admin)).toBe(false);
+    // Their Brick is told once, with what they can do next
+    expect(await prisma.brickTelling.findMany({ where: { userId: lina, key: `extra-ended:${row.endKey}` }, select: { text: true, card: true } })).toEqual([
+      { text: 'Your extra usage ended early. You don’t owe anything for what you used.', card: { buttons: [{ label: 'See usage', href: '#usage' }, { label: 'Ask for more', href: '#ask-more=replies' }] } },
+    ]);
     // Who ended it is kept, with the day it was to end
     expect(await prisma.limitExtra.findUnique({ where: { grantKey: row.endKey! }, select: { endedById: true, endsAt: true } })).toEqual({ endedById: admin.id, endsAt: new Date(soon) });
     expect(await extraFor(lina, 'replies', new Date())).toBe(0);
@@ -449,6 +453,7 @@ run('the People page', () => {
     expect(await endPersonExtra(noor, row.endKey!, admin)).toBe(false);
     expect(await endPersonExtra(person, row.endKey!, admin)).toBe(true);
     expect(await endPersonExtra(person, row.endKey!, admin)).toBe(false);
+    expect((await prisma.brickTelling.findFirstOrThrow({ where: { userId: person, key: `extra-ended:${row.endKey}` } })).card).toMatchObject({ buttons: [{ href: '#usage' }, { href: '#ask-more=computer' }] });
     expect(await holdCredit({ holdKey: `h2-${person}`, personId: person, category: 'computers', amountMicros: 1_000_000, chargeClass: 'computer_job', lotFilter: givenOnly }, new Date())).toMatchObject({ ok: false });
     const [lot] = await lotsOf(person);
     expect(lot.note).toContain(admin.id);

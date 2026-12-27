@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { keepTelling, tellingsToSay } from '@/lib/brick-tell';
 import { announceStops } from '@/lib/stops/announce';
+import { remindUnanswered } from '@/lib/assistance';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -30,6 +31,10 @@ export async function GET(request: NextRequest) {
     await announceStops().catch((error) => {
       Sentry.captureException(error, { tags: { area: 'stops' } });
       console.error('[Stops] Could not look for stops to tell:', error instanceof Error ? error.message : 'unknown');
+    });
+    await remindUnanswered().catch((error) => {
+      Sentry.captureException(error, { tags: { area: 'assistance' } });
+      console.error('[Assistance] Could not remind:', error instanceof Error ? error.message : 'unknown');
     });
     return NextResponse.json({ tellings: await tellingsToSay() }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {

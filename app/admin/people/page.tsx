@@ -16,6 +16,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Segmented } from "@/components/ui/choice";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 import { useReplacePage } from "@/app/admin/orbit-frame-context";
@@ -38,10 +39,12 @@ import {
   STOP_WORDS,
   STOP_WORDS_AR,
   giveKindOf,
+  type HelpView,
   type PeopleList,
   type PeopleTab,
   type PersonDetail,
   type PersonRow,
+  type StopKind,
 } from "@/lib/people-overview-view";
 import { useAdminLanguage } from "../use-admin-language";
 import { GiveExtra } from "./give-extra";
@@ -83,6 +86,77 @@ function Bar({ label, used }: { label: string; used: number | null }) {
   );
 }
 
+const ASKED_WHAT: Record<StopKind, string> = {
+  replies: "AI replies",
+  computer: "computer time",
+  apps: "App uses",
+  apps_shared: "App uses",
+  instant: "Instant Apps",
+  voice: "voice minutes",
+  voice_shared: "voice minutes",
+  tasks: "AI replies for goals and tasks",
+  storage: "Drive space",
+};
+
+const ASKED_WHAT_AR: Record<StopKind, string> = {
+  replies: "ردود الذكاء الاصطناعي",
+  computer: "وقت الكمبيوتر",
+  apps: "استخدام التطبيقات",
+  apps_shared: "استخدام التطبيقات",
+  instant: "التطبيقات الفورية",
+  voice: "دقائق الصوت",
+  voice_shared: "دقائق الصوت",
+  tasks: "ردود الذكاء الاصطناعي للأهداف والمهام",
+  storage: "مساحة في Drive",
+};
+
+/** When they asked, without the word that says so: the line already does. */
+const sinceWords = (iso: string, ar: boolean) => askedWords(iso, undefined, ar).replace(ar ? /^طلب / : /^Asked /, "");
+
+/** Someone who waits for an answer: what about, since when, and the next step. */
+function WaitingRow({
+  ar,
+  person,
+  selected,
+  onOpen,
+  onGive,
+}: {
+  ar: boolean;
+  person: PersonRow & { askedAt: string };
+  selected: boolean;
+  onOpen: () => void;
+  onGive: () => void;
+}) {
+  const what = person.stop ? (ar ? ASKED_WHAT_AR : ASKED_WHAT)[person.stop.kind] : "";
+  const about = person.help
+    ? (ar ? person.help.wordsAr : person.help.words)
+    : (ar ? `طلب المزيد من ${what}` : `Asked for more ${what}`).trim();
+  // No extra on the form adds Drive space or changes the share kept for goals and tasks
+  const gives = !person.help && giveKindOf(person.stop?.kind ?? null) !== null;
+  return (
+    <li className={cn("grid gap-2 rounded-[14px] border p-3", selected && "bg-primary/15")}>
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-current={selected || undefined}
+        className="flex w-full items-center gap-3 text-start"
+        data-testid="people-row"
+      >
+        <WokaAvatar layers={person.woka} name={person.name} size={48} round />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate font-semibold">{person.name}</span>
+          <span className="block break-words text-sm text-muted-foreground">
+            {about} · {sinceWords(person.askedAt, ar)}
+          </span>
+        </span>
+      </button>
+      <Button className="h-11 w-full" onClick={gives ? onGive : onOpen}>
+        {gives ? (ar ? "منح المزيد" : "Give extra") : ar ? "فتح" : "Open"}
+      </Button>
+    </li>
+  );
+}
+
 function Row({
   ar,
   person,
@@ -109,20 +183,15 @@ function Row({
         <WokaAvatar layers={person.woka} name={person.name} size={48} round />
         <span className="min-w-0 flex-1">
           <span className="block truncate font-semibold">{person.name}</span>
-          {person.stop && (
-            <span className="block text-sm text-muted-foreground">
-              {(ar ? STOP_WORDS_AR : STOP_WORDS)[person.stop.kind]}
+          {(person.help || person.stop) && (
+            <span className="block break-words text-sm text-muted-foreground">
+              {person.help ? (ar ? person.help.wordsAr : person.help.words) : (ar ? STOP_WORDS_AR : STOP_WORDS)[person.stop!.kind]}
             </span>
           )}
         </span>
         <span className="col-start-2 row-start-2 grid shrink-0 justify-items-start gap-0.5 text-sm text-muted-foreground sm:justify-items-end">
-          {person.askedAt ? (
-            <>
-              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-semibold text-amber-500">
-                {ar ? "بانتظارك" : "Waiting for you"}
-              </span>
-              <span>{askedWords(person.askedAt, undefined, ar)}</span>
-            </>
+          {person.help?.answeredBy ? (
+            <span>{ar ? `ردّ ${person.help.answeredBy}` : `Answered by ${person.help.answeredBy}`}</span>
           ) : (
             <>
               {person.stop && <span>{momentWords(person.stop.at, undefined, ar)}</span>}
@@ -138,6 +207,109 @@ function Row({
         />
       </button>
     </li>
+  );
+}
+
+/** A box to write in and "Send": an answer to their request, or a message about their ask. */
+function Write({
+  label,
+  send,
+  onSent,
+}: {
+  label: string;
+  send: (text: string) => ReturnType<typeof sendJson>;
+  onSent: () => void;
+}) {
+  const { ar } = useAdminLanguage();
+  const { addToast } = useToast();
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  async function submit() {
+    setSending(true);
+    const result = await send(text);
+    setSending(false);
+    if (!result.ok) {
+      addToast({
+        description: ar ? (result.status === 409 ? "ردّ عليه شخص آخر." : "تعذّر الإرسال.") : result.error ?? "That didn’t send.",
+        variant: "error",
+      });
+      // Someone else answered: show what they sent
+      if (result.status === 409) onSent();
+      return;
+    }
+    setText("");
+    addToast({ description: ar ? "أُرسل." : "Sent.", variant: "success", duration: 3000 });
+    onSent();
+  }
+  return (
+    <div className="grid gap-2">
+      <Textarea
+        aria-label={label}
+        placeholder={label}
+        maxLength={900}
+        dir="auto"
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+      />
+      <Button className="h-12" onClick={submit} disabled={sending || !text.trim()}>
+        {ar ? "إرسال" : "Send"}
+      </Button>
+    </div>
+  );
+}
+
+/** One "Request assistance": what stopped, what was written, and the answer. */
+function Help({
+  personId,
+  help,
+  onChanged,
+}: {
+  personId: string;
+  help: HelpView;
+  onChanged: () => void;
+}) {
+  const { ar } = useAdminLanguage();
+  return (
+    <section className="grid gap-2" data-testid="people-help">
+      <p className="text-sm text-muted-foreground">
+        {(ar ? help.wordsAr : help.words).split(" · ")[0]} ·{" "}
+        {momentWords(help.askedAt, undefined, ar).replace(/^Today/, "today")}
+      </p>
+      <div className="rounded-[14px] border px-4 py-3">
+        <p className="font-semibold" dir="auto">{help.title}</p>
+        {help.line && (
+          <p className="text-sm text-muted-foreground" dir="auto">{help.line}</p>
+        )}
+      </div>
+      {help.messages.map((message, index) => (
+        <p
+          key={index}
+          dir="auto"
+          className={cn(
+            "whitespace-pre-wrap break-words rounded-[14px] px-4 py-3 text-sm",
+            message.fromTeam ? "ms-6 bg-primary/15" : "me-6 bg-muted",
+          )}
+        >
+          {message.text}
+        </p>
+      ))}
+      {help.answeredBy && (
+        <p className="text-sm text-muted-foreground">
+          {ar ? `ردّ ${help.answeredBy}` : `Answered by ${help.answeredBy}`}
+        </p>
+      )}
+      <Write
+        label={ar ? "اكتب ردًا" : "Write an answer"}
+        send={(text) =>
+          sendJson(
+            `/api/admin/people/${encodeURIComponent(personId)}/answer`,
+            "POST",
+            { request: help.id, seen: help.waitingSince, text },
+          )
+        }
+        onSent={onChanged}
+      />
+    </section>
   );
 }
 
@@ -158,12 +330,15 @@ function Panel({
   const [saying, setSaying] = useState(false);
   const [showGiven, setShowGiven] = useState(false);
   const [ending, setEnding] = useState(false);
+  const [writing, setWriting] = useState(false);
   // The extra that "End it now" was tapped on: asked about once before anything is taken back
   const [endAsked, setEndAsked] = useState<PersonDetail["given"][number] | null>(null);
   const [exception, setException] = useState<{
     editing: ExceptionView | null;
   } | null>(null);
   const first = person.name.split(/\s+/)[0];
+  // Someone who asked for assistance and waits: their request comes first
+  const assisting = person.help.some((help) => help.waitingSince);
   const profile = `/admin/users/${encodeURIComponent(person.id)}`;
 
   async function sayNo() {
@@ -212,6 +387,15 @@ function Panel({
     setException({ editing: own ?? null });
   }
 
+  const helps = person.help.map((help) => (
+    <Help
+      key={help.id}
+      personId={person.id}
+      help={help}
+      onChanged={onChanged}
+    />
+  ));
+
   return (
     <div
       className={cn(card, "grid content-start gap-4 p-5")}
@@ -229,7 +413,16 @@ function Panel({
           <Link href={profile}>{ar ? "الملف الشخصي" : "Profile"}</Link>
         </Button>
       </div>
-      {person.stop && (
+      {/* Someone who asked for more: what, and since when. Otherwise what stopped them */}
+      {person.stop && person.askId && person.askedAt && (
+        <p className="text-sm text-muted-foreground" data-testid="people-ask">
+          {(ar ? ASKED_WHAT_AR : ASKED_WHAT)[person.stop.kind].replace(/^./, (letter) => letter.toUpperCase())} ·{" "}
+          {askedWords(person.askedAt, undefined, ar).replace(/^Asked/, "asked")}
+          {person.stop.kind === "computer" &&
+            (ar ? ". يستأنف العمل المتوقف تلقائيًا عند منح المزيد." : ". Work that stopped goes on by itself if you give more.")}
+        </p>
+      )}
+      {person.stop && !(person.askId && person.askedAt) && (
         <div
           className="rounded-[14px] bg-amber-500/10 px-4 py-3"
           data-testid="people-stop"
@@ -244,13 +437,29 @@ function Panel({
           </p>
         </div>
       )}
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(9rem,1fr))] gap-2">
+      {assisting && helps}
+      <div
+        className={cn(
+          "grid gap-2",
+          !person.askId && "grid-cols-[repeat(auto-fit,minmax(9rem,1fr))]",
+        )}
+      >
         {giveKindOf(person.stop?.kind ?? null) !== null && (
-          <Button className="h-12" onClick={onGive}>
+          <Button variant={assisting ? "outline" : "default"} className="h-12" onClick={onGive}>
             {ar ? "منح المزيد" : "Give extra"}
           </Button>
         )}
-        {person.askedAt && (
+        {person.askId && (
+          <Button
+            variant="outline"
+            className="h-12"
+            onClick={() => setWriting((open) => !open)}
+            aria-expanded={writing}
+          >
+            {ar ? `مراسلة ${first}` : `Message ${first}`}
+          </Button>
+        )}
+        {person.askId && (
           <Button
             variant="outline"
             className="h-12"
@@ -261,6 +470,23 @@ function Panel({
           </Button>
         )}
       </div>
+      {writing && person.askId && (
+        <Write
+          label={ar ? `اكتب إلى ${first}` : `Write to ${first}`}
+          send={(text) =>
+            sendJson(
+              `/api/admin/people/${encodeURIComponent(person.id)}/message`,
+              "POST",
+              { ask: person.askId, text },
+            )
+          }
+          onSent={() => {
+            setWriting(false);
+            onChanged();
+          }}
+        />
+      )}
+      {!assisting && helps}
       <div className="grid gap-3">
         <Bar label={ar ? "ردود الذكاء الاصطناعي" : "AI replies"} used={person.used.replies} />
         <Bar label={ar ? "وقت الكمبيوتر" : "Computer time"} used={person.used.computer} />
@@ -418,6 +644,7 @@ export default function PeoplePage() {
 
   function show(id: string) {
     openNow.current = id;
+    setGiving(false);
     setOpen(id);
     setPerson(null);
     readPerson(id);
@@ -463,6 +690,9 @@ export default function PeoplePage() {
   }
 
   const stopped = list?.counts.thisWeek ?? 0;
+  const waiting = (list?.people ?? []).filter(
+    (row): row is PersonRow & { askedAt: string } => row.askedAt !== null,
+  );
   return (
     <div lang={lang} dir={dir} className="grid grid-cols-1 gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -526,7 +756,7 @@ export default function PeoplePage() {
       {!failed && !list && <LoadingRows label={ar ? "الأشخاص" : "people"} rows={3} />}
       {list && (
         <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,24rem)]">
-          <div className={cn(card, "p-2", open && "hidden lg:block")}>
+          <div className={cn(card, "min-w-0 p-2", open && "hidden lg:block")}>
             {list.people.length === 0 ? (
               <p className="p-4 text-sm text-muted-foreground">
                 {search
@@ -539,15 +769,35 @@ export default function PeoplePage() {
               </p>
             ) : (
               <ul className="grid gap-1">
-                {list.people.map((row) => (
-                  <Row
+                {waiting.length > 0 && (
+                  <li className="px-3 pt-2 text-sm text-muted-foreground">
+                    {ar ? `بانتظارك · ${waiting.length}` : `Waiting for you · ${waiting.length}`}
+                  </li>
+                )}
+                {waiting.map((row) => (
+                  <WaitingRow
                     ar={ar}
                     key={row.id}
                     person={row}
                     selected={row.id === open}
                     onOpen={() => show(row.id)}
+                    onGive={() => {
+                      show(row.id);
+                      setGiving(true);
+                    }}
                   />
                 ))}
+                {list.people
+                  .filter((row) => row.askedAt === null)
+                  .map((row) => (
+                    <Row
+                      ar={ar}
+                      key={row.id}
+                      person={row}
+                      selected={row.id === open}
+                      onOpen={() => show(row.id)}
+                    />
+                  ))}
               </ul>
             )}
             {list.more && (
