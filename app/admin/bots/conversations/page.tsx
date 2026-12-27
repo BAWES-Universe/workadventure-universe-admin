@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import type { BotsConversation } from '@prisma/client';
 import { useRouter } from 'next/navigation';
 import AuthLink from '@/app/admin/auth-link';
 import {
@@ -28,7 +29,7 @@ interface Conversation {
     name: string | null;
     uuid: string;
   } | null;
-  messages: any;
+  messages: BotsConversation['messages'];
   messageCount: number;
   startedAt: Date;
   endedAt: Date;
@@ -164,7 +165,7 @@ export default function ConversationsBrowsePage() {
     
     switch (endReason) {
       case 'user_left': return 'User Left';
-      case 'bot_shutdown': return 'Bot Shutdown';
+      case 'bot_shutdown': return 'Brick Shutdown';
       case 'timeout': return 'Timeout';
       case 'manual': return 'Manual';
       default: return endReason;
@@ -178,14 +179,14 @@ export default function ConversationsBrowsePage() {
       <PageHeader
         kind="bot"
         title="Conversations"
-        context={<span>What players and bots said to each other, across every bot.</span>}
+        context={<span>What players and Bricks said to each other, across every Brick.</span>}
       />
 
       <FilterRow label="Filter conversations" className="lg:grid-cols-5">
         <ApplyFilter
           id="botId"
-          label="Bot ID"
-          placeholder="Bot ID"
+          label="Brick ID"
+          placeholder="Brick ID"
           value={botIdInput}
           onChange={setBotIdInput}
           onApply={() => setFilters({ ...filters, botId: botIdInput, page: 1 })}
@@ -214,7 +215,7 @@ export default function ConversationsBrowsePage() {
 
       {hiddenCount > 0 && (
         <p className="text-sm text-muted-foreground" role="status">
-          {hiddenCount.toLocaleString()} {hiddenCount === 1 ? 'conversation' : 'conversations'} not shown: bot chat telemetry is off for {hiddenCount === 1 ? 'the bot' : 'their bots'}.
+          {hiddenCount.toLocaleString()} {hiddenCount === 1 ? 'conversation' : 'conversations'} not shown: Brick chat telemetry is off for {hiddenCount === 1 ? 'the Brick' : 'their Bricks'}.
         </p>
       )}
 
@@ -227,7 +228,7 @@ export default function ConversationsBrowsePage() {
             No conversations match these filters.
           </p>
         ) : (
-          <EmptyCard kind="bot" title="No conversations yet." text="Conversations show up here once players talk to a bot." />
+          <EmptyCard kind="bot" title="No conversations yet." text="Conversations show up here once players talk to a Brick." />
         ))
       ) : (
             <>
@@ -237,7 +238,7 @@ export default function ConversationsBrowsePage() {
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead>Bot ID</TableHead>
+                      <TableHead>Brick ID</TableHead>
                       <TableHead>Player</TableHead>
                       <TableHead>Messages</TableHead>
                       <TableHead>Duration</TableHead>
@@ -321,7 +322,7 @@ export default function ConversationsBrowsePage() {
                       <div className="space-y-3">
                         <div className="flex items-start justify-between">
                           <div className="space-y-1">
-                            <div className="text-sm font-medium text-muted-foreground">Bot ID</div>
+                            <div className="text-sm font-medium text-muted-foreground">Brick ID</div>
                             <AuthLink
                               href={`/admin/bots/${conv.botId}`}
                               className="text-primary hover:underline font-mono text-sm font-semibold"

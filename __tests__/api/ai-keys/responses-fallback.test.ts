@@ -80,7 +80,7 @@ describe('Add key: a model that refuses the tiny request on its Responses route'
     provider(() => reply(200), () => reply(400, 'invalid'));
     const response = await post({ kind: 'openai', apiKey: 'sk-abcdef4f2a' });
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: 'OpenAI answered, but gpt-big can’t use tools, which bots need.' });
+    expect(await response.json()).toEqual({ error: 'OpenAI answered, but gpt-big can’t use tools, which Bricks need.' });
     expect(db.botsAiProvider.create).not.toHaveBeenCalled();
   });
 });
@@ -128,7 +128,7 @@ describe('Edit key: a model that refuses the tiny request on its Responses route
 
   it('still says it cannot call tools when its plain request answers', async () => {
     provider(() => reply(200), () => reply(400, 'invalid'));
-    expect(await editSavedKey('maker', 'key-2', { model: 'gpt-big' })).toEqual({ ok: false, status: 400, message: 'gpt-big can’t use tools, which bots need.' });
+    expect(await editSavedKey('maker', 'key-2', { model: 'gpt-big' })).toEqual({ ok: false, status: 400, message: 'gpt-big can’t use tools, which Bricks need.' });
     expect(db.botsAiProvider.updateMany).not.toHaveBeenCalled();
   });
 });

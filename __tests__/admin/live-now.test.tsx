@@ -75,7 +75,7 @@ describe('Live now', () => {
     const cards = screen.getAllByTestId('live-place');
     expect(cards.map((card) => within(card).getByRole('heading').textContent)).toEqual(['Main Hall', 'Arcade']);
     expect(within(cards[0]).getByText('You’re here')).toBeTruthy();
-    expect(within(cards[0]).getByText('2 bots')).toBeTruthy();
+    expect(within(cards[0]).getByText('2 Bricks')).toBeTruthy();
     // People only in the count and the faces: the bots are the chip, not "+2".
     expect(within(cards[0]).getByText('2 here')).toBeTruthy();
     expect(within(cards[0]).queryByText('+2')).toBeNull();
@@ -220,7 +220,7 @@ describe('The Live now strip', () => {
     expect(strip.getAttribute('href')).toBe('/admin/live');
     // Two people in the hall and one in the arcade; the hall's two bots are named apart.
     expect(within(strip).getByText('3 people live in 2 rooms')).toBeTruthy();
-    expect(within(strip).getByText('Main Hall and Arcade · 2 bots')).toBeTruthy();
+    expect(within(strip).getByText('Main Hall and Arcade · 2 Bricks')).toBeTruthy();
   });
 
   it('names three rooms and counts the rest past four', () => {
@@ -236,7 +236,7 @@ describe('The Live now strip', () => {
     const one: LiveView = { ...view, places: [place('solo', 'Solo', BAWES, [person('Dana')], { bots: 1 })] };
     const { container, unmount } = render(<LiveStrip view={one} />);
     expect(within(container).getByText('1 person live in 1 room')).toBeTruthy();
-    expect(within(container).getByText('Solo · 1 bot')).toBeTruthy();
+    expect(within(container).getByText('Solo · 1 Brick')).toBeTruthy();
     unmount();
     const none = render(<LiveStrip view={{ available: true, generatedAt: 1, places: [], botRooms: [], people: [] }} />);
     expect(none.container.textContent).toBe('');

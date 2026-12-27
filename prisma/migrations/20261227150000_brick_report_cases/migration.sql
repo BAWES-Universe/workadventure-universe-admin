@@ -47,7 +47,7 @@ BEGIN
     SELECT "state", "reopened_by_note" INTO held FROM "brick_report_problems" WHERE "id" = arrived.case_id FOR NO KEY UPDATE;
     IF held."state" = 'fixed' THEN
       UPDATE "brick_report_problems"
-         SET "state" = 'new', "came_back" = true, "reopened_by_note" = true, "state_at" = (now() AT TIME ZONE 'utc'), "last_seen_at" = arrived.latest
+         SET "state" = 'new', "came_back" = true, "reopened_by_note" = true, "state_at" = (now() AT TIME ZONE 'utc'), "last_seen_at" = arrived.latest, "live_at" = NULL
        WHERE "id" = arrived.case_id;
     END IF;
     IF held."state" = 'fixed' OR held."reopened_by_note" THEN

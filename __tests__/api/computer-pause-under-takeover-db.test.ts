@@ -17,6 +17,7 @@ jest.mock('@/lib/computer-browser-profile', () => {
 
 import { prisma } from '@/lib/db';
 import { seedGiveBackLimits } from '../helpers/give-back-limits';
+import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
@@ -371,9 +372,12 @@ run('Post-0.5.0: a pause during a take-over leader\'s stop waits for the compute
       { timeout: 30_000 },
     );
     await lockTaken;
-    setTimeout(() => release(), 3_000);
     const asked = new Date(job.stretchStarted!.getTime() + 60_000);
-    expect(await pauseJobAs(job.id, 'person', asked)).toMatchObject({ ok: true, kind: 'held' });
+    const pausing = pauseJobAs(job.id, 'person', asked);
+    // The 3 s start once the pause really stands at the lock: timed from before the ask, a slow start would leave under 3 s of wait, which counts as 2
+    await waitUntilBlockedOnLock();
+    setTimeout(() => release(), 3_100);
+    expect(await pausing).toMatchObject({ ok: true, kind: 'held' });
     await holder;
     const pause = await prisma.computerJobPause.findUniqueOrThrow({ where: { jobId_n: { jobId: job.id, n: 1 } } });
     expect(pause.at.getTime()).toBeGreaterThanOrEqual(asked.getTime() + 2_800);

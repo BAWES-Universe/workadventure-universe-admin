@@ -136,10 +136,10 @@ describe('reading one Brick (GET /api/bots/:id)', () => {
   it.each([
     ['another person', OMAR],
     ['a super admin', ROOT],
-  ])('answers %s as for a bot that does not exist', async (_who, person) => {
+  ])('answers %s as for a Brick that does not exist', async (_who, person) => {
     const response = await getBot(request(`/api/bots/${BRICK_ID}`, person), params());
     expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({ error: 'Bot not found' });
+    expect(await response.json()).toEqual({ error: 'Brick not found' });
   });
 
   it('answers someone who is not signed in as for a bot that does not exist', async () => {
@@ -152,9 +152,9 @@ describe('reading one Brick (GET /api/bots/:id)', () => {
 describe('the room editor’s save and delete (PUT and DELETE /api/bots/:id)', () => {
   it.each([
     ['its owner', SARA, BRICK_HAS_NO_ROOM],
-    ['the bot server', 'token', BRICK_HAS_NO_ROOM],
-    ['another person', OMAR, 'Bot not found'],
-    ['a super admin', ROOT, 'Bot not found'],
+    ['the Brick server', 'token', BRICK_HAS_NO_ROOM],
+    ['another person', OMAR, 'Brick not found'],
+    ['a super admin', ROOT, 'Brick not found'],
   ] as const)('does not save a Brick for %s', async (_who, who, error) => {
     const response = await putBot(request(`/api/bots/${BRICK_ID}`, who, { method: 'PUT', body: { name: 'Renamed' } }), params());
     expect(response.status).toBe(404);
@@ -173,9 +173,9 @@ describe('the room editor’s save and delete (PUT and DELETE /api/bots/:id)', (
 
   it.each([
     ['its owner', SARA, BRICK_HAS_NO_ROOM],
-    ['the bot server', 'token', BRICK_HAS_NO_ROOM],
-    ['another person', OMAR, 'Bot not found'],
-    ['a super admin', ROOT, 'Bot not found'],
+    ['the Brick server', 'token', BRICK_HAS_NO_ROOM],
+    ['another person', OMAR, 'Brick not found'],
+    ['a super admin', ROOT, 'Brick not found'],
   ] as const)('does not delete a Brick for %s', async (_who, who, error) => {
     const response = await deleteBot(request(`/api/bots/${BRICK_ID}`, who, { method: 'DELETE' }), params());
     expect(response.status).toBe(404);
@@ -207,11 +207,11 @@ describe('what a bot server reads (GET /api/bots/configuration)', () => {
   });
 
   it.each([
-    ['the bot server', 'token', BRICK_HAS_NO_ROOM],
+    ['the Brick server', 'token', BRICK_HAS_NO_ROOM],
     ['its owner', SARA, BRICK_HAS_NO_ROOM],
-    ['another person', OMAR, 'Bot not found'],
-    ['a super admin', ROOT, 'Bot not found'],
-  ] as const)('has no configuration in the room bot shape for a Brick, asked by %s', async (_who, who, error) => {
+    ['another person', OMAR, 'Brick not found'],
+    ['a super admin', ROOT, 'Brick not found'],
+  ] as const)('has no configuration in the room Brick shape for a Brick, asked by %s', async (_who, who, error) => {
     const response = await getConfiguration(request(`/api/bots/configuration/${BRICK_ID}`, who), params());
     expect(response.status).toBe(404);
     expect(await response.json()).toEqual({ error });
@@ -223,9 +223,9 @@ describe('the bot server’s save and delete (POST /api/bots/configuration, DELE
 
   it.each([
     ['its owner', SARA, BRICK_HAS_NO_ROOM],
-    ['the bot server', 'token', BRICK_HAS_NO_ROOM],
-    ['another person', OMAR, 'Bot not found'],
-    ['a super admin', ROOT, 'Bot not found'],
+    ['the Brick server', 'token', BRICK_HAS_NO_ROOM],
+    ['another person', OMAR, 'Brick not found'],
+    ['a super admin', ROOT, 'Brick not found'],
   ] as const)('does not put a Brick in the room the save names, for %s', async (_who, who, error) => {
     const response = await saveConfiguration(request('/api/bots/configuration', who, { method: 'POST', body }));
     expect(response.status).toBe(404);
@@ -235,9 +235,9 @@ describe('the bot server’s save and delete (POST /api/bots/configuration, DELE
 
   it.each([
     ['its owner', SARA, BRICK_HAS_NO_ROOM],
-    ['the bot server', 'token', BRICK_HAS_NO_ROOM],
-    ['another person', OMAR, 'Bot not found'],
-    ['a super admin', ROOT, 'Bot not found'],
+    ['the Brick server', 'token', BRICK_HAS_NO_ROOM],
+    ['another person', OMAR, 'Brick not found'],
+    ['a super admin', ROOT, 'Brick not found'],
   ] as const)('does not delete a Brick for %s', async (_who, who, error) => {
     const response = await deleteConfiguration(request(`/api/bots/configuration/${BRICK_ID}`, who, { method: 'DELETE' }), params());
     expect(response.status).toBe(404);
@@ -257,7 +257,7 @@ describe('a super admin’s pages', () => {
   it('does not open a Brick’s page (GET /api/admin/bots/:id)', async () => {
     const response = await getBotPage(request(`/api/admin/bots/${BRICK_ID}`, ROOT), params());
     expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({ error: 'Bot not found' });
+    expect(await response.json()).toEqual({ error: 'Brick not found' });
     expect(db.botsAiUsage.findMany).not.toHaveBeenCalled();
     expect(db.botsAiUsage.aggregate).not.toHaveBeenCalled();
   });
