@@ -498,12 +498,13 @@ run('usage for people, and cost for us, in a real database', () => {
       expect((await checkReplyAllowance(sara.brickId, { userId: 'guest-x', isGuest: true, source: 'universe-ai' }, NOW)).allowed).toBe(false);
     });
 
-    it('is one line on the Usage page while it runs, and says nothing about how it was given', async () => {
+    it('is one line on the Usage page while it runs; a billed one also says its price, and never the note or whether it was paid', async () => {
       const sara = await person('sara');
-      await recordGrant({ grantKey: `g-${tag}-3`, personId: sara.id, settlement: 'to_bill', multiplier: 5, startsAt: days(-1), endsAt: days(10), givenById: sara.id, note: 'Agreed on 11 Nov' });
+      await recordGrant({ grantKey: `g-${tag}-3`, personId: sara.id, settlement: 'to_bill', multiplier: 5, startsAt: days(-1), endsAt: days(10), givenById: sara.id, note: 'Agreed on 11 Nov', priceCents: 1999 });
       const usage = await memberUsage(sara.id, NOW);
       expect(usage.extra).toEqual({ until: days(10).toISOString() });
-      expect(JSON.stringify(usage)).not.toMatch(/bill|agreed|gift/i);
+      expect(usage.bills).toEqual([{ grantKey: `g-${tag}-3`, until: days(10).toISOString(), price: '$19.99' }]);
+      expect(JSON.stringify(usage)).not.toMatch(/agreed|gift|paid/i);
     });
 
     it('measures the bar against the raised limit, and a window that is full under the usual has room', async () => {
