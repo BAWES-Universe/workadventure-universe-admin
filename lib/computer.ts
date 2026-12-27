@@ -3202,12 +3202,20 @@ async function listOnceBricks(botId: string, jobId: string, providerRef: string,
     let back = false;
     for (let tries = 0; !back && tries < LATE_LIST_TRIES; tries += 1) back = await untilBricks(botId);
     if (!back) return;
-    const row = await prisma.brickComputer.findUnique({ where: { botId } });
-    if (row?.providerRef !== providerRef || row.machine !== 'working' || !(await agentMayAct(botId))) return;
-    if ((await prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } })) > 0) return;
-    const listed = await provider.exec(providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
-    if (listed.exitCode !== 0 || listed.truncated) return;
-    const taken = parseFilesList(listed.stdout, new Date());
+    const jobs = () => prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } });
+    // A look, like the inventory's (keepInventory): a take over waits for it, and what it saw is dropped when control moved, or a job started, while it was read
+    const taken = await readBesideJob(botId, async (stillOn) => {
+      const list = await underLookLock(botId, async (inTime) => {
+        const row = await prisma.brickComputer.findUnique({ where: { botId } });
+        if (row?.providerRef !== providerRef || row.machine !== 'working' || !(await agentMayAct(botId)) || (await jobs()) > 0 || !stillOn() || !inTime()) return null;
+        const listed = await provider.exec(providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
+        const after = await prisma.brickComputer.findUnique({ where: { botId } });
+        if (after?.controlState !== 'agent' || after.controlEpoch !== row.controlEpoch || (await jobs()) > 0) return null;
+        return listed.exitCode === 0 && !listed.truncated ? parseFilesList(listed.stdout, new Date()) : null;
+      });
+      return list === 'fenced' ? null : list;
+    });
+    if (!taken) return;
     await keepFilesList(botId, providerRef, taken);
     await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endFiles: taken as unknown as Prisma.InputJsonValue } });
   } catch (error) {
