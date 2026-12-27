@@ -19,6 +19,7 @@ import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { GET as readSignIn, PUT as saveSignIn, POST as checkAddress } from '@/app/api/admin/apps-sign-in/[key]/route';
 import { GET as findApps } from '@/app/api/admin/apps-find/route';
 import { POST as connectReadyMadeApp } from '@/app/api/me/apps/ready-made/route';
+import { POST as addApp } from '@/app/api/me/apps/route';
 import { GET as appPage } from '@/app/api/me/apps/directory/[key]/route';
 import { GET as catalog } from '@/app/api/me/apps/catalog/route';
 import { offerableForBrick } from '@/lib/app-offerable';
@@ -57,13 +58,13 @@ const restore = (name: string, value: string | undefined) => {
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 
 /** The app at the address: a 401 that points at its sign-in, and a registration that hands out a client. */
-function appAnswers(options: { register?: boolean; base?: string } = {}) {
+function appAnswers(options: { register?: boolean; base?: string; methods?: string[] | null } = {}) {
   const base = options.base ?? `https://auth.${tag}.example`;
   mockApp.mockImplementation(async (url: string) => {
     if (url.endsWith('/mcp') || url === `https://api.${tag}.example/`) return new Response('', { status: 401, headers: { 'WWW-Authenticate': `Bearer resource_metadata="${base}/resource"` } });
     if (url === `${base}/resource`) return json({ authorization_servers: [base] });
     if (url === `${base}/.well-known/oauth-authorization-server`) {
-      return json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, ...(options.register === false ? {} : { registration_endpoint: `${base}/register` }), scopes_supported: ['read', 'offline_access'], token_endpoint_auth_methods_supported: ['none'] });
+      return json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, ...(options.register === false ? {} : { registration_endpoint: `${base}/register` }), scopes_supported: ['read', 'offline_access'], ...(options.methods === null ? {} : { token_endpoint_auth_methods_supported: options.methods ?? ['none'] }) });
     }
     if (url === `${base}/register`) return json({ client_id: 'registered-client' }, 201);
     return json({}, 404);
@@ -245,7 +246,7 @@ run('an App with its own sign-in, in a real database', () => {
   it('asks to register first when the app registers nobody, and takes the Client ID brought back', async () => {
     appAnswers({ register: false });
     const refused = await turnOn();
-    expect(refused).toEqual({ status: 422, body: { code: 'register', developerUrl: null, message: `Attio ${tag} wants Universe to register first.` } });
+    expect(refused).toEqual({ status: 422, body: { code: 'register', developerUrl: null, help: expect.stringMatching(/^[A-Za-z0-9_-]+$/), message: `Attio ${tag} wants Universe to register first.` } });
     expect(await entry()).toBeNull();
     const saved = await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', clientSecret: 'very-secret' });
     expect(saved.status).toBe(200);
@@ -360,7 +361,10 @@ run('an App with its own sign-in, in a real database', () => {
   it('says an https address whose sign-in is not https is not secure', async () => {
     appAnswers({ base: `http://auth.${tag}.example` });
     expect((await turnOn()).status).toBe(409);
-    expect((await save({ on: true, serverUrl: ADDRESS, acceptInsecure: true })).status).toBe(200);
+    // No registration over http, whatever was accepted: the client's secret would come back over it
+    expect((await save({ on: true, serverUrl: ADDRESS, acceptInsecure: true })).body.code).toBe('register');
+    expect(mockApp.mock.calls.map(([url]) => url).filter((url: string) => url.endsWith('/register'))).toEqual([]);
+    expect((await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', acceptInsecure: true })).status).toBe(200);
     setAdapterForTests(adapter());
     expect((await page()).ownSignIn).toEqual({ host: `mcp.${tag}.example`, secure: false });
     expect((await offerableForBrick(brick, `sara-${tag}`, `attio ${tag}`))!.find((app) => app.key === KEY)?.ownSignIn).toEqual({ host: `mcp.${tag}.example`, secure: false });
@@ -427,6 +431,53 @@ run('an App with its own sign-in, in a real database', () => {
     const started = await (await startBrickSignIn(request(`/api/bots/${brick}/mcp-servers/${grant.id}/oauth/start`), params({ id: brick, serverId: grant.id }))).json();
     expect(new URL(started.authorizeUrl).searchParams.get('resource')).toBe(moved);
     expect(await prisma.appConnection.findUnique({ where: { id: made } })).toMatchObject({ serverUrl: moved });
+  });
+
+  const kept = async (id: string) => {
+    const row = (await prisma.appConnection.findUnique({ where: { id } }))!;
+    return { row, config: JSON.parse(decryptApiKey(row.authConfig!)) as Record<string, unknown> };
+  };
+
+  it('takes new codes when its person signs in again, and keeps the sign-in that works until then', async () => {
+    setAdapterForTests(adapter());
+    appAnswers({ register: false });
+    await save({ on: true, serverUrl: ADDRESS, clientId: 'first', clientSecret: 'first-secret' });
+    const made = (await connect()).body.id!;
+    const before = await kept(made);
+    await prisma.appConnection.update({ where: { id: made }, data: { authConfig: encryptApiKey(JSON.stringify({ ...before.config, accessToken: 'token', refreshToken: 'refresh' })) } });
+    await save({ on: true, serverUrl: ADDRESS, clientId: 'second', clientSecret: 'second-secret' });
+
+    // "Connect" alone leaves a sign-in that works as it is
+    await connect();
+    expect((await kept(made)).config).toMatchObject({ clientId: 'first', accessToken: 'token' });
+
+    const generation = (await kept(made)).row.signInGeneration;
+    asSara();
+    const started = await (await startSignIn(request(`/api/me/apps/${made}/sign-in`), params({ connectionId: made }))).json();
+    expect(new URL(started.authorizeUrl).searchParams.get('client_id')).toBe('second');
+    const after = await kept(made);
+    expect(after.config).toMatchObject({ clientId: 'second', clientSecret: 'second-secret', accessToken: 'token', refreshToken: 'refresh', issuedTo: { clientId: 'first', clientSecret: 'first-secret' } });
+    // Writing the new setup and beginning the sign-in each move the count: a sign-in begun on the old setup cannot finish on the new one
+    expect(after.row.signInGeneration).toBe(generation + 2);
+  });
+
+  it('sends a typed secret the way the App says it takes it', async () => {
+    const typed = async (methods: string[] | undefined) => {
+      appAnswers({ register: false, methods: methods ?? null });
+      await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', clientSecret: 'very-secret' });
+      return (JSON.parse(decryptApiKey((await entry())!.authConfig!)) as { tokenAuthMethod?: string }).tokenAuthMethod;
+    };
+    expect(await typed(['client_secret_basic'])).toBe('client_secret_basic');
+    expect(await typed(undefined)).toBe('client_secret_basic');
+    expect(await typed(['client_secret_basic', 'client_secret_post'])).toBeUndefined();
+  });
+
+  it('cannot be connected by the list’s own route, which does not check who may use the App', async () => {
+    await turnOn();
+    asSara();
+    const response = await addApp(request('/api/me/apps', { method: 'POST', body: { catalogKey: KEY } }));
+    expect(response.status).toBe(404);
+    expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(0);
   });
 
   it('says nothing of its own sign-in to a person whose ready-made one was lost, since that is made again the ready-made way', async () => {

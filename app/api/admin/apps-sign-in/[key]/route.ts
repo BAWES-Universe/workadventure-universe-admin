@@ -4,6 +4,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { saveOwnSignIn } from '@/lib/app-own-sign-in';
 import { checkConnectAddress, readConnectPage } from '@/lib/app-connect-page';
+import { sealRegisterHelp } from '@/lib/app-register-help';
 import { isAppKey } from '@/lib/provider-apps/key';
 import { listBricks } from '@/lib/brick-default';
 import { getPlayOrigin } from '@/lib/origin-policy';
@@ -67,7 +68,10 @@ export async function PUT(request: NextRequest, { params }: Params) {
     const outcome = await saveOwnSignIn({ key, ...parsed.data });
     if (outcome.status === 'unknown_app') return notFound();
     if (outcome.status === 'insecure') return NextResponse.json({ code: 'insecure' }, { status: 409 });
-    if (outcome.status === 'register') return NextResponse.json({ code: 'register', developerUrl: outcome.developerUrl, message: outcome.message }, { status: 422 });
+    // With what the steps need: an App that offers registration and then refuses it still checks as working, so the page cannot find out by checking
+    if (outcome.status === 'register') {
+      return NextResponse.json({ code: 'register', developerUrl: outcome.developerUrl, help: sealRegisterHelp(key, outcome.developerUrl), message: outcome.message }, { status: 422 });
+    }
     if (outcome.status === 'refused') return NextResponse.json({ message: outcome.message }, { status: 422 });
     return NextResponse.json(outcome.view);
   } catch (error) {

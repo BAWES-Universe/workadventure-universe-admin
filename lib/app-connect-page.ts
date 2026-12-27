@@ -5,7 +5,8 @@ import { codesEnded } from '@/lib/app-codes-ended';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { readOwnSignIn, type OwnSignInView } from '@/lib/app-own-sign-in';
 import { sealRegisterHelp, universeToRegister } from '@/lib/app-register-help';
-import { findSignIn, type DiscoveryFetch } from '@/lib/mcp/oauth-discovery';
+import type { DiscoveryFetch } from '@/lib/mcp/oauth-discovery';
+import { signInOf } from '@/lib/mcp/sign-in-of';
 import { findMcpLink } from '@/lib/mcp/find-link';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { sameSite } from '@/lib/mcp/sites';
@@ -119,7 +120,7 @@ export async function checkConnectAddress(key: string, typed: string, now: Date 
   }
   if (!createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'none' }).success) return { status: 'none', reason: 'not_public' };
 
-  const found = await findSignIn(serverUrl, fetcher).catch(() => null);
+  const found = await signInOf(serverUrl, fetcher).catch(() => null);
   if (!found) return { status: 'none', reason: 'no_sign_in' };
 
   const at = { serverUrl, tokenHost: new URL(found.tokenUrl).host, tokenElsewhere: !sameSite(found.authorizeUrl, found.tokenUrl), checkedAt: now.toISOString() };

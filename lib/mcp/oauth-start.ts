@@ -46,7 +46,7 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
   let redirectUrl = input.redirectUrl ?? searchParams.get('redirectUrl');
   if (redirectUrl) {
     // Validate redirectUrl against allowed origins to prevent open redirect
-    const allowedOrigins = [requestOrigin, ...(process.env.CORS_ALLOWED_ORIGINS || '').split(',').filter(Boolean)];
+    const allowedOrigins = [requestOrigin, ...(process.env.CORS_ALLOWED_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean)];
     const isAllowed = allowedOrigins.some((origin) => {
       try {
         return new URL(redirectUrl!).origin === origin;
@@ -56,7 +56,7 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
     });
     if (!isAllowed) redirectUrl = `${requestOrigin}${fallbackPath}`;
   } else {
-    const origin = process.env.CORS_ALLOWED_ORIGINS?.split(',')[0] || requestOrigin;
+    const origin = process.env.CORS_ALLOWED_ORIGINS?.split(',')[0]?.trim() || requestOrigin;
     redirectUrl = `${origin}${fallbackPath}`;
   }
 

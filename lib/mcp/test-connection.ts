@@ -345,7 +345,11 @@ async function closeSession(session: { id: string; origin: string; url: string }
 }
 
 /** Calls initialize and tools/list on an app's link with its stored sign-in (decrypted here only), through the same address guards at every hop. */
-export async function testMcpConnection(server: { serverUrl: string; authType: string; authConfig: string | null; headers?: Record<string, string> | null }): Promise<{
+export async function testMcpConnection(
+  server: { serverUrl: string; authType: string; authConfig: string | null; headers?: Record<string, string> | null },
+  /** The caller's own deadline: every request of the check ends with it, besides its own time limit. */
+  options: { signal?: AbortSignal } = {},
+): Promise<{
   success: boolean;
   toolCount: number;
   toolNames: string[];
@@ -427,6 +431,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
     return { success: false, toolCount: 0, toolNames: [], error: unsendable };
   }
 
+  const limit = (): AbortSignal => (options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000));
   let session: { id: string; origin: string; url: string } | null = null;
   let protocolVersion: string | null = null;
   let unknownVersion: string | null = null;
@@ -478,7 +483,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         method: 'POST',
         headers: withSession(url, headers),
         body,
-        signal: AbortSignal.timeout(10000),
+        signal: limit(),
       });
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get('location');
@@ -520,7 +525,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         method: 'POST',
         headers: withSession(server.serverUrl, headers),
         body,
-        signal: AbortSignal.timeout(10000),
+        signal: limit(),
       });
 
       // Handle redirect via the same SSRF-safe followRedirect

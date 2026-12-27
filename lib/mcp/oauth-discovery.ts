@@ -42,6 +42,29 @@ export interface FoundSignIn {
   source: 'mcp_401' | 'well_known';
 }
 
+/** As many redirects as an address is followed through. */
+const MOST_HOPS = 5;
+
+type Init = Parameters<DiscoveryFetch>[1];
+
+/**
+ * A request that follows redirects itself, each one checked like the first and never from https down to http, and says which address the
+ * answer came from. A caller's `fetcher` that follows none behaves the same as one that does.
+ */
+async function follow(fetcher: DiscoveryFetch, url: string, init: Init): Promise<{ response: Response; from: string }> {
+  let from = url;
+  for (let hop = 0; ; hop += 1) {
+    const response = await fetcher(from, init);
+    const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+    if (!location) return { response, from };
+    await response.body?.cancel().catch(() => undefined);
+    if (hop >= MOST_HOPS) throw new Error('Too many redirects');
+    const next = new URL(location, from);
+    if (!isExternalUrl(next.toString()) || (from.startsWith('https:') && next.protocol !== 'https:')) throw new Error('Redirect to an address that is not allowed');
+    from = next.toString();
+  }
+}
+
 /** Return true when `ip` belongs to a private / reserved range. */
 export function isPrivateIp(ip: string): boolean {
   if (/^127\.\d+\.\d+\.\d+$/.test(ip)) return true;
@@ -125,7 +148,7 @@ export function isExternalUrl(url: string): boolean {
  * Looks for authorization_endpoint / authorizationUrl, token_endpoint / tokenUrl,
  * registration_endpoint, and scopes_supported.
  */
-function extractOAuthMetadata(body: Record<string, unknown>): OAuthMetadata | null {
+function extractOAuthMetadata(body: Record<string, unknown>): PublishedMetadata | null {
   if (!body || typeof body !== 'object') return null;
 
   // JSON-RPC error format: { error: { code, message, data: { authorizationUrl, ... } } }
@@ -156,6 +179,7 @@ function extractOAuthMetadata(body: Record<string, unknown>): OAuthMetadata | nu
     scopes_supported: (errorData.scopes_supported as string[]) ?? null,
     revocation_endpoint: (errorData.revocation_endpoint as string) ?? null,
     token_endpoint_auth_methods_supported: (errorData.token_endpoint_auth_methods_supported as string[]) ?? null,
+    issuer: errorData.issuer,
   };
 }
 
@@ -204,12 +228,12 @@ type PublishedMetadata = OAuthMetadata & { issuer?: unknown; publishedAt?: strin
  */
 async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: DiscoveryFetch): Promise<PublishedMetadata | null> {
   try {
-    const response = await fetcher(url, { signal });
+    const { response, from } = await follow(fetcher, url, { signal });
     if (response.ok) {
       const metadata = await response.json() as Record<string, unknown>;
       // Direct hit: has OAuth authorization server endpoints
       if (metadata.authorization_endpoint || metadata.token_endpoint) {
-        return { ...(metadata as unknown as OAuthMetadata), publishedAt: url };
+        return { ...(metadata as unknown as OAuthMetadata), publishedAt: from };
       }
       // RFC 9728 protected resource metadata: follow authorization_servers chain
       if (metadata.authorization_servers && Array.isArray(metadata.authorization_servers)) {
@@ -217,11 +241,11 @@ async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: Dis
           try {
             const asUrl = `${server.replace(/\/$/, '')}/.well-known/oauth-authorization-server`;
             if (!isExternalUrl(asUrl)) continue;
-            const asResponse = await fetcher(asUrl, { signal: AbortSignal.timeout(5000) });
+            const { response: asResponse, from: asFrom } = await follow(fetcher, asUrl, { signal: AbortSignal.timeout(5000) });
             if (asResponse.ok) {
               const asMetadata = await asResponse.json() as Record<string, unknown>;
               if (asMetadata.authorization_endpoint || asMetadata.token_endpoint) {
-                return { ...(asMetadata as unknown as OAuthMetadata), publishedAt: asUrl };
+                return { ...(asMetadata as unknown as OAuthMetadata), publishedAt: asFrom };
               }
             }
           } catch {
@@ -250,7 +274,7 @@ function getPreferredAuthMethod(supported: string[] | null): string {
 }
 
 /** Whether the issuer's own page (RFC 8414, or OpenID's) says it is that issuer and takes codes at this token address. */
-async function namesTokenAddress(issuer: string, tokenUrl: string, fetcher: DiscoveryFetch): Promise<boolean> {
+export async function namesTokenAddress(issuer: string, tokenUrl: string, fetcher: DiscoveryFetch): Promise<boolean> {
   const bare = (address: string) => address.replace(/\/+$/, '');
   let pages: string[];
   try {
@@ -262,7 +286,7 @@ async function namesTokenAddress(issuer: string, tokenUrl: string, fetcher: Disc
   for (const page of pages) {
     if (!isExternalUrl(page)) continue;
     try {
-      const response = await fetcher(page, { signal: AbortSignal.timeout(5000) });
+      const { response } = await follow(fetcher, page, { signal: AbortSignal.timeout(5000) });
       if (!response.ok) continue;
       const said = (await response.json()) as { issuer?: unknown; token_endpoint?: unknown };
       if (typeof said.issuer === 'string' && bare(said.issuer) === bare(issuer)) return said.token_endpoint === tokenUrl;
@@ -289,7 +313,7 @@ function webPage(value: unknown): string | null {
 }
 
 /** The sign-in of the app at this address, or null when it says nothing about one (or names an internal address). */
-export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Promise<FoundSignIn | null> {
+export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, options: { challenge?: string | null } = {}): Promise<FoundSignIn | null> {
   const parsedServerUrl = new URL(serverUrl);
   const baseUrl = `${parsedServerUrl.protocol}//${parsedServerUrl.host}`;
 
@@ -300,10 +324,11 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Pr
 
   // Step 1: Connect to the MCP server with a JSON-RPC initialize request.
   // If the server returns 401, the body or headers may contain OAuth metadata.
-  let wwwAuthenticateHeader: string | null = null;
+  // A challenge the caller got from a later request (a server that answers the first message to anyone) stands when this one has none
+  let wwwAuthenticateHeader: string | null = options.challenge ?? null;
 
   try {
-    const mcpResponse = await fetcher(serverUrl, {
+    const { response: mcpResponse, from } = await follow(fetcher, serverUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -324,14 +349,17 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch): Pr
     });
 
     // Save WWW-Authenticate header regardless of how we got here
-    wwwAuthenticateHeader = mcpResponse.headers.get('WWW-Authenticate');
+    wwwAuthenticateHeader = mcpResponse.headers.get('WWW-Authenticate') ?? wwwAuthenticateHeader;
 
     if (mcpResponse.status === 401) {
       // Try to parse the 401 body for OAuth metadata
       try {
         const body = await mcpResponse.json() as Record<string, unknown>;
         metadata = extractOAuthMetadata(body);
-        if (metadata) metadataSource = 'mcp_401';
+        if (metadata) {
+          metadata.publishedAt = from;
+          metadataSource = 'mcp_401';
+        }
       } catch {
         // Body wasn't JSON — check headers
       }
@@ -423,7 +451,8 @@ export async function registerClient(serverUrl: string, found: FoundSignIn, call
   } catch {
     registrationAllowed = false;
   }
-  if (!registrationAllowed) return null;
+  // The answer carries the new client's secret, so only over https
+  if (!registrationAllowed || new URL(registrationEndpoint).protocol !== 'https:') return null;
 
   try {
     const preferredAuthMethod = getPreferredAuthMethod(authMethodsSupported);
@@ -433,9 +462,8 @@ export async function registerClient(serverUrl: string, found: FoundSignIn, call
       grant_types: ['authorization_code'],
       response_types: ['code'],
     };
-    // For "none" auth method, don't include token_endpoint_auth_method
-    // (omitting it is equivalent). For other methods, set it explicitly.
-    if (preferredAuthMethod !== 'none') registrationBody.token_endpoint_auth_method = preferredAuthMethod;
+    // Always said, "none" too: left out, it means client_secret_basic (RFC 7591)
+    registrationBody.token_endpoint_auth_method = preferredAuthMethod;
 
     const response = await fetcher(registrationEndpoint, {
       method: 'POST',
@@ -447,7 +475,9 @@ export async function registerClient(serverUrl: string, found: FoundSignIn, call
     const registration = (await response.json()) as Record<string, unknown>;
     const clientId = (registration.client_id as string) ?? null;
     if (!clientId) return null;
-    return { clientId, clientSecret: (registration.client_secret as string) ?? null, authMethod: preferredAuthMethod };
+    // The App may give the client another method than the one asked for, and says so
+    const given = registration.token_endpoint_auth_method;
+    return { clientId, clientSecret: (registration.client_secret as string) ?? null, authMethod: typeof given === 'string' && given ? given : preferredAuthMethod };
   } catch {
     // Registration failed: manual credentials required
     return null;

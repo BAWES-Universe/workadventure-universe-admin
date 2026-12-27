@@ -2,8 +2,9 @@ import { managesConnection } from '@/lib/app-team-access';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { normalizeExpiresIn } from '@/lib/mcp/oauth-token';
-import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
+import { addClientAuth, normalizeExpiresIn } from '@/lib/mcp/oauth-token';
+import { checkOutboundUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
+import { namesTokenAddress } from '@/lib/mcp/oauth-discovery';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
@@ -30,6 +31,10 @@ interface OAuthConfig {
   revocationUrl?: string;
   /** Who the sign-in said it is when it was looked up (RFC 8414). */
   issuer?: string | null;
+  /** Set when the App takes the client's secret only as a Basic header. */
+  tokenAuthMethod?: string | null;
+  /** The client the stored tokens were issued to, while a newer client waited for this sign-in (lib/app-own-sign-in.ts). */
+  issuedTo?: unknown;
 }
 
 /**
@@ -196,11 +201,14 @@ export async function GET(request: NextRequest) {
     }
 
     // RFC 9207: a return that names its issuer must name the one kept for this sign-in, or be of the site the code is sent to. With no
-    // issuer kept, only the second holds.
+    // issuer kept (a sign-in set up before it was), the issuer's own page may name the token address instead.
     const from = searchParams.get('iss');
     const bare = (address: string) => address.replace(/\/+$/, '');
     const kept = oauthConfig.issuer ? bare(oauthConfig.issuer) : null;
-    if (from && bare(from) !== kept && !sameSite(from, oauthConfig.tokenUrl)) {
+    const belongs = async (issuer: string): Promise<boolean> =>
+      sameSite(issuer, oauthConfig.tokenUrl) ||
+      (!kept && issuer.startsWith('https://') && (await namesTokenAddress(issuer, oauthConfig.tokenUrl, (url, init) => pinnedFetch(url, init))));
+    if (from && bare(from) !== kept && !(await belongs(from))) {
       console.error('[OAuthCallback] The return came from another sign-in than the one set up');
       if (redirectUrl) return popupRedirect(openerBase, { oauth: 'error', message: 'sign_in_mismatch' });
       return new NextResponse('This sign-in did not match its setup, so it was not completed.', { status: 400 });
@@ -251,7 +259,8 @@ export async function GET(request: NextRequest) {
       oauthConfig.clientSecret ?? null,
       tokenExchangeRedirectUri,
       codeVerifier,
-      tokenResource
+      tokenResource,
+      oauthConfig.tokenAuthMethod
     );
 
     if (!tokenResponse) {
@@ -266,6 +275,7 @@ export async function GET(request: NextRequest) {
     const updatedOAuthConfig: OAuthConfig = {
       clientId: oauthConfig.clientId,
       clientSecret: oauthConfig.clientSecret,
+      tokenAuthMethod: oauthConfig.tokenAuthMethod,
       scopes: oauthConfig.scopes || '',
       authorizeUrl: oauthConfig.authorizeUrl,
       tokenUrl: oauthConfig.tokenUrl,
@@ -386,6 +396,8 @@ async function storeAuthorizedTokens(
       refreshToken: authorized.refreshToken,
       expiresAt: authorized.expiresAt,
       reconnectRequired: undefined,
+      // These tokens are the current client's
+      issuedTo: undefined,
     };
   }
   return 'busy';
@@ -427,18 +439,16 @@ async function exchangeCodeForTokens(
   clientSecret: string | null,
   redirectUri: string,
   codeVerifier?: string,
-  resource?: string
+  resource?: string,
+  tokenAuthMethod?: string | null
 ): Promise<{ access_token: string; refresh_token?: string; expires_in?: number } | null> {
   try {
     const body = new URLSearchParams();
     body.set('grant_type', 'authorization_code');
     body.set('code', code);
-    body.set('client_id', clientId);
     // clientSecret is optional — public OAuth clients (PKCE) have no secret
     // Only send it if present; omitting it signals a public client per RFC 6749 §2.1
-    if (clientSecret != null) {
-      body.set('client_secret', clientSecret);
-    }
+    const clientHeaders = addClientAuth(body, { clientId, clientSecret, tokenAuthMethod });
     body.set('redirect_uri', redirectUri);
     if (codeVerifier) {
       body.set('code_verifier', codeVerifier);
@@ -452,6 +462,7 @@ async function exchangeCodeForTokens(
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Accept': 'application/json',
+        ...clientHeaders,
       },
       body: body.toString(),
       // A redirect would carry the code and client secret to a destination the

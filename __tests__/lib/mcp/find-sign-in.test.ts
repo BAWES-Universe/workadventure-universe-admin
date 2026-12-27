@@ -1,4 +1,4 @@
-import { findSignIn, type DiscoveryFetch } from '@/lib/mcp/oauth-discovery';
+import { findSignIn, registerClient, type DiscoveryFetch, type FoundSignIn } from '@/lib/mcp/oauth-discovery';
 import { sameSite } from '@/lib/mcp/sites';
 
 /** The issuer an address names for its sign-in, and the page it names for developers. */
@@ -71,6 +71,74 @@ describe('the page for developers a sign-in names', () => {
     ['something that is not text', 7],
   ])('is dropped when it is %s', async (_what, value) => {
     expect(await page(value)).toBeNull();
+  });
+});
+
+describe('an address that sends elsewhere', () => {
+  const to = (location: string) => new Response('', { status: 308, headers: { location } });
+  const metadata = { authorization_endpoint: 'https://acme.com/authorize', token_endpoint: 'https://acme.com/token' };
+  const moved = (location: string): DiscoveryFetch => async (url, init) => {
+    if (url === 'https://acme.com/mcp') return to(location);
+    if (url === 'https://mcp.acme.com/mcp' && init?.method === 'POST') return new Response(JSON.stringify({ error: { data: { ...metadata, issuer: 'https://acme.com' } } }), { status: 401 });
+    return new Response('', { status: 404 });
+  };
+
+  it('is followed, and what a refusal there says is read, its issuer too', async () => {
+    expect(await findSignIn('https://acme.com/mcp', moved('https://mcp.acme.com/mcp'))).toMatchObject({ tokenUrl: 'https://acme.com/token', issuer: 'https://acme.com', source: 'mcp_401' });
+  });
+
+  it.each([
+    ['to plain http', 'http://mcp.acme.com/mcp'],
+    ['to an internal address', 'https://10.0.0.1/mcp'],
+  ])('is not followed %s', async (_what, location) => {
+    const asked: string[] = [];
+    const fetcher = moved(location);
+    expect(await findSignIn('https://acme.com/mcp', (url, init) => (asked.push(url), fetcher(url, init)))).toBeNull();
+    expect(asked).not.toContain(location);
+  });
+
+  it('is followed for the pages that describe the sign-in', async () => {
+    const found = await findSignIn('https://mcp.acme.com/mcp', async (url) => {
+      if (url === 'https://mcp.acme.com/.well-known/oauth-authorization-server') return to('https://acme.com/sign-in-metadata');
+      if (url === 'https://acme.com/sign-in-metadata') return json(metadata);
+      return new Response('', { status: 401 });
+    });
+    expect(found?.tokenUrl).toBe('https://acme.com/token');
+  });
+});
+
+describe('registering at an App', () => {
+  const found = (over: Partial<FoundSignIn> = {}): FoundSignIn => ({
+    authorizeUrl: 'https://acme.com/authorize',
+    tokenUrl: 'https://acme.com/token',
+    registrationEndpoint: 'https://acme.com/register',
+    scopesSupported: null,
+    authMethodsSupported: ['none'],
+    revocationUrl: null,
+    documentationUrl: null,
+    issuer: null,
+    source: 'well_known',
+    ...over,
+  });
+  const register = async (over: Partial<FoundSignIn>, answer: Record<string, unknown> = {}) => {
+    const sent: Array<Record<string, unknown>> = [];
+    const client = await registerClient('https://mcp.acme.com/mcp', found(over), 'https://orbit.example.test/callback', async (_url, init) => {
+      sent.push(JSON.parse(init?.body ?? '{}'));
+      return json({ client_id: 'c', ...answer }, 201);
+    });
+    return { client, sent };
+  };
+
+  it('always says how the secret will be sent, "none" too', async () => {
+    expect((await register({})).sent[0].token_endpoint_auth_method).toBe('none');
+  });
+
+  it('takes the way the App gave the client over the one asked for', async () => {
+    expect((await register({ authMethodsSupported: ['client_secret_post'] }, { token_endpoint_auth_method: 'client_secret_basic' })).client?.authMethod).toBe('client_secret_basic');
+  });
+
+  it('is not done over plain http', async () => {
+    expect(await register({ registrationEndpoint: 'http://acme.com/register' })).toEqual({ client: null, sent: [] });
   });
 });
 
