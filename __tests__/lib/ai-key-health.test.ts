@@ -1532,6 +1532,12 @@ describe('health is kept for each model', () => {
       expect(await checkKey({ ...two, model: null }, { askChat: true, sent: 'deepseek-v4-pro' })).toMatchObject({ ok: false, busy: true, refused: ['deepseek-v4-pro'] });
     });
 
+    it('with nothing refused, a provider that only gives server errors is still Down as stopped', async () => {
+      says(failing, failing);
+      expect(await checkKey(two, { askChat: true })).toMatchObject({ ok: false, reason: 'stopped' });
+      expect(await checkKey({ ...two, model: null }, { askChat: true })).toMatchObject({ ok: false, reason: 'stopped' });
+    });
+
     it('a marked model that fails holds nothing up, and no credit on every model is still the account’s', async () => {
       says(broke, failing);
       const marked = { ...two, settings: { kind: 'deepseek', refusedModels: { 'deepseek-v4-pro': '2026-12-25T00:00:00.000Z' } } };
