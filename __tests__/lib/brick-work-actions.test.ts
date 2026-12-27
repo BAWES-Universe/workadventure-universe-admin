@@ -101,6 +101,36 @@ describe('work approvals', () => {
     expect(card).toMatchObject({ status: 'ended', reason: 'dead_run' });
   });
 
+  it.each(['tap', 'claim', 'finish', 'read'])('counts a deadline that passed while the %s waited for the job', async (step) => {
+    jest.useFakeTimers().setSystemTime(now);
+    try {
+      const { action } = await propose();
+      let attemptId = '';
+      if (step === 'claim' || step === 'finish') await approve(action.id);
+      if (step === 'finish') {
+        const taken = await take(action.id);
+        if (!taken.claimed) throw Error('No claim');
+        attemptId = taken.attemptId;
+      }
+      // The lock is held by someone else until after every deadline
+      jest.mocked(privatePeers).mockImplementationOnce(async () => {
+        jest.setSystemTime(later);
+        return { fromId: start, toId: proof.toId, toName: 'Test' };
+      });
+      if (step === 'tap') {
+        expect((await decide(start, action.id, { actorKey: userId, decision: 'approve', revision: 1 })).outcome).toBe('expired');
+      }
+      if (step === 'claim') expect(await claim(start, action.id)).toMatchObject({ claimed: false, reason: 'stale' });
+      if (step === 'finish') {
+        await finishAttempt(start, action.id, { attemptId, outcome: 'succeeded' });
+        expect(db.requests[0].status).toBe('running');
+      }
+      if (step === 'read') expect((await readRequest(start, action.id)).status).toBe('closed');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('parks the run, never grants more, allows one dispatcher and resumes once after the saved action', async () => {
     const { action } = await propose();
     expect(action.work).toEqual({ roomId, toId: proof.toId, matrixUserId: card.matrixUserId });
