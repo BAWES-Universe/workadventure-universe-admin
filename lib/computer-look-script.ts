@@ -647,6 +647,14 @@ def bare(raw):
 def table_mark(raw):
     return '|' if raw.count('|') >= 2 else '\t' if '\t' in raw else None
 
+# A folder called nothing but the word for a secret
+SECRET_FOLDER = re.compile(r'(?i)(?:password|passwd|passphrase|passcode|secret|credential|token|api[_ -]?key|private[_ -]?key)s?')
+
+def holds_passwords(name):
+    """The file's own name speaks of passwords or keys, or a folder over it is named for them and nothing else."""
+    folders, own = os.path.split(name)
+    return bool(speaks(own)) or any(SECRET_FOLDER.fullmatch(folder) for folder in folders.split('/'))
+
 def judged(handle, name):
     """Each line of a file as it may be shown, with what a search may match in it: (shown, findable). A private key block is hidden from its first line to its last, and so is a secret written over several lines."""
     in_key = False
@@ -660,7 +668,7 @@ def judged(handle, name):
     # A program read as notes for its name (login.py): there a line that only looks like code is left to the shapes
     code = os.path.splitext(name)[1].lower() in PROGRAMS
     # A file whose name says it holds passwords: any line of it may be one, however it is written, so none is shown. A program is judged line by line
-    sealed = secrets_file and not code
+    sealed = not code and holds_passwords(name)
     # What a line that spoke of a password leaves to hide under it: the rows of its table, the lines it announced, or one word on its own
     table, under = None, None
     handle.seek(0)
@@ -754,9 +762,9 @@ def judged(handle, name):
             else:
                 follows = True
                 under = 'block'
-        # In a program named for passwords, a word on its own that no code would write is one of them
+        # Where the path speaks of passwords, a word on its own that no code would write is one of them
         of_code = bool(code and not LINE_COMMENT.match(raw) and (CODE_LINE.match(raw) or CODE_SHAPE.search(raw)))
-        follows = follows or (secrets_file and code and bare(said_here) and not CODE_SHAPE.search(raw))
+        follows = follows or (secrets_file and notes and bare(said_here) and not (code and CODE_SHAPE.search(raw)))
         judged_as, spoke = said_here, None
         if notes and not (of_code or KEY_BEGIN.search(raw) or KEY_END.search(raw)):
             spoke = speaks(said_here)

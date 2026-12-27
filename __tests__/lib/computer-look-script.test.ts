@@ -5,7 +5,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { inventoryFrom, lookCommand, parseLookAnswer, type ClosedFile, type LookAsk } from '@/lib/computer-look-script';
 import { gunzipSync } from 'node:zlib';
@@ -743,7 +743,7 @@ describe('secrets written on one line, in records with asides, and in page words
 
 describe('a password written in plain words, in notes, is hidden after the yes', () => {
   const open = (name: string, text: string) => {
-    mkdirSync(join(home, 'Plain'), { recursive: true });
+    mkdirSync(dirname(join(home, 'Plain', name)), { recursive: true });
     writeFileSync(join(home, 'Plain', name), text);
     return String(run({ verb: 'read', path: `Plain/${name}` }).text);
   };
@@ -774,6 +774,22 @@ describe('a password written in plain words, in notes, is hidden after the yes',
     ['in a table with tabs', 'who\tpassword\nme\thunter22\n'],
   ])('hides one written %s', (_, text) => {
     expect(open('note.md', text)).not.toContain('hunter');
+  });
+
+  it.each([
+    ['passcodes', 'netflix.txt'],
+    ['secrets', 'shop'],
+    ['Api Keys', 'list.md'],
+  ])('shows no line of a file under a folder called %s', (folder, name) => {
+    expect(open(`${folder}/${name}`, 'netflix: orchid\n')).toBe('[a line with a password or key is not shown]\n');
+  });
+
+  it.each([
+    ['password-reset', 'README.md', 'This page explains the reset email.\n'],
+    ['token-service', 'package.json', '{ "version": "1.0.0" }\n'],
+    ['password-manager', 'styles.css', 'body { margin: 0 }\n'],
+  ])('keeps a file under %s readable: only the whole name of a folder closes what is in it', (folder, name, text) => {
+    expect(open(`${folder}/${name}`, text)).toBe(text);
   });
 
   it('shows no line of a file named for passwords, however the line is written', () => {
