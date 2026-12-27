@@ -341,17 +341,21 @@ const ROW_LINK_ID = Prisma.sql`left(regexp_replace(split_part(split_part("url", 
 /** A list keeps a link as it was sent, so a backslash (chr 92) is read as the "/" an address takes it for. */
 const LISTED_LINK_ID = Prisma.sql`left(regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', ''), 300)`;
 const LISTED_FILE_ID = Prisma.sql`left(regexp_replace("file_id", '^.*/', ''), 300)`;
+// A kept link as far as its host is read (isElsewhere): without query and fragment, so a link kept many times comes back once
+const ROW_LINK = Prisma.sql`split_part(split_part("url", '#', 1), '?', 1)`;
+const LISTED_LINK = Prisma.sql`split_part(split_part("link", '#', 1), '?', 1)`;
 
 /**
  * Which of these uploader ids a file row names, by its id or at the end of its link, and which a list of what was shared in
  * a nearby chat names, whoever's list it is. A link counts unless it is somebody else's (isElsewhere).
  */
 async function namedAmong(tx: Prisma.TransactionClient, ids: string[]): Promise<{ rows: Set<string>; lists: Set<string> }> {
+  // UNION: what comes back under the delete lock grows with the links that differ, not with how often each is kept
   const found = await tx.$queryRaw<{ id: string; link: string | null; list: boolean }[]>`
     SELECT "file_id" AS "id", NULL AS "link", false AS "list" FROM "bot_files" WHERE "file_id" IN (${Prisma.join(ids)})
-    UNION ALL SELECT ${ROW_LINK_ID}, "url", false FROM "bot_files" WHERE ${ROW_LINK_ID} IN (${Prisma.join(ids)})
-    UNION ALL SELECT ${LISTED_LINK_ID}, "link", true FROM "nearby_shared_items" WHERE ${LISTED_LINK_ID} IN (${Prisma.join(ids)})
-    UNION ALL SELECT ${LISTED_FILE_ID}, NULL, true FROM "nearby_shared_items" WHERE ${LISTED_FILE_ID} IN (${Prisma.join(ids)})`;
+    UNION SELECT ${ROW_LINK_ID}, ${ROW_LINK}, false FROM "bot_files" WHERE ${ROW_LINK_ID} IN (${Prisma.join(ids)})
+    UNION SELECT ${LISTED_LINK_ID}, ${LISTED_LINK}, true FROM "nearby_shared_items" WHERE ${LISTED_LINK_ID} IN (${Prisma.join(ids)})
+    UNION SELECT ${LISTED_FILE_ID}, NULL, true FROM "nearby_shared_items" WHERE ${LISTED_FILE_ID} IN (${Prisma.join(ids)})`;
   const ours = uploaderHosts();
   const held = found.filter((one) => one.link === null || !isElsewhere(one.link, ours));
   return { rows: new Set(held.filter((one) => !one.list).map((one) => one.id)), lists: new Set(held.filter((one) => one.list).map((one) => one.id)) };
@@ -366,7 +370,7 @@ const ONLY_POINTS = { chatKind: 'dm', uploadProven: false, source: { not: 'perso
 /** Which of these uploader ids a file row's kept link to the uploader ends in, leaving out the rows that only point at it. */
 async function linksNaming(tx: Prisma.TransactionClient, ids: string[]): Promise<Set<string>> {
   const named = await tx.$queryRaw<{ id: string; link: string }[]>`
-    SELECT ${ROW_LINK_ID} AS "id", "url" AS "link" FROM "bot_files"
+    SELECT DISTINCT ${ROW_LINK_ID} AS "id", ${ROW_LINK} AS "link" FROM "bot_files"
     WHERE ${ROW_LINK_ID} IN (${Prisma.join(ids)}) AND NOT ("chat_kind" = 'dm' AND NOT "upload_proven" AND "source" <> 'person')`;
   const ours = uploaderHosts();
   return new Set(named.filter((one) => !isElsewhere(one.link, ours)).map((one) => one.id));
@@ -392,7 +396,7 @@ interface StoredFile {
 async function queueUnnamed(tx: Prisma.TransactionClient, files: StoredFile[]): Promise<void> {
   if (files.length === 0) return;
   const ids = files.map((file) => file.fileId);
-  const [rows, links] = await Promise.all([tx.botFile.findMany({ where: { fileId: { in: ids }, NOT: ONLY_POINTS }, select: { fileId: true } }), linksNaming(tx, ids)]);
+  const [rows, links] = await Promise.all([tx.botFile.groupBy({ by: ['fileId'], where: { fileId: { in: ids }, NOT: ONLY_POINTS } }), linksNaming(tx, ids)]);
   const inRows = new Set(rows.map((row) => row.fileId));
   // Marked: it waits while a list of what was shared nearby names it, one that does already or one that comes to
   const data = files.filter((file) => !inRows.has(file.fileId) && !links.has(file.fileId)).map((file) => ({ ...file, waitsForLists: true }));

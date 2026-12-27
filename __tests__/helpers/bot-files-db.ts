@@ -97,6 +97,7 @@ const client: Row = {
     },
     findMany: async ({ where, take }: Row) => db.files.filter((file) => matches(file, where)).slice(0, take ?? undefined).map((file) => ({ ...file })),
     count: async ({ where }: Row) => db.files.filter((file) => matches(file, where)).length,
+    groupBy: async ({ by, where }: Row) => [...new Set(db.files.filter((file) => matches(file, where)).map((file) => file[by[0]]))].map((value) => ({ [by[0]]: value })),
     update: async ({ where, data }: Row) => {
       const row = db.files.find((file) => file.id === where.id);
       if (!row) throw new Error('not found');

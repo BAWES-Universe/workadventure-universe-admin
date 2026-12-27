@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261227140000_bot_file_removal_turns",
-    "count": 265,
+    "lastMigration": "20261227140400_nearby_shared_listed_file_index",
+    "count": 269,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -441,7 +441,11 @@
       "20261226160000_held_friend_request_reason",
       "20261226160100_held_friend_request_ignored",
       "20261226200000_player_block_order",
-      "20261227140000_bot_file_removal_turns"
+      "20261227140000_bot_file_removal_turns",
+      "20261227140100_bot_files_file_id_index",
+      "20261227140200_bot_files_url_file_index",
+      "20261227140300_nearby_shared_link_file_index",
+      "20261227140400_nearby_shared_listed_file_index"
     ]
   }
 }

@@ -722,6 +722,41 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   }, 60_000);
 
+  it('brings back a link kept many times once, so a much shared file does not lengthen the turn the handout takes', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const fileId = `${uploaderId(600_000)}.pdf`;
+    await prisma.nearbySharedItem.createMany({
+      data: Array.from({ length: 1500 }, (_, n) => ({ userId: people.omar.id, itemKey: `k-many-${n}`, kind: 'file', name: 'a.pdf', link: `https://cdn.test/${fileId}?n=${n}#p${n}`, fileId: `refs/${fileId}`, senderName: 'Sara', sentAt: new Date() })),
+    });
+    await prisma.botFileRemoval.create({ data: { botId: brickId, bucket: 'refs', fileId, waitsForLists: true } });
+    const returned: number[] = [];
+    const real = prisma.$transaction.bind(prisma) as unknown as (work: (tx: any) => Promise<unknown>, options?: unknown) => Promise<unknown>;
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce(((work: (tx: any) => Promise<unknown>, options?: unknown) =>
+      real(
+        (tx) =>
+          work(
+            new Proxy(tx, {
+              get: (of, key) =>
+                key !== '$queryRaw'
+                  ? of[key]
+                  : async (...args: unknown[]) => {
+                      const rows = await of.$queryRaw(...args);
+                      returned.push(rows.length);
+                      return rows;
+                    },
+            }),
+          ),
+        options,
+      )) as never);
+    expect(await listed()).toEqual([]);
+    spy.mockRestore();
+    // The one link and the one listed id
+    expect(returned).toEqual([2]);
+    await prisma.nearbySharedItem.deleteMany({ where: { userId: people.omar.id } });
+    expect(await listed()).toEqual([fileId]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  }, 30_000);
+
   it('writes nothing for what still waits when one handout sees all of it', async () => {
     const named = await file(otherBrickId, people.omar.id);
     const turnAt = new Date(Date.now() - 60_000);
