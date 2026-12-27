@@ -402,12 +402,13 @@ export async function createRequest(
 }
 
 /** The request as it stands. A card that waited too long, or an approval nobody started, is closed first. */
-export async function readRequest(botId: string, id: string, now: Date = new Date()): Promise<ActionView> {
+export async function readRequest(botId: string, id: string, at?: Date): Promise<ActionView> {
   const row = await load(prisma, botId, id);
   if (row.conversationKey.startsWith('work:')) {
     const result = await prisma.$transaction(async (tx) => {
-      const work = await activeWork(tx, row, now);
+      const work = await activeWork(tx, row, at);
       if (!work) return null;
+      const now = at ?? new Date();
       await closeIfLapsed(tx, row, now);
       const current = await load(tx, botId, id);
       if (current.status === 'running' && !current.attempts.some((a) => a.state === 'claimed' && a.leaseExpiresAt > now)) return null;
@@ -416,7 +417,7 @@ export async function readRequest(botId: string, id: string, now: Date = new Dat
     if (!result) throw unavailableWork();
     return result;
   }
-  await closeIfLapsed(prisma, row, now);
+  await closeIfLapsed(prisma, row, at ?? new Date());
   return toView(await load(prisma, botId, id));
 }
 
@@ -453,7 +454,7 @@ export async function decide(
   botId: string,
   id: string,
   input: { actorKey: string; revision: number; decision: Decision; startWithinSeconds?: number; idleMinutes?: number; absoluteMinutes?: number },
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<DecideResult> {
   return prisma.$transaction(async (tx) => {
     const row = await load(tx, botId, id);
@@ -464,12 +465,15 @@ export async function decide(
       throw new BotActionError(400, 'remember_not_offered', 'This card does not offer to remember');
     }
 
+    // A work card is locked before its action, and the time is read after that wait: a deadline that passed meanwhile counts
+    const gone = row.conversationKey.startsWith('work:') && !(await activeWork(tx, row, at));
+    const now = at ?? new Date();
     if (await closeIfLapsed(tx, row, now)) return { outcome: 'expired' as const, action: toView(await load(tx, botId, id)) };
 
     const lost = async () => ({ outcome: 'already_decided' as const, action: toView(await load(tx, botId, id)) });
     if (row.status !== 'waiting' || row.revision !== input.revision) return lost();
 
-    if (row.conversationKey.startsWith('work:') && !(await activeWork(tx, row, now))) return lost();
+    if (gone) return lost();
     const declined = input.decision === 'decline';
     const won = await move(
       tx,
@@ -639,15 +643,19 @@ export async function claim(
   botId: string,
   id: string,
   input: { leaseSeconds?: number } = {},
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<ClaimResult> {
   return prisma.$transaction(async (tx) => {
     const row = await load(tx, botId, id);
+    // As in decide: the work card first, then the clock
+    const isWork = row.conversationKey.startsWith('work:');
+    const work = isWork ? await activeWork(tx, row, at) : null;
+    const now = at ?? new Date();
     if (await closeIfLapsed(tx, row, now)) return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     if (row.status !== 'approved') return { claimed: false as const, reason: row.status as ActionStatus, action: toView(row) };
     // A step of a goal or task starts only while that goal or task is going: paused, done or deleted (or its Brick switched off) since the
     // tap, nothing is sent. The card ends as cancelled, and the next check, once it is going again, asks afresh.
-    if (row.conversationKey.startsWith('work:') ? !(await activeWork(tx, row, now)) : !(await taskIsGoing(tx, row))) {
+    if (isWork ? !work : !(await taskIsGoing(tx, row))) {
       await move(tx, row, ['approved'], { status: 'closed', closedReason: 'cancelled', finishedAt: now }, 'cancel', null);
       return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     }
@@ -686,7 +694,7 @@ export async function finishAttempt(
   botId: string,
   id: string,
   input: z.infer<typeof finishSchema>,
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<ActionView> {
   return prisma.$transaction(async (tx) => {
     const row = await load(tx, botId, id);
@@ -699,7 +707,9 @@ export async function finishAttempt(
     // Lock work before its action, in the same order as Stop. Late provider results
     // cannot resume a stopped job or replace a previously reported uncertain effect.
     const workId = workIdOf(row.conversationKey);
-    if (workId && (!(await activeWork(tx, row, now)) || attempt.leaseExpiresAt <= now)) return toView(row);
+    const work = workId ? await activeWork(tx, row, at) : null;
+    const now = at ?? new Date();
+    if (workId && (!work || attempt.leaseExpiresAt <= now)) return toView(row);
     const marked = await tx.botActionAttempt.updateMany({
       where: { id: attempt.id, state: 'claimed' },
       data: { state: input.outcome, finishedAt: now, providerRequestId: input.providerRequestId ?? null, outcomeClass: input.outcomeClass ?? null },
@@ -1004,10 +1014,10 @@ const workIdOf = (key: string) => /^work:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 const unavailableWork = () => new BotActionError(404, 'not_found', 'No such action');
 const workRoute = ({ toId, roomId, matrixUserId }: { toId: string; roomId: string; matrixUserId: string }) => ({ toId, roomId, matrixUserId });
 
-async function activeWork(tx: Db, row: RequestRow, now: Date) {
+async function activeWork(tx: Db, row: RequestRow, at?: Date) {
   const id = workIdOf(row.conversationKey);
   if (!id || row.proposalKey !== row.conversationKey) return null;
-  const work = await (await import('./brick-work-cards')).lockWorkForAction(tx, id, now);
+  const work = await (await import('./brick-work-cards')).lockWorkForAction(tx, id, at);
   return work?.status === 'waiting' && work.fromId === row.botId && work.userId === row.requesterKey ? work : null;
 }
 
