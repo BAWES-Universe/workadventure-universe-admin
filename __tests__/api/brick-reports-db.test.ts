@@ -1070,9 +1070,12 @@ run('Brick reports', () => {
       expect((await post()).status).toBe(403);
       mockUser.current = { id: boss, email: 'boss@example.test' };
       api.mockReset();
-      // No GitHub connection: nothing is asked of GitHub
+      // No GitHub connection: the public repository is looked through for the report's issue, and nothing is written
+      const none = { total_count: 0, incomplete_results: false, items: [] };
+      api.mockImplementation((async (_token: string | null, path: string) => ({ ok: true, status: 200, location: null, data: path.startsWith('/search/') ? none : [] })) as never);
       expect(await (await post()).json()).toEqual({ error: 'no_github' });
-      expect(api).not.toHaveBeenCalled();
+      expect(api.mock.calls.every(([token, , init]) => token === null && !init)).toBe(true);
+      api.mockReset();
 
       jest.mocked(existingGitHub).mockResolvedValue({ id: 'conn' });
       jest.mocked(tokenForRepo).mockResolvedValue({ status: 'ok', token: 'operator-token' } as never);
@@ -1082,8 +1085,6 @@ run('Brick reports', () => {
       expect((await post({ title: draft.title })).status).toBe(400);
       expect(await (await post({ title: draft.title, body: draft.body + 'x' })).json()).toEqual({ error: 'changed' });
       expect(api).not.toHaveBeenCalled();
-      // The search for the report's mark finds nothing until an issue exists
-      const none = { total_count: 0, incomplete_results: false, items: [] };
       // Two presses at once open one issue
       api.mockImplementation((async (_token: string, path: string, init?: { method?: string }) => {
         await new Promise((resolve) => setTimeout(resolve, 100));
