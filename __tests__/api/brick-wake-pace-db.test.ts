@@ -17,7 +17,7 @@ import { prisma } from '@/lib/db';
 import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { createConnection, grantToBrick } from '@/lib/app-connections';
-import { claimDueRuns, finishRun, runReportSchema } from '@/lib/brick-items';
+import { changeItem, claimDueRuns, finishRun, runReportSchema } from '@/lib/brick-items';
 import { saveMeterSettings } from '@/lib/meter';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
@@ -54,7 +54,7 @@ const triggers = {
     return { triggerId, polled: true };
   }),
   remove: jest.fn(async (triggerId: string) => void subscriptions.delete(triggerId)),
-  signingSecret: jest.fn(async () => SECRET),
+  signingSecret: jest.fn(async () => ({ id: 'ws_1', secret: SECRET })),
 };
 const use = jest.fn(async (input: { arguments: Record<string, unknown> }) => {
   const query = String(input.arguments.query);
@@ -270,5 +270,36 @@ run('how a watch is paced', () => {
     const other = await person('other');
     mockUser.current = { id: other.id };
     expect((await changeWake(json(`/api/bricks/${hala.brickId}/wake/${id}`, 'PATCH', { pace: 0 }), params({ id: hala.brickId, itemId: id }))).status).toBe(404);
+  });
+
+  it('takes days or a search said again without a pace, and says so when the old search could not be ended', async () => {
+    const who = await person('asked-again');
+    const id = (await watch(who)).body.item.id as string;
+    await watch(who, { pace: undefined, maxPerDay: 20, days: [1, 2, 3], search: 'invoice', looksFor: 'Mentions an invoice' });
+    expect((await itemOf(id)).wake).toMatchObject({ days: [1, 2, 3], search: 'invoice', looksFor: 'Mentions an invoice', paceMinutes: 120 });
+    triggers.remove.mockRejectedValueOnce(new Error('provider down'));
+    expect(await watch(who, { pace: undefined, maxPerDay: 20, search: 'receipt', looksFor: 'Mentions a receipt' })).toMatchObject({ status: 502, body: { code: 'try_again' } });
+    expect((await itemOf(id)).wake).toMatchObject({ search: 'invoice' });
+    await prisma.brickItem.deleteMany({ where: { ownerId: who.id } });
+  });
+
+  it('books a delivery that comes after its watch was paused at the price of an event the provider looked for', async () => {
+    const who = await person('late-polled');
+    const id = (await watch(who)).body.item.id as string;
+    const { triggerId } = await prisma.brickWake.findUniqueOrThrow({ where: { itemId: id } });
+    const { botId } = await itemOf(id);
+    expect((await changeItem(botId, id, { userId: who.uuid, action: 'pause' })).ok).toBe(true);
+    await listenAgain([{ itemId: id, wake: {} }]);
+    // The watch holds it no longer: the delivery is one on its way from before
+    await prisma.brickWake.update({ where: { itemId: id }, data: { triggerId: null, accountId: null } });
+    const delivery = `evt_${randomUUID()}`;
+    const payload = { id: `msg_${delivery}`, type: 'composio.trigger.message', metadata: { trigger_slug: EVENT, trigger_id: triggerId, connected_account_id: who.accountId, user_id: who.id }, data: {}, timestamp: new Date().toISOString() };
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const body = JSON.stringify(payload);
+    const headers = { 'content-type': 'application/json', 'webhook-id': delivery, 'webhook-timestamp': timestamp, 'webhook-signature': `v1,${createHmac('sha256', SECRET).update(`${delivery}.${timestamp}.${body}`).digest('base64')}` };
+    expect((await events(new NextRequest(`https://orbit.example${APP_EVENTS_PATH}`, { method: 'POST', headers, body }))).status).toBe(204);
+    const line = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `wake:${createHash('sha256').update(delivery).digest('hex')}` } });
+    expect(Number(line.costMicros)).toBe(6000);
+    await prisma.brickItem.deleteMany({ where: { ownerId: who.id } });
   });
 });

@@ -314,8 +314,9 @@ async function askedAgain(ownerId: string, botId: string, itemId: string, input:
     const resumed = await changeItem(botId, itemId, { userId: owner.uuid, action: 'resume' }, now);
     if (!resumed.ok) return tryAgain;
   }
-  if (input.pace !== undefined) await keepPace(itemId, { pace: input.pace, days: input.days, search: input.search, looksFor: input.looksFor }, now);
-  else if (input.maxPerDay) {
+  // Whatever of these is said again replaces what was said before, with or without a new pace
+  if ([input.pace, input.days, input.search, input.looksFor].some((one) => one !== undefined) && !(await keepPace(itemId, { pace: input.pace, days: input.days, search: input.search, looksFor: input.looksFor }, now))) return tryAgain;
+  if (input.pace === undefined && input.maxPerDay) {
     const set = await setWakeMax(ownerId, botId, itemId, input.maxPerDay, now);
     if (!set.ok && set.status !== 404) return set;
   }
@@ -330,11 +331,11 @@ export interface PaceChange {
 }
 
 /** Keeps a new pace, days or search on a watch. A new search needs a new subscription, and a pace ends any wait the old one set. */
-async function keepPace(itemId: string, change: PaceChange, now: Date): Promise<void> {
+async function keepPace(itemId: string, change: PaceChange, now: Date): Promise<boolean> {
   const wake = await prisma.brickWake.findUnique({ where: { itemId } });
-  if (!wake) return;
+  if (!wake) return true;
   const searched = change.search !== undefined && change.search !== wake.search;
-  if (searched && !(await dropSubscription(itemId))) return;
+  if (searched && !(await dropSubscription(itemId))) return false;
   await prisma.brickWake.update({
     where: { itemId },
     data: {
@@ -350,6 +351,7 @@ async function keepPace(itemId: string, change: PaceChange, now: Date): Promise<
     // What waits is due by the new pace, not the old one
     await prisma.brickItem.updateMany({ where: { id: itemId, state: 'on', cadence: { path: ['type'], equals: 'none' }, nextDueAt: { gt: now } }, data: { nextDueAt: now } });
   }
+  return true;
 }
 
 export const wakePaceSchema = z
@@ -372,7 +374,7 @@ export async function setWakePace(ownerId: string, botId: string, itemId: string
     const changed = await changeItem(botId, itemId, { userId: owner.uuid, action: 'change', change: { cadence, timeZone: row.timeZone } }, now);
     if (!changed.ok) return tryAgain;
   }
-  await keepPace(itemId, change, now);
+  if (!(await keepPace(itemId, change, now))) return tryAgain;
   await reconcileWake(itemId, now);
   const fresh = await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId }, include: { wake: true } });
   return { ok: true, item: viewOf(fresh) };
@@ -776,21 +778,23 @@ async function endSetAside(now: Date): Promise<void> {
 }
 
 /**
- * The owners of a paid watch that is listening who have no room for one more event. Another App use can take the last of it,
- * which changes nothing on the watch itself. A failed read names nobody: the next look asks again.
+ * The owners of a paid watch that is listening who have no room for one more event of its kind: an event the provider looks
+ * for itself costs more than one it is told of. Another App use can take the last of it, which changes nothing on the watch
+ * itself. A failed read names nobody: the next look asks again.
  */
-async function listeningWithoutRoom(now: Date): Promise<string[]> {
+async function listeningWithoutRoom(now: Date): Promise<{ told: string[]; polled: string[] }> {
   try {
-    const owners = await prisma.$queryRaw<{ owner_id: string }[]>(Prisma.sql`
-      SELECT DISTINCT i."owner_id" FROM "brick_wakes" w
+    const owners = await prisma.$queryRaw<{ owner_id: string; polled: boolean }[]>(Prisma.sql`
+      SELECT DISTINCT i."owner_id", w."polled" FROM "brick_wakes" w
       JOIN "brick_items" i ON i."id" = w."item_id"
       JOIN "bot_mcp_servers" s ON s."id" = w."server_id"
       JOIN "app_connections" c ON c."id" = s."connection_id"
       WHERE w."trigger_id" IS NOT NULL AND w."arrived_at" IS NULL AND i."state" = 'on' AND c."connect_kind" IS DISTINCT FROM 'key'`);
-    return await appUseWithoutRoom(owners.map((row) => row.owner_id), TRIGGER_EVENT_MICROS, now);
+    const of = (polled: boolean) => owners.filter((row) => row.polled === polled).map((row) => row.owner_id);
+    return { told: await appUseWithoutRoom(of(false), TRIGGER_EVENT_MICROS, now), polled: await appUseWithoutRoom(of(true), POLLED_EVENT_MICROS, now) };
   } catch (error) {
     console.error('[BrickWake] Could not check who has no room left; tried again later:', error instanceof Error ? error.message : 'unknown');
-    return [];
+    return { told: [], polled: [] };
   }
 }
 
@@ -866,7 +870,7 @@ export async function wakeHousekeeping(now: Date = new Date()): Promise<void> {
               AND ((w."arrived_at" IS NULL AND (w."trigger_id" IS NULL OR w."resting_until" <= ${now} OR (w."unheard" AND w."resting_until" IS NULL)))
                 OR (w."arrived_at" IS NOT NULL AND i."next_due_at" IS NULL AND (w."resting_until" IS NULL OR w."resting_until" <= ${now}))))
         OR (w."event" IS NOT NULL AND i."state" = 'on' AND c."sign_in_lost_at" IS NOT NULL AND (NOT w."away_sign_in" OR w."away_until" IS NOT NULL))
-        OR (w."trigger_id" IS NOT NULL AND w."arrived_at" IS NULL AND i."state" = 'on' AND c."connect_kind" IS DISTINCT FROM 'key' AND i."owner_id" = ANY(${full}::text[]))
+        OR (w."trigger_id" IS NOT NULL AND w."arrived_at" IS NULL AND i."state" = 'on' AND c."connect_kind" IS DISTINCT FROM 'key' AND ((NOT w."polled" AND i."owner_id" = ANY(${full.told}::text[])) OR (w."polled" AND i."owner_id" = ANY(${full.polled}::text[]))))
         OR (i."state" = 'deleted')
       ORDER BY random() LIMIT ${HOUSEKEEPING_BATCH}`);
     for (const { item_id: itemId } of out) {

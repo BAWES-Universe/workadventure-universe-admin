@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { monthOf } from '@/lib/meter-values';
 import { firstDue, localParts } from '@/lib/brick-item-time';
 import { appUseStoppedBy } from '@/lib/app-use-cap';
-import { TRIGGER_EVENT_MICROS } from '@/lib/composio-rates';
+import { POLLED_EVENT_MICROS, TRIGGER_EVENT_MICROS } from '@/lib/composio-rates';
 
 /**
  * The scheduler's part of a watch on an App (approved item 44): what a run of it is told it was woken by, and the owner's
@@ -202,7 +202,9 @@ export async function claimAppUsePauses(now: Date, retryMs: number, limit: numbe
   for (const { owner_id: ownerId } of owed) {
     try {
       // The mark may be from a month that has ended, not yet forgotten: say it only if App use is still used up now
-      const stopped = await appUseStoppedBy(ownerId, TRIGGER_EVENT_MICROS, now);
+      // An event the provider looks for itself costs more, so room for a cheaper one may not be room for what stopped
+      const polled = await prisma.brickWake.count({ where: { noRoomSince: { not: null }, polled: true, item: { ownerId, state: 'on' } } });
+      const stopped = await appUseStoppedBy(ownerId, polled > 0 ? POLLED_EVENT_MICROS : TRIGGER_EVENT_MICROS, now);
       if (stopped !== 'month' && stopped !== 'person') continue;
       const notice = await prisma.$transaction(async (tx) => {
         // A wait that goes on into a new month starts again with it: a new line to the chat server, which an answer to last month's cannot close

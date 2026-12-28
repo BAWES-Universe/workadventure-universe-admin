@@ -1110,7 +1110,7 @@ run('an App wakes a Brick, in a real database', () => {
     triggers.create.mockImplementationOnce(async (input) => {
       // The watch goes while the provider is asked
       await prisma.brickItem.deleteMany({ where: { ownerId: who.id } });
-      return { triggerId: `ti_${input.providerAccountId}_gone`, atOnce: true };
+      return { triggerId: `ti_${input.providerAccountId}_gone`, polled: false };
     });
     await watch(who).catch(() => undefined);
     expect(await prisma.appTriggerRemoval.count({ where: { triggerId: `ti_${who.accountId}_gone` } })).toBe(1);

@@ -23,19 +23,19 @@ const text = (value: unknown): string | null => (typeof value === 'string' && va
 const object = (value: unknown): Record<string, unknown> => (typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
 
 /** The kind of message, the subscription and the account it is about. Null for anything else the provider sends. */
-export function readEvent(payload: unknown): { kind: 'arrived' | 'stopped'; triggerId: string; accountId: string; person: string | null } | null {
+export function readEvent(payload: unknown): { kind: 'arrived' | 'stopped'; triggerId: string; accountId: string; person: string | null; event: string | null } | null {
   const body = object(payload);
   if (body.type === 'composio.trigger.message') {
     const meta = object(body.metadata);
     const triggerId = text(meta.trigger_id);
     const accountId = text(meta.connected_account_id);
-    return triggerId && accountId ? { kind: 'arrived', triggerId, accountId, person: text(meta.user_id) } : null;
+    return triggerId && accountId ? { kind: 'arrived', triggerId, accountId, person: text(meta.user_id), event: text(meta.trigger_slug) } : null;
   }
   if (body.type === 'composio.trigger.disabled') {
     const data = object(body.data);
     const triggerId = text(data.id);
     const accountId = text(data.connected_account_id);
-    return triggerId && accountId ? { kind: 'stopped', triggerId, accountId, person: text(data.user_id) } : null;
+    return triggerId && accountId ? { kind: 'stopped', triggerId, accountId, person: text(data.user_id), event: null } : null;
   }
   return null;
 }
@@ -105,12 +105,25 @@ async function charge(tx: Prisma.TransactionClient, deliveryId: string, priced: 
 
 const receipt = (tx: Prisma.TransactionClient, id: string, receivedAt: Date) => tx.appEventReceipt.createMany({ data: [{ id, receivedAt }], skipDuplicates: true });
 
+/** Whether the provider looks for this kind of event itself: as a watch on it has it, else as the provider lists it. */
+async function isPolled(event: string | null, toolkit: string): Promise<boolean> {
+  if (!event) return false;
+  if ((await prisma.brickWake.count({ where: { event, polled: true } })) > 0) return true;
+  if (!toolkit) return false;
+  try {
+    return !!(await getAdapter()?.triggers?.types(toolkit))?.find((type) => type.slug === event)?.polled;
+  } catch (error) {
+    console.error('[BrickWake] Could not read what an App’s event costs:', error instanceof Error ? error.message : 'unknown');
+    return false;
+  }
+}
+
 /** A subscription nothing here holds (its Brick or account is gone): ended, so the App stops being asked to send. */
 async function endUnknown(deliveryId: string, event: NonNullable<ReturnType<typeof readEvent>>, now: Date): Promise<Received> {
   // A late one for a subscription just ended lands here too: the account's App still says what it is priced at
   const connection = await prisma.appConnection.findFirst({ where: { providerAccountId: event.accountId }, select: { providerToolkit: true, connectKind: true, ownerId: true } });
   const toolkit = connection?.providerToolkit ?? '';
-  const priced: Priced = { toolkit, own: toolkit ? pricedOwn(await resolveApp(toolkit), connection!.connectKind) : false, exempt: capExemptConnection(connection?.connectKind ?? null), event: null, botId: null };
+  const priced: Priced = { toolkit, own: toolkit ? pricedOwn(await resolveApp(toolkit), connection!.connectKind) : false, exempt: capExemptConnection(connection?.connectKind ?? null), event: event.event, botId: null, polled: await isPolled(event.event, toolkit) };
   const found = await tryAccountLock(event.accountId, async (tx): Promise<{ answer: Received; token?: string }> => {
     // One may be being set up this moment, and this may be about it
     if (await callUnderWay(tx, event.accountId)) throw new AccountBusy();
