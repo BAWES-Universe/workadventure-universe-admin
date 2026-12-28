@@ -223,9 +223,37 @@ run('goals and the computer', () => {
     expect((await mine(first, 21))?.timeWarning).toBe(true);
     // Offered again with the same report until it is confirmed told
     expect((await mine(first, 22))?.timeWarning).toBe(true);
-    await keepReportTold(first, 'done', null, { delivered: true }, minutes(23));
+    await keepReportTold(first, 'done', null, { delivered: true, warned: true }, minutes(23));
     const second = await finished(30);
     expect((await mine(second, 50))?.timeWarning).toBeUndefined();
+    // The same confirmation again, and another job: still once this month
+    await keepReportTold(first, 'done', null, { delivered: true, warned: true }, minutes(51));
+    expect((await mine(await finished(52), 60))?.timeWarning).toBeUndefined();
+  });
+
+  it('keeps the line owed when the message that told the job did not carry it', async () => {
+    const sara = await person('sara-plain');
+    const finished = async (at: number) => {
+      const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Chart' }, minutes(at));
+      const jobId = started.ok ? started.job.id : '';
+      await finishJob(jobId, 'done', minutes(at + 1));
+      return jobId;
+    };
+    const mine = async (jobId: string, at: number) => (await reportsToTell(200, minutes(at), { accepts: ['time_warning'] })).find((one) => one.jobId === jobId);
+    await saveServerLimits({ bricks: { computerWarnPercent: 85 } }, 'admin');
+    const first = await finished(1);
+    await used(sara, first, 900_000);
+    expect((await mine(first, 21))?.timeWarning).toBe(true);
+    // A bot server that does not say the line confirms its own copy first; a confirmation that says it, coming after, proves nothing
+    await keepReportTold(first, 'done', null, { delivered: true }, minutes(23));
+    await keepReportTold(first, 'done', null, { delivered: true, warned: true }, minutes(24));
+    const second = await finished(30);
+    expect((await mine(second, 50))?.timeWarning).toBe(true);
+    // A late confirmation of the earlier job does not use up the line the new one carries
+    await keepReportTold(first, 'done', null, { delivered: true, warned: true }, minutes(51));
+    expect((await mine(second, 52))?.timeWarning).toBe(true);
+    await keepReportTold(second, 'done', null, { delivered: true, warned: true }, minutes(53));
+    expect((await mine(await finished(54), 60))?.timeWarning).toBeUndefined();
   });
 
   it('puts a check’s answer in the job’s own report when the job outlasts the check', async () => {
