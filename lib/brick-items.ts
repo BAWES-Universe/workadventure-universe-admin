@@ -14,7 +14,7 @@ import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
-import { claimAppUsePauses, markAppUsePauseTold, owedAgain, owedMore, takeWake, type RunWake } from '@/lib/brick-wake-run';
+import { allowedDay, claimAppUsePauses, markAppUsePauseTold, owedAgain, owedMore, takeWake, type RunWake } from '@/lib/brick-wake-run';
 import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
@@ -121,6 +121,8 @@ export const itemActionSchema = z
     change: itemChangeSchema.optional(),
     /** run (Run now): the owner's tap as its own idempotency key. Asking again with the same key finds the same run, whatever has happened since. */
     key: z.string().trim().min(1).max(64).optional(),
+    /** An answer to a goal's question: the run that asked it (the screen list's `askRun`). Refused once that question is no longer the open one. */
+    askRun: z.string().min(1).max(36).optional(),
   })
   .strict();
 
@@ -584,6 +586,8 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-items:${ownerId}`}))`;
     const row = await lockedItem(tx, { id: itemId, ownerId, botId: viaBrickId });
     if (!row || row.state === 'deleted') return { ok: false as const, status: 404 as const, error: 'Not found' };
+    // An answer given from an older message must not land on a question asked since, or on a goal that stopped asking
+    if (input.askRun !== undefined && !(row.askKind && row.askRunId === input.askRun)) return { ok: false as const, status: 409 as const, code: 'wrong_state' as const, error: 'That question is not the one open now' };
     const cadence = readCadence(row.cadence) ?? ({ type: 'none' } as Cadence);
     const bump = { ...NOT_HELD, revision: { increment: 1 } };
     const finish = async (data: Prisma.BrickItemUpdateInput) => ({ ok: true as const, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data })) });
@@ -1232,6 +1236,18 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           // Why it was put down is kept: the next check takes it back as this same run, so a message it may have sent is never said twice
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: NO_HOURS, finishedAt: now } });
           return null;
+        }
+        // The same for a watch's own days: a look that lapsed is taken up again on one of them, as this same run
+        if (run.attempts < MAX_TRIES && !run.manual && !run.itemReminder && !run.deliveredEventId) {
+          const watch = await tx.brickWake.findUnique({ where: { itemId: item.id }, select: { days: true, event: true } });
+          if (watch && !allowedDay(watch.days, item.timeZone, now)) {
+            const next = firstDue({ type: 'daily', time: '00:00', days: watch.days }, item.timeZone, now)!;
+            await keepCarried(tx, run, run.item);
+            await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: NO_HOURS, finishedAt: now } });
+            if (watch.event) await tx.brickWake.update({ where: { itemId: item.id }, data: { restingUntil: next } });
+            if (!item.nextDueAt || item.nextDueAt < next) await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: next } });
+            return null;
+          }
         }
         if (run.attempts >= MAX_TRIES) {
           await keepCarried(tx, run, run.item);

@@ -43,7 +43,9 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const pace = wakePaceSchema.safeParse(body);
     if (!max.success && !pace.success) return brickJson(request, { error: 'Invalid input data', details: max.error.issues }, 400);
     const answer = max.success ? await setWakeMax(owner.userId, id, itemId, max.data.maxPerDay) : await setWakePace(owner.userId, id, itemId, pace.data!);
-    return answer.ok ? brickJson(request, { item: answer.item }) : brickJson(request, { error: answer.error }, answer.status);
+    if (answer.ok) return brickJson(request, { item: answer.item });
+    const { error, code, limit } = answer as { error: string; code?: string; limit?: number };
+    return brickJson(request, { error, ...(code ? { code } : {}), ...(limit !== undefined ? { limit } : {}) }, answer.status);
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'brick-wake' } });
     console.error('Error changing what wakes a Brick:', error instanceof Error ? error.message : 'unknown');

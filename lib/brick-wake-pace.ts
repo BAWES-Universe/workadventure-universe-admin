@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { paidByUniverse } from '@/lib/brick-items';
-import { readCadence } from '@/lib/brick-item-time';
+import { hasHours, readCadence, runsInHours } from '@/lib/brick-item-time';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
 
@@ -34,6 +34,8 @@ export interface Volume {
   scheduled: boolean;
   /** The most runs a day. */
   cap: number;
+  /** The fewest minutes between two runs: an App that can't tell us is never looked at more often. */
+  shortestRepeat?: number;
 }
 
 /** The most looks in a day at a pace. */
@@ -57,7 +59,8 @@ export function useOf(pace: Pace, room: Room, volume: Volume): PaceUse {
 
 /** The paces an App can be looked at, each with what it takes, and the one the Brick picks. */
 export function pickPace(room: Room, volume: Volume): { pace: Pace; paces: { pace: Pace; use: PaceUse }[] } {
-  const paces = PACES.filter((pace) => !(volume.scheduled && pace === 0)).map((pace) => ({ pace, use: useOf(pace, room, volume) }));
+  const paces = PACES.filter((pace) => !(volume.scheduled && (pace === 0 || pace < (volume.shortestRepeat ?? 0)))).map((pace) => ({ pace, use: useOf(pace, room, volume) }));
+  // None is left when the shortest wait is over a day: the slowest is named, and setting it up says why not
   const fits = paces.find((one) => one.use !== 'more_than_tasks');
   return { pace: fits ? fits.pace : 1440, paces };
 }
@@ -68,7 +71,7 @@ const DAY = 24 * 60 * 60 * 1000;
 async function otherRunsADay(ownerId: string, now: Date, exceptItemId: string): Promise<number> {
   const items = await prisma.brickItem.findMany({
     where: { ownerId, state: 'on', kind: { not: 'reminder' }, id: { not: exceptItemId } },
-    select: { id: true, cadence: true, createdAt: true, bot: { select: { aiProviderRef: true, ownerId: true, aiModel: true, enabled: true, deletedAt: true } }, wake: { select: { event: true } } },
+    select: { id: true, cadence: true, createdAt: true, bot: { select: { aiProviderRef: true, ownerId: true, aiModel: true, enabled: true, deletedAt: true } }, wake: { select: { event: true, days: true } } },
   });
   const paid = new Map<string, boolean>();
   let runs = 0;
@@ -87,7 +90,11 @@ async function otherRunsADay(ownerId: string, now: Date, exceptItemId: string): 
     }
     const cadence = readCadence(item.cadence);
     if (cadence?.type === 'daily') runs += cadence.days.length / 7;
-    else if (cadence?.type === 'every') runs += 1440 / cadence.minutes;
+    else if (cadence?.type === 'every') {
+      // Only inside its hours, and a watch on a timer only on the days it was given
+      const perDay = hasHours(cadence) ? runsInHours(cadence) : 1440 / cadence.minutes;
+      runs += item.wake?.days.length ? (perDay * item.wake.days.length) / 7 : perDay;
+    }
   }
   return runs;
 }

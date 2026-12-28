@@ -18,6 +18,7 @@ import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { createConnection, grantToBrick } from '@/lib/app-connections';
 import { changeItem, claimDueRuns, finishRun, runReportSchema } from '@/lib/brick-items';
+import { saveServerLimits } from '@/lib/bot-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
@@ -167,6 +168,9 @@ run('how a watch is paced', () => {
     expect(pickPace(room, { perDay: null, scheduled: true, cap: 24 })).toMatchObject({ pace: 120, paces: [{ pace: 60 }, { pace: 120 }, { pace: 1440 }] });
     // Nothing free: once a day, and it says the truth
     expect(pickPace({ kind: 'share', daily: 144, free: 0 }, { perDay: 300, scheduled: false, cap: 24 })).toMatchObject({ pace: 1440, paces: [{}, {}, {}, { use: 'more_than_tasks' }] });
+    // A timer never looks more often than the shortest wait between two runs
+    expect(pickPace(room, { perDay: null, scheduled: true, cap: 24, shortestRepeat: 90 }).paces.map((one) => one.pace)).toEqual([120, 1440]);
+    expect(pickPace(room, { perDay: null, scheduled: true, cap: 24, shortestRepeat: 2000 })).toEqual({ pace: 1440, paces: [] });
     expect(pickPace({ kind: 'own_key' }, { perDay: 300, scheduled: false, cap: 24 })).toMatchObject({ pace: 0, paces: [{ use: 'own_key' }, {}, {}, {}] });
   });
 
@@ -281,6 +285,53 @@ run('how a watch is paced', () => {
     expect(await watch(who, { pace: undefined, maxPerDay: 20, search: 'receipt', looksFor: 'Mentions a receipt' })).toMatchObject({ status: 502, body: { code: 'try_again' } });
     expect((await itemOf(id)).wake).toMatchObject({ search: 'invoice' });
     await prisma.brickItem.deleteMany({ where: { ownerId: who.id } });
+  });
+
+  it('keeps a watch on a timer at its time when only the days change, and no more often than the shortest wait', async () => {
+    const tamer = await person('tamer');
+    const types = triggers.types.getMockImplementation()!;
+    triggers.types.mockImplementation(async () => []);
+    const boss = await prisma.user.findUniqueOrThrow({ where: { uuid: `boss-${tag}` } });
+    try {
+      const made = await watch(tamer, { event: null, pace: 1440, search: undefined, looksFor: undefined });
+      expect(made.status).toBe(200);
+      const id = made.body.item.id as string;
+      await prisma.brickItem.update({ where: { id }, data: { cadence: { type: 'daily', time: '07:00', days: [0, 1, 2, 3, 4, 5, 6] } } });
+      mockUser.current = { id: tamer.id };
+      const change = async (body: unknown) => {
+        const response = await changeWake(json(`/api/bricks/${tamer.brickId}/wake/${id}`, 'PATCH', body), params({ id: tamer.brickId, itemId: id }));
+        return { status: response.status, body: await response.json() };
+      };
+      expect((await change({ days: [1, 3] })).status).toBe(200);
+      expect((await itemOf(id)).cadence).toEqual({ type: 'daily', time: '07:00', days: [1, 3] });
+
+      await saveServerLimits({ bricks: { shortestRepeat: 90 } }, boss.id);
+      const listed = await (await paces(json(`/api/bricks/${tamer.brickId}/wake/${id}`, 'GET'), params({ id: tamer.brickId, itemId: id }))).json();
+      expect(listed.paces.map((one: { pace: number }) => one.pace)).toEqual([120, 1440]);
+      expect(await change({ pace: 60 })).toMatchObject({ status: 422, body: { code: 'too_often', limit: 90 } });
+      expect((await itemOf(id)).wake).toMatchObject({ paceMinutes: 1440 });
+    } finally {
+      triggers.types.mockImplementation(types);
+      await saveServerLimits({ bricks: { shortestRepeat: 30 } }, boss.id);
+    }
+  });
+
+  it('takes a look that lapsed up again on one of the person’s days, as the same run', async () => {
+    const majd = await person('majd');
+    const id = (await watch(majd, { pace: 0 })).body.item.id as string;
+    await arrive(majd, id);
+    const [claimed] = await claim(id);
+    // Its lease has run out by then, and that day is no longer one of theirs
+    const later = new Date(Date.now() + 2 * 60 * MIN);
+    const kuwaitDay = new Date(later.getTime() + 3 * 60 * MIN).getUTCDay();
+    await prisma.brickWake.update({ where: { itemId: id }, data: { days: [(kuwaitDay + 1) % 7] } });
+    expect(await claim(id, later)).toEqual([]);
+    const held = await itemOf(id);
+    expect(allowedDay([(kuwaitDay + 1) % 7], 'Asia/Kuwait', held.nextDueAt!)).toBe(true);
+    expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: claimed.runId } })).state).toBe('dropped');
+    const [again] = await claim(id, new Date(held.nextDueAt!.getTime() + MIN));
+    expect(again.runId).toBe(claimed.runId);
+    expect((again as unknown as { wake: { arrivedAt: string } }).wake.arrivedAt).toEqual((claimed as unknown as { wake: { arrivedAt: string } }).wake.arrivedAt);
   });
 
   it('books a delivery that comes after its watch was paused at the price of an event the provider looked for', async () => {

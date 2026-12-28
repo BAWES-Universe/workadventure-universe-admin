@@ -201,6 +201,10 @@ export const wakeChangeSchema = z.object({ maxPerDay }).strict();
 
 const tryAgain: WakeRefused = { ok: false, status: 502, code: 'try_again', error: 'That App could not be set up just now. Nothing was changed.' };
 
+const tooOften = (limit: number): WakeRefused => ({ ok: false, status: 422, code: 'too_often', limit, error: `the shortest wait between two runs is ${limit} minutes` });
+/** A change the item refused: the shortest wait is said, so the person can pick a slower pace; anything else is tried again. */
+const refusedChange = (changed: { code?: string; limit?: number }): WakeRefused => (changed.code === 'too_often' && changed.limit !== undefined ? tooOften(changed.limit) : tryAgain);
+
 /**
  * "Keep watch": makes the watch and, for an App that tells at once, its subscription. Asked twice, it is the same watch, and
  * what is said the second time holds: the most a day or the time, and a watch switched off is switched on.
@@ -304,7 +308,7 @@ async function askedAgain(ownerId: string, botId: string, itemId: string, input:
   if (input.title || input.does) await prisma.brickWake.update({ where: { itemId }, data: { ...(input.title ? { title: input.title } : {}), ...(input.does ? { does: input.does } : {}) } });
   if (cadence) {
     const changed = await changeItem(botId, itemId, { userId: owner.uuid, action: 'change', change: { cadence, timeZone } }, now);
-    if (!changed.ok) return tryAgain;
+    if (!changed.ok) return refusedChange(changed);
   } else if (input.timeZone) {
     // A watch told at once has no times of its own to change, but its days are read in this zone
     await prisma.brickItem.updateMany({ where: { id: itemId, timeZone: { not: timeZone } }, data: { timeZone } });
@@ -335,14 +339,15 @@ async function keepPace(itemId: string, change: PaceChange, now: Date): Promise<
   const wake = await prisma.brickWake.findUnique({ where: { itemId } });
   if (!wake) return true;
   const searched = change.search !== undefined && change.search !== wake.search;
-  if (searched && !(await dropSubscription(itemId))) return false;
+  // Kept in the step that lets the old subscription go, so no new one is made with the old search. What was left out is
+  // measured against the new search from now on
+  const keepSearch = (db: Prisma.TransactionClient | typeof prisma) => db.brickWake.updateMany({ where: { itemId }, data: { search: change.search, leftOutAt: now, leftOut: null } });
+  if (searched && !(await dropSubscription(itemId, true, keepSearch))) return false;
   await prisma.brickWake.update({
     where: { itemId },
     data: {
       ...(change.pace !== undefined ? { paceMinutes: change.pace, maxPerDay: null } : {}),
       ...(change.days !== undefined ? { days: keptDays(change.days) } : {}),
-      // What was left out is measured against the new search from now on
-      ...(searched ? { search: change.search, leftOutAt: now, leftOut: null } : {}),
       ...(change.looksFor !== undefined && (change.search ?? wake.search) ? { looksFor: change.looksFor } : {}),
       ...(change.pace !== undefined || change.days !== undefined ? { windowUntil: null, ...(wake.restingUntil ? { restingUntil: now } : {}) } : {}),
     },
@@ -368,11 +373,19 @@ export async function setWakePace(ownerId: string, botId: string, itemId: string
   if (!atOnce && change.pace === 0) return { ok: false, status: 400, error: 'That App can’t tell us as things come: it needs a time' };
   if (change.search !== undefined && !row.wake.search) return { ok: false, status: 422, code: 'unavailable', error: 'This watch is on everything that arrives already' };
   if (!atOnce && (change.pace !== undefined || change.days !== undefined)) {
-    const pace = change.pace ?? row.wake.paceMinutes ?? 1440;
-    const owner = await prisma.user.findUniqueOrThrow({ where: { id: ownerId }, select: { uuid: true } });
-    const cadence = paceCadence(pace, row.timeZone, keptDays(change.days ?? row.wake.days), now);
-    const changed = await changeItem(botId, itemId, { userId: owner.uuid, action: 'change', change: { cadence, timeZone: row.timeZone } }, now);
-    if (!changed.ok) return tryAgain;
+    const days = keptDays(change.days ?? row.wake.days);
+    const current = readCadence(row.cadence);
+    // Other days alone leave the times as they are: a daily look keeps its time, and one every so often keeps to the days as it comes
+    const cadence = change.pace !== undefined ? paceCadence(change.pace, row.timeZone, days, now) : current?.type === 'daily' ? { ...current, days: days.length ? days : EVERY_DAY } : null;
+    if (cadence) {
+      const owner = await prisma.user.findUniqueOrThrow({ where: { id: ownerId }, select: { uuid: true } });
+      const changed = await changeItem(botId, itemId, { userId: owner.uuid, action: 'change', change: { cadence, timeZone: row.timeZone } }, now);
+      if (!changed.ok) return refusedChange(changed);
+    } else if (current?.type === 'every') {
+      // One held until one of its old days takes its next turn, and the days are read then
+      const turn = new Date(now.getTime() + current.minutes * 60 * 1000);
+      await prisma.brickItem.updateMany({ where: { id: itemId, state: 'on', nextDueAt: { gt: turn } }, data: { nextDueAt: turn } });
+    }
   }
   if (!(await keepPace(itemId, change, now))) return tryAgain;
   await reconcileWake(itemId, now);
@@ -398,8 +411,9 @@ export async function previewWake(ownerId: string, botId: string, input: { serve
   if (!app) return { ok: false, status: 422, code: 'unavailable', error: 'That App has nothing this Brick can watch' };
   const delivery = app.delivery === 'direct' ? ('direct' as const) : ('scheduled' as const);
   const counted = await countArrivals(ownerId, botId, app.serverId, app.searchable ? (input.search ?? null) : null, 7);
-  const [room, { runsPerDay }] = await Promise.all([watchRoom(ownerId, botId, now), getBrickLimits()]);
-  const picked = pickPace(room, { perDay: counted ? counted.ids.length / 7 : null, scheduled: delivery === 'scheduled', cap: runsPerDay });
+  const [room, { runsPerDay, shortestRepeat }] = await Promise.all([watchRoom(ownerId, botId, now), getBrickLimits()]);
+  const picked = pickPace(room, { perDay: counted ? counted.ids.length / 7 : null, scheduled: delivery === 'scheduled', cap: runsPerDay, shortestRepeat });
+  if (picked.paces.length === 0) return tooOften(shortestRepeat);
   return { ok: true, preview: { delivery, searchable: app.searchable, lastWeek: counted?.ids.length ?? null, more: counted?.more ?? false, ...picked } };
 }
 
@@ -410,8 +424,8 @@ export async function wakePaces(ownerId: string, botId: string, itemId: string, 
   if (!row?.wake) return { ok: false, status: 404, error: 'Not found' };
   const scheduled = row.wake.event === null;
   const counted = await countArrivals(ownerId, botId, row.wake.serverId, row.wake.search, 7);
-  const [room, { runsPerDay }] = await Promise.all([watchRoom(ownerId, botId, now, itemId), getBrickLimits()]);
-  const { paces } = pickPace(room, { perDay: counted ? counted.ids.length / 7 : null, scheduled, cap: runsPerDay });
+  const [room, { runsPerDay, shortestRepeat }] = await Promise.all([watchRoom(ownerId, botId, now, itemId), getBrickLimits()]);
+  const { paces } = pickPace(room, { perDay: counted ? counted.ids.length / 7 : null, scheduled, cap: runsPerDay, shortestRepeat });
   return { ok: true, pace: row.wake.paceMinutes, paces };
 }
 
@@ -510,18 +524,28 @@ export async function paidOut(db: Prisma.TransactionClient | typeof prisma, item
   return maxPerDay !== null && (await db.appEventReceipt.count({ where: { itemId, receivedAt: { gt: new Date(now.getTime() - DAY) } } })) >= maxPerDay;
 }
 
-/** Ends this watch's subscription, unless another watch shares it (one account, one event, one subscription). False: not yet. */
-async function dropSubscription(itemId: string, wait = true): Promise<boolean> {
+/**
+ * Ends this watch's subscription, unless another watch shares it (one account, one event, one subscription). False: not yet.
+ * `also` is kept in the step that takes the subscription off the watch.
+ */
+async function dropSubscription(itemId: string, wait = true, also: (db: Prisma.TransactionClient | typeof prisma) => Promise<unknown> = async () => undefined): Promise<boolean> {
   const wake = await prisma.brickWake.findUnique({ where: { itemId } });
   // One being made for this watch this moment has to be known before it can be ended
   const making = await prisma.appAccountCall.findFirst({ where: { itemId, kind: 'making', startedAt: { gt: freshSince() } } });
   const accountId = wake?.accountId ?? wake?.triggerId ?? making?.accountId;
-  if (!accountId) return true;
+  if (!accountId) {
+    await also(prisma);
+    return true;
+  }
   const marked = await whenFree(accountId, wait, async (tx) => {
     const triggerId = (await tx.brickWake.findUnique({ where: { itemId } }))?.triggerId;
-    if (!triggerId) return null;
+    if (!triggerId) {
+      await also(tx);
+      return null;
+    }
     if ((await tx.brickWake.count({ where: { triggerId, itemId: { not: itemId } } })) > 0) {
       await tx.brickWake.updateMany({ where: { itemId, triggerId }, data: { triggerId: null, accountId: null, ending: false } });
+      await also(tx);
       return null;
     }
     // Kept before the provider is asked: from here the saved id may name nothing
@@ -532,8 +556,14 @@ async function dropSubscription(itemId: string, wait = true): Promise<boolean> {
   if (!marked.value) return true;
   const { triggerId, token } = marked.value;
   try {
-    await getAdapter()?.triggers?.remove(triggerId);
-    await withAccountLock(accountId, (tx) => tx.brickWake.updateMany({ where: { itemId, triggerId }, data: { triggerId: null, accountId: null, ending: false } }));
+    // With no way to ask the provider it is still subscribed there: the id is kept, and ending it is tried again
+    const triggers = getAdapter()?.triggers;
+    if (!triggers) throw new Error('No adapter to end it with');
+    await triggers.remove(triggerId);
+    await withAccountLock(accountId, async (tx) => {
+      await tx.brickWake.updateMany({ where: { itemId, triggerId }, data: { triggerId: null, accountId: null, ending: false } });
+      await also(tx);
+    });
     return true;
   } catch (error) {
     console.error('[BrickWake] Could not end an event subscription; tried again later:', error instanceof Error ? error.message : 'unknown');
@@ -568,6 +598,15 @@ async function noteCatchUp(itemId: string, now: Date, where: Prisma.BrickWakeWhe
 export async function dueNow(tx: Prisma.TransactionClient | typeof prisma, itemId: string, now: Date): Promise<void> {
   const until = (await tx.brickWake.findUnique({ where: { itemId }, select: { windowUntil: true } }))?.windowUntil;
   await tx.brickItem.updateMany({ where: { id: itemId, state: 'on', nextDueAt: null }, data: { nextDueAt: until && until > now ? until : now } });
+}
+
+/** Due only while something still waits: a run claimed since that was read has taken it, and is not followed by an empty one. */
+async function dueWhileWaiting(itemId: string, now: Date): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    // The item first, as a claim does
+    await tx.$queryRaw`SELECT "id" FROM "brick_items" WHERE "id" = ${itemId} FOR UPDATE`;
+    if (await tx.brickWake.findFirst({ where: { itemId, arrivedAt: { not: null } }, select: { itemId: true } })) await dueNow(tx, itemId, now);
+  }, SHORT);
 }
 
 export type WakeState = 'gone' | 'idle' | 'listening' | 'no_room' | 'failed';
@@ -639,7 +678,7 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
       }
     }
     // Whatever waits to be looked at is due, unless it rests
-    if (arrivedAt && !resting) await dueNow(prisma, itemId, now);
+    if (arrivedAt && !resting) await dueWhileWaiting(itemId, now);
   }
 
   // It cannot hear: the day's paid events are used up, there is no room for one, or the App is switched off. A watch switched
@@ -664,7 +703,7 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
     // It hears again: the one look at what it could not hear meanwhile. Not before, so a provider that keeps refusing costs no
     // runs. Only for what was already so on arriving here: an event noted while this call ran is left for its retry
     if (heard === 'listening' && !resting && (wake.unheard || (wake.ending && !claimed)) && (await noteCatchUp(itemId, now, { unheard: true }))) {
-      await dueNow(prisma, itemId, now);
+      await dueWhileWaiting(itemId, now);
       if (!(await dropSubscription(itemId, wait))) return 'failed';
     }
     return heard;
@@ -702,11 +741,11 @@ async function subscribe(itemId: string, person: string, event: string, accountI
     try {
       return await withAccountLock(accountId, async (tx): Promise<WakeState> => {
         // One that was ending may have been gone for a while: nothing was heard then (unless a run has just been claimed)
-        const kept = await tx.brickWake.updateMany({ where: { itemId }, data: { triggerId: made.triggerId, accountId, polled: made.polled, ending: false, ...(again ? { unheard: true } : {}) } });
-        // The row went with its Brick while the provider was asked
+        const kept = await tx.brickWake.updateMany({ where: { itemId, search }, data: { triggerId: made.triggerId, accountId, polled: made.polled, ending: false, ...(again ? { unheard: true } : {}) } });
+        // The row went with its Brick, or what it looks for changed, while the provider was asked
         if (kept.count === 0) {
           await endLater(tx);
-          return 'gone';
+          return (await tx.brickWake.count({ where: { itemId } })) === 0 ? 'gone' : 'failed';
         }
         return 'listening';
       });

@@ -16,6 +16,11 @@ jest.mock('@/lib/app-use-cap', () => {
   const real = jest.requireActual('@/lib/app-use-cap');
   return { ...real, recordAppUseWithinCap: jest.fn(real.recordAppUseWithinCap) };
 });
+// The real Limits of a Brick, with a way to do something between an event being looked up and it being taken
+jest.mock('@/lib/bot-limits', () => {
+  const real = jest.requireActual('@/lib/bot-limits');
+  return { ...real, getBrickLimits: jest.fn(real.getBrickLimits) };
+});
 jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn(), captureException: jest.fn() }));
 // The bot server's routes, without its token
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
@@ -33,6 +38,7 @@ import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
 import { CALL_STALE_MS, listenAgain, reconcileWake, wakeHousekeeping, withAccountLock } from '@/lib/brick-wake';
 import * as appUseCap from '@/lib/app-use-cap';
+import * as botLimits from '@/lib/bot-limits';
 import { APP_EVENTS_PATH } from '@/lib/app-events/secret';
 import { MAX_BODY_BYTES } from '@/lib/app-events/signature';
 import { POST as events } from '@/app/api/apps/events/route';
@@ -811,6 +817,37 @@ run('an App wakes a Brick, in a real database', () => {
     expect((await booked(ids)).filter((line) => (line.detail as { woke?: boolean }).woke === false)).toHaveLength(30);
     expect(await claim(itemId)).toHaveLength(1);
     expect(await prisma.appAccountCall.count({ where: { accountId: hala.accountId } })).toBe(0);
+  });
+
+  it('has a delivery sent again when another watch joins the subscription while it is being taken', async () => {
+    const mona = await person('mona');
+    const first = (await watch(mona)).body.item.id;
+    const real = jest.requireActual<typeof botLimits>('@/lib/bot-limits').getBrickLimits;
+    let second = '';
+    jest.mocked(botLimits.getBrickLimits).mockImplementationOnce(async () => {
+      second = (await watch(mona, { words: 'Tell me about returns.' })).body.item.id;
+      return real();
+    });
+    const id = `evt_${randomUUID()}`;
+    const payload = message(mona);
+    expect((await send(payload, { id })).status).toBe(503);
+    expect(await prisma.appEventReceipt.findUnique({ where: { id } })).toBeNull();
+    expect((await send(payload, { id })).status).toBe(204);
+    expect((await itemOf(first)).wake!.arrivedAt).not.toBeNull();
+    expect((await itemOf(second)).wake!.arrivedAt).not.toBeNull();
+  });
+
+  it('keeps a subscription to be ended when there is no way to ask the provider', async () => {
+    const noura = await person('noura');
+    const itemId = (await watch(noura)).body.item.id;
+    setAdapterForTests(null);
+    await prisma.brickItem.update({ where: { id: itemId }, data: { state: 'paused', pausedBy: 'owner' } });
+    expect(await reconcileWake(itemId)).toBe('failed');
+    expect((await itemOf(itemId)).wake).toMatchObject({ triggerId: `ti_${noura.accountId}_GMAIL_NEW_MESSAGE`, ending: true });
+    setAdapterForTests(adapter);
+    await reconcileWake(itemId);
+    expect(heard(noura)).toEqual([]);
+    expect((await itemOf(itemId)).wake).toMatchObject({ triggerId: null, ending: false });
   });
 
   it('takes over a mark left by a process that stopped mid-call', async () => {
