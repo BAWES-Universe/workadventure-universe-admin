@@ -248,6 +248,8 @@ export default function BotDatabasePage() {
       // Cleanup all tables
       const tables = ['metrics', 'conversations', 'memory', 'test-results'];
       const results: Array<CleanupResult & { table: string }> = [];
+      // A table that could not be cleaned, or only in part, is said: not "complete"
+      let failed: string | null = null;
       
       for (const table of tables) {
         try {
@@ -255,17 +257,22 @@ export default function BotDatabasePage() {
           if (response.ok) {
             const data: CleanupResult = await response.json();
             results.push({ table, ...data });
+          } else {
+            const errorData = await response.json().catch(() => null);
+            failed ??= errorData?.error || 'Failed to perform cleanup';
           }
         } catch (err) {
           console.error(`Error cleaning up ${table}:`, err);
+          failed ??= 'Failed to perform cleanup';
         }
       }
       
       setError(null);
-      fetchStats(); // Refresh stats
+      await fetchStats(); // Refresh stats, which clears the message
       
+      if (failed) setError(failed);
       // Show success message
-      alert(`Cleanup complete! Deleted records from ${results.length} tables.`);
+      else alert(`Cleanup complete! Deleted records from ${results.length} tables.`);
     } catch (err) {
       console.error('Error starting fresh:', err);
       setError(err instanceof Error ? err.message : 'Failed to start fresh');
