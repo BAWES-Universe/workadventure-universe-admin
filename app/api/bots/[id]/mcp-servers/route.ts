@@ -1,3 +1,5 @@
+import { keyHeaderFor } from '@/lib/mcp/key-header';
+import { credentialStamp } from '@/lib/mcp/credential-stamp';
 import { AppsFull, claimAppSlot } from '@/lib/bot-limits';
 import { botUniverseId } from '@/lib/app-uses';
 import { NextRequest, NextResponse } from 'next/server';
@@ -164,6 +166,8 @@ export async function GET(
             authType: s.authType,
             // A person's GitHub (game #2041) is answered by Orbit itself: its token is never handed out, not even to the bot server
             ...(isAdminToken && s.connection?.source !== 'github' ? { authConfig: authConfigToServe } : {}),
+            // For the bot server only: which key or sign-in it was handed, said back with what a call with it met
+            ...(isAdminToken ? { credential: credentialStamp(s) } : {}),
             oauthConnected,
             oauthExpiresAt,
             // Set when refreshing is impossible and only a human can fix it (#187).
@@ -188,11 +192,19 @@ export async function GET(
             notCheckedYet: s.legacyText === true,
             policyRevision: s.policyRevision ?? 1,
             headers: seesWay(s) ? s.headers : null,
+            // Whether extra headers are sent, also for someone who may not see them: it decides what the page says about a refusal
+            hasHeaders: Object.keys((s.headers as Record<string, string> | null) ?? {}).length > 0,
             lastTestedAt: s.lastTestedAt,
             lastTestResult: s.lastTestResult,
             // What the bot server saw when it really used the server, not only the last Test (game #1819)
             signInLostAt: s.signInLostAt,
             signInLostStatus: s.signInLostStatus,
+            // A refusal met on a real call: the bot server does not take a list that opens as proof it is over
+            signInLostOnCall: !!s.signInLostAt && s.signInLostOnCall === true,
+            // When a real call with the current key or sign-in last worked
+            lastWorkedAt: s.lastWorkedAt,
+            // The header the key goes under: the one the person chose, else the address's own. The address is not told to those who may not see it
+            ...(s.authType === 'api-key' && seesWay(s) ? { keyHeader: keyHeaderFor(s.serverUrl, s.keyHeader) } : {}),
             noAnswerAt: s.noAnswerAt,
             reconnectedAt: s.reconnectedAt,
             createdAt: s.createdAt,

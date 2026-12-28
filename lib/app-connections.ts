@@ -70,6 +70,9 @@ export function effectiveServer<T extends ServerRow>(row: T): T {
     headers: connection.kind === 'direct' ? null : connection.headers,
     signInLostAt: connection.signInLostAt,
     signInLostStatus: connection.signInLostStatus,
+    signInLostOnCall: connection.signInLostOnCall,
+    lastWorkedAt: connection.lastWorkedAt,
+    keyHeader: null,
     noAnswerAt: connection.noAnswerAt,
     reconnectedAt: connection.reconnectedAt,
     connectedById: connection.connectedById,
@@ -615,7 +618,7 @@ export async function markConnectionReconnected(connectionId: string, personId: 
     const wasDown = !!connection.signInLostAt || !!connection.noAnswerAt;
     await prisma.appConnection.update({
       where: { id: connectionId },
-      data: wasDown ? { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), ...(connection.signInLostAt ? { noticesPendingAt: new Date() } : {}) } : { reconnectedAt: new Date() },
+      data: wasDown ? { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: new Date(), ...(connection.signInLostAt ? { noticesPendingAt: new Date() } : {}) } : { lastWorkedAt: null, reconnectedAt: new Date() },
     });
     // Only the owner (or a manager of a universe's own app) can have signed it in; remembering who can fail (that account may be gone)
     // and never undoes the clear. A team app signed in again names the one who did it, so it no longer depends on whoever left.
