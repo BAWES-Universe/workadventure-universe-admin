@@ -198,6 +198,8 @@ export async function claimAppUsePauses(now: Date, retryMs: number, limit: numbe
       const stopped = await appUseStoppedBy(ownerId, TRIGGER_EVENT_MICROS, now);
       if (stopped !== 'month' && stopped !== 'person') continue;
       const notice = await prisma.$transaction(async (tx) => {
+        // A wait that goes on into a new month starts again with it: a new line to the chat server, which an answer to last month's cannot close
+        await tx.brickWake.updateMany({ where: { noRoomSince: { lt: month.start }, item: { ownerId } }, data: { noRoomSince: month.start } });
         const rows = await tx.brickWake.findMany({
           where: { noRoomSince: { not: null }, item: { ownerId, state: 'on', bot: { enabled: true, deletedAt: null, roomId: null, ownerId } } },
           // The same first watch whoever asks, so a line handed out twice is the same line to the chat server
@@ -237,6 +239,6 @@ export async function claimAppUsePauses(now: Date, retryMs: number, limit: numbe
 export async function markAppUsePauseTold(itemId: string, since: Date): Promise<boolean> {
   const wake = await prisma.brickWake.findFirst({ where: { itemId, noRoomSince: since }, select: { item: { select: { ownerId: true } } } });
   if (!wake) return false;
-  await prisma.brickWakePause.updateMany({ where: { ownerId: wake.item.ownerId, toldAt: null }, data: { toldAt: new Date() } });
+  await prisma.brickWakePause.updateMany({ where: { ownerId: wake.item.ownerId, monthStart: monthOf(since).start, toldAt: null }, data: { toldAt: new Date() } });
   return true;
 }
