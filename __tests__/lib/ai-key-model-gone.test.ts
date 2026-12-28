@@ -9,6 +9,8 @@ import { markModels, tellStillMarked } from '@/lib/ai-key-model-marks';
 
 /** A provider drops the model one bot uses (#575): that bot moves, the key stays Working. */
 
+// Kept in the key's row by writes of its own, tested against a real database (key-refusals-db.test.ts)
+jest.mock('@/lib/ai-key-answered', () => ({ noteAnswered: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     $executeRaw: jest.fn(async () => 1),
