@@ -4,21 +4,22 @@
  */
 import { NextRequest } from 'next/server';
 
-jest.mock('@/lib/db', () => ({
-  prisma: {
+jest.mock('@/lib/db', () => {
+  const prisma: Record<string, unknown> = {
     universe: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     world: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
     room: { findUnique: jest.fn(), update: jest.fn(), delete: jest.fn() },
-    bot: { findMany: jest.fn().mockResolvedValue([]) }, // Hide bot conversations (#435): no bot hides, so a delete is just the delete
     user: { findUnique: jest.fn() },
     ownershipOffer: { findUnique: jest.fn().mockResolvedValue(null) },
-    // A delete takes its row locks and removes in one transaction.
-    $queryRaw: jest.fn(),
-    $transaction: jest.fn(async (steps: Promise<unknown>[]) => Promise.all(steps)),
+    // A delete locks what goes and removes in one transaction (lib/bot-privacy.ts): no bot in it here, so it is just the delete
+    $queryRaw: jest.fn(async () => []),
+    $executeRaw: jest.fn(),
+    $transaction: jest.fn(async (run: ((tx: unknown) => unknown) | Promise<unknown>[]) => (typeof run === 'function' ? run(prisma) : Promise.all(run))),
     worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
     favorite: { groupBy: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), findFirst: jest.fn() },
-  },
-}));
+  };
+  return { prisma };
+});
 
 jest.mock('@/lib/ownership-offer-ends', () => ({ clearOffered: jest.fn(async () => undefined) }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
