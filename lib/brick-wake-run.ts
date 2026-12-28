@@ -2,6 +2,8 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { monthOf } from '@/lib/meter-values';
 import { firstDue, localParts } from '@/lib/brick-item-time';
+import { appUseStoppedBy } from '@/lib/app-use-cap';
+import { TRIGGER_EVENT_MICROS } from '@/lib/composio-rates';
 
 /**
  * The scheduler's part of a watch on an App (approved item 44): what a run of it is told it was woken by, and the owner's
@@ -192,6 +194,9 @@ export async function claimAppUsePauses(now: Date, retryMs: number, limit: numbe
   const notices: AppUsePause[] = [];
   for (const { owner_id: ownerId } of owed) {
     try {
+      // The mark may be from a month that has ended, not yet forgotten: say it only if App use is still used up now
+      const stopped = await appUseStoppedBy(ownerId, TRIGGER_EVENT_MICROS, now);
+      if (stopped !== 'month' && stopped !== 'person') continue;
       const notice = await prisma.$transaction(async (tx) => {
         const rows = await tx.brickWake.findMany({
           where: { noRoomSince: { not: null }, item: { ownerId, state: 'on', bot: { enabled: true, deletedAt: null, roomId: null, ownerId } } },
