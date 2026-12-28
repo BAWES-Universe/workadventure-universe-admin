@@ -862,7 +862,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       const sara = await owner('retention');
       const file = await fileOf(sara);
       await prisma.botFile.update({ where: { id: file.id }, data: { createdAt: new Date(Date.now() - 31 * 86_400_000) } });
-      const limits = { text: 2_000_000, findable: 30, guestDays: 1 };
+      const limits = { text: 2_000_000, findable: 30, guestDays: 1, zipTotalMb: 50, zipFileMb: 5 };
       expect(await checkFileByNumber(sara.brickId, sara.id, file.number, new Date(), limits)).toEqual({ ok: false, reason: 'file_gone' });
       expect(await checkFileById(sara.brickId, sara.id, file.id, new Date(), limits)).toEqual({ ok: false, reason: 'file_gone' });
       // a fresh file passes the same checks, and so does an old one when the days are not limited
