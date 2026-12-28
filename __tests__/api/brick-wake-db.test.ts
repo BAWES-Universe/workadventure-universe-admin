@@ -1106,9 +1106,17 @@ run('an App wakes a Brick, in a real database', () => {
     expect((await changeItem(a.botId, a.id, { userId: nora.uuid, action: 'delete' })).ok).toBe(true);
     expect(await lines(new Date(later1.getTime() + 72 * 60 * MIN))).toEqual([]);
 
-    // A new month with App use still used up is told of once more
+    // A new month with App use still used up is told of once more, as a line of its own
     const nextMonth = new Date(monthOf(now).end.getTime() + MIN);
-    expect(await lines(nextMonth)).toHaveLength(1);
+    const [again] = await lines(nextMonth);
+    expect(again.waitId).not.toBe(line.waitId);
+    expect(again.resumesAt).toBe(monthOf(nextMonth).end.toISOString());
+    // A late answer about last month's line does not close this one, which is handed out again as the same line
+    expect(await markHeldTold(line.itemId, line.waitId)).toEqual({ ok: true, told: false });
+    const retried = await lines(new Date(nextMonth.getTime() + 24 * 60 * MIN));
+    expect(retried.map((notice) => notice.waitId)).toEqual([again.waitId]);
+    expect(await markHeldTold(again.itemId, again.waitId)).toEqual({ ok: true, told: true });
+    expect(await lines(new Date(nextMonth.getTime() + 48 * 60 * MIN))).toEqual([]);
 
     // Room again is not said to be used up in the month after, even before the watch is put in step
     await limit(1_000_000_000);
