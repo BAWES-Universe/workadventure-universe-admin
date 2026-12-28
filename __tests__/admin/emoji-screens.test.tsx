@@ -160,18 +160,89 @@ describe("a universe's emoji screen", () => {
     expect(screen.queryByTestId('emoji-list')).not.toBeNull();
   });
 
+  it('waits for removal through Cancel, Escape and a tap outside, then allows retry after a refusal', async () => {
+    let answer!: (response: Response) => void;
+    fetchMock.mockImplementation((_path: string, init?: RequestInit) =>
+      init?.method === 'DELETE' ? new Promise((resolve) => (answer = resolve)) : json(list()),
+    );
+    render(<UniverseEmojiPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove :karak:' }));
+    const sheet = await screen.findByRole('dialog');
+    const cancel = within(sheet).getByRole('button', { name: 'Cancel' });
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Remove' }));
+    expect(within(sheet).getByRole('button', { name: 'Removing…' })).toBeDisabled();
+    expect(cancel).toBeDisabled();
+    fireEvent.click(cancel);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    fireEvent.pointerDown(document.body);
+    expect(screen.getByRole('dialog')).toBe(sheet);
+
+    await act(async () => answer(await json({ message: 'Please try again.' }, 409)));
+    expect(addToast).toHaveBeenCalledWith({ description: 'Please try again.', variant: 'error' });
+    expect(cancel).toBeEnabled();
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Remove' }));
+    await act(async () => answer(await json({ ok: true })));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('holds both picture pickers and the name until the answer and keeps the refused draft', async () => {
+    let answer!: (response: Response) => void;
+    fetchMock.mockImplementation((_path: string, init?: RequestInit) =>
+      init?.method === 'POST' ? new Promise((resolve) => (answer = resolve)) : json(list()),
+    );
+    render(<UniverseEmojiPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add emoji' }));
+    const sheet = within(await screen.findByRole('dialog'));
+    const picture = new File(['x'], 'Coffee.png', { type: 'image/png' });
+    const picker = sheet.getByTestId('emoji-picture') as HTMLInputElement;
+    fireEvent.change(picker, { target: { files: [picture] } });
+    const name = sheet.getByLabelText('Name');
+    fireEvent.change(name, { target: { value: 'latte' } });
+    fireEvent.click(sheet.getByRole('button', { name: 'Add emoji' }));
+    const fields = [picker, name, sheet.getByRole('button', { name: 'Choose a picture' }), sheet.getByRole('button', { name: 'Change picture' })];
+    for (const field of fields) expect(field).toBeDisabled();
+    await act(async () => answer(await json({ message: 'Taken.' }, 409)));
+    expect(sheet.getByRole('alert')).toHaveTextContent('Taken.');
+    for (const field of fields) expect(field).toBeEnabled();
+    expect(name).toHaveValue('latte');
+    expect(picker.files?.[0]).toBe(picture);
+  });
+
+  it('holds every limit during a save and keeps the draft on refusal', async () => {
+    let answer!: (response: Response) => void;
+    fetchMock.mockImplementation((path: string) =>
+      path === '/api/admin/emoji-limits' ? new Promise((resolve) => (answer = resolve)) : json(list({ canSetLimits: true })),
+    );
+    render(<UniverseEmojiPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Limits' }));
+    const sheet = within(await screen.findByRole('dialog'));
+    const still = sheet.getByLabelText('Still emojis per universe');
+    fireEvent.change(still, { target: { value: '83' } });
+    fireEvent.click(sheet.getByRole('button', { name: 'Save' }));
+    const fields = sheet.getAllByRole('spinbutton');
+    expect(fields).toHaveLength(4);
+    for (const field of fields) expect(field).toBeDisabled();
+    await act(async () => answer(await json({}, 400)));
+    expect(sheet.getByRole('alert')).toHaveTextContent('Check the numbers and try again.');
+    for (const field of fields) expect(field).toBeEnabled();
+    expect(still).toHaveValue(83);
+  });
+
   it('leaves a newly opened sheet alone when an earlier answer comes late', async () => {
     let answer: (response: unknown) => void = () => undefined;
     fetchMock.mockImplementation((_path: string, init?: RequestInit) =>
       init?.method === 'DELETE' ? new Promise((resolve) => (answer = resolve)) : json(list()),
     );
-    render(<UniverseEmojiPage />);
+    const page = render(<UniverseEmojiPage />);
     const open = async () => {
       fireEvent.click(await screen.findByRole('button', { name: 'Remove :karak:' }));
       return screen.findByRole('dialog');
     };
     fireEvent.click(within(await open()).getByRole('button', { name: 'Remove' }));
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+    // Leaving the page can still unmount the sheet while a request is pending.
+    page.unmount();
+    render(<UniverseEmojiPage />);
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     await open();
 

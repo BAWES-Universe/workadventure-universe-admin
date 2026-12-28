@@ -204,7 +204,7 @@ function AddEmojiSheet({
   }, [file]);
 
   const choose = (picked: File | undefined) => {
-    if (!picked) return;
+    if (saving || !picked) return;
     setFile(picked);
     setProblem('');
     setRefused('');
@@ -236,7 +236,7 @@ function AddEmojiSheet({
   };
 
   return (
-    <FormSheet open onOpenChange={(open) => !open && onClose()} title={`Add an emoji to ${universeName}`}>
+    <FormSheet open onOpenChange={(open) => !open && !saving && onClose()} title={`Add an emoji to ${universeName}`}>
       <form
         className="grid gap-4"
         onSubmit={(event) => {
@@ -247,6 +247,7 @@ function AddEmojiSheet({
         <div className="flex items-center gap-4">
           <button
             type="button"
+            disabled={saving}
             onClick={() => input.current?.click()}
             aria-label="Choose a picture"
             className="grid h-24 w-24 flex-none place-items-center rounded-2xl border border-dashed border-primary/60 bg-primary/10"
@@ -254,7 +255,7 @@ function AddEmojiSheet({
             {preview ? <Picture src={preview} name="" size={64} /> : <ImageIcon aria-hidden="true" className="h-7 w-7 text-muted-foreground" />}
           </button>
           <div className="grid min-w-0 gap-2 justify-items-start">
-            <Button type="button" variant="outline" className="h-11" onClick={() => input.current?.click()}>
+            <Button type="button" variant="outline" className="h-11" disabled={saving} onClick={() => input.current?.click()}>
               <ImageIcon aria-hidden="true" />
               {file ? 'Change picture' : 'Choose picture'}
             </Button>
@@ -263,6 +264,7 @@ function AddEmojiSheet({
           <input
             ref={input}
             type="file"
+            disabled={saving}
             accept="image/png,image/jpeg,image/gif,image/webp"
             className="sr-only"
             tabIndex={-1}
@@ -279,6 +281,7 @@ function AddEmojiSheet({
             </span>
             <Input
               id="emoji-name"
+              disabled={saving}
               value={name}
               maxLength={MAX_EMOJI_NAME}
               autoComplete="off"
@@ -314,7 +317,7 @@ function AddEmojiSheet({
           </p>
         )}
         <div className="grid grid-cols-2 gap-3">
-          <Button type="button" variant="outline" className="h-11" onClick={onClose}>
+          <Button type="button" variant="outline" className="h-11" disabled={saving} onClick={onClose}>
             Cancel
           </Button>
           <Button type="submit" className="h-11" disabled={!file || name.length < 2 || saving || !!noRoom || !!refused}>
@@ -331,6 +334,7 @@ function RemoveEmojiSheet({ universeId, emoji, onClose, onRemoved }: { universeI
   const [removing, setRemoving] = useState(false);
   const stillOpen = useStillOpen();
   const remove = async () => {
+    if (removing) return;
     setRemoving(true);
     const response = await authenticatedFetch(`${listPath(universeId)}/${emoji.id}`, { method: 'DELETE' }).catch(() => null);
     const problem = response && !response.ok ? await response.json().catch(() => null) : null;
@@ -347,7 +351,7 @@ function RemoveEmojiSheet({ universeId, emoji, onClose, onRemoved }: { universeI
   return (
     <FormSheet
       open
-      onOpenChange={(open) => !open && onClose()}
+      onOpenChange={(open) => !open && !removing && onClose()}
       title={
         <span className="flex items-center">
           <span className="mr-2">Remove</span>
@@ -357,11 +361,11 @@ function RemoveEmojiSheet({ universeId, emoji, onClose, onRemoved }: { universeI
       description="Here, messages that used it will show its name instead. Copies already sent can still show elsewhere. This can’t be undone."
     >
       <div className="grid grid-cols-2 gap-3">
-        <Button type="button" variant="outline" className="h-11" onClick={onClose}>
+        <Button type="button" variant="outline" className="h-11" disabled={removing} onClick={onClose}>
           Cancel
         </Button>
         <Button type="button" variant="destructive" className="h-11" disabled={removing} onClick={() => void remove()}>
-          Remove
+          <span aria-live="polite">{removing ? 'Removing…' : 'Remove'}</span>
         </Button>
       </div>
     </FormSheet>
@@ -386,6 +390,7 @@ function LimitsSheet({ limits, onClose, onSaved }: { limits: EmojiLimits; onClos
   const [saving, setSaving] = useState(false);
   const stillOpen = useStillOpen();
   const save = async () => {
+    if (saving) return;
     setSaving(true);
     setProblem('');
     const body = Object.fromEntries(LIMIT_FIELDS.map(({ key }) => [key, Number(values[key])]));
@@ -396,7 +401,7 @@ function LimitsSheet({ limits, onClose, onSaved }: { limits: EmojiLimits; onClos
     if (stillOpen.current) onClose();
   };
   return (
-    <FormSheet open onOpenChange={(open) => !open && onClose()} title="Emoji limits" description="These apply to every universe.">
+    <FormSheet open onOpenChange={(open) => !open && !saving && onClose()} title="Emoji limits" description="These apply to every universe.">
       <form
         className="grid gap-3"
         onSubmit={(event) => {
@@ -410,6 +415,7 @@ function LimitsSheet({ limits, onClose, onSaved }: { limits: EmojiLimits; onClos
             <Input
               id={`limit-${key}`}
               type="number"
+              disabled={saving}
               inputMode="numeric"
               className="h-11"
               value={values[key]}
@@ -423,7 +429,7 @@ function LimitsSheet({ limits, onClose, onSaved }: { limits: EmojiLimits; onClos
           </p>
         )}
         <div className="grid grid-cols-2 gap-3">
-          <Button type="button" variant="outline" className="h-11" onClick={onClose}>
+          <Button type="button" variant="outline" className="h-11" disabled={saving} onClick={onClose}>
             Cancel
           </Button>
           <Button type="submit" className="h-11" disabled={saving}>
