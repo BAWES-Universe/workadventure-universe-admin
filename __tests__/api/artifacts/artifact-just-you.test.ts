@@ -18,6 +18,7 @@ import { GET as privateFile } from '@/app/af/[token]/[number]/[name]/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { getSessionUser } from '@/lib/auth-session';
+import { pictureKeyFor } from '@/lib/artifact-picture';
 import { moveStepMs, openByLink, pruneExpired, resetPruneClock } from '@/lib/artifact-service';
 import { hashOf, passCookieValue } from '@/lib/artifact-pass';
 import { addBot, addUser, db, fakeFiles, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
@@ -88,6 +89,8 @@ async function justYou(id: string) {
 }
 
 const bucketKeys = () => [...db.files.keys()].sort();
+/** What a move lists to go: the files, and where each page's card picture would be. */
+const listed = (files: string[]) => [...files, ...files.filter((key) => key.endsWith('/index.html')).map(pictureKeyFor)].sort();
 const versionRows = (id: string) => db.versions.filter((version) => version.artifactId === id).sort((a, b) => a.number - b.number);
 const artifactRow = (id: string) => db.artifacts.find((artifact) => artifact.id === id)!;
 
@@ -559,7 +562,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       expect(artifactRow(id).openScope).toBe('me');
       await expectWhole(id, [PAGE]);
       // The old files wait, listed (the next tidy-up would take them too); picking "Just you" again closes their addresses
-      expect(db.retired.map((row) => row.key).sort()).toEqual(old);
+      expect(db.retired.map((row) => row.key).sort()).toEqual(listed(old));
       await justYou(id);
       expect(old.some((key) => db.files.has(key))).toBe(false);
       expect(db.retired).toEqual([]);
@@ -612,7 +615,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       // Everything Orbit answers is private already, and the old files are listed to go
       expect(artifactRow(id).openScope).toBe('me');
       expect((await openAs(person('friend'), id)).body.error).toBe('kept_private');
-      expect(db.retired.map((row) => row.key).sort()).toEqual(old);
+      expect(db.retired.map((row) => row.key).sort()).toEqual(listed(old));
       // Picked again with the bucket still down: the same answer, and nothing moves twice
       const moved = bucketKeys().filter((key) => !old.includes(key));
       expect((await shareAs(person('owner'), id, { openScope: 'me' })).body.error).toBe('old_files_remain');
@@ -648,7 +651,7 @@ describe('"Just you" for things a bot makes (game #1994)', () => {
       for (let other = 0; other < 3; other++) db.retired.push({ key: `artifacts/other-${other}/v1-aaaaaaaaaaaaaaaaaaaaaaaa/index.html`, createdAt: new Date(0) });
       const removed = jest.spyOn(fakeFiles, 'remove');
       await justYou(id);
-      expect([...removed.mock.calls[0][0]].sort()).toEqual(old);
+      expect([...removed.mock.calls[0][0]].sort()).toEqual(listed(old));
       expect(db.retired).toEqual([]);
     });
 
