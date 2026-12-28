@@ -1035,7 +1035,7 @@ run('usage for people, and cost for us, in a real database', () => {
       await recordMeterEvent(event({ kind: 'app_use', pool: 'chat', unit: 'use', quantity: 3, personKey: `person:${sara.id}`, personId: sara.id, botId: sara.brickId, brick: true, costMicros: 0, basis: 'estimated' }));
       await spendComputer(sara, 500_000);
       const report = await costsReport(range.from, range.to, NOW);
-      expect(report.totals).toMatchObject({ costMicros: 7_500_000, people: 2, guests: 0, bricks: 2, computers: 1 });
+      expect(report.totals).toMatchObject({ costMicros: 7_500_000, partEstimated: true, people: 2, guests: 0, bricks: 2, computers: 1 });
       const models = report.goes.find((row) => row.key === 'models')!;
       expect(models).toMatchObject({ ourMicros: 7_000_000, unpriced: 1, sure: 'Estimated' });
       expect(report.goes.find((row) => row.key === 'apps')).toMatchObject({ uses: 3, sure: 'Estimated' });
@@ -1055,7 +1055,7 @@ run('usage for people, and cost for us, in a real database', () => {
       await recordMeterEvent(event({ kind: 'model_call', pool: 'chat', unit: 'call', personKey: `person:${sara.id}`, personId: sara.id, botId: sara.brickId, brick: true, payerKind: 'person', payerPersonId: sara.id, basis: 'paid_by_other', costMicros: 9_000_000, detail: { error: false } }));
       await recordMeterEvent(event({ kind: 'model_call', pool: 'chat', unit: 'call', personKey: `person:${sara.id}`, personId: sara.id, botId: sara.brickId, brick: true, basis: 'unknown', costMicros: null, detail: { error: false } }));
       const report = await costsReport(range.from, range.to, NOW);
-      expect(report.totals.costMicros).toBe(0);
+      expect(report.totals).toMatchObject({ costMicros: 0, partEstimated: false });
       expect(report.goes.find((row) => row.key === 'models')).toMatchObject({ ourMicros: null, unpriced: 1, sure: 'Unknown' });
       expect(report.bricks.rows[0]).toMatchObject({ costMicros: 0, ownKeyReplies: 1 });
       const own = await costsReport(range.from, range.to, NOW);
