@@ -5,8 +5,10 @@ import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, probeChat, refusedTinyRequest, NORMAL_REPLY_TOKENS } from '@/lib/ai-key-models';
 import { RECHECK_MS } from '@/lib/key-recheck';
-import { isRefusedModel, refusedModels, standInOf } from '@/lib/ai-key-model-list';
+import { isRefusedModel, lendModels, listedFine, noModelWorks, refusedModels, standInOf } from '@/lib/ai-key-model-list';
+import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { keyConfigWhere } from '@/lib/ai-key-refusals';
+import { noteAnswered } from '@/lib/ai-key-answered';
 import { addNotice, clearNotices } from '@/lib/notices';
 
 /** Writing which of a key's models work, and asking a refused one again (lib/ai-key-model-list.ts says what is kept). */
@@ -128,8 +130,47 @@ export async function tellStillMarked(key: MarkedKey, model: string, { stuck = f
   }
 }
 
+/** Kept on a notice that has said Bricks stopped, whatever it says since: the ones `refreshStoppedNotices` looks after. */
+const STOPPED_DATA = { stopped: true };
+
+/**
+ * The Bricks on a "Stop replying" key that have stopped, with nothing they may use working, when this model is part of the
+ * reason for one of them. Null when none is. `lentOnly`: every one of them may use only some of the key's models.
+ * `canPick`: the key lists a model that isn't marked, so there is another one to pick or allow.
+ */
+async function stoppedBricks(providerId: string, model: string): Promise<{ count: number; lentOnly: boolean; canPick: boolean; universeAi: boolean } | null> {
+  const [key, bricks, lends] = await Promise.all([
+    prisma.botsAiProvider.findUnique({ where: { providerId }, select: { model: true, settings: true } }),
+    prisma.bot.findMany({ where: { aiProviderRef: providerId, deletedAt: null }, select: { aiModel: true, room: { select: { world: { select: { universeId: true } } } } } }),
+    prisma.aiKeyLend.findMany({ where: { providerId }, select: { universeId: true, models: true } }),
+  ]);
+  if (!key) return null;
+  let thisOne = false;
+  const stopped = bricks.flatMap((brick) => {
+    const lend = brick.room ? lendModels(lends.find((one) => one.universeId === brick.room!.world.universeId)?.models) : null;
+    if (!noModelWorks(brick, key, lend)) return [];
+    if (!lend || lend.includes(model) || brick.aiModel === model) thisOne = true;
+    return [lend];
+  });
+  if (!thisOne) return null;
+  // From the list as last read: none is asked for from here
+  const canPick = (listedFine(key.settings) ?? 0) > 0;
+  return { count: stopped.length, lentOnly: stopped.every((lend) => lend !== null), canPick, universeAi: !!(await resolveUniverseAiProvider()) };
+}
+
+/** What an owner whose Bricks have stopped is told: how many, and only what they can really do about it. */
+function stoppedBody({ count, lentOnly, canPick, universeAi }: NonNullable<Awaited<ReturnType<typeof stoppedBricks>>>): string {
+  const [stopped, them] = count === 1 ? ['1 Brick on this key has stopped replying.', 'it'] : [`${count} Bricks on this key have stopped replying.`, 'them'];
+  const pick = `${lentOnly ? 'Allow' : 'Pick'} another model on this key`;
+  const choose = '“Use Universe AI”, where each person uses their own replies';
+  const ours = `We won’t switch ${them} without your choice.`;
+  if (universeAi) return `${stopped} ${canPick ? `${pick}, or choose` : 'Choose'} ${choose}. ${ours}`;
+  return `${stopped} ${canPick ? `${pick}.` : `${count === 1 ? 'It' : 'They'} can reply on this key again once a model works.`}`;
+}
+
 /** What the owner is told about one model that isn't working: first whether there is anything for them to do. */
-function noticeBody(label: string, unpaid: boolean, stops: boolean, stuck: boolean): string {
+function noticeBody(label: string, unpaid: boolean, stops: boolean, stuck: boolean, stopped: Awaited<ReturnType<typeof stoppedBricks>>): string {
+  if (!unpaid && stopped) return stoppedBody(stopped);
   const ifNone = stops ? 'they stop replying until one works again' : 'they use Universe AI';
   const meanwhile = 'Bricks that use it reply with another model on this key';
   const after = 'Universe keeps trying, and Bricks set to it go back once it answers.';
@@ -143,18 +184,22 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
   const label = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.label ?? 'The provider';
   try {
     for (const model of back) await clearNotices(ownerId, NOTICE_KIND, modelNoticePrefix(key.providerId, model));
+    if (back.length > 0) await refreshStoppedNotices(ownerId);
     // What the Bricks do when no model on the key can, as the owner has it set now
     const stops = added.length > 0 && (await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { ifDown: true } }))?.ifDown === 'stop';
-    const tell = (model: string, stamp: string) =>
-      addNotice({
+    const tell = async (model: string, stamp: string) => {
+      const stopped = stops && !unpaid.includes(model) ? await stoppedBricks(key.providerId, model) : null;
+      return addNotice({
         userId: ownerId,
         kind: NOTICE_KIND,
         dedupeKey: `${modelNoticePrefix(key.providerId, model)}${stamp}`,
         title: `${model} isn’t working on ${key.name ?? 'your key'}`.slice(0, 200),
         badge: 'Not working',
-        body: noticeBody(label, unpaid.includes(model), stops, stuck),
-        href: '/admin/you/ai-keys',
+        body: noticeBody(label, unpaid.includes(model), stops, stuck, stopped),
+        href: `/admin/you/ai-keys#key-${key.providerId}`,
+        ...(stopped ? { data: STOPPED_DATA } : {}),
       });
+    };
     for (const model of added) await tell(model, at);
     // The notices are written after the marks, so a change that landed in between is put right from the marks as they are now
     for (const model of added) {
@@ -165,6 +210,31 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
       if (stamp === null) continue;
       const open = await prisma.userNotice.findFirst({ where: { userId: ownerId, kind: NOTICE_KIND, dedupeKey: { startsWith: modelNoticePrefix(key.providerId, model) }, dismissedAt: null }, select: { id: true } });
       if (!open) await tell(model, `${stamp}:again`);
+    }
+  } catch (error) {
+    console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+/**
+ * Puts the open notices that say Bricks have stopped right: how many have now, or, once none has (a model answered, the owner
+ * chose Universe AI, a Brick was given another model), what is true of the model instead. Run when a model answers and before
+ * the person reads their notices. Never throws.
+ */
+export async function refreshStoppedNotices(ownerId: string): Promise<void> {
+  try {
+    const open = await prisma.userNotice.findMany({ where: { userId: ownerId, kind: NOTICE_KIND, dismissedAt: null, data: { path: ['stopped'], equals: true } }, select: { id: true, dedupeKey: true, body: true } });
+    for (const notice of open) {
+      const providerId = notice.dedupeKey?.split(':')[1];
+      if (!providerId) continue;
+      const row = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId }, select: { settings: true, ifDown: true } });
+      // A model that isn't marked any more has had its notice cleared
+      const model = Object.keys(refusedModels(row?.settings)).find((marked) => notice.dedupeKey!.startsWith(modelNoticePrefix(providerId, marked)));
+      if (!row || !model) continue;
+      const stops = row.ifDown === 'stop';
+      const label = kindInfo((row.settings as { kind?: unknown } | null)?.kind)?.label ?? 'The provider';
+      const body = noticeBody(label, false, stops, true, stops ? await stoppedBricks(providerId, model) : null);
+      if (body !== notice.body) await prisma.userNotice.updateMany({ where: { id: notice.id, userId: ownerId }, data: { body } });
     }
   } catch (error) {
     console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
@@ -190,9 +260,10 @@ async function ask(key: MarkedKey, model: string, until?: number, maxTokens?: nu
  * more at a normal size: only a real reply shows a marked model works again.
  */
 async function askForReply(key: MarkedKey, model: string, until?: number) {
-  const chat = await ask(key, model, until);
-  if (!chat || chat.ok || !refusedTinyRequest(chat) || (until !== undefined && Date.now() >= until)) return chat;
-  return await ask(key, model, until, NORMAL_REPLY_TOKENS);
+  let chat = await ask(key, model, until);
+  if (chat && !chat.ok && refusedTinyRequest(chat) && (until === undefined || Date.now() < until)) chat = await ask(key, model, until, NORMAL_REPLY_TOKENS);
+  if (chat?.ok) await noteAnswered(key, model);
+  return chat;
 }
 
 export async function answers(key: MarkedKey, model: string, until?: number): Promise<boolean> {
@@ -234,6 +305,7 @@ export async function askSentModelIfDue(key: MarkedKey & { model?: string | null
   if (kind && key.model && cleanModelId(model, kind) === cleanModelId(key.model, kind)) return false;
   if (!claimAsk(`${key.providerId}|${model}`, now)) return false;
   const chat = await ask(key, model);
+  if (chat?.ok) await noteAnswered(key, model);
   if (!chat || chat.ok || !(chat.reason === 'gone' || (chat.reason === 'rejected' && chat.status === 403))) return false;
   // With the check model marked too, nothing here shows that the Bricks can still reply
   await markModels(key, { refused: [model] }, { stuck: !!key.model && isRefusedModel(key.settings, key.model) });
