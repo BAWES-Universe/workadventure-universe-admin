@@ -31,8 +31,28 @@ describe('POST /api/bots/:id/answer-length', () => {
 
   it('saves what the owner asked for about one subject, keeping the rest', async () => {
     const response = await ask({ userId: 'sara', set: { length: 'full', topic: 'travel' } });
-    expect(await response.json()).toEqual({ before: { length: 'match', topics: [] }, after: { length: 'match', topics: [travel] } });
-    expect(db.bot.update).toHaveBeenCalledWith({ where: { id: 'b1' }, data: { behaviorConfig: { moves: 'wander', answerLength: 'match', answerTopics: [travel] }, updatedById: 'u1' } });
+    const answer = await response.json();
+    expect(answer).toEqual({ before: { length: 'match', topics: [] }, after: { length: 'match', topics: [travel] }, change: expect.any(String) });
+    expect(db.bot.update).toHaveBeenCalledWith({ where: { id: 'b1' }, data: { behaviorConfig: { moves: 'wander', answerLength: 'match', answerTopics: [travel], answerChanges: { travel: answer.change } }, updatedById: 'u1' } });
+  });
+
+  it('tells an older card with the same words that it was changed since', async () => {
+    let config: Record<string, unknown> = { answerLength: 'match' };
+    db.$queryRaw.mockImplementation(async () => [{ behavior_config: config }]);
+    db.bot.update.mockImplementation(async ({ data }: { data: { behaviorConfig: Record<string, unknown> } }) => { config = data.behaviorConfig; });
+    const say = async (length: string) => (await ask({ userId: 'sara', set: { length } })).json();
+    const takeBack = async (card: { before: unknown; after: unknown; change?: string }) => (await ask({ userId: 'sara', undo: { from: card.after, to: card.before, change: card.change } })).json();
+    const older = await say('short');
+    await say('match');
+    const newer = await say('short');
+    expect(older.after).toEqual(newer.after);
+    expect(await takeBack(older)).toEqual({ state: 'changed' });
+    expect(config.answerLength).toBe('short');
+    expect(await takeBack(newer)).toEqual({ state: 'undone' });
+    expect(config.answerLength).toBe('match');
+    // A second tap on the same card
+    expect(await takeBack(newer)).toEqual({ state: 'undone' });
+    db.bot.update.mockReset();
   });
 
   it('takes it back only while nothing changed it since', async () => {

@@ -85,6 +85,36 @@ export function sameAnswerSetting(a: AnswerSetting, b: AnswerSetting): boolean {
   return flat(a) === flat(b);
 }
 
+const byTopic = (setting: AnswerSetting) => new Map(setting.topics.map((one) => [one.topic.toLowerCase(), one.length]));
+
+/** The parts two settings differ in: '' for the choice for everything, else the subject in lower case. */
+export function answerPartsChanged(a: AnswerSetting, b: AnswerSetting): string[] {
+  const was = byTopic(a);
+  const is = byTopic(b);
+  const parts = [...new Set([...was.keys(), ...is.keys()])].filter((key) => was.get(key) !== is.get(key));
+  return a.length === b.length ? parts : ['', ...parts];
+}
+
+/** Which change from a chat last wrote each part. Its card names that change, so an older card with the same words cannot take back a newer one. */
+export function answerStampsOf(config: unknown): Record<string, string> {
+  return Object.fromEntries(Object.entries(record(record(config).answerChanges)).filter((one): one is [string, string] => typeof one[1] === 'string'));
+}
+
+/** The config with these parts written by `stamp`; with no stamp they are nobody's (saved from somewhere without a card). */
+export function withAnswerStamps(config: Record<string, unknown>, parts: string[], stamp?: string): Record<string, unknown> {
+  const stamps = answerStampsOf(config);
+  for (const part of parts) {
+    delete stamps[part];
+    if (stamp) stamps[part] = stamp;
+  }
+  const next = { ...config };
+  delete next.answerChanges;
+  // Only the newest are kept: a card older than all of these is told it was changed since
+  const kept = Object.entries(stamps).slice(-(ANSWER_TOPICS_MAX * 2));
+  if (kept.length) next.answerChanges = Object.fromEntries(kept);
+  return next;
+}
+
 /**
  * "Undo" on the card of one change (`to` is what was there before it, `from` what it made). Only what that change changed
  * is put back, so a later wish about another subject stays and does not stop it. `changed` when the thing the card is

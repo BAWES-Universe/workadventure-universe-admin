@@ -13,7 +13,7 @@ import { keepToolCallSetting } from '@/lib/bot-config-helpers';
 import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { corsHeaders } from '@/lib/cors';
-import { answerLengthSchema } from '@/lib/bot-answer-length';
+import { answerLengthSchema, answerPartsChanged, answerSettingOf, withAnswerStamps } from '@/lib/bot-answer-length';
 
 export const runtime = 'nodejs';
 
@@ -130,6 +130,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       const current = held[0].behavior_config;
       const storedConfig = current && typeof current === 'object' && !Array.isArray(current) ? (current as Record<string, unknown>) : {};
       let behaviorConfig = change.behaviorConfig ? keepToolCallSetting(storedConfig, { ...storedConfig, ...change.behaviorConfig }) : undefined;
+      // How much it says, picked here, is no card's change: an older card's Undo is told it was changed since
+      if (behaviorConfig && change.behaviorConfig?.answerLength) behaviorConfig = withAnswerStamps(behaviorConfig, answerPartsChanged(answerSettingOf(storedConfig), answerSettingOf(behaviorConfig)));
       // Where it runs now, as held (the Brick's row is held, so no other save changes it meanwhile): everything below that depends on the key it was on
       // is decided from this, not from what was read before the hold
       const heldRef = held[0].ai_provider_ref;

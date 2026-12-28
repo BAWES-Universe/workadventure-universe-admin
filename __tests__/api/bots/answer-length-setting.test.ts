@@ -13,6 +13,12 @@ describe('how much a Brick says', () => {
     expect(keepAnswerLength({ answerLength: 'short' }, { answerLength: 'full' })).toEqual({ answerLength: 'full' });
   });
 
+  it('forgets which chat change wrote a part that a save changes from somewhere else', () => {
+    const saved = { answerLength: 'short', answerChanges: { '': 'c1', travel: 'c2' } };
+    expect(keepAnswerLength(saved, { moves: 'wander' })).toEqual({ moves: 'wander', ...saved });
+    expect(keepAnswerLength(saved, { answerLength: 'full' })).toEqual({ answerLength: 'full', answerChanges: { travel: 'c2' } });
+  });
+
   it('is not given to a bot that never had it: it answers as before', () => {
     expect(keepAnswerLength({ moves: 'route' }, { moves: 'wander' })).toEqual({ moves: 'wander' });
     expect(keepAnswerLength(null, {})).toEqual({});

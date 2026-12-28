@@ -2,19 +2,23 @@
  * A person tells their Brick, in their own chat with it, how much to say, and can take that back with "Undo". Only the
  * owner of the Brick: for anyone else, and for a room bot, the answer is the same as for a Brick that does not exist.
  */
+import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import {
   answerLengthSchema,
+  answerPartsChanged,
   answerSettingOf,
   answerSettingSchema,
+  answerStampsOf,
   answerTopicNameSchema,
   changeAnswerSetting,
   sameAnswerSetting,
   undoAnswerSetting,
   withAnswerSetting,
+  withAnswerStamps,
   type AnswerSetting,
 } from '@/lib/bot-answer-length';
 
@@ -30,14 +34,14 @@ export const chatAnswerLengthSchema = z.union([
   z
     .object({
       userId: z.string().trim().min(1).max(255),
-      /** What the change made (`from`), and what was there before it (`to`): put back only while `from` still holds. */
-      undo: z.object({ from: answerSettingSchema, to: answerSettingSchema }).strict(),
+      /** What the change made (`from`), what was there before it (`to`) and which change it was: put back only while it still holds. */
+      undo: z.object({ from: answerSettingSchema, to: answerSettingSchema, change: z.string().min(1).max(64).optional() }).strict(),
     })
     .strict(),
 ]);
 
 export type ChatAnswerLength =
-  | { before: AnswerSetting; after: AnswerSetting }
+  | { before: AnswerSetting; after: AnswerSetting; change?: string }
   | { state: 'undone' | 'changed' };
 
 export async function changeAnswerLengthFromChat(
@@ -60,15 +64,23 @@ export async function changeAnswerLengthFromChat(
       if (undone.state === 'changed') return { state: 'changed' as const };
       after = undone.after;
     }
+    const parts = answerPartsChanged(before, after);
+    if ('undo' in input && input.undo.change) {
+      // The same words may have been set again since, by another card or on the page: only the change this card is about is taken back
+      const stamps = answerStampsOf(held[0].behavior_config);
+      if (parts.some((part) => stamps[part] !== input.undo.change)) return { state: 'changed' as const };
+    }
+    // A change from a chat is named by its card; taking one back leaves the parts nobody's, so no older card matches them
+    const stamp = 'set' in input && parts.length ? randomUUID() : undefined;
     if (!sameAnswerSetting(before, after)) {
       await tx.bot.update({
         where: { id: brickId },
         data: {
-          behaviorConfig: withAnswerSetting(held[0].behavior_config, after) as Prisma.InputJsonValue,
+          behaviorConfig: withAnswerStamps(withAnswerSetting(held[0].behavior_config, after), parts, stamp) as Prisma.InputJsonValue,
           updatedById: ownerId,
         },
       });
     }
-    return 'set' in input ? { before, after } : { state: 'undone' as const };
+    return 'set' in input ? { before, after, ...(stamp ? { change: stamp } : {}) } : { state: 'undone' as const };
   });
 }

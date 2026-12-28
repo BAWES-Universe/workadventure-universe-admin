@@ -1,5 +1,6 @@
 import type { Bot } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { answerPartsChanged, answerSettingOf, withAnswerStamps } from '@/lib/bot-answer-length';
 import { parsePlayUri, buildPlayUri } from '@/lib/utils';
 
 /**
@@ -358,5 +359,7 @@ export function keepAnswerLength(
   const kept: Record<string, unknown> = { ...incoming };
   if (!('answerLength' in incoming) && typeof saved.answerLength === 'string') kept.answerLength = saved.answerLength;
   if (!('answerTopics' in incoming) && Array.isArray(saved.answerTopics)) kept.answerTopics = saved.answerTopics;
-  return kept;
+  if (saved.answerChanges !== undefined) kept.answerChanges = saved.answerChanges;
+  // What this save changes was not changed by any card's change
+  return withAnswerStamps(kept, answerPartsChanged(answerSettingOf(saved), answerSettingOf(kept)));
 }
