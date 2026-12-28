@@ -95,7 +95,9 @@ ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = now
 
 A database that applied the earlier 246 (dev and local ones) keeps working: `migrate deploy` does not run an applied file again, and 252 finds the index there. `migrate dev` on such a local database offers a reset because the file changed; this avoids it: `UPDATE "_prisma_migrations" SET "checksum" = 'ac621af6b735a2d1015e13c37207f74b0e59a68766da63b3a8674d2c4917a801' WHERE "migration_name" = '20261217080000_check_item_actions';`
 
-**Migration 256** (`20261224090000_bot_file_upload_proven`) adds one column with a constant default to `bot_files` (no table rewrite, an ACCESS EXCLUSIVE lock for the moment it runs) under the same 5 s lock timeout, then sets it for the rows of files people sent in a nearby chat that have a stored file (a bucket and an id; a row that only keeps a link gets no mark); recover as above. It also creates the table `bot_file_removal_queue` (no existing table is touched by that part), with when each removal was first handed to the bot server and when it confirmed it: from the handout on, no new reference to that stored file is taken, also after it is confirmed: that row stays, holding a bucket, a random file id and a Brick id, and nothing about a person. **Running beside an older Orbit, or after a rollback:** an older Orbit hands the bot server every row of `bot_file_removals` at once, so no file removal that may have to wait is written there. This Orbit writes all of its removals to the new table, which an older Orbit does not read, and still hands out and finishes what is left in the old one. While only an older Orbit is running, the removals in the new table wait; they go on after rolling forward. An older Orbit does not set the new column, so a file sent nearby through it while both run is kept when its sender deletes it.
+**The limit migrations (`20261222150000_limit_stops`, `20261222151000_limit_extras`)** set a 5 s lock limit: the first adds a trigger on `app_settings`, the second a foreign key to `users`, and each locks writers of that table out while it is made. If one gives up, nothing of it was applied: run `prisma migrate resolve --rolled-back <migration name>` and deploy again in a quieter moment.
+
+**Migration 258** (`20261224090000_bot_file_upload_proven`) adds one column with a constant default to `bot_files` (no table rewrite, an ACCESS EXCLUSIVE lock for the moment it runs) under the same 5 s lock timeout, then sets it for the rows of files people sent in a nearby chat that have a stored file (a bucket and an id; a row that only keeps a link gets no mark); recover as above. It also creates the table `bot_file_removal_queue` (no existing table is touched by that part), with when each removal was first handed to the bot server and when it confirmed it: from the handout on, no new reference to that stored file is taken, also after it is confirmed: that row stays, holding a bucket, a random file id and a Brick id, and nothing about a person. **Running beside an older Orbit, or after a rollback:** an older Orbit hands the bot server every row of `bot_file_removals` at once, so no file removal that may have to wait is written there. This Orbit writes all of its removals to the new table, which an older Orbit does not read, and still hands out and finishes what is left in the old one. While only an older Orbit is running, the removals in the new table wait; they go on after rolling forward. An older Orbit does not set the new column, so a file sent nearby through it while both run is kept when its sender deletes it.
 
 **Start the bot servers only once no older Orbit is running.** Stop them before this Orbit deploys. An older Orbit does not look at the new table, so while it still takes requests it can add a file row or a nearby-list entry for a file this Orbit has handed out, and that entry then opens nothing. While no bot server asks, nothing is handed out; Bricks are away for that time. The same holds after a rollback for a file already removed: an older Orbit can still take an entry for it, which opens nothing. It answers as for any other, so Nearby Shared tells the person it was saved; rolling forward does not bring the file back.
 
@@ -135,7 +137,7 @@ WHERE split_part(split_part("link", '#', 1), '?', 1) ~* '[/\\][0-9a-f]{8}-[0-9a-
 GROUP BY 1 ORDER BY 2 DESC;
 ```
 
-**Migration 262, `20261224200000_key_refusal_runs`** adds three columns to `bots_ai_providers` and ten to `voice_providers`, each with a constant default or nullable, so no row is rewritten. Both statements take an ACCESS EXCLUSIVE lock under the same 5 s lock timeout, and the file runs as one transaction, so the lock on `bots_ai_providers` is held until the one on `voice_providers` is done too. If either cannot be taken in 5 s, run `prisma migrate resolve --rolled-back 20261224200000_key_refusal_runs` and deploy again. An Orbit from before it ignores the columns, so a call that works on it does not end a run of refusals this one counted. Once the last old container has stopped, after a rolling deploy as after a rollback and roll-forward, run `UPDATE bots_ai_providers SET refused_in_a_row = 0, check_claim = NULL; UPDATE voice_providers SET refused_recognition = 0, refused_speech = 0, check_claim = NULL;` once. A voice key that is Down for both its jobs reads to an older Orbit as the whole key Down (`down_part` is null; only `down_each_since`, which it does not read, tells them apart), so it holds the key back and needs nothing before a rollback.
+**Migration 264, `20261224200000_key_refusal_runs`** adds three columns to `bots_ai_providers` and ten to `voice_providers`, each with a constant default or nullable, so no row is rewritten. Both statements take an ACCESS EXCLUSIVE lock under the same 5 s lock timeout, and the file runs as one transaction, so the lock on `bots_ai_providers` is held until the one on `voice_providers` is done too. If either cannot be taken in 5 s, run `prisma migrate resolve --rolled-back 20261224200000_key_refusal_runs` and deploy again. An Orbit from before it ignores the columns, so a call that works on it does not end a run of refusals this one counted. Once the last old container has stopped, after a rolling deploy as after a rollback and roll-forward, run `UPDATE bots_ai_providers SET refused_in_a_row = 0, check_claim = NULL; UPDATE voice_providers SET refused_recognition = 0, refused_speech = 0, check_claim = NULL;` once. A voice key that is Down for both its jobs reads to an older Orbit as the whole key Down (`down_part` is null; only `down_each_since`, which it does not read, tells them apart), so it holds the key back and needs nothing before a rollback.
 
 **What covers a copy made while its parent is being deleted (old and new Orbit side by side).** A copy that an older Orbit inserts without a `copy_ancestors` list is refused by the `BEFORE INSERT` trigger `artifacts_copy_needs_source` when its source page is gone (error 23503) and, when the source still exists, locks the source `FOR SHARE`, so a delete of the source waits for it or is waited for. The `AFTER DELETE` trigger `artifacts_keep_copy_ancestors` then repairs the list of every heir that is present. A hold on a page's work follows the copy through that list; when a copy in the middle of a chain has no Discover item of its own, deleting it still passes every hold that reaches it on under its own id (so a copy that is committed later, naming it as its parent, still meets the hold). Limit that remains: a copy that an older Orbit commits **after** its parent AND the whole chain above it is gone (the insert is refused by the first trigger) never exists, so nothing is left to hold; a copy committed before the delete is found by the delete. Nothing else is open.
 
@@ -206,6 +208,10 @@ UPDATE "brick_check_records" r
 
 Two things to know once it is live: disconnecting one App marks every check that used it as cleared, so an in-flight run of such a check, even one that only read another App, is stopped (its report is "changed") and the next run reads everything again, while the kept records of the other Apps still stop repeats, and a goal run that began before the clear cannot close its goal; and disconnecting does not clear records whose source is a legacy short name (an App from before grants), only Forget does.
 
+`20261222150000_limit_stops` creates one new table that nothing references (`limit_stops`: which monthly limit turned a use away, counted by day, person, Brick, product and App). It also removes a saved App price of 0 (`app_settings`, key `meter`, name `appUseMicros`), if there is one: a price of 0 counted every App step as free, so no App limit stopped it. Empty, which uses the provider's price list, reads the same to both Orbits. A trigger on `app_settings` (`meter_drop_zero_app_price`) drops such a 0 from anything written afterwards, so an Orbit from before this one cannot put it back; its save still succeeds. Keep the trigger on rollback. No other row changes. **Check before release:** `SELECT value->>'appUseMicros' FROM app_settings WHERE key = 'meter';`. If it is `0`, App steps are free and unlimited today and stop being so with this release: save both monthly App limits (`appUseCeilingMicros`, `appUseMemberCeilingMicros`) before it serves, or paid App steps on Universe's account stop until they are saved. An Orbit from before it never reads or writes the new table, so old and new can run together; roll back the code and keep the table.
+
+`20261222151000_limit_extras` creates one new table that nothing points at (`limit_extras`: extra on AI replies, App uses or voice given to one person until a day, and, when it is ended early, when and by whom). No existing row changes. An Orbit from before it never reads or writes it and gives the person their usual limit, so old and new can run together; roll back the code and keep the table (what was given is then not applied until this code is back).
+
 ## One owner for each obligation (old and new versions side by side)
 
 While 0.5.0 rolls out, the old version and the new one run together on one database. An obligation (money that must be given back, a receipt that must
@@ -234,6 +240,7 @@ when a path that must share one writer stops sharing it. Adding a writer is allo
 | A voice note's files at the provider | `voice_note_cleanups` | `lib/voice-note-cleanups.ts` | unique (provider, kind, object), a lease per row |
 | A usage report | `bots_ai_usage` | `app/api/bots/ai-usage/route.ts` | one `report_key` per report, written once |
 | Extra usage granted; an App use counted | `meter_grants`, `app_uses` | `lib/meter-grants.ts`; `lib/app-uses.ts` | unique grant key; advisory lock per connection and universe |
+| Extra on a counted limit given from People | `limit_extras` | `lib/limit-extras.ts` | unique grant key |
 
 What an older version can still do to these tables is tested in `__tests__/migrations/upgrade-from-populated-db.test.ts` ("lets an OLDER worker go on writing"):
 the statements it sends keep working against the new columns, which are all nullable or defaulted. Known limits, not changed here:
@@ -244,6 +251,14 @@ the statements it sends keep working against the new columns, which are all null
 - `POST /api/meter/events` accepts any event id from the bot server, including one that begins `instant:` (the family Orbit writes for Instant runs). The game does
   not send one as far as the code that was read shows (the game repository was not searched beyond its default branch); reserving the prefix at that route would make
   the single writer a rule rather than a habit.
+- **Instant Apps: the day-old rule is this version's only.** This version never charges a run whose person's side is still open a day after it started. An older Orbit has no
+  such rule: while one still serves (during a rolling deploy, or after a rollback) its sweep can charge such a run, including one this version has marked old and the
+  credit books have not yet confirmed. Let the rollout finish before relying on the rule. **Before rolling back**, read
+  `SELECT id FROM instant_runs WHERE customer_state = 'held' AND detail->>'old' = 'true';` and, if it returns rows, call this version's `/api/instant/sweep` until it returns none.
+- **"Ran out last month" counts from migration 275.** The Limits page says how many people a limit turned away only for a month wholly after that migration wrote
+  `limitStopsSince`, and only when it did so a day or more before the month began, so the hand-over from the old Orbit is never inside a counted month. An older
+  Orbit records no App or voice stops, and notes no change of the App amount or the replies each person gets, so after a rollback and a new upgrade, set that
+  setting to the time of the new upgrade.
 
 ## The list
 
@@ -502,29 +517,32 @@ the statements it sends keep working against the new columns, which are all null
 252. `20261217113000_check_records_remind_index`
 253. `20261222120000_bot_rows_without_email`
 254. `20261222120500_bot_memory_forgets_done`
-255. `20261222170000_friend_request_reason`
-256. `20261224090000_bot_file_upload_proven`
-257. `20261224120000_brick_item_held_no_usage`
-258. `20261224160000_artifact_work_identity`
-259. `20261224160050_daily_publication_work_index`
-260. `20261224160100_artifact_version_work_index`
-261. `20261224170000_player_blocks`
-262. `20261224200000_key_refusal_runs`
-263. `20261225220000_artifact_card_pictures`
-264. `20261226160000_held_friend_request_reason`
-265. `20261226160100_held_friend_request_ignored`
-266. `20261226200000_player_block_order`
-267. `20261227140000_bot_file_removal_turns`
-268. `20261227140100_bot_files_file_id_index`
-269. `20261227140200_bot_files_url_file_index`
-270. `20261227140300_nearby_shared_link_file_index`
-271. `20261227140400_nearby_shared_listed_file_index`
-272. `20261227145000_brick_run_told_event`
+255. `20261222150000_limit_stops`
+256. `20261222151000_limit_extras`
+257. `20261222170000_friend_request_reason`
+258. `20261224090000_bot_file_upload_proven`
+259. `20261224120000_brick_item_held_no_usage`
+260. `20261224160000_artifact_work_identity`
+261. `20261224160050_daily_publication_work_index`
+262. `20261224160100_artifact_version_work_index`
+263. `20261224170000_player_blocks`
+264. `20261224200000_key_refusal_runs`
+265. `20261225220000_artifact_card_pictures`
+266. `20261226160000_held_friend_request_reason`
+267. `20261226160100_held_friend_request_ignored`
+268. `20261226200000_player_block_order`
+269. `20261227140000_bot_file_removal_turns`
+270. `20261227140100_bot_files_file_id_index`
+271. `20261227140200_bot_files_url_file_index`
+272. `20261227140300_nearby_shared_link_file_index`
+273. `20261227140400_nearby_shared_listed_file_index`
+274. `20261227145000_brick_run_told_event`
+275. `20261227150000_limit_stops_since`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. A restored database backup needs the numbers moved above any a bot server has heard, before Orbit is up again. (1) Stop every bot server before the restore and start none until step 3 is done: what a running one has heard goes with it, except what it leaves beside its copies in Redis. (2) Read the highest number left there, with the bot server's Redis address, password and database (`REDIS_DB_NUMBER`, 1 unless set); no output means none: `redis-cli -n 1 HVALS bots:memory:held | grep -o '"heard":[0-9]*' | cut -d: -f2 | sort -n | tail -1`. (3) On the restored database, with that number in place of the `0`: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), 0, floor(extract(epoch FROM now()))::bigint - 1700000000));`. The clock alone is not enough: after a second restore of one backup, numbers given since the first can be above it. A restart of the bot servers does not clear what is in Redis.
 
-**Migrations 266 to 270.** 266 (`20261227140000_bot_file_removal_turns`) adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. 267 to 270 each build one index `CONCURRENTLY`, alone in its file, on `bot_files` (267, 268) and `nearby_shared_items` (269, 270), so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
+**Migrations 269 to 273.** 269 (`20261227140000_bot_file_removal_turns`) adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. 270 to 273 each build one index `CONCURRENTLY`, alone in its file, on `bot_files` (270, 271) and `nearby_shared_items` (272, 273), so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
 
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
 

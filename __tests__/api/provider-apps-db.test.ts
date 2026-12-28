@@ -1907,10 +1907,13 @@ run('every App the provider lists, in a real database', () => {
         expect(text).toContain('busy');
         expect(text).not.toMatch(/limit/i);
         expect(managed.adapter.callLink).not.toHaveBeenCalled();
-        // The month's limit still has its own words
+        // The month's limit still has its own words, and a limit of 0 says paused rather than promise a date
         jest.restoreAllMocks();
+        await withLimits({ appUseCeilingMicros: 1, appUseMemberCeilingMicros: 1 }, async () => {
+          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('allowance') } });
+        });
         await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
-          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('limit') } });
+          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('are off right now') } });
         });
         expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toEqual({ ok: true, data: { fine: true } });
       });

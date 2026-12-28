@@ -154,7 +154,7 @@ run('usage for people, and cost for us, in a real database', () => {
       expect(bar.replies).toEqual({ available: 20, total: 30, running: true, windowHours: 5 });
       // Spend the rest on Universe AI and it is out, in words and in the count
       await addUsage(sara, 20);
-      expect((await memberUsage(sara.id, NOW)).chat).toEqual({ left: 0, words: 'out', fullAgainAt: hours(3).toISOString(), replies: { available: 0, total: 30, running: true, windowHours: 5 } });
+      expect((await memberUsage(sara.id, NOW)).chat).toEqual({ left: 0, words: 'out', fullAgainAt: hours(3).toISOString(), replies: { available: 0, total: 30, running: true, windowHours: 5 }, canAskForMore: true, asked: false });
     });
 
     it('is full again once the window has ended, and a greeting or a failed reply never used any of it', async () => {
@@ -336,6 +336,33 @@ run('usage for people, and cost for us, in a real database', () => {
       expect(await prisma.meterEvent.count({ where: { eventId: { startsWith: 'grant' } } })).toBe(0);
       expect((await memberUsage(sara.id, NOW)).computer?.asked).toBe(true);
       expect((await openRequests()).map((request) => request.personId)).toEqual([sara.id]);
+    });
+
+    it('takes an ask for more Universe AI replies only once they are used up, and says it is waiting', async () => {
+      await setUp();
+      const sara = await person('sara');
+      await prisma.replyWindow.create({ data: { key: `ua:person:${sara.id}`, startedAt: new Date(Date.now() - 60_000) } });
+      session.mockResolvedValue({ id: sara.id, email: 'sara@example.test' });
+      const tap = () => askPost(body('POST', '/api/me/usage/ask-for-more', { category: 'replies' }));
+      await addUsage(sara, 29, { timestamp: new Date() });
+      const early = await tap();
+      expect(early.status).toBe(409);
+      expect(await early.json()).toEqual({ error: 'Universe AI replies are not used up' });
+      await addUsage(sara, 1, { timestamp: new Date() });
+      expect((await memberUsage(sara.id, new Date())).chat).toMatchObject({ words: 'out', canAskForMore: true, asked: false });
+      expect((await tap()).status).toBe(201);
+      expect((await tap()).status).toBe(200);
+      expect((await memberUsage(sara.id, new Date())).chat.asked).toBe(true);
+      // A look-up that fails is not told as "not asked"
+      jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const down = jest.spyOn(prisma.meterRequest, 'findFirst').mockRejectedValueOnce(new Error('down'));
+      const unsure = (await memberUsage(sara.id, new Date())).chat;
+      expect(unsure).toMatchObject({ words: 'out', canAskForMore: true });
+      expect(unsure).not.toHaveProperty('asked');
+      down.mockRestore();
+      expect((await openRequests()).map((request) => [request.personId, request.what])).toEqual([[sara.id, 'replies']]);
+      // Nothing is granted or owed by asking
+      expect(await prisma.meterGrant.count({})).toBe(0);
     });
 
     it('keeps the moment of the ask as it was, whatever time zone the database session runs in', async () => {
@@ -520,11 +547,14 @@ run('usage for people, and cost for us, in a real database', () => {
       const sara = await person('sara');
       await spendComputer(sara, 1_000, new Date());
       await askForMore(sara.id);
+      // Extra usage raises replies too, so it answers an ask for those as well
+      await askForMore(sara.id, new Date(), 'replies');
+      expect((await personUsage(sara.id)).repliesAsked).toEqual({ at: expect.any(String) });
       asAdmin();
       const given = await personPost(body('POST', `/api/admin/users/${sara.id}/extra-usage`, { grantKey: randomUUID(), amount: 'five', endsAt: new Date(Date.now() + 10 * 86_400_000).toISOString(), settlement: 'to_bill', note: 'Agreed with Sara' }), { params: Promise.resolve({ id: sara.id }) });
       expect(given.status).toBe(201);
       expect(await openRequests()).toEqual([]);
-      expect(await prisma.meterRequest.count({ where: { personId: sara.id, answeredAt: { not: null } } })).toBe(1);
+      expect(await prisma.meterRequest.count({ where: { personId: sara.id, answeredAt: { not: null } } })).toBe(2);
       const usage = await memberUsage(sara.id, new Date());
       expect(usage.computer).toMatchObject({ words: 'plenty', canAskForMore: false });
       expect(usage.computer?.left).toBeCloseTo(0.8, 5);

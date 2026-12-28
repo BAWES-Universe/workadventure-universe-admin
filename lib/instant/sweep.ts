@@ -105,7 +105,8 @@ export async function sweepInstant(deps: { funds?: InstantFunds; adapter?: Ready
     select: { id: true },
   });
   for (const row of [...open, ...lateRuns.filter((late) => !open.some((one) => one.id === late.id))]) {
-    await reconcileRun(row.id, { funds, adapter, now }).catch((error) => console.error('[Instant] Could not look a run up:', error instanceof Error ? error.message : 'unknown'));
+    // Each run is judged by the time its own turn comes, not by when the sweep began: the ones before it may have taken long
+    await reconcileRun(row.id, { funds, adapter, now: deps.now ?? new Date() }).catch((error) => console.error('[Instant] Could not look a run up:', error instanceof Error ? error.message : 'unknown'));
   }
   // A receipt still in checking whose runs have all ended is settled here too, so one the run's own pass could not move (a crash, a failed
   // write) never stays behind. Nothing here is asked of a person or a model.
