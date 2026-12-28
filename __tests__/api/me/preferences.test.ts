@@ -15,12 +15,18 @@ jest.mock('@/lib/db', () => ({
       findMany: jest.fn(async ({ where }: { where: { userId: string; key?: string } }) =>
         rows.filter((row) => row.userId === where.userId && (where.key === undefined || row.key === where.key))
           .map(({ key, value, updatedAt }) => ({ key, value, updatedAt }))),
+      createMany: jest.fn(async ({ data }: { data: Row }) => {
+        if (rows.some((row) => row.userId === data.userId && row.key === data.key)) return { count: 0 };
+        rows.push({ ...data });
+        return { count: 1 };
+      }),
       updateMany: jest.fn(async ({ where, data }: {
-        where: { userId: string; key: string; NOT: { value: { equals: unknown } } };
-        data: { value: unknown };
+        where: { userId: string; key: string; NOT?: { value: { equals: unknown } }; updatedAt?: Date };
+        data: { value: unknown; updatedAt?: Date };
       }) => {
-        const differing = rows.filter((row) => row.userId === where.userId && row.key === where.key && row.value !== where.NOT.value.equals);
-        for (const row of differing) row.value = data.value;
+        const differing = rows.filter((row) => row.userId === where.userId && row.key === where.key && (!where.NOT || row.value !== where.NOT.value.equals)
+          && (!where.updatedAt || row.updatedAt.getTime() === where.updatedAt.getTime()));
+        for (const row of differing) Object.assign(row, data);
         return { count: differing.length };
       }),
       upsert: jest.fn(async ({ where, create, update }: {
@@ -124,6 +130,42 @@ describe('/api/me/preferences', () => {
     // Only the first save creates the row: nothing writes after the compare-and-write, so a save cannot undo a later one
     expect(prisma.userPreference.upsert).toHaveBeenCalledTimes(1);
     expect(await (await put({ key: 'language', value: 'en-US' })).json()).toMatchObject({ key: 'language', value: 'en-US' });
+  });
+
+  it('advances the language revision even in one millisecond and even when the choice returns to the same value', async () => {
+    const save = (value: string, languageRevision: string | null) => put({ key: 'language', value, languageRevision });
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-01-01T00:00:00.000Z'));
+    try {
+      const first = await (await save('en-US', null)).json();
+      const latest = await (await save('en-US', first.updatedAt)).json();
+      const late = await save('ar-SA', first.updatedAt);
+      expect(late.status).toBe(409);
+      expect(await late.json()).toMatchObject({ error: 'language_conflict', languageRevision: latest.updatedAt });
+      expect(Date.parse(latest.updatedAt)).toBeGreaterThan(Date.parse(first.updatedAt));
+      expect(await (await get('?key=language')).json()).toEqual({ preferences: { language: 'en-US' } });
+      expect(showOwnersScreens).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('accepts only one concurrent first save and one update for each language revision', async () => {
+    const race = async (languageRevision: string | null) => {
+      const results = await Promise.all(['ar-SA', 'fr-FR'].map(value => put({ key: 'language', value, languageRevision })));
+      expect(results.map(result => result.status).sort()).toEqual([200, 409]);
+      const accepted = await results.find(result => result.status === 200)!.json();
+      const refused = await results.find(result => result.status === 409)!.json();
+      expect(refused.languageRevision).toBe(accepted.updatedAt);
+      expect(await (await get('?key=language')).json()).toEqual({ preferences: { language: accepted.value } });
+      return accepted.updatedAt;
+    };
+    const first = await race(null);
+    expect(await race(first)).not.toBe(first);
+  });
+
+  it('never treats an invalid revision as permission for a legacy write', async () => {
+    expect((await put({ key: 'language', value: 'en-US', languageRevision: 'invalid' })).status).toBe(400);
+    expect(rows).toHaveLength(0);
   });
 
   it('rejects an oversized value', async () => {
