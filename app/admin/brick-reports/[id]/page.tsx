@@ -136,7 +136,7 @@ export default function BrickReportPage() {
       <section className={styles.block}>
         <div className={styles.btns}>
           {problem.state === 'new' && !earlier && <button type="button" className={`${styles.tab} ${styles.go}`} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => togglePreview(!preview)}>{t.openAnIssue}</button>}
-          <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => setCopied(true)).catch(() => setMoveFailed(true))}>
+          <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => { setCopied(true); setMoveFailed(false); }).catch(() => setMoveFailed(true))}>
             {copied ? t.copied : t.copyForAnAgent}
           </button>
           {earlier && problem.state === 'new' && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-earlier-working" onClick={() => void move('working')}>{t.workingOnIt}</button>}
