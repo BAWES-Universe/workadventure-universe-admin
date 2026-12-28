@@ -510,20 +510,21 @@ the statements it sends keep working against the new columns, which are all null
 260. `20261224160100_artifact_version_work_index`
 261. `20261224170000_player_blocks`
 262. `20261224200000_key_refusal_runs`
-263. `20261226160000_held_friend_request_reason`
-264. `20261226160100_held_friend_request_ignored`
-265. `20261226190000_brick_item_held_again`
-266. `20261226200000_player_block_order`
-267. `20261227140000_bot_file_removal_turns`
-268. `20261227140100_bot_files_file_id_index`
-269. `20261227140200_bot_files_url_file_index`
-270. `20261227140300_nearby_shared_link_file_index`
-271. `20261227140400_nearby_shared_listed_file_index`
+263. `20261225220000_artifact_card_pictures`
+264. `20261226160000_held_friend_request_reason`
+265. `20261226160100_held_friend_request_ignored`
+266. `20261226190000_brick_item_held_again`
+267. `20261226200000_player_block_order`
+268. `20261227140000_bot_file_removal_turns`
+269. `20261227140100_bot_files_file_id_index`
+270. `20261227140200_bot_files_url_file_index`
+271. `20261227140300_nearby_shared_link_file_index`
+272. `20261227140400_nearby_shared_listed_file_index`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. A restored database backup needs the numbers moved above any a bot server has heard, before Orbit is up again. (1) Stop every bot server before the restore and start none until step 3 is done: what a running one has heard goes with it, except what it leaves beside its copies in Redis. (2) Read the highest number left there, with the bot server's Redis address, password and database (`REDIS_DB_NUMBER`, 1 unless set); no output means none: `redis-cli -n 1 HVALS bots:memory:held | grep -o '"heard":[0-9]*' | cut -d: -f2 | sort -n | tail -1`. (3) On the restored database, with that number in place of the `0`: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), 0, floor(extract(epoch FROM now()))::bigint - 1700000000));`. The clock alone is not enough: after a second restore of one backup, numbers given since the first can be above it. A restart of the bot servers does not clear what is in Redis.
 
-**Migration 265** (`20261226190000_brick_item_held_again`) adds columns to `brick_items` for a goal or task that waits (constant defaults, no table rewrite) and fills two of them for the rows that already wait: a wait already said counts as said once, and a wait that began with the Brick on its owner's own AI account still ends by itself, unless something about the Brick changed since it began (that one stays until the owner says "Go on"). An older Orbit still serving during the deploy does not know "Go on" and hands a waiting item out as it did before: stop the old Orbit containers before this migration runs, and after a rollback waits go on by themselves again.
+**Migration 266** (`20261226190000_brick_item_held_again`) adds columns to `brick_items` for a goal or task that waits (constant defaults, no table rewrite) and fills two of them for the rows that already wait: a wait already said counts as said once, and a wait that began with the Brick on its owner's own AI account still ends by itself, unless something about the Brick changed since it began (that one stays until the owner says "Go on"). An older Orbit still serving during the deploy does not know "Go on" and hands a waiting item out as it did before: stop the old Orbit containers before this migration runs, and after a rollback waits go on by themselves again.
 
 **Migrations 267 to 271.** 267 (`20261227140000_bot_file_removal_turns`) adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. 268 to 271 each build one index `CONCURRENTLY`, alone in its file, on `bot_files` (268, 269) and `nearby_shared_items` (270, 271), so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
 
