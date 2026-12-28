@@ -81,18 +81,18 @@ const AREAS: Record<string, Pair> = {
 const CODES: Record<string, { headline: Pair; sentence: Pair }> = {
   stale_job: {
     headline: ['Computer returned an earlier job', 'أعاد الكمبيوتر مهمة سابقة'],
-    sentence: ['The Brick asked for a new computer job and got back one that had already finished. Nothing new ran.', 'طلب Brick مهمة جديدة على الكمبيوتر فعادت إليه مهمة كانت قد انتهت. لم يبدأ أي شيء جديد.'],
+    sentence: ['The Brick asked for a new computer job and got back one that had already finished. Nothing new ran.', 'أعاد الكمبيوتر مهمة منتهية بدلًا من بدء مهمة جديدة. لم تُشغَّل مهمة جديدة.'],
   },
   start_failed: {
     headline: ['Computer couldn’t start a job', 'تعذر بدء مهمة على الكمبيوتر'],
     sentence: ['The Brick asked for a computer job and it did not start.', 'طلب Brick مهمة على الكمبيوتر ولم تبدأ.'],
   },
   start_expired: {
-    headline: ['Job start expired', 'انتهت مهلة بدء المهمة'],
-    sentence: ['The computer job waited too long to start and expired.', 'انتظرت مهمة الكمبيوتر طويلًا قبل أن تبدأ فانتهت مهلتها.'],
+    headline: ['Job waited too long to start', 'انتهت مهلة بدء المهمة'],
+    sentence: ['The time to start the job ran out.', 'انتهت المهلة المحدّدة لبدء المهمة.'],
   },
   start_unknown: {
-    headline: ['Job start unconfirmed', 'لم يتأكد بدء المهمة'],
+    headline: ['The computer didn’t confirm whether the job started', 'لم يؤكّد الكمبيوتر ما إذا كانت المهمة قد بدأت'],
     sentence: ['The computer never confirmed whether the job had started.', 'لم يؤكد الكمبيوتر ما إذا كانت المهمة قد بدأت.'],
   },
   page_read_failed: {
@@ -100,8 +100,8 @@ const CODES: Record<string, { headline: Pair; sentence: Pair }> = {
     sentence: ['The Brick tried to read a web page and could not.', 'حاول Brick قراءة صفحة ويب ولم يتمكن.'],
   },
   app_failed: {
-    headline: ['{app} failed', 'فشل {app}'],
-    sentence: ['A step that used {app} failed.', 'فشلت خطوة استخدمت {app}.'],
+    headline: ['A step using {app} failed', 'تعذّر تنفيذ خطوة باستخدام {app}'],
+    sentence: ['The Brick couldn’t finish that step.', 'لم يتمكّن Brick من إكمال تلك الخطوة.'],
   },
   app_http_400: {
     headline: ['{app} rejected the request', 'رفض {app} الطلب'],
@@ -113,7 +113,7 @@ const CODES: Record<string, { headline: Pair; sentence: Pair }> = {
   },
   app_signed_out: {
     headline: ['{app} needs a new sign-in', 'يلزم تسجيل الدخول إلى {app} من جديد'],
-    sentence: ['{app} had signed out, so the Brick could not use it.', 'انتهى تسجيل الدخول إلى {app} فلم يتمكن Brick من استخدامه.'],
+    sentence: ['The Brick couldn’t use {app} because it was signed out.', 'تعذّر على Brick استخدام التطبيق {app} لأنّه لم يعد مسجّل الدخول إليه.'],
   },
   app_timed_out: {
     headline: ['{app} took too long to respond', 'تأخرت استجابة {app}'],
@@ -121,7 +121,7 @@ const CODES: Record<string, { headline: Pair; sentence: Pair }> = {
   },
   none_repeated: {
     headline: ['A check repeated an alert', 'كرر الفحص تنبيهًا'],
-    sentence: ['A check told the person the same thing again.', 'أخبر الفحص الشخص بالشيء نفسه مرة أخرى.'],
+    sentence: ['A check sent the same alert more than once.', 'أرسلت المتابعة التنبيه نفسه أكثر من مرة.'],
   },
 };
 
@@ -136,10 +136,14 @@ export interface WordsOf {
 
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
+/** An App with no public name is "an App", with its capital only where it starts the line. */
+const named = (template: string, appName: string | null | undefined, ar: boolean) =>
+  template.replace('{app}', (_, at: number) => appName ?? (ar ? 'أحد التطبيقات' : at === 0 ? 'An App' : 'an App'));
+
 export function reportHeadline({ code, tool, failure, area, appName }: WordsOf, ar = false): string {
   const at = ar ? 1 : 0;
   const app = appName ?? (ar ? 'أحد التطبيقات' : 'An App');
-  if (CODES[code]) return CODES[code].headline[at].replace('{app}', () => app);
+  if (CODES[code]) return named(CODES[code].headline[at], appName, ar);
   const how = (FAILURES[failure] ?? FAILURES.failed).short[at];
   // No step ran ("none"): the area says what it was about
   const what = tool === 'app' ? app : DOING[tool] ? capital(DOING[tool][at]) : (AREAS[area] ?? AREAS.other)[at];
@@ -148,10 +152,11 @@ export function reportHeadline({ code, tool, failure, area, appName }: WordsOf, 
 
 export function reportSentence({ code, tool, failure, appName }: WordsOf, ar = false): string {
   const at = ar ? 1 : 0;
-  const app = appName ?? (ar ? 'أحد التطبيقات' : 'An App');
-  if (CODES[code]) return capital(CODES[code].sentence[at].replace('{app}', () => app));
+  const app = appName ?? (ar ? 'أحد التطبيقات' : 'an App');
+  if (CODES[code]) return capital(named(CODES[code].sentence[at], appName, ar));
   const how = (FAILURES[failure] ?? FAILURES.failed).long[at];
-  if (tool === 'app') return ar ? `أثناء استخدام ${app}، ${how}.` : `While using ${appName ?? 'an App'}, ${how}.`;
+  if (tool === 'app') return ar ? `أثناء استخدام ${app}، ${how}.` : `While using ${app}, ${how}.`;
   if (!DOING[tool]) return '';
+  if (failure === 'timed_out') return ar ? `استغرقت خطوة ${DOING[tool][1]} وقتًا أطول من اللازم.` : `${capital(DOING[tool][0])} took too long.`;
   return ar ? `أثناء ${DOING[tool][1]}، ${how}.` : `While ${DOING[tool][0]}, ${how}.`;
 }

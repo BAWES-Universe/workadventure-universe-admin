@@ -56,10 +56,14 @@ const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 // Letters only, so it fits in a tool name (what ran): each test's notes have their own, so they never join another run's problems
 const tag = randomUUID().slice(0, 8).replace(/\d/g, (digit) => 'ghijklmnop'[Number(digit)]);
 const SERVICE_TOKEN = `service-${tag}`;
-const request = (path: string, init: { method?: string; body?: unknown; token?: string } = {}) =>
+const request = (path: string, init: { method?: string; body?: unknown; token?: string; language?: string } = {}) =>
   new NextRequest(`http://localhost${path}`, {
     method: init.method ?? 'GET',
-    headers: { 'content-type': 'application/json', ...(init.token ? { authorization: `Bearer ${init.token}` } : {}) },
+    headers: {
+      'content-type': 'application/json',
+      ...(init.token ? { authorization: `Bearer ${init.token}` } : {}),
+      ...(init.language ? { 'accept-language': init.language } : {}),
+    },
     ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
   });
 const params = <T extends Record<string, string>>(value: T) => ({ params: Promise.resolve(value) });
@@ -817,6 +821,10 @@ run('Brick reports', () => {
     const notices = (await Promise.all([call(live), call(live)])).filter((r) => r.notice);
     expect(notices).toHaveLength(1);
     expect(notices[0].notice).toMatchObject({ botId: brick, release: 'v1.44.4', idea: false });
+    // The problem's name, from our own fixed words, in both languages; no reader's language is known yet
+    expect(notices[0].notice.title).toEqual({ en: 'Computer returned an earlier job', ar: 'أعاد الكمبيوتر مهمة سابقة' });
+    expect(notices[0].notice).not.toHaveProperty('lang');
+    expect(notices[0].notice).not.toHaveProperty('problemId');
     const key = notices[0].notice.key;
     expect(await reportProblem(problem)).toMatchObject({ live: true });
     // The rollout is reversed: the release that runs is older again, or says nothing. The claim is for the release that asks, so the notice
@@ -829,7 +837,12 @@ run('Brick reports', () => {
     // Running again the release that has it: offered again, with the same key
     // An idea that was built says so (the bot server picks its words from this)
     await prisma.brickReportProblem.update({ where: { id: problem }, data: { kind: 'idea' } });
-    expect((await call(live)).notice).toMatchObject({ key, botId: brick, release: 'v1.44.4', idea: true });
+    // The owner read the report in Arabic: the notice says so. What the note already held stays
+    await readStatus(request('/api/me/brick-reports/status', { method: 'POST', language: 'ar-SA,ar;q=0.9', body: { id: first.json.id, key: first.json.takeBackKey } }));
+    expect((await prisma.brickReportNote.findUniqueOrThrow({ where: { id: first.json.id as string } })).context).toEqual({ gameVersion: 'v1.44.3', lang: 'ar' });
+    const told = (await call(live)).notice;
+    expect(told).toMatchObject({ key, botId: brick, release: 'v1.44.4', idea: true, lang: 'ar' });
+    expect(told).not.toHaveProperty('title');
     await prisma.brickReportProblem.update({ where: { id: problem }, data: { kind: 'problem' } });
     expect(await reportProblem(problem)).toMatchObject({ live: true });
     await call({ action: 'notice', key });

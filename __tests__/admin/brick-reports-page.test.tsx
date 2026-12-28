@@ -92,7 +92,7 @@ describe('the inbox', () => {
       fireEvent.click(screen.getByTestId('brick-reports-tab-fixed'));
     });
     expect(await screen.findByTestId('brick-reports-empty')).toBeTruthy();
-    expect(screen.getByText('Nothing is marked fixed yet.')).toBeTruthy();
+    expect(screen.getByText('No reports marked as fixed yet.')).toBeTruthy();
   });
 
   it('someone who is not a super admin is sent back to Orbit', async () => {
@@ -194,26 +194,26 @@ describe('one problem', () => {
     fetchMock.mockImplementation(() => ok(detail({ state: 'fixed', code: null, operation: 'none', release: null })));
     const first = render(<BrickReportPage />);
     expect(await screen.findByText('Earlier report')).toBeTruthy();
-    expect(screen.queryByText(/Waiting for live verification/)).toBeNull();
+    expect(screen.queryByText(/We haven’t confirmed the fix is live yet/)).toBeNull();
     first.unmount();
     fetchMock.mockImplementation(() => ok(detail({ state: 'fixed', release: 'v1.44.4', live: false })));
     render(<BrickReportPage />);
-    expect(await screen.findByText(/Waiting for live verification/)).toBeTruthy();
+    expect(await screen.findByText(/We haven’t confirmed the fix is live yet/)).toBeTruthy();
   });
 
   it('Mark fixed sends the working state it was shown, and says the notice can be sent again', async () => {
     fetchMock.mockImplementation((_url: string, init?: { method?: string; body?: string }) => (init?.method === 'PATCH' ? ok({ state: 'fixed' }) : ok(detail({ state: 'working', issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' }))));
     render(<BrickReportPage />);
-    expect(await screen.findByText('Each reporting owner is sent one message once the fix is live. It is sent again if its confirmation is lost.')).toBeTruthy();
+    expect(await screen.findByText('When we confirm the fix is live, we notify the Brick owners who reported this in their own chat. They may receive it again if we don’t get confirmation of delivery.')).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Fix release'), { target: { value: 'v1.44.4' } });
-    fireEvent.click(screen.getByText('Mark fixed'));
+    fireEvent.click(screen.getByText('Mark as fixed'));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'fixed', release: 'v1.44.4', since: '2026-11-26T09:00:00.000Z' }) })));
   });
 
   it('a problem with no notes left says so', async () => {
     fetchMock.mockImplementation(() => ok({ error: 'Not found' }, 404));
     render(<BrickReportPage />);
-    expect(await screen.findByText('Reports withdrawn')).toBeTruthy();
+    expect(await screen.findByText('This report was taken back.')).toBeTruthy();
   });
 
   it('names the App it is about, on the screen only, never in the draft', async () => {
@@ -267,13 +267,13 @@ describe('one problem', () => {
     fireEvent.click(await screen.findByTestId('brick-report-not-a-problem'));
     await waitFor(() => expect(screen.queryByTestId('brick-report-not-a-problem')).toBeNull());
     expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'not_a_problem' }) }));
-    fireEvent.click(screen.getByText('Back to New'));
+    fireEvent.click(screen.getByText('Move back to New'));
     await waitFor(() => expect(screen.getByTestId('brick-report-not-a-problem')).toBeTruthy());
   });
 
   it.each([
-    ['unavailable', 503, 'GitHub didn’t answer. Press Create again: it won’t open a second one.'],
-    ['changed', 409, 'The counts changed since you opened the draft. Check it, then press Create again.'],
+    ['unavailable', 503, 'GitHub didn’t respond. Select Create the issue again. We’ll reuse the existing issue if it was created.'],
+    ['changed', 409, 'The counts changed. Review the updated draft, then select Create the issue.'],
   ])('after %s the Create button stays, with what to do', async (error, status, words) => {
     fetchMock.mockImplementation((url: string) => (url.endsWith('/issue') ? ok({ error }, status) : ok(detail())));
     render(<BrickReportPage />);
