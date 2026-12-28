@@ -305,6 +305,9 @@ async function askedAgain(ownerId: string, botId: string, itemId: string, input:
   if (cadence) {
     const changed = await changeItem(botId, itemId, { userId: owner.uuid, action: 'change', change: { cadence, timeZone } }, now);
     if (!changed.ok) return tryAgain;
+  } else if (input.timeZone) {
+    // A watch told at once has no times of its own to change, but its days are read in this zone
+    await prisma.brickItem.updateMany({ where: { id: itemId, timeZone: { not: timeZone } }, data: { timeZone } });
   }
   const item = await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId }, select: { state: true, pausedBy: true } });
   if (item.state === 'paused' && item.pausedBy === 'owner') {
@@ -692,13 +695,23 @@ async function subscribe(itemId: string, person: string, event: string, accountI
       await prisma.brickWake.updateMany({ where: { itemId }, data: { unheard: true } });
       return 'failed';
     }
-    return await withAccountLock(accountId, async (tx): Promise<WakeState> => {
-      // The row went with its Brick while the provider was asked: the next event finds nothing holding it and ends it
-      // One that was ending may have been gone for a while: nothing was heard then (unless a run has just been claimed)
-      const kept = await tx.brickWake.updateMany({ where: { itemId }, data: { triggerId: made.triggerId, accountId, polled: made.polled, ending: false, ...(again ? { unheard: true } : {}) } });
-      if (kept.count === 0) return 'gone';
-      return 'listening';
-    });
+    // Kept to be ended when no watch holds it: left alone when another watch shares it (endSetAside)
+    const endLater = (db: Prisma.TransactionClient | typeof prisma) => db.appTriggerRemoval.createMany({ data: [{ triggerId: made.triggerId, accountId, triedAt: new Date(0) }], skipDuplicates: true });
+    try {
+      return await withAccountLock(accountId, async (tx): Promise<WakeState> => {
+        // One that was ending may have been gone for a while: nothing was heard then (unless a run has just been claimed)
+        const kept = await tx.brickWake.updateMany({ where: { itemId }, data: { triggerId: made.triggerId, accountId, polled: made.polled, ending: false, ...(again ? { unheard: true } : {}) } });
+        // The row went with its Brick while the provider was asked
+        if (kept.count === 0) {
+          await endLater(tx);
+          return 'gone';
+        }
+        return 'listening';
+      });
+    } catch (error) {
+      await endLater(prisma).catch((failed) => console.error('[BrickWake] Could not keep a subscription to be ended:', failed instanceof Error ? failed.message : 'unknown'));
+      throw error;
+    }
   } finally {
     await unmarkCall(prisma, accountId, token);
   }

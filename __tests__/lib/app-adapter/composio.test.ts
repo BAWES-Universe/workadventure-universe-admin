@@ -274,13 +274,25 @@ describe('the real adapter speaks the provider as its docs say, against a preten
   it('sets where events go once, adds what is missing, and never takes over another address', async () => {
     const url = 'https://orbit.example/api/apps/events';
     const made = make([answer({ items: [] }), answer({ id: 'ws_1', secret: 'whsec_new' })]);
-    expect(await made.triggers!.signingSecret(url)).toBe('whsec_new');
+    expect(await made.triggers!.signingSecret(url, null)).toEqual({ id: 'ws_1', secret: 'whsec_new' });
     expect(sent(1)).toEqual({ webhook_url: url, enabled_events: ['composio.trigger.message', 'composio.trigger.disabled'], version: 'V3' });
+    const listed = (fields: Record<string, unknown>) => answer({ items: [{ id: 'ws_1', webhook_url: url, enabled_events: ['composio.trigger.message', 'composio.trigger.disabled'], version: 'V3', secret: 'whsec_****', ...fields }] });
+    // The secret we hold for this address is kept: a list answers only a masked one
     calls.length = 0;
-    const kept = make([answer({ items: [{ id: 'ws_1', webhook_url: url, enabled_events: ['composio.trigger.message'], secret: 'whsec_kept' }] }), answer({})]);
-    expect(await kept.triggers!.signingSecret(url)).toBe('whsec_kept');
+    const kept = make([listed({})]);
+    expect(await kept.triggers!.signingSecret(url, { id: 'ws_1', secret: 'whsec_held' })).toEqual({ id: 'ws_1', secret: 'whsec_held' });
+    expect(calls).toHaveLength(1);
+    // Holding none for it, a new one is made; an older version or a missing event is put right first
+    calls.length = 0;
+    const older = make([listed({ version: 'V2', enabled_events: ['composio.trigger.message'] }), answer({}), answer({ id: 'ws_1', secret: 'whsec_rotated' })]);
+    expect(await older.triggers!.signingSecret(url, null)).toEqual({ id: 'ws_1', secret: 'whsec_rotated' });
     expect(calls[1].init.method).toBe('PATCH');
-    const other = make([answer({ items: [{ id: 'ws_1', webhook_url: 'https://other.example/hook', enabled_events: [], secret: 'x' }] })]);
-    await expect(other.triggers!.signingSecret(url)).rejects.toThrow('another address');
+    expect(sent(1)).toEqual({ webhook_url: url, enabled_events: ['composio.trigger.message', 'composio.trigger.disabled'], version: 'V3' });
+    expect(calls[2].url).toContain('/webhook_subscriptions/ws_1/rotate_secret');
+    // Gone between the list and the change: made again
+    const gone = make([listed({ version: 'V1' }), answer({}, 404), answer({ id: 'ws_2', secret: 'whsec_again' })]);
+    expect(await gone.triggers!.signingSecret(url, { id: 'ws_1', secret: 'whsec_held' })).toEqual({ id: 'ws_2', secret: 'whsec_again' });
+    const other = make([listed({ webhook_url: 'https://other.example/hook' })]);
+    await expect(other.triggers!.signingSecret(url, null)).rejects.toThrow('another address');
   });
 });

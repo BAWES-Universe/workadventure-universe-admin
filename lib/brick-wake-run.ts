@@ -55,7 +55,7 @@ export interface RunWake {
  * oldest of them is a day old, and the item keeps nothing due). `wake` is what to keep on the run; null for any other item.
  * A run the owner asked for (Run now) is extra: it neither counts nor waits.
  */
-export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now: Date, manual: boolean): Promise<{ hold: boolean; wake: RunWake | null; until?: Date }> {
+export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now: Date, manual: boolean, recovering?: { id: string; wake: unknown }): Promise<{ hold: boolean; wake: RunWake | null; until?: Date }> {
   const wake = await tx.brickWake.findUnique({ where: { itemId } });
   if (!wake) return { hold: false, wake: null };
   if (!manual && wake.days.length) {
@@ -73,7 +73,7 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
   let restsUntil: Date | null = null;
   if (!manual && wake.event && wake.maxPerDay !== null) {
     const counted = await tx.brickItemRun.findMany({
-      where: { itemId, manual: false, itemReminder: false, claimedAt: { gt: new Date(now.getTime() - DAY) }, NOT: { state: 'dropped', attempts: 0 } },
+      where: { itemId, manual: false, itemReminder: false, claimedAt: { gt: new Date(now.getTime() - DAY) }, NOT: { state: 'dropped', attempts: 0 }, ...(recovering ? { id: { not: recovering.id } } : {}) },
       orderBy: { claimedAt: 'asc' },
       select: { claimedAt: true },
     });
@@ -88,12 +88,20 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
       rest.restingUntil = restsUntil;
     }
   }
+  const away: RunWake['away'] = wake.awaySince && wake.awayUntil ? { from: wake.awaySince.toISOString(), to: wake.awayUntil.toISOString(), ...(wake.awaySignIn ? { signedOut: true as const } : {}) } : null;
+  const read = { arrivedAt: null, catchUp: false, leftOut: null, ...(away ? { awaySince: null, awayUntil: null, awaySignIn: false } : {}) };
+  // At a pace, what arrives waits until that long after this look (lib/brick-wake-pace.ts)
+  const paced = !manual && wake.event && wake.paceMinutes ? { windowStep: 0, windowUntil: new Date(now.getTime() + wake.paceMinutes * 60 * 1000) } : null;
+  // A run taken back was woken once already: it keeps what woke it and its place in the day, and reads what has arrived since
+  const admitted = recovering?.wake as RunWake | null | undefined;
+  if (admitted) {
+    await tx.brickWake.update({ where: { itemId }, data: { ...rest, ...paced, ...read } });
+    const leftOut = admitted.leftOut ?? wake.leftOut;
+    return { hold: false, wake: { ...admitted, away: admitted.away ?? away, restsUntil: restsUntil?.toISOString() ?? null, maxPerDay: wake.maxPerDay, ...(leftOut ? { leftOut } : {}) } };
+  }
   let more = false;
-  if (!manual && wake.event && wake.paceMinutes) {
-    // At a pace, what arrives waits until that long after this look (lib/brick-wake-pace.ts)
-    rest.windowStep = 0;
-    rest.windowUntil = new Date(now.getTime() + wake.paceMinutes * 60 * 1000);
-  } else if (!manual && wake.event) {
+  if (paced) Object.assign(rest, paced);
+  else if (!manual && wake.event) {
     // Only while the look before was minutes ago: after a long wait (usage used up) this one is a first look again
     const follows = wake.arrivedAt !== null && wake.windowUntil !== null && wake.arrivedAt <= wake.windowUntil && now.getTime() - wake.windowUntil.getTime() <= LATE_LOOK;
     // Only an arrival says more came in: a look that finishes what an earlier one left is paced the same and claims none
@@ -102,8 +110,7 @@ export async function takeWake(tx: Prisma.TransactionClient, itemId: string, now
     rest.windowStep = step;
     rest.windowUntil = new Date(now.getTime() + GROUP_MINUTES[step] * 60 * 1000);
   }
-  const away: RunWake['away'] = wake.awaySince && wake.awayUntil ? { from: wake.awaySince.toISOString(), to: wake.awayUntil.toISOString(), ...(wake.awaySignIn ? { signedOut: true as const } : {}) } : null;
-  await tx.brickWake.update({ where: { itemId }, data: { ...rest, arrivedAt: null, catchUp: false, leftOut: null, ...(away ? { awaySince: null, awayUntil: null, awaySignIn: false } : {}) } });
+  await tx.brickWake.update({ where: { itemId }, data: { ...rest, ...read } });
   const owedSince = wake.arrivedAt?.toISOString() ?? null;
   return {
     hold: false,
