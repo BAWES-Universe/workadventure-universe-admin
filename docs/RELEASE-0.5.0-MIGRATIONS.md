@@ -510,15 +510,16 @@ the statements it sends keep working against the new columns, which are all null
 260. `20261224160100_artifact_version_work_index`
 261. `20261224170000_player_blocks`
 262. `20261224200000_key_refusal_runs`
-263. `20261226160000_held_friend_request_reason`
-264. `20261226160100_held_friend_request_ignored`
-265. `20261226200000_player_block_order`
-266. `20261227140000_bot_file_removal_turns`
-267. `20261227140100_bot_files_file_id_index`
-268. `20261227140200_bot_files_url_file_index`
-269. `20261227140300_nearby_shared_link_file_index`
-270. `20261227140400_nearby_shared_listed_file_index`
-271. `20261227150000_brick_report_cases`
+263. `20261225220000_artifact_card_pictures`
+264. `20261226160000_held_friend_request_reason`
+265. `20261226160100_held_friend_request_ignored`
+266. `20261226200000_player_block_order`
+267. `20261227140000_bot_file_removal_turns`
+268. `20261227140100_bot_files_file_id_index`
+269. `20261227140200_bot_files_url_file_index`
+270. `20261227140300_nearby_shared_link_file_index`
+271. `20261227140400_nearby_shared_listed_file_index`
+272. `20261227150000_brick_report_cases`
 <!-- migrations:end -->
 
 **Brick reports, old and new Orbit side by side (`20261227150000_brick_report_cases`).** A case of the new kind (it has a code) is Working on only with the issue that was checked, and Fixed only with that issue and the release. Only the new Orbit asks for them, so the database holds the rule: a check on `brick_report_problems` refuses those states for a coded case without them, and an older Orbit that moves a coded case by state alone gets an error, not a silent move. An older Orbit finds a report's case without its code, so the database also refuses a report with no code that would join a coded case: during the overlap that report fails and is sent again. A report delivered after its case was Fixed brings the case back whichever Orbit confirms the receipt (a trigger on `brick_report_notes`), and a case that came back starts Working on with no release, so the release of the fix that did not hold is never accepted again. A fix notice goes only for the release the bot service says it is running when it asks: a poll from an older release, or one that names none, gets none, and a fix its release no longer has stops being marked live. Matrix keeps one message for one transaction key within one chat only: the notice for one owner is sent again with the same key if its confirmation is lost, and if the Brick that sends it changes between tries (a note was taken back) it can reach the owner's other chat too. The operator page says "sent again if its confirmation is lost" for that reason.
