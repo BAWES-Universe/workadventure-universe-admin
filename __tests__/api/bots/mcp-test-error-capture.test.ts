@@ -18,6 +18,7 @@ jest.mock('@/lib/db', () => ({
     botMcpServer: {
       findUnique: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
     },
     bot: {
       findUnique: jest.fn(),
@@ -83,7 +84,7 @@ function postTest() {
 }
 
 function storedResult() {
-  return (prisma.botMcpServer.update as jest.Mock).mock.calls[0][0].data.lastTestResult;
+  return (prisma.botMcpServer.updateMany as jest.Mock).mock.calls[0][0].data.lastTestResult;
 }
 
 describe('MCP connection test: failure detail is captured, not discarded', () => {
@@ -110,7 +111,7 @@ describe('MCP connection test: failure detail is captured, not discarded', () =>
       headers: null,
       enabled: true,
     });
-    (prisma.botMcpServer.update as jest.Mock).mockResolvedValue({ id: SERVER_ID });
+    (prisma.botMcpServer.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
   });
 
   afterAll(() => {
@@ -144,7 +145,7 @@ describe('MCP connection test: failure detail is captured, not discarded', () =>
     expect(persisted.errorCode).toBe('invalid_token');
     expect(persisted.wwwAuthenticate).toBe(WWW_AUTHENTICATE);
     expect(persisted.errorBody).toContain('invalid_token');
-    expect((prisma.botMcpServer.update as jest.Mock).mock.calls[0][0].data.lastTestedAt).toBeInstanceOf(Date);
+    expect((prisma.botMcpServer.updateMany as jest.Mock).mock.calls[0][0].data.lastTestedAt).toBeInstanceOf(Date);
   });
 
   it('never stores credential material echoed back by a server', async () => {
@@ -249,6 +250,20 @@ describe('MCP connection test: failure detail is captured, not discarded', () =>
     const persisted = storedResult();
     expect(persisted.statusText).not.toContain('super-secret-value');
     expect(JSON.stringify(persisted)).not.toContain('super-secret-value');
+  });
+
+  it('keeps nothing of a Test whose OAuth sign-in was replaced while it ran', async () => {
+    const row = { id: SERVER_ID, botId: BOT_ID, name: 'Test MCP', serverUrl: MCP_URL, authType: 'oauth', authConfig: 'encrypted:{"accessToken":"first"}', headers: null, enabled: true };
+    (prisma.botMcpServer.findUnique as jest.Mock)
+      .mockResolvedValueOnce(row)
+      .mockResolvedValue({ ...row, authConfig: 'encrypted:{"accessToken":"second"}' });
+    global.fetch = jest.fn().mockImplementation(async () => new Response('{"error":"invalid_token"}', { status: 401 })) as unknown as typeof fetch;
+
+    const body = await (await postTest()).json();
+
+    expect(body.success).toBe(false);
+    expect(body.testedAt).toBeUndefined();
+    expect(prisma.botMcpServer.updateMany).not.toHaveBeenCalled();
   });
 
   it('records success without failure detail', async () => {
