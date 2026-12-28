@@ -61,7 +61,20 @@ function nextLook(worn: (string | null)[]): string {
 }
 
 /** New Brick from the game's own form: the same, with a key that makes a repeat of the request the same Brick. */
-export const newBrickRequestSchema = newBrickSchema.extend({ requestKey: z.string().trim().min(1, 'requestKey must not be empty').max(200, 'requestKey must be at most 200 characters').nullish() }).strict();
+export const newBrickRequestSchema = newBrickSchema
+  .extend({
+    requestKey: z.string().trim().min(1, 'requestKey must not be empty').max(200, 'requestKey must be at most 200 characters').nullish(),
+    /** A saved handover note of theirs to start from (universe-ux #145). */
+    handoverId: z.string().trim().min(1).max(64).nullish(),
+  })
+  .strict();
+
+/** The note a new Brick was to start from is not there (deleted, or not theirs): nothing is made. */
+export class BrickHandoverGone extends Error {
+  constructor() {
+    super('That handover note is not there any more');
+  }
+}
 
 /**
  * Makes a Brick for this person, or says why not. It is where every way of making one meets "New Bricks per hour"
@@ -73,7 +86,7 @@ export const newBrickRequestSchema = newBrickSchema.extend({ requestKey: z.strin
  */
 export async function makeBrickOnce(
   ownerId: string,
-  input: NewBrickInput,
+  input: NewBrickInput & { handoverId?: string | null },
   db: Prisma.TransactionClient = prisma,
   requestKey?: string | null,
   /** The limit as the caller read it before its transaction opened; read here when the caller has not. */
@@ -97,6 +110,8 @@ export async function makeBrickOnce(
       return { brick: toCard(first, false), created: false };
     }
   }
+  // Read by owner as well as id: another person's note starts nothing, and is answered like one that is gone
+  if (input.handoverId && !(await db.brickHandover.findFirst({ where: { id: input.handoverId, ownerId }, select: { id: true } }))) throw new BrickHandoverGone();
   await claimNewBrick(db, ownerId, limit);
   const look =
     input.characterTextureId ??
@@ -109,6 +124,7 @@ export async function makeBrickOnce(
     chatInstructions: input.chatInstructions?.trim() || null,
     hello: input.hello || null,
     createRequestKey: requestKey ?? null,
+    startHandoverId: input.handoverId ?? null,
     madeByBrickId: madeByBrickId ?? null,
   }, db);
   return { brick: toCard(bot, false), created: true };

@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { brickJson, brickOwner, newBricksAnswer } from '@/lib/brick-api';
 import { listBricks, listDeletedBricks } from '@/lib/brick-default';
 import { removeGoneBricks } from '@/lib/brick-delete';
-import { makeBrickOnce, newBrickRequestSchema } from '@/lib/brick-make';
+import { BrickHandoverGone, makeBrickOnce, newBrickRequestSchema } from '@/lib/brick-make';
 import { BrickRequestKeyUsed, NewBricksLimit } from '@/lib/brick-new-limit';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { corsHeaders } from '@/lib/cors';
@@ -46,7 +46,7 @@ export async function GET(request: NextRequest) {
 /**
  * POST /api/bricks
  * New Brick (game #1996): the signed-in person makes another Brick of their own. Body: { name, characterTextureId?,
- * description?, chatInstructions?, hello? }. It is theirs, has no room and runs on Universe AI, on the same replies as
+ * description?, chatInstructions?, hello?, handoverId? }. It is theirs, has no room and runs on Universe AI, on the same replies as
  * every other bot they talk to. Answers 201 with its card.
  *
  * `requestKey` (optional): a repeat of the same request, from the same person, answers the Brick it first made (200) instead of
@@ -68,6 +68,7 @@ export async function POST(request: NextRequest) {
     // Over "New Bricks per hour": nothing was made. The kind line says when they can make another.
     if (error instanceof NewBricksLimit && ownerId) return newBricksAnswer(request, ownerId, error);
     if (error instanceof BrickRequestKeyUsed) return brickJson(request, { error: error.message }, 409);
+    if (error instanceof BrickHandoverGone) return brickJson(request, { error: error.message }, 404);
     Sentry.captureException(error, { tags: { area: 'bricks' } });
     console.error('Error making a Brick:', error);
     return brickJson(request, { error: 'Internal server error' }, 500);
