@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { deleteWithHiddenBotData, mustStayPrivateAfterMove } from '@/lib/bot-privacy';
+import { deleteWithBotData, mustStayPrivateAfterMove } from '@/lib/bot-privacy';
 import { canManageBots, canManageThisBot } from '@/lib/bot-permissions';
 import { mayReadRoomBots } from '@/lib/bot-room-access';
 import { maySeeBotPrivateParts, toPublicBotCard } from '@/lib/bot-public-card';
@@ -739,7 +739,14 @@ export async function DELETE(
 
     // Delete bot. deleteMany, not delete: when two deletes of the same bot overlap (a double tap), the second finds
     // nothing left to delete; that is "not found", not a server error.
-    const { count } = await deleteWithHiddenBotData({ id }, () => prisma.bot.deleteMany({ where: { id } }));
+    const { count } = await deleteWithBotData({ id }, async (tx) => {
+      // Asked again with the bot's row locked: the role may have been taken away, or the bot moved, since the check above
+      if (!isAdminToken && userId) {
+        const current = await tx.bot.findUnique({ where: { id }, select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true } });
+        if (current && !(await canManageThisBot(userId, null, current, { creatorPasses: false, db: tx }))) throw new Error('Forbidden');
+      }
+      return tx.bot.deleteMany({ where: { id } });
+    });
     // Its tools' sign-in cards on Orbit home go with it (game #1819)
     if (count > 0) await syncToolSignInNotices(id);
     if (count === 0) {
@@ -764,6 +771,17 @@ export async function DELETE(
       const response = NextResponse.json(
         { error: 'Unauthorized' },
         { status: 401 }
+      );
+      Object.entries(corsHeaders(request)).forEach(([key, value]) => {
+        response.headers.set(key, value);
+      });
+      return response;
+    }
+    // The check asked again inside the delete said no: nothing was deleted
+    if (error instanceof Error && error.message === 'Forbidden') {
+      const response = NextResponse.json(
+        { error: 'You do not have permission to delete Bricks in this room' },
+        { status: 403 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
         response.headers.set(key, value);

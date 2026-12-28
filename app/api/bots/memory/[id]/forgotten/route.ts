@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { corsHeaders } from '@/lib/cors';
-import { acknowledgeForgets } from '@/lib/bot-privacy';
+import { acknowledgeForgets, FORGET_REPORT_MAX } from '@/lib/bot-privacy';
 import { ITEM_FORGET_BATCH, acknowledgeItemForgets, adoptEmailRows } from '@/lib/bot-memory-person';
 
 export const runtime = 'nodejs';
@@ -12,9 +12,8 @@ export const runtime = 'nodejs';
  * The bot server sends every row it was told of in one go, and one person may be a row under each id they are known by, so this
  * is far above what one bot is told at once. A report that is turned down leaves those people's saves waiting.
  */
-const MAX_IDS = 20_000;
 
-const ids = z.array(z.string().min(1).max(100)).max(MAX_IDS);
+const ids = z.array(z.string().min(1).max(100)).max(FORGET_REPORT_MAX);
 // Things forgotten come in batches of up to ITEM_FORGET_BATCH, and a whole batch is acknowledged in one report
 const itemIds = z.array(z.string().min(1).max(100)).max(ITEM_FORGET_BATCH);
 // `ids` are Forgets of a whole person (#435), `itemIds` things one person forgot (game #2003): either, or both
