@@ -31,12 +31,14 @@ function mostUsed(totals: number[], limit: number): MostUsed | null {
 /**
  * Last month, per person. How many ran out is counted from what was recorded when a limit turned them away, never worked out from
  * what they spent: they may have had extra, and a use can be turned away before it is all used. With no record of the whole month,
- * or when the amount has changed since (`stopped` is null), there is no count. "Most used" compares spending with the amount now.
+ * or when the amount has changed since (`stopped` is null), there is no count. "Most used" compares spending with the amount now, and
+ * is about the same people as the count: one turned away having spent nothing is among them.
  */
 function lastMonth(spent: Spent[], stopped: { person: string }[] | null, limit: number | null): RanOut | undefined {
   const people = new Set([...spent.map((row) => row.person), ...(stopped ?? []).map((row) => row.person)]);
   if (people.size === 0) return undefined;
-  const most = limit === null || limit <= 0 || spent.length === 0 ? null : mostUsed(spent.map((row) => Number(row.total)), limit);
+  const used = new Map(spent.map((row) => [row.person, Number(row.total)]));
+  const most = limit === null || limit <= 0 || spent.length === 0 ? null : mostUsed([...people].map((person) => used.get(person) ?? 0), limit);
   if (stopped === null && most === null) return undefined;
   return { count: stopped === null ? null : stopped.length, of: people.size, period: 'last month', most };
 }

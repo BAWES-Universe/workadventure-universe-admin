@@ -87,6 +87,16 @@ run('the short Limits page’s figures', () => {
     expect(await appWords()).toBe('2 of 3 people ran out last month.');
   });
 
+  it('says what most used of the same people it counts, those turned away having spent nothing included', async () => {
+    await prisma.appSetting.create({ data: { key: 'meter', value: settings(1_000) } });
+    await use('spender', 1_000, lastMonth);
+    await stoppedLastMonth('spender');
+    for (let index = 0; index < 8; index++) await stoppedLastMonth(`turned-away-${index}`);
+    expect(await appWords()).toBe('9 of 9 people ran out last month. Most used less than a third.');
+    await use('other', 100, lastMonth);
+    expect(await appWords()).toBe('9 of 10 people ran out last month. Most used less than a third.');
+  });
+
   it('gives no count when what each person gets has become another since that month began', async () => {
     await prisma.appSetting.create({ data: { key: 'meter', value: { ...settings(1_000), memberAllowanceMicros: 500 } } });
     await use('a', 100, lastMonth);
