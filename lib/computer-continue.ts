@@ -31,9 +31,10 @@ type Db = Pick<typeof prisma, 'computerJob'>;
 export async function carryOnFrom(botId: string, personId: string, fromJobId: string, db: Db = prisma): Promise<CarryOn> {
   const old = await db.computerJob.findUnique({
     where: { id: fromJobId },
-    select: { id: true, botId: true, personId: true, title: true, status: true, endedBy: true, agentSessionId: true, continuedBy: { select: { id: true } } },
+    select: { id: true, botId: true, personId: true, route: true, title: true, status: true, endedBy: true, agentSessionId: true, continuedBy: { select: { id: true } } },
   });
-  if (!old) return { fresh: 'not_found' };
+  // The owner's own open browser was never a job of Brick's: there is nothing of it to carry on
+  if (!old || old.route === 'browser') return { fresh: 'not_found' };
   // Another Brick's job, or another person's, is never carried on (and never said to exist)
   if (old.botId !== botId || old.personId !== personId) return { fresh: 'not_theirs' };
   // A job that is still going on is never carried on: it is in line, working or waiting for its person
@@ -64,7 +65,7 @@ export interface RetryCandidate {
  */
 export async function retryCandidate(botId: string, personId: string, db: Db = prisma): Promise<RetryCandidate | null> {
   const latest = await db.computerJob.findFirst({
-    where: { botId, personId, status: { in: ['done', 'failed', 'stopped'] } },
+    where: { botId, personId, route: { not: 'browser' }, status: { in: ['done', 'failed', 'stopped'] } },
     orderBy: [{ endedAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }, { id: 'desc' }],
     select: { id: true, title: true, status: true, endedBy: true, endedAt: true, endToldAt: true, agentSessionId: true, continuedBy: { select: { id: true } } },
   });
@@ -88,7 +89,7 @@ export const ENDED_MAX = 5;
 export async function endedJobs(botId: string, personId: string, count: number, db: Db = prisma): Promise<EndedJob[]> {
   const take = Math.max(1, Math.min(ENDED_MAX, Math.floor(count)));
   const rows = await db.computerJob.findMany({
-    where: { botId, personId, status: { in: ['done', 'failed', 'stopped'] } },
+    where: { botId, personId, route: { not: 'browser' }, status: { in: ['done', 'failed', 'stopped'] } },
     orderBy: [{ endedAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }, { id: 'desc' }],
     take,
     select: { id: true, title: true, status: true, endedBy: true, endedAt: true, agentSessionId: true, continuedBy: { select: { id: true } } },

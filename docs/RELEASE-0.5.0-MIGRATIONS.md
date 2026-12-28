@@ -225,6 +225,7 @@ when a path that must share one writer stops sharing it. Adding a writer is allo
 | A checkout order and its moves | `app_page_orders`, `app_page_order_events` | `lib/app-direct/pay.ts` | unique (page, buyer, wish); every move written as an event |
 | A computer job's credit given back | `meter_events` of the job | `giveBackComputerCredit`, called only by `giveBackModelCalls` (the end of a job, a late call and the sweep all go through it) | advisory lock `computer:giveback:<person>`; the same draw under the same key is one draw |
 | A computer job | `computer_jobs` | one file per kind of column: `lib/computer-run-answer.ts` (the answer a goal or task check reads: conditional writes on the job id), `lib/brick-items.ts` (clears that read mark, in the transaction that ends the check, when nothing was said), `lib/computer.ts` (state, ending, time), `lib/computer-job-controls.ts` (a person's pause, resume, do-this-first and cancel of one job, each one transaction under the job's cutoff lock with its row locked), `lib/computer-job-notes.ts` (a note's number and its sent mark, under the job's lock and owner epoch), `lib/computer-limit-pause.ts` (a paused job carried on by itself when more time arrives, a conditional flip under the job's locks), `lib/computer-broker.ts` (model calls, claims), `lib/computer-report.ts` (the report to the person), `lib/computer-visits.ts`, and `lib/computer-giveback.ts` for whether a failed job was given back (its ending mark and whether it counts against the person's bound, under the person's give-back lock) | one writer per running job (`computer_jobs_one_writer`), claim columns for key and turn, unique `run_id` per Brick |
+| A computer job | `computer_jobs` | nine files, one per kind of column: `lib/computer.ts` (state, ending, time), `lib/computer-job-controls.ts` (a person's pause, resume, do-this-first and cancel of one job, each one transaction under the job's cutoff lock with its row locked), `lib/computer-job-notes.ts` (a note's number and its sent mark, under the job's lock and owner epoch), `lib/computer-limit-pause.ts` (a paused job carried on by itself when more time arrives, a conditional flip under the job's locks), `lib/computer-broker.ts` (model calls, claims), `lib/computer-report.ts` (the report to the person), `lib/computer-visits.ts`, `lib/computer-screen.ts` (when the owner last used their own open browser), and `lib/computer-giveback.ts` for whether a failed job was given back (its ending mark and whether it counts against the person's bound, under the person's give-back lock) | one writer per running job (`computer_jobs_one_writer`), claim columns for key and turn, unique `run_id` per Brick |
 | Whether a failed computer job is given back, and why | `computer_give_back_decisions` | `lib/computer-giveback.ts` | one row per job (primary key); every write under the person's advisory lock `computer:giveback:<person>`; a held decision is decided again by the sweep with a growing wait |
 | What the game relay saw go wrong on a job's model calls | `computer_job_faults` | `lib/computer-faults.ts` | unique (job, call); an unsure row may be settled once |
 | A refund of credit a failed job drew, owed until the books acknowledge it | `computer_refund_obligations` | `lib/computer-refunds.ts` | unique hold key; the amount and the refund key are fixed when it is written, so every retry is the same refund; it outlives the job and the Brick |
@@ -503,26 +504,27 @@ the statements it sends keep working against the new columns, which are all null
 253. `20261222120000_bot_rows_without_email`
 254. `20261222120500_bot_memory_forgets_done`
 255. `20261222170000_friend_request_reason`
-256. `20261223150000_goal_computer_time`
-257. `20261223180000_app_wakes`
-258. `20261224090000_bot_file_upload_proven`
-259. `20261224120000_brick_item_held_no_usage`
-260. `20261224160000_artifact_work_identity`
-261. `20261224160050_daily_publication_work_index`
-262. `20261224160100_artifact_version_work_index`
-263. `20261224170000_player_blocks`
-264. `20261224200000_key_refusal_runs`
-265. `20261225220000_artifact_card_pictures`
-266. `20261226160000_held_friend_request_reason`
-267. `20261226160100_held_friend_request_ignored`
-268. `20261226200000_player_block_order`
-269. `20261227110000_brick_wake_pace`
-270. `20261227140000_bot_file_removal_turns`
-271. `20261227140100_bot_files_file_id_index`
-272. `20261227140200_bot_files_url_file_index`
-273. `20261227140300_nearby_shared_link_file_index`
-274. `20261227140400_nearby_shared_listed_file_index`
-275. `20261227145000_brick_run_told_event`
+256. `20261223130000_brick_browser_sessions`
+257. `20261223150000_goal_computer_time`
+258. `20261223180000_app_wakes`
+259. `20261224090000_bot_file_upload_proven`
+260. `20261224120000_brick_item_held_no_usage`
+261. `20261224160000_artifact_work_identity`
+262. `20261224160050_daily_publication_work_index`
+263. `20261224160100_artifact_version_work_index`
+264. `20261224170000_player_blocks`
+265. `20261224200000_key_refusal_runs`
+266. `20261225220000_artifact_card_pictures`
+267. `20261226160000_held_friend_request_reason`
+268. `20261226160100_held_friend_request_ignored`
+269. `20261226200000_player_block_order`
+270. `20261227110000_brick_wake_pace`
+271. `20261227140000_bot_file_removal_turns`
+272. `20261227140100_bot_files_file_id_index`
+273. `20261227140200_bot_files_url_file_index`
+274. `20261227140300_nearby_shared_link_file_index`
+275. `20261227140400_nearby_shared_listed_file_index`
+276. `20261227145000_brick_run_told_event`
 <!-- migrations:end -->
 
 `20261223180000_app_wakes` (an App can wake a Brick) only adds five tables and one nullable column on `brick_item_runs`; nothing existing changes.
