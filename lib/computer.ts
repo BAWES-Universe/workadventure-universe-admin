@@ -3118,7 +3118,7 @@ async function untilBricks(botId: string): Promise<boolean> {
  * effort and quick: a machine that is not awake is left alone (a command would wake it), and a step that fails never holds up the end of
  * the job (it is logged for the one who looks; the list from the last job stays).
  */
-async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [], jobId?: string, later: Promise<unknown>[] = []): Promise<FilesList | null> {
+async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = []): Promise<FilesList | null> {
   let claimedAt: Date | null = null;
   let taken: FilesList | null = null;
   try {
@@ -3151,18 +3151,17 @@ async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [],
       if (!listed) {
         console.error('[Computer] The files after a job are listed later: the computer was not the Brick’s again in time');
         // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
-        if (jobId && !(await underTurnHold(botId))) {
-          const listing = listOnceBricks(botId, jobId, row.providerRef, provider);
-          // The rest of the machine waits for it, and so does the word to the person (`later`)
-          reading.push(listing);
-          later.push(listing);
-        }
+        // The rest of the machine waits for it
+        if (!(await underTurnHold(botId))) reading.push(listOnceBricks(botId, row.providerRef, provider));
       } else if (listed.exitCode === 0 && !listed.truncated) {
-        taken = parseFilesList(listed.stdout, new Date());
+        const list = parseFilesList(listed.stdout, new Date());
+        // A person still had the computer as the job ended: what they added while their turn drained is on this list, and a file keeps whatever date it came with. So it is
+        // the computer's list and not the job's: what the job made is then not said
+        if (row.controlState === 'agent') taken = list;
         // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). The one before is kept with the new
         // list, and the new one is read on the side: the person is told their job is done without waiting for it, only the machine's rest does
         const ref = row.providerRef;
-        await keepFilesList(botId, ref, taken);
+        await keepFilesList(botId, ref, list);
         // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
         if (!(await underTurnHold(botId))) reading.push(keepInventory(botId, ref, provider));
       }
@@ -3198,17 +3197,15 @@ async function keepFilesList(botId: string, providerRef: string, taken: FilesLis
   await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${JSON.stringify(taken)}::jsonb ELSE jsonb_set(${JSON.stringify(taken)}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND COALESCE("files_list"::jsonb ->> 'listedAt', '') <= ${began}`;
 }
 
-/** How far the computer's clock may be ahead of ours when a file's time is held against the moment a job ended. */
-const CLOCK_SLACK_MS = 2_000;
-
 /** How many more times a list that had to wait for the person to leave the computer asks for it back, each as long as their input can run. */
 const LATE_LIST_TRIES = 4;
 
 /**
- * The list a job's end could not take because the person was still at the computer: taken once it is the Brick's again and kept as that job's, so the files it made are on its
- * record. It runs beside the ending (the machine's rest follows it); a job that starts meanwhile takes the machine, and then there is none. Best effort, never throws.
+ * The list a job's end could not take because the person was still at the computer: taken once it is the Brick's again and kept as the computer's. Never as the job's: they had it
+ * after the job ended, and a file they copy keeps its old date, so no time on it tells what the job made. It runs beside the ending (the machine's rest follows it); a job that
+ * starts meanwhile takes the machine, and then there is none. Best effort, never throws.
  */
-async function listOnceBricks(botId: string, jobId: string, providerRef: string, provider: Provider): Promise<void> {
+async function listOnceBricks(botId: string, providerRef: string, provider: Provider): Promise<void> {
   try {
     let back = false;
     for (let tries = 0; !back && tries < LATE_LIST_TRIES; tries += 1) back = await untilBricks(botId);
@@ -3228,16 +3225,7 @@ async function listOnceBricks(botId: string, jobId: string, providerRef: string,
       });
       return list === 'fenced' ? null : list;
     });
-    if (!taken) return;
-    await keepFilesList(botId, providerRef, taken, began);
-    // They had the computer after the job ended: what changed on it since is not the job's, so it stays off the job's record (the computer's own list has it)
-    const ended = (await prisma.computerJob.findUnique({ where: { id: jobId }, select: { endedAt: true } }))?.endedAt;
-    if (!ended) return;
-    // Another job may have run while this waited, and left files that carry older dates (unpacked, copied): then none of the list can be called this job's
-    const since = await prisma.computerJob.count({ where: { botId, id: { not: jobId }, startedAt: { not: null }, OR: [{ startedAt: { gt: ended } }, { endedAt: { gt: ended } }] } });
-    if (since > 0) return;
-    const endFiles = { ...taken, items: taken.items.filter((entry) => Date.parse(entry.modifiedAt) <= ended.getTime() + CLOCK_SLACK_MS) };
-    await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endFiles: endFiles as unknown as Prisma.InputJsonValue } });
+    if (taken) await keepFilesList(botId, providerRef, taken, began);
   } catch (error) {
     console.error('[Computer] Could not list the files after a job, later:', error instanceof Error ? error.message : 'unknown');
   }
@@ -3672,8 +3660,6 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
 
   // The list taken as THIS job ended is kept on the job, so a later job's list can never be read as this one's; none taken (another job still held the machine) says no files
   let endFiles: FilesList | null = null;
-  // A list that could not be taken yet: the ending is not finished until it is kept, or given up on
-  const later: Promise<unknown>[] = [];
   const moves = advance && endedBy !== 'off' && endedBy !== 'deleted';
   if (held) {
     // Where the computer's browser went during the job is read before anything can clear it (the browser is cleared below once no job holds the machine)
@@ -3688,19 +3674,14 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     }
     if (outside) {
       const reading: Promise<unknown>[] = [];
-      endFiles = await closeOutIfUnheld(job.botId, reading, job.id, later);
+      endFiles = await closeOutIfUnheld(job.botId, reading);
       // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
       if (await underTurnHold(job.botId)) await settleTurnHold(job.botId);
       else await restAfterReads(job.botId, now, job.id, reading);
     }
   }
   // Everything this ending does is finished: only now may Brick tell the person how it went (its time is in the books, its files are listed)
-  const close = () =>
-    prisma.computerJob.updateMany({ where: { id: jobId }, data: { endClosedAt: new Date(), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
-  // A list still to be taken holds only that word back: nobody who asked for the ending waits for it. One that fails, or that a stopped server never finishes, is told all the same
-  // (`listOnceBricks` never throws; the report offers an ending left open after a while)
-  if (later.length) void Promise.all(later).then(close);
-  else await close();
+  await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endClosedAt: new Date(), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
   // The turn passes to the next job in line, except while a Stop is ending everything
   if (moves) await startNext(job.botId, guard.startNextAt ?? now);
 }
