@@ -267,6 +267,123 @@ const secretNamed = (word: string): boolean => namesSecret(word.trim()) || HEADE
 type Line = { indent: number; aside: boolean; names: Set<string>; value: number | null; braces: number };
 
 const braces = (text: string): number => text.split('{').length - text.split('}').length;
+
+/**
+ * A character written by its number, as \u0061 in JSON or \x61, says the letter it stands for: every rule reads the text that way too. A quote, a backslash or an unprintable one
+ * stays as written, so strings and lines end where they did (lib/computer-look-script says the same).
+ */
+const ESCAPED = /(?<!\\)\\+(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2}))/g;
+
+function spelled(text: string): string {
+  if (!text.includes('\\')) return text;
+  return text.replace(ESCAPED, (whole: string, ...numbers: (string | undefined)[]) => {
+    const point = parseInt(numbers[0] ?? numbers[1] ?? numbers[2] ?? numbers[3] ?? '', 16);
+    const mark = point < 0x110000 ? String.fromCodePoint(point) : '';
+    return mark && !/[\p{C}\p{Zl}\p{Zp}"'\\`]/u.test(mark) ? mark : whole;
+  });
+}
+
+/** JSON, and what is written like it, is also read as what it is: brackets and strings say where a record begins and ends, never the indent, and a string is the text it decodes to. */
+const JSON_LIKE = /^\ufeff?(?:\s|\/\/[^\n]*\n|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)*[[{]/;
+const JSON_TOKEN = /"(?:[^"\\\n]|\\.)*\\?"?|'(?:[^'\\\n]|\\.)*\\?'?|\/\/[^\n]*|\/\*|[{}[\]:,\n]|[^\s{}[\]:,"'/]+|\S/g;
+const NAME_KEY = /^[A-Za-z0-9_-]{0,40}?(?:name|key|label)$/i;
+const VALUE_KEY = /^[A-Za-z0-9_-]{0,40}?value$/i;
+
+function decoded(token: string): string {
+  if (token[0] !== '"' && token[0] !== "'") return token;
+  if (token[0] === "'") return spelled(token.slice(1, -1));
+  try {
+    return JSON.parse(token) as string;
+  } catch {
+    return spelled(token.replace(/^"+|"+$/g, ''));
+  }
+}
+
+interface Member {
+  key: string;
+  first: number;
+  last: number;
+  said: string | null;
+}
+
+interface Frame {
+  members: Member[];
+  current: Member | null;
+  word: { said: string; line: number } | null;
+  awaited: boolean;
+}
+
+const frameOf = (): Frame => ({ members: [], current: null, word: null, awaited: false });
+
+/** The lines of each value that is a secret by its own name, or by the name written beside it in the same record. */
+function recordLines(text: string): Set<number> {
+  const spans: [number, number][] = [];
+  const judge = ({ members }: Frame) => {
+    const named = members.some((member) => member.said !== null && NAME_KEY.test(member.key) && secretNamed(member.said));
+    for (const { key, first, last } of members) {
+      if (secretNamed(key) || (named && VALUE_KEY.test(key))) spans.push([first, last]);
+    }
+  };
+  const stack: Frame[] = [];
+  let frame = frameOf();
+  let line = 0;
+  let comments = true;
+  const reader = new RegExp(JSON_TOKEN);
+  for (let found = reader.exec(text); found; found = reader.exec(text)) {
+    const token = found[0];
+    if (token === '\n') line++;
+    else if (token === '/*') {
+      const end: number = comments ? text.indexOf('*/', reader.lastIndex) : -1;
+      comments = end >= 0;
+      if (comments) {
+        for (let at = reader.lastIndex; at < end; at++) if (text[at] === '\n') line++;
+        reader.lastIndex = end + 2;
+      }
+    } else if (token === '{' || token === '[') {
+      frame.awaited = false;
+      stack.push(frame);
+      frame = frameOf();
+    } else if (token === '}' || token === ']') {
+      judge(frame);
+      frame = stack.pop() ?? frameOf();
+      frame.word = null;
+      if (frame.current) frame.current.last = line;
+    } else if (token === ',') {
+      Object.assign(frame, { current: null, word: null, awaited: false });
+    } else if (token === ':') {
+      if (frame.word) {
+        frame.current = { key: frame.word.said, first: frame.word.line, last: line, said: null };
+        frame.members.push(frame.current);
+        frame.word = null;
+        frame.awaited = true;
+      }
+    } else if (!token.startsWith('//')) {
+      const said = decoded(token);
+      if (frame.current) {
+        frame.current.last = line;
+        if (frame.awaited) {
+          frame.current.said = said;
+          frame.awaited = false;
+        }
+      }
+      frame.word = { said, line };
+    }
+  }
+  // Still open where the text ends: what was read of it counts
+  while (stack.length) {
+    if (frame.current) frame.current.last = line;
+    judge(frame);
+    frame = stack.pop() as Frame;
+  }
+  // Records inside records say the same lines many times over: each is added once
+  const hidden = new Set<number>();
+  let done = 0;
+  for (const [first, last] of spans.sort((a, b) => a[0] - b[0])) {
+    for (let at = Math.max(first, done); at <= last; at++) hidden.add(at);
+    done = Math.max(done, last + 1);
+  }
+  return hidden;
+}
 const contentOf = (line: string): number => line.length - line.replace(/^[ \t-]+/, '').length;
 
 // The kinds of name written at a record's own level. One inside what is the value of a field, as "meta": {"name": "x"}, is not the next record's
@@ -641,7 +758,8 @@ export function redactFileText(text: string): string {
   let held: Held | null = null;
   const readable = text.replace(PRIVATE_KEY_BLOCK, HIDDEN_LINE);
   const markup = markupLines(readable);
-  for (const number of pairLines(readable.split('\n'))) markup.add(number);
+  for (const number of pairLines(spelled(readable).split('\n'))) markup.add(number);
+  if (JSON_LIKE.test(readable)) for (const number of recordLines(readable)) markup.add(number);
   // The line after an "auth": that holds its login
   let authOpen = 0;
   let listed = false;
@@ -650,7 +768,8 @@ export function redactFileText(text: string): string {
     .map((line, number) => {
       // A line may end the Windows way: it is judged without that
       const ending = line.endsWith('\r') ? '\r' : '';
-      const bare = line.slice(0, line.length - ending.length);
+      const written = line.slice(0, line.length - ending.length);
+      const bare = spelled(written);
       let carried = false;
       if (authOpen && bare.trim()) {
         carried = basicCredential(`auth: ${bare.replace(AUTH_LEAD, '')}`);
@@ -671,7 +790,8 @@ export function redactFileText(text: string): string {
       }
       // A name joined on in camel case, as secretKey, is read as its words as well
       const words = bare.replace(CAMEL, '-');
-      const shaped = SECRET_SHAPES.slice(1).some((shape) => shape.test(bare)) || [bare, words].some((one) => NAMED_SECRET.test(one) || OTHER_SHAPES.some((shape) => shape.test(one))) || MORE_KEYS.test(bare) || basicCredential(bare);
+      const shaped = SECRET_SHAPES.slice(1).some((shape) => shape.test(bare)) || [bare, words].some((one) => NAMED_SECRET.test(one) || OTHER_SHAPES.some((shape) => shape.test(one))) || MORE_KEYS.test(bare) || basicCredential(bare)
+        || (written !== bare && (SECRET_SHAPES.slice(1).some((shape) => shape.test(written)) || MORE_KEYS.test(written)));
       const hide = listed || markup.has(number) || carried || shaped;
       if (number === 0 && /[,;\t]/.test(bare) && PASSWORD_LIST.test(bare)) listed = true;
       return hide ? HIDDEN_LINE + ending : line;

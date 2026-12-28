@@ -286,6 +286,103 @@ def secret_pair(raw):
     low = raw.casefold()
     return ('name' in low or 'key' in low or 'label' in low) and any(secret_named(found.group(2)) for found in PAIR_NAME.finditer(raw))
 
+# A character written by its number, as \u0061 in JSON or \x61, says the letter it stands for: every rule reads the text that way too. A quote, a backslash or an unprintable one
+# stays as written, so strings and lines end where they did
+ESCAPED = re.compile(r'(?<!\\)\\+(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2}))')
+
+def spelled(text):
+    if '\\' not in text:
+        return text
+    def letter(one):
+        point = int(one.group(1) or one.group(2) or one.group(3) or one.group(4), 16)
+        mark = chr(point) if point < 0x110000 else ''
+        return mark if mark and mark.isprintable() and mark not in '"\'\\\x60' else one.group(0)
+    return ESCAPED.sub(letter, text)
+
+# JSON, and what is written like it, is also read as what it is: brackets and strings say where a record begins and ends, never the indent, and a string is the text it decodes to
+JSON_LIKE = re.compile(r'\ufeff?(?:\s|//[^\n]*\n|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)*[\[{]')
+JSON_TOKEN = re.compile(r'"(?:[^"\\\n]|\\.)*\\?"?|\'(?:[^\'\\\n]|\\.)*\\?\'?|//[^\n]*|/\*|[{}\[\]:,\n]|[^\s{}\[\]:,"\'/]+|\S')
+NAME_KEY = re.compile(r'(?i)[\w-]{0,40}?(?:name|key|label)')
+VALUE_KEY = re.compile(r'(?i)[\w-]{0,40}?value')
+
+def decoded(token):
+    if token[0] not in '"\'':
+        return token
+    if len(token) > 1 and token[-1] == token[0] and '\\' not in token:
+        return token[1:-1]
+    try:
+        return json.loads(token) if token[0] == '"' else spelled(token[1:-1])
+    except ValueError:
+        return spelled(token.strip('"'))
+
+def record_lines(text):
+    # The lines of each value that is a secret by its own name, or by the name written beside it in the same record
+    spans = []
+
+    def judge(members):
+        # A member is [its name, first line, last line, the word it says]
+        named = any(said is not None and NAME_KEY.fullmatch(key) and secret_named(said) for key, _, _, said in members)
+        for key, first, last, _ in members:
+            if (holds_any(key, PAIR_HINTS) and secret_named(key)) or (named and VALUE_KEY.fullmatch(key)):
+                spans.append((first, last))
+
+    # A frame is [members, the member being read, the word that may be the next name and its line, whether a value is awaited]
+    stack, frame, line, comments = [], [[], None, None, False], 0, True
+    at = 0
+    while True:
+        found = JSON_TOKEN.search(text, at)
+        if not found:
+            break
+        token, at = found.group(0), found.end()
+        if token == '\n':
+            line += 1
+            continue
+        if token.startswith('//'):
+            continue
+        if token == '/*':
+            end = text.find('*/', at) if comments else -1
+            comments = end >= 0
+            if comments:
+                line += text.count('\n', at, end)
+                at = end + 2
+            continue
+        if token in ('{', '['):
+            frame[3] = False
+            stack.append(frame)
+            frame = [[], None, None, False]
+        elif token in ('}', ']'):
+            judge(frame[0])
+            frame = stack.pop() if stack else [[], None, None, False]
+            frame[2] = None
+            if frame[1]:
+                frame[1][2] = line
+        elif token == ',':
+            frame[1:] = [None, None, False]
+        elif token == ':':
+            if frame[2]:
+                frame[1] = [frame[2][0], frame[2][1], line, None]
+                frame[0].append(frame[1])
+                frame[2], frame[3] = None, True
+        else:
+            said = decoded(token)
+            if frame[1]:
+                frame[1][2] = line
+                if frame[3]:
+                    frame[1][3], frame[3] = said, False
+            frame[2] = (said, line)
+    # Still open where the text ends: what was read of it counts
+    while stack:
+        if frame[1]:
+            frame[1][2] = line
+        judge(frame[0])
+        frame = stack.pop()
+    # Records inside records say the same lines many times over: each is added once
+    hidden, done = set(), 0
+    for first, last in sorted(spans):
+        hidden.update(range(max(first, done), last + 1))
+        done = max(done, last + 1)
+    return hidden
+
 def top_names(line):
     # The kinds of name written at a record's own level. One inside what is the value of a field, as "meta": {"name": "x"}, is not the next record's
     kinds, stack, fields, last, at = set(), [], 0, ' ', 0
@@ -613,11 +710,18 @@ def markup_lines(data):
         first, last = bisect.bisect_left(ends, start), bisect.bisect_left(ends, max(start, end - 1))
         lines.update(range(max(first, done), last + 1))
         done = max(done, last + 1)
-    if holds_any(text, PAIR_HINTS):
-        paired, lost = pair_lines(text.split('\n'))
+    plain = spelled(text)
+    if holds_any(plain, PAIR_HINTS):
+        paired, lost = pair_lines(plain.split('\n'))
         lines |= paired
+    recorded = set()
+    if JSON_LIKE.match(text):
+        if holds_any(plain, PAIR_HINTS):
+            recorded = record_lines(text)
+        # One too large to read whole has records nothing here follows: past that part, a value written beside a name is not shown
+        lost = lost or cut
     crossing = {(bisect.bisect_left(ends, start), name) for start, name in unclosed or ()}
-    return lines, max(0, len(ends) - 200) if cut else None, crossing, lost and cut
+    return lines, max(0, len(ends) - 200) if cut else None, crossing, lost and cut, recorded
 
 CROSS_TAG = re.compile(r'<(/?)([^\W\d][\w.:-]*)(?![\w.:-])([^<>]{0,2000})')
 
@@ -734,7 +838,7 @@ def judged(handle, name):
     held = None
     withheld = False
     handle.seek(0)
-    markup, alone, crossing, lost = markup_lines(handle.read(MARKUP_BYTES + 1))
+    markup, alone, crossing, lost, recorded = markup_lines(handle.read(MARKUP_BYTES + 1))
     stretches = crossing_lines(handle, crossing) if crossing else []
     next_stretch, hidden_to, auth_open = 0, -1, 0
     notes, secrets_file = of_notes(name), bool(speaks(name))
@@ -762,13 +866,13 @@ def judged(handle, name):
             if not long:
                 long = True
                 tail = piece[-300:]
-                named = bool(named_ends(CAMEL.sub('-', piece)))
+                named = bool(named_ends(CAMEL.sub('-', spelled(piece))))
                 for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
                     in_key = found.re is KEY_BEGIN
             data = more
             piece = tail + more.decode('utf-8', 'replace')
             tail = piece[-300:]
-            named = named or bool(named_ends(CAMEL.sub('-', piece)))
+            named = named or bool(named_ends(CAMEL.sub('-', spelled(piece))))
             for found in sorted([*KEY_BEGIN.finditer(piece), *KEY_END.finditer(piece)], key=lambda one: one.start()):
                 in_key = found.re is KEY_BEGIN
         number += 1
@@ -781,7 +885,8 @@ def judged(handle, name):
             continue
         line = piece
         end = '\n' if line.endswith('\n') else ''
-        raw = line[:len(line) - len(end)]
+        written = line[:len(line) - len(end)]
+        raw = spelled(written)
         # Past the part of a very large file that was read whole: a tag that names a secret ends what is shown
         worth = holds_any(raw, TRIGGERS)
         if (worth or holds_any(raw, ('cookie',))) and alone is not None and number >= alone and number not in markup:
@@ -855,16 +960,16 @@ def judged(handle, name):
             yield HIDDEN + end, ''
         elif carried or crossed or number in markup:
             yield HIDDEN + end, ''
-        elif worth and (basic_credential(raw) or secret_shape(raw) or (words != raw and secret_shape(words))):
+        elif worth and (basic_credential(raw) or secret_shape(raw) or (words != raw and secret_shape(words)) or (written != raw and secret_shape(written))):
             yield HIDDEN + end, name_on(words)
         elif spoke:
             # Only the word itself can be searched for: nothing of what stands beside it
             first = KEYWORD.search(raw)
             yield HIDDEN + end, first.group(0) if first else ''
-        elif follows:
+        elif follows or number in recorded:
             yield HIDDEN + end, ''
         else:
-            yield raw + end, raw
+            yield written + end, written
         if number == 0 and worth and (',' in raw or ';' in raw or '\t' in raw) and PASSWORD_LIST.match(raw):
             withheld = True
 
@@ -930,7 +1035,7 @@ def mentions(handle, relative):
         return True
     # Read as text, not bytes: only then is a capital outside English the same letter as its small one
     decoder = codecs.getincrementaldecoder('utf-8')('replace')
-    piece = decoder.decode(handle.read(1048576))
+    piece = spelled(decoder.decode(handle.read(1048576)))
     begun = 0
     tried = 0
     # Stretches already judged harmless: a large file says the same things over and over
@@ -963,7 +1068,7 @@ def mentions(handle, relative):
             return False
         if time.time() > until:
             return True
-        piece = piece[-CARRIED:] + more
+        piece = spelled(piece[-CARRIED:] + more)
         begun = 200
 
 def snapshot(handle):

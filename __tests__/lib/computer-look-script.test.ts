@@ -827,6 +827,73 @@ describe('secrets written on one line, in records with asides, and in page words
   }, 60_000);
 });
 
+describe('JSON is read by its structure, and a name written with escapes is the name it spells', () => {
+  const said = (answer: Answer) => JSON.stringify(answer);
+  const write = (name: string, text: string) => writeFileSync(join(home, 'Outputs', name), text);
+  const shownAfterYes = (content: string, name = 'Outputs/records.json') => {
+    write(name.slice('Outputs/'.length), content);
+    try {
+      return [run({ verb: 'read', path: name }).text, redactFileText(content)];
+    } finally {
+      rmSync(join(home, name), { force: true });
+    }
+  };
+
+  it.each([
+    ['a bracket inside a quoted description', '{ "name": "DB_PASSWORD", "meta": {"description": "}", "name": "display"}, "value": "hunter22" }\n'],
+    ['the same over several lines', '{\n  "name": "DB_PASSWORD",\n  "meta": {\n    "description": "}",\n    "name": "display"\n  },\n  "value": "hunter22"\n}\n'],
+    ['a bracket quoted on the line between the name and the value', '{\n  "name": "DB_PASSWORD",\n  "meta": {"description": "}", "name": "display"},\n  "value": "hunter22"\n}\n'],
+    ['an escaped field name below the secret one', '{\n  "name": "DB_PASSWORD",\n  "v\\u0061lue": "hunter22"\n}\n'],
+    ['a value indented less than its name', '{\n      "name": "DB_PASSWORD",\n  "value": "hunter22"\n}\n'],
+    ['the value first, indented less', '{\n  "value": "hunter22",\n      "name": "DB_PASSWORD"\n}\n'],
+    ['an escaped field name', '{ "name": "DB_PASSWORD", "v\\u0061lue": "hunter22" }\n'],
+    ['an escaped field name on its own line', '{\n  "name": "DB_PASSWORD",\n      "v\\u0061lue":\n  "hunter22"\n}\n'],
+    ['an escaped letter in the secret name', '{"name": "DB_P\\u0041SSWORD", "value": "hunter22"}\n'],
+    ['an escaped letter in a key', '{"p\\u0061ssword": "hunter22"}\n'],
+    ['an escaped key with its value below', '{\n  "p\\u0061ssword":\n\n "hunter22"\n}\n'],
+    ['escaped twice over, in a string of JSON', '{"body": "{\\\\u0022p\\\\u0061ssword\\\\u0022: \\\\u0022hunter22\\\\u0022}", "p\\\\u0061ssword": "hunter22"}\n'],
+    ['a list of records, with comments', '// settings\n[\n  /* one { */\n  { "key": "API_TOKEN", // }\n "value": [\n "hunter22"\n ] }\n]\n'],
+  ])('hides the value: %s', (_, content) => {
+    for (const shown of shownAfterYes(content)) expect(shown).not.toContain('hunter22');
+  });
+
+  it('asks before a file whose only mention is written with escapes', () => {
+    for (const content of ['{"name": "DB_P\\u0041SSWORD", "value": "hunter22"}\n', '{"p\\u0061ssword": "hunter22"}\n', '"p\\x61ssword": hunter22\n']) {
+      write('escaped.json', content);
+      expect(look({ verb: 'read', path: 'Outputs/escaped.json' })).toMatchObject({ needsYes: true });
+      expect(said(look({ verb: 'search', query: 'hunter22' }))).not.toContain('"text"');
+    }
+    rmSync(join(home, 'Outputs/escaped.json'), { force: true });
+  });
+
+  it('hides an escaped name in a file that is not JSON too', () => {
+    for (const shown of shownAfterYes('- name: "DB_P\\u0041SSWORD"\n  "v\\u0061lue": hunter22\n', 'Outputs/env.yaml')) expect(shown).not.toContain('hunter22');
+  });
+
+  it('leaves what is beside them readable, as written', () => {
+    const content = '{\n  "title": "Caf\\u00e9 {",\n  "database": { "name": "DB_PASSWORD", "value": "hunter22" },\n  "tempo": "92",\n  "port": 5432\n}\n';
+    for (const shown of shownAfterYes(content)) {
+      expect(shown).not.toContain('hunter22');
+      expect(shown).toContain('"title": "Caf\\u00e9 {"');
+      expect(shown).toContain('"tempo": "92",');
+      expect(shown).toContain('"port": 5432');
+    }
+  });
+
+  it('shows no value written beside a name past the part of a very large JSON file that is read whole', () => {
+    const rows = `  "${'x'.repeat(100)}",\n`.repeat(40000);
+    write('large.json', `[\n${rows}  {\n  "value": "hunter22",\n      "name": "DB_PASSWORD"\n }\n]\n`);
+    let text = '';
+    for (let offset: number | null = 4_000_000; offset !== null; ) {
+      const page = run({ verb: 'read', path: 'Outputs/large.json', offset }) as unknown as { text: string; next: number | null };
+      text += page.text;
+      offset = page.next;
+    }
+    expect(text).not.toContain('hunter22');
+    rmSync(join(home, 'Outputs/large.json'), { force: true });
+  });
+});
+
 describe('a password written in plain words, in notes, is hidden after the yes', () => {
   const open = (name: string, text: string) => {
     mkdirSync(dirname(join(home, 'Plain', name)), { recursive: true });
