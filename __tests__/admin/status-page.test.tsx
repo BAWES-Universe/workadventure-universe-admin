@@ -2,7 +2,7 @@
  * @jest-environment jsdom
  */
 import '@testing-library/jest-dom';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import StatusPage, { statusTitle } from '@/app/admin/status/page';
 
 const fetchMock = jest.fn();
@@ -24,9 +24,8 @@ const stop = {
   link: { label: 'Open the service’s account page', href: 'https://dashboard.composio.dev' },
   action: 'try-again',
 };
-const working = [{ key: 'computers', name: 'Brick computers', detail: '3 are on', proven: true }, { key: 'instant', name: 'Instant Apps', detail: 'No runs today', proven: false }];
-const full = { checked: ['Brick computers', 'Instant Apps'], missing: [], lastFullAt: null };
-const answer = (body: object, status = 200) => ({ ok: status < 400, status, json: async () => ({ ...full, ...body }) });
+const working = [{ key: 'computers', name: 'Brick computers', detail: '3 are on' }];
+const answer = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body });
 
 beforeEach(() => {
   fetchMock.mockReset();
@@ -35,24 +34,19 @@ beforeEach(() => {
 });
 
 it('counts the things that stopped in its title', () => {
-  expect(statusTitle(0)).toBe('No problems found');
-  expect(statusTitle(1)).toBe('One problem found');
-  expect(statusTitle(2)).toBe('Two problems found');
-  expect(statusTitle(0, true)).toBe('Status incomplete');
+  expect(statusTitle(0)).toBe('Everything works');
+  expect(statusTitle(1)).toBe('Everything works, except one thing');
+  expect(statusTitle(2)).toBe('Everything works, except two things');
 });
 
 it('says what broke, who notices, the fix and what happens next, with one link to the fix and the rest as working', async () => {
   fetchMock.mockResolvedValue(answer({ checkedAt: new Date().toISOString(), stops: [stop], working }));
   render(<StatusPage />);
-  expect(await screen.findByText('One problem found')).toBeInTheDocument();
-  expect(screen.getByText('Checked just now · Brick computers and Instant Apps')).toBeInTheDocument();
+  expect(await screen.findByText('Everything works, except one thing')).toBeInTheDocument();
   expect(screen.getByText('4 people. Their Bricks can’t use it for now.')).toBeInTheDocument();
   expect(screen.getByText('Add credit at that service.')).toBeInTheDocument();
   expect(screen.getByRole('link', { name: /Open the service’s account page/ })).toHaveAttribute('href', 'https://dashboard.composio.dev');
   expect(screen.getByTestId('working-computers')).toHaveTextContent('Working. 3 are on');
-  // Nothing has run, so it is not called working
-  expect(screen.getByTestId('working-instant')).toHaveTextContent('No runs today');
-  expect(screen.getByTestId('working-instant')).not.toHaveTextContent('Working');
   // Nothing here can stop anything
   expect(screen.queryByRole('button', { name: /pause|stop/i })).not.toBeInTheDocument();
 });
@@ -62,34 +56,9 @@ it('Try again now asks, and shows what came of it', async () => {
   fetchMock.mockResolvedValueOnce(answer({ checkedAt: new Date().toISOString(), stops: [], working, said: 'Started. It stops again if the fault is still there.' }));
   render(<StatusPage />);
   fireEvent.click(await screen.findByRole('button', { name: 'Try again now' }));
-  expect(await screen.findByText('No problems found')).toBeInTheDocument();
+  expect(await screen.findByText('Everything works')).toBeInTheDocument();
   expect(JSON.parse(String(fetchMock.mock.calls[1][1].body))).toEqual({ key: 'instant', action: 'try-again' });
   await waitFor(() => expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ description: 'Started. It stops again if the fault is still there.' })));
-});
-
-it('says it is incomplete when a check did not answer, with when every check last did', async () => {
-  fetchMock.mockResolvedValue(answer({ checkedAt: new Date().toISOString(), stops: [], working: [], missing: ['Brick computers'], lastFullAt: new Date().toISOString() }));
-  render(<StatusPage />);
-  expect(await screen.findByText('Status incomplete')).toBeInTheDocument();
-  expect(screen.getByText(/^Last successful check .+ · Still waiting for Brick computers$/)).toBeInTheDocument();
-  expect(screen.queryByText('No problems found')).not.toBeInTheDocument();
-});
-
-it('stops saying there are no problems once it has not been answered for a while', async () => {
-  jest.useFakeTimers();
-  try {
-    fetchMock.mockResolvedValueOnce(answer({ checkedAt: new Date().toISOString(), stops: [], working }));
-    fetchMock.mockResolvedValue(answer({ error: 'down' }, 500));
-    render(<StatusPage />);
-    expect(await screen.findByText('No problems found')).toBeInTheDocument();
-    await act(() => jest.advanceTimersByTimeAsync(30_000));
-    expect(screen.getByText('No problems found')).toBeInTheDocument();
-    await act(() => jest.advanceTimersByTimeAsync(120_000));
-    expect(screen.getByText('Status incomplete')).toBeInTheDocument();
-    expect(screen.getByText(/· Still waiting for Universe$/)).toBeInTheDocument();
-  } finally {
-    jest.useRealTimers();
-  }
 });
 
 it('sends anyone who is not a super admin away', async () => {

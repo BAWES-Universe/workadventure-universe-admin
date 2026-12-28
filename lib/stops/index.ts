@@ -1,4 +1,3 @@
-import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import { getCapabilityPause } from '@/lib/capability-pause';
@@ -49,19 +48,6 @@ export interface Working {
   key: string;
   name: string;
   detail: string;
-  /** Something really worked or is really on: only then is it called working. */
-  proven: boolean;
-}
-
-export interface Overview {
-  stops: Stop[];
-  working: Working[];
-  /** What the checks on this server look at, by name. */
-  checked: string[];
-  /** What could not be read this time. */
-  missing: string[];
-  /** When every check last answered. */
-  lastFullAt: string | null;
 }
 
 /** The account page of the service Instant Apps and Apps run on, where credit is added. */
@@ -253,67 +239,12 @@ async function computersStop(): Promise<Stop | null> {
   };
 }
 
-const SOURCES: { key: StopKey; name: string; read: (now: Date) => Promise<Stop | null> }[] = [
-  { key: 'instant', name: 'Instant Apps', read: instantStop },
-  { key: 'instant-price', name: 'Instant Apps', read: heldToolStop },
-  { key: 'code-jobs', name: 'code jobs', read: codeJobStop },
-  { key: 'computer-route', name: 'Brick computers', read: () => computerRouteStop() },
-  { key: 'apps', name: 'connected Apps', read: () => appsStop() },
-  { key: 'computers', name: 'Brick computers', read: () => computersStop() },
-];
+const SOURCES: ((now: Date) => Promise<Stop | null>)[] = [instantStop, heldToolStop, codeJobStop, () => computerRouteStop(), () => appsStop(), () => computersStop()];
 
-/** What has stopped now. A source that cannot be read fails the whole read: nothing is told on a guess. */
+/** What has stopped now. A source that cannot be read fails the whole read: the page never says "working" on a guess. */
 export async function readStops(now: Date = new Date()): Promise<Stop[]> {
-  const stops = await Promise.all(SOURCES.map((source) => source.read(now)));
+  const stops = await Promise.all(SOURCES.map((source) => source(now)));
   return stops.filter((stop): stop is Stop => stop !== null);
-}
-
-const CHECKED_AT_KEY = 'status-checked-at';
-
-/**
- * What the Status page shows. A check that cannot be read is named as missing, so the page says it is incomplete instead of
- * guessing, and says when every check last answered.
- */
-export async function readOverview(now: Date = new Date(), today: Date | null = null): Promise<Overview> {
-  const results = await Promise.allSettled(SOURCES.map((source) => source.read(now)));
-  const stops: Stop[] = [];
-  const missing = new Set<string>();
-  const failed = (name: string, error: unknown) => {
-    missing.add(name);
-    Sentry.captureException(error, { tags: { area: 'stops' } });
-    console.error(`[Stops] Could not check ${name}:`, error instanceof Error ? error.message : 'unknown');
-  };
-  results.forEach((result, i) => {
-    if (result.status === 'rejected') failed(SOURCES[i].name, result.reason);
-    else if (result.value) stops.push(result.value);
-  });
-
-  const set = [getComputerProvider() ? 'Brick computers' : null, getAdapter()?.instant ? 'Instant Apps' : null].filter((name): name is string => name !== null);
-  // A stop of anything else is named too, so the line under the title covers every card
-  const checked = [...new Set([...set, ...stops.map((stop) => SOURCES.find((source) => source.key === stop.key)!.name)])];
-
-  let working: Working[] = [];
-  try {
-    // Nothing that could not be checked gets a line
-    working = (await readWorking(stops, now, today)).filter((row) => !missing.has(row.name));
-  } catch (error) {
-    set.forEach((name) => failed(name, error));
-  }
-
-  let lastFullAt: string | null = null;
-  try {
-    if (missing.size === 0) {
-      lastFullAt = now.toISOString();
-      await prisma.appSetting.upsert({ where: { key: CHECKED_AT_KEY }, create: { key: CHECKED_AT_KEY, value: lastFullAt }, update: { value: lastFullAt } });
-    } else {
-      const saved = (await prisma.appSetting.findUnique({ where: { key: CHECKED_AT_KEY } }))?.value;
-      lastFullAt = typeof saved === 'string' ? saved : null;
-    }
-  } catch (error) {
-    console.error('[Stops] Could not keep when every check answered:', error instanceof Error ? error.message : 'unknown');
-  }
-
-  return { stops, working, checked, missing: [...missing], lastFullAt };
 }
 
 const count = (n: number, one: string, many = `${one}s`): string => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
@@ -331,11 +262,11 @@ export async function readWorking(stops: Stop[], now: Date = new Date(), today: 
   const rows: Working[] = [];
   if (getComputerProvider() && !stopped.has('computers') && !stopped.has('computer-route')) {
     const on = await prisma.brickComputer.count({ where: { machine: { in: ['waking', 'working', 'restoring'] } } });
-    rows.push({ key: 'computers', name: 'Brick computers', detail: on === 0 ? 'None are on' : `${on} ${on === 1 ? 'is' : 'are'} on`, proven: on > 0 });
+    rows.push({ key: 'computers', name: 'Brick computers', detail: `${on} ${on === 1 ? 'is' : 'are'} on` });
   }
   if (getAdapter()?.instant && !stopped.has('instant')) {
     const runs = await prisma.instantRun.count({ where: { state: 'succeeded', finishedAt: day } });
-    rows.push({ key: 'instant', name: 'Instant Apps', detail: runs === 0 ? `No runs ${period}` : `${count(runs, 'run')} ${period}`, proven: runs > 0 });
+    rows.push({ key: 'instant', name: 'Instant Apps', detail: `${count(runs, 'run')} ${period}` });
   }
   return rows;
 }

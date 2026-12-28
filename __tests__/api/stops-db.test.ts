@@ -27,7 +27,7 @@ import { heldInstantTools, holdInstantTool } from '@/lib/instant/held';
 import { INSTANT_PRICE_VERSION, instantCallFeeMicros, instantListedPrices } from '@/lib/instant/values';
 import { createBrick } from '@/lib/brick-create';
 import { getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
-import { readOverview, readStops, readWorking } from '@/lib/stops';
+import { readStops, readWorking } from '@/lib/stops';
 import { announceStops } from '@/lib/stops/announce';
 import { noteStopped } from '@/lib/stops/noticed';
 import { codeJobPauseNow, getCodeJobPause, pauseCodeJobs } from '@/lib/workbench/state';
@@ -54,7 +54,7 @@ let people: string[] = [];
 const envBefore = { service: process.env.BOT_SERVICE_TOKEN, admins: process.env.SUPER_ADMINS };
 
 const clean = async () => {
-  await prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state', 'code-job-state', 'stops-told', 'apps-pause', 'computer-pause', 'computer-wind-down', 'instant-held-tools', 'status-checked-at'] } } });
+  await prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state', 'code-job-state', 'stops-told', 'apps-pause', 'computer-pause', 'computer-wind-down', 'instant-held-tools'] } } });
   mockRoutes.current = null;
   await prisma.brickTelling.deleteMany({});
   await prisma.stopSeen.deleteMany({});
@@ -229,20 +229,6 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     const keys = (await readWorking(await readStops())).map((row) => row.key);
     expect(keys).not.toContain('ai');
     expect(keys).not.toContain('apps');
-  });
-
-  it('names a check that could not be read, and when every check last answered', async () => {
-    const before = later(-10);
-    expect(await readOverview(before)).toMatchObject({ missing: [], lastFullAt: before.toISOString() });
-    mockRoutes.current = null;
-    const broken = jest.spyOn(prisma.computerJob, 'count').mockRejectedValue(new Error('down'));
-    await pauseInstant('provider_empty');
-    await prisma.appSetting.upsert({ where: { key: 'computer-pause' }, create: { key: 'computer-pause', value: { paused: true, reason: 'manual', at: new Date().toISOString() } }, update: {} });
-    const overview = await readOverview();
-    broken.mockRestore();
-    expect(overview).toMatchObject({ missing: ['Brick computers'], lastFullAt: before.toISOString() });
-    // What was read is still shown
-    expect(overview.stops.map((stop) => stop.key)).toContain('instant');
   });
 
   it('two asks at once tell a stop with no time of its own once', async () => {
