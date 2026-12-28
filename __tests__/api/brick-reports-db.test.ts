@@ -43,6 +43,7 @@ import {
   takeBackReportNote,
   withdrawUndelivered,
 } from '@/lib/brick-reports';
+import { LIVE_HOLD_MS } from '@/lib/report-delivery';
 import { POST as sendNote } from '@/app/api/bricks/reports/route';
 import { POST as takeBack } from '@/app/api/me/brick-reports/take-back/route';
 import { POST as addWords } from '@/app/api/me/brick-reports/words/route';
@@ -832,6 +833,11 @@ run('Brick reports', () => {
     await prisma.brickReportNotice.update({ where: { key }, data: { lease: new Date(0) } });
     expect((await call({ ...claim })).notice).toBeNull();
     expect(await reportProblem(problem)).toMatchObject({ live: true });
+    // Old and new bot servers side by side: the older one's poll leaves it live
+    expect((await call({ ...claim, release: 'v1.44.3' })).notice).toBeNull();
+    expect(await reportProblem(problem)).toMatchObject({ live: true });
+    // No server that has it has polled for a while: the rollout was reversed
+    await prisma.brickReportProblem.update({ where: { id: problem }, data: { liveAt: new Date(Date.now() - LIVE_HOLD_MS - 1000) } });
     expect((await call({ ...claim, release: 'v1.44.3' })).notice).toBeNull();
     expect(await reportProblem(problem)).toMatchObject({ live: false });
     // Running again the release that has it: offered again, with the same key
@@ -995,6 +1001,11 @@ run('Brick reports', () => {
     // Read after the fix: the note was delivered before it, so nothing comes back
     expect((await reportNoteStatus(sent.json.id as string, sent.json.takeBackKey as string)).state).toBe('live');
     expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
+    // An older Orbit moves it back to New by hand and would mark it Fixed again: the old release is not evidence a second time
+    await prisma.brickReportProblem.update({ where: { id: problemId }, data: { state: 'new' } });
+    await expect(prisma.brickReportProblem.update({ where: { id: problemId }, data: { state: 'fixed' } })).rejects.toThrow(/only after Working on/);
+    await prisma.brickReportProblem.update({ where: { id: problemId }, data: { state: 'working' } });
+    expect(await markFixed(problemId, 'v1.44.4')).toBe(true);
     await prisma.brickReportProblem.update({ where: { id: problemId }, data: { liveAt: new Date() } });
     // An older Orbit finds a case without its code: its report never joins this one
     await expect(prisma.$executeRaw`
@@ -1023,6 +1034,28 @@ run('Brick reports', () => {
     // Taking that note back puts it back to Fixed, as for any note that reopened it
     await takeBackReportNote(late.json.id as string, late.json.takeBackKey as string);
     expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
+  });
+
+  it('keeps a case open when an older Orbit confirms a report while the one that reopened it is being taken back', async () => {
+    const [brick] = await freshPair();
+    const payload = () => note(brick, 'crossed');
+    const first = await send(payload());
+    const problemId = await problemOf(first.json.id);
+    expect(await setReportState(problemId, 'fixed', new Date(), undefined, true)).toBe(true);
+    const back = await send(payload());
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
+    lostReceipt = true;
+    const pending = await send(payload());
+    lostReceipt = false;
+    let taking: Promise<unknown> | undefined;
+    await prisma.$transaction(async (tx) => {
+      // The older Orbit stamps the delivery and takes no lock of its own: the database marks the note under the case's row
+      await tx.brickReportNote.update({ where: { id: pending.json.id as string }, data: { deliveredAt: new Date() } });
+      taking = takeBackReportNote(back.json.id as string, back.json.takeBackKey as string);
+      await new Promise((done) => setTimeout(done, 500));
+    });
+    await taking;
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
   });
 
   it('finds a case stored under an operation nobody listed when asked for "other", and marks a fix live however many fixes wait for releases not running yet', async () => {

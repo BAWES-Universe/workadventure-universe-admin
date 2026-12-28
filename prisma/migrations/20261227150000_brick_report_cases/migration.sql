@@ -59,15 +59,16 @@ END $$;
 CREATE TRIGGER "brick_report_notes_late_delivery" AFTER UPDATE ON "brick_report_notes"
     REFERENCING OLD TABLE AS older NEW TABLE AS newer FOR EACH STATEMENT EXECUTE FUNCTION "brick_report_late_delivery"();
 -- A case that came back keeps the issue and release of the fix that did not hold, which the check above would accept again. Working on
--- therefore starts with no release, and a case goes from New to Fixed only when no report that arrived after the fix is left (the last one
--- was taken back).
+-- therefore starts with no release. Fixed without Working on is only the case going back by itself: it is New because a report came back, and
+-- no such report is left (the last one was taken back). A person's move there, which would keep the old fix as evidence, is refused.
 CREATE FUNCTION "brick_report_case_needs_new_evidence"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW."state" = 'working' THEN
     NEW."release" := NULL;
     NEW."live_at" := NULL;
-  ELSIF OLD."state" <> 'working' AND EXISTS (SELECT 1 FROM "brick_report_notes" WHERE "problem_id" = NEW."id" AND "reopened" AND "taken_back_at" IS NULL) THEN
-    RAISE EXCEPTION 'A case that came back is Fixed only after Working on';
+  ELSIF OLD."state" <> 'working' AND (OLD."state" <> 'new' OR NOT OLD."reopened_by_note"
+        OR EXISTS (SELECT 1 FROM "brick_report_notes" WHERE "problem_id" = NEW."id" AND "reopened" AND "taken_back_at" IS NULL)) THEN
+    RAISE EXCEPTION 'A coded case is Fixed only after Working on';
   END IF;
   RETURN NEW;
 END $$;

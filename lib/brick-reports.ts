@@ -421,6 +421,9 @@ async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Prom
     });
     if (taken.count === 0) return false;
     if (!row.problemId) return true;
+    // The case's row too: an older Orbit confirms a receipt without the lock above, and the database then marks its note under this one.
+    // Taken before the case is read, so that note is counted below instead of the case going back to Fixed over it
+    await tx.$queryRaw`SELECT 1 FROM "brick_report_problems" WHERE "id" = ${row.problemId} FOR NO KEY UPDATE`;
     const live = await tx.brickReportNote.findMany({ where: { problemId: row.problemId, takenBackAt: null }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } });
     if (live.length === 0) {
       await tx.brickReportProblem.deleteMany({ where: { id: row.problemId } });

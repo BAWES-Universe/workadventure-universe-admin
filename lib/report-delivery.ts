@@ -5,6 +5,10 @@ import { reportHeadline } from './report-words';
 import { EVENT_KEY, REPORT_TOOLS, VERSION, reportTool, reasonsFor, versionAtLeast } from './report-codes';
 
 const active = { takenBackAt: null, deliveredAt: { not: null } };
+/** A fix stays live this long after the last poll from a release that has it. Each bot server polls every half minute. */
+export const LIVE_HOLD_MS = 5 * 60 * 1000;
+/** How often a poll renews that, so a live fix is not written on every one. */
+const LIVE_RENEW_MS = 60 * 1000;
 
 /** One observation per accepted reference. Receipt delivery, words and status can race without adding jobs.
  * The random event key remains stable over a lost response, independently of any receipt or grouping key. */
@@ -42,8 +46,8 @@ export async function acknowledgeDiagnostic(key: string) {
 
 /**
  * The bot service says which release it is running; the notices that go are those of fixes that release has. The claim is for THAT release
- * only: a later poll from an older release, or from one that says nothing, gets nothing, and a fix its release no longer has stops being marked
- * live (a rollout that was reversed). Nothing here issues a grant, starts a job or looks up a sender from the words of the report.
+ * only: a poll from an older release, or from one that says nothing, gets nothing. A fix no release that has it has polled for in LIVE_HOLD_MS
+ * stops being marked live (a rollout that was reversed); while old and new bot servers run side by side it stays live. Nothing here issues a grant, starts a job or looks up a sender from the words of the report.
  */
 export async function claimFixNotice(release: string | undefined, now: Date) {
   // A live release is named with its v (v1.44.5): anything else is not one, and gets no notice
@@ -52,9 +56,16 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
   // Decided once for each release a fix names, not fix by fix, so every waiting fix is covered on every poll however many there are.
   const named = await prisma.brickReportProblem.groupBy({ by: ['release'], where: { state: 'fixed', release: { not: null } } });
   const held = named.map((one) => one.release as string).filter((fix) => VERSION.test(fix) && versionAtLeast(release, fix));
-  await prisma.brickReportProblem.updateMany({ where: { state: 'fixed', release: { in: held }, liveAt: null }, data: { liveAt: now } });
-  // Marked live by a release that is not the one running now (it was rolled back): not live any more, and no notice goes for it
-  await prisma.brickReportProblem.updateMany({ where: { state: 'fixed', release: { not: null, notIn: held }, liveAt: { not: null } }, data: { liveAt: null } });
+  // `liveAt` is when a release that has the fix last said so
+  await prisma.brickReportProblem.updateMany({
+    where: { state: 'fixed', release: { in: held }, OR: [{ liveAt: null }, { liveAt: { lt: new Date(now.getTime() - LIVE_RENEW_MS) } }] },
+    data: { liveAt: now },
+  });
+  // Not said for a while, and the release asking now does not have it: it was rolled back
+  await prisma.brickReportProblem.updateMany({
+    where: { state: 'fixed', release: { not: null, notIn: held }, liveAt: { lt: new Date(now.getTime() - LIVE_HOLD_MS) } },
+    data: { liveAt: null },
+  });
   if (held.length === 0) return null;
   // Recheck withdrawal, deletion, ownership and live status as part of the claim itself, for the fixes THIS release has.
   // The owner can have several Bricks, but only one transaction per problem and release.

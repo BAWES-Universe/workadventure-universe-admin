@@ -231,6 +231,48 @@ describe('one problem', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'fixed', release: 'v1.44.4', since: '2026-11-26T09:00:00.000Z' }) })));
   });
 
+  it('a move refused because the case moved on reloads it, and the next try carries what is there now', async () => {
+    const issue = 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999';
+    let stateAt = '2026-11-26T09:00:00.000Z';
+    fetchMock.mockImplementation((_url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method !== 'PATCH') return ok(detail({ state: 'working', issue, stateAt }));
+      if (JSON.parse(init.body ?? '{}').since === stateAt) return ok({ state: 'fixed' });
+      return ok({ error: 'Evidence required' }, 409);
+    });
+    render(<BrickReportPage />);
+    await screen.findByLabelText('Fix release');
+    // Another operator moved it to New and back to Working on since
+    stateAt = '2026-11-27T09:00:00.000Z';
+    fireEvent.change(screen.getByLabelText('Fix release'), { target: { value: 'v1.44.4' } });
+    fireEvent.click(screen.getByText('Mark as fixed'));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    await waitFor(() => expect((screen.getByText('Mark as fixed') as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByText('Mark as fixed'));
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/p1', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ state: 'fixed', release: 'v1.44.4', since: stateAt }) }));
+  });
+
+  it.each([
+    [404, 'This report was taken back.'],
+    [500, 'Brick reports'],
+  ])('keeps the address of an issue it could not link on screen when the reload answers %s', async (status, words) => {
+    const issue = 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999';
+    let created = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (url.endsWith('/issue')) {
+        created = true;
+        return ok({ error: 'moved', issue }, 409);
+      }
+      return created ? ok({ error: 'gone' }, status) : ok(detail());
+    });
+    render(<BrickReportPage />);
+    fireEvent.click(await screen.findByTestId('brick-report-preview-trigger'));
+    fireEvent.click(screen.getByTestId('brick-report-create'));
+    await waitFor(() => expect(screen.queryByTestId('brick-report-page')).toBeNull());
+    expect((await screen.findByText('Open the issue')).getAttribute('href')).toBe(issue);
+    expect(screen.getAllByText(words, { exact: false }).length).toBeGreaterThan(0);
+  });
+
   it('a problem with no notes left says so', async () => {
     fetchMock.mockImplementation(() => ok({ error: 'Not found' }, 404));
     render(<BrickReportPage />);

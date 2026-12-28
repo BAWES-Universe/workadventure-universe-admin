@@ -104,7 +104,11 @@ export default function BrickReportPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ state: to, ...(problem?.code === null ? {} : to === 'working' ? { issue } : to === 'fixed' ? { release, ...(problem?.stateAt ? { since: problem.stateAt } : {}) } : {}) }),
       });
-      if (!response.ok) throw new Error('move');
+      if (!response.ok) {
+        // Refused because the case moved on (another operator, or its reports were taken back): show it as it is now, to look at again
+        if (response.status === 409 || response.status === 404) await load();
+        throw new Error('move');
+      }
       setPreview(false);
       await load();
     } catch {
@@ -115,8 +119,14 @@ export default function BrickReportPage() {
   };
 
   const title = t.brickReports;
-  if (state === 'failed') return <LoadError label={title} retry={() => void load()} />;
-  if (state === 'gone') return <EmptyCard kind="bot" title={t.reportsWithdrawn} text="" href="/admin/brick-reports" action={title} />;
+  // The issue is public whatever became of the report: its address stays on screen until the operator leaves, so it can be closed
+  const unlinked = told?.why === 'unlinked' && <p role="alert">{t.theIssueWasOpened}<a href={told.issue} target="_blank" rel="noreferrer">{t.openTheIssue}</a></p>;
+  if (state === 'failed' || state === 'gone') return (
+    <div lang={ar ? 'ar-SA' : 'en-US'} dir={ar ? 'rtl' : 'ltr'} className="grid min-w-0 gap-1">
+      {unlinked}
+      {state === 'failed' ? <LoadError label={title} retry={() => void load()} /> : <EmptyCard kind="bot" title={t.reportsWithdrawn} text="" href="/admin/brick-reports" action={title} />}
+    </div>
+  );
   if (state === 'loading' || !problem) return <LoadingRows label={title} rows={3} />;
   const draft = issuePreview(problem);
   // An earlier report (no code) moves as it always did: Working on it, Mark fixed, Back to New, with no issue or release
@@ -147,7 +157,7 @@ export default function BrickReportPage() {
         {told?.why === 'changed' && <p role="status">{t.theCountsChangedSince}</p>}
         {told?.why === 'unavailable' && <p role="alert">{t.githubDidntAnswerPress}</p>}
         {told?.why === 'busy' && <p role="status">{t.thisIssueIsAlready}</p>}
-        {told?.why === 'unlinked' && <p role="alert">{t.theIssueWasOpened}<a href={told.issue} target="_blank" rel="noreferrer">{t.openTheIssue}</a></p>}
+        {unlinked}
         {preview && problem.state === 'new' && <div className={styles.draft} data-testid="brick-report-preview">
           <span className={styles.note}>{t.thisIsExactlyWhat}</span>
           <strong dir="ltr">{draft.title}</strong>
