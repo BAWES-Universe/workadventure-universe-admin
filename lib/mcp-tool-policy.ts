@@ -1,6 +1,6 @@
 import { ensureKeyAppTools } from '@/lib/app-direct/policy';
 import { ensureAppActionTools, hasDuplicateActions, holdsAppActions, isAppActionsConnection, lockGrant } from '@/lib/app-actions/grant';
-import { changedLine, onlyReworded, openerOf, stricterOf, type Reopen, type ReopenAction } from '@/lib/tool-reopen';
+import { changedLine, onlyReworded, owedCard, owesCard, visitorsUse, type Reopen } from '@/lib/tool-reopen';
 import { appSaysOf, keepOtherRows, TAP_CONNECTION_SELECT, viewOf, type ToolView } from '@/lib/app-actions/tap-facts';
 import { paysOrDeletes, type PayDeleteSetting, type Row } from '@/lib/app-actions/tap';
 import { keepMovedTool, settleOwnAppTools, universeSortsTools } from '@/lib/app-own-tools';
@@ -111,6 +111,8 @@ export const confirmSchema = z
     policyRevision: z.number().int().min(0).optional(),
     /** A first choice on a list nobody checked: keep what it did (keptAsBefore), in the same write. */
     asBefore: z.literal(true).optional(),
+    /** The other way (closeTools): the App's actions wait again, for the people who manage the Brick only. */
+    managersOnly: z.literal(true).optional(),
   })
   .strict();
 
@@ -176,6 +178,8 @@ export interface ToolJson {
 
 export interface ServerToolsJson {
   takesDoes: true;
+  /** A card about closed actions is still owed: the bot server saves the list again so it can make it. */
+  reopenOwed?: true;
   serverId: string;
   kind: ServerKind;
   /** Not checked yet: an old server that works as it did. Not confirmed yet: tools wait. Confirmed: every tool is. */
@@ -293,6 +297,7 @@ async function describe(db: Prisma.TransactionClient, serverId: string): Promise
     serverId,
     kind: kindOf(server),
     takesDoes: true,
+    ...((await owesCard(db, serverId)) ? { reopenOwed: true as const } : {}),
     state: toolsState(server.legacyText, tools),
     policyRevision: server.policyRevision,
     settings,
@@ -308,6 +313,8 @@ const describeNow = (serverId: string): Promise<ServerToolsJson> =>
   prisma.$transaction((tx) => describe(tx, serverId), { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 
 const bump = { policyRevision: { increment: 1 } } as const;
+/** An action's own choice that a changed action does not keep: Right away, and an Ask that nobody chose. */
+const ASKS_LESS = { OR: [{ setting: 'rightAway' }, { setting: 'asksFirst', settingByPerson: false }] };
 /**
  * A write that holds a grant may wait for it behind one that is bringing the grant over (which itself may wait for the App's list
  * while a read of the provider saves it): more time than the default five seconds, the same as that write allows.
@@ -359,8 +366,6 @@ export interface CatalogResult extends ServerToolsJson {
  * list is cut; a bot server that does not say leaves it "not cut".
  */
 export async function syncCatalog(botId: string, serverId: string, body: z.infer<typeof catalogSchema>): Promise<CatalogResult> {
-  // What closes that visitors of a room used, gathered in the write and asked about after it (the person is looked up outside)
-  const closed: (ReopenAction & { confirmedById: string })[] = [];
   const saved = await prisma.$transaction(async (tx): Promise<CatalogResult> => {
     // Held first: a grant brought over to App actions at the same moment is either wholly before this list or wholly after it (Universe
     // settling a person's own App on a read, lib/app-own-tools.ts, holds the same grant)
@@ -373,11 +378,7 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
       where: { serverId },
       select: { id: true, name: true, title: true, description: true, fingerprint: true, doesFingerprint: true, inputNames: true, setting: true, confirmedAt: true, confirmedById: true, heading: true, personHeading: true, movedById: true, suggestedHeading: true, suggestionSource: true },
     });
-    // An App of a room Brick itself, open to its visitors: not one a person shared or lent to it, and not a sign-in that is one person's
-    const visited = !server.legacyText && server.bot?.roomId
-      ? await tx.botMcpServer.findUnique({ where: { id: serverId }, select: { audience: true, connection: { select: { mapBotId: true, authType: true, openToVisitors: true } } } })
-      : null;
-    const forVisitors = !!visited && !visited.audience && (!visited.connection || (visited.connection.mapBotId === botId && (visited.connection.authType !== 'oauth' || visited.connection.openToVisitors)));
+    const forVisitors = !server.legacyText && !!server.bot?.roomId && (await visitorsUse(tx, botId, serverId));
     const byName = new Map(existing.map((tool) => [tool.name, tool]));
     // On the person's own App a tool Universe confirmed (no person) keeps following the bot server's suggestion, so it is sorted again when a
     // suggestion comes later (lib/app-own-tools.ts); one a person confirmed or moved keeps what they decided
@@ -400,13 +401,15 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
         added.push(tool.name);
         continue;
       }
-      // A change that closes it, on an action visitors could use: the person who opened it is asked again
       const onlyWords = before.fingerprint !== tool.fingerprint && onlyReworded(before, tool);
+      // A change that closes it, on an action visitors could use: marked until the person who opened it has been shown the card
       const closes = before.fingerprint !== tool.fingerprint && !onlyWords && forVisitors && !universeSorts && !!before.confirmedById && !!before.heading && before.setting !== 'off' && settingsOf(server)[before.heading as Heading] !== 'off';
-      // With nothing to say what it does now, a tap could not open it: it waits on the App's page
-      if (closes && tool.suggestedHeading) {
-        closed.push({ id: before.id, fingerprint: tool.fingerprint, heading: stricterOf(before.heading as Heading, tool.suggestedHeading), title: (shown.title ?? tool.name).slice(0, 200), line: changedLine(before, tool), confirmedById: before.confirmedById! });
-      }
+      const mark = closes
+        ? { reopenHeading: before.heading, reopenNote: changedLine(before, tool), reopenById: before.confirmedById }
+        : // Still closed and changed again: still owed. Changed while open, nobody lost it
+          before.confirmedAt
+          ? { reopenHeading: null, reopenNote: null, reopenById: null }
+          : {};
       if (onlyWords) {
         // New words for the same thing: what was confirmed and chosen stays. Cards that waited still close, by the revision
         await tx.botMcpTool.update({ where: { id: before.id }, data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing } });
@@ -420,15 +423,15 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
           where: { id: before.id },
           data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing, personHeading, movedById: before.movedById ?? before.confirmedById, heading: keepMovedTool(tool.name, personHeading, suggestion.suggestedHeading as Heading | null, settingsOf(server)), confirmedById: null, confirmedAt: new Date() },
         });
-        await tx.botMcpTool.updateMany({ where: { id: before.id, setting: { not: 'off' } }, data: { setting: null, settingByPerson: false } });
+        await tx.botMcpTool.updateMany({ where: { id: before.id, ...ASKS_LESS }, data: { setting: null, settingByPerson: false } });
         reworded = true;
       } else if (before.fingerprint !== tool.fingerprint) {
         await tx.botMcpTool.update({
           where: { id: before.id },
-          data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing, heading: null, personHeading: null, movedById: null, confirmedById: null, confirmedAt: null },
+          data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing, ...mark, heading: null, personHeading: null, movedById: null, confirmedById: null, confirmedAt: null },
         });
-        // Its own choice was made for the tool as it was: only an Off stays
-        await tx.botMcpTool.updateMany({ where: { id: before.id, setting: { not: 'off' } }, data: { setting: null, settingByPerson: false } });
+        // Its own choice was made for the tool as it was: only what asks no less than its heading stays (Off, a person's own Ask)
+        await tx.botMcpTool.updateMany({ where: { id: before.id, ...ASKS_LESS }, data: { setting: null, settingByPerson: false } });
         reworded = true;
         if (before.confirmedAt || before.heading) changed.push(tool.name);
       } else {
@@ -468,11 +471,8 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
     await settleOwnAppTools(serverId, tx);
     return { ...(await describe(tx, serverId)), added, changed, removed: removed.map((tool) => tool.name) };
   }, GRANT_WRITE);
-  if (closed.length === 0) return saved;
-  const opener = await openerOf(botId, closed.map((tool) => tool.confirmedById));
-  if (!opener) return saved;
-  const named = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { name: true, connection: { select: { name: true } } } });
-  return { ...saved, reopen: { ...opener, appName: named?.connection?.name ?? named?.name ?? 'This App', actions: closed.map(({ id, fingerprint, heading, title, line }) => ({ id, fingerprint, heading, title, line })) } };
+  const reopen = await owedCard(botId, serverId);
+  return reopen ? { ...saved, reopen } : saved;
 }
 
 export const APP_ACTIONS_DONT_MOVE = 'An App’s actions stay under their heading. Give this one its own choice instead';
@@ -608,6 +608,24 @@ export async function confirmTools(
       if (settled.count === 0) throw new BotSettingsError(409, TOOL_CHANGED);
       if (checked && asBefore) await settleOwnAppTools(serverId, tx);
     }
+    return describe(tx, serverId);
+  }, GRANT_WRITE);
+}
+
+/**
+ * "People who manage {Brick}": every confirmed action of a room Brick's App waits again, so visitors no longer use it. Headings and
+ * choices stay, so opening it again brings them back.
+ */
+export async function closeTools(botId: string, serverId: string, seenRevision?: number): Promise<ServerToolsJson> {
+  return prisma.$transaction(async (tx) => {
+    await lockGrant(tx, serverId);
+    const server = await loadServer(tx, botId, serverId);
+    if (kindOf(server) === 'appActions' || !server.bot?.roomId || server.legacyText) throw new BotSettingsError(409, 'This App can’t be kept to the people who manage the Brick here');
+    if (seenRevision !== undefined && seenRevision !== server.policyRevision) throw new BotSettingsError(409, TOOL_CHANGED);
+    const closed = await tx.botMcpTool.updateMany({ where: { serverId, confirmedAt: { not: null } }, data: { confirmedAt: null, confirmedById: null } });
+    // Nobody is asked to open again what a person has just closed
+    await tx.botMcpTool.updateMany({ where: { serverId, reopenHeading: { not: null } }, data: { reopenHeading: null, reopenNote: null, reopenById: null } });
+    if (closed.count > 0) await tx.botMcpServer.update({ where: { id: serverId }, data: bump });
     return describe(tx, serverId);
   }, GRANT_WRITE);
 }

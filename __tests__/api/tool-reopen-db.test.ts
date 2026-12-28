@@ -5,8 +5,8 @@
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { claim, createRequest, decide } from '@/lib/bot-actions';
-import { confirmTools, syncCatalog } from '@/lib/mcp-tool-policy';
-import { onlyReworded, reopenTools, type ToolBefore } from '@/lib/tool-reopen';
+import { closeTools, confirmTools, readServerTools, setToolSetting, syncCatalog } from '@/lib/mcp-tool-policy';
+import { onlyReworded, reopenShown, reopenTools, type ToolBefore } from '@/lib/tool-reopen';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID();
@@ -53,7 +53,7 @@ run('an App of a room Brick that changes an action', () => {
     await prisma.$disconnect();
   });
 
-  const tool = (more: object = {}) => ({ name: 'publish_song', description: 'Publish a song.', fingerprint: 'f1', does: 'd1', inputs: [{ name: 'title', label: 'Title' }], suggestedHeading: 'changesThings' as const, suggestionSource: 'description' as const, ...more });
+  const tool = (more: object = {}) => ({ name: 'publish_song', description: 'Publish a song.', fingerprint: 'f1', does: 'k.d1', inputs: [{ name: 'title', label: 'Title' }], suggestedHeading: 'changesThings' as const, suggestionSource: 'description' as const, ...more });
 
   async function opened() {
     const botId = (await prisma.bot.create({ data: { name: 'Greeter', roomId: room, createdById: person.id, behaviorConfig: {} } })).id;
@@ -77,7 +77,7 @@ run('an App of a room Brick that changes an action', () => {
   it('closes, and asks the person who opened it, when what it does changed; their tap opens that version', async () => {
     const { botId, serverId } = await opened();
     const inputs = [{ name: 'title', label: 'Title' }, { name: 'page_url', label: 'Your page link' }];
-    const saved = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'd2', inputs })] });
+    const saved = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2', inputs })] });
     expect((await row(serverId)).confirmedAt).toBeNull();
     expect(saved.reopen).toMatchObject({ personKey: person.uuid, appName: 'Dune Music', place: 'Lobby', actions: [{ fingerprint: 'f2', heading: 'changesThings', title: 'publish_song', line: 'Now also asks for: Your page link' }] });
 
@@ -95,15 +95,96 @@ run('an App of a room Brick that changes an action', () => {
 
   it('leaves one that changed again since the card was shown', async () => {
     const { botId, serverId } = await opened();
-    const saved = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'd2' })] });
+    const saved = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2' })] });
     const { action } = await createRequest(botId, {
       proposalKey: randomUUID(), requesterKey: person.uuid, conversationKey: `reopen:${serverId}`, connectionRef: serverId, toolName: 'universe.reopen',
       heading: 'changesThings', toolFingerprint: 'reopen', policyRevision: saved.policyRevision, arguments: { actions: saved.reopen!.actions },
     });
-    await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f3', does: 'd3' })] });
+    await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f3', does: 'k.d3' })] });
     await decide(botId, action.id, { actorKey: person.uuid, revision: action.revision, decision: 'approve' });
     await claim(botId, action.id);
     expect(await reopenTools(botId, action.id)).toEqual({ opened: 0, stayed: 1 });
     expect((await row(serverId)).confirmedAt).toBeNull();
+  });
+
+  const askCard = (botId: string, serverId: string, policyRevision: number, actions: object[]) =>
+    createRequest(botId, {
+      proposalKey: randomUUID(), requesterKey: person.uuid, conversationKey: `reopen:${serverId}`, connectionRef: serverId, toolName: 'universe.reopen',
+      heading: 'changesThings', toolFingerprint: 'reopen', policyRevision, arguments: { actions },
+    });
+
+  it('owes the card until it is shown, through a read that could not make it', async () => {
+    const { botId, serverId } = await opened();
+    // The small model did not answer: nothing to say what it does now
+    const first = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2', suggestedHeading: undefined, suggestionSource: undefined })] });
+    expect(first.reopen).toBeUndefined();
+    expect(first.reopenOwed).toBeUndefined();
+    const second = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2' })] });
+    expect(second.reopen?.actions).toHaveLength(1);
+    expect((await readServerTools(botId, serverId)).reopenOwed).toBe(true);
+    // The chat did not take it: the next read makes it again
+    const third = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2' })] });
+    expect(third.reopen?.actions).toEqual(second.reopen?.actions);
+    const { action } = await askCard(botId, serverId, third.policyRevision, third.reopen!.actions);
+    expect((await askCard(botId, serverId, third.policyRevision, third.reopen!.actions)).created).toBe(false);
+    await reopenShown(botId, action.id);
+    expect((await readServerTools(botId, serverId)).reopenOwed).toBeUndefined();
+    expect((await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2' })] })).reopen).toBeUndefined();
+  });
+
+  it('says it is another key when the sign-in part alone differs', async () => {
+    const { botId, serverId } = await opened();
+    await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f1', does: 'key1.d1' })] });
+    const saved = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'key2.d1' })] });
+    expect((await row(serverId)).confirmedAt).toBeNull();
+    expect(saved.reopen?.actions[0].line).toBe('It uses another key now');
+  });
+
+  it('closes a lent App and a universe’s own App aloud too, and not one only its sharer uses', async () => {
+    const connection = async (data: object) =>
+      (await prisma.appConnection.create({ data: { name: 'Shared', serverUrl: `https://shared.example.org/${randomUUID()}`, source: 'link', ...data } })).id;
+    for (const [data, audience, asked] of [
+      [{ universeId: universe }, null, true],
+      [{ ownerId: person.id }, null, true],
+      [{ ownerId: person.id }, 'everyone', true],
+      [{ ownerId: person.id }, 'onlyMe', false],
+    ] as const) {
+      const botId = (await prisma.bot.create({ data: { name: 'Greeter', roomId: room, createdById: person.id, behaviorConfig: {} } })).id;
+      const connectionId = await connection(data);
+      // Its owner's App reaches a room Brick without a share only as a lend
+      if ('ownerId' in data && audience === null) await prisma.appLend.create({ data: { connectionId, universeId: universe, lentById: person.id } });
+      const serverId = (await prisma.botMcpServer.create({ data: { botId, name: 'Shared', serverUrl: 'https://shared.example.org/mcp', connectionId, audience } })).id;
+      await syncCatalog(botId, serverId, { tools: [tool()] });
+      await confirmTools(botId, serverId, person.id);
+      const saved = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2' })] });
+      expect(!!saved.reopen).toBe(asked);
+    }
+  });
+
+  it('keeps a person’s own Ask on an action under a row on Always', async () => {
+    const { botId, serverId } = await opened();
+    await prisma.botMcpServer.update({ where: { id: serverId }, data: { changeSetting: 'rightAway' } });
+    await setToolSetting(botId, serverId, (await row(serverId)).id, 'asksFirst');
+    const saved = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2' })] });
+    const { action } = await askCard(botId, serverId, saved.policyRevision, saved.reopen!.actions);
+    await decide(botId, action.id, { actorKey: person.uuid, revision: action.revision, decision: 'approve' });
+    await claim(botId, action.id);
+    await reopenTools(botId, action.id);
+    expect(await row(serverId)).toMatchObject({ setting: 'asksFirst', settingByPerson: true, confirmedById: person.id });
+    // An own Always is for the action as it was
+    await setToolSetting(botId, serverId, (await row(serverId)).id, 'rightAway');
+    await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f3', does: 'k.d3' })] });
+    expect((await row(serverId)).setting).toBeNull();
+  });
+
+  it('keeps an App to the people who manage the Brick again, with nothing owed', async () => {
+    const { botId, serverId } = await opened();
+    const read = await readServerTools(botId, serverId);
+    await expect(closeTools(botId, serverId, read.policyRevision - 1)).rejects.toMatchObject({ status: 409 });
+    const closed = await closeTools(botId, serverId, read.policyRevision);
+    expect(closed.tools.map((each) => each.state)).toEqual(['notConfirmedYet']);
+    expect(closed.reopenOwed).toBeUndefined();
+    expect(await row(serverId)).toMatchObject({ heading: 'changesThings', confirmedAt: null });
+    expect((await confirmTools(botId, serverId, person.id)).tools[0].state).toBe('confirmed');
   });
 });

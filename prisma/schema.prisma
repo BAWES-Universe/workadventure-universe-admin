@@ -2327,6 +2327,10 @@ model BotMcpTool {
   // What it does, without its wording (inputs, labels, address): a change of wording alone keeps what was confirmed
   doesFingerprint String?  @map("does_fingerprint") @db.VarChar(128)
   inputNames      String[] @default([]) @map("input_names")
+  // Visitors lost this action when it changed and the card about it is not shown yet (lib/tool-reopen.ts)
+  reopenHeading   String?  @map("reopen_heading") @db.VarChar(20)
+  reopenNote      String?  @map("reopen_note") @db.VarChar(300)
+  reopenById      String?  @map("reopen_by_id")
   // looksUp | makesNew | changesThings | deletesOrSends; where it came from: server | description | builtIn
   suggestedHeading String?  @map("suggested_heading") @db.VarChar(20)
   suggestionSource String?  @map("suggestion_source") @db.VarChar(20)

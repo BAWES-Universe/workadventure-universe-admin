@@ -406,7 +406,13 @@ export async function createRequest(
   if (asked) {
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
   } else if (input.conversationKey.startsWith('reopen:')) {
-    // The card asking a manager to open an App's changed actions again (lib/tool-reopen.ts): they may be away, as for a goal's card
+    // The card asking a manager to open an App's changed actions again (lib/tool-reopen.ts): they may be away, as for a goal's card.
+    // The same card asked for twice while it waits is one card
+    const waiting = await prisma.botActionRequest.findFirst({
+      where: { botId, conversationKey: input.conversationKey, requesterKey: input.requesterKey, argumentsDigest: digest, status: 'waiting', reviewExpiresAt: { gt: now } },
+      include: { attempts: true },
+    });
+    if (waiting) return { action: toView(waiting), created: false };
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
   } else if (input.conversationKey.startsWith('task:')) {
     const itemId = TASK_KEY.exec(input.conversationKey)?.[1];

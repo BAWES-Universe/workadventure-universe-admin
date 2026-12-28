@@ -23,7 +23,7 @@ describe('what pays or deletes for good', () => {
     'SEND_EMAIL', 'REPLY_TO_THREAD', 'PUBLISH_POST', 'SHARE_FILE', 'INVITE_USER', 'SEND_INVOICE',
     'GET_PAYMENT', 'LIST_DELETED_FILES', 'SEARCH_ORDERS', 'MONEYAPP_AB12_GET_CHARGE', 'LIST_PURCHASES',
     'GMAIL_MOVE_TO_TRASH', 'TRASH_MESSAGE', 'DELETE_LABEL', 'REMOVE_LABEL_FROM_THREAD', 'UPDATE_ORDER', 'CREATE_PAYMENT_LINK', 'CREATE_CHECKOUT_SESSION', 'CREATE_DOCUMENT', 'makepaymentlink',
-    'REMOVE_MEMBER', 'remove_background', 'REMOVE_TAG', 'REMOVE_REACTION', 'REMOVE_FILE_FROM_FOLDER', 'CREATE_PLAN', 'CREATE_TEST_PLAN', 'SUBSCRIBE_WEBHOOK', 'CREATE_WEBHOOK_SUBSCRIPTION', 'subscribe_to_topic', 'SUBSCRIBE_TO_THREAD', 'git_checkout_branch', 'SEND_VERIFICATION_TOKEN',
+    'REMOVE_MEMBER', 'remove_background', 'REMOVE_TAG', 'REMOVE_REACTION', 'CREATE_PLAN', 'CREATE_TEST_PLAN', 'SUBSCRIBE_WEBHOOK', 'CREATE_WEBHOOK_SUBSCRIPTION', 'subscribe_to_topic', 'SUBSCRIBE_TO_THREAD', 'git_checkout_branch', 'SEND_VERIFICATION_TOKEN',
   ])('%s is not', (name) => {
     expect(paysOrDeletes({ name })).toBe(false);
   });
@@ -103,5 +103,15 @@ describe('every choice made before, on every heading', () => {
     expect(tapSetting('off', 'asksFirst', 'rightAway')).toBe('off');
     expect(tapSetting('asksFirst', 'off', 'off')).toBe('asksFirst');
     expect(tapSetting('rightAway', null, 'rightAway')).toBe('asksFirst');
+  });
+});
+
+describe('names that say what is done before "MCP", and what "remove from" can put back', () => {
+  it.each(['delete_mcp_server', 'remove_mcp_server', 'buy_mcp_credits', 'remove_rows_from_table', 'removeObjectFromBucket', 'remove_message_from_channel', 'REMOVE_FILE_FROM_FOLDER', 'remove_documents_from_collection', 'remove_entries_from_database', 'DEEL_CREATE_ON_DEMAND_PAYROLL', 'run_payroll', 'submit_payroll'])('%s is a tap', (name) => {
+    expect(paysOrDeletes({ name })).toBe(true);
+  });
+
+  it.each(['remove_user_from_team', 'remove_task_from_list', 'remove_page_from_collection', 'REMOVE_ITEM_FROM_CART', 'remove_reaction_from_message', 'remove_tags_from_contact', 'create_mcp_server', 'list_payroll_runs', 'GET_PAYROLL', 'import_payroll', 'COINBASE_WALLET_MCP_GET_BALANCE'])('%s is not', (name) => {
+    expect(paysOrDeletes({ name })).toBe(false);
   });
 });
