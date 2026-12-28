@@ -933,7 +933,8 @@ run('out of time or over a limit pauses, per-stretch charging, carrying on by it
       const stops = stopsOf();
       try {
         const x = readerOf(sara, 'X', minutes(10));
-        await until(async () => (await machineOf(sara.brickId)).machine === 'waking');
+        // The first start is in its readiness before the second begins: on a busy runner the second could otherwise get there first
+        await until(async () => readies === 1 && (await machineOf(sara.brickId)).machine === 'waking');
         // The first wake is older than a start can take: the second start wakes the machine itself, with the next ticket, and is still waiting for its readiness
         await ageWake(sara.brickId);
         const y = readerOf(sara, 'Y', minutes(10));
