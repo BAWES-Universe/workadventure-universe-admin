@@ -337,6 +337,8 @@ run('a Brick looks at its own computer, in a real database', () => {
     const direct = process.env.DATABASE_URL!;
     const nowhere = new URL(direct);
     nowhere.port = '1';
+    // The test before this one lost its connection, and taking its marks again may still be on the way: a connection opened then, to the right address, would be used here
+    expect(await baseline()).toBe(0);
     await resetLookMarksForTests();
     process.env.DATABASE_URL = nowhere.toString();
     const marks = async () => (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n;
