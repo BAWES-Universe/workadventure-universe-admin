@@ -33,7 +33,7 @@ describe('POST /api/bots/:id/answer-length', () => {
     const response = await ask({ userId: 'sara', set: { length: 'full', topic: 'travel' } });
     const answer = await response.json();
     expect(answer).toEqual({ before: { length: 'match', topics: [] }, after: { length: 'match', topics: [travel] }, change: expect.any(String) });
-    expect(db.bot.update).toHaveBeenCalledWith({ where: { id: 'b1' }, data: { behaviorConfig: { moves: 'wander', answerLength: 'match', answerTopics: [travel], answerChanges: { travel: answer.change } }, updatedById: 'u1' } });
+    expect(db.bot.update).toHaveBeenCalledWith({ where: { id: 'b1' }, data: { behaviorConfig: { moves: 'wander', answerLength: 'match', answerTopics: [travel], answerChanges: [['travel', answer.change]] }, updatedById: 'u1' } });
   });
 
   it('tells an older card with the same words that it was changed since', async () => {
@@ -52,6 +52,18 @@ describe('POST /api/bots/:id/answer-length', () => {
     expect(config.answerLength).toBe('match');
     // A second tap on the same card
     expect(await takeBack(newer)).toEqual({ state: 'undone' });
+    db.bot.update.mockReset();
+  });
+
+  it('does not let an older card undo a wish that was asked for again', async () => {
+    let config: Record<string, unknown> = { answerLength: 'match' };
+    db.$queryRaw.mockImplementation(async () => [{ behavior_config: config }]);
+    db.bot.update.mockImplementation(async ({ data }: { data: { behaviorConfig: Record<string, unknown> } }) => { config = data.behaviorConfig; });
+    const first = await (await ask({ userId: 'sara', set: { length: 'short' } })).json();
+    const again = await (await ask({ userId: 'sara', set: { length: 'short' } })).json();
+    expect(again).toEqual({ before: { length: 'short', topics: [] }, after: { length: 'short', topics: [] } });
+    expect(await (await ask({ userId: 'sara', undo: { from: first.after, to: first.before, change: first.change } })).json()).toEqual({ state: 'changed' });
+    expect(config.answerLength).toBe('short');
     db.bot.update.mockReset();
   });
 

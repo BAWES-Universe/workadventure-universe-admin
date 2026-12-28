@@ -1,10 +1,13 @@
-import { answerSettingOf, changeAnswerSetting, startMatchingAnswers, undoAnswerSetting, withAnswerSetting } from '@/lib/bot-answer-length';
+import { answerSettingOf, answerStampsOf, changeAnswerSetting, startMatchingAnswers, undoAnswerSetting, withAnswerSetting, withAnswerStamps } from '@/lib/bot-answer-length';
 import { keepAnswerLength } from '@/lib/bot-config-helpers';
 
 describe('how much a Brick says', () => {
   it('starts with "Match me" for a new bot, and keeps what the caller says', () => {
     expect(startMatchingAnswers({ moves: 'route' })).toEqual({ moves: 'route', answerLength: 'match' });
     expect(startMatchingAnswers({ answerLength: 'full' })).toEqual({ answerLength: 'full' });
+    // What is not one of the three is not stored
+    expect(startMatchingAnswers({ answerLength: 'loud' })).toEqual({ answerLength: 'match' });
+    expect(startMatchingAnswers({ answerLength: null })).toEqual({ answerLength: 'match' });
   });
 
   it('is kept by a save that replaces the whole config without it', () => {
@@ -14,9 +17,9 @@ describe('how much a Brick says', () => {
   });
 
   it('forgets which chat change wrote a part that a save changes from somewhere else', () => {
-    const saved = { answerLength: 'short', answerChanges: { '': 'c1', travel: 'c2' } };
+    const saved = { answerLength: 'short', answerChanges: [['', 'c1'], ['travel', 'c2']] };
     expect(keepAnswerLength(saved, { moves: 'wander' })).toEqual({ moves: 'wander', ...saved });
-    expect(keepAnswerLength(saved, { answerLength: 'full' })).toEqual({ answerLength: 'full', answerChanges: { travel: 'c2' } });
+    expect(keepAnswerLength(saved, { answerLength: 'full' })).toEqual({ answerLength: 'full', answerChanges: [['travel', 'c2']] });
   });
 
   it('is not given to a bot that never had it: it answers as before', () => {
@@ -70,5 +73,27 @@ describe('Undo when the list of subjects has filled up since', () => {
 
   it('brings all ten back when nothing was saved since', () => {
     expect(undoAnswerSetting(made, made, before)).toEqual({ state: 'undone', after: before });
+  });
+});
+
+describe('which change wrote each subject', () => {
+  it('keeps any word as a subject and drops the oldest first', () => {
+    let config: Record<string, unknown> = {};
+    for (let n = 0; n < 20; n += 1) config = withAnswerStamps(config, [`subject ${n}`], `c${n}`);
+    config = withAnswerStamps(config, ['2026'], 'year');
+    config = withAnswerStamps(config, ['__proto__'], 'odd');
+    const stamps = answerStampsOf(config);
+    expect([stamps.get('2026'), stamps.get('__proto__'), stamps.get('subject 0'), stamps.get('subject 1'), stamps.get('subject 2')]).toEqual(['year', 'odd', undefined, undefined, 'c2']);
+    // And the same after it is saved and read back
+    expect(answerStampsOf(JSON.parse(JSON.stringify(config))).get('__proto__')).toBe('odd');
+  });
+
+  it('puts a subject back where it was among the others on Undo', () => {
+    const topic = (name: string, length: 'short' | 'full' = 'full') => ({ topic: name, length });
+    const before = { length: 'match' as const, topics: [topic('a'), topic('b'), topic('c')] };
+    const made = changeAnswerSetting(before, { length: 'short', topic: 'b' });
+    expect(undoAnswerSetting(made, made, before)).toEqual({ state: 'undone', after: before });
+    const later = changeAnswerSetting(made, { length: 'full', topic: 'd' });
+    expect(undoAnswerSetting(later, made, before)).toEqual({ state: 'undone', after: { length: 'match', topics: [...before.topics, topic('d')] } });
   });
 });

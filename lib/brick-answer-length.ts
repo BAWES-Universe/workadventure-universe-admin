@@ -68,19 +68,21 @@ export async function changeAnswerLengthFromChat(
     if ('undo' in input && input.undo.change) {
       // The same words may have been set again since, by another card or on the page: only the change this card is about is taken back
       const stamps = answerStampsOf(held[0].behavior_config);
-      if (parts.some((part) => stamps[part] !== input.undo.change)) return { state: 'changed' as const };
+      if (parts.some((part) => stamps.get(part) !== input.undo.change)) return { state: 'changed' as const };
     }
-    // A change from a chat is named by its card; taking one back leaves the parts nobody's, so no older card matches them
-    const stamp = 'set' in input && parts.length ? randomUUID() : undefined;
-    if (!sameAnswerSetting(before, after)) {
+    // A change from a chat is named by its card; taking one back leaves the parts nobody's, so no older card matches them.
+    // Asking again for what is already so is still the newest wish about that part, so an older card cannot take it back
+    const stamp = 'set' in input ? randomUUID() : undefined;
+    const written = 'set' in input ? [...new Set([...parts, input.set.topic?.toLowerCase() ?? ''])] : parts;
+    if ('set' in input || !sameAnswerSetting(before, after)) {
       await tx.bot.update({
         where: { id: brickId },
         data: {
-          behaviorConfig: withAnswerStamps(withAnswerSetting(held[0].behavior_config, after), parts, stamp) as Prisma.InputJsonValue,
+          behaviorConfig: withAnswerStamps(withAnswerSetting(held[0].behavior_config, after), written, stamp) as Prisma.InputJsonValue,
           updatedById: ownerId,
         },
       });
     }
-    return 'set' in input ? { before, after, ...(stamp ? { change: stamp } : {}) } : { state: 'undone' as const };
+    return 'set' in input ? { before, after, ...(parts.length ? { change: stamp } : {}) } : { state: 'undone' as const };
   });
 }

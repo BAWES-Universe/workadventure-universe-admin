@@ -33,7 +33,8 @@ export type AnswerSetting = z.infer<typeof answerSettingSchema>;
 
 /** A new bot starts with "Match me". If the caller says how much, that wins. */
 export function startMatchingAnswers<T extends Record<string, unknown>>(config: T): T & { answerLength: string } {
-  return { ...config, answerLength: 'answerLength' in config ? (config.answerLength as string) : 'match' };
+  const said = answerLengthSchema.safeParse(config.answerLength);
+  return { ...config, answerLength: said.success ? said.data : 'match' };
 }
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -95,23 +96,29 @@ export function answerPartsChanged(a: AnswerSetting, b: AnswerSetting): string[]
   return a.length === b.length ? parts : ['', ...parts];
 }
 
-/** Which change from a chat last wrote each part. Its card names that change, so an older card with the same words cannot take back a newer one. */
-export function answerStampsOf(config: unknown): Record<string, string> {
-  return Object.fromEntries(Object.entries(record(record(config).answerChanges)).filter((one): one is [string, string] => typeof one[1] === 'string'));
+/**
+ * Which change from a chat last wrote each part. Its card names that change, so an older card with the same words cannot
+ * take back a newer one. Kept as [part, change] pairs in the order written: a subject can be any word, and the oldest are
+ * the first to go.
+ */
+export function answerStampsOf(config: unknown): Map<string, string> {
+  const saved = record(config).answerChanges;
+  if (!Array.isArray(saved)) return new Map();
+  return new Map(saved.flatMap((one): [string, string][] => (Array.isArray(one) && typeof one[0] === 'string' && typeof one[1] === 'string' ? [[one[0], one[1]]] : [])));
 }
 
 /** The config with these parts written by `stamp`; with no stamp they are nobody's (saved from somewhere without a card). */
 export function withAnswerStamps(config: Record<string, unknown>, parts: string[], stamp?: string): Record<string, unknown> {
   const stamps = answerStampsOf(config);
   for (const part of parts) {
-    delete stamps[part];
-    if (stamp) stamps[part] = stamp;
+    stamps.delete(part);
+    if (stamp) stamps.set(part, stamp);
   }
   const next = { ...config };
   delete next.answerChanges;
   // Only the newest are kept: a card older than all of these is told it was changed since
-  const kept = Object.entries(stamps).slice(-(ANSWER_TOPICS_MAX * 2));
-  if (kept.length) next.answerChanges = Object.fromEntries(kept);
+  const kept = [...stamps].slice(-(ANSWER_TOPICS_MAX * 2));
+  if (kept.length) next.answerChanges = kept;
   return next;
 }
 
@@ -136,12 +143,16 @@ export function undoAnswerSetting(
   if ((!everything || current.length === to.length) && subjectsAre(to)) return { state: 'undone', after: current };
   // The choice for everything may be back already (picked on the Brick page) while a subject this change dropped is not
   if (everything ? current.length !== from.length && current.length !== to.length : !subjectsAre(from)) return { state: 'changed' };
-  let topics = current.topics;
-  for (const key of changed) {
-    if (subject(current, key)?.length !== subject(from, key)?.length) continue;
-    const before = subject(to, key);
-    topics = [...topics.filter((one) => one.topic.toLowerCase() !== key), ...(before ? [before] : [])];
-  }
+  const back = new Set(changed.filter((key) => subject(current, key)?.length === subject(from, key)?.length));
+  const topics = current.topics.filter((one) => !back.has(one.topic.toLowerCase()));
+  // Each goes back to its place among the others, so what is dropped first from a full list stays the same
+  const placeOf = (other: AnswerTopic) => topics.findIndex((one) => one.topic.toLowerCase() === other.topic.toLowerCase());
+  to.topics.forEach((one, at) => {
+    if (!back.has(one.topic.toLowerCase())) return;
+    const earlier = to.topics.slice(0, at).reverse().map(placeOf).find((place) => place >= 0);
+    const later = to.topics.slice(at + 1).map(placeOf).find((place) => place >= 0);
+    topics.splice(earlier !== undefined ? earlier + 1 : later ?? topics.length, 0, one);
+  });
   // No room to bring the old subjects back beside ones saved since: nothing is written, rather than a newer wish dropped to make room
   if (topics.length > ANSWER_TOPICS_MAX) return { state: 'changed' };
   return { state: 'undone', after: { length: everything ? to.length : current.length, topics } };
