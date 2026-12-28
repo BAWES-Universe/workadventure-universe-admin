@@ -168,7 +168,7 @@ export default function BrickReportPage() {
           <p>{t.eachReportingOwnerIs}</p>
           <form className={styles.editor} onSubmit={(e) => { e.preventDefault(); void move('fixed'); }}>
             <label htmlFor="release">{t.fixRelease}</label>
-            <input id="release" dir="ltr" required value={release} placeholder="v1.44.3" onChange={(e) => setRelease(e.target.value)} />
+            <input id="release" dir="ltr" required value={release} placeholder="v0.6.0" onChange={(e) => setRelease(e.target.value)} />
             <button className={styles.tab} disabled={moving}>{t.markFixed}</button>
           </form>
         </>}
