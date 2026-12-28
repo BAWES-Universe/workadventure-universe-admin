@@ -53,6 +53,8 @@ export default function BrickReportPage() {
   const [preview, setPreview] = useState(false);
   const [issue, setIssue] = useState('');
   const [release, setRelease] = useState('');
+  const [nowWords, setNowWords] = useState('');
+  const [tryLink, setTryLink] = useState('');
   const [copied, setCopied] = useState(false);
   // Their GitHub connection couldn't open it: offer the draft on GitHub and the link box instead
   const [byHand, setByHand] = useState(false);
@@ -102,7 +104,10 @@ export default function BrickReportPage() {
       const response = await authenticatedFetch(`/api/admin/brick-reports/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state: to, ...(problem?.code === null ? {} : to === 'working' ? { issue } : to === 'fixed' ? { release, ...(problem?.stateAt ? { since: problem.stateAt } : {}) } : {}) }),
+        body: JSON.stringify({
+          state: to,
+          ...(problem?.code === null && !problem.suggestion ? {} : to === 'working' && !problem?.suggestion ? { issue } : to === 'fixed' ? { release, ...(problem?.stateAt ? { since: problem.stateAt } : {}), ...(nowWords.trim() ? { nowWords: nowWords.trim() } : {}), ...(tryLink.trim() ? { tryLink: tryLink.trim() } : {}) } : {}),
+        }),
       });
       if (!response.ok) throw new Error('move');
       setPreview(false);
@@ -120,7 +125,8 @@ export default function BrickReportPage() {
   if (state === 'loading' || !problem) return <LoadingRows label={title} rows={3} />;
   const draft = issuePreview(problem);
   // An earlier report (no code) moves as it always did: Working on it, Mark fixed, Back to New, with no issue or release
-  const earlier = problem.code === null;
+  const earlier = problem.code === null && !problem.suggestion;
+  const suggestion = problem.suggestion;
   return (
     <div lang={ar ? 'ar-SA' : 'en-US'} dir={ar ? 'rtl' : 'ltr'} className="grid min-w-0 gap-1" data-testid="brick-report-page">
       <section className={styles.block}>
@@ -131,14 +137,24 @@ export default function BrickReportPage() {
           {problem.issue && <a href={problem.issue} target="_blank" rel="noreferrer">{t.linkedIssue}</a>}
         </div>
         <CaseSummary p={problem} ar={ar} explain />
+        {suggestion && <div data-testid="brick-suggestion-detail">
+          <strong>{t.whatWouldChange}</strong>
+          <p dir="auto">{problem.change}</p>
+          {problem.words && <>
+            <strong>{t.theirExactWords}</strong>
+            <p dir="auto">{problem.words}</p>
+          </>}
+          <p className={styles.note}>{problem.wantsToHear ? t.theSenderAskedToHear : t.theSenderDidNotAsk}</p>
+        </div>}
         {problem.state === 'fixed' && !earlier && <p><bdi>{problem.release}</bdi> · {problem.live ? t.fixLive : t.waitingForLiveVerification}</p>}
       </section>
       <section className={styles.block}>
         <div className={styles.btns}>
-          {problem.state === 'new' && !earlier && <button type="button" className={`${styles.tab} ${styles.go}`} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => togglePreview(!preview)}>{t.openAnIssue}</button>}
-          <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => { setCopied(true); setMoveFailed(false); }).catch(() => setMoveFailed(true))}>
+          {problem.state === 'new' && suggestion && <button type="button" disabled={moving} className={`${styles.tab} ${styles.go}`} data-testid="brick-suggestion-working" onClick={() => void move('working')}>{t.workingOnIt}</button>}
+          {problem.state === 'new' && !earlier && !suggestion && <button type="button" className={`${styles.tab} ${styles.go}`} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => togglePreview(!preview)}>{t.openAnIssue}</button>}
+          {!suggestion && <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => { setCopied(true); setMoveFailed(false); }).catch(() => setMoveFailed(true))}>
             {copied ? t.copied : t.copyForAnAgent}
-          </button>
+          </button>}
           {earlier && problem.state === 'new' && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-earlier-working" onClick={() => void move('working')}>{t.workingOnIt}</button>}
           {earlier && problem.state !== 'fixed' && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-earlier-fixed" onClick={() => void move('fixed')}>{t.markFixed}</button>}
           {(problem.state === 'new' || problem.state === 'working') && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-not-a-problem" onClick={() => void move('not_a_problem')}>{states(ar).not_a_problem}</button>}
@@ -165,10 +181,16 @@ export default function BrickReportPage() {
           </>}
         </div>}
         {problem.state === 'working' && !earlier && <>
-          <p>{t.eachReportingOwnerIs}</p>
+          <p>{suggestion ? t.theSenderIsSent : t.eachReportingOwnerIs}</p>
           <form className={styles.editor} onSubmit={(e) => { e.preventDefault(); void move('fixed'); }}>
             <label htmlFor="release">{t.fixRelease}</label>
             <input id="release" dir="ltr" required value={release} placeholder="v0.6.0" onChange={(e) => setRelease(e.target.value)} />
+            {suggestion && <>
+              <label htmlFor="now-words">{t.finishYouCanNow}</label>
+              <input id="now-words" dir="auto" maxLength={120} required={problem.wantsToHear} value={nowWords} placeholder={t.sortFilesByDate} onChange={(e) => setNowWords(e.target.value)} />
+              <label htmlFor="try-link">{t.tryItLink}</label>
+              <input id="try-link" type="url" pattern="https://.*" dir="ltr" maxLength={300} value={tryLink} onChange={(e) => setTryLink(e.target.value)} />
+            </>}
             <button className={styles.tab} disabled={moving}>{t.markFixed}</button>
           </form>
         </>}
