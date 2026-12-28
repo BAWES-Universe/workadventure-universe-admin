@@ -172,12 +172,18 @@ function nextInHours(cadence: Windowed, timeZone: string, after: number): number
   // Yesterday's hours may run over midnight into now
   for (let ahead = -1; ahead <= 2; ahead++) {
     const point = (minutes: number) => zonedToUtc(today.year, today.month, today.day + ahead, 0, start + minutes, timeZone);
-    // Skip straight to about where `after` falls (two hours early, so a clock change cannot make it skip one)
-    let step = Math.max(0, Math.floor((after - point(0)) / (cadence.minutes * MINUTE)) - Math.ceil(120 / cadence.minutes));
+    // Clocks that change inside these hours can bring two of the day's times closer than the step: the day is then walked from its
+    // start and the one that comes too soon is left out, so which are kept never depends on `after`
+    const changed = point(length) - point(0) !== length * MINUTE;
+    // Otherwise skip straight to about where `after` falls
+    let step = changed ? 0 : Math.max(0, Math.floor((after - point(0)) / (cadence.minutes * MINUTE)) - 1);
+    let kept = -Infinity;
     for (; step * cadence.minutes <= length; step++) {
       const at = point(step * cadence.minutes);
       // A time the clock skips is moved past the gap, which can be past the end of the hours: that one is not in them
-      if (at > after && withinHours(cadence, timeZone, new Date(at))) return at;
+      if (!withinHours(cadence, timeZone, new Date(at)) || (changed && at - kept < cadence.minutes * MINUTE)) continue;
+      if (at > after) return at;
+      kept = at;
     }
   }
   return null;
