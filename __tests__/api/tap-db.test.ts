@@ -9,9 +9,10 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => moc
 import { prisma } from '@/lib/db';
 import { checkAppUse } from '@/lib/app-connections';
 import { mayTap } from '@/lib/app-actions/may-tap';
-import { readServerTools, saveServerSettings, setToolSetting } from '@/lib/mcp-tool-policy';
+import { confirmTools, readServerTools, saveServerSettings, setToolSetting } from '@/lib/mcp-tool-policy';
 import { GET } from '@/app/api/bots/[id]/shared-apps/route';
 import { PUT } from '@/app/api/bots/[id]/shared-apps/[connectionId]/route';
+import { GET as LIST } from '@/app/api/bots/[id]/mcp-servers/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID();
@@ -143,6 +144,27 @@ run('paying and deleting for good', () => {
     expect(await listed()).toMatchObject({ deleteSend: 'rightAway', payDelete: 'asksFirst' });
   });
 
+  it('checks an older list on its first choice without giving voice anything it could not do', async () => {
+    const { botId, serverId } = await oldGrant({ changeSetting: 'asksFirst', deleteSendSetting: 'off' });
+    await prisma.botMcpServer.update({ where: { id: serverId }, data: { legacyText: true } });
+    await prisma.botMcpTool.updateMany({ where: { serverId }, data: { confirmedAt: null, suggestedHeading: 'changesThings', suggestionSource: 'description' } });
+    const shown = await readServerTools(botId, serverId);
+    const kept = await confirmTools(botId, serverId, people.owner.id, undefined, shown.policyRevision, true);
+
+    expect(kept.state).toBe('confirmed');
+    // What ran in text runs as it did, and a Never on deleting stays one
+    expect(kept.settings).toEqual({ looksUp: 'rightAway', makesNew: 'rightAway', changesThings: 'rightAway', deletesOrSends: 'rightAway' });
+    expect(kept.payDelete).toBe('off');
+    const held = () => readServerTools(botId, serverId).then((read) => read.tools.filter((tool) => tool.notByVoice).map((tool) => tool.name).sort());
+    expect(await held()).toEqual(['send_email', 'trash_message', 'update_page']);
+
+    // Choosing a row, even as it already is, is deciding about voice too; the other row stays held
+    await saveServerSettings(botId, serverId, { changesThings: 'rightAway' }, { rows: true });
+    expect(await held()).toEqual(['send_email']);
+    await saveServerSettings(botId, serverId, { deletesOrSends: 'asksFirst' }, { rows: true });
+    expect(await held()).toEqual([]);
+  });
+
   it('lets only the person who lent an App tap for it, and counts no use when only asked', async () => {
     const botId = await roomBot();
     const connectionId = await app('Lent');
@@ -158,6 +180,35 @@ run('paying and deleting for good', () => {
     expect(await use(people.visitor.uuid, 'delete_file', 'deleteSend')).toMatchObject({ allowed: false, reason: 'not_owner' });
     expect(await use(people.visitor.uuid, 'send_email', 'deleteSend')).toMatchObject({ allowed: true });
     expect(await use(people.owner.uuid, 'delete_file', 'deleteSend')).toMatchObject({ allowed: true });
+  });
+
+  it('says who the App works for and whose tap pays, where that is not whoever is reading', async () => {
+    const botId = await roomBot();
+    const lent = (await prisma.appConnection.create({ data: { ownerId: people.visitor.id, connectedById: people.visitor.id, name: 'Theirs', serverUrl: `https://sample.example.org/theirs-${randomUUID()}`, source: 'link' } })).id;
+    await prisma.appLend.create({ data: { connectionId: lent, universeId: universe, lentById: people.visitor.id } });
+    await prisma.botMcpServer.create({ data: { botId, connectionId: lent, name: 'Theirs', serverUrl: '' } });
+    const signedIn = (await prisma.appConnection.create({ data: { source: 'map', mapBotId: botId, connectedById: people.owner.id, name: 'Signed', authType: 'oauth', serverUrl: `https://sample.example.org/signed-${randomUUID()}` } })).id;
+    await prisma.botMcpServer.create({ data: { botId, connectionId: signedIn, name: 'Signed', serverUrl: '' } });
+    await prisma.botMcpServer.create({ data: { botId, name: 'Own', serverUrl: 'https://own.example.org/mcp' } });
+
+    mockUser.current = { id: people.owner.id };
+    const listed = (await (await LIST(req('GET'), { params: Promise.resolve({ id: botId }) })).json()) as { name: string }[];
+    const by = Object.fromEntries(listed.map((row) => [row.name, row]));
+    expect(by.Theirs).toMatchObject({ tapBy: 'owner', tapName: 'visitor' });
+    expect(by.Theirs).not.toHaveProperty('onlyFor');
+    expect(by.Signed).toMatchObject({ onlyFor: { you: true } });
+    expect(by.Signed).not.toHaveProperty('tapBy');
+    expect(by.Own).toMatchObject({ tapBy: 'anyone' });
+  });
+
+  it('marks a key App’s untried request on a person’s own Brick as theirs to allow', async () => {
+    const botId = (await prisma.bot.create({ data: { name: 'Mine', ownerId: people.owner.id, createdById: people.owner.id, behaviorConfig: {} } })).id;
+    const connectionId = (await prisma.appConnection.create({ data: { ownerId: people.owner.id, connectedById: people.owner.id, name: 'Keyed', kind: 'direct', keyCipher: 'x', definition: {}, definitionHash: 'h', authType: 'none', serverUrl: '', source: 'direct' } })).id;
+    const serverId = (await prisma.botMcpServer.create({ data: { botId, connectionId, name: 'Keyed', serverUrl: '' } })).id;
+    await prisma.botMcpTool.create({ data: { serverId, name: 'make_note', fingerprint: 'f', suggestedHeading: 'makesNew', suggestionSource: 'builtIn' } });
+    await prisma.botMcpTool.create({ data: { serverId, name: 'delete_note', fingerprint: 'g', suggestedHeading: 'deletesOrSends', suggestionSource: 'builtIn' } });
+    const read = await readServerTools(botId, serverId);
+    expect(read.tools.map((tool) => [tool.name, tool.ownerConfirms ?? false])).toEqual([['delete_note', false], ['make_note', true]]);
   });
 
   it('leaves a Brick’s own server as it was: no person’s account, so whoever may say OK still may', async () => {

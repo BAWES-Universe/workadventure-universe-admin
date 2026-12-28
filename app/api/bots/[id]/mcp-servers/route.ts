@@ -10,6 +10,7 @@ import { encryptApiKey, decryptApiKey } from '@/lib/encryption';
 import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
 import { createMcpServerSchema, unsendableIssueMessage } from '@/lib/mcp/server-input';
+import { tapperOf } from '@/lib/app-actions/may-tap';
 import { WITH_CONNECTION, addLinkSchema, connectedState, effectiveServer } from '@/lib/app-connections';
 import { sharedJobsOf } from '@/lib/app-share';
 import { isReadyMade, ownCopyOf, ownGrantsOf } from '@/lib/app-same';
@@ -101,13 +102,34 @@ export async function GET(
     // lender allowed), or the universe's own app. The bot server holds the limits again at every use (POST .../use).
     const universeId = bot.roomId ? await botUniverseId(botId) : null;
     const lends = universeId && servers.some((row) => row.connectionId)
-      ? await prisma.appLend.findMany({ where: { universeId, connectionId: { in: servers.map((row) => row.connectionId).filter((id): id is string => !!id) } }, select: { connectionId: true, things: true, usesPerDay: true } })
+      ? await prisma.appLend.findMany({ where: { universeId, connectionId: { in: servers.map((row) => row.connectionId).filter((id): id is string => !!id) } }, select: { connectionId: true, things: true, usesPerDay: true, lentById: true } })
       : [];
     // A grant on someone else's connection (lent to this universe, or the universe's own) shows its manager the app's name and state,
     // never its address or headers: the address can carry a key, and the lender never agreed to show it to everyone who manages bots.
     // A ready-made app's address is the provider's and is never shown to a person. Only the bot server (admin token) is handed them.
     const seesWay = (s: (typeof servers)[number]) => isAdminToken || !s.connection || s.connection.mapBotId === botId || (s.connection.ownerId === userId && s.connection.source !== 'ready_made');
     const lendOf = new Map(lends.map((lend) => [lend.connectionId, lend]));
+    // For a person opening the App's page: who it works for and whose tap pays or deletes, when that is not simply whoever is reading
+    const held = isAdminToken || !bot.roomId
+      ? []
+      : servers.map((s) => {
+          const connection = s.connection ?? null;
+          const tapper = tapperOf({ audience: s.audience, roomId: bot.roomId, connection }, lendOf.get(s.connectionId ?? '') ?? null);
+          // A sign-in on a Brick's own App is that person's alone (checkAppUse), unless it was open to every visitor before
+          const onlyId = connection?.mapBotId === botId && connection.authType === 'oauth' && !connection.openToVisitors ? connection.connectedById : null;
+          return { id: s.id, onlyId, tapId: tapper.kind === 'person' ? tapper.id : null, anyone: tapper.kind !== 'person' };
+        });
+    const others = held.flatMap((row) => [row.onlyId, row.tapId]).filter((id): id is string => !!id && id !== userId);
+    const names = new Map(others.length ? (await prisma.user.findMany({ where: { id: { in: others } }, select: { id: true, name: true } })).map((user) => [user.id, user.name]) : []);
+    const whoOf = new Map(
+      held.map((row) => [
+        row.id,
+        {
+          ...(row.onlyId ? { onlyFor: row.onlyId === userId ? { you: true } : { name: names.get(row.onlyId) ?? null } } : {}),
+          ...(row.anyone ? { tapBy: 'anyone' as const } : row.tapId !== userId ? { tapBy: 'owner' as const, tapName: names.get(row.tapId ?? '') ?? null } : {}),
+        },
+      ]),
+    );
     // A ready-made App this bot also has its own copy of (switched on) gives way to it (lib/app-same.ts): only read when there is one to ask about
     const ownGrants = servers.some((row) => isReadyMade(row.connection)) ? await ownGrantsOf(botId, (own) => connectedState(own).connected) : [];
     const transformed = await Promise.all(
@@ -169,6 +191,7 @@ export async function GET(
             botId: s.botId,
             name: s.name,
             ...(account ? { account } : {}),
+            ...whoOf.get(s.id),
             serverUrl: seesWay(s) ? s.serverUrl : '',
             authType: s.authType,
             // A person's GitHub (game #2041) is answered by Orbit itself: its token is never handed out, not even to the bot server

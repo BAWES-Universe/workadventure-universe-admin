@@ -10,6 +10,7 @@ type ServerRow = {
   makeSetting: string;
   changeSetting: string;
   deleteSendSetting: string;
+  voiceHeldRows: string[];
   policyRevision: number;
   toolsCut: boolean;
   toolsSeen: number | null;
@@ -155,6 +156,7 @@ const server = (over: Partial<ServerRow> = {}): ServerRow => ({
   makeSetting: 'rightAway',
   changeSetting: 'asksFirst',
   deleteSendSetting: 'asksFirst',
+  voiceHeldRows: [],
   policyRevision: 1,
   toolsCut: false,
   toolsSeen: null,

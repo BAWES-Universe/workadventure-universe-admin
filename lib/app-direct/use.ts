@@ -75,7 +75,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
   // confirmed yet does) never runs for anyone but the owner, whose card runs as the owner
   const toolName = toolNameOf(definition, operation.id, connection.id);
   // Paying or deleting for good runs only for the person whose key it is (lib/app-actions/may-tap.ts); a shared one is judged below
-  const tap = paysOrDeletes({ name: toolName, description: operation.label, destructive: operation.method === 'DELETE' });
+  const tap = paysOrDeletes({ name: toolName, description: operation.label, deleteRequest: operation.method === 'DELETE', readOnly: operation.method === 'GET' });
   if (tap && row.audience === null && !(await mayTap(input.botId, input.serverId, input.requesterKey))) return { status: 'refused', reason: 'not_owner' };
   const ownerRefuses = async (db: Prisma.TransactionClient, grant: typeof row): Promise<'off' | 'not_owner' | null> => {
     const tool = await db.botMcpTool.findFirst({ where: { serverId: grant.id, name: toolName }, select: { heading: true, setting: true, settingByPerson: true, confirmedAt: true } });

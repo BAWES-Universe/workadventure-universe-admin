@@ -14,7 +14,8 @@ export async function OPTIONS(request: NextRequest) {
  * POST /api/bots/:id/mcp-servers/:serverId/tools/confirm
  * Confirm the server's tools ("Confirm all tools"), or only { toolIds: [...] }. An empty body means all; a body that is not
  * valid JSON is a 400. { policyRevision } is the revision the page showed: if the tools moved since, nothing is confirmed
- * (409 "This tool changed, review it again"). Each takes the heading someone chose or,
+ * (409 "This tool changed, review it again"). { asBefore: true } on a list nobody checked also keeps what it did, in the same write (changing and
+ * sending never by voice until their row is chosen). Each takes the heading someone chose or,
  * if none, the suggested one; if a tool has neither nothing is confirmed (400, naming it). When every tool is confirmed a
  * server that was Not checked yet is checked. Response: the server's tools, as GET.
  *
@@ -40,7 +41,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
     const parsed = confirmSchema.safeParse(body);
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);
-    return json(request, await confirmTools(id, serverId, auth.person!.id, parsed.data.toolIds, parsed.data.policyRevision));
+    return json(request, await confirmTools(id, serverId, auth.person!.id, parsed.data.toolIds, parsed.data.policyRevision, ...(parsed.data.asBefore ? [true] as const : [])));
   } catch (error) {
     return toolsFailure(request, error, 'confirming the tools');
   }

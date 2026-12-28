@@ -52,7 +52,7 @@ export async function gitHubJudgeFor(botId: string, connectionId: string): Promi
       const now = action ? (startingChoice(GITHUB_ACTIONS_KEY, action.slug, settings[heading]) ?? settings[heading]) : settings[heading];
       const verdict = { slug, title: action?.title ?? slug, heading, setting: stricterSetting(now, before.get(key) ?? null)! };
       // Paying or deleting for good is a tap or never (lib/app-actions/tap.ts)
-      return paysOrDeletes({ name: slug }) ? { ...verdict, heading: 'deletesOrSends', setting: tapSetting(null, grant.payDeleteSetting, verdict.setting), tap: true } : verdict;
+      return paysOrDeletes({ name: slug, app: GITHUB_ACTIONS_KEY, readOnly: heading === 'looksUp' }) ? { ...verdict, heading: 'deletesOrSends', setting: tapSetting(null, grant.payDeleteSetting, verdict.setting), tap: true } : verdict;
     },
   };
 }

@@ -456,10 +456,13 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
     deletesOrSends: server.deleteSendSetting as Setting,
   };
   const payDelete = server.payDeleteSetting as PayDeleteSetting | null;
-  const tagged = new Set((await prisma.appAction.findMany({ where: { toolkit, source: 'tag', heading: 'deletesOrSends' }, select: { slug: true } })).map((row) => slugKey(row.slug)));
+  const tags = await prisma.appAction.findMany({ where: { toolkit, source: 'tag', heading: { in: ['deletesOrSends', 'looksUp'] } }, select: { slug: true, heading: true } });
+  const tagged = (heading: Heading) => new Set(tags.filter((row) => row.heading === heading).map((row) => slugKey(row.slug)));
+  const destructive = tagged('deletesOrSends');
+  const readOnly = tagged('looksUp');
   /** An action that pays or deletes for good: under Deletes or sends, on a tap or never, whatever it was judged so far. */
   const judged = <T extends { heading: Heading; setting: Setting }>(name: string, description: string | null, verdict: T, own: Setting | null = null): T & { tap?: true } =>
-    paysOrDeletes({ name, description: verdict.heading === 'looksUp' ? null : description, destructive: tagged.has(slugKey(name)) })
+    paysOrDeletes({ name, description: verdict.heading === 'looksUp' ? null : description, destructive: destructive.has(slugKey(name)), readOnly: readOnly.has(slugKey(name)), app: grant.connection!.providerToolkit })
       ? { ...verdict, heading: 'deletesOrSends', setting: tapSetting(own, payDelete, verdict.setting), tap: true }
       : verdict;
   // One action per name however it is spelled (case, dashes, spaces): when two rows or two entries of the list are the same action

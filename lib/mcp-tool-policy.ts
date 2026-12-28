@@ -1,6 +1,6 @@
 import { ensureKeyAppTools } from '@/lib/app-direct/policy';
 import { ensureAppActionTools, hasDuplicateActions, holdsAppActions, isAppActionsConnection, lockGrant } from '@/lib/app-actions/grant';
-import { destructiveOf, keepOtherRows, TAP_CONNECTION_SELECT, viewOf, type ToolView } from '@/lib/app-actions/tap-facts';
+import { appSaysOf, keepOtherRows, TAP_CONNECTION_SELECT, viewOf, type ToolView } from '@/lib/app-actions/tap-facts';
 import { paysOrDeletes, type PayDeleteSetting, type Row } from '@/lib/app-actions/tap';
 import { keepMovedTool, settleOwnAppTools, universeSortsTools } from '@/lib/app-own-tools';
 import { z } from 'zod';
@@ -105,6 +105,8 @@ export const confirmSchema = z
     toolIds: z.array(z.string().min(1).max(100)).min(1).max(MAX_TOOLS_PER_SERVER).optional(),
     /** The policy revision the page showed: if the tools moved since, nothing is confirmed. */
     policyRevision: z.number().int().min(0).optional(),
+    /** A first choice on a list nobody checked: keep what it did (keptAsBefore), in the same write. */
+    asBefore: z.literal(true).optional(),
   })
   .strict();
 
@@ -161,6 +163,10 @@ export interface ToolJson {
   tap?: true;
   /** Which of the App page's five rows it shows under. */
   row: Row;
+  /** Voice may not run it Right away (a first choice kept an older list's text as it was): choosing its row or itself lifts this. */
+  notByVoice?: true;
+  /** Unconfirmed, and its owner confirms it by choosing Always (an App with a key on their own Brick). */
+  ownerConfirms?: true;
 }
 
 export interface ServerToolsJson {
@@ -206,16 +212,18 @@ const SERVER_SELECT = {
   changeSetting: true,
   deleteSendSetting: true,
   payDeleteSetting: true,
+  voiceHeldRows: true,
   policyRevision: true,
   toolsCut: true,
   toolsSeen: true,
   appActionsVersion: true,
   connection: { select: TAP_CONNECTION_SELECT },
+  bot: { select: { roomId: true } },
 } as const;
 
 type ServerRow = Prisma.BotMcpServerGetPayload<{ select: typeof SERVER_SELECT }>;
 
-const toToolJson = (row: ToolRow, view: ToolView): ToolJson => ({
+const toToolJson = (row: ToolRow, view: ToolView, voiceHeld: readonly string[], ownKeyApp: boolean): ToolJson => ({
   id: row.id,
   name: row.name,
   title: row.title,
@@ -231,6 +239,10 @@ const toToolJson = (row: ToolRow, view: ToolView): ToolJson => ({
   setting: view.setting,
   ...(view.tap ? { tap: true as const } : {}),
   row: view.row,
+  // In a row held back from voice (confirmTools asBefore), and nobody chose this one by itself
+  ...(!view.tap && !row.settingByPerson && voiceHeld.includes(view.row) ? { notByVoice: true as const } : {}),
+  // A request of an App with a key that nobody here tried, on the person's own Brick: choosing Always confirms it
+  ...(ownKeyApp && !view.tap && !row.confirmedAt ? { ownerConfirms: true as const } : {}),
 });
 
 const kindOf = (server: Pick<ServerRow, 'connection' | 'appActionsVersion'>): ServerKind => (holdsAppActions(server) ? 'appActions' : 'tools');
@@ -265,8 +277,9 @@ async function describe(db: Prisma.TransactionClient, serverId: string): Promise
   const rows = await db.botMcpTool.findMany({ where: { serverId }, select: TOOL_SELECT, orderBy: [{ name: 'asc' }] });
   const settings = settingsOf(server);
   const payDelete = server.payDeleteSetting as PayDeleteSetting | null;
-  const destructive = await destructiveOf(db, server);
-  const tools = rows.map((row) => toToolJson(row, viewOf(row, settings, payDelete, destructive(row))));
+  const says = await appSaysOf(db, server);
+  const ownKeyApp = server.bot?.roomId === null && server.connection?.kind === 'direct';
+  const tools = rows.map((row) => toToolJson(row, viewOf(row, settings, payDelete, says(row)), server.voiceHeldRows, ownKeyApp));
   return {
     serverId,
     kind: kindOf(server),
@@ -442,7 +455,7 @@ export async function setToolSetting(botId: string, serverId: string, toolId: st
     if (kindOf(server) !== 'appActions' && isAppActionsConnection(server.connection)) throw new BotSettingsError(409, 'Only an App’s actions take their own choice');
     const tool = await tx.botMcpTool.findUnique({ where: { id: toolId }, select: { ...TOOL_SELECT, serverId: true } });
     if (!tool || tool.serverId !== serverId) throw new BotSettingsError(404, 'Tool not found');
-    const tap = setting === 'rightAway' && paysOrDeletes({ name: tool.name, description: tool.description, destructive: (await destructiveOf(tx, server))(tool) });
+    const tap = setting === 'rightAway' && paysOrDeletes({ name: tool.name, description: tool.description, ...(await appSaysOf(tx, server))(tool) });
     const chosen = tap ? 'asksFirst' : setting;
     // Marked as the person's, even when it is the choice Universe started the action on: from now on it is theirs and never moves
     const byPerson = chosen !== null;
@@ -488,6 +501,19 @@ export async function moveTool(botId: string, serverId: string, toolId: string, 
 }
 
 /**
+ * What a list nobody checked did, written down as it is checked: everything Right away, a Never on paying or deleting kept, and
+ * changing and sending held back from voice, which could not use the list before.
+ */
+const keptAsBefore = (server: Pick<ServerRow, 'deleteSendSetting' | 'payDeleteSetting'>) => ({
+  lookUpSetting: 'rightAway',
+  makeSetting: 'rightAway',
+  changeSetting: 'rightAway',
+  deleteSendSetting: 'rightAway',
+  ...(server.deleteSendSetting === 'off' && server.payDeleteSetting === null ? { payDeleteSetting: 'off' } : {}),
+  voiceHeldRows: ['changesThings', 'sendOrPost'],
+});
+
+/**
  * Confirm tools: all of the server's, or the ones listed. Each takes the heading someone chose, or else the one that
  * was suggested. A tool with neither can't be confirmed, and then nothing is. When every tool is confirmed, a server
  * that was Not checked yet is checked. When the caller names the policy revision its page showed and the server's has
@@ -499,6 +525,7 @@ export async function confirmTools(
   personId: string,
   toolIds?: string[],
   seenRevision?: number,
+  asBefore?: boolean,
 ): Promise<ServerToolsJson> {
   return prisma.$transaction(async (tx) => {
     await lockGrant(tx, serverId);
@@ -537,9 +564,10 @@ export async function confirmTools(
       // suggestion changed) has moved the revision, and then nothing is confirmed
       const settled = await tx.botMcpServer.updateMany({
         where: { id: serverId, policyRevision: server.policyRevision },
-        data: { ...bump, ...(checked ? { legacyText: false } : {}) },
+        data: { ...bump, ...(checked ? { legacyText: false } : {}), ...(checked && asBefore ? keptAsBefore(server) : {}) },
       });
       if (settled.count === 0) throw new BotSettingsError(409, TOOL_CHANGED);
+      if (checked && asBefore) await settleOwnAppTools(serverId, tx);
     }
     return describe(tx, serverId);
   }, GRANT_WRITE);
@@ -558,7 +586,10 @@ export async function saveServerSettings(botId: string, serverId: string, body: 
     const payDelete = server.payDeleteSetting as PayDeleteSetting | null;
     const rows = options.rows === true || body.payDelete !== undefined;
     const next = { ...current };
-    const data: Record<string, string> = {};
+    const data: Record<string, string | string[]> = {};
+    // Choosing a row, even the choice it already has, is the owner deciding about voice too
+    const held = server.voiceHeldRows.filter((row) => !(row === 'changesThings' && body.changesThings !== undefined) && !(row === 'sendOrPost' && body.deletesOrSends !== undefined));
+    if (held.length !== server.voiceHeldRows.length) data.voiceHeldRows = held;
     for (const heading of HEADINGS) {
       const value = body[heading];
       if (value !== undefined && value !== current[heading]) data[SETTING_COLUMN[heading]] = next[heading] = value;

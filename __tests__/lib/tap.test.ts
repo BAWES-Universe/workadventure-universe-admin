@@ -11,7 +11,9 @@ const SETTINGS: Setting[] = ['rightAway', 'asksFirst', 'off'];
 
 describe('what pays or deletes for good', () => {
   it.each([
-    'DELETE_FILE', 'GMAIL_DELETE_MESSAGE', 'deleteProject', 'purge_cache', 'wipe_device', 'DRIVE_EMPTY_TRASH', 'ERASE_DISK', 'destroyServer', 'REMOVE_MEMBER',
+    'DELETE_FILE', 'GMAIL_DELETE_MESSAGE', 'deleteProject', 'purge_cache', 'wipe_device', 'DRIVE_EMPTY_TRASH', 'ERASE_DISK', 'destroyServer', 'REMOVE_USER', 'drop_table', 'truncate_table', 'REMOVE_FILE_FROM_TRASH',
+    'send_money', 'top_up_wallet', 'topUp', 'checkOut', 'check_out', 'complete_checkout_session', 'execute_trade', 'trade', 'swap', 'add_credits', 'renew_domain',
+    'DATAGALACTICA_MCP_TOP_UP_WALLET', 'COINBASE_WALLET_MCP_SWAP', 'AGENT37_CREATE_BILLING_TOP_UP', 'BOOK_FLIGHT',
     'STRIPE_CREATE_CHARGE', 'charge_customer', 'CREATE_ORDER', 'PLACE_ORDER', 'BUY_DOMAIN', 'purchase_credits', 'SEND_PAYMENT', 'CREATE_PAYOUT', 'CREATE_REFUND', 'TRANSFER_FUNDS', 'UPGRADE_PLAN', 'CREATE_SUBSCRIPTION',
   ])('%s is a tap', (name) => {
     expect(paysOrDeletes({ name })).toBe(true);
@@ -21,6 +23,7 @@ describe('what pays or deletes for good', () => {
     'SEND_EMAIL', 'REPLY_TO_THREAD', 'PUBLISH_POST', 'SHARE_FILE', 'INVITE_USER', 'SEND_INVOICE',
     'GET_PAYMENT', 'LIST_DELETED_FILES', 'SEARCH_ORDERS', 'MONEYAPP_AB12_GET_CHARGE', 'LIST_PURCHASES',
     'GMAIL_MOVE_TO_TRASH', 'TRASH_MESSAGE', 'DELETE_LABEL', 'REMOVE_LABEL_FROM_THREAD', 'UPDATE_ORDER', 'CREATE_PAYMENT_LINK', 'CREATE_CHECKOUT_SESSION', 'CREATE_DOCUMENT', 'makepaymentlink',
+    'REMOVE_MEMBER', 'remove_background', 'REMOVE_TAG', 'REMOVE_REACTION', 'REMOVE_FILE_FROM_FOLDER', 'CREATE_PLAN', 'CREATE_TEST_PLAN', 'SUBSCRIBE_WEBHOOK', 'CREATE_WEBHOOK_SUBSCRIPTION', 'subscribe_to_topic', 'SUBSCRIBE_TO_THREAD', 'git_checkout_branch', 'SEND_VERIFICATION_TOKEN',
   ])('%s is not', (name) => {
     expect(paysOrDeletes({ name })).toBe(false);
   });
@@ -37,8 +40,28 @@ describe('what pays or deletes for good', () => {
     expect(paysOrDeletes({ name: 'tidy_up' })).toBe(false);
   });
 
+  it('leaves the App’s own name out, and takes its word that something only reads', () => {
+    expect(paysOrDeletes({ name: 'CASHFREE_PAYMENTS_MCP_GET_ORDER', app: 'cashfree_payments_mcp' })).toBe(false);
+    expect(paysOrDeletes({ name: 'CASHFREE_PAYMENTS_MCP_LIST_REFUNDS' })).toBe(false);
+    expect(paysOrDeletes({ name: 'STRIPE_PAYMENTS_BALANCE', app: 'stripe_payments' })).toBe(false);
+    expect(paysOrDeletes({ name: 'ETHEREUM_USDC_TRANSFERS_IN', readOnly: true })).toBe(false);
+    expect(paysOrDeletes({ name: 'ETHEREUM_USDC_TRANSFERS_IN' })).toBe(true);
+    // A label never turns paying or deleting into a look-up
+    expect(paysOrDeletes({ name: 'DELETE_FILE', readOnly: true })).toBe(true);
+    expect(paysOrDeletes({ name: 'PAY_INVOICE', readOnly: true })).toBe(true);
+  });
+
+  it('takes "destructive" on a plain change to mean it overwrites, unless a word says it deletes', () => {
+    for (const name of ['notion-update-page', 'UPDATE_ROW', 'ADD_COMMENT', 'SAVE_FILE', 'UPLOAD_FILE', 'RESTORE_PAGE', 'RUN_QUERY']) {
+      expect(paysOrDeletes({ name, destructive: true })).toBe(false);
+    }
+    expect(paysOrDeletes({ name: 'UPDATE_PAGE', destructive: true, description: 'Updates a page, removing blocks that are not sent.' })).toBe(true);
+    // A key App's DELETE request is deleting, whatever it is called
+    expect(paysOrDeletes({ name: 'update_record', deleteRequest: true })).toBe(true);
+  });
+
   it('shows the trash and labels under Change things', () => {
-    for (const name of ['TRASH_MESSAGE', 'DELETE_LABEL', 'REMOVE_LABEL']) expect(showsAsChange(name)).toBe(true);
+    for (const name of ['TRASH_MESSAGE', 'DELETE_LABEL', 'REMOVE_LABEL', 'REMOVE_MEMBER']) expect(showsAsChange(name)).toBe(true);
     for (const name of ['SEND_EMAIL', 'DELETE_FILE', 'EMPTY_TRASH', 'SHARE_LABEL']) expect(showsAsChange(name)).toBe(false);
   });
 });
@@ -57,7 +80,7 @@ describe('every choice made before, on every heading', () => {
         for (const own of [null, ...SETTINGS]) {
           for (const name of ['SEND_EMAIL', 'TRASH_MESSAGE', 'UPDATE_PAGE', 'DELETE_FILE', 'CREATE_CHARGE']) {
             const row = tool(name, heading, own as Setting | null);
-            const view = viewOf(row, settings, null, false);
+            const view = viewOf(row, settings, null, {});
             const was = before(row, settings);
             const now = view.setting ?? settings[view.heading!];
             const paysOrDeletesIt = name === 'DELETE_FILE' || name === 'CREATE_CHARGE';

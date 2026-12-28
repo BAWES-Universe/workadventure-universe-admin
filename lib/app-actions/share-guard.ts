@@ -26,7 +26,7 @@ export async function sharedJudgeFor(botId: string, connectionId: string): Promi
     toolkit: grant.connection?.providerToolkit ?? '',
     knows: () => false,
     // Paying or deleting for good is never Right away (lib/app-actions/tap.ts)
-    judge: (slug: string): ActionVerdict => ({ slug, title: slug, heading: 'deletesOrSends', setting: paysOrDeletes({ name: slug }) && strictest !== 'off' ? tapSetting(null, grant.payDeleteSetting, strictest) : strictest }),
+    judge: (slug: string): ActionVerdict => ({ slug, title: slug, heading: 'deletesOrSends', setting: paysOrDeletes({ name: slug, app: grant.connection?.providerToolkit }) && strictest !== 'off' ? tapSetting(null, grant.payDeleteSetting, strictest) : strictest }),
   };
 }
 
