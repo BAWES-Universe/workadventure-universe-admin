@@ -7,6 +7,12 @@ on:
   push:
     branches: [develop]
 
+# A pull request's new commit cancels its older run, so runners are not spent on commits nobody is
+# waiting for. A push to develop has a group to itself and always finishes.
+concurrency:
+  group: browser-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
