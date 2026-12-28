@@ -362,6 +362,9 @@ export default function PeoplePage() {
   const [person, setPerson] = useState<PersonDetail | null>(null);
   const [personFailed, setPersonFailed] = useState(false);
   const [giving, setGiving] = useState(false);
+  // Which "Give extra" form is on screen, counted: a gift that finishes after its form was left must not close the one opened since
+  const [form, setForm] = useState(0);
+  const formNow = useRef(0);
   // Who is open now, for an answer or a finished action that began while someone else was
   const openNow = useRef<string | null>(null);
   // Only the answer to the newest search is shown
@@ -437,10 +440,11 @@ export default function PeoplePage() {
           People
         </Button>
         <GiveExtra
+          key={form}
           person={person}
           kind={giveKindOf(person.stop?.kind ?? null)}
           onGiven={() => {
-            setGiving(false);
+            if (formNow.current === form) setGiving(false);
             changed();
           }}
         />
@@ -448,7 +452,7 @@ export default function PeoplePage() {
     );
   }
 
-  const stopped = list?.counts.stopped ?? 0;
+  const stopped = list?.counts.thisWeek ?? 0;
   return (
     <div className="grid gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -563,7 +567,11 @@ export default function PeoplePage() {
                 <Panel
                   key={person.id}
                   person={person}
-                  onGive={() => setGiving(true)}
+                  onGive={() => {
+                    formNow.current += 1;
+                    setForm(formNow.current);
+                    setGiving(true);
+                  }}
                   onChanged={changed}
                 />
               ) : personFailed ? (

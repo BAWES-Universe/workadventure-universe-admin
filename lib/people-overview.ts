@@ -34,15 +34,20 @@ const KIND_OF_PRODUCT: Record<string, StopKind> = { replies: 'replies', computer
 /** The newest stop of each person, over the last week. */
 async function recentStops(now: Date): Promise<Map<string, Stop>> {
   const since = new Date(now.getTime() - STOPPED_DAYS * DAY);
-  const [records, jobs] = await Promise.all([
+  const [records, jobs, pauses] = await Promise.all([
     prisma.$queryRaw<{ person_id: string; product: string; reason: string; at: Date }[]>(Prisma.sql`
       SELECT "person_id", "product", "reason", MAX("last_at") AS at FROM "limit_stops"
       WHERE "person_id" <> '' AND "last_at" >= ${since} GROUP BY "person_id", "product", "reason"`),
     prisma.computerJob.findMany({ where: { endedBy: 'allowance', endedAt: { gte: since } }, select: { personId: true, endedAt: true } }),
+    // A running job that reaches the person's allowance is paused, not ended
+    prisma.$queryRaw<{ person_id: string; at: Date }[]>(Prisma.sql`
+      SELECT j."person_id", MAX(p."at") AS at FROM "computer_job_pauses" p JOIN "computer_jobs" j ON j."id" = p."job_id"
+      WHERE p."why" = 'allowance' AND p."at" >= ${since} GROUP BY j."person_id"`),
   ]);
   const stops: Stop[] = [
     ...records.map((row) => ({ personId: row.person_id, at: row.at, kind: row.product === 'apps' && row.reason !== 'person' ? ('apps_shared' as const) : (KIND_OF_PRODUCT[row.product] ?? 'apps') })),
     ...jobs.map((job) => ({ personId: job.personId, at: job.endedAt as Date, kind: 'computer' as const })),
+    ...pauses.map((pause) => ({ personId: pause.person_id, at: pause.at, kind: 'computer' as const })),
   ];
   const newest = new Map<string, Stop>();
   for (const stop of stops) {
@@ -95,7 +100,7 @@ export async function listPeople(tab: PeopleTab, search: string, now: Date = new
   const matches: Prisma.UserWhereInput = term ? { OR: [{ name: { contains: term, mode: 'insensitive' } }, { email: { contains: term, mode: 'insensitive' } }] } : {};
   const ids = tab === 'stopped' ? [...stopped] : tab === 'extra' ? [...extra.keys()] : null;
   const where: Prisma.UserWhereInput = { isGuest: false, ...matches, ...(ids ? { id: { in: ids } } : {}) };
-  const users = await prisma.user.findMany({ where, select: { id: true, name: true, email: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...(ids ? {} : { take: PAGE }) });
+  const users = await prisma.user.findMany({ where, select: { id: true, name: true, email: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...(ids ? {} : { take: PAGE + 1 }) });
   // Waiting people first, whoever has waited longest at the top, so more than one page of them never hides the oldest; then the newest
   // stop. The whole list is in order of name otherwise
   const rank = (id: string) => (waiting.has(id) ? 0 : 1);
@@ -116,11 +121,15 @@ export async function listPeople(tab: PeopleTab, search: string, now: Date = new
       extraUntil: extra.get(user.id)?.toISOString() ?? null,
     };
   });
-  const [stoppedCount, extraCount] = await Promise.all([
+  // The heading speaks of this week; someone who has waited longer is listed and counted on the tab, not there
+  const since = now.getTime() - STOPPED_DAYS * DAY;
+  const thisWeek = [...stopped].filter((id) => stops.has(id) || (waiting.get(id)?.at.getTime() ?? 0) >= since);
+  const [stoppedCount, extraCount, weekCount] = await Promise.all([
     prisma.user.count({ where: { isGuest: false, id: { in: [...stopped] } } }),
     prisma.user.count({ where: { isGuest: false, id: { in: [...extra.keys()] } } }),
+    prisma.user.count({ where: { isGuest: false, id: { in: thisWeek } } }),
   ]);
-  return { people, counts: { stopped: stoppedCount, extra: extraCount }, more: users.length > shown.length || (!ids && shown.length === PAGE) };
+  return { people, counts: { stopped: stoppedCount, extra: extraCount, thisWeek: weekCount }, more: users.length > shown.length };
 }
 
 /** A part of a limit used, 0 to 1; null when there is no limit to measure against. An allowance of 0 is all used: they have none. */

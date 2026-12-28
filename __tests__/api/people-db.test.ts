@@ -80,8 +80,50 @@ run('the People page', () => {
       ['Lina Test', 'computer', true],
       ['Noor Test', 'apps', false],
     ]);
-    expect(list.counts).toEqual({ stopped: 2, extra: 0 });
+    expect(list.counts).toEqual({ stopped: 2, extra: 0, thisWeek: 2 });
     expect((await listPeople('everyone', 'noor te', new Date())).people.map((person) => person.id)).toEqual([noor]);
+  });
+
+  it('keeps an ask older than a week on the list and its tab, and leaves it out of this week’s count', async () => {
+    await prisma.meterRequest.create({ data: { personId: lina, what: 'computer', createdAt: new Date(now.getTime() - 10 * 86_400_000) } });
+    const list = await listPeople('stopped', '', new Date());
+    expect(list.people.map((person) => person.id)).toEqual([lina]);
+    expect(list.counts).toEqual({ stopped: 1, extra: 0, thisWeek: 0 });
+    expect(list.more).toBe(false);
+  });
+
+  it('lists someone whose running computer job was paused at their allowance', async () => {
+    const brick = await prisma.bot.create({ data: { name: 'People pause brick', ownerId: admin.id } });
+    try {
+      const job = await prisma.computerJob.create({ data: { botId: brick.id, personId: noor, title: 'Test', writes: false, status: 'queued' } });
+      await prisma.computerJobPause.create({ data: { jobId: job.id, n: 1, why: 'allowance', at: new Date(now.getTime() - 60_000) } });
+      expect((await listPeople('stopped', '', new Date())).people.map((person) => [person.id, person.stop?.kind])).toEqual([[noor, 'computer']]);
+      expect((await personDetail(noor, admin.id, new Date()))?.stop?.kind).toBe('computer');
+    } finally {
+      await prisma.bot.delete({ where: { id: brick.id } });
+    }
+  });
+
+  it('computer time given from a person’s page answers their ask in the save that puts it in their name', async () => {
+    const person = await someone('answered-on-issue');
+    const ask = await prisma.meterRequest.create({ data: { personId: person, what: 'computer', createdAt: new Date(now.getTime() - 60_000) } });
+    const key = `${person}:${randomUUID()}`;
+    // The gift is saved and the credit issued, and nothing after that runs
+    await createGiftFor({ what: 'gift', audience: { kind: 'people', userIds: [person] }, scope: 'computers', amountMicros: 1_000_000, shared: false, endsAt: soon, settlement: 'gift', note: null, grantKey: key }, issuerFor(admin, true), new Date(), undefined, { answerLater: true });
+    await ensureIssued(person, new Date());
+    expect(await prisma.meterRequest.findUniqueOrThrow({ where: { id: ask.id } })).toMatchObject({ grantKey: key, answeredAt: expect.any(Date) });
+    // The gift runs on: ended, so the tests after this one see only their own extras
+    const [lot] = await lotsOf(person);
+    expect(await endPersonExtra(person, `lot:${lot.id}`, admin)).toBe(true);
+  });
+
+  it('an extra that can’t be read inside someone’s transaction leaves their work going', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    await prisma.$transaction(async (tx) => {
+      const broken = { limitExtra: { aggregate: () => tx.$queryRaw`SELECT 1/0` }, $executeRaw: tx.$executeRaw.bind(tx) };
+      expect(await extraFor(lina, 'apps', new Date(), broken as never)).toBe(0);
+      expect(await tx.user.count({ where: { id: lina } })).toBe(1);
+    });
   });
 
   it('"Say no" closes what was asked and gives nothing', async () => {

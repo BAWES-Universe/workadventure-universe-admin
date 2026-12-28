@@ -255,10 +255,14 @@ the statements it sends keep working against the new columns, which are all null
   such rule: while one still serves (during a rolling deploy, or after a rollback) its sweep can charge such a run, including one this version has marked old and the
   credit books have not yet confirmed. Let the rollout finish before relying on the rule. **Before rolling back**, read
   `SELECT id FROM instant_runs WHERE customer_state = 'held' AND detail->>'old' = 'true';` and, if it returns rows, call this version's `/api/instant/sweep` until it returns none.
+  A run this version closed as old without an answer from the provider (`detail->>'releasedOld'`) is looked up again only by this version: an older Orbit leaves our
+  own cost on it as the estimate (nothing the person paid changes), so that a day-old price never pauses Instant there.
 - **"Ran out last month" counts from migration 275.** The Limits page says how many people a limit turned away only for a month wholly after that migration wrote
   `limitStopsSince`, and only when it did so a day or more before the month began, so the hand-over from the old Orbit is never inside a counted month. An older
-  Orbit records no App or voice stops, and notes no change of the App amount or the replies each person gets, so after a rollback and a new upgrade, set that
-  setting to the time of the new upgrade.
+  Orbit records no App or voice stops, and notes no change of the App amount or the replies each person gets, so after a rollback and a new upgrade, once the
+  older Orbit and its requests have stopped, set `limitStopsSince` **and** `replyAmountSince` to the time of the new upgrade. The replies line counts from the
+  second one alone:
+  `INSERT INTO app_settings (key, value, updated_at) SELECT k, to_jsonb(to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), now() FROM unnest(ARRAY['limitStopsSince','replyAmountSince']) AS k ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();`
 
 ## The list
 

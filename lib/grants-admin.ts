@@ -144,13 +144,14 @@ export async function overview(
   /** Already read by a caller that must not show a recommended value for a saved one it could not read. */
   read?: { limits: ServerLimits; settings: Awaited<ReturnType<typeof getMeterSettings>> },
 ): Promise<GrantsOverview> {
-  const [programs, limits, settings, people, exposure] = await Promise.all([
+  const [programs, limits, settings, people] = await Promise.all([
     listPrograms(undefined, { includeEnded: true }),
     read?.limits ?? getServerLimits(),
     read?.settings ?? getMeterSettings(),
     prisma.user.count({ where: { isGuest: false } }),
-    exposureOf(PLATFORM_ACCOUNT_ID, now),
   ]);
+  // From the same settings the page shows: a second read of its own could fail and show a saved budget as not set
+  const exposure = await exposureOf(PLATFORM_ACCOUNT_ID, now, settings);
   const money = programs.filter((program) => asMoney(program.categoryId));
 
   const defaults = {} as Record<MoneyCategory, MoneyDefaultView>;

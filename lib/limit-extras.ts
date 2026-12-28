@@ -23,9 +23,15 @@ export async function readExtraFor(personId: string, what: ExtraKind, now: Date 
 
 /** The same for a limit's own check: a read that fails gives nothing extra, so the usual limit still holds. */
 export async function extraFor(personId: string, what: ExtraKind, now: Date = new Date(), db: Db = prisma): Promise<number> {
+  // Inside a caller's transaction a failed statement would leave it unusable: a savepoint, rolled back to, lets their work go on
+  const raw = db !== prisma ? (db as Partial<Prisma.TransactionClient>).$executeRaw?.bind(db) : undefined;
+  if (raw) await raw`SAVEPOINT limit_extra_read`;
   try {
-    return await readExtraFor(personId, what, now, db);
+    const amount = await readExtraFor(personId, what, now, db);
+    if (raw) await raw`RELEASE SAVEPOINT limit_extra_read`;
+    return amount;
   } catch (error) {
+    if (raw) await raw`ROLLBACK TO SAVEPOINT limit_extra_read`.catch(() => undefined);
     console.error('[LimitExtra] Could not read:', error instanceof Error ? error.message : 'unknown');
     return 0;
   }

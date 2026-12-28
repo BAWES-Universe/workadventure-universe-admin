@@ -181,9 +181,12 @@ export default function LimitsPage() {
   // Which editor is on screen, counted: a save that finishes after its editor was dismissed must not close the one opened since
   const [opening, setOpening] = useState(0);
   const onScreen = useRef(0);
+  // The figures an editor opened with: a read that lands while it is open must not put them back over what is being typed
+  const [openedWith, setOpenedWith] = useState<LimitsOverview | null>(null);
   const nextEditor = () => {
     onScreen.current += 1;
     setOpening(onScreen.current);
+    setOpenedWith(data);
   };
   const edit = (which: Open) => {
     nextEditor();
@@ -228,8 +231,9 @@ export default function LimitsPage() {
     }
     load();
   };
-  const typed = data && open ? typedRows(data)[open] : undefined;
-  const sharedTyped = data && sharedOpen ? typedRows(data)[sharedOpen] : undefined;
+  const edited = openedWith ?? data;
+  const typed = edited && open ? typedRows(edited)[open] : undefined;
+  const sharedTyped = edited && sharedOpen ? typedRows(edited)[sharedOpen] : undefined;
 
   return (
     <div className="grid min-w-0 gap-5" data-testid="limits-page">
@@ -266,10 +270,10 @@ export default function LimitsPage() {
             <ChevronRight className="h-5 w-5 shrink-0 rtl:rotate-180" aria-hidden />
           </Link>
 
-          <AiSheet open={open === 'aiReplies'} onClose={() => setOpen(null)} onSaved={saved} ai={data.each.aiReplies} note={<RanOutBox stat={data.stats.aiReplies} />} />
+          <AiSheet open={open === 'aiReplies'} onClose={() => setOpen(null)} onSaved={saved} ai={(edited ?? data).each.aiReplies} note={<RanOutBox stat={data.stats.aiReplies} />} />
           <DefaultSheet
             category={open === 'computers' ? 'computers' : open === 'instant' ? 'instant_apps' : null}
-            view={open === 'computers' ? data.each.computers : open === 'instant' ? data.each.instant : null}
+            view={open === 'computers' ? (edited ?? data).each.computers : open === 'instant' ? (edited ?? data).each.instant : null}
             onClose={() => setOpen(null)}
             onSaved={saved}
             note={open === 'computers' ? <RanOutBox stat={data.stats.computers} /> : undefined}

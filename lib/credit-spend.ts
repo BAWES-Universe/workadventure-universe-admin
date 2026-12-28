@@ -172,7 +172,7 @@ export async function holdCredit(input: HoldInput, now: Date = new Date()): Prom
 async function holdOnce(input: HoldInput, now: Date, clock: () => Date, settings: MeterSettings, issued: IssueResult): Promise<Held | 'again'> {
   return prisma.$transaction(async (tx): Promise<Held | 'again'> => {
     // The execution's own lock too: two asks for one execution under different keys (even for different people) meet here, not at the unique index
-    const locked = [lockOfPerson(input.personId), lockOfHoldKey(input.holdKey), ...(input.effectKey ? [lockOfEffect(input.effectKey)] : []), ...(await poolNames(tx, input.personId, input.category, now, input.onlyAccountId, input.lotFilter))];
+    const locked = [lockOfPerson(input.personId), lockOfHoldKey(input.holdKey), ...(input.effectKey ? [lockOfEffect(input.effectKey)] : []), ...(await poolNames(tx, input.personId, input.category, clock(), input.onlyAccountId, input.lotFilter))];
     await lockAll(tx, locked);
     const again = await loadHold(tx, input.holdKey);
     if (again) return alreadyHeld(again, input, now);

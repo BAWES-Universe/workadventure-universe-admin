@@ -237,21 +237,32 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
  */
 export function LimitGroup({ title, note, limits, onChange }: { title: string; note?: string; limits: Limit[]; onChange: (id: string, value: number) => Promise<boolean> }) {
   const [open, setOpen] = useState<Limit | null>(null);
+  // Which sheet is on screen, counted: a save that finishes after its sheet was dismissed must not close the one opened since
+  const [opening, setOpening] = useState(0);
+  const onScreen = useRef(0);
   return (
     <section className="grid gap-2" aria-label={title}>
       <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">{title}</h3>
       {note && <p className="-mt-1 text-sm text-muted-foreground">{note}</p>}
       {limits.map((limit) => (
-        <LimitRow key={limit.id} limit={limit} onOpen={() => setOpen(limit)} />
+        <LimitRow
+          key={limit.id}
+          limit={limit}
+          onOpen={() => {
+            onScreen.current += 1;
+            setOpening(onScreen.current);
+            setOpen(limit);
+          }}
+        />
       ))}
       <FormSheet open={open !== null} onOpenChange={(value) => !value && setOpen(null)} title={open?.label ?? ''} description={open?.hint}>
         {open && (
           <LimitChoices
-            key={open.id}
+            key={opening}
             limit={open}
             onCancel={() => setOpen(null)}
             onDone={async (value) => {
-              if (await onChange(open.id, value)) setOpen(null);
+              if ((await onChange(open.id, value)) && onScreen.current === opening) setOpen(null);
             }}
           />
         )}
