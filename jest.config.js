@@ -9,6 +9,10 @@ const createJestConfig = nextJest({
 const customJestConfig = {
   setupFilesAfterEnv: ['<rootDir>/jest.setup.js'],
   testEnvironment: 'node', // Use node for API tests, not jsdom
+  // Jest 30 wraps what a test file left on the global scope in a warning when the file ends, the Prisma client too. Reading `constructor`
+  // on the wrapped client then calls itself until the stack overflows, which ends the worker ("Jest worker encountered 4 child process
+  // exceptions" on computer-db). Nothing is really deleted by that default, so turning it off keeps the memory use as it was
+  testEnvironmentOptions: { globalsCleanup: 'off' },
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/$1',
   },
