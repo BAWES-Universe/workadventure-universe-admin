@@ -18,6 +18,7 @@ const claude = {
   kindLabel: 'Claude',
   model: null,
   modelCount: 10,
+  modelsFine: 10,
   address: null,
   last4: '4f2a',
   month: { replies: 412, tokens: 900_000 },
@@ -64,7 +65,7 @@ describe('AI keys card', () => {
   });
 
   it('counts the models with no problem seen, and beside them the ones not working, named under their key', async () => {
-    answer({ ok: true, keys: [{ ...claude, modelCount: 3, notWorking: ['a'], repliesWith: 'b' }] });
+    answer({ ok: true, keys: [{ ...claude, modelCount: 3, modelsFine: 2, notWorking: ['a'], repliesWith: 'b' }] });
     render(<AiKeysCard />);
     expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('2 models1 not working');
     expect(screen.getByTestId('ai-keys-card-not-working').textContent).toBe('a isn’t working. Its Bricks reply with b.');
@@ -80,13 +81,13 @@ describe('AI keys card', () => {
   });
 
   it('shows no count of zero: only what isn’t working', async () => {
-    answer({ ok: true, keys: [{ ...claude, model: 'a', modelCount: null, notWorking: ['a'] }] });
+    answer({ ok: true, keys: [{ ...claude, model: 'a', modelCount: null, modelsFine: 0, notWorking: ['a'] }] });
     render(<AiKeysCard />);
     expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('1 model not working');
   });
 
   it('counts one model on a key with no list, and the keys past three', async () => {
-    answer({ ok: true, keys: [{ ...claude, model: 'own', modelCount: null }] });
+    answer({ ok: true, keys: [{ ...claude, model: 'own', modelCount: null, modelsFine: 1 }] });
     const { unmount } = render(<AiKeysCard />);
     expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('1 model');
     unmount();

@@ -182,6 +182,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (probed.ok) {
     settings.modelFacts = slimFacts(models.facts);
     settings.modelCount = models.models.length;
+    settings.modelIds = [...models.models].sort();
   }
 
   // Same row, same id: lends and the bots running on it stay. The checks took a while: when only the address changed, a
@@ -203,7 +204,11 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
     // known of the other models as it is, and takes off only what was kept about the one that has just been asked. Another edit
     // that saved this same address since the key was read has its marks, made there, kept
     newAddress = typedAddress !== null && before?.endpoint !== target.target.endpoint;
-    if (newAddress) for (const field of [...MODEL_MEMORY, ...KEY_MEMORY]) delete settings[field];
+    if (newAddress) {
+      for (const field of [...MODEL_MEMORY, ...KEY_MEMORY]) delete settings[field];
+      // Nor are the old address's model names the new one's, where it shares no list
+      if (!probed.ok) delete settings.modelIds;
+    }
     // What the row remembers of single models is read under its lock: a mark made while this change was checked is kept
     else {
       const row = await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { settings: true } });

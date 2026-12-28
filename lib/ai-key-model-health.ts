@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId } from '@/lib/ai-key-models';
-import { keyModels, refusedModels } from '@/lib/ai-key-model-list';
+import { keyModels, knownModels, refusedModels } from '@/lib/ai-key-model-list';
 import { lastAnswered } from '@/lib/ai-key-answered';
 import { readVisionPick } from '@/lib/bot-vision';
 
@@ -38,8 +38,7 @@ export async function modelHealthOfKey(ownerId: string, providerId: string): Pro
     const pick = readVisionPick(brick.behaviorConfig);
     return pick?.choice === 'another' ? [id(pick.model)] : [];
   }));
-  const known = [key.model, ...onIt.map((brick) => brick.aiModel), ...Object.keys(answered)];
-  const listed = list.ok && list.listed ? list.models : known.flatMap((model) => (model ? [id(model)] : []));
+  const listed = list.ok && list.listed ? list.models : knownModels(key, onIt.map((brick) => brick.aiModel));
   return [...new Set([...listed, ...Object.keys(marks)])].map((model) => ({
     id: model,
     notWorking: Object.hasOwn(marks, model),

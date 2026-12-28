@@ -27,6 +27,7 @@ import { askSentModelIfDue, askModelNow, askRefusedModelsIfDue, markModels, mode
 import { editSavedKey } from '@/lib/ai-key-edit';
 import { lastAnswered, noteAnswered } from '@/lib/ai-key-answered';
 import { modelHealthOfKey } from '@/lib/ai-key-model-health';
+import { listAiKeys } from '@/lib/ai-keys';
 import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { reportVoiceKeyCall } from '@/lib/voice-key-health';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
@@ -1080,6 +1081,25 @@ run('a key\'s refused replies, in a real database', () => {
     ]);
     // Someone else's key is not found
     expect(await modelHealthOfKey((await person('other-owner')).id, key.providerId)).toBeNull();
+  });
+
+  it('a retired model that is still marked takes nothing off the count, and still leaves the other to allow', async () => {
+    const done = await withUniverseAi();
+    const key = await listedKey('sara', ['good'], () => ok);
+    const ownerId = (await key.read()).ownerId!;
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'good', ifDown: 'stop', settings: { kind: 'lmstudio', modelCount: 1, modelIds: ['good'] } } });
+    await lentBotOn(key.providerId, 'retired', ['retired']);
+    await markModels(await key.read(), { refused: ['retired'] });
+    expect((await listAiKeys(ownerId))[0]).toMatchObject({ modelsFine: 1, notWorking: ['retired'] });
+    expect(await stoppedNotice(key.providerId, 'retired')).toMatch(/^1 Brick on this key has stopped replying\. Allow another model on this key/);
+    // Said again when they stop again, on the same notice
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { ifDown: 'universe-ai' } });
+    await refreshStoppedNotices(ownerId);
+    expect(await stoppedNotice(key.providerId, 'retired')).not.toContain('stopped replying.');
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { ifDown: 'stop' } });
+    await refreshStoppedNotices(ownerId);
+    expect(await stoppedNotice(key.providerId, 'retired')).toMatch(/^1 Brick on this key has stopped replying\./);
+    await done();
   });
 
   it('keeps the Use Universe AI words for an owner who chose it', async () => {

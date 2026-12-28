@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
-import { cleanFacts, isRefusedModel, lendModels, modelFactsOf, noModelWorks, refusedModels, servedModel, wantedModel } from '@/lib/ai-key-model-list';
+import { cleanFacts, isRefusedModel, knownModels, lendModels, listedFine, modelFactsOf, noModelWorks, refusedModels, servedModel, wantedModel } from '@/lib/ai-key-model-list';
 import { readReplyLimits, type ReplyLimits } from '@/lib/bot-limit-values';
 
 export type { AiKeyKind };
@@ -24,6 +24,8 @@ export interface AiKeySummary {
   model: string | null;
   /** How many models the provider listed when last asked; null when it doesn't list them, or hasn't been asked since #575. */
   modelCount: number | null;
+  /** Its models with nothing marked against them, idle ones too. */
+  modelsFine: number;
   /** What the provider said about the model when the key was added or its model changed; empty when it said nothing. */
   caps: ModelFacts;
   /** The host of an own-computer key's address, e.g. "lm.example.com"; null for a hosted key. */
@@ -84,7 +86,6 @@ export function startOfMonth(now = new Date()): Date {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 }
 
-/** The caller's own keys, oldest first, each with what it spent this month. */
 /** `bricks`: each Brick on the key with what it may use where it replies (`lend`, null for all of the key's models). */
 function oneStandIn(key: { model: string | null; settings: unknown }, bricks: { aiModel: string | null; lend: string[] | null }[]): string | null {
   const served = bricks
@@ -96,6 +97,7 @@ function oneStandIn(key: { model: string | null; settings: unknown }, bricks: { 
   return new Set(served).size === 1 ? served[0] : null;
 }
 
+/** The caller's own keys, oldest first, each with what it spent this month. */
 export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
   // The keys (with each Brick's run of refused replies) and the owner's Bricks (with the model each is on) are read in ONE repeatable-read snapshot: a
   // model saved between two separate reads would show the new model with the count the save just cleared (a statement of its own is not enough)
@@ -172,6 +174,9 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       kindLabel: info?.label ?? 'AI',
       model: row.model,
       modelCount: typeof settings.modelCount === 'number' && settings.modelCount > 0 ? settings.modelCount : null,
+      modelsFine:
+        listedFine(row.settings) ??
+        knownModels(row, [...own, ...bots.filter((bot) => bot.aiProviderRef === row.providerId)].map((brick) => brick.aiModel)).filter((model) => !isRefusedModel(row.settings, model)).length,
       caps: capsOf(row.settings),
       address: info?.group === 'own-computer' ? hostOf(row.endpoint) : null,
       last4: row.apiKeyLast4,

@@ -57,6 +57,7 @@ const claude = {
   kindLabel: 'Claude',
   model: null,
   modelCount: 10,
+  modelsFine: 10,
   address: null,
   last4: '4f2a',
   month: { replies: 412, tokens: 900_000 },

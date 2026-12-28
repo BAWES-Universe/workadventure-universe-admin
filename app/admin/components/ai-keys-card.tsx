@@ -68,8 +68,7 @@ const textRow = (key: AiKeySummary): Row => ({
   down: key.status === 'down',
   notWorking: key.status === 'down' ? [] : (key.notWorking ?? []),
   repliesWith: key.repliesWith ?? null,
-  // A key with no list counts its own model
-  fine: key.status === 'down' ? 0 : key.modelCount ? Math.max(0, key.modelCount - (key.notWorking?.length ?? 0)) : key.model && !key.notWorking?.includes(key.model) ? 1 : 0,
+  fine: key.status === 'down' ? 0 : key.modelsFine,
   downSince: key.downSince,
   downReason: key.downReason,
   lentTo: key.lentTo.map((lent) => ({ universeName: lent.universeName, bots: lent.bots.map((bot) => bot.name) })),

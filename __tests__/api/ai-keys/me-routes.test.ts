@@ -119,7 +119,7 @@ describe('GET /api/me/ai-keys', () => {
     expect(usage.groupBy.mock.calls[0][0].where).toMatchObject({ providerId: { in: ['key-1'] }, error: false });
     const body = await response.json();
     expect(body.keys).toEqual([{
-      id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', model: 'deepseek-v4-flash', modelCount: null, caps: {}, address: null,
+      id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', model: 'deepseek-v4-flash', modelCount: null, modelsFine: 1, caps: {}, address: null,
       last4: '4f2a', month: { replies: 12, tokens: 3400 }, lentTo: [], createdAt: '2026-10-19T00:00:00.000Z',
       status: 'working', downSince: null, downReason: null, refusedReplies: 0, bricks: [], notWorking: [], repliesWith: null, ifDown: 'universe-ai',
       limits: { reply: 32000, steps: 30, continue: 2, memory: 20, read: 50000, wait: 60, recentFiles: 5, results: 10, part: 8000, room: 80000 },

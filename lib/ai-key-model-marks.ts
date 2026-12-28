@@ -5,7 +5,7 @@ import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, probeChat, refusedTinyRequest, NORMAL_REPLY_TOKENS } from '@/lib/ai-key-models';
 import { RECHECK_MS } from '@/lib/key-recheck';
-import { isRefusedModel, lendModels, noModelWorks, refusedModels, standInOf } from '@/lib/ai-key-model-list';
+import { isRefusedModel, lendModels, listedFine, noModelWorks, refusedModels, standInOf } from '@/lib/ai-key-model-list';
 import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { keyConfigWhere } from '@/lib/ai-key-refusals';
 import { noteAnswered } from '@/lib/ai-key-answered';
@@ -130,13 +130,13 @@ export async function tellStillMarked(key: MarkedKey, model: string, { stuck = f
   }
 }
 
-/** In every notice that says Bricks have stopped replying, and in no other: how the open ones are found. */
-const STOPPED_MARK = ' on this key ha';
+/** Kept on a notice that has said Bricks stopped, whatever it says since: the ones `refreshStoppedNotices` looks after. */
+const STOPPED_DATA = { stopped: true };
 
 /**
  * The Bricks on a "Stop replying" key that have stopped, with nothing they may use working, when this model is part of the
  * reason for one of them. Null when none is. `lentOnly`: every one of them may use only some of the key's models.
- * `canPick`: the key lists more models than are marked, so there is another one to pick or allow.
+ * `canPick`: the key lists a model that isn't marked, so there is another one to pick or allow.
  */
 async function stoppedBricks(providerId: string, model: string): Promise<{ count: number; lentOnly: boolean; canPick: boolean; universeAi: boolean } | null> {
   const [key, bricks, lends] = await Promise.all([
@@ -153,9 +153,8 @@ async function stoppedBricks(providerId: string, model: string): Promise<{ count
     return [lend];
   });
   if (!thisOne) return null;
-  // How many models the provider listed last, against how many are marked: no list is asked for from here
-  const listed = (key.settings as { modelCount?: unknown } | null)?.modelCount;
-  const canPick = typeof listed === 'number' && listed > Object.keys(refusedModels(key.settings)).length;
+  // From the list as last read: none is asked for from here
+  const canPick = (listedFine(key.settings) ?? 0) > 0;
   return { count: stopped.length, lentOnly: stopped.every((lend) => lend !== null), canPick, universeAi: !!(await resolveUniverseAiProvider()) };
 }
 
@@ -188,16 +187,19 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
     if (back.length > 0) await refreshStoppedNotices(ownerId);
     // What the Bricks do when no model on the key can, as the owner has it set now
     const stops = added.length > 0 && (await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { ifDown: true } }))?.ifDown === 'stop';
-    const tell = async (model: string, stamp: string) =>
-      addNotice({
+    const tell = async (model: string, stamp: string) => {
+      const stopped = stops && !unpaid.includes(model) ? await stoppedBricks(key.providerId, model) : null;
+      return addNotice({
         userId: ownerId,
         kind: NOTICE_KIND,
         dedupeKey: `${modelNoticePrefix(key.providerId, model)}${stamp}`,
         title: `${model} isn’t working on ${key.name ?? 'your key'}`.slice(0, 200),
         badge: 'Not working',
-        body: noticeBody(label, unpaid.includes(model), stops, stuck, stops ? await stoppedBricks(key.providerId, model) : null),
+        body: noticeBody(label, unpaid.includes(model), stops, stuck, stopped),
         href: `/admin/you/ai-keys#key-${key.providerId}`,
+        ...(stopped ? { data: STOPPED_DATA } : {}),
       });
+    };
     for (const model of added) await tell(model, at);
     // The notices are written after the marks, so a change that landed in between is put right from the marks as they are now
     for (const model of added) {
@@ -221,7 +223,7 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
  */
 export async function refreshStoppedNotices(ownerId: string): Promise<void> {
   try {
-    const open = await prisma.userNotice.findMany({ where: { userId: ownerId, kind: NOTICE_KIND, dismissedAt: null, body: { contains: STOPPED_MARK } }, select: { id: true, dedupeKey: true, body: true } });
+    const open = await prisma.userNotice.findMany({ where: { userId: ownerId, kind: NOTICE_KIND, dismissedAt: null, data: { path: ['stopped'], equals: true } }, select: { id: true, dedupeKey: true, body: true } });
     for (const notice of open) {
       const providerId = notice.dedupeKey?.split(':')[1];
       if (!providerId) continue;
