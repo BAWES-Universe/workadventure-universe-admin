@@ -35,9 +35,6 @@ const customJestConfig = {
     '!**/.next/**',
   ],
   testTimeout: 10000,
-  // Jest 30 by default wraps what a test left on the global object, to warn when it is read after the file has ended. The database client is kept there, and reading a wrapped
-  // one overflows the stack: work a test left running then takes the whole Jest worker down ("child process exceptions")
-  testEnvironmentOptions: { globalsCleanup: 'off' },
 }
 
 // createJestConfig is exported this way to ensure that next/jest can load the Next.js config which is async. The database suites (ROLES_DB_TEST) share ONE
