@@ -71,7 +71,7 @@ export interface AskOwner {
 }
 
 /** A name is its person's to type: nothing in it may pass for the role written after it, or start a line of its own. */
-const plainName = (raw: string | null | undefined): string =>
+export const plainName = (raw: string | null | undefined): string =>
   (raw ?? '')
     .replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Ps}\p{Pe}\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, ' ')
     .replace(/\s+/g, ' ')

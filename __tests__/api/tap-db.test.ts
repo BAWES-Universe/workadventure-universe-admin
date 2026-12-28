@@ -9,6 +9,7 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => moc
 import { prisma } from '@/lib/db';
 import { checkAppUse } from '@/lib/app-connections';
 import { mayTap } from '@/lib/app-actions/may-tap';
+import { createRequest } from '@/lib/bot-actions';
 import { confirmTools, readServerTools, saveServerSettings, setToolSetting } from '@/lib/mcp-tool-policy';
 import { GET } from '@/app/api/bots/[id]/shared-apps/route';
 import { PUT } from '@/app/api/bots/[id]/shared-apps/[connectionId]/route';
@@ -209,6 +210,41 @@ run('paying and deleting for good', () => {
     await prisma.botMcpTool.create({ data: { serverId, name: 'delete_note', fingerprint: 'g', suggestedHeading: 'deletesOrSends', suggestionSource: 'builtIn' } });
     const read = await readServerTools(botId, serverId);
     expect(read.tools.map((tool) => [tool.name, tool.ownerConfirms ?? false])).toEqual([['delete_note', false], ['make_note', true]]);
+  });
+
+  it('sends a visitor’s pay or delete on a lent App to the lender, counting nothing until it runs', async () => {
+    const botId = await roomBot();
+    const connectionId = await app('Asked');
+    await prisma.appLend.create({ data: { connectionId, universeId: universe, lentById: people.owner.id, usesPerDay: 1 } });
+    const serverId = (await prisma.botMcpServer.create({ data: { botId, connectionId, name: 'Asked', serverUrl: '' } })).id;
+    const ask = (requesterKey: string) => checkAppUse(botId, serverId, { requesterKey, heading: 'deleteSend', callId: randomUUID(), askLender: true });
+    expect(await ask(people.visitor.uuid)).toMatchObject({ allowed: true, askOwner: { ownerUuid: people.owner.uuid, askerLabel: 'visitor', place: 'Lobby' } });
+    // The lender is nobody's to ask
+    expect(await ask(people.owner.uuid)).toMatchObject({ allowed: false });
+    expect(await prisma.appUse.count({ where: { connectionId } })).toBe(0);
+    // Without asking, a visitor's delete is still refused
+    expect(await checkAppUse(botId, serverId, { requesterKey: people.visitor.uuid, tool: 'delete_file', heading: 'deleteSend', callId: randomUUID() })).toMatchObject({ allowed: false, reason: 'not_owner' });
+
+    const card = (requesterKey: string) =>
+      createRequest(botId, {
+        proposalKey: randomUUID(),
+        requesterKey,
+        askedByKey: people.visitor.uuid,
+        askedIn: 'dm:!room:example.test',
+        conversationKey: `owner:${people.visitor.uuid}`,
+        connectionRef: serverId,
+        toolName: 'delete_file',
+        heading: 'deletesOrSends',
+        toolFingerprint: 'f',
+        policyRevision: 1,
+        arguments: { id: '1' },
+      });
+    expect((await card(people.owner.uuid)).action).toMatchObject({ status: 'waiting' });
+    // Only the lender can be the one asked
+    await expect(card(people.visitor.uuid)).rejects.toMatchObject({ code: 'not_shared_owner' });
+    // Sending and deleting not lent: nobody is asked
+    await prisma.appLend.updateMany({ where: { connectionId }, data: { things: ['lookUp'] } });
+    expect(await ask(people.visitor.uuid)).toMatchObject({ allowed: false });
   });
 
   it('leaves a Brick’s own server as it was: no person’s account, so whoever may say OK still may', async () => {

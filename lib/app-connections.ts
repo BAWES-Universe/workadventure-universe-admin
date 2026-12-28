@@ -28,6 +28,7 @@ import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { ownCopyOf, ownGrantsOf } from '@/lib/app-same';
 import { isTapTool, mayTap } from '@/lib/app-actions/may-tap';
+import { lenderAsk } from '@/lib/lend-ask';
 
 /**
  * Apps a person connects once (game #2001, "Apps").
@@ -128,6 +129,11 @@ export const useCheckSchema = z
      * is used or counted. The bot server asks before it shows such a card, and again when it is tapped.
      */
     tapCheck: z.literal(true).optional(),
+    /**
+     * Someone who may not tap asks for what pays or deletes on a lent App: whose card it goes to (lib/lend-ask.ts). Nothing is used
+     * or counted. An App shared with a Brick answers as it always does, which already says whom to ask.
+     */
+    askLender: z.literal(true).optional(),
   })
   .strict();
 
@@ -162,6 +168,10 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   if (input.tapCheck) {
     const may = row.enabled && (await mayTap(botId, serverId, input.requesterKey));
     return { allowed: may, ...(may ? {} : { reason: row.enabled ? ('not_owner' as const) : ('off' as const) }), viaConnection: !!row.connectionId };
+  }
+  if (input.askLender) {
+    const lent = await lenderAsk(botId, serverId, input.requesterKey);
+    if (lent) return lent.ask ? { allowed: true, viaConnection: true, askOwner: lent.ask } : { allowed: false, reason: 'not_owner', viaConnection: true };
   }
   if (!row.connectionId) return { allowed: row.enabled, ...(row.enabled ? {} : { reason: 'off' as const }), viaConnection: false };
   const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection: true });
