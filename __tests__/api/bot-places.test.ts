@@ -19,6 +19,7 @@ jest.mock('@/lib/system-user', () => ({ hiddenSystemOwnerId: jest.fn(async () =>
 process.env.BOT_SERVICE_TOKEN = 'test-bot-token';
 
 import { prisma } from '@/lib/db';
+import { hiddenSystemOwnerId } from '@/lib/system-user';
 import { GET } from '@/app/api/bots/[id]/places/route';
 
 const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
@@ -56,7 +57,7 @@ const places = async (response: Response) => (await response.json()).places;
 beforeEach(() => {
   jest.clearAllMocks();
   process.env.PLAY_URL = 'https://play.example.test';
-  db.bot.findUnique.mockResolvedValue({ room: { world: { id: 'w-office', universeId: 'u-acme' } } });
+  db.bot.findUnique.mockResolvedValue({ enabled: true, deletedAt: null, room: { world: { id: 'w-office', universeId: 'u-acme' } } });
   db.user.findFirst.mockResolvedValue(null);
   db.worldMember.findMany.mockResolvedValue([]);
   db.ban.findMany.mockResolvedValue([]);
@@ -133,6 +134,32 @@ describe('GET /api/bots/:id/places', () => {
   it('matches every word of what was asked against the room, world and universe', async () => {
     const found = await places(await ask({ userId: 'guest-1', q: 'garden lobby' }));
     expect(found.map((place: { room: string }) => place.room)).toEqual(['Lobby']);
+  });
+
+  it('shows a super admin the private rooms in the places looked in', async () => {
+    process.env.SUPER_ADMINS = 'boss@example.test';
+    db.user.findFirst.mockResolvedValue({ id: 'boss', email: 'boss@example.test', isGuest: false });
+    const found = await places(await ask({ userId: 'boss', signedIn: 'true', q: 'vault' }));
+    expect(found.map((place: { room: string }) => place.room)).toEqual(['Vault']);
+    delete process.env.SUPER_ADMINS;
+  });
+
+  it("leaves hidden System spaces out of a search, and still answers for one asked by its address", async () => {
+    jest.mocked(hiddenSystemOwnerId).mockResolvedValue('owner');
+    expect(await places(await ask({ userId: 'guest-1' }))).toEqual([]);
+    db.room.findMany.mockResolvedValue([room('Lounge')]);
+    const byAddress = await ask({ userId: 'guest-1', roomUrl: 'https://play.example.test/@/acme/office/lounge' });
+    expect((await places(byAddress)).map((place: { room: string }) => place.room)).toEqual(['Lounge']);
+    jest.mocked(hiddenSystemOwnerId).mockResolvedValue(null);
+  });
+
+  it.each([
+    ['switched off', { enabled: false, deletedAt: null }],
+    ['waiting deleted', { enabled: true, deletedAt: new Date() }],
+  ])('answers 404 for a Brick that is %s', async (_why, state) => {
+    db.bot.findUnique.mockResolvedValue({ ...state, room: { world: { id: 'w-office', universeId: 'u-acme' } } });
+    expect((await ask({ userId: 'guest-1' })).status).toBe(404);
+    expect(db.room.findMany).not.toHaveBeenCalled();
   });
 
   it('answers 404 for a Brick that does not exist', async () => {

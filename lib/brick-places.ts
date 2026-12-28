@@ -54,7 +54,8 @@ function slugsOf(roomUrl: string | null | undefined): { universe: string; world:
  * there is, whether asked by words or by address.
  *
  * `roomUrl` asks about that one room, and `query` is then not read; otherwise every word of `query` must be in the
- * room's, world's or universe's name or the room's description.
+ * room's, world's or universe's name or the room's description. The built-in starting room and hidden System spaces are
+ * left out of a search only: by address they are answered, for a Brick that lives there gets its own room's picture so.
  */
 export async function findPlaces(
   botId: string,
@@ -63,9 +64,10 @@ export async function findPlaces(
 ): Promise<Place[] | null> {
   const bot = await prisma.bot.findUnique({
     where: { id: botId },
-    select: { room: { select: { world: { select: { id: true, universeId: true } } } } },
+    select: { enabled: true, deletedAt: true, room: { select: { world: { select: { id: true, universeId: true } } } } },
   });
-  if (!bot) return null;
+  // A Brick that is off or waits deleted is nowhere, as in `roomsHolding`
+  if (!bot || !bot.enabled || bot.deletedAt) return null;
 
   const user = await findUserByIdentifier(userId);
   const account = ask.signedIn && user && !user.isGuest ? user : null;
