@@ -572,6 +572,36 @@ run('a Brick’s computer, in a real database', () => {
       expect((await endingClosed(job.job.id)).endFiles).toBeNull();
     }, 30_000);
 
+    it('what a job made is named only when nobody else had the computer while it ran: taken over and handed back in the middle of the job, only its own folder is', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      // At the start nothing is there; at the end a file the job saved, one they copied there while they had the computer (it keeps its old date), and one in the job's own folder
+      let ran = '';
+      let listed = '';
+      provider.execAnswer = (command) => (command === FILES_LIST_COMMAND ? { stdout: listed } : command === 'universe-clean' ? { stdout: 'cleaned=1\n' } : {});
+      const made = () => `7\t1794679965\treport.pdf\n4\t1000000000\ttheir-copy.pdf\n9\t1794679966\tOutputs/${ran}/answer.pdf\n`;
+      const paths = async () => ((await endingClosed(ran)).endFiles as { items: { path: string }[] } | null)?.items.map((entry) => entry.path);
+
+      const alone = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!alone.ok) throw new Error('no');
+      ran = alone.job.id;
+      listed = made();
+      await finishJob(ran, 'done', minutes(1));
+      expect(await paths()).toEqual(['report.pdf', 'their-copy.pdf', `Outputs/${ran}/answer.pdf`]);
+
+      listed = '';
+      const shared = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, minutes(2));
+      if (!shared.ok) throw new Error('no');
+      ran = shared.job.id;
+      await takeOver(sara.brickId, sara.id, minutes(3));
+      await handBack(sara.brickId, sara.id);
+      listed = made();
+      await finishJob(ran, 'done', minutes(4));
+      expect(await paths()).toEqual([`Outputs/${ran}/answer.pdf`]);
+      // The computer's own list still holds all of it
+      expect((await computerView(sara.brickId, sara.id))?.files.list?.items).toHaveLength(3);
+    }, 30_000);
+
     it('a list read as a job ends never replaces one read later', async () => {
       const sara = await person('sara');
       await giveComputer(sara.brickId, sara.id);

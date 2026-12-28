@@ -50,7 +50,7 @@ import { underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/com
 import { takeInventory } from '@/lib/computer-look-script';
 import { computersArePaused } from '@/lib/capability-pause';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
-import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles } from '@/lib/computer-file-cards';
+import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles, insideFolder, outputFolder } from '@/lib/computer-file-cards';
 import { cleanEndNote } from '@/lib/computer-report';
 import { hasFinishIntent, hasPoolCutoff, hasTurnAdmitted, lockCutoff, lockRelayReach } from '@/lib/computer-faults';
 import { extendHoldIn } from '@/lib/computer-lease';
@@ -2184,14 +2184,17 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
 /**
  * The list of files on the machine as the job begins, kept on the job. Best effort: a list that could not be taken is left empty, and then nothing is
  * attributed to the job (nothing can be proved), never a wrong file handed over. It never holds up the start for long (one quick command).
+ * With it, the computer's control number, read before the list and only while the computer is the Brick's: the same number at the job's end says nobody
+ * else had the computer while the job ran (every take over moves it).
  */
 async function takeBaseline(jobId: string, botId: string, provider: Provider, /** The start's own room key: the list is kept only while that try is still the job's (finding 3b). */ reservation?: string): Promise<void> {
   try {
-    const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { providerRef: true } });
+    const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { providerRef: true, controlState: true, controlEpoch: true } });
     if (!row?.providerRef) return;
     const listed = await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
     if (listed.exitCode !== 0 || listed.truncated) return;
-    await prisma.computerJob.updateMany({ where: { id: jobId, ...(reservation ? { reservationKey: reservation } : {}) }, data: { startFiles: parseFilesList(listed.stdout, new Date()) as unknown as Prisma.InputJsonValue } });
+    const list = { ...parseFilesList(listed.stdout, new Date()), ...(row.controlState === 'agent' ? { controlEpoch: row.controlEpoch } : {}) };
+    await prisma.computerJob.updateMany({ where: { id: jobId, ...(reservation ? { reservationKey: reservation } : {}) }, data: { startFiles: list as unknown as Prisma.InputJsonValue } });
   } catch (error) {
     console.error('[Computer] Could not list the files a job began with:', error instanceof Error ? error.message : 'unknown');
   }
@@ -3118,7 +3121,7 @@ async function untilBricks(botId: string): Promise<boolean> {
  * effort and quick: a machine that is not awake is left alone (a command would wake it), and a step that fails never holds up the end of
  * the job (it is logged for the one who looks; the list from the last job stays).
  */
-async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[], atEnd: { controlState: string; controlEpoch: number } | null): Promise<FilesList | null> {
+async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[], atEnd: { controlState: string; controlEpoch: number } | null, /** The job that just ended: its own folder, and the control number it began under (null when that is not known). */ job?: { folder: string; began: number | null }): Promise<FilesList | null> {
   let claimedAt: Date | null = null;
   let taken: FilesList | null = null;
   try {
@@ -3156,10 +3159,14 @@ async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[], atEn
         if (!(await underTurnHold(botId))) reading.push(listOnceBricks(botId, row.providerRef, provider));
       } else if (listed.exitCode === 0 && !listed.truncated) {
         const list = parseFilesList(listed.stdout, new Date());
-        // The job's only when the computer was the Brick's, untouched by anyone, from the job's end until the list was read. A person who had it may have added files, and a file
-        // keeps whatever date it came with: the list is then the computer's and not the job's, and what the job made is not said
+        // The job's only when the computer was the Brick's, untouched by anyone, from the job's start until this list was read. A person who had it may have added files, and a file
+        // keeps whatever date it came with: of such a list only what is in the job's own folder is the job's, and what else the job made is not said
         const after = await prisma.brickComputer.findUnique({ where: { botId }, select: { controlState: true, controlEpoch: true } });
-        if (atEnd?.controlState === 'agent' && after?.controlState === 'agent' && after.controlEpoch === atEnd.controlEpoch) taken = list;
+        if (job && atEnd?.controlState === 'agent' && atEnd.controlEpoch === job.began && after?.controlState === 'agent' && after.controlEpoch === atEnd.controlEpoch) taken = list;
+        else if (job) {
+          const own = list.items.filter((entry) => insideFolder(entry.path, job.folder));
+          if (own.length) taken = { ...list, items: own };
+        }
         // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). The one before is kept with the new
         // list, and the new one is read on the side: the person is told their job is done without waiting for it, only the machine's rest does
         const ref = row.providerRef;
@@ -3678,7 +3685,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     }
     if (outside) {
       const reading: Promise<unknown>[] = [];
-      endFiles = await closeOutIfUnheld(job.botId, reading, atEnd);
+      const began = (job.startFiles as { controlEpoch?: unknown } | null)?.controlEpoch;
+      endFiles = await closeOutIfUnheld(job.botId, reading, atEnd, { folder: outputFolder(job.id), began: typeof began === 'number' ? began : null });
       // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
       if (await underTurnHold(job.botId)) await settleTurnHold(job.botId);
       else await restAfterReads(job.botId, now, job.id, reading);
