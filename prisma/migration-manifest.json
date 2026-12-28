@@ -175,7 +175,7 @@
   ],
   "shipping": {
     "lastMigration": "20261227145000_brick_run_told_event",
-    "count": 273,
+    "count": 274,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -444,6 +444,7 @@
       "20261226160000_held_friend_request_reason",
       "20261226160100_held_friend_request_ignored",
       "20261226200000_player_block_order",
+      "20261227110000_brick_wake_pace",
       "20261227140000_bot_file_removal_turns",
       "20261227140100_bot_files_file_id_index",
       "20261227140200_bot_files_url_file_index",

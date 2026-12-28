@@ -184,8 +184,10 @@ export interface TriggerType {
   slug: string;
   /** The provider's own words for it ("New Message Received"). */
   name: string;
-  /** The provider is told by the App as it happens (`webhook`), rather than looking for it on a schedule of its own. */
-  atOnce: boolean;
+  /** The provider looks for it on a schedule of its own unless it can be told as it happens. */
+  polled: boolean;
+  /** It takes the App's own search, so only what matches is sent. */
+  searchable: boolean;
   /** It needs something typed before it can be made (a repository, a channel): not offered. */
   needsSettings: boolean;
 }
@@ -194,8 +196,8 @@ export interface TriggerType {
 export interface TriggerAdapter {
   /** Every event type of one App. Throws when they cannot be read. */
   types(toolkit: string): Promise<TriggerType[]>;
-  /** Subscribes one connected account to one event, asked for as it happens. `atOnce` false when the provider could only look on a schedule. */
-  create(input: { event: string; person: string; providerAccountId: string }): Promise<{ triggerId: string; atOnce: boolean }>;
+  /** Subscribes one connected account to one event, the best way the provider can. `polled` when it looks on a schedule of its own. */
+  create(input: { event: string; person: string; providerAccountId: string; config?: Record<string, unknown> }): Promise<{ triggerId: string; polled: boolean }>;
   /** Ends a subscription. One that is already gone counts as ended. */
   remove(triggerId: string): Promise<void>;
   /**

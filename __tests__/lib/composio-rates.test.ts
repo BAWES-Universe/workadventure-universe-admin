@@ -178,6 +178,9 @@ describe('the month’s bill', () => {
     expect(billFrom(many(10_000, event), COMPOSIO_BILLING_DEFAULTS, '2026-11')).toMatchObject({ triggerEvents: 10_000, freeLookups: 0, executions: 0, usageMicros: 0, tiers: [] });
     expect(billFrom(many(10_002, event), COMPOSIO_BILLING_DEFAULTS, '2026-11')).toMatchObject({ triggerEvents: 10_002, usageMicros: 2 * 3000 });
     expect(readEvent({ occurredAt: new Date(), costMicros: BigInt(3000), detail: { kind: 'trigger', toolkit: 'gmail', tier: 'managed_listed', executions: 0, sandboxRuns: 0 } })).toMatchObject({ trigger: true, executions: 0 });
+    // One the provider looked for itself is billed at its own list price
+    const polled = readEvent({ occurredAt: new Date(), costMicros: BigInt(6000), detail: { kind: 'trigger', toolkit: 'gmail', tier: 'managed_listed', executions: 0, sandboxRuns: 0, listMicros: 6000 } });
+    expect(billFrom(many(10_001, polled), COMPOSIO_BILLING_DEFAULTS, '2026-11').usageMicros).toBe(6000);
   });
 
   it('bills past the credit', () => {

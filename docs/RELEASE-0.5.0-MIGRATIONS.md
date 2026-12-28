@@ -515,19 +515,20 @@ the statements it sends keep working against the new columns, which are all null
 265. `20261226160000_held_friend_request_reason`
 266. `20261226160100_held_friend_request_ignored`
 267. `20261226200000_player_block_order`
-268. `20261227140000_bot_file_removal_turns`
-269. `20261227140100_bot_files_file_id_index`
-270. `20261227140200_bot_files_url_file_index`
-271. `20261227140300_nearby_shared_link_file_index`
-272. `20261227140400_nearby_shared_listed_file_index`
-273. `20261227145000_brick_run_told_event`
+268. `20261227110000_brick_wake_pace`
+269. `20261227140000_bot_file_removal_turns`
+270. `20261227140100_bot_files_file_id_index`
+271. `20261227140200_bot_files_url_file_index`
+272. `20261227140300_nearby_shared_link_file_index`
+273. `20261227140400_nearby_shared_listed_file_index`
+274. `20261227145000_brick_run_told_event`
 <!-- migrations:end -->
 
 `20261223180000_app_wakes` (an App can wake a Brick) only adds five tables and one nullable column on `brick_item_runs`; nothing existing changes.
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. A restored database backup needs the numbers moved above any a bot server has heard, before Orbit is up again. (1) Stop every bot server before the restore and start none until step 3 is done: what a running one has heard goes with it, except what it leaves beside its copies in Redis. (2) Read the highest number left there, with the bot server's Redis address, password and database (`REDIS_DB_NUMBER`, 1 unless set); no output means none: `redis-cli -n 1 HVALS bots:memory:held | grep -o '"heard":[0-9]*' | cut -d: -f2 | sort -n | tail -1`. (3) On the restored database, with that number in place of the `0`: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), 0, floor(extract(epoch FROM now()))::bigint - 1700000000));`. The clock alone is not enough: after a second restore of one backup, numbers given since the first can be above it. A restart of the bot servers does not clear what is in Redis.
 
-**Migrations 267 to 271.** 267 (`20261227140000_bot_file_removal_turns`) adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. 268 to 271 each build one index `CONCURRENTLY`, alone in its file, on `bot_files` (268, 269) and `nearby_shared_items` (270, 271), so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
+**Migrations 267 to 272.** 267 (`20261227140000_bot_file_removal_turns`) adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. 269 to 272 each build one index `CONCURRENTLY`, alone in its file, on `bot_files` (269, 270) and `nearby_shared_items` (271, 272), so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
 
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
 
