@@ -113,7 +113,7 @@ export async function replaceCheckModelFollowing(
       const now = (row?.settings ?? {}) as Record<string, unknown>;
       const next = { ...(settings as Record<string, unknown>) };
       // What the row remembers of single models is newer than the copy the caller read, a mark taken off included
-      for (const field of ['refusedModels', 'tripped', 'failedOn', 'askedFrom', 'standIn', 'lostSight']) {
+      for (const field of ['refusedModels', 'tripped', 'failedOn', 'askedFrom', 'standIn', 'lostSight', 'answered']) {
         if (now[field] === undefined) delete next[field];
         else next[field] = now[field];
       }

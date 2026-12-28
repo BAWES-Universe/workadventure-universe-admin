@@ -80,6 +80,25 @@ describe('GET /api/me/ai-keys', () => {
     expect(body.keys[0].refusedReplies).toBe(3);
   });
 
+  it.each([
+    ['names the model its Bricks reply with meanwhile', { own: ['deepseek-v4-pro'], lend: null, inUniverse: ['deepseek-v4-pro', null] }, 'deepseek-v4-flash'],
+    ['names none when no Brick is set to the model that is not working', { own: [null], lend: null, inUniverse: [] }, null],
+    ['names none when a universe’s Bricks may use nothing that works', { own: [], lend: ['deepseek-v4-pro'], inUniverse: ['deepseek-v4-pro'] }, null],
+    ['names none when people a lend reaches could use nothing that works', { own: ['deepseek-v4-pro'], lend: ['deepseek-v4-pro'], inUniverse: [] }, null],
+    ['names none when two universes’ Bricks reply with different ones', { own: ['deepseek-v4-pro'], lend: ['deepseek-v4-pro', 'deepseek-v4-lite'], inUniverse: ['deepseek-v4-pro'] }, null],
+  ])('with a model not working %s', async (_name, { own, lend, inUniverse }, expected) => {
+    provider.findMany.mockResolvedValue([{ ...row, settings: { kind: 'deepseek', refusedModels: { 'deepseek-v4-pro': '2026-12-25T00:00:00.000Z' } } }]);
+    lendRows.findMany.mockResolvedValue([{ providerId: 'key-1', models: lend, universe: { id: 'u1', name: 'One', ownerId: 'user-a' } }] as never);
+    const brick = (aiModel: string | null, i: number) => ({ id: `b${i}`, name: `B${i}`, aiProviderRef: 'key-1', aiModel, room: { world: { universeId: 'u1' } } });
+    botRows.findMany.mockImplementation((async ({ where }: { where: { ownerId?: string } }) => (where.ownerId ? own : inUniverse).map(brick)) as never);
+    usage.groupBy.mockResolvedValue([]);
+    const body = await (await list()).json();
+    expect(body.keys[0].repliesWith).toBe(expected);
+    lendRows.findMany.mockResolvedValue([]);
+    botRows.findMany.mockReset();
+    botRows.findMany.mockResolvedValue([]);
+  });
+
   it('says how many models a key has when the provider last listed them, and nothing for a key not counted yet (#575)', async () => {
     provider.findMany.mockResolvedValue([
       { ...row, settings: { kind: 'deepseek', modelCount: 3 } },
@@ -93,16 +112,19 @@ describe('GET /api/me/ai-keys', () => {
 
   it('lists only the caller’s keys, with this month’s use, and never a key', async () => {
     provider.findMany.mockResolvedValue([row]);
-    usage.groupBy.mockResolvedValue([{ providerId: 'key-1', _sum: { apiCalls: 12, tokensUsed: 3400 } }]);
+    usage.groupBy.mockResolvedValue([
+      { providerId: 'key-1', error: false, _sum: { apiCalls: 12, tokensUsed: 3000 } },
+      { providerId: 'key-1', error: true, _sum: { apiCalls: 2, tokensUsed: 400 } },
+    ]);
     const response = await list();
     expect(provider.findMany.mock.calls[0][0].where).toEqual({ ownerId: 'user-a' });
-    // Failed replies are not counted as replies.
-    expect(usage.groupBy.mock.calls[0][0].where).toMatchObject({ providerId: { in: ['key-1'] }, error: false });
+    // Failed replies are not counted as replies, though the tokens they used on the key are (both are in the figures below).
+    expect(usage.groupBy.mock.calls[0][0]).toMatchObject({ by: ['providerId', 'error'], where: { providerId: { in: ['key-1'] } } });
     const body = await response.json();
     expect(body.keys).toEqual([{
-      id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', model: 'deepseek-v4-flash', modelCount: null, caps: {}, address: null,
+      id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', model: 'deepseek-v4-flash', modelCount: null, modelsFine: 1, caps: {}, address: null,
       last4: '4f2a', month: { replies: 12, tokens: 3400 }, lentTo: [], createdAt: '2026-10-19T00:00:00.000Z',
-      status: 'working', downSince: null, downReason: null, refusedReplies: 0, bricks: [], notWorking: [], ifDown: 'universe-ai',
+      status: 'working', downSince: null, downReason: null, refusedReplies: 0, bricks: [], notWorking: [], repliesWith: null, ifDown: 'universe-ai',
       limits: { reply: 32000, steps: 30, continue: 2, memory: 20, read: 50000, wait: 60, recentFiles: 5, results: 10, part: 8000, room: 80000 },
     }]);
     expect(JSON.stringify(body)).not.toContain('secret');
