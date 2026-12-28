@@ -1083,7 +1083,8 @@ run('an App wakes a Brick, in a real database', () => {
     expect(await lines()).toEqual([]);
     await limit(0);
     for (const item of await prisma.brickItem.findMany({ where: { ownerId: nora.id } })) await reconcileWake(item.id);
-    const now = new Date();
+    // Mid-month, so the days counted below stay inside one month whenever this runs
+    const now = new Date(monthOf(new Date()).start.getTime() + 10 * DAY);
     const [line, ...more] = await lines(now);
     expect(more).toEqual([]);
     expect(line).toMatchObject({ apps: [expect.any(String)], resumesAt: monthOf(now).end.toISOString() });
@@ -1105,8 +1106,15 @@ run('an App wakes a Brick, in a real database', () => {
     expect((await changeItem(a.botId, a.id, { userId: nora.uuid, action: 'delete' })).ok).toBe(true);
     expect(await lines(new Date(later1.getTime() + 72 * 60 * MIN))).toEqual([]);
 
-    // Room again forgets it, so the next time it is used up is told of anew
+    // A new month with App use still used up is told of once more
+    const nextMonth = new Date(monthOf(now).end.getTime() + MIN);
+    expect(await lines(nextMonth)).toHaveLength(1);
+
+    // Room again is not said to be used up in the month after, even before the watch is put in step
     await limit(1_000_000_000);
+    expect(await lines(new Date(monthOf(nextMonth).end.getTime() + MIN))).toEqual([]);
+
+    // Room again forgets it, so the next time it is used up is told of anew
     await reconcileWake(b.id);
     expect((await itemOf(b.id)).wake!.noRoomSince).toBeNull();
     expect(await prisma.brickWakePause.count({ where: { ownerId: nora.id } })).toBe(0);
