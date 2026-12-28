@@ -1182,17 +1182,19 @@ run('one owner per computer job: every write is decided in the write that lands 
     });
 
     it('a prepare that is overtaken by a claim after its key was made is `superseded` and its key is ended: only the owner’s key stands', async () => {
-      const { jobId } = await running('s-broker-after');
+      const { sara, jobId } = await running('s-broker-after');
       const ea = await claimed(jobId, 'rA');
+      const { providerRef } = await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } });
       let overtaken = false;
-      // As the key is written on the machine (the prepare reads the job once more), B claims. The command that writes it, not the first one to arrive: others, some
-      // sent behind an earlier step, reach the machine at times of their own
+      // After the key was written on the machine (the prepare reads the job once more), B claims. Only this prepare's write of the key counts: a command
+      // left running by something else must not start the claim, which the prepare could then finish before
       const execSpy = jest.spyOn(fake, 'exec').mockImplementation(async (...args: Parameters<FakeComputerProvider['exec']>) => {
-        if (!overtaken && String(args[1]).includes('relay.json')) {
+        const done = await FakeComputerProvider.prototype.exec.apply(fake, args);
+        if (!overtaken && args[0] === providerRef && args[1].includes('/relay.lock')) {
           overtaken = true;
           await claimed(jobId, 'rB', minutes(2));
         }
-        return FakeComputerProvider.prototype.exec.apply(fake, args);
+        return done;
       });
       let answer: unknown;
       try {
