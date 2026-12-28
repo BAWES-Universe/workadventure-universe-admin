@@ -247,4 +247,51 @@ describe('the real adapter speaks the provider as its docs say, against a preten
     expect(damaged).toEqual({ toolCalls: 5, groups: [{ key: 'B', count: 5 }], partial: true });
     expect(await make([answer({ event_count: 0, groups: [] })]).usage!({ fromMs: 1, toMs: 2 })).toEqual({ toolCalls: 0, groups: [] });
   });
+
+  it('reads which of an App’s events arrive at once and need nothing typed', async () => {
+    const adapter = make([
+      answer({ items: [{ slug: 'GMAIL_NEW', name: 'New message', type: 'webhook', config: { properties: { label: { type: 'string' } } } }, { slug: 'GMAIL_POLL', type: 'poll' }], next_cursor: 'c1' }),
+      answer({ items: [{ slug: 'GMAIL_ROOM', name: 'In a room', type: 'webhook', config: { properties: { room: {} }, required: ['room'] } }] }),
+    ]);
+    expect(await adapter.triggers!.types('gmail')).toEqual([
+      { slug: 'GMAIL_NEW', name: 'New message', atOnce: true, needsSettings: false },
+      { slug: 'GMAIL_POLL', name: 'GMAIL_POLL', atOnce: false, needsSettings: false },
+      { slug: 'GMAIL_ROOM', name: 'In a room', atOnce: true, needsSettings: true },
+    ]);
+    expect(calls[1].url).toBe('https://backend.composio.dev/api/v3.1/triggers_types?toolkit_slugs=gmail&limit=50&cursor=c1');
+  });
+
+  it('subscribes one account to one event and ends it, one already gone included', async () => {
+    const adapter = make([answer({ trigger_id: 'ti_1', type: 'webhook' }), answer({}), answer({}, 404)]);
+    expect(await adapter.triggers!.create({ event: 'GMAIL_NEW', person: 'person-1', providerAccountId: 'ca_1' })).toEqual({ triggerId: 'ti_1', atOnce: true });
+    expect(sent()).toEqual({ connected_account_id: 'ca_1', user_id: 'person-1', type: 'webhook', trigger_config: {} });
+    await adapter.triggers!.remove('ti_1');
+    await adapter.triggers!.remove('ti_1');
+    expect([calls[1].init.method, calls[1].url]).toEqual(['DELETE', 'https://backend.composio.dev/api/v3.1/trigger_instances/manage/ti_1']);
+  });
+
+  it('sets where events go once, adds what is missing, and never takes over another address', async () => {
+    const url = 'https://orbit.example/api/apps/events';
+    const made = make([answer({ items: [] }), answer({ id: 'ws_1', secret: 'whsec_new' })]);
+    expect(await made.triggers!.signingSecret(url, null)).toEqual({ id: 'ws_1', secret: 'whsec_new' });
+    expect(sent(1)).toEqual({ webhook_url: url, enabled_events: ['composio.trigger.message', 'composio.trigger.disabled'], version: 'V3' });
+    const listed = (fields: Record<string, unknown>) => answer({ items: [{ id: 'ws_1', webhook_url: url, enabled_events: ['composio.trigger.message', 'composio.trigger.disabled'], version: 'V3', secret: 'whsec_****', ...fields }] });
+    // The secret we hold for this address is kept: a list answers only a masked one
+    calls.length = 0;
+    const kept = make([listed({})]);
+    expect(await kept.triggers!.signingSecret(url, { id: 'ws_1', secret: 'whsec_held' })).toEqual({ id: 'ws_1', secret: 'whsec_held' });
+    expect(calls).toHaveLength(1);
+    // Holding none for it, a new one is made; an older version or a missing event is put right first
+    calls.length = 0;
+    const older = make([listed({ version: 'V2', enabled_events: ['composio.trigger.message'] }), answer({}), answer({ id: 'ws_1', secret: 'whsec_rotated' })]);
+    expect(await older.triggers!.signingSecret(url, null)).toEqual({ id: 'ws_1', secret: 'whsec_rotated' });
+    expect(calls[1].init.method).toBe('PATCH');
+    expect(sent(1)).toEqual({ webhook_url: url, enabled_events: ['composio.trigger.message', 'composio.trigger.disabled'], version: 'V3' });
+    expect(calls[2].url).toContain('/webhook_subscriptions/ws_1/rotate_secret');
+    // Gone between the list and the change: made again
+    const gone = make([listed({ version: 'V1' }), answer({}, 404), answer({ id: 'ws_2', secret: 'whsec_again' })]);
+    expect(await gone.triggers!.signingSecret(url, { id: 'ws_1', secret: 'whsec_held' })).toEqual({ id: 'ws_2', secret: 'whsec_again' });
+    const other = make([listed({ webhook_url: 'https://other.example/hook' })]);
+    await expect(other.triggers!.signingSecret(url, null)).rejects.toThrow('another address');
+  });
 });

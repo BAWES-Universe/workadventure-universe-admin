@@ -387,6 +387,17 @@ async function keysWithLogo(connections: readonly AppConnection[]): Promise<Set<
   return new Set(rows.map((row) => row.key));
 }
 
+/** Orbit's own address of each connection's listed App's logo, by connection id; none for one the list has no picture of. */
+export async function logosOf(connections: readonly AppConnection[]): Promise<Map<string, string>> {
+  const logos = await keysWithLogo(connections);
+  return new Map(
+    connections.flatMap((connection): [string, string][] => {
+      const key = listKeyOf(connection);
+      return key && logos.has(key) ? [[connection.id, logoPath(key)]] : [];
+    }),
+  );
+}
+
 function toView(connection: ConnectionWithGrants, off: ReadonlySet<string>, logos: ReadonlySet<string>): ConnectionView {
   const listKey = listKeyOf(connection);
   const state = connectedState(connection);
