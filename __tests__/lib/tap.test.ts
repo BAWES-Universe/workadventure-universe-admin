@@ -107,11 +107,11 @@ describe('every choice made before, on every heading', () => {
 });
 
 describe('names that say what is done before "MCP", and what "remove from" can put back', () => {
-  it.each(['delete_mcp_server', 'remove_mcp_server', 'buy_mcp_credits', 'remove_rows_from_table', 'removeObjectFromBucket', 'remove_message_from_channel', 'REMOVE_FILE_FROM_FOLDER', 'remove_documents_from_collection', 'remove_entries_from_database', 'DEEL_CREATE_ON_DEMAND_PAYROLL', 'run_payroll', 'submit_payroll'])('%s is a tap', (name) => {
+  it.each(['delete_mcp_server', 'remove_mcp_server', 'buy_mcp_credits', 'remove_rows_from_table', 'removeObjectFromBucket', 'remove_message_from_channel', 'TABLE_ROWS_REMOVE', 'FILE_REMOVE', 'REMOVE', 'REMOVE_FILE_FROM_FOLDER', 'remove_documents_from_collection', 'remove_entries_from_database', 'DEEL_CREATE_ON_DEMAND_PAYROLL', 'run_payroll', 'submit_payroll'])('%s is a tap', (name) => {
     expect(paysOrDeletes({ name })).toBe(true);
   });
 
-  it.each(['remove_user_from_team', 'remove_task_from_list', 'remove_page_from_collection', 'REMOVE_ITEM_FROM_CART', 'remove_reaction_from_message', 'remove_tags_from_contact', 'create_mcp_server', 'list_payroll_runs', 'GET_PAYROLL', 'import_payroll', 'COINBASE_WALLET_MCP_GET_BALANCE'])('%s is not', (name) => {
+  it.each(['remove_user_from_team', 'remove_task_from_list', 'remove_page_from_collection', 'REMOVE_ITEM_FROM_CART', 'remove_reaction_from_message', 'remove_tags_from_contact', 'CLAID_AI_BACKGROUND_REMOVE', 'TEAM_MEMBERS_REMOVE', 'ISSUE_TAG_REMOVE', 'ASANA_REMOVE_FOLLOWERS_FOR_PROJECT', 'create_mcp_server', 'list_payroll_runs', 'GET_PAYROLL', 'import_payroll', 'COINBASE_WALLET_MCP_GET_BALANCE'])('%s is not', (name) => {
     expect(paysOrDeletes({ name })).toBe(false);
   });
 });

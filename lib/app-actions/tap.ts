@@ -58,11 +58,11 @@ const PAYROLL_VERBS = words('RUN RUNS CREATE CREATES SUBMIT SUBMITS APPROVE PROC
 /** A word before "MCP" that says what is done: then nothing before it is only the App's name. */
 const DOING = words('REFUND TRANSFER CHECKOUT SUBSCRIBE CHARGE TRADE SWAP DEPOSIT DROP SEND SENDS WIRE ADD LOAD FUND RENEW BOOK UPGRADE EMPTY RUN');
 
-/** Whether "remove" only takes something off that can be put back. `rest` is what follows the word. */
+/** Whether "remove" only takes something off that can be put back. `rest` is what follows the word, or what is before it when nothing does. */
 function putBack(rest: readonly string[]): boolean {
   const from = rest.indexOf('FROM');
   const what = (from < 0 ? rest : rest.slice(0, from)).filter((word) => word !== 'ID' && word !== 'IDS');
-  const by = what.findIndex((word) => word === 'BY' || word === 'WITH' || word === 'WHERE' || word === 'MATCHING');
+  const by = what.findIndex((word) => word === 'BY' || word === 'FOR' || word === 'WITH' || word === 'WHERE' || word === 'MATCHING');
   const head = (by < 0 ? what : what.slice(0, by)).at(-1);
   if (head && PUT_BACK.has(head)) return true;
   if (from < 0) return false;
@@ -120,7 +120,7 @@ export function actionWords(name: string, app?: string | null): string[] {
     if ((word === 'SUBSCRIBE' || word === 'SUBSCRIBES' || word === 'SUBSCRIPTION' || word === 'SUBSCRIPTIONS') && has(FOLLOWED)) return 'FOLLOW';
     if ((word === 'SWAP' || word === 'SWAPS') && then(words('COLUMN COLUMNS ROW ROWS SLIDE SLIDES PAGE PAGES'))) return 'MOVE';
     // "Remove a tag", "remove a file from a folder": it can be put back. Out of the trash, it can't
-    if ((word === 'REMOVE' || word === 'REMOVES') && !has(words('TRASH')) && putBack(rest)) return 'TAKE';
+    if ((word === 'REMOVE' || word === 'REMOVES') && !has(words('TRASH')) && putBack(rest.length > 0 ? rest : joined.slice(Math.max(0, at - 1), at))) return 'TAKE';
     return word;
   });
 }
