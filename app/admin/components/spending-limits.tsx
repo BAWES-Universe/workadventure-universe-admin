@@ -112,14 +112,15 @@ function People({ report }: { report: AppUseReport }) {
       {report.people.length === 0 && <p className="text-sm text-muted-foreground">Nobody has used an App that Universe pays for this month.</p>}
       {report.people.map((person) => {
         const line = stoppedLine(person);
-        const share = report.memberLimitMicros ? Math.min(100, (person.usedMicros / report.memberLimitMicros) * 100) : person.atLimit ? 100 : 0;
+        // Their own limit, extra included: the bar and the figure beside it are what the limit itself counts
+        const share = person.limitMicros ? Math.min(100, (person.usedMicros / person.limitMicros) * 100) : person.atLimit ? 100 : 0;
         return (
           <div key={person.id} className="grid gap-1.5 rounded-[14px] border border-border bg-card px-3.5 py-3" data-testid="app-use-person">
             <div className="flex flex-wrap items-baseline justify-between gap-x-3">
               <strong className="min-w-0 truncate text-sm font-semibold">{person.name}</strong>
               <span className="text-sm font-bold">
                 {dollars(person.usedMicros)}
-                {report.memberLimitMicros !== null && <span className="font-normal text-muted-foreground"> of {dollars(report.memberLimitMicros)}</span>}
+                {person.limitMicros !== null && <span className="font-normal text-muted-foreground"> of {dollars(person.limitMicros)}</span>}
               </span>
             </div>
             <div className="h-1.5 overflow-hidden rounded-full bg-foreground/10">
@@ -170,11 +171,20 @@ export function SpendingLimits({ part, settings, onSave, saves = 0 }: { part: 'a
   const save = (id: string, value: number) => onSave({ [id]: value < 0 ? null : Math.round(value * scaleOf(id)) });
 
   if (!settings) return null;
+  // Figures from before a read that failed are not shown as this month's
+  const current = reportFailed ? null : report;
   if (part === 'computers') return <LimitGroup title="Computers, shared limits" limits={computerSharedRows(settings)} onChange={save} />;
-  if (part === 'speech') return <LimitGroup title="Speech on Universe AI" limits={speechRows(settings, report)} onChange={save} />;
+  if (part === 'speech') {
+    return (
+      <>
+        <LimitGroup title="Speech on Universe AI" limits={speechRows(settings, current)} onChange={save} />
+        {reportFailed && <LoadError label="this month’s speech use" retry={loadReport} />}
+      </>
+    );
+  }
   return (
     <>
-      <LimitGroup title="Apps, this month" note={report ? `Starts again on ${day(report.month.end)}.` : undefined} limits={appLimitRows(settings, report)} onChange={save} />
+      <LimitGroup title="Apps, this month" note={current ? `Starts again on ${day(current.month.end)}.` : undefined} limits={appLimitRows(settings, current)} onChange={save} />
       {reportFailed ? <LoadError label="this month’s App use" retry={loadReport} /> : report ? <People report={report} /> : <LoadingRows label="this month’s App use" rows={2} />}
     </>
   );

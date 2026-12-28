@@ -10,6 +10,9 @@ CREATE TABLE "limit_extras" (
     "starts_at" TIMESTAMP(3) NOT NULL,
     "ends_at" TIMESTAMP(3) NOT NULL,
     "given_by_id" TEXT NOT NULL,
+    -- "End it now": when, and by whom. The day it was to end stays in ends_at
+    "ended_at" TIMESTAMP(3),
+    "ended_by_id" TEXT,
 
     CONSTRAINT "limit_extras_pkey" PRIMARY KEY ("grant_key"),
     CONSTRAINT "limit_extras_amount_check" CHECK ("amount" > 0),

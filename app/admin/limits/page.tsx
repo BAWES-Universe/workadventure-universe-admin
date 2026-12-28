@@ -32,10 +32,14 @@ interface Typed {
   stat?: RanOut;
 }
 
+/** The figure as it is saved, or null when it is not one: a number too large once scaled would be sent as nothing, and clear the limit. */
 const wholeOf = (scale: number) => (text: string) => {
-  const value = Number(text.trim());
-  return text.trim() !== '' && Number.isFinite(value) && value >= 0 ? Math.round(value * scale) : null;
+  const value = Math.round(Number(text.trim()) * scale);
+  return text.trim() !== '' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 };
+
+/** Two decimals, and more for a limit so small it would read as 0. */
+const gigabytesText = (gigabytes: number) => String(gigabytes > 0 && gigabytes < 0.01 ? +gigabytes.toPrecision(2) : +gigabytes.toFixed(2));
 
 /** A limit may be 0 (it stops that thing), which `microsOfDollars` does not take: it reads amounts to give. */
 const dollarsOrZero = (text: string) => (/^\$?0+(\.0{1,2})?$/.test(text.trim()) ? 0 : microsOfDollars(text));
@@ -60,7 +64,7 @@ function typedRows(data: LimitsOverview): Partial<Record<Exclude<Open, null>, Ty
       title: 'Files for each person',
       description: 'How much one person may keep of the files their Bricks’ jobs made.',
       unit: 'GB',
-      saved: data.each.files === null ? '' : String(+(data.each.files / gigabyte).toFixed(2)),
+      saved: data.each.files === null ? '' : gigabytesText(data.each.files / gigabyte),
       read: wholeOf(gigabyte),
       url: '/api/admin/workbench',
       field: 'maxKeptBytesPerPerson',
@@ -100,6 +104,8 @@ function TypedSheet({ row, onClose, onSaved }: { row: Typed | null; onClose: () 
 
   async function save() {
     if (!row || value === null) return;
+    // What was shown is rounded: saved as typed back, it would move the limit nobody touched
+    if (text === row.saved) return onClose();
     setSaving(true);
     const result = await sendJson(row.url, 'PATCH', { [row.field]: value });
     setSaving(false);
@@ -121,7 +127,6 @@ function TypedSheet({ row, onClose, onSaved }: { row: Typed | null; onClose: () 
             save();
           }}
         >
-          <p className="text-sm text-muted-foreground">{row.description}</p>
           <div className="flex items-center gap-3">
             <Input className="h-12" inputMode="decimal" aria-label={row.title} placeholder="Type an amount" value={text} onChange={(event) => setText(event.target.value)} />
             <span className="whitespace-nowrap text-sm text-muted-foreground">{row.unit}</span>

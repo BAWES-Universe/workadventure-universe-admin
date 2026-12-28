@@ -3910,6 +3910,27 @@ run('the bounded Instant executor, in a real database', () => {
       expect((await getInstantPause()).paused).toBe(false);
     });
 
+    it('a run that turns a day old while its log is being read is let go before its cost can pause Instant', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 23 * 60 * MIN);
+      await age(row.id, at);
+      const line = { ...p.line(row.providerUserId, 'success', Number(row.topMicros) * 2), atMs: at.getTime() };
+      // Half a second short of a day when the look begins, and the log takes a second to answer
+      p.instant.findLogs.mockImplementation((async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        return [line];
+      }) as never);
+      await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: new Date(at.getTime() + 24 * 60 * MIN - 500) });
+      expect(p.instant.findLogs).toHaveBeenCalled();
+      expect(await runOf(row.id)).toMatchObject({ customerState: 'released', customerMicros: BigInt(0), detail: { old: true } });
+      expect((await getInstantPause()).paused).toBe(false);
+    });
+
     it('a run too old to be looked for again books the charge its line already shows', async () => {
       await setLimits();
       const p = fakeProvider();

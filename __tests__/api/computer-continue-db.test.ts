@@ -446,6 +446,8 @@ run('"try again" carries on in the same conversation (piece 8), in a real databa
       const again = await tryAgain(sara, old, minutes(6), { startKey: key() });
       expect(again).toMatchObject({ ok: true, continued: true, job: { status: 'queued', queuedFor: 'allowance' } });
       if (again.ok) expect(await roomsOf(again.job.id)).toHaveLength(0);
+      // Kept, so the Limits page can count who their own month turned away, once
+      expect(await prisma.limitStop.findMany({ where: { personId: sara.id }, select: { product: true, reason: true, times: true } })).toEqual([{ product: 'computer', reason: 'person', times: 1 }]);
     });
   });
 

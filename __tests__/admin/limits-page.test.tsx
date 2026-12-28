@@ -23,7 +23,7 @@ const overview = {
     { key: 'voice', limit: 0, used: 0 },
     { key: 'gifts', limit: 1_000_000, used: 999_999 },
   ],
-  stats: { appUses: { ranOut: 2, of: 140, period: 'last month', middleShare: 0.2 } },
+  stats: { appUses: { count: 2, of: 140, period: 'last month', most: 'under_a_third' } },
 };
 
 const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
@@ -54,6 +54,8 @@ describe('Limits page', () => {
     render(<LimitsPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'Change App uses: $2 a month' }));
     const sheet = await screen.findByRole('dialog');
+    const about = document.getElementById(sheet.getAttribute('aria-describedby') as string)?.textContent as string;
+    expect(within(sheet).getAllByText(about)).toHaveLength(1);
     expect(within(sheet).getByTestId('limits-ran-out').textContent).toContain('2 of 140 people ran out last month. Most used less than a third.');
     fireEvent.change(within(sheet).getByRole('textbox', { name: 'App uses for each person' }), { target: { value: '3.50' } });
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
@@ -77,6 +79,15 @@ describe('Limits page', () => {
     fireEvent.change(within(sheet).getByRole('textbox', { name: 'Voice, everyone together' }), { target: { value: '90' } });
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/meter-settings', expect.objectContaining({ body: JSON.stringify({ speechCeilingSeconds: 5400 }) })));
+  });
+
+  it('saving a box nobody changed writes nothing, so a rounded figure never moves the limit', async () => {
+    render(<LimitsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change Files: 1 GB' }));
+    const sheet = await screen.findByRole('dialog');
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/admin/workbench', expect.anything());
   });
 
   it('sends someone who may not see it away', async () => {

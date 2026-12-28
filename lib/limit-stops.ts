@@ -3,6 +3,13 @@ import { prisma } from '@/lib/db';
 /** Why a use was turned away: the person's own monthly limit, everyone's, or a limit nobody has set. */
 export type LimitStopReason = 'person' | 'month' | 'not_set';
 
+/** From when stops are on record; null when that is not known. A migration writes it, once. */
+export async function stopsRecordedFrom(): Promise<Date | null> {
+  const row = await prisma.appSetting.findUnique({ where: { key: 'limitStopsSince' } });
+  const at = typeof row?.value === 'string' ? new Date(row.value) : null;
+  return at && !Number.isNaN(at.getTime()) ? at : null;
+}
+
 /**
  * Keeps that a monthly limit turned a use away, so an admin can see it without reading logs or the database. Counted by day, person,
  * Brick, product, item and reason: a Brick that keeps trying adds to one row. Never a reason the answer to the Brick fails: if it
