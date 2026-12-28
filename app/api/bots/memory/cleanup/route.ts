@@ -117,7 +117,7 @@ export async function DELETE(request: NextRequest) {
         return NextResponse.json(
           {
             error: cutoff
-              ? 'The clean-up stopped. Check the date before trying again.'
+              ? 'The clean-up stopped. Check the number of days before trying again.'
               : '“Delete all” stopped before it finished. If you try again, you’ll also delete anything saved since the last attempt.',
           },
           { status: 500, headers: corsHeaders(request) },

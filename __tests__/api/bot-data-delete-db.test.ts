@@ -1032,7 +1032,7 @@ run('bot data goes for good (real database)', () => {
 
   it.each([
     ['deleteAll=true', '“Delete all” stopped before it finished. If you try again, you’ll also delete anything saved since the last attempt.'],
-    ['olderThanDays=30', 'The clean-up stopped. Check the date before trying again.'],
+    ['olderThanDays=30', 'The clean-up stopped. Check the number of days before trying again.'],
   ])('says that it stopped when a later group of a clean-up fails (%s)', async (query, message) => {
     const many = Array.from({ length: 1001 }, () => randomUUID()).sort();
     await prisma.bot.createMany({ data: many.map((id) => ({ id, roomId, name: 'Guide', createdById: ownerId })) });
