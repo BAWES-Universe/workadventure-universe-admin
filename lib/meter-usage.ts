@@ -4,7 +4,7 @@ import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
 import { openRequestFor } from '@/lib/meter-requests';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
-import { nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
+import { monthOf, nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
 import { activityFor, type ActivityItem } from '@/lib/task-receipts';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { creditUsage, type CreditEntry, type MoneyLine, type Unavailable } from '@/lib/credit-usage';
@@ -46,7 +46,7 @@ export interface ComputerBar {
   unlimited: boolean;
   /** They have asked and nobody has answered yet. */
   asked: boolean;
-  /** "Ask for more" is only offered when the allowance ran out. */
+  /** "Ask for more" is offered when the allowance ran out, or a job waits or stopped because what is left was too little for it. */
   canAskForMore: boolean;
   /** The same allowance in dollars (omitted while extra usage lifts the member's own limit). */
   kind?: 'monthly';
@@ -113,6 +113,18 @@ async function usesComputer(personId: string): Promise<boolean> {
   return !!found;
 }
 
+/** A computer job of theirs that is in line, or paused, until there is more of the month. */
+async function waitsForMonth(personId: string): Promise<boolean> {
+  const found = await prisma.computerJob.findFirst({ where: { personId, status: 'queued', OR: [{ queuedFor: 'allowance' }, { queuedFor: 'paused', pausedWhy: 'allowance' }] }, select: { id: true } });
+  return !!found;
+}
+
+/** A job of theirs that the month's end stopped, this month. */
+async function stoppedByMonth(personId: string, now: Date): Promise<boolean> {
+  const found = await prisma.computerJob.findFirst({ where: { personId, status: 'stopped', endedBy: 'allowance', endedAt: { gte: monthOf(now).start } }, select: { id: true } });
+  return !!found;
+}
+
 /** The bytes a person's Bricks keep: the newest size recorded for each of their Bricks, since a disk is a level. */
 async function storedBytes(personId: string): Promise<number> {
   const rows = await prisma.$queryRaw<{ bytes: bigint | null }[]>`
@@ -137,7 +149,8 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
   let storage: MemberUsage['storage'] = null;
   // A computer part that cannot be read says so and leaves the others as they are: the bar and the credit above are what the person came for
   try {
-  if (await usesComputer(personId)) {
+  const waits = await waitsForMonth(personId);
+  if (waits || (await usesComputer(personId))) {
     // Read strictly: a failed read must reach the catch below and show the computer part as unavailable, not leave it out as "no allowance"
     const settings = await getMeterSettingsStrict();
     // The allowance, the grant it was worked from and the room held are read from one snapshot, so an admin changing a grant between
@@ -167,7 +180,8 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
         startsAgainAt: nextMonthStart(now).toISOString(),
         unlimited: allowance.unlimited,
         asked,
-        canAskForMore: words === 'out',
+        // A little left can still be too little for a job: one that waits for the month, or that its end stopped, can ask too
+        canAskForMore: words === 'out' || (!allowance.unlimited && (waits || (!grant && words !== 'plenty' && (await stoppedByMonth(personId, now))))),
         ...(allowance.unlimited ? {} : { kind: 'monthly' as const, availableMicros: available, totalMicros: total, inProgressMicros: Number(inProgress._sum.amountMicros ?? 0), renewsAt: nextMonthStart(now).toISOString(), unavailable: false as const }),
       };
     }
