@@ -67,6 +67,33 @@ describe('due times', () => {
 });
 
 describe('hours a clock change skips', () => {
+  const runs = (from: string, to: string, minutes: number, zone: string, after: string, count: number) => {
+    const cadence = readCadence({ type: 'every', minutes, from, to })!;
+    const out: (string | null)[] = [];
+    let due = firstDue(cadence, zone, new Date(after));
+    while (due && out.length < count) {
+      out.push(iso(due));
+      due = nextDue(cadence, zone, due, due);
+    }
+    return out;
+  };
+
+  it('never runs two closer than the step when clocks jump forward: the moved one is left out', () => {
+    // 28 Mar 2027: 01:30 never happens and would run at 02:00, half an hour before the 02:30 one
+    expect(runs('00:30', '03:30', 60, 'Europe/London', '2027-03-28T00:00:00Z', 4)).toEqual(['2027-03-28T00:30:00.000Z', '2027-03-28T01:30:00.000Z', '2027-03-28T02:30:00.000Z', '2027-03-28T23:30:00.000Z']);
+    // Every two hours, 02:30 exists but is only one hour after 00:30
+    expect(runs('00:30', '04:30', 120, 'Europe/London', '2027-03-28T00:00:00Z', 2)).toEqual(['2027-03-28T00:30:00.000Z', '2027-03-28T03:30:00.000Z']);
+  });
+
+  it('runs a time that happens twice once when clocks go back', () => {
+    // 31 Oct 2027: 01:30 happens twice, and runs the first time
+    expect(runs('00:30', '03:30', 60, 'Europe/London', '2027-10-30T23:00:00Z', 4)).toEqual(['2027-10-30T23:30:00.000Z', '2027-10-31T00:30:00.000Z', '2027-10-31T02:30:00.000Z', '2027-10-31T03:30:00.000Z']);
+  });
+
+  it('leaves a zone whose clocks never change as it was', () => {
+    expect(runs('00:30', '03:30', 60, 'Asia/Kuwait', '2027-03-27T21:00:00Z', 5)).toEqual(['2027-03-27T21:30:00.000Z', '2027-03-27T22:30:00.000Z', '2027-03-27T23:30:00.000Z', '2027-03-28T00:30:00.000Z', '2027-03-28T21:30:00.000Z']);
+  });
+
   it('names no time outside them: the next ones are the first', () => {
     // Europe/London 28 Mar 2027: 01:00 jumps to 02:00, so 01:10 to 01:50 never happens that night
     const cadence = readCadence({ type: 'every', minutes: 20, from: '01:10', to: '01:50' })!;
