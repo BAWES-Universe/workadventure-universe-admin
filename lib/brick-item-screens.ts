@@ -22,6 +22,8 @@ export interface ScreenItem extends ItemView {
   computerAvailable: boolean;
   /** While a goal waits for its owner's answer: what it found when it asked, as said in their chat. Null until the question went out. */
   asked: string | null;
+  /** Which question is open: the run that asks it, as its chat message names it. An answer sends it back. Null when none is open. */
+  askRun: string | null;
   /** The checks a goal set for itself, nested under it so a person sees one goal, not its machinery. */
   checks: ItemView[];
 }
@@ -40,11 +42,12 @@ export async function itemsForScreen(ownerId: string, brickId?: string): Promise
   });
   const views = rows.map((row) => ({ view: viewOf(row), brickName: row.bot.name, computerAvailable: !!row.bot.computer?.enabled }));
   const askedBy = await askedOf(rows);
+  const askRuns = new Map(rows.map((row) => [row.id, row.askKind ? row.askRunId : null]));
   const checks = new Map<string, ItemView[]>();
   for (const { view } of views) if (view.parentId) checks.set(view.parentId, [...(checks.get(view.parentId) ?? []), view]);
   return views
     .filter(({ view }) => !view.parentId)
-    .map(({ view, brickName, computerAvailable }) => ({ ...view, brickName, computerAvailable, group: groupOf(view), asked: askedBy.get(view.id) ?? null, checks: checks.get(view.id) ?? [] }));
+    .map(({ view, brickName, computerAvailable }) => ({ ...view, brickName, computerAvailable, group: groupOf(view), asked: askedBy.get(view.id) ?? null, askRun: askRuns.get(view.id) ?? null, checks: checks.get(view.id) ?? [] }));
 }
 
 /** What each open question found, by item: the result of the run that asked it, once the question is out (`askToldAt`). */
