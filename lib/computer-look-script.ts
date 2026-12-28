@@ -1139,6 +1139,9 @@ def only_name(info):
     # A file that may be looked at: an ordinary one, with this as its only name
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
+# How far down a folder tree is gone: each step down holds a folder open and a level of the walk, so a tree made very deep would end the walk with no answer
+WALK_DEPTH = 64
+
 def walk(base, state):
     seen = 0
     # The folder asked for is opened the checked way, and each one under it from the one above: a link put in the way is not followed
@@ -1148,7 +1151,14 @@ def walk(base, state):
         return
     try:
         for root, dirs, files, here in os.fwalk('.', dir_fd=top, follow_symlinks=False):
+            # Asked at every folder, so that folders with no file in them are counted against the time too
+            if time.time() > UNTIL:
+                state['cut'] = True
+                return
             dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in SKIP)
+            if dirs and root.count(os.sep) >= WALK_DEPTH:
+                dirs[:] = []
+                state['cut'] = True
             for name in files:
                 seen += 1
                 if seen > 50000 or time.time() > UNTIL:

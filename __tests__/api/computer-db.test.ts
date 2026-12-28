@@ -621,6 +621,20 @@ run('a Brick’s computer, in a real database', () => {
       expect(JSON.stringify(kept)).not.toContain('older.pdf');
     }, 30_000);
 
+    it('of two lists the one whose read began later is kept, also when the other took longer to come back', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      provider.execAnswer = (command) => (command === 'universe-clean' ? { stdout: 'cleaned=1\n' } : {});
+      const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!job.ok) throw new Error('no');
+      // Kept from a read that began before this one and came back after this one began
+      const slow = { items: [{ path: 'older.pdf', bytes: 1, modifiedAt: new Date().toISOString() }], more: false, began: new Date(Date.now() - 60_000).toISOString(), listedAt: new Date(Date.now() + 60_000).toISOString() };
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesList: slow } });
+      provider.execAnswer = (command) => (command === FILES_LIST_COMMAND ? { stdout: '4\t1000000000\tnewer.pdf\n' } : command === 'universe-clean' ? { stdout: 'cleaned=1\n' } : {});
+      await finishJob(job.job.id, 'done', minutes(1));
+      expect((await computerView(sara.brickId, sara.id))?.files.list?.items.map((entry) => entry.path)).toEqual(['newer.pdf']);
+    }, 30_000);
+
     it('a late list never replaces one kept while it was being read', async () => {
       const sara = await person('sara');
       await giveComputer(sara.brickId, sara.id);

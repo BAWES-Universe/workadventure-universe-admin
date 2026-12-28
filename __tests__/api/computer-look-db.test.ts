@@ -413,6 +413,29 @@ run('a Brick looks at its own computer, in a real database', () => {
     });
   }, 20_000);
 
+  it('a fence is held twice: losing the marking connection, with no way back, leaves no moment without its mark', async () => {
+    await resetLookMarksForTests();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let started = false;
+    const running = withLooksHeldOff('cut-off-fence', async () => { started = true; await gate; return 'done'; });
+    for (let i = 0; i < 100 && !started; i++) await pause(20);
+    await cutOff(async (marks) => {
+      for (let i = 0; i < 100 && (await marks()) !== 2; i++) await pause(20);
+      expect(await marks()).toBe(2);
+      // The marking connection only (idle): the pool's holds its mark inside a transaction
+      await prisma.$queryRaw`SELECT pg_terminate_backend(a.pid) FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid WHERE l.locktype = 'advisory' AND a.datname = current_database() AND a.state = 'idle'`;
+      for (let i = 0; i < 20; i++) {
+        expect(await marks()).toBe(1);
+        await pause(20);
+      }
+      release();
+      expect(await running).toBe('done');
+      await pause(300);
+      expect(await marks()).toBe(0);
+    });
+  }, 20_000);
+
   it('many fences whose marks cannot be taken never use up the pool', async () => {
     await resetLookMarksForTests();
     await cutOff(async (marks) => {

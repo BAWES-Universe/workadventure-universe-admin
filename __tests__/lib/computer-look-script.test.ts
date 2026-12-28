@@ -87,6 +87,21 @@ describe('a look at the computer', () => {
     }
   });
 
+  it('answers about a folder tree made very deep: it stops going down, and says not everything was looked at', () => {
+    mkdirSync(join(home, 'Deep', 'd/'.repeat(1100)), { recursive: true });
+    writeFileSync(join(home, 'Deep/top.txt'), 'deep-marker\n');
+    writeFileSync(join(home, 'Deep', 'd/'.repeat(70), 'far.txt'), 'deep-marker\n');
+    try {
+      const listed = run({ verb: 'files', path: 'Deep' });
+      expect(paths(listed)).toEqual(['Deep/top.txt']);
+      expect(listed.more).toBe(true);
+      expect(run({ verb: 'search', query: 'deep-marker' }).more).toBe(true);
+      expect(run({ verb: 'files', query: 'notes.txt' }).items).toHaveLength(1);
+    } finally {
+      execFileSync('rm', ['-rf', join(home, 'Deep')]);
+    }
+  });
+
   describe('a file with more than one name', () => {
     const made = ['.config/browser/prefs.txt', 'Outputs/prefs-copy.txt', 'Outputs/copy.txt', 'Outputs/clip.wav'];
     beforeAll(() => {

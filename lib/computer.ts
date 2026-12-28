@@ -3200,10 +3200,11 @@ async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[], atEn
 
 /**
  * Keeps a list of files taken as a job ended. The inventory is carried over from the row as it is at this write, not as it was read before: an earlier job's read may have landed
- * since. A list kept from after this read `began` is newer than this one and stays.
+ * since. When its read `began` is kept with it: of two lists the one whose read began later is the newer, however long either took (one kept without it goes by when it was listed).
  */
 async function keepFilesList(botId: string, providerRef: string, taken: FilesList, began: string = taken.listedAt): Promise<void> {
-  await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${JSON.stringify(taken)}::jsonb ELSE jsonb_set(${JSON.stringify(taken)}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND COALESCE("files_list"::jsonb ->> 'listedAt', '') <= ${began}`;
+  const kept = JSON.stringify({ ...taken, began });
+  await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${kept}::jsonb ELSE jsonb_set(${kept}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND COALESCE("files_list"::jsonb ->> 'began', "files_list"::jsonb ->> 'listedAt', '') <= ${began}`;
 }
 
 /** How many more times a list that had to wait for the person to leave the computer asks for it back, each as long as their input can run. */

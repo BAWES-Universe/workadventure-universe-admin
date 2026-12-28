@@ -10,9 +10,9 @@ import { prisma } from '@/lib/db';
  * A server holds all its marks on ONE connection of its own. This process keeps the list of marks it wants, and one step at a time makes the connection agree with that list:
  * takes what is missing, lets go of what is no longer wanted. A connection that does not answer is thrown away and the wanted marks are taken on a new one at once; only then is
  * the old session ended, so no mark is left behind and none that is still wanted stays lost. The marks are shared and nobody ever asks for one alone, so taking one never
- * waits for another holder; the app's own pool is not touched and no transaction is held open. The one exception: a mark that cannot be taken on that connection (a fence's), or
- * is lost from it while its look runs, is held by a transaction of the pool instead, a few at most at once; with none free it is asked again for as long as the
- * look or the fence runs.
+ * waits for another holder; a look does not touch the app's own pool and holds no transaction open. Two exceptions, each a transaction of the pool, a few at most at once (with
+ * none free it is asked again for as long as the look or the fence runs): a look's mark that is lost from that connection while its look runs, and a fence's mark, which is
+ * held this second way for as long as the fence runs.
  */
 const lookKey = (botId: string): string => `computer-look:${botId}`;
 const fenceKey = (botId: string): string => `computer-look-fence:${botId}`;
@@ -274,14 +274,15 @@ function ending(): { ended: Promise<void>; end: () => void } {
 
 /**
  * The same mark, held by a transaction of the app's pool until `ended`. With as many held that way as may be, or no transaction to be had, it is tried again until then.
- * `held` is called once the mark is there.
+ * `held` is called once the mark is there; `covered` says the mark is held elsewhere for now, and then not having it here is not worth saying.
  */
-async function holdByThePool(key: string, ended: Promise<void>, held: () => void = () => undefined): Promise<void> {
+async function holdByThePool(key: string, ended: Promise<void>, held: () => void = () => undefined, covered: () => boolean = () => false): Promise<void> {
   let over = false;
   void ended.then(() => { over = true; });
   let told = false;
   const sayOnce = (why: string): void => {
-    if (!told) console.error('[Computer] Could not hold a mark yet:', why);
+    if (told || covered()) return;
+    console.error('[Computer] Could not hold a mark yet:', why);
     told = true;
   };
   while (!over) {
@@ -309,24 +310,30 @@ async function holdByThePool(key: string, ended: Promise<void>, held: () => void
   }
 }
 
-/** Runs a fence while no look may start on any server. A fence is never stopped by this: when it cannot be marked in time, it runs without, and is marked as soon as it can be. */
+/**
+ * Runs a fence while no look may start on any server. A fence is never stopped by this: when it cannot be marked in time, it runs without, and is marked as soon as it can be.
+ * Its mark is held twice from the start, on the marking connection and by the pool: a look asks only once whether a fence runs, so losing either one must not open a gap while it is taken again.
+ */
 export async function withLooksHeldOff<T>(botId: string, run: () => Promise<T>): Promise<T> {
-  const fence = mark(fenceKey(botId));
+  const key = fenceKey(botId);
+  const fence = mark(key);
   const { ended, end } = ending();
-  let spare: Promise<void> | null = null;
+  let held: () => void = () => undefined;
+  const inPool = new Promise<void>((resolve) => { held = resolve; });
+  // With every place in the pool taken, the fence stands on its connection's mark: that is said only when it has no mark at all
+  const spare = holdByThePool(key, ended, held, () => connection?.keys.has(key) ?? false);
   try {
     const taken = await fence.taken.then(() => true, (error) => {
       console.error('[Computer] Could not hold looks off a computer:', said(error));
       return false;
     });
-    if (!taken) {
-      // The pool holds it: the fence waits a moment for that, and no longer
-      await within(new Promise<void>((resolve) => { spare = holdByThePool(fenceKey(botId), ended, resolve); }), ANSWER_MS).catch(() => undefined);
-    }
+    // The pool holds it: the fence waits a moment for that, and no longer
+    if (!taken) await within(inPool, ANSWER_MS).catch(() => undefined);
     return await run();
   } finally {
     end();
-    await spare;
+    // A database that does not answer does not hold the fence's own end up
+    await within(spare, ANSWER_MS).catch(() => undefined);
     fence.release();
   }
 }
