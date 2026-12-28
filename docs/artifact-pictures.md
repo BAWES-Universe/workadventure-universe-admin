@@ -99,7 +99,7 @@ those add up, and the service's own `--chromium-max-concurrency` and `--chromium
 it re-reads Docker (unless a `traefik.docker.network` label names one), and the public site times out. That took Orbit
 down on 28 December 2026.
 
-Instead a small forwarder sits on both networks. Orbit finds it on the network it is already on (here `coolify`) under
+Instead a small forwarder sits on both networks (Docker 25 or newer, for two `--network` flags in one `docker run`). Orbit finds it on the network it is already on (here `coolify`) under
 the name `artifact-pictures`, so Orbit's container and its deploys are never touched. Save as
 `/usr/local/lib/artifact-pictures-relay.py` (`chmod 644`):
 
@@ -142,7 +142,7 @@ async def serve(reader, writer):
 
 
 async def main():
-    async with await asyncio.start_server(serve, "0.0.0.0", 3000) as server:
+    async with await asyncio.start_server(serve, None, 3000) as server:
         await server.serve_forever()
 
 
@@ -218,4 +218,5 @@ for host, port in [('172.30.99.5', 3000), ('<forwarder ip on coolify>', 3000), (
 Every line must say `ok`, and `docker exec artifact-pictures uname -r` must end in `gvisor`. Run it again after a restart
 of the server. Then give Orbit the service:
 `ARTIFACT_PICTURES_URL=http://orbit:<password>@artifact-pictures:3000`. Without it, or while the service cannot be reached,
-cards have no picture and nothing else changes.
+cards have no picture and nothing else changes. Set it for runtime only, never
+for the build, so the password does not reach build logs.
