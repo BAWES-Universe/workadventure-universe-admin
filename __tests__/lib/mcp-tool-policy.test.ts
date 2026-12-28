@@ -238,6 +238,7 @@ describe('a server’s state', () => {
     expect(await readServerTools('bot-1', 'srv-1')).toEqual({
       serverId: 'srv-1',
       kind: 'tools',
+      takesDoes: true,
       state: 'notConfirmedYet',
       policyRevision: 1,
       settings: DEFAULT_SETTINGS,

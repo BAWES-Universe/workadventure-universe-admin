@@ -405,6 +405,9 @@ export async function createRequest(
   }
   if (asked) {
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
+  } else if (input.conversationKey.startsWith('reopen:')) {
+    // The card asking a manager to open an App's changed actions again (lib/tool-reopen.ts): they may be away, as for a goal's card
+    waitMinutes = (await getBrickLimits()).scheduledCardWait;
   } else if (input.conversationKey.startsWith('task:')) {
     const itemId = TASK_KEY.exec(input.conversationKey)?.[1];
     if (!itemId) throw new BotActionError(400, 'task_key_invalid', 'A task card names its goal or task');
@@ -651,7 +654,7 @@ export async function extendReview(
     if (used >= MAX_EXTENSIONS) throw new BotActionError(409, 'no_more_time', 'This card cannot wait any longer');
 
     // A card from a goal or task, or one that asks a shared App's owner, has the one wait a super admin set, here too
-    const more = TASK_KEY.test(row.conversationKey) || row.askedByKey ? (await getBrickLimits(tx)).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
+    const more = TASK_KEY.test(row.conversationKey) || row.conversationKey.startsWith('reopen:') || row.askedByKey ? (await getBrickLimits(tx)).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
     const wait = new Date(now.getTime() + minutes(more));
     const until = wait > row.reviewExpiresAt ? wait : row.reviewExpiresAt;
     const won = await move(tx, row, ['waiting'], { reviewExpiresAt: until }, 'extend', input.actorKey, { reviewExpiresAt: { gt: now } });

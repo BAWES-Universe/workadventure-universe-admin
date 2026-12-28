@@ -1,5 +1,6 @@
 import { ensureKeyAppTools } from '@/lib/app-direct/policy';
 import { ensureAppActionTools, hasDuplicateActions, holdsAppActions, isAppActionsConnection, lockGrant } from '@/lib/app-actions/grant';
+import { changedLine, onlyReworded, openerOf, stricterOf, type Reopen, type ReopenAction } from '@/lib/tool-reopen';
 import { appSaysOf, keepOtherRows, TAP_CONNECTION_SELECT, viewOf, type ToolView } from '@/lib/app-actions/tap-facts';
 import { paysOrDeletes, type PayDeleteSetting, type Row } from '@/lib/app-actions/tap';
 import { keepMovedTool, settleOwnAppTools, universeSortsTools } from '@/lib/app-own-tools';
@@ -71,6 +72,9 @@ export const catalogSchema = z
             title: z.string().max(1000).nullish(),
             description: z.string().max(100_000).nullish(),
             fingerprint: z.string().min(1).max(128),
+            /** What it does, apart from its wording (bot server `doesOf`), and its inputs' names. */
+            does: z.string().min(1).max(128).optional(),
+            inputs: z.array(z.object({ name: z.string().min(1).max(120), label: z.string().min(1).max(120) }).strict()).max(100).optional(),
             suggestedHeading: headingSchema.nullish(),
             suggestionSource: z.enum(SUGGESTION_SOURCES).nullish(),
           })
@@ -165,11 +169,13 @@ export interface ToolJson {
   row: Row;
   /** Voice may not run it Right away (a first choice kept an older list's text as it was): choosing its row or itself lifts this. */
   notByVoice?: true;
+  does: boolean;
   /** Unconfirmed, and its owner confirms it by choosing Always (an App with a key on their own Brick). */
   ownerConfirms?: true;
 }
 
 export interface ServerToolsJson {
+  takesDoes: true;
   serverId: string;
   kind: ServerKind;
   /** Not checked yet: an old server that works as it did. Not confirmed yet: tools wait. Confirmed: every tool is. */
@@ -199,6 +205,7 @@ const TOOL_SELECT = {
   movedBy: { select: { name: true } },
   setting: true,
   settingByPerson: true,
+  doesFingerprint: true,
 } as const;
 
 type ToolRow = Prisma.BotMcpToolGetPayload<{ select: typeof TOOL_SELECT }>;
@@ -233,6 +240,8 @@ const toToolJson = (row: ToolRow, view: ToolView, voiceHeld: readonly string[], 
   suggestionSource: row.suggestionSource as ToolJson['suggestionSource'],
   heading: view.heading,
   state: row.confirmedAt ? 'confirmed' : 'notConfirmedYet',
+  // Whether what it does is kept apart from its wording yet: the bot server saves the list again where it is not
+  does: !!row.doesFingerprint,
   confirmedBy: row.confirmedAt ? { name: row.confirmedBy?.name ?? null } : null,
   confirmedAt: row.confirmedAt ? row.confirmedAt.toISOString() : null,
   movedBy: row.movedBy ? { name: row.movedBy.name } : null,
@@ -283,6 +292,7 @@ async function describe(db: Prisma.TransactionClient, serverId: string): Promise
   return {
     serverId,
     kind: kindOf(server),
+    takesDoes: true,
     state: toolsState(server.legacyText, tools),
     policyRevision: server.policyRevision,
     settings,
@@ -337,6 +347,8 @@ export interface CatalogResult extends ServerToolsJson {
   changed: string[];
   /** Tools the server no longer offers. */
   removed: string[];
+  /** Actions visitors used that closed: who to ask to open them again (lib/tool-reopen.ts). */
+  reopen?: Reopen;
 }
 
 /**
@@ -347,7 +359,9 @@ export interface CatalogResult extends ServerToolsJson {
  * list is cut; a bot server that does not say leaves it "not cut".
  */
 export async function syncCatalog(botId: string, serverId: string, body: z.infer<typeof catalogSchema>): Promise<CatalogResult> {
-  return prisma.$transaction(async (tx) => {
+  // What closes that visitors of a room used, gathered in the write and asked about after it (the person is looked up outside)
+  const closed: (ReopenAction & { confirmedById: string })[] = [];
+  const saved = await prisma.$transaction(async (tx): Promise<CatalogResult> => {
     // Held first: a grant brought over to App actions at the same moment is either wholly before this list or wholly after it (Universe
     // settling a person's own App on a read, lib/app-own-tools.ts, holds the same grant)
     await lockGrant(tx, serverId);
@@ -357,8 +371,13 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
     if (kindOf(server) === 'appActions') return { ...(await describe(tx, serverId)), added: [], changed: [], removed: [] };
     const existing = await tx.botMcpTool.findMany({
       where: { serverId },
-      select: { id: true, name: true, fingerprint: true, confirmedAt: true, confirmedById: true, heading: true, personHeading: true, movedById: true, suggestedHeading: true, suggestionSource: true },
+      select: { id: true, name: true, title: true, description: true, fingerprint: true, doesFingerprint: true, inputNames: true, setting: true, confirmedAt: true, confirmedById: true, heading: true, personHeading: true, movedById: true, suggestedHeading: true, suggestionSource: true },
     });
+    // An App of a room Brick itself, open to its visitors: not one a person shared or lent to it, and not a sign-in that is one person's
+    const visited = !server.legacyText && server.bot?.roomId
+      ? await tx.botMcpServer.findUnique({ where: { id: serverId }, select: { audience: true, connection: { select: { mapBotId: true, authType: true, openToVisitors: true } } } })
+      : null;
+    const forVisitors = !!visited && !visited.audience && (!visited.connection || (visited.connection.mapBotId === botId && (visited.connection.authType !== 'oauth' || visited.connection.openToVisitors)));
     const byName = new Map(existing.map((tool) => [tool.name, tool]));
     // On the person's own App a tool Universe confirmed (no person) keeps following the bot server's suggestion, so it is sorted again when a
     // suggestion comes later (lib/app-own-tools.ts); one a person confirmed or moved keeps what they decided
@@ -375,9 +394,23 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
       };
       const suggestion = { suggestedHeading: tool.suggestedHeading ?? null, suggestionSource: tool.suggestionSource ?? null };
       const before = byName.get(tool.name);
+      const doing = tool.does ? { doesFingerprint: tool.does, inputNames: (tool.inputs ?? []).map((input) => input.name) } : {};
       if (!before) {
-        await tx.botMcpTool.create({ data: { serverId, name: tool.name, fingerprint: tool.fingerprint, ...shown, ...suggestion } });
+        await tx.botMcpTool.create({ data: { serverId, name: tool.name, fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing } });
         added.push(tool.name);
+        continue;
+      }
+      // A change that closes it, on an action visitors could use: the person who opened it is asked again
+      const onlyWords = before.fingerprint !== tool.fingerprint && onlyReworded(before, tool);
+      const closes = before.fingerprint !== tool.fingerprint && !onlyWords && forVisitors && !universeSorts && !!before.confirmedById && !!before.heading && before.setting !== 'off' && settingsOf(server)[before.heading as Heading] !== 'off';
+      // With nothing to say what it does now, a tap could not open it: it waits on the App's page
+      if (closes && tool.suggestedHeading) {
+        closed.push({ id: before.id, fingerprint: tool.fingerprint, heading: stricterOf(before.heading as Heading, tool.suggestedHeading), title: (shown.title ?? tool.name).slice(0, 200), line: changedLine(before, tool), confirmedById: before.confirmedById! });
+      }
+      if (onlyWords) {
+        // New words for the same thing: what was confirmed and chosen stays. Cards that waited still close, by the revision
+        await tx.botMcpTool.update({ where: { id: before.id }, data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing } });
+        reworded = true;
       } else if (before.fingerprint !== tool.fingerprint && universeSorts && !server.legacyText && (before.movedById || before.confirmedById) && before.heading) {
         // On a person's own App a tool they moved or confirmed sits, once it changed, under the stricter of their own heading and the rule
         // for the new version, confirmed by Universe (lib/app-own-tools.ts). Their own heading is kept apart, so what they decided is never
@@ -385,14 +418,14 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
         const personHeading = (before.personHeading ?? before.heading) as Heading;
         await tx.botMcpTool.update({
           where: { id: before.id },
-          data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, personHeading, movedById: before.movedById ?? before.confirmedById, heading: keepMovedTool(tool.name, personHeading, suggestion.suggestedHeading as Heading | null, settingsOf(server)), confirmedById: null, confirmedAt: new Date() },
+          data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing, personHeading, movedById: before.movedById ?? before.confirmedById, heading: keepMovedTool(tool.name, personHeading, suggestion.suggestedHeading as Heading | null, settingsOf(server)), confirmedById: null, confirmedAt: new Date() },
         });
         await tx.botMcpTool.updateMany({ where: { id: before.id, setting: { not: 'off' } }, data: { setting: null, settingByPerson: false } });
         reworded = true;
       } else if (before.fingerprint !== tool.fingerprint) {
         await tx.botMcpTool.update({
           where: { id: before.id },
-          data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, heading: null, personHeading: null, movedById: null, confirmedById: null, confirmedAt: null },
+          data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing, heading: null, personHeading: null, movedById: null, confirmedById: null, confirmedAt: null },
         });
         // Its own choice was made for the tool as it was: only an Off stays
         await tx.botMcpTool.updateMany({ where: { id: before.id, setting: { not: 'off' } }, data: { setting: null, settingByPerson: false } });
@@ -409,7 +442,8 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
         // nobody): its heading is worked out again from their own heading when this write settles (lib/app-own-tools.ts keepMovedTool)
         const keptForPerson = universeSorts && !!before.movedById && !before.confirmedById && !!before.confirmedAt;
         const follows = !before.confirmedAt || keptForPerson || (universeSorts && !before.confirmedById && !before.movedById);
-        await tx.botMcpTool.update({ where: { id: before.id }, data: follows ? { ...shown, ...suggestion } : shown });
+        // The same fingerprint: what it does is the same too, so a row without that second one gets it now
+        await tx.botMcpTool.update({ where: { id: before.id }, data: { ...shown, ...(follows ? suggestion : {}), ...doing } });
       }
     }
 
@@ -434,6 +468,11 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
     await settleOwnAppTools(serverId, tx);
     return { ...(await describe(tx, serverId)), added, changed, removed: removed.map((tool) => tool.name) };
   }, GRANT_WRITE);
+  if (closed.length === 0) return saved;
+  const opener = await openerOf(botId, closed.map((tool) => tool.confirmedById));
+  if (!opener) return saved;
+  const named = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { name: true, connection: { select: { name: true } } } });
+  return { ...saved, reopen: { ...opener, appName: named?.connection?.name ?? named?.name ?? 'This App', actions: closed.map(({ id, fingerprint, heading, title, line }) => ({ id, fingerprint, heading, title, line })) } };
 }
 
 export const APP_ACTIONS_DONT_MOVE = 'An App’s actions stay under their heading. Give this one its own choice instead';

@@ -2324,6 +2324,9 @@ model BotMcpTool {
   // A fingerprint of the tool's inputs, labels, server address and account, made by the bot server. A different one means
   // the tool changed and goes back to not confirmed yet.
   fingerprint     String    @db.VarChar(128)
+  // What it does, without its wording (inputs, labels, address): a change of wording alone keeps what was confirmed
+  doesFingerprint String?  @map("does_fingerprint") @db.VarChar(128)
+  inputNames      String[] @default([]) @map("input_names")
   // looksUp | makesNew | changesThings | deletesOrSends; where it came from: server | description | builtIn
   suggestedHeading String?  @map("suggested_heading") @db.VarChar(20)
   suggestionSource String?  @map("suggestion_source") @db.VarChar(20)
