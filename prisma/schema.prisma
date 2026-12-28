@@ -3385,6 +3385,8 @@ model BotFileRemoval {
   // Listed by itself (a Forget, days up, a refused add) rather than asked for: it also waits while a list of what was
   // shared nearby names it
   waitsForLists Boolean @default(false) @map("waits_for_lists")
+  // Until when a list can hold it, set for the files of a deleted room bot; empty is for as long as a list names it
+  listsHoldUntil DateTime? @map("lists_hold_until")
   // First handed to the bot server: from then on nothing may come to name the stored file
   handedAt      DateTime? @map("handed_at")
   // Confirmed gone: the row stays, so nothing comes to name the stored file again
