@@ -26,7 +26,8 @@ export const wordsOf = (p: ProblemRow) => ({ code: p.code ?? '', tool: p.operati
 export function CaseSummary({ p, ar, explain = false }: { p: ProblemRow; ar: boolean; explain?: boolean }) {
   const max = Math.max(1, ...p.trend);
   const t = screenWords(ar);
-  // An earlier report has no code: its own title (fixed words) says which area and failure it is; "Earlier report" is a badge beside it
+  // An earlier report has no code: its own title (fixed words) says which area and failure it is; "Earlier report" is a badge beside it.
+  // That title was kept in English, so in Arabic it is made again from our own fixed words
   const sentence = explain && p.code ? reportSentence(wordsOf(p), ar) : '';
   return <>
     <div className={styles.meta}>
@@ -37,7 +38,7 @@ export function CaseSummary({ p, ar, explain = false }: { p: ProblemRow; ar: boo
       {p.rising && <span>{t.rising}</span>}
       <bdi dir="ltr">{p.operationKey} · {p.code ?? p.failure}</bdi>
     </div>
-    <h2 className={styles.title}>{p.code ? reportHeadline(wordsOf(p), ar) : p.title}</h2>
+    <h2 className={styles.title}>{p.code || ar ? reportHeadline(wordsOf(p), ar) : p.title}</h2>
     {sentence && <p>{sentence}</p>}
     <div className={styles.summary}>
       <div className={styles.meta}>

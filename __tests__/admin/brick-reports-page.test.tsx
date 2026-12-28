@@ -190,6 +190,14 @@ describe('one problem', () => {
     expect(screen.getByText('Earlier report')).toBeTruthy();
   });
 
+  it('names an earlier report in Arabic for an Arabic reader, since its stored title is English', async () => {
+    const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-KW');
+    fetchMock.mockImplementation(() => ok(detail({ code: null, operation: 'open_file', operationKey: 'open_file', failure: 'failed', title: 'Failed: Files' })));
+    render(<BrickReportPage />);
+    expect((await screen.findByRole('heading', { level: 2 })).textContent).toBe('فتح ملف: فشل');
+    language.mockRestore();
+  });
+
   it('shows the release check only for a report of the new kind: an earlier fixed one has no release to verify', async () => {
     fetchMock.mockImplementation(() => ok(detail({ state: 'fixed', code: null, operation: 'none', release: null })));
     const first = render(<BrickReportPage />);
