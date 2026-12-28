@@ -135,9 +135,9 @@ export async function GET(
     // Calls that could not be priced (game #1173), in all and by provider
     let unknownTotal = 0;
     let unknownByProvider = new Map<string, number>();
-    // Millionths of a dollar that are estimates (a call stopped before the provider said what it used), by provider
-    let estimatedTotal = 0;
-    let estimatedByProvider = new Map<string, number>();
+    // Millionths of a dollar by provider: real prices, and apart from them the estimates (a call stopped before the provider said what it used)
+    const pricedByProvider = new Map<string, number>();
+    const estimatedByProvider = new Map<string, number>();
 
     try {
       [usageStats, errorEntries, totalCount] = await Promise.all([
@@ -148,7 +148,6 @@ export async function GET(
             apiCalls: true,
             tokensUsed: true,
             cost: true,
-            costMicros: true,
             durationSeconds: true,
           },
         }),
@@ -168,21 +167,21 @@ export async function GET(
         }),
       ]);
 
-      const unknownRows = await prisma.botsAiUsage.groupBy({
-        by: ['providerId'],
-        where: { ...usageWhere, costBasis: 'unknown' },
-        _sum: { apiCalls: true },
+      // One read for every figure that depends on how a cost was worked out, so real prices and estimates come from the same rows
+      const basisRows = await prisma.botsAiUsage.groupBy({
+        by: ['providerId', 'costBasis'],
+        where: usageWhere,
+        _sum: { apiCalls: true, costMicros: true },
       });
-      unknownByProvider = new Map(unknownRows.map((row) => [row.providerId, Number(row._sum?.apiCalls || 0)]));
+      for (const row of basisRows) {
+        if (row.costBasis === 'unknown') {
+          unknownByProvider.set(row.providerId, Number(row._sum?.apiCalls || 0));
+          continue;
+        }
+        const byProvider = row.costBasis === 'estimated' ? estimatedByProvider : pricedByProvider;
+        byProvider.set(row.providerId, (byProvider.get(row.providerId) ?? 0) + Number(row._sum?.costMicros || 0));
+      }
       unknownTotal = [...unknownByProvider.values()].reduce((sum, calls) => sum + calls, 0);
-
-      const estimatedRows = await prisma.botsAiUsage.groupBy({
-        by: ['providerId'],
-        where: { ...usageWhere, costBasis: 'estimated' },
-        _sum: { costMicros: true },
-      });
-      estimatedByProvider = new Map(estimatedRows.map((row) => [row.providerId, Number(row._sum?.costMicros || 0)]));
-      estimatedTotal = [...estimatedByProvider.values()].reduce((sum, micros) => sum + micros, 0);
 
       // Group by provider for breakdown (can fail if no records, so handle separately)
       try {
@@ -193,7 +192,6 @@ export async function GET(
             apiCalls: true,
             tokensUsed: true,
             cost: true,
-            costMicros: true,
             durationSeconds: true,
           },
         });
@@ -206,7 +204,7 @@ export async function GET(
       // If aggregation fails, use defaults (only _sum is used below)
       console.error('Error in usage aggregation:', aggError);
       usageStats = {
-        _sum: { apiCalls: null, tokensUsed: null, cost: null, costMicros: null, durationSeconds: null },
+        _sum: { apiCalls: null, tokensUsed: null, cost: null, durationSeconds: null },
         _count: { _all: 0 },
         _avg: { apiCalls: null, tokensUsed: null, cost: null, durationSeconds: null, latency: null },
         _min: { apiCalls: null, tokensUsed: null, cost: null, durationSeconds: null, latency: null },
@@ -222,8 +220,8 @@ export async function GET(
       totalCalls: Number(usageStats._sum?.apiCalls || 0),
       totalTokens: Number(usageStats._sum?.tokensUsed || 0),
       // Real prices only: estimates are shown apart. A row has either a price or an old estimate, never both (game #1173)
-      totalCost: (Number(usageStats._sum?.costMicros || 0) - estimatedTotal) / 1e6,
-      estimateCost: estimatedTotal / 1e6,
+      totalCost: [...pricedByProvider.values()].reduce((sum, micros) => sum + micros, 0) / 1e6,
+      estimateCost: [...estimatedByProvider.values()].reduce((sum, micros) => sum + micros, 0) / 1e6,
       oldEstimateCost: usageStats._sum?.cost ? Number(usageStats._sum.cost) : 0,
       unknownCalls: unknownTotal,
       totalDuration: Number(usageStats._sum?.durationSeconds || 0),
@@ -254,7 +252,7 @@ export async function GET(
             providerType: provider?.type || 'unknown',
             calls: Number(providerStat._sum?.apiCalls || 0),
             tokens: Number(providerStat._sum?.tokensUsed || 0),
-            cost: (Number(providerStat._sum?.costMicros || 0) - (estimatedByProvider.get(providerStat.providerId) ?? 0)) / 1e6,
+            cost: (pricedByProvider.get(providerStat.providerId) ?? 0) / 1e6,
             estimateCost: (estimatedByProvider.get(providerStat.providerId) ?? 0) / 1e6,
             oldEstimateCost: providerStat._sum?.cost ? Number(providerStat._sum.cost) : 0,
             unknownCalls: unknownByProvider.get(providerStat.providerId) ?? 0,

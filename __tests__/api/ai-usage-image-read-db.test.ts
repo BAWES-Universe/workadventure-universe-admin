@@ -181,6 +181,14 @@ run('a look Universe AI takes at an image, in a real database', () => {
     expect(stopped).toMatchObject({ basis: 'estimated' });
     const page = await botUsageReport({ id: omar.brickId, createdById: omar.id }, { range: '7d', timeZone: 'UTC' });
     expect(page.totals.replies).toBe(1);
+    // On a key of their own, the estimate is sent apart and never inside the real cost
+    await prisma.botsAiUsage.updateMany({ where: { botId: omar.brickId }, data: { keyOwnerId: omar.id } });
+    const own = await botUsageReport({ id: omar.brickId, createdById: omar.id }, { range: '7d', timeZone: 'UTC' });
+    expect(own.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 1, costMicros: 90, estimateMicros: 250, unpricedReplies: 0 })]);
+    // With no real price beside it, there is no real figure to show
+    await prisma.botsAiUsage.deleteMany({ where: { botId: omar.brickId, error: true } });
+    const only = await botUsageReport({ id: omar.brickId, createdById: omar.id }, { range: '7d', timeZone: 'UTC' });
+    expect(only.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', costMicros: null, estimateMicros: 250, unpricedReplies: 0 })]);
   });
 
   it('shows what a failed reply cost on a person’s own key, without counting it as a reply or a person’s reply', async () => {
@@ -215,7 +223,8 @@ run('a look Universe AI takes at an image, in a real database', () => {
     await report(tala, { costMicros: 100, costBasis: 'priced', inputTokens: 40, outputTokens: 5 });
     await report(tala, { costMicros: 90, costBasis: 'priced', inputTokens: 40, outputTokens: 5, error: true });
     await settle();
-    const [reply, failed] = await prisma.botsAiUsage.findMany({ where: { botId: tala.brickId }, orderBy: { id: 'asc' } });
+    // By what they are, never by id: the two writes finish in either order
+    const [reply, failed] = await Promise.all([false, true].map((error) => prisma.botsAiUsage.findFirstOrThrow({ where: { botId: tala.brickId, error } })));
     // Both on the same day, an hour apart, ending just before now
     const at = new Date(Date.now() - 2 * 60 * 60_000);
     await prisma.botsAiUsage.update({ where: { id: reply.id }, data: { timestamp: at } });

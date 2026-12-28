@@ -17,8 +17,11 @@ export type UsageRange = keyof typeof USAGE_RANGES;
 /** Most people one answer lists; the bot page searches and sorts within them. */
 export const PEOPLE_LISTED = 500;
 
-/** Cost bases that come with a real amount (see the usage route); anything else is an old estimate or not known. */
-const PRICED = ['priced', 'provider', 'override', 'own_computer', 'estimated'];
+/**
+ * Cost bases that come with a real amount (see the usage route). `estimated` (a stopped call) has an amount too, but it is
+ * summed and sent apart; anything else is an old estimate or not known.
+ */
+const PRICED = ['priced', 'provider', 'override', 'own_computer'];
 
 type Group = {
   day: string;
@@ -31,6 +34,7 @@ type Group = {
   replies: number;
   tokens: number;
   cost_micros: number | null;
+  estimate_micros: number | null;
   unpriced: number;
   priced: number;
   first_at: Date;
@@ -89,7 +93,8 @@ export async function botUsageReport(
              (count(*) FILTER (WHERE "error" = false))::int AS replies,
              coalesce(sum("tokens_used") FILTER (WHERE "error" = false OR "key_owner_id" IS NOT NULL), 0)::float8 AS tokens,
              sum("cost_micros") FILTER (WHERE "cost_basis" IN (${Prisma.join(PRICED)}))::float8 AS cost_micros,
-             (count(*) FILTER (WHERE "error" = false AND ("cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join(PRICED)}))))::int AS unpriced,
+             sum("cost_micros") FILTER (WHERE "cost_basis" = 'estimated')::float8 AS estimate_micros,
+             (count(*) FILTER (WHERE "error" = false AND ("cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join([...PRICED, 'estimated'])}))))::int AS unpriced,
              (count(*) FILTER (WHERE ${counted} AND "cost_basis" IN (${Prisma.join(PRICED)})))::int AS priced,
              min("timestamp") FILTER (WHERE ${counted}) AS first_at, max("timestamp") FILTER (WHERE ${counted}) AS last_at,
              max("timestamp") FILTER (WHERE "error" = false) AS last_reply_at
@@ -117,7 +122,7 @@ export async function botUsageReport(
   const guests = { ...emptySplit(), replies: 0 };
   const guestIds = new Set<string>();
   const people = new Map<string, Split & { replies: number; lastAt: Date }>();
-  const ranOn = new Map<string, { kind: 'own-key' | 'universe-ai'; providerId: string | null; replies: number; tokens: number; costMicros: number; unpricedReplies: number; pricedCalls: number; firstAt: Date; lastAt: Date }>();
+  const ranOn = new Map<string, { kind: 'own-key' | 'universe-ai'; providerId: string | null; replies: number; tokens: number; costMicros: number; estimateMicros: number; unpricedReplies: number; pricedCalls: number; firstAt: Date; lastAt: Date }>();
   let replies = 0;
   let tokens = 0;
 
@@ -125,7 +130,7 @@ export async function botUsageReport(
     const split = perDay.get(g.day);
     if (!split) continue;
     // A failed reply is nobody's reply. What its finished calls used and cost is still shown where a person's own key paid for them
-    if (!g.replies && !(g.key_owner_id && (g.tokens > 0 || (g.cost_micros ?? 0) > 0))) continue;
+    if (!g.replies && !(g.key_owner_id && (g.tokens > 0 || (g.cost_micros ?? 0) > 0 || (g.estimate_micros ?? 0) > 0))) continue;
     addTo(split, g.channel, g.replies);
     addTo(channels, g.channel, g.replies);
     replies += g.replies;
@@ -148,11 +153,12 @@ export async function botUsageReport(
     const line = ranOn.get(key) ?? {
       kind: g.key_owner_id ? ('own-key' as const) : ('universe-ai' as const),
       providerId: g.key_owner_id ? g.provider_id : null,
-      replies: 0, tokens: 0, costMicros: 0, unpricedReplies: 0, pricedCalls: 0, firstAt: g.first_at, lastAt: g.last_at,
+      replies: 0, tokens: 0, costMicros: 0, estimateMicros: 0, unpricedReplies: 0, pricedCalls: 0, firstAt: g.first_at, lastAt: g.last_at,
     };
     line.replies += g.replies;
     line.tokens += g.tokens;
     line.costMicros += g.cost_micros ?? 0;
+    line.estimateMicros += g.estimate_micros ?? 0;
     line.unpricedReplies += g.unpriced;
     line.pricedCalls += g.priced;
     if (g.first_at < line.firstAt) line.firstAt = g.first_at;
@@ -211,6 +217,8 @@ export async function botUsageReport(
           tokens: line.tokens,
           // Only a personal key costs its owner anything; Universe AI is free to them. Null when nothing on it had a price.
           costMicros: line.kind === 'own-key' && line.pricedCalls > 0 ? line.costMicros : null,
+          // What stopped replies on it are estimated to have cost, never part of the figure above
+          estimateMicros: line.kind === 'own-key' ? line.estimateMicros : 0,
           unpricedReplies: line.kind === 'own-key' ? line.unpricedReplies : 0,
           firstAt: line.firstAt.toISOString(),
           lastAt: line.lastAt.toISOString(),
