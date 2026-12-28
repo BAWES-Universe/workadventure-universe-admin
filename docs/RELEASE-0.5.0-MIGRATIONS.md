@@ -59,9 +59,8 @@ async function main() {
             const cut = USE_DOMAIN_NAME_IN_PATH ? key.indexOf("/") : -1;
             const headers: Record<string, string> = cut > 0 ? { "x-forwarded-host": key.slice(0, cut) } : {};
             // What the server holds: its own copy for a room edited since it started, else the stored file.
-            const answer = await fetch(`http://localhost:3000/${key.slice(cut + 1)}`, { headers });
-            // A name with a space or other such character is never edited, and is not found at this address.
-            if (answer.status === 404 && /[^!-~]|[#?]/.test(key)) continue;
+            const path = key.slice(cut + 1).replace(/#/g, "%23").replace(/\?/g, "%3F");
+            const answer = await fetch(`http://localhost:3000/${path}`, { headers });
             if (!answer.ok) throw new Error(`the server answered ${answer.status}`);
             const held = await answer.text();
             if (save && !same(await fileSystem.readFileAsString(key).catch(() => ""), held)) {
