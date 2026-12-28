@@ -348,7 +348,12 @@ function RemoveEmojiSheet({ universeId, emoji, onClose, onRemoved }: { universeI
     <FormSheet
       open
       onOpenChange={(open) => !open && onClose()}
-      title={`Remove :${emoji.name}:?`}
+      title={
+        <span className="flex items-center">
+          <span className="mr-2">Remove</span>
+          <Picture src={emoji.url} name={emoji.name} size={32} />?
+        </span>
+      }
       description="Here, messages that used it will show its name instead. Copies already sent can still show elsewhere. This can’t be undone."
     >
       <div className="grid grid-cols-2 gap-3">
