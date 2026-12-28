@@ -76,6 +76,9 @@ it('takes no frame from a message changed after the stack was read, and no key a
   expect(failureCode({ code: 'ERR_BAD_REQUEST', response: { status: 404 } })).toBe('http_404');
   expect(failureCode({ name: 'Agent37Unreached' })).toBe('Agent37Unreached');
   expect(failureCode({ code: '42P01' })).toBe('42P01');
+  expect(failureCode({ code: 'hunter', name: 'Error' })).toBe('Error');
+  expect(failureCode({ code: 'forbidden' })).toBe('forbidden');
+  expect(failureCode({ code: 'not_found' })).toBe('not_found');
 });
 
 it('keeps the place of a frame and nothing else, and no frame of a dependency', () => {
