@@ -57,6 +57,8 @@ run('a Brick in a real database', () => {
     closedRoomBotId = (await roomBot(closedRoomId, 'Atlas')).id;
     const brick = await createBrick({ ownerId: sara, name: 'Brick' });
     brickId = brick.id;
+    // A new Brick starts with short answers, a setting its owner can change
+    expect(brick.behaviorConfig).toEqual({ showToolCalls: true, answerLength: 'short' });
   });
 
   afterAll(async () => {

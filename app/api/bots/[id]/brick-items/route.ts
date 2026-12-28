@@ -31,7 +31,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 /**
  * POST /api/bots/:id/brick-items
  *   { userId, kind: reminder | schedule | watch | goal, words, condition? (watch), outcome? (goal), cadence, timeZone?, waitingFor?, parentId? }
- *   cadence: { type: "once", at } | { type: "daily", time: "07:30", days: [0..6] } | { type: "every", minutes } | { type: "none" }
+ *   cadence: { type: "once", at } | { type: "daily", time: "07:30", days: [0..6] } | { type: "every", minutes, from?: "08:00", to?: "23:00" } | { type: "none" }
  * Answers 201 { item }, or a refusal the Brick says plainly, each with a `code`: needs_time_zone (none kept for this person
  * yet), too_often (with `limit`, the shortest wait in minutes), too_many (with `limit`), past, needs_wait, needs_goal, off.
  */
