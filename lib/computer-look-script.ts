@@ -326,7 +326,8 @@ def record_lines(text):
             if (holds_any(key, PAIR_HINTS) and secret_named(key)) or (named and VALUE_KEY.fullmatch(key)):
                 spans.append((first, last))
 
-    # A frame is [members, the member being read, the word that may be the next name and its line, whether a value is awaited]
+    # A frame is [members, the member being read, the word that may be the next name and its line, whether a value is awaited]. A value is one string or one bracket: what
+    # comes after it is not part of it, so text that only looks like JSON hides no more than the value
     stack, frame, line, comments = [], [[], None, None, False], 0, True
     at = 0
     while True:
@@ -347,15 +348,14 @@ def record_lines(text):
                 at = end + 2
             continue
         if token in ('{', '['):
-            frame[3] = False
             stack.append(frame)
             frame = [[], None, None, False]
         elif token in ('}', ']'):
             judge(frame[0])
             frame = stack.pop() if stack else [[], None, None, False]
             frame[2] = None
-            if frame[1]:
-                frame[1][2] = line
+            if frame[3]:
+                frame[1][2], frame[3] = line, False
         elif token == ',':
             frame[1:] = [None, None, False]
         elif token == ':':
@@ -365,17 +365,15 @@ def record_lines(text):
                 frame[2], frame[3] = None, True
         else:
             said = decoded(token)
-            if frame[1]:
-                frame[1][2] = line
-                if frame[3]:
-                    frame[1][3], frame[3] = said, False
+            if frame[3]:
+                frame[1][2], frame[1][3], frame[3] = line, said, False
             frame[2] = (said, line)
-    # Still open where the text ends: what was read of it counts
+    # Still open where the text ends: what was read of it counts, and a bracket that is a value runs on to there
     while stack:
-        if frame[1]:
-            frame[1][2] = line
         judge(frame[0])
         frame = stack.pop()
+        if frame[3]:
+            frame[1][2] = line
     # Records inside records say the same lines many times over: each is added once
     hidden, done = set(), 0
     for first, last in sorted(spans):

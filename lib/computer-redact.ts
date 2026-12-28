@@ -315,7 +315,10 @@ interface Frame {
 
 const frameOf = (): Frame => ({ members: [], current: null, word: null, awaited: false });
 
-/** The lines of each value that is a secret by its own name, or by the name written beside it in the same record. */
+/**
+ * The lines of each value that is a secret by its own name, or by the name written beside it in the same record. A value is one string or one bracket: what comes after it is not part
+ * of it, so text that only looks like JSON hides no more than the value.
+ */
 function recordLines(text: string): Set<number> {
   const spans: [number, number][] = [];
   const judge = ({ members }: Frame) => {
@@ -340,14 +343,16 @@ function recordLines(text: string): Set<number> {
         reader.lastIndex = end + 2;
       }
     } else if (token === '{' || token === '[') {
-      frame.awaited = false;
       stack.push(frame);
       frame = frameOf();
     } else if (token === '}' || token === ']') {
       judge(frame);
       frame = stack.pop() ?? frameOf();
       frame.word = null;
-      if (frame.current) frame.current.last = line;
+      if (frame.awaited && frame.current) {
+        frame.current.last = line;
+        frame.awaited = false;
+      }
     } else if (token === ',') {
       Object.assign(frame, { current: null, word: null, awaited: false });
     } else if (token === ':') {
@@ -359,21 +364,18 @@ function recordLines(text: string): Set<number> {
       }
     } else if (!token.startsWith('//')) {
       const said = decoded(token);
-      if (frame.current) {
-        frame.current.last = line;
-        if (frame.awaited) {
-          frame.current.said = said;
-          frame.awaited = false;
-        }
+      if (frame.awaited && frame.current) {
+        Object.assign(frame.current, { last: line, said });
+        frame.awaited = false;
       }
       frame.word = { said, line };
     }
   }
-  // Still open where the text ends: what was read of it counts
+  // Still open where the text ends: what was read of it counts, and a bracket that is a value runs on to there
   while (stack.length) {
-    if (frame.current) frame.current.last = line;
     judge(frame);
     frame = stack.pop() as Frame;
+    if (frame.awaited && frame.current) frame.current.last = line;
   }
   // Records inside records say the same lines many times over: each is added once
   const hidden = new Set<number>();

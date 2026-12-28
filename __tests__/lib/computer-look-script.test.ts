@@ -880,6 +880,24 @@ describe('JSON is read by its structure, and a name written with escapes is the 
     }
   });
 
+  it.each([
+    ['a bracket that never closes', '[start\nloaded api_key: ok\nline one\nline two\n'],
+    ['a bracket after the value', '[start\napi_key: ok\n{ more }\nline one\nline two\n'],
+    ['a bracket after the value that never closes', '{ notes\ntoken: ok\n[ more\nline one\nline two\n'],
+  ])('text that only looks like JSON hides no more than the value: %s', (_, content) => {
+    for (const shown of shownAfterYes(content, 'Outputs/app.log.js')) {
+      expect(shown).not.toContain(': ok');
+      expect(shown).toContain('line one\nline two\n');
+    }
+  });
+
+  it.each([
+    ['an open bracket', '{"p\\u0061ssword": [\n"a",\n"hunter22"\n'],
+    ['an open bracket inside another', '{"p\\u0061ssword": {"a": [\n1,\n"hunter22"\n'],
+  ])('a value left open in JSON is hidden to where the text ends: %s', (_, content) => {
+    for (const shown of shownAfterYes(content)) expect(shown).not.toContain('hunter22');
+  });
+
   it('shows no value written beside a name past the part of a very large JSON file that is read whole', () => {
     const rows = `  "${'x'.repeat(100)}",\n`.repeat(40000);
     write('large.json', `[\n${rows}  {\n  "value": "hunter22",\n      "name": "DB_PASSWORD"\n }\n]\n`);
