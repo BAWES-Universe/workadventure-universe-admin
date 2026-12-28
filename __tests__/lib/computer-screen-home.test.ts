@@ -52,6 +52,20 @@ describe('the status the Home page shows', () => {
     expect(homeStatusOf({ name: null, holding: null, last: null, now: NOW })).toMatchObject({ state: 'ready', name: null, title: null });
   });
 
+  it('is in Arabic when the owner plays in Arabic: the page is told, and what Orbit itself writes is Arabic', () => {
+    for (const language of ['ar-SA', 'ar']) {
+      expect(homeStatusOf({ name: 'Brick', holding: job(), last: null, now: NOW, language })).toMatchObject({ lang: 'ar', step: 'Installing Blender 4.5 · الخطوة 2 من 6' });
+      expect(homeStatusOf({ name: 'Brick', holding: job({ status: 'waiting', waitingFor: 'signin' }), last: null, now: NOW, language })).toMatchObject({ lang: 'ar', step: 'بانتظار أن تسجّل الدخول' });
+      expect(homeStatusOf({ name: 'Brick', holding: job({ status: 'waiting', waitingFor: null }), last: null, now: NOW, language })).toMatchObject({ step: 'بانتظارك' });
+      expect(homeStatusOf({ name: 'Brick', holding: null, last: null, now: NOW, language })).toMatchObject({ lang: 'ar', state: 'ready' });
+    }
+    for (const language of ['en-US', 'fr-FR', 'arn', undefined, null, 3]) {
+      const status = homeStatusOf({ name: 'Brick', holding: job(), last: null, now: NOW, language });
+      expect(status).not.toHaveProperty('lang');
+      expect(status.step).toBe('Installing Blender 4.5 · step 2 of 6');
+    }
+  });
+
   it('keeps every text short, on one line, and free of control characters', () => {
     const status = homeStatusOf({ name: 'N'.repeat(300), holding: job({ title: `Line one\nline two\u2028${'t'.repeat(400)}` }), last: null, now: NOW });
     expect(Array.from(status.name!).length).toBeLessThanOrEqual(40);
@@ -89,6 +103,22 @@ describe('the command that writes it on the machine', () => {
     expect(existsSync(`${file}.new`)).toBe(false);
   });
 
+  it('gives a computer with no font for Arabic the English page, and one that has the font the Arabic page', () => {
+    const facts = { name: 'Brick', holding: job({ status: 'waiting', waitingFor: 'signin' }), last: null, now: NOW };
+    const arabic = homeStatusOf({ ...facts, language: 'ar-SA' });
+    const english = homeStatusOf(facts);
+    const file = join(home, '.universe', 'screen', 'now.js');
+    expect(run(homeWriteCommand(arabic, english, 'false'), home).status).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe(homeStatusFile(english));
+    expect(readFileSync(file, 'utf8')).toContain('Waiting for you to sign in');
+    expect(run(homeWriteCommand(arabic, english, 'true'), home).status).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe(homeStatusFile(arabic));
+    // The check the computer runs looks for a font file or asks fontconfig; an English page has nothing to check
+    expect(homeWriteCommand(arabic, english)).toContain('fc-list :lang=ar');
+    expect(homeWriteCommand(english)).not.toContain('fc-list');
+    expect(run(homeWriteCommand(arabic, english), home).status).toBe(0);
+  });
+
   it('replaces the file each time it is written', () => {
     run(homeWriteCommand(homeStatusOf({ name: 'Brick', holding: job(), last: null, now: NOW })), home);
     run(homeWriteCommand(homeStatusOf({ name: 'Brick', holding: null, last: job({ status: 'done' }), now: NOW })), home);
@@ -119,6 +149,12 @@ describe('when it is written', () => {
     expect(mockExec.mock.calls[0][0]).toBe('ref-1');
     expect(mockExec.mock.calls[0][1]).toContain('now.js');
     expect(mockExec.mock.calls[0][2]).not.toHaveProperty('user');
+  });
+
+  it('writes it in the owner’s saved language', async () => {
+    mockDb.bot.findUnique.mockResolvedValue({ name: 'Research Brick', owner: { preferences: [{ value: 'ar-SA' }] } });
+    expect(await showOnScreen('bot-1')).toBe(true);
+    expect(Buffer.from(/printf %s '([^']+)'/.exec(mockExec.mock.calls[0][1])![1], 'base64').toString()).toContain('"lang":"ar"');
   });
 
   it('leaves a machine that is not awake alone (a command would wake it), and one this server does not hold', async () => {

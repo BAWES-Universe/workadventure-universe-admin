@@ -18,6 +18,8 @@ export type ItemGroup = 'progress' | 'scheduled' | 'done';
 export interface ScreenItem extends ItemView {
   brickName: string;
   group: ItemGroup;
+  /** While a goal waits for its owner's answer: what it found when it asked, as said in their chat. Null until the question went out. */
+  asked: string | null;
   /** The checks a goal set for itself, nested under it so a person sees one goal, not its machinery. */
   checks: ItemView[];
 }
@@ -35,11 +37,21 @@ export async function itemsForScreen(ownerId: string, brickId?: string): Promise
     orderBy: [{ nextDueAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }],
   });
   const views = rows.map((row) => ({ view: viewOf(row), brickName: row.bot.name }));
+  const askedBy = await askedOf(rows);
   const checks = new Map<string, ItemView[]>();
   for (const { view } of views) if (view.parentId) checks.set(view.parentId, [...(checks.get(view.parentId) ?? []), view]);
   return views
     .filter(({ view }) => !view.parentId)
-    .map(({ view, brickName }) => ({ ...view, brickName, group: groupOf(view), checks: checks.get(view.id) ?? [] }));
+    .map(({ view, brickName }) => ({ ...view, brickName, group: groupOf(view), asked: askedBy.get(view.id) ?? null, checks: checks.get(view.id) ?? [] }));
+}
+
+/** What each open question found, by item: the result of the run that asked it, once the question is out (`askToldAt`). */
+async function askedOf(rows: { id: string; askKind: string | null; askRunId: string | null; askToldAt: Date | null }[]): Promise<Map<string, string>> {
+  const open = rows.flatMap((row) => (row.askKind && row.askRunId && row.askToldAt ? [{ id: row.id, runId: row.askRunId }] : []));
+  if (open.length === 0) return new Map();
+  const runs = await prisma.brickItemRun.findMany({ where: { id: { in: open.map((one) => one.runId) } }, select: { id: true, result: true } });
+  const said = new Map(runs.map((run) => [run.id, run.result]));
+  return new Map(open.flatMap((one) => { const result = said.get(one.runId); return result ? [[one.id, result] as const] : []; }));
 }
 
 /** One run as "Everything Brick did" lists it. */
@@ -58,9 +70,15 @@ export interface DidRun {
   outcome: 'quiet' | 'spoke' | 'waiting' | null;
   /** The result in a line, or why it failed. */
   result: string | null;
+  /** What the run's message was, in a few words; empty when it sent none or gave none, and for runs from before this was kept. */
+  headline: string | null;
   error: string | null;
   late: boolean;
   fresh: boolean;
+  /** The message this run sent in the Brick's chat, or the one that told the person it failed, so the run can be shown there. */
+  eventId: string | null;
+  /** The person was told in their chat that this run failed. */
+  told: boolean;
   /** Run now: an extra run the owner asked for, not one the clock set off. Its `dueAt` is when they asked. */
   manual: boolean;
 }
@@ -103,9 +121,12 @@ export async function didByBrick(ownerId: string, brickId: string, before?: { at
       state: run.state as DidRun['state'],
       outcome: run.outcome === 'quiet' || run.outcome === 'spoke' || run.outcome === 'waiting' ? run.outcome : null,
       result: run.result,
+      headline: run.headline,
       error: run.error,
       late: run.late,
       fresh: run.fresh,
+      eventId: run.toldEventId ?? run.deliveredEventId,
+      told: run.toldEventId !== null,
       manual: run.manual,
     })),
     next: rows.length > PAGE ? `${page[page.length - 1].claimedAt.toISOString()}|${page[page.length - 1].id}` : null,
