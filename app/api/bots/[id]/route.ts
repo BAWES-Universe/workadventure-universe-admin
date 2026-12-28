@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { Prisma } from '@prisma/client';
 import { requireAuth } from '@/lib/auth';
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
@@ -19,6 +20,7 @@ import { corsHeaders } from '@/lib/cors';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
+import { jobsFollowAccount } from '@/lib/brick-items';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -575,7 +577,7 @@ export async function PUT(
       updateData.updatedById = userId;
     }
 
-    const bot = await prisma.bot.update({
+    const save = (db: Prisma.TransactionClient) => db.bot.update({
       where: { id },
       data: updateData,
       include: {
@@ -606,6 +608,12 @@ export async function PUT(
           },
         },
       },
+    });
+    // A Brick moved onto its owner's own key has its repeating jobs wait for their word, in this same save
+    const bot = await prisma.$transaction(async (tx) => {
+      const saved = await save(tx);
+      if (nextRef !== existingBot.aiProviderRef) await jobsFollowAccount(tx, id, existingBot);
+      return saved;
     });
 
     // What the bot runs on changed: the notices that said where it was are out of date

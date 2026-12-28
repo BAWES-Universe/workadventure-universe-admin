@@ -426,6 +426,34 @@ export async function goalIsOn(tx: Tx, goalId: string): Promise<boolean> {
 const NEW_WAIT = { heldToldAt: null, heldNoticeAt: null, heldTimes: 0, heldToldUntil: null, heldEventId: null, heldDelivery: null } as const;
 const NOT_HELD = { heldSince: null, heldNoUsage: false, heldGoOnRef: null, ...NEW_WAIT } as const;
 
+/**
+ * A repeating job held because a save moved its Brick onto its owner's own AI account: it waits for their word, though no
+ * usage ran out, so nothing is ever said of it in chat. It is marked told with no telling counted, which no wait for usage is
+ * (each telling counts in `heldTimes`).
+ */
+const heldByMove = (item: { heldSince: Date | null; heldToldAt: Date | null; heldTimes: number }) => item.heldSince !== null && item.heldToldAt !== null && item.heldTimes === 0;
+const BY_MOVE = { heldSince: { not: null }, heldToldAt: { not: null }, heldTimes: 0 } satisfies Prisma.BrickItemWhereInput;
+
+/**
+ * Called in the save that changes a Brick's AI account, with what it was on before. Moved from Universe AI to its owner's own
+ * key: its jobs that repeat wait for the owner's word. Moved to Universe AI: those go on as they were.
+ */
+export async function jobsFollowAccount(tx: Tx, botId: string, before: { aiProviderRef: string | null; aiModel: string | null; ownerId: string | null }, now: Date = new Date()): Promise<void> {
+  const after = await tx.bot.findUnique({ where: { id: botId }, select: { aiProviderRef: true, aiModel: true, ownerId: true } });
+  const ref = after?.aiProviderRef;
+  if (!after?.ownerId || !ref || ref === before.aiProviderRef) return;
+  if (ref === UNIVERSE_AI_REF) {
+    await tx.brickItem.updateMany({ where: { botId, ...BY_MOVE }, data: NOT_HELD });
+    return;
+  }
+  const own = await tx.botsAiProvider.findUnique({ where: { providerId: ref }, select: { ownerId: true } });
+  if (own?.ownerId !== after.ownerId || !(await paidByUniverse(tx, before)) || (await paidByUniverse(tx, after))) return;
+  await tx.brickItem.updateMany({
+    where: { botId, ownerId: after.ownerId, state: 'on', kind: { not: 'reminder' }, heldSince: null, OR: [{ cadence: { path: ['type'], equals: 'daily' } }, { cadence: { path: ['type'], equals: 'every' } }] },
+    data: { ...NOT_HELD, heldSince: now, heldToldAt: now },
+  });
+}
+
 /** Whatever takes an item out of "on", or sets its time afresh, ends a snoozed occurrence: nothing is snoozed and the recurrence stands alone. */
 const NOT_SNOOZED = { regularDueAt: null, snoozedUntil: null } as const;
 
@@ -555,6 +583,10 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
   // its work saved, and no second run is added beside it. The claim checks the room again. Asked twice it is the same. On their own account
   // this tap is what lets it go on: the claim never does that by itself.
   if (row.state === 'on' && row.heldSince !== null) {
+    // Held by the move to their account with none of its times missed: their word lets it go on, and it keeps its next time
+    if (heldByMove(row) && row.nextDueAt && row.nextDueAt > now) {
+      return { ok: true, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data: { ...NOT_HELD, ...(key ? { heldGoOnKey: key } : {}) } })) };
+    }
     return { ok: true, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data: { nextDueAt: now, ...(key ? { heldGoOnKey: key } : {}), ...(onUniverse ? {} : { heldGoOnRef: bot.aiProviderRef }) } })) };
   }
 
@@ -1266,7 +1298,8 @@ export async function claimDueRuns(now: Date = new Date(), limit = CLAIM_BATCH, 
  */
 export async function wakeWaitingItems(ownerId: string, now: Date = new Date()): Promise<void> {
   try {
-    await prisma.brickItem.updateMany({ where: { ownerId, state: 'on', heldSince: { not: null }, nextDueAt: { gt: now } }, data: { nextDueAt: now } });
+    // (One that waits for their word on their own account does not wait for usage)
+    await prisma.brickItem.updateMany({ where: { ownerId, state: 'on', heldSince: { not: null }, OR: [{ heldToldAt: null }, { heldTimes: { gt: 0 } }], nextDueAt: { gt: now } }, data: { nextDueAt: now } });
   } catch (error) {
     console.error('[BrickItems] Could not wake waiting items:', error instanceof Error ? error.message : 'unknown');
   }
@@ -1503,8 +1536,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   const dayFullOf = new Map<string, boolean>();
   const cursorOf = kindList?.join(',') ?? '';
   const from = waitingCursor.get(cursorOf) ?? '';
-  const pageOf = (range: Prisma.Sql, size: number) => prisma.$queryRaw<{ id: string; owner_id: string; ai_provider_ref: string | null; held_no_usage: boolean; held_go_on_ref: string | null; back_run: string | null; ai_model: string | null }[]>(Prisma.sql`
-    SELECT i."id", i."owner_id", b."ai_provider_ref", b."ai_model", i."held_no_usage", i."held_go_on_ref", (
+  const pageOf = (range: Prisma.Sql, size: number) => prisma.$queryRaw<{ id: string; owner_id: string; ai_provider_ref: string | null; held_no_usage: boolean; held_go_on_ref: string | null; by_move: boolean; back_run: string | null; ai_model: string | null }[]>(Prisma.sql`
+    SELECT i."id", i."owner_id", b."ai_provider_ref", b."ai_model", i."held_no_usage", i."held_go_on_ref", (i."held_told_at" IS NOT NULL AND i."held_times" = 0) AS "by_move", (
       SELECT CASE WHEN l."revision" = i."revision" AND l."state" = 'dropped' AND l."error" IN (${NO_USAGE}, ${NO_ROOM}, ${NO_HOURS}) AND l."delivered_event_id" IS NULL
           AND (l."attempts" > 1 OR l."lease_until" <= l."finished_at") AND (i."records_cleared_at" IS NULL OR l."claimed_at" > i."records_cleared_at") THEN l."id" END
       FROM "brick_item_runs" l WHERE l."item_id" = i."id" AND l."manual" = false AND l."item_reminder" = false ORDER BY l."claimed_at" DESC LIMIT 1
@@ -1521,6 +1554,11 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   waitingCursor.set(cursorOf, waiting.length === waitingPage ? (waiting.at(-1)?.id ?? '') : '');
   for (const one of waiting) {
     try {
+      // Waiting for their word, not for usage: it goes on by itself only once its Brick is on Universe AI again, at its own time
+      if (one.by_move) {
+        if (one.ai_provider_ref === UNIVERSE_AI_REF) await prisma.brickItem.updateMany({ where: { id: one.id, ...BY_MOVE }, data: NOT_HELD });
+        continue;
+      }
       const payer = `${one.owner_id}\n${one.ai_provider_ref ?? ''}\n${one.ai_model ?? ''}`;
       if (!paidOf.has(payer)) paidOf.set(payer, await paidByUniverse(prisma, { aiProviderRef: one.ai_provider_ref, ownerId: one.owner_id, aiModel: one.ai_model }));
       let lookAgain = !paidOf.get(payer) && one.held_go_on_ref !== null && one.held_go_on_ref === one.ai_provider_ref;
@@ -1610,6 +1648,12 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // same run, so it carries the same chat transaction and is never said twice. A new try, so the old one can no longer report.
         const lost = await tx.brickItemRun.findFirst({ where: { itemId: id, manual: false, itemReminder: false }, orderBy: { claimedAt: 'desc' } });
         const takeBack = lost && lost.state === 'dropped' && lost.revision === item.revision && !lost.deliveredEventId && (lost.error === NO_USAGE || lost.error === NO_ROOM || lost.error === NO_HOURS) && lost.finishedAt && (lost.attempts > 1 || lost.leaseUntil <= lost.finishedAt) && (!item.recordsClearedAt || lost.claimedAt > item.recordsClearedAt) ? lost : null;
+
+        // Held by the move and picked up all the same: their word was given, or Universe pays again. No wait of the move's is left on it
+        if (heldByMove(item)) {
+          await tx.brickItem.update({ where: { id }, data: NOT_HELD });
+          Object.assign(item, NOT_HELD);
+        }
 
         // A check that keeps to hours never starts outside them: one that comes late (an outage, a wait for usage) waits for the next hours,
         // and that run looks over the whole gap. A snooze is the person's own time, so it runs when they said, if taken up then. Looked at

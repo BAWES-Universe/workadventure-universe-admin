@@ -23,8 +23,12 @@ import { itemsForScreen } from '@/lib/brick-item-screens';
 import { Prisma } from '@prisma/client';
 import { recheckIfDue } from '@/lib/ai-key-health';
 import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
-import { PAID_BY_UNIVERSE_SQL, paidByUniverse, changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, markAsked, readItem, runReportSchema, wakeWaitingItems, type NewItemInput } from '@/lib/brick-items';
+import { PAID_BY_UNIVERSE_SQL, paidByUniverse, changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, jobsFollowAccount, markAsked, readItem, runReportSchema, wakeWaitingItems, type NewItemInput } from '@/lib/brick-items';
 import { recordGrant } from '@/lib/meter-grants';
+import { NextRequest } from 'next/server';
+import { getSessionUser } from '@/lib/auth-session';
+import { PATCH as changeBrick } from '@/app/api/bricks/[id]/route';
+import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { checkReplyAllowance, windowStart } from '@/lib/reply-limits';
 
 // A Down key's check calls its provider: here only that it was asked for is looked at
@@ -1614,6 +1618,60 @@ run('goals and tasks, in a real database', () => {
       await prisma.botsAiProvider.create({ data: { providerId: keyId, name: 'Mine', type: 'openai', enabled: true, ownerId: who.id, ...data } });
       await prisma.bot.update({ where: { id: who.brickId }, data: { aiProviderRef: keyId } });
     }
+
+    const onItsOwnKey = async (who: { id: string; brickId: string }) => {
+      await ownKey(who, { settings: { kind: 'openai' } });
+      await prisma.$transaction((tx) => jobsFollowAccount(tx, who.brickId, { aiProviderRef: UNIVERSE_AI_REF, aiModel: null, ownerId: who.id }, at(MIN)));
+    };
+    const rowOf = (id: string) => prisma.brickItem.findUniqueOrThrow({ where: { id } });
+
+    it('a Brick moved onto its owner’s key holds the jobs that repeat, and a tap before their time keeps that time', async () => {
+      const who = await person('mvtap');
+      await ownNumber(who, null);
+      const every = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      const daily = await set(who, { kind: 'schedule', words: 'Morning', cadence: { type: 'daily', time: '10:00', days: [0, 1, 2, 3, 4, 5, 6] } });
+      const reminder = await set(who, { words: 'Call mum' });
+      await onItsOwnKey(who);
+      for (const item of [every, daily]) expect((await rowOf(item.id)).heldSince).toEqual(at(MIN));
+      expect((await rowOf(reminder.id)).heldSince).toBeNull();
+      const listed = await listItems(who.brickId, who.uuid);
+      expect(listed.ok && listed.items.find((one) => one.id === every.id)).toMatchObject({ goOn: { account: 'OpenAI', key: `key-${who.id}` } });
+      // Nothing was run out of: nothing is said of the wait, and usage coming back does not start it
+      await wakeWaitingItems(who.id, at(2 * MIN));
+      const before = await rowOf(daily.id);
+      const work = await claimWork(at(3 * MIN), 20, undefined, undefined, NEW_SERVER);
+      expect(work.held.filter((one) => [every.id, daily.id].includes(one.itemId))).toEqual([]);
+      expect(await rowOf(daily.id)).toMatchObject({ heldSince: at(MIN), nextDueAt: before.nextDueAt });
+      expect(await changeItem(who.brickId, daily.id, { action: 'run', userId: who.uuid, key: randomUUID(), onKey: `key-${who.id}` }, at(4 * MIN))).toMatchObject({ ok: true });
+      expect(await rowOf(daily.id)).toMatchObject({ heldSince: null, nextDueAt: before.nextDueAt });
+      expect(mineIn(await claimWork(at(5 * MIN)), daily.id)).toEqual([]);
+    });
+
+    it('a job held by the move that missed a time runs once after the tap, and going back to Universe AI lets the rest go on', async () => {
+      const who = await person('mvmiss');
+      await ownNumber(who, null);
+      const missed = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      const rest = await set(who, { kind: 'schedule', words: 'Morning', cadence: { type: 'every', minutes: 60 } });
+      await onItsOwnKey(who);
+      expect(mineIn(await claimWork(at(3 * HOUR)), missed.id, rest.id)).toEqual([]);
+      expect((await rowOf(missed.id)).heldSince).toEqual(at(MIN));
+      expect(await changeItem(who.brickId, missed.id, { action: 'run', userId: who.uuid, key: randomUUID(), onKey: `key-${who.id}` }, at(3 * HOUR + MIN))).toMatchObject({ ok: true });
+      expect(mineIn(await claimWork(at(3 * HOUR + 2 * MIN)), missed.id, rest.id)).toHaveLength(1);
+      expect(mineIn(await claimWork(at(3 * HOUR + 3 * MIN)), missed.id)).toEqual([]);
+      await prisma.bot.update({ where: { id: who.brickId }, data: { aiProviderRef: UNIVERSE_AI_REF } });
+      await prisma.$transaction((tx) => jobsFollowAccount(tx, who.brickId, { aiProviderRef: `key-${who.id}`, aiModel: null, ownerId: who.id }));
+      expect((await rowOf(rest.id)).heldSince).toBeNull();
+    });
+
+    it('the save that moves a Brick onto its owner’s key is the one that holds its jobs', async () => {
+      const who = await person('mvsave');
+      const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await prisma.botsAiProvider.create({ data: { providerId: `key-${who.id}`, name: 'Mine', type: 'openai', enabled: true, ownerId: who.id } });
+      (getSessionUser as jest.Mock).mockResolvedValueOnce({ id: who.id, email: who.email });
+      const request = new NextRequest(`http://localhost/api/bricks/${who.brickId}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ aiProviderRef: `key-${who.id}` }) });
+      expect((await changeBrick(request, { params: Promise.resolve({ id: who.brickId }) })).status).toBe(200);
+      expect((await rowOf(watch.id)).heldSince).not.toBeNull();
+    });
 
     it('a wait picked up late, outside the check’s hours, is the same wait and is not said again', async () => {
       const lina = await person('gslina-late');
