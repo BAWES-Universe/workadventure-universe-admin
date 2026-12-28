@@ -6,7 +6,7 @@
  * Needs root, python3, setpriv and Chromium; skipped where any is missing. Some tests run the command with a bug planted on purpose
  * ("planted-bug checks"): each shows the check above it would catch that bug, so a check that passes for the wrong reason is seen.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -1075,6 +1075,54 @@ runWithBrowser('a real browser’s sign-ins and open pages', () => {
     expect(run('keep')).toBeNull();
     expect(existsSync(file)).toBe(false);
     expect(() => ownerSignInsCommand('keep', '../x')).toThrow();
+  });
+
+  it('the owner’s own sign-ins: a browser that goes away while the cookies are put back is a failure, never "nothing to put back"', async () => {
+    // Answers like a browser until it is told to take cookies, then closes the connection
+    const fake = join(root, 'closing-browser.py');
+    writeFileSync(fake, `
+import base64, hashlib, json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_):
+        pass
+    def do_GET(self):
+        if self.headers.get("Upgrade") != "websocket":
+            data = json.dumps({"webSocketDebuggerUrl": "ws://127.0.0.1:%d/devtools/browser" % self.server.server_address[1]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        accept = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.wfile.flush()
+        self.rfile.read(2)
+        self.close_connection = True
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+`);
+    const server = spawn('python3', ['-I', fake], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const port = await new Promise<number>((resolve) => server.stdout.once('data', (said) => resolve(Number(String(said).trim()))));
+      const owner = { root: join(root, 'var', 'lib', 'universe', 'owner-signins'), devtools: `127.0.0.1:${port}`, answerWait: 1 };
+      mkdirSync(owner.root, { recursive: true, mode: 0o700 });
+      chownSync(owner.root, 0, 0);
+      const file = join(owner.root, 'person-1.json');
+      writeFileSync(file, JSON.stringify({ cookies: [{ name: 'sid', value: 'old', domain: '127.0.0.1', path: '/' }] }), { mode: 0o600 });
+      const done = spawnSync('sh', ['-c', ownerSignInsCommand('load', 'person-1', owner)], { encoding: 'utf8', timeout: 60_000 });
+      expect(readOwnerSignInsAnswer(done.status ?? 1, done.stdout)).toBeNull();
+      expect(existsSync(file)).toBe(true);
+    } finally {
+      server.kill();
+    }
   });
 
   it('the owner’s own sign-ins, forgotten: the file, the parked browsers and the running browser’s cookies are all gone; a drop takes the file alone', async () => {

@@ -93,6 +93,8 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "Browser.getWindowForTarget":
             result = {"windowId": 7, "bounds": {"windowState": state["window"]}}
         elif method == "Browser.setWindowBounds":
+            if os.path.exists(os.path.join(folder, "keepwindow")):
+                return self.say({"id": said["id"], "error": {"code": -32000, "message": "no"}})
             state["window"] = params["bounds"]["windowState"]
         elif method == "Page.getFrameTree":
             result = {"frameTree": {"frame": {"id": "F1"}}}
@@ -232,6 +234,17 @@ test('a program that was killed: off still gives the window back', () => {
   expect(windowStates()).toEqual(['fullscreen']);
   expect(run('off').answer).toBe('off');
   expect(windowStates()).toEqual(['fullscreen', 'normal', 'maximized']);
+});
+
+test('a window the browser will not give back: off fails and keeps what it needs to try again', () => {
+  expect(run('on').answer).not.toBeNull();
+  writeFileSync(join(folder, 'keepwindow'), '');
+  expect(run('off').answer).toBeNull();
+  expect(existsSync(join(places.state, 'phone.windows'))).toBe(true);
+  rmSync(join(folder, 'keepwindow'));
+  expect(run('off').answer).toBe('off');
+  expect(windowStates().at(-1)).toBe('maximized');
+  expect(existsSync(join(places.state, 'phone.windows'))).toBe(false);
 });
 
 test('no browser: it says so and nothing keeps running', () => {

@@ -142,7 +142,7 @@ export async function checkScreen(ticket: unknown, now: Date = new Date(), socke
   if (now.getTime() - payload.i > TICKET_OPEN_MS + SCREEN_MAX_MS) return { ok: false, reason: 'too_long' };
   const looked = await look(payload.b, payload.p, payload.m, payload.m === 'input' ? { epoch: payload.e as number } : undefined, payload.m === 'input' ? { leaseMs: CONTROL_TIMING.inputLeaseMs, socket } : undefined);
   // Their own open browser is closed when idle (a Limits value): this is what says it is not
-  if (used && looked.ok && payload.m === 'input') await prisma.computerJob.updateMany({ where: { botId: payload.b, personId: payload.p, route: 'browser', status: { in: ['running', 'waiting'] } }, data: { browserUsedAt: now } });
+  if (used && looked.ok && payload.m === 'input') await prisma.computerJob.updateMany({ where: { botId: payload.b, personId: payload.p, route: 'browser', status: { in: ['running', 'waiting'] }, browserUsedAt: { not: null, lt: now } }, data: { browserUsedAt: now } });
   return looked.ok ? { ok: true, mode: payload.m } : looked;
 }
 

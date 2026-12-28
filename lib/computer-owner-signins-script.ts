@@ -147,17 +147,26 @@ for item in cookies:
     ready.append(one)
 connection = connect()
 put = 0
+
+def refused(error):
+    # The browser answering "no" to a cookie is one thing; a browser that stopped answering has not taken them, and the caller must hear that
+    if str(error) == "devtools said no":
+        return
+    print("signins=0 reason=browser")
+    sys.exit(1)
+
 try:
     connection.send("Storage.setCookies", {"cookies": ready})
     put = len(ready)
-except Exception:
+except Exception as error:
+    refused(error)
     # One cookie the browser will not take must not lose the others
     for one in ready:
         try:
             connection.send("Storage.setCookies", {"cookies": [one]})
             put += 1
-        except Exception:
-            pass
+        except Exception as error:
+            refused(error)
 print("signins=1 cookies=%d" % put)
 PYEND
 CODE=$?

@@ -4909,8 +4909,11 @@ async function restartBankedStretches(botId: string, now: Date): Promise<void> {
 async function finishReturn(botId: string, epoch: number | null, restart = false): Promise<'back' | 'lost' | 'pending'> {
   const mine = async () => epoch === null || (await renewTransition(botId, 'returning', epoch));
   if (epoch !== null) await drainHumanInput(botId);
-  // Brick never gets the computer back as a phone (see lib/computer-phone)
-  await endPhonePage(botId);
+  // Brick never gets the computer back as a phone (see lib/computer-phone): while that cannot be done the return stays pending, and is asked again
+  if (!(await endPhonePage(botId))) {
+    if (epoch !== null) await releaseLease(botId, 'returning', epoch);
+    return 'pending';
+  }
   if (!(await mine())) return 'lost';
   // Asked until a pass finds none: a job that joined the person while the others were being handed back is found by the next pass
   for (let round = 0; round < 5; round++) {
@@ -5155,6 +5158,9 @@ export async function openBrowser(botId: string, ownerId: string, title: string,
     return { ok: false, reason };
   };
   if (!control.ok || control.job.id !== session.id) return give(!control.ok && control.reason === 'not_secured' ? 'not_secured' : 'busy');
+  // The take over may have stopped the machine to prove nothing else drives it: it is up again before the screen, and its time, are theirs
+  const up = await wakeIfStopped(botId, { ms: powerTiming().waitMs, dead: false }, 'person');
+  if (up !== 'up' || (await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true } }))?.machine !== 'working') return give('failed');
   if (!session.used) {
     // Their sign-ins go in before anything they do can be kept over them: a browser without them is not handed over (closing it then keeps nothing). Nor is one that may
     // still hold sign-ins that were thrown away

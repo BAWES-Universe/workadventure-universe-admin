@@ -228,6 +228,27 @@ run('“Open browser”, in a real database', () => {
     expect((await computerOf(sara.brickId)).phonePageOn).toBe(false);
   });
 
+  it('keeps a hand back pending while the computer layout cannot be put back, and finishes it once it can', async () => {
+    const sara = await person('sara');
+    await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' });
+    expect((await takeOver(sara.brickId, sara.id)).ok).toBe(true);
+    await showPhonePage(sara.brickId, sara.id, { width: 390, height: 760 });
+    phoneFails = true;
+    expect(await handBack(sara.brickId, sara.id)).toEqual({ ok: false, reason: 'in_progress' });
+    expect((await computerOf(sara.brickId)).controlState).toBe('returning');
+    phoneFails = false;
+    expect((await handBack(sara.brickId, sara.id)).ok).toBe(true);
+    expect(await computerOf(sara.brickId)).toMatchObject({ controlState: 'agent', phonePageOn: false });
+  });
+
+  it('is woken before it is theirs again when the computer had been stopped', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { machine: 'stopped' } });
+    expect((await openBrowser(sara.brickId, sara.id, 'Browser', NOW)).ok).toBe(true);
+    expect((await computerOf(sara.brickId)).machine).toBe('working');
+  });
+
   it('counts as computer time, new jobs wait, and handing back closes it (nothing is told, nothing is left to resume)', async () => {
     const sara = await person('sara');
     await openBrowser(sara.brickId, sara.id, 'Browser', new Date(Date.now() - 5 * 60_000));

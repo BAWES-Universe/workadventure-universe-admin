@@ -184,6 +184,13 @@ if mode == "restore":
     windows = saved_windows()
     if windows:
         try:
+            socket.create_connection((host, port), timeout=5).close()
+            browser_runs = True
+        except ConnectionRefusedError:
+            # No browser to answer: there is no window to give back
+            browser_runs = False
+        if browser_runs:
+            # A browser that runs and does not give a window back keeps the record (the script fails), so a later try can
             conn = connect()
             live = {}
             for target in conn.send("Target.getTargets").get("targetInfos") or []:
@@ -192,9 +199,6 @@ if mode == "restore":
                     if window in windows:
                         live[window] = windows[window]
             give_back(conn, live)
-        except Exception:
-            # No browser to answer: there is no window to give back
-            pass
         try:
             os.remove(windows_file)
         except OSError:
@@ -398,7 +402,9 @@ on)
 off)
   stop_it
   # Left filling the screen only when the program was killed before it could give the window back
-  if [ -s "$STATE/phone.windows" ]; then write_program && python3 -I "$PROG" restore "$DEVTOOLS" "$STATE" >/dev/null 2>&1; fi
+  if [ -s "$STATE/phone.windows" ]; then
+    write_program && python3 -I "$PROG" restore "$DEVTOOLS" "$STATE" >/dev/null 2>&1 || { say "0 reason=window"; exit 1; }
+  fi
   say "0 off=1"
   ;;
 where)
