@@ -23,6 +23,7 @@
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import {
+  addClientAuth,
   applyRefreshResult,
   isAccessTokenStale,
   isReconnectRequired,
@@ -35,6 +36,7 @@ import {
   type RefreshTokenResponse,
 } from '@/lib/mcp/oauth-token';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
+import { tellCodesEnded } from '@/lib/app-codes-ended';
 import { postToTokenEndpoint } from '@/lib/mcp/token-request';
 
 export type RefreshStatus = 'fresh' | 'refreshed' | 'reconnect_required' | 'unavailable';
@@ -444,8 +446,9 @@ async function performRefresh(
   const body = new URLSearchParams();
   body.set('grant_type', 'refresh_token');
   body.set('refresh_token', refreshToken);
-  if (config.clientId) body.set('client_id', config.clientId);
-  if (config.clientSecret) body.set('client_secret', config.clientSecret);
+  // The client the refresh token was issued to
+  const client = config.issuedTo ?? config;
+  const clientHeaders = addClientAuth(body, client);
   // RFC 8707 applies to token requests as well as authorization requests, and a
   // refreshed token must stay addressed to the same MCP server — otherwise a
   // connection that works when authorized stops working an hour later.
@@ -454,6 +457,7 @@ async function performRefresh(
   let response: Response;
   try {
     response = await postToTokenEndpoint(config.tokenUrl, body, {
+      headers: clientHeaders,
       // A redirect would carry the refresh token and client secret to a destination the
       // check above never saw (a 307/308 re-sends the body), so it fails the request
       // instead. It surfaces as a transport error: retryable, tokens kept (#193 review).
@@ -475,6 +479,8 @@ async function performRefresh(
   const errorCode = extractTokenErrorCode(parsedBody);
 
   if (!response.ok) {
+    // The App no longer accepts the client itself: for codes a super admin typed in, they are told (once)
+    if (errorCode === 'invalid_client') await tellCodesEnded({ ...client, tokenUrl: config.tokenUrl });
     // Terminal means the refresh token itself is dead, and only a parsed error code can
     // say that: `invalid_grant` is the specified code for invalid/expired/revoked, and
     // `invalid_token` says the same. Everything else stays retryable, because a terminal

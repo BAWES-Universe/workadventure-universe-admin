@@ -28,6 +28,8 @@ const app = (over: Partial<AppRow> = {}): AppRow => ({
   allFailedRefunded: true,
   byRoute: { composio: { uses: 412, costMicros: 118_400_000, unpriced: 0 }, universe: { uses: 0, costMicros: null, unpriced: 0 } },
   route: 'composio',
+  signsIn: false,
+  ownSignIn: null,
   routeVersion: 0,
   routeChangedAt: null,
   own: { ready: false, why: ['We have no version of our own for this App yet.'], passedChecksOn: null, topPriceMicros: null },
@@ -221,7 +223,7 @@ describe('Apps: use and demand', () => {
     // The first save now ends with "someone moved it": the new sheet must not show that, and a success must not close it
     finish({ ok: false, status: 409, json: () => Promise.resolve({ code: 'stale', route: 'universe', version: 1 }) });
     // The first save has ended: it asked for the page again
-    await waitFor(() => expect(fetchMock.mock.calls.filter(([, init]) => init?.method !== 'PUT')).toHaveLength(2));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.startsWith('/api/admin/apps-demand'))).toHaveLength(2));
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
@@ -393,5 +395,52 @@ describe('GitHub row: Universe’s GitHub App', () => {
     fireEvent.click(screen.getByTestId('apps-row-video'));
     const sheet = await screen.findByTestId('apps-sheet');
     expect(within(sheet).queryByTestId('apps-github-panel')).not.toBeInTheDocument();
+  });
+});
+
+describe('Apps: search, and how an App’s accounts connect', () => {
+  const unused = (over: Partial<AppRow> = {}) => app({ key: 'calendly', name: 'Calendly', kind: 'own', uses: 0, people: 0, costMicros: null, ended: 0, failed: 0, allFailedRefunded: false, refundedMicros: null, signsIn: true, byRoute: { composio: { uses: 0, costMicros: null, unpriced: 0 }, universe: { uses: 0, costMicros: null, unpriced: 0 } }, ...over });
+  const reply = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+  const serve = (row: AppRow = unused()) => fetchMock.mockImplementation((url: string) => (url.startsWith('/api/admin/apps-find') ? reply({ apps: url.endsWith('nothing') ? [] : [row] }) : reply(report())));
+  const openCalendly = async () => {
+    render(<AppsDemandPage />);
+    fireEvent.change(await screen.findByTestId('apps-find'), { target: { value: 'calendly' } });
+    fireEvent.click(await screen.findByTestId('apps-row-calendly'));
+    return screen.findByTestId('apps-sheet');
+  };
+
+  it('finds an App nobody has used, and says so when there is none', async () => {
+    serve();
+    render(<AppsDemandPage />);
+    const box = await screen.findByTestId('apps-find');
+    fireEvent.change(box, { target: { value: 'calendly' } });
+    expect(await screen.findByTestId('apps-row-calendly')).toHaveTextContent('Not used yet');
+    expect(screen.queryByTestId('apps-row-video')).not.toBeInTheDocument();
+    fireEvent.change(box, { target: { value: 'nothing' } });
+    expect(await screen.findByTestId('apps-find-none')).toBeInTheDocument();
+    fireEvent.change(box, { target: { value: '' } });
+    expect(screen.getByTestId('apps-row-video')).toBeInTheDocument();
+  });
+
+  it('links an App that signs people in to its own page, and leaves the sheet as it was', async () => {
+    serve();
+    await openCalendly();
+    expect(screen.getByTestId('apps-connect-link')).toHaveAttribute('href', '/admin/ai-providers/apps/calendly');
+    expect(screen.getByTestId('apps-connect-link')).toHaveTextContent('How people’s accounts connect');
+    expect(screen.queryByTestId('apps-sign-in-runs-on-note')).not.toBeInTheDocument();
+    expect(screen.getByTestId('apps-sheet-note')).toHaveTextContent('People see no change');
+  });
+
+  it('says what new sign-ins use once the App signs people in itself', async () => {
+    serve(unused({ ownSignIn: true }));
+    await openCalendly();
+    expect(screen.getByTestId('apps-sign-in-runs-on-note')).toHaveTextContent('Only for Calendly connections people made before.');
+    expect(screen.getByTestId('apps-sheet-note')).toHaveTextContent('New sign-ins go straight to Calendly');
+  });
+
+  it('has no such link for an App that needs no sign-in', async () => {
+    serve(unused({ signsIn: false }));
+    await openCalendly();
+    expect(screen.queryByTestId('apps-connect-link')).not.toBeInTheDocument();
   });
 });

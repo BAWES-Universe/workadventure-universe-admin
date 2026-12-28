@@ -60,6 +60,13 @@ describe('the token call', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('sends a saved Basic header as it is, once, whatever the answer', async () => {
+    const calls = answering([401, { error: 'invalid_client' }]);
+    await postToTokenEndpoint(URL_, form(null), { redirect: 'error', headers: { Authorization: 'Basic saved' } });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].headers).toMatchObject({ Authorization: 'Basic saved', 'Content-Type': 'application/x-www-form-urlencoded' });
+  });
+
   it('has nothing to ask again with when there is no secret', async () => {
     const calls = answering([401, { error: 'invalid_client' }]);
     await post(form(null));
