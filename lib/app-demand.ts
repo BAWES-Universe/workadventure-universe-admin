@@ -7,7 +7,7 @@ import { namesOf } from '@/lib/provider-apps/resolve';
 import { readRoute, type AppRouteName } from '@/lib/app-routes';
 import { ownVersionFor, whyNotReady } from '@/lib/app-routes/own-versions';
 import { instantReportingGaps, instantRunsUnsettled } from '@/lib/instant/report';
-import { canSignInItsOwnWay, ownSignInKeys, ownSignIns } from '@/lib/app-own-sign-in-read';
+import { canSignInItsOwnWay, ownSignInAppKeys, ownSignIns } from '@/lib/app-own-sign-in-read';
 import { resolveApp } from '@/lib/provider-apps/resolve';
 
 /**
@@ -222,8 +222,8 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
 
   // Every App the provider lists is an App people can pick (about two thousand): the page shows the ones used in these days and the ones a
   // super admin changed, never the whole list (an App nobody used has nothing to say here). Names come from the cached list by key.
-  // An App a super admin gave its own sign-in stays on the page too, used or not
-  const signsInOwn = await ownSignInKeys();
+  // An App a super admin gave its own sign-in stays on the page too, used or not, also after it is turned off again
+  const signsInOwn = [...(await ownSignInAppKeys())];
   const names = await namesOf([...groups.map((group) => group.key), ...listed.map((app) => app.key), ...signsInOwn]);
   for (const app of listed) names.set(app.key, app.name);
   const byKey = new Map(groups.map((group) => [group.key, group]));
@@ -343,7 +343,7 @@ const slugOf = (key: string) => key.replace(/[^a-z0-9]+/g, '');
  */
 export async function availableAsks(ready: { name: string; key: string; enabled: boolean }[]): Promise<{ keys: string[]; slugs: string[] }> {
   const [entries, listed, overrides] = await Promise.all([
-    prisma.appCatalogEntry.findMany({ where: { enabled: true }, select: { key: true, name: true } }),
+    prisma.appCatalogEntry.findMany({ where: { OR: [{ enabled: true }, { ownSignInOn: true }] }, select: { key: true, name: true } }),
     // The provider's list counts only while the provider is on (with it off nothing of it can be used)
     adapterIsOn() ? prisma.providerApp.findMany({ select: { key: true, nameKey: true, slugKey: true } }) : Promise.resolve([]),
     readOverrides(),
@@ -359,7 +359,7 @@ export async function availableAsks(ready: { name: string; key: string; enabled:
 /** Whether an App of that name or key is already on a list a person can use: one indexed look at the cached list, never the whole of it. */
 async function appExists(key: string): Promise<boolean> {
   const on = adapterIsOn();
-  const [overrides, entries] = await Promise.all([readOverrides(), prisma.appCatalogEntry.findMany({ where: { enabled: true }, select: { key: true, name: true } })]);
+  const [overrides, entries] = await Promise.all([readOverrides(), prisma.appCatalogEntry.findMany({ where: { OR: [{ enabled: true }, { ownSignInOn: true }] }, select: { key: true, name: true } })]);
   const slug = slugOf(key);
   // The provider's list and what a super admin added by hand count only while the provider is on (with it off they cannot be used)
   if (on) {

@@ -347,8 +347,15 @@ async function closeSession(session: { id: string; origin: string; url: string }
 /** Calls initialize and tools/list on an app's link with its stored sign-in (decrypted here only), through the same address guards at every hop. */
 export async function testMcpConnection(
   server: { serverUrl: string; authType: string; authConfig: string | null; headers?: Record<string, string> | null },
-  /** The caller's own deadline: every request of the check ends with it, besides its own time limit. */
-  options: { signal?: AbortSignal } = {},
+  options: {
+    /** The caller's own deadline: every request of the check ends with it, besides its own time limit. */
+    signal?: AbortSignal;
+    /**
+     * Handed the sign-in challenge of a refusal exactly as the app sent it, to read the sign-in's address from. The one in the result is
+     * for showing and storing: secrets taken out and cut short. Held in memory only, never kept.
+     */
+    onChallenge?: (challenge: string) => void;
+  } = {},
 ): Promise<{
   success: boolean;
   toolCount: number;
@@ -502,6 +509,8 @@ export async function testMcpConnection(
     // A failed answer in words; a web page that has nothing at this address (not found, or no POST here) is a website, not a server that refused.
     // The same for the address asked and the one a redirect led to.
     async function describeStatusFailure(res: Response) {
+      const challenge = res.status === 401 || res.status === 403 ? res.headers.get('www-authenticate') : null;
+      if (challenge) options.onChallenge?.(challenge);
       const failure = await describeFailure(res, secrets);
       return [404, 405, 410].includes(res.status) && isWebPage(res.headers.get('content-type'), failure.errorBody ?? '') ? { ...failure, error: NOT_AN_MCP_SERVER.website, plain: true } : failure;
     }

@@ -124,6 +124,40 @@ describe('findMcpLink', () => {
     expect(mockWeb).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['any successful page', () => json({ ok: true })],
+    ['a refusal inside the protocol', () => json({ jsonrpc: '2.0', id: 'find', error: { code: -32600, message: 'no' } })],
+    ['the answer to another message', () => json({ jsonrpc: '2.0', id: 'other', result: { protocolVersion: '2025-06-18' } })],
+  ])('does not take %s for an answered first message', async (_what, answer) => {
+    web({ 'https://tools.acme.example/mcp': answer });
+    expect(await findMcpLink('https://tools.acme.example/mcp')).toMatchObject({ status: 'unknown' });
+  });
+
+  it('does not say there is no sign-in when the check that would tell did not finish', async () => {
+    const breaks = (init?: { method?: string; body?: string }) => ((JSON.parse(init?.body ?? '{}') as { method?: string }).method === 'tools/list' ? new Response('', { status: 500 }) : opens(init));
+    web({ 'https://half.acme.example/mcp': breaks });
+    expect(await findMcpLink('https://half.acme.example/mcp')).toEqual({ status: 'unknown', serverUrl: 'https://half.acme.example/mcp', name: 'Acme' });
+  });
+
+  it('ends the session its first message opened', async () => {
+    mockWeb.mockImplementation(async (_url, init) =>
+      init?.method === 'DELETE' ? new Response(null, { status: 204 }) : new Response('', { status: 200, headers: { 'mcp-session-id': 'knocked' } }),
+    );
+    await findMcpLink('https://tools.acme.example/mcp');
+    const ended = mockWeb.mock.calls.filter(([, init]) => init?.method === 'DELETE');
+    expect(ended.map(([url, init]) => [url, (init as { headers?: Record<string, string> }).headers])).toEqual([['https://tools.acme.example/mcp', { 'mcp-session-id': 'knocked' }]]);
+  });
+
+  it('takes an IPv6 address written in its brackets, and looks no site up for one', async () => {
+    const at = 'https://[2606:4700:4700::1111]/mcp';
+    web({ [at]: wantsKey });
+    expect(await findMcpLink(at)).toMatchObject({ status: 'found', serverUrl: at, auth: 'key' });
+    mockWeb.mockReset();
+    web({});
+    expect(await findMcpLink('https://[2606:4700:4700::1111]')).toEqual({ status: 'not_found', website: '[2606:4700:4700::1111]' });
+    expect(mockWeb).toHaveBeenCalledTimes(1);
+  });
+
   it('never sends a sign-in or a key while looking', async () => {
     web({ 'https://mcp.acme.example/mcp': wantsSignIn });
     await findMcpLink('acme.example');

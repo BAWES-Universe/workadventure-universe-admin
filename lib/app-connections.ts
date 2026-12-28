@@ -597,14 +597,24 @@ export async function newSignInGeneration(target: { connectionId: string } | { s
   return row.signInGeneration;
 }
 
+/** Said when the App's sign-in was changed between reading it and starting. */
+export const SETUP_MOVED = 'This app’s sign-in was just changed. Try connecting again.';
+
 /**
  * A sign-in of an app begins: the ticket and the generation are set by ONE write, and both come back from it. Made apart, two sign-ins begun at the same
- * moment could leave the ticket of one with the number of the other, a pair nobody holds, and neither could finish.
+ * moment could leave the ticket of one with the number of the other, a pair nobody holds, and neither could finish. Written only while the row still
+ * holds `setup`, the sign-in settings the page's address is built from: null when they were changed meanwhile, since the return would be exchanged with
+ * other ones.
  */
-export async function beginConnectionSignIn(connectionId: string): Promise<{ nonce: string; generation: number }> {
+export async function beginConnectionSignIn(connectionId: string, setup: string | null): Promise<{ nonce: string; generation: number } | null> {
   const nonce = randomBytes(24).toString('base64url');
-  const row = await prisma.appConnection.update({ where: { id: connectionId }, data: { signInNonce: nonce, signInGeneration: { increment: 1 } }, select: { signInGeneration: true } });
-  return { nonce, generation: row.signInGeneration };
+  try {
+    const row = await prisma.appConnection.update({ where: { id: connectionId, authConfig: setup }, data: { signInNonce: nonce, signInGeneration: { increment: 1 } }, select: { signInGeneration: true } });
+    return { nonce, generation: row.signInGeneration };
+  } catch (error) {
+    if ((error as { code?: string }).code === 'P2025') return null;
+    throw error;
+  }
 }
 
 /** Uses the ticket exactly once: true for the first return that carries the current one, false for anything else. */

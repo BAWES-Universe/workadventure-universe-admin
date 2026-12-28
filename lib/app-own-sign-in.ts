@@ -2,12 +2,12 @@ import type { AppConnection } from '@prisma/client';
 import type { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { beginConnectionSignIn, confirmIfPending, connectedState } from '@/lib/app-connections';
+import { beginConnectionSignIn, confirmIfPending, connectedState, SETUP_MOVED } from '@/lib/app-connections';
 import { connectFromCatalog } from '@/lib/app-catalog';
 import { getOAuthCallbackUrl, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
 import { registerClient, type DiscoveryFetch } from '@/lib/mcp/oauth-discovery';
 import { signInOf } from '@/lib/mcp/sign-in-of';
-import { parseOAuthConfig, type McpOAuthConfig } from '@/lib/mcp/oauth-token';
+import { parseOAuthConfig, setupForSignIn, type McpOAuthConfig } from '@/lib/mcp/oauth-token';
 import { startOAuth } from '@/lib/mcp/oauth-start';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
@@ -20,7 +20,7 @@ import { resolveApp, resolveOnApp, type ResolvedApp } from '@/lib/provider-apps/
  * works better than the ready-made way. It is kept as an entry of the list a super admin keeps (`own_sign_in`), under the App's own key:
  *
  * - new sign-ins go to the App's own address; a person who already connected the App the ready-made way keeps that connection;
- * - turned off again, the entry stays (not enabled), so the people who signed in that way keep theirs and still see it as theirs;
+ * - turned off again, the entry stays, so the people who signed in that way keep theirs and still see it as theirs;
  * - a person reaches it from the App's own page, never as a second App under "Connect another".
  */
 
@@ -42,7 +42,7 @@ export async function readOwnSignIn(key: string): Promise<OwnSignInView | null> 
   if (!app) return null;
   const entry = await prisma.appCatalogEntry.findUnique({ where: { key } });
   const mine = entry?.ownSignIn ? entry : null;
-  return { available: offered(app), name: app.name, on: !!mine?.enabled, address: mine?.serverUrl ?? '', hasClient: !!mine?.authConfig };
+  return { available: offered(app), name: app.name, on: !!mine?.ownSignInOn, address: mine?.serverUrl ?? '', hasClient: !!mine?.authConfig };
 }
 
 export interface SaveOwnSignIn {
@@ -64,6 +64,8 @@ export type SaveOutcome =
   | { status: 'insecure' }
   /** The App wants Universe registered there first: a super admin does that once and brings back its Client ID. */
   | { status: 'register'; developerUrl: string | null; message: string }
+  /** The address now finishes sign-ins somewhere else than what was shown: the page checks it again. */
+  | { status: 'changed'; message: string }
   | { status: 'refused'; message: string };
 
 const isSecure = (address: string): boolean => new URL(address).protocol === 'https:';
@@ -84,7 +86,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   const refused = (message: string): SaveOutcome => ({ status: 'refused', message });
 
   if (!input.on) {
-    await prisma.appCatalogEntry.updateMany({ where: { key: input.key, ownSignIn: true }, data: { enabled: false } });
+    await prisma.appCatalogEntry.updateMany({ where: { key: input.key, ownSignIn: true }, data: { ownSignInOn: false } });
     return saved();
   }
 
@@ -104,7 +106,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
 
   // The same address with nothing typed keeps the sign-in it has, so turning it off and on again registers nothing new
   if (existing && sameAddress && !clientId && existing.authConfig) {
-    await prisma.appCatalogEntry.update({ where: { key: input.key }, data: { enabled: true } });
+    await prisma.appCatalogEntry.update({ where: { key: input.key }, data: { ownSignInOn: true } });
     return saved();
   }
 
@@ -115,7 +117,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     found = null;
   }
   if (!found) return refused(`We couldn’t find a sign-in at this address. Check it in ${app.name}’s help pages.`);
-  if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return refused(`The sign-in at this address changed since it was checked. Check it again.`);
+  if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return { status: 'changed', message: 'The sign-in at this address changed since it was checked. Check it again.' };
   if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
 
   let client: { clientId: string; clientSecret: string | null; authMethod: string } | null = clientId
@@ -146,7 +148,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   const setup = createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'oauth', authConfig });
   if (!setup.success) return refused(`The sign-in ${app.name} described can’t be used. Check the address.`);
 
-  const data = { name: app.name, serverUrl, authType: 'oauth', authConfig: encryptApiKey(authConfig), enabled: true, ownSignIn: true };
+  const data = { name: app.name, serverUrl, authType: 'oauth', authConfig: encryptApiKey(authConfig), enabled: false, ownSignIn: true, ownSignInOn: true };
   await prisma.appCatalogEntry.upsert({
     where: { key: input.key },
     create: { ...data, key: input.key, blurb: (app.blurb || app.name).slice(0, 200) },
@@ -160,7 +162,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
 function setupOf(serverUrl: string, authConfig: string | null): string | null {
   if (!authConfig) return null;
   try {
-    const config = JSON.parse(decryptApiKey(authConfig)) as Record<string, unknown>;
+    const config = setupForSignIn(JSON.parse(decryptApiKey(authConfig)) as McpOAuthConfig);
     return JSON.stringify([serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes]);
   } catch {
     return null;
@@ -168,15 +170,13 @@ function setupOf(serverUrl: string, authConfig: string | null): string | null {
 }
 
 /**
- * The App's setup put onto a sign-in that still works, at the same address: its tokens stay until the new sign-in replaces them, and are
- * still renewed and taken back with the client that got them (`issuedTo`), so a sign-in page closed half way breaks nothing.
+ * The App's setup put beside a sign-in that still works, at the same address: everything its tokens came with stays where it is, so they are
+ * still renewed and taken back with that client at that App's addresses (by an older Orbit too), and the new setup waits in `next` for the
+ * sign-in that replaces them. A sign-in page closed half way breaks nothing.
  */
 function besideItsTokens(current: string, next: string): string {
   const old = JSON.parse(decryptApiKey(current)) as McpOAuthConfig;
-  const setup = JSON.parse(decryptApiKey(next)) as McpOAuthConfig;
-  const { accessToken, refreshToken, expiresAt, issuedTo } = old;
-  const gotBy = issuedTo ?? { clientId: old.clientId, clientSecret: old.clientSecret, tokenAuthMethod: old.tokenAuthMethod };
-  return encryptApiKey(JSON.stringify({ ...setup, accessToken, refreshToken, expiresAt, issuedTo: gotBy }));
+  return encryptApiKey(JSON.stringify({ ...old, next: JSON.parse(decryptApiKey(next)) as McpOAuthConfig }));
 }
 
 function sameTokenAddress(a: string | null, b: string | null): boolean {
@@ -212,7 +212,7 @@ async function takeSetupAsItIsNow(connection: AppConnection, entry: { serverUrl:
 /** Before a person signs a connection in again: one made with an App's own sign-in, while that is on, takes its address and setup as they are now. */
 export async function withSetupAsItIsNow(connection: AppConnection): Promise<AppConnection> {
   if (connection.source !== 'listed' || !connection.catalogKey) return connection;
-  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: connection.catalogKey, ownSignIn: true, enabled: true } });
+  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: connection.catalogKey, ownSignIn: true, ownSignInOn: true } });
   return entry ? takeSetupAsItIsNow(connection, entry, true) : connection;
 }
 
@@ -227,7 +227,7 @@ export async function connectOwnSignIn(
   key: string,
   returnUrl: string,
 ): Promise<{ id: string; redirectUrl: string | null; created: boolean } | { failed: string; status: number } | null> {
-  const entry = await prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, enabled: true } });
+  const entry = await prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, ownSignInOn: true } });
   if (!entry || !(await resolveOnApp(key))) return null;
   const readyMade = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key } });
   if (readyMade && (await confirmIfPending(readyMade)).providerConfirmedAt) return null;
@@ -239,13 +239,15 @@ export async function connectOwnSignIn(
   const connection = await takeSetupAsItIsNow(found, entry);
   if (connectedState(connection).connected) return { id: connection.id, redirectUrl: null, created: false };
   if (!connection.authConfig) return { failed: 'This App’s sign-in is not set up', status: 500 };
+  const ticket = await beginConnectionSignIn(connection.id, connection.authConfig);
+  if (!ticket) return { failed: SETUP_MOVED, status: 409 };
   const started = startOAuth({
     request,
     oauthConfig: JSON.parse(decryptApiKey(connection.authConfig)),
     serverUrl: connection.serverUrl,
     redirectUrl: returnUrl,
     fallbackPath: '/admin/apps',
-    state: { botId: '', serverId: '', connectionId: connection.id, ...(await beginConnectionSignIn(connection.id)), personId: ownerId },
+    state: { botId: '', serverId: '', connectionId: connection.id, ...ticket, personId: ownerId },
   });
   if (!started.ok) return { failed: started.error, status: started.status };
   return { id: connection.id, redirectUrl: started.authorizeUrl, created: made.created };

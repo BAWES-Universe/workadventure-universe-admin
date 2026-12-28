@@ -104,7 +104,12 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
       }
       if (response.status === 422) {
         const said = (await response.json().catch(() => null)) as { code?: string; developerUrl?: string | null; help?: string; message?: string } | null;
-        if (said?.code !== 'register' || !said.help) setError(said?.message ?? words.failed);
+        if (said?.code === 'changed') {
+          // Looked at again now: what was shown is out of date, and the next save names where sign-ins finish today
+          setError(said.message ?? words.failed);
+          setFound(null);
+          await runCheck(String(body.serverUrl));
+        } else if (said?.code !== 'register' || !said.help) setError(said?.message ?? words.failed);
         else {
           // The save is what tried to register, so its answer opens the steps; the check only says where the codes will go
           const serverUrl = String(body.serverUrl);

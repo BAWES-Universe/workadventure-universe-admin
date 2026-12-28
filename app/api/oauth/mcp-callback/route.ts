@@ -2,7 +2,7 @@ import { managesConnection } from '@/lib/app-team-access';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { addClientAuth, normalizeExpiresIn } from '@/lib/mcp/oauth-token';
+import { addClientAuth, normalizeExpiresIn, setupForSignIn } from '@/lib/mcp/oauth-token';
 import { checkOutboundUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { namesTokenAddress } from '@/lib/mcp/oauth-discovery';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
@@ -34,8 +34,8 @@ interface OAuthConfig {
   issuer?: string | null;
   /** Set when the App takes the client's secret only as a Basic header. */
   tokenAuthMethod?: string | null;
-  /** The client the stored tokens were issued to, while a newer client waited for this sign-in (lib/app-own-sign-in.ts). */
-  issuedTo?: unknown;
+  /** A changed setup this sign-in is made with, while the tokens stored beside it belong to the one around it (lib/app-own-sign-in.ts). */
+  next?: unknown;
 }
 
 /**
@@ -184,7 +184,7 @@ export async function GET(request: NextRequest) {
     let oauthConfig: OAuthConfig;
     try {
       const decrypted = decryptApiKey(server.authConfig!);
-      oauthConfig = JSON.parse(decrypted) as OAuthConfig;
+      oauthConfig = setupForSignIn(JSON.parse(decrypted) as OAuthConfig);
     } catch {
       console.error('[OAuthCallback] Failed to decrypt OAuth config');
       if (redirectUrl) {
@@ -380,7 +380,7 @@ async function storeAuthorizedTokens(
     if (row.signInGeneration !== generation) return 'superseded';
     let current: OAuthConfig;
     try {
-      current = JSON.parse(decryptApiKey(row.authConfig)) as OAuthConfig;
+      current = setupForSignIn(JSON.parse(decryptApiKey(row.authConfig)) as OAuthConfig);
     } catch {
       return 'changed';
     }
@@ -397,8 +397,6 @@ async function storeAuthorizedTokens(
       refreshToken: authorized.refreshToken,
       expiresAt: authorized.expiresAt,
       reconnectRequired: undefined,
-      // These tokens are the current client's
-      issuedTo: undefined,
     };
   }
   return 'busy';

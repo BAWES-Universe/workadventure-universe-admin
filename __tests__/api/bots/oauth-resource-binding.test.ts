@@ -725,14 +725,15 @@ describe('the return names who it came from, and the secret is sent the way the 
     expect(response.headers.get('location')).toContain('sign_in_mismatch');
   });
 
-  it('sends the secret as a Basic header alone when the App takes only that, and drops the older client kept for the old tokens', async () => {
-    stored({ ...providerConfig, clientSecret: 's p', tokenAuthMethod: 'client_secret_basic', issuedTo: { clientId: 'older' } });
+  it('signs in with the setup that waits, sends its secret as a Basic header alone when the App takes only that, and drops the older client', async () => {
+    stored({ ...providerConfig, clientId: 'older', accessToken: 'old-token', next: { ...providerConfig, clientSecret: 's p', tokenAuthMethod: 'client_secret_basic' } });
     const { tokens } = await back();
     const init = tokens.mock.calls[0][1] as { headers: Record<string, string>; body: string };
     expect(init.headers.Authorization).toBe(`Basic ${Buffer.from('client-abc:s%20p').toString('base64')}`);
     expect(new URLSearchParams(init.body).get('client_secret')).toBeNull();
     const kept = JSON.parse((update.mock.calls[0][0].data.authConfig as string).replace(/^enc:/, ''));
     expect(kept.tokenAuthMethod).toBe('client_secret_basic');
-    expect(kept.issuedTo).toBeUndefined();
+    expect(kept.clientId).toBe('client-abc');
+    expect(kept.next).toBeUndefined();
   });
 });

@@ -69,6 +69,32 @@ async function follow(fetcher: DiscoveryFetch, url: string, init: Init): Promise
   }
 }
 
+/** The most read of any one answer about a sign-in. A server that sends more is read no further and its answer counts as none. */
+const MOST_BYTES = 512 * 1024;
+
+/** An answer as JSON, read a piece at a time and given up past `MOST_BYTES`, whatever length it claimed or left out. */
+async function readJson(response: Response): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) return response.json();
+  const chunks: Uint8Array[] = [];
+  let read = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      read += value.byteLength;
+      if (read > MOST_BYTES) throw new Error('The answer is larger than a sign-in description');
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)));
+}
+
+/** Lets an answer nobody reads go, so a server that never ends it holds nothing. */
+const drop = (response: Response): void => void response.body?.cancel().catch(() => undefined);
+
 /** Return true when `ip` belongs to a private / reserved range. */
 export function isPrivateIp(ip: string): boolean {
   if (/^127\.\d+\.\d+\.\d+$/.test(ip)) return true;
@@ -185,6 +211,7 @@ function extractOAuthMetadata(body: Record<string, unknown>): PublishedMetadata 
     token_endpoint_auth_methods_supported: (errorData.token_endpoint_auth_methods_supported as string[]) ?? null,
     grant_types_supported: (errorData.grant_types_supported as string[]) ?? null,
     issuer: errorData.issuer,
+    service_documentation: errorData.service_documentation,
   };
 }
 
@@ -223,7 +250,7 @@ function parseWwwAuthenticate(header: string): string | null {
 }
 
 /** Metadata read from a page of its own, and the address of that page. */
-type PublishedMetadata = OAuthMetadata & { issuer?: unknown; publishedAt?: string };
+type PublishedMetadata = OAuthMetadata & { issuer?: unknown; service_documentation?: unknown; publishedAt?: string };
 
 /**
  * Fetch OAuth authorization server metadata from a URL.
@@ -235,7 +262,7 @@ async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: Dis
   try {
     const { response, from } = await follow(fetcher, url, { signal });
     if (response.ok) {
-      const metadata = await response.json() as Record<string, unknown>;
+      const metadata = await readJson(response) as Record<string, unknown>;
       // Direct hit: has OAuth authorization server endpoints
       if (metadata.authorization_endpoint || metadata.token_endpoint) {
         return { ...(metadata as unknown as OAuthMetadata), publishedAt: from };
@@ -243,22 +270,23 @@ async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: Dis
       // RFC 9728 protected resource metadata: follow authorization_servers chain
       if (metadata.authorization_servers && Array.isArray(metadata.authorization_servers)) {
         for (const server of metadata.authorization_servers as string[]) {
-          try {
-            const asUrl = `${server.replace(/\/$/, '')}/.well-known/oauth-authorization-server`;
-            if (!isExternalUrl(asUrl)) continue;
-            const { response: asResponse, from: asFrom } = await follow(fetcher, asUrl, { signal: AbortSignal.timeout(5000) });
-            if (asResponse.ok) {
-              const asMetadata = await asResponse.json() as Record<string, unknown>;
-              if (asMetadata.authorization_endpoint || asMetadata.token_endpoint) {
-                return { ...(asMetadata as unknown as OAuthMetadata), publishedAt: asFrom };
-              }
+          for (const asUrl of serverPages(server)) {
+            try {
+              if (!isExternalUrl(asUrl)) continue;
+              const { response: asResponse, from: asFrom } = await follow(fetcher, asUrl, { signal: AbortSignal.timeout(5000) });
+              if (asResponse.ok) {
+                const asMetadata = await readJson(asResponse) as Record<string, unknown>;
+                if (asMetadata.authorization_endpoint || asMetadata.token_endpoint) {
+                  return { ...(asMetadata as unknown as OAuthMetadata), publishedAt: asFrom };
+                }
+              } else drop(asResponse);
+            } catch {
+              // Try the next address
             }
-          } catch {
-            // Try next authorization server
           }
         }
       }
-    }
+    } else drop(response);
   } catch {
     // Not available
   }
@@ -278,6 +306,21 @@ function getPreferredAuthMethod(supported: string[] | null): string {
   return supported[0];
 }
 
+/**
+ * Where an authorization server says how it works: RFC 8414 puts the well-known part before the server's path. Appended after the path,
+ * as some servers have it, is tried next.
+ */
+function serverPages(server: string): string[] {
+  const bare = server.replace(/\/+$/, '');
+  const appended = `${bare}/.well-known/oauth-authorization-server`;
+  try {
+    const { origin, pathname } = new URL(bare);
+    return [...new Set([`${origin}/.well-known/oauth-authorization-server${pathname.replace(/\/+$/, '')}`, appended])];
+  } catch {
+    return [appended];
+  }
+}
+
 /** Whether the issuer's own page (RFC 8414, or OpenID's) says it is that issuer and takes codes at this token address. */
 export async function namesTokenAddress(issuer: string, tokenUrl: string, fetcher: DiscoveryFetch): Promise<boolean> {
   const bare = (address: string) => address.replace(/\/+$/, '');
@@ -292,8 +335,11 @@ export async function namesTokenAddress(issuer: string, tokenUrl: string, fetche
     if (!isExternalUrl(page)) continue;
     try {
       const { response } = await follow(fetcher, page, { signal: AbortSignal.timeout(5000) });
-      if (!response.ok) continue;
-      const said = (await response.json()) as { issuer?: unknown; token_endpoint?: unknown };
+      if (!response.ok) {
+        drop(response);
+        continue;
+      }
+      const said = (await readJson(response)) as { issuer?: unknown; token_endpoint?: unknown };
       if (typeof said.issuer === 'string' && bare(said.issuer) === bare(issuer)) return said.token_endpoint === tokenUrl;
     } catch {
       // Try the other page
@@ -359,7 +405,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
     if (mcpResponse.status === 401) {
       // Try to parse the 401 body for OAuth metadata
       try {
-        const body = await mcpResponse.json() as Record<string, unknown>;
+        const body = await readJson(mcpResponse) as Record<string, unknown>;
         metadata = extractOAuthMetadata(body);
         if (metadata) {
           metadata.publishedAt = from;
@@ -368,7 +414,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
       } catch {
         // Body wasn't JSON — check headers
       }
-    }
+    } else drop(mcpResponse);
   } catch {
     // Server not reachable — try well-known fallback
   }
@@ -425,7 +471,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
   const revocation = (metadata as unknown as { revocation_endpoint?: unknown }).revocation_endpoint;
   const revocationUrl = typeof revocation === 'string' && revocation.startsWith('https://') && isExternalUrl(revocation) ? revocation : null;
 
-  const documentationUrl = webPage((metadata as unknown as { service_documentation?: unknown }).service_documentation);
+  const documentationUrl = webPage(metadata.service_documentation);
 
   return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, grantTypesSupported, revocationUrl, documentationUrl, issuer, source: metadataSource! };
 }
@@ -480,8 +526,11 @@ export async function registerClient(serverUrl: string, found: FoundSignIn, call
       body: JSON.stringify(registrationBody),
       signal: AbortSignal.timeout(10000),
     });
-    if (!response.ok) return null;
-    const registration = (await response.json()) as Record<string, unknown>;
+    if (!response.ok) {
+      drop(response);
+      return null;
+    }
+    const registration = (await readJson(response)) as Record<string, unknown>;
     const clientId = (registration.client_id as string) ?? null;
     if (!clientId) return null;
     // The App may give the client another method than the one asked for, and says so

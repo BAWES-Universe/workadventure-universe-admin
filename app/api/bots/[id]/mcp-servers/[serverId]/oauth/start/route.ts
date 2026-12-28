@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { startOAuth } from '@/lib/mcp/oauth-start';
-import { beginConnectionSignIn, effectiveServer, newSignInGeneration } from '@/lib/app-connections';
+import { beginConnectionSignIn, effectiveServer, newSignInGeneration, SETUP_MOVED } from '@/lib/app-connections';
 import { getSessionUser } from '@/lib/auth-session';
 import { managesConnection } from '@/lib/app-team-access';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
@@ -130,6 +130,8 @@ export async function GET(
       );
     }
 
+    const ticket = server.connectionId ? await beginConnectionSignIn(server.connectionId, effective.authConfig) : { generation: await newSignInGeneration({ serverId }) };
+    if (!ticket) return NextResponse.json({ error: SETUP_MOVED }, { status: 409, headers: corsHeaders(request) });
     const started = startOAuth({
       request,
       oauthConfig,
@@ -138,7 +140,8 @@ export async function GET(
       state: {
         botId,
         serverId,
-        ...(server.connectionId ? { connectionId: server.connectionId, ...(await beginConnectionSignIn(server.connectionId)) } : { generation: await newSignInGeneration({ serverId }) }),
+        ...(server.connectionId ? { connectionId: server.connectionId } : {}),
+        ...ticket,
         // Who is connecting it, remembered on the connection: the person told if its sign-in expires (game #1819)
         ...(userId ? { personId: userId } : {}),
       },

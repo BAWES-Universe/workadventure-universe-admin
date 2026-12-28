@@ -41,7 +41,7 @@ function byHand(authConfig: string | null): (UsedClient & { clientId: string; de
 
 /** The App whose kept codes these are: Client ID, secret and token address together. */
 async function appOfClient(used: UsedClient): Promise<ByHand | null> {
-  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, enabled: true, authConfig: { not: null } }, select: { key: true, name: true, authConfig: true } });
+  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, ownSignInOn: true, authConfig: { not: null } }, select: { key: true, name: true, authConfig: true } });
   for (const entry of entries) {
     const kept = byHand(entry.authConfig);
     if (entry.key && kept && kept.clientId === used.clientId && kept.tokenUrl === used.tokenUrl && (kept.clientSecret ?? '') === (used.clientSecret ?? '')) {
@@ -70,6 +70,9 @@ export async function tellCodesEnded(used: UsedClient): Promise<void> {
         href: `/admin/ai-providers/apps/${encodeURIComponent(app.key)}`,
       });
     }
+    // New codes may have been saved while this was being written, after they cleared what was said: then it is about codes that are gone.
+    // Looked at after the write, so whichever of the two came last removes it
+    if (!(await appOfClient(used))) await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: dedupeKey(app.key) } });
   } catch (error) {
     console.error('[Apps sign-in] Could not tell that an App’s codes ended:', error instanceof Error ? error.message : 'unknown');
   }
