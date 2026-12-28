@@ -93,6 +93,8 @@ const NEEDS_OWNER = new Set<AppStatusKind>(['refused', 'signin-expired', 'signin
 
 function line(server: McpServer, status: AppStatus, words: AppCardWords, arabic: boolean): string {
   const name = server.name;
+  // Someone else's App has no Test here, so no line asks for one
+  if (server.borrowed && (status.kind === 'not-tested' || (status.kind === 'unchecked' && !status.tested))) return '';
   if (server.borrowed && NEEDS_OWNER.has(status.kind)) {
     return status.kind === 'refused' && server.authType === 'none' ? words.borrowedHeader(name) : words.borrowedReconnect(name);
   }
@@ -188,6 +190,7 @@ export function AppCard({
   const header = server.keyHeader;
   const said = test && !test.success ? test.errorBody || test.error : null;
   const names = test?.toolNames ?? [];
+  const statusLine = line(server, status, words, arabic);
 
   return (
     <article dir={arabic ? 'rtl' : undefined} lang={arabic ? 'ar' : undefined} className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4 rounded-2xl border bg-card p-4 sm:p-5" data-testid="app-card">
@@ -222,9 +225,11 @@ export function AppCard({
         </label>
       </div>
 
-      <p className="max-w-2xl text-[15px] leading-relaxed" data-testid="app-status-line">
-        {line(server, status, words, arabic)}
-      </p>
+      {statusLine && (
+        <p className="max-w-2xl text-[15px] leading-relaxed" data-testid="app-status-line">
+          {statusLine}
+        </p>
+      )}
       {ranOut && <p className="-mt-2 text-sm text-muted-foreground">{words.tokenRanOut(server.name)}</p>}
       {status.kind === 'failed' && test?.error && <p className="-mt-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">{test.error}</p>}
       {server.authType === 'oauth' && server.oauthReconnectRequired && server.oauthReconnectReason && (
@@ -303,10 +308,12 @@ export function AppCard({
       )}
 
       <div className="flex flex-wrap items-center gap-2 border-t pt-4">
-        <Button variant="outline" className="h-11" onClick={onTest} disabled={testing}>
-          {testing ? <Loader2 className="animate-spin" aria-hidden="true" /> : <TestTube aria-hidden="true" />}
-          {testing ? words.testing : words.test}
-        </Button>
+        {!server.borrowed && (
+          <Button variant="outline" className="h-11" onClick={onTest} disabled={testing}>
+            {testing ? <Loader2 className="animate-spin" aria-hidden="true" /> : <TestTube aria-hidden="true" />}
+            {testing ? words.testing : words.test}
+          </Button>
+        )}
         {ownKey && !refused && (
           <Button variant="outline" className="h-11" onClick={onReplaceKey}>
             <KeyRound aria-hidden="true" /> {words.replaceKey}

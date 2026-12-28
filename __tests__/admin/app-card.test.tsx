@@ -64,6 +64,12 @@ it('tells a borrower to ask whoever shared the App, never to disconnect or chang
   expect(screen.getByTestId('app-card')).not.toHaveTextContent(/disconnect|Edit server/);
 });
 
+it('leaves Test out for a borrower, and every line that asks them to press it', () => {
+  card({ ...STITCH, connectionId: 'c1', borrowed: true, lastTestedAt: null, lastTestResult: null });
+  expect(screen.queryByRole('button', { name: 'Test' })).not.toBeInTheDocument();
+  expect(screen.getByTestId('app-card')).not.toHaveTextContent('Press Test');
+});
+
 it('reads right to left in Arabic', () => {
   card({ ...STITCH, signInLostAt: new Date().toISOString() }, true);
   expect(screen.getByTestId('app-card')).toHaveAttribute('dir', 'rtl');
