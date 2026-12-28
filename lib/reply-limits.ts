@@ -6,6 +6,8 @@ import { textReserve } from '@/lib/voice-limit-values';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { runningExtra } from '@/lib/meter-grants';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { recordLimitStop } from '@/lib/limit-stops';
+import { extraFor } from '@/lib/limit-extras';
 
 /**
  * Reply limits (game #1159), decided by Khalid 19 Oct and 26 Oct 2026:
@@ -144,12 +146,14 @@ export async function checkReplyAllowance(
       // given in and count like any other, not as if the window had only just opened
       await windowStart(`ua:${personKey}`, limits.windowHours, now);
     } else {
+      // Extra replies given for the People page's "Give extra": more in each window while it runs
+      const more = guest || !person.personId ? 0 : await extraFor(person.personId, 'replies', now);
       checks.push({
         kind: guest ? 'guest' : 'universe-ai',
         key: `ua:${personKey}`,
         hours: limits.windowHours,
         // The replies kept for text grow with the window: they are taken off the window the person really has, after its multiple
-        limit: room((guest ? limits.guest : signedIn) * (extra?.multiplier ?? 1)),
+        limit: room((guest ? limits.guest : signedIn) * (extra?.multiplier ?? 1) + more),
         // Every Universe AI reply this person got, from any bot: a reply no personal key paid for
         where: (since) => ({ ...personRows, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } }),
         pending: { personKey, notOwnKey: true },
@@ -192,6 +196,8 @@ export async function checkReplyAllowance(
         .createMany({ data: [{ botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: resetsAt }], skipDuplicates: true })
         .catch((error) => console.error('Error remembering a reached reply limit:', error));
     }
+    // The People page lists who ran out of their Universe AI replies
+    if (!greeting && check.kind === 'universe-ai' && person.personId) await recordLimitStop({ product: 'replies', personId: person.personId, botId: bot.id, reason: 'person' }, now);
     return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who };
   }
   return { allowed: true };

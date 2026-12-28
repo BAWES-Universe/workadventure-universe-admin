@@ -3,8 +3,12 @@
  * controlled "busy" answer, never a rejection that escapes into the call.
  */
 const recordMeterEvent = jest.fn();
-jest.mock('@/lib/meter', () => ({ getMeterSettings: jest.fn(), recordMeterEvent: (...args: unknown[]) => recordMeterEvent(...args) }));
-jest.mock('@/lib/db', () => ({ prisma: {} }));
+const getMeterSettings = jest.fn();
+const tx = { $executeRaw: jest.fn(), $queryRaw: jest.fn().mockResolvedValue([{ total: BigInt(0) }]), meterEvent: { findUnique: jest.fn().mockResolvedValue(null) } };
+jest.mock('@/lib/meter', () => ({ getMeterSettings: (...args: unknown[]) => getMeterSettings(...args), recordMeterEvent: (...args: unknown[]) => recordMeterEvent(...args) }));
+jest.mock('@/lib/db', () => ({ prisma: { $transaction: (work: (db: unknown) => unknown) => work(tx) } }));
+jest.mock('@/lib/limit-extras', () => ({ extraFor: jest.fn().mockResolvedValue(0) }));
+jest.mock('@/lib/limit-stops', () => ({ recordLimitStop: jest.fn() }));
 
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
 import type { MeterEventInput } from '@/lib/meter-values';
@@ -25,6 +29,16 @@ describe('recordAppUseWithinCap', () => {
     expect(await recordAppUseWithinCap(event({ costMicros: 0 }))).toEqual({ recorded: true, conflict: false });
     expect(await recordAppUseWithinCap(event({ payerKind: 'person' as never }))).toEqual({ recorded: true, conflict: false });
     expect(recordMeterEvent).toHaveBeenCalledTimes(3);
+  });
+
+  it('says a Limit of nothing is paused, and one that is only used up is not', async () => {
+    const limits = (all: number, mine: number) => getMeterSettings.mockResolvedValue({ appUseCeilingMicros: all, appUseMemberCeilingMicros: mine });
+    limits(0, 1_000);
+    expect(await recordAppUseWithinCap(event())).toMatchObject({ stopped: 'month', paused: true });
+    limits(1_000, 0);
+    expect(await recordAppUseWithinCap(event())).toMatchObject({ stopped: 'person', paused: true });
+    limits(300, 1_000);
+    expect(await recordAppUseWithinCap(event())).toEqual({ recorded: false, conflict: false, stopped: 'month' });
   });
 
   it('answers busy, and never rejects, when the write of an exempt, a free or an unpaid use fails', async () => {
