@@ -1144,6 +1144,19 @@ run('goals and tasks, in a real database', () => {
       expect((await itemRow(goal.id)).askKind).toBe('unsure');
     });
 
+    it('an answer that names its question lands only while that question is the open one', async () => {
+      const { who, goal } = await newGoal('askwhich');
+      const first = await check(goal, 1, unsure);
+      await markAsked(first.runId);
+      const tap = (action: 'keep' | 'done', askRun: string, when: number) => changeItem(who.brickId, goal.id, { userId: who.uuid, action, askRun }, at(when));
+      expect(await tap('keep', first.runId, HOUR + 5 * MIN)).toMatchObject({ ok: true, item: { asking: null } });
+      // A different question is open now: the old message's buttons change nothing
+      const next = await check(goal, 3, { ...unsure, ask: 'date_passed', result: 'The date has passed' });
+      for (const action of ['keep', 'done'] as const) expect(await tap(action, first.runId, 3 * HOUR + 5 * MIN)).toMatchObject({ ok: false, status: 409, code: 'wrong_state' });
+      expect(await itemRow(goal.id)).toMatchObject({ state: 'on', askKind: 'date_passed', askRunId: next.runId });
+      expect(await tap('done', next.runId, 3 * HOUR + 10 * MIN)).toMatchObject({ ok: true, item: { state: 'done' } });
+    });
+
     it('keep going answers it: the goal carries on untouched and that question is never asked of this goal again', async () => {
       const { who, goal } = await newGoal('askkeep');
       const asked = await check(goal, 1, unsure);

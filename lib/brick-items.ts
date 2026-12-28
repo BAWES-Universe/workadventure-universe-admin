@@ -123,6 +123,8 @@ export const itemActionSchema = z
     key: z.string().trim().min(1).max(64).optional(),
     /** run, from the waiting card's "Go on": the account it named (`goOn.key`). Refused when the Brick is on another one by now. */
     onKey: z.string().min(1).max(200).optional(),
+    /** An answer to a goal's question: the run that asked it (the screen list's `askRun`). Refused once that question is no longer the open one. */
+    askRun: z.string().min(1).max(36).optional(),
   })
   .strict();
 
@@ -590,6 +592,8 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-items:${ownerId}`}))`;
     const row = await lockedItem(tx, { id: itemId, ownerId, botId: viaBrickId });
     if (!row || row.state === 'deleted') return { ok: false as const, status: 404 as const, error: 'Not found' };
+    // An answer given from an older message must not land on a question asked since, or on a goal that stopped asking
+    if (input.askRun !== undefined && !(row.askKind && row.askRunId === input.askRun)) return { ok: false as const, status: 409 as const, code: 'wrong_state' as const, error: 'That question is not the one open now' };
     const cadence = readCadence(row.cadence) ?? ({ type: 'none' } as Cadence);
     const bump = { ...NOT_HELD, revision: { increment: 1 } };
     const finish = async (data: Prisma.BrickItemUpdateInput) => ({ ok: true as const, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data })) });

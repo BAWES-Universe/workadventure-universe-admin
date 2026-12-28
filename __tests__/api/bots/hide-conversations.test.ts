@@ -187,6 +187,8 @@ describe('on: nobody reads text, super admins included', () => {
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body).toMatchObject({ private: true, conversations: [], count: 0, replies: 12 });
+    // As the Usage tab it points to: no failed replies and no looks at images
+    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { botId: 'bot-1', error: false, imageRead: false } });
     expect(JSON.stringify(body)).not.toContain('secret plan');
     expect(db.botsConversation.findMany).not.toHaveBeenCalled();
     expect(await (await call(getConversationStats)).json()).toEqual({ botId: 'bot-1', private: true });
@@ -353,6 +355,7 @@ describe('the setting', () => {
     db.botsMemory.findMany.mockResolvedValue([{ id: 5, userName: 'Bob', isGuest: false, updatedAt: new Date(4000), user: null }]);
     const body = await (await call(getPrivacy)).json();
     expect(body).toMatchObject({ hidden: true, people: 3, lastUpdated: 9000, replies: 12, remembered: [{ id: 5, name: 'Bob', isGuest: false, updatedAt: 4000 }] });
+    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { botId: 'bot-1', error: false, imageRead: false } });
     expect(JSON.stringify(body)).not.toContain('uuid-bob');
   });
 
