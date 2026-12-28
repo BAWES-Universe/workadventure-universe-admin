@@ -17,11 +17,12 @@ on:
 
 # Releases go one at a time, from the version to the deploy: two pushes to main would otherwise
 # both work out the same version before either had tagged it. GitHub keeps only the newest waiting
-# run of a group, which holds the older one's commits. Every other run has a group to itself, so
-# nothing else waits or takes a waiting release's place.
+# run of a group, which holds the older one's commits. A pull request's runs share a group by its
+# number, and a new one cancels the older, which nobody is waiting for any more. Every other run has
+# a group to itself, so nothing else waits or takes a waiting release's place.
 concurrency:
-  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'orbit-release' || format('orbit-run-{0}', github.run_id) }}
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'orbit-release' || format('orbit-build-{0}', github.event.pull_request.number || github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
