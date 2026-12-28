@@ -39,6 +39,11 @@ ENV NEXT_PUBLIC_PLAY_URL=$NEXT_PUBLIC_PLAY_URL
 ARG NEXT_PUBLIC_SENTRY_DSN_ADMIN
 ARG NEXT_PUBLIC_SENTRY_ENVIRONMENT
 
+# The version this image is released as (production builds only; empty otherwise). The error tracker names the
+# release by it. Declared late: a new value rebuilds only what comes after.
+ARG RELEASE_VERSION=""
+ENV RELEASE_VERSION=$RELEASE_VERSION
+
 # DATABASE_URL is required during build for Prisma Client initialization
 # Use a dummy value since we're not connecting to a database during build
 RUN [ -n "$NEXT_PUBLIC_SENTRY_DSN_ADMIN" ] || unset NEXT_PUBLIC_SENTRY_DSN_ADMIN; \
@@ -50,6 +55,8 @@ FROM node:20.19-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3333
+ARG RELEASE_VERSION=""
+ENV RELEASE_VERSION=$RELEASE_VERSION
 
 # Copy production dependencies (includes next and @prisma/client)
 COPY --from=deps /app/node_modules ./node_modules

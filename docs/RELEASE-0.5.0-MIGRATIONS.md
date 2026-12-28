@@ -253,7 +253,7 @@ the statements it sends keep working against the new columns, which are all null
   such rule: while one still serves (during a rolling deploy, or after a rollback) its sweep can charge such a run, including one this version has marked old and the
   credit books have not yet confirmed. Let the rollout finish before relying on the rule. **Before rolling back**, read
   `SELECT id FROM instant_runs WHERE customer_state = 'held' AND detail->>'old' = 'true';` and, if it returns rows, call this version's `/api/instant/sweep` until it returns none.
-- **"Ran out last month" counts from migration 274.** The Limits page says how many people a limit turned away only for a month wholly after that migration wrote
+- **"Ran out last month" counts from migration 275.** The Limits page says how many people a limit turned away only for a month wholly after that migration wrote
   `limitStopsSince`. An older Orbit records no App or voice stops, and notes no change of the App amount each person gets, so after a rollback and a
   new upgrade, set that setting to the time of the new upgrade.
 
@@ -533,7 +533,8 @@ the statements it sends keep working against the new columns, which are all null
 271. `20261227140200_bot_files_url_file_index`
 272. `20261227140300_nearby_shared_link_file_index`
 273. `20261227140400_nearby_shared_listed_file_index`
-274. `20261227150000_limit_stops_since`
+274. `20261227145000_brick_run_told_event`
+275. `20261227150000_limit_stops_since`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. A restored database backup needs the numbers moved above any a bot server has heard, before Orbit is up again. (1) Stop every bot server before the restore and start none until step 3 is done: what a running one has heard goes with it, except what it leaves beside its copies in Redis. (2) Read the highest number left there, with the bot server's Redis address, password and database (`REDIS_DB_NUMBER`, 1 unless set); no output means none: `redis-cli -n 1 HVALS bots:memory:held | grep -o '"heard":[0-9]*' | cut -d: -f2 | sort -n | tail -1`. (3) On the restored database, with that number in place of the `0`: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), 0, floor(extract(epoch FROM now()))::bigint - 1700000000));`. The clock alone is not enough: after a second restore of one backup, numbers given since the first can be above it. A restart of the bot servers does not clear what is in Redis.
