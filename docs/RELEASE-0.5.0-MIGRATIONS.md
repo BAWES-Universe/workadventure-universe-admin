@@ -503,14 +503,14 @@ the statements it sends keep working against the new columns, which are all null
 253. `20261222120000_bot_rows_without_email`
 254. `20261222120500_bot_memory_forgets_done`
 255. `20261222170000_friend_request_reason`
-256. `20261224090000_app_key_header_and_last_worked`
-257. `20261224090000_bot_file_upload_proven`
-258. `20261224120000_brick_item_held_no_usage`
-259. `20261224160000_artifact_work_identity`
-260. `20261224160050_daily_publication_work_index`
-261. `20261224160100_artifact_version_work_index`
-262. `20261224170000_player_blocks`
-263. `20261224200000_key_refusal_runs`
+256. `20261224090000_bot_file_upload_proven`
+257. `20261224120000_brick_item_held_no_usage`
+258. `20261224160000_artifact_work_identity`
+259. `20261224160050_daily_publication_work_index`
+260. `20261224160100_artifact_version_work_index`
+261. `20261224170000_player_blocks`
+262. `20261224200000_key_refusal_runs`
+263. `20261225220000_artifact_card_pictures`
 264. `20261226160000_held_friend_request_reason`
 265. `20261226160100_held_friend_request_ignored`
 266. `20261226200000_player_block_order`
@@ -519,6 +519,7 @@ the statements it sends keep working against the new columns, which are all null
 269. `20261227140200_bot_files_url_file_index`
 270. `20261227140300_nearby_shared_link_file_index`
 271. `20261227140400_nearby_shared_listed_file_index`
+272. `20261228030000_app_key_header_and_last_worked`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. A restored database backup needs the numbers moved above any a bot server has heard, before Orbit is up again. (1) Stop every bot server before the restore and start none until step 3 is done: what a running one has heard goes with it, except what it leaves beside its copies in Redis. (2) Read the highest number left there, with the bot server's Redis address, password and database (`REDIS_DB_NUMBER`, 1 unless set); no output means none: `redis-cli -n 1 HVALS bots:memory:held | grep -o '"heard":[0-9]*' | cut -d: -f2 | sort -n | tail -1`. (3) On the restored database, with that number in place of the `0`: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), 0, floor(extract(epoch FROM now()))::bigint - 1700000000));`. The clock alone is not enough: after a second restore of one backup, numbers given since the first can be above it. A restart of the bot servers does not clear what is in Redis.
@@ -537,7 +538,7 @@ An earlier head of that migration (`1befb20d`, only ever on the open PR #1094) a
 UPDATE "_prisma_migrations" SET "checksum" = '51e9db0d79f1c607fc3952ed8f74cf4a03791c6b14021b7f77826d9e9ab57438' WHERE "migration_name" = '20261210160000_computer_job_inputs';
 ```
 
-### Rolling Orbit back past `20261224090000_app_key_header_and_last_worked`
+### Rolling Orbit back past `20261228030000_app_key_header_and_last_worked`
 
 The migration only adds columns, so the older version runs on the newer database. It does not read `key_header`: it sends every
 API key as `X-API-Key`. An App whose key goes under another header (a Google address, or a name someone chose) stops
