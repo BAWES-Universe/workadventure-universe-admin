@@ -14,8 +14,8 @@ const OVER = ['done', 'stopped', 'failed'];
 /** The longest a job's own report waits for its check: every try a run has, each as long as a run can ever be set to. */
 const CHECK_HOLD_MS = RUN_TRIES * LIMIT_RANGES.bricks.longestRun.max * 60_000;
 
-/** Keeps the computer's answer on a check's job, line by line, leaving out any line that looks like a secret or a path inside the machine. */
-export async function keepRunAnswer(jobId: string, answer: string): Promise<void> {
+/** The computer's answer as it is kept on a check's job: line by line, leaving out any line that looks like a secret or a path inside the machine. Null when nothing is left. */
+export function runAnswerText(answer: string): string | null {
   const kept = answer
     .replace(/\[\[[^\]]*\]\]/g, ' ')
     .split('\n')
@@ -23,8 +23,7 @@ export async function keepRunAnswer(jobId: string, answer: string): Promise<void
     .filter((line) => line !== '' && !hasSecretShape(line) && !hasMachineDetail(line))
     .join('\n')
     .slice(0, ANSWER_MAX);
-  if (!kept) return;
-  await prisma.computerJob.updateMany({ where: { id: jobId, runId: { not: null }, status: { in: ['running', 'waiting'] } }, data: { runAnswer: kept } });
+  return kept || null;
 }
 
 /**
@@ -48,11 +47,15 @@ export async function checkResultOf(jobId: string, now: Date = new Date()): Prom
   return { run: { over, endedBy: goalStopOf(job) ?? job.endedBy, answer } };
 }
 
-/** The check read the answer, and then finished or sent its message: the person has had it from the check, so the job's ending is told. */
+/**
+ * The check read the answer, and then finished or sent its message: the person has had it from the check, so the job's ending is told. A run
+ * that finished by asking a question has told nobody until the question is confirmed out.
+ */
 export async function markCheckTold(now: Date): Promise<void> {
   await prisma.$executeRaw`
     UPDATE "computer_jobs" j SET "ended_told_at" = ${now} FROM "brick_item_runs" r
-    WHERE r."id" = j."run_id" AND j."check_read_at" IS NOT NULL AND j."ended_told_at" IS NULL AND (r."state" = 'done' OR r."delivered_event_id" IS NOT NULL)`;
+    WHERE r."id" = j."run_id" AND j."check_read_at" IS NOT NULL AND j."ended_told_at" IS NULL AND (r."delivered_event_id" IS NOT NULL OR (r."state" = 'done' AND NOT EXISTS (
+      SELECT 1 FROM "brick_items" i WHERE i."id" = r."item_id" AND i."ask_run_id" = r."id" AND i."ask_kind" IS NOT NULL AND i."ask_told_at" IS NULL)))`;
 }
 
 /**

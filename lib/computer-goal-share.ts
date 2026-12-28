@@ -4,6 +4,7 @@
  *  - goals and tasks get their own share of the month's computer time (the "goals computer share" limit), so what the person asks for in
  *    chat keeps room.
  */
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { getMeterSettings } from '@/lib/meter';
@@ -15,7 +16,11 @@ import type { GoalStop } from '@/lib/computer-values';
 /** What one person has of this month's computer time: the usual (raised while extra usage runs) and credit given for computers. */
 export async function computerMonth(personId: string, now: Date): Promise<{ totalMicros: number; leftMicros: number } | null> {
   const settings = await getMeterSettings();
-  const [state, extra] = await Promise.all([memberAllowance(personId, now, settings), runningExtra(personId, now)]);
+  // One snapshot, so what is left and what it is left of are read with the same extra usage
+  const [state, extra] = await prisma.$transaction(
+    async (tx) => [await memberAllowance(personId, now, settings, tx), await runningExtra(personId, now, tx)] as const,
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  );
   // No allowance set up, or no personal limit: there is no share and no "most of it"
   if (!state || settings.memberAllowanceMicros === null || state.unlimited || state.leftMicros === null) return null;
   const totalMicros = state.baseMicros * (extra?.multiplier ?? 1) + state.creditTotalMicros;
@@ -29,9 +34,14 @@ async function takenByGoals(personId: string, now: Date): Promise<number> {
     SELECT (
       COALESCE((SELECT SUM(e."cost_micros") FROM "meter_events" e JOIN "computer_jobs" j ON j."id" = e."job_id"
         WHERE j."person_id" = ${personId} AND j."run_id" IS NOT NULL AND e."pool" = 'computer' AND e."payer_kind" = 'universe'
+          -- what was given back is charged to nobody, here as in the person's month
+          AND e."person_key" = ${`person:${personId}`}
           AND e."occurred_at" >= ${start} AND e."occurred_at" < ${end}), 0)
       + COALESCE((SELECT SUM(r."amount_micros") FROM "meter_reservations" r JOIN "computer_jobs" j ON j."id" = r."job_id"
-        WHERE j."person_id" = ${personId} AND j."run_id" IS NOT NULL AND r."state" = 'held' AND r."expires_at" > ${now}), 0)
+        WHERE j."person_id" = ${personId} AND j."run_id" IS NOT NULL AND r."state" = 'held' AND r."expires_at" > ${now}
+          -- a job that is over and whose time is already in the books still holds its room for a moment: it is counted once
+          AND NOT (j."status" IN ('done', 'stopped', 'failed') AND r."reservation_key" = j."reservation_key"
+            AND EXISTS (SELECT 1 FROM "meter_events" x WHERE x."event_id" = 'computer:' || j."id" || ':time'))), 0)
     )::bigint AS micros`;
   return Number(rows[0]?.micros ?? 0);
 }

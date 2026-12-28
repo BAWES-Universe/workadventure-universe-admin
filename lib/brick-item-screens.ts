@@ -176,6 +176,8 @@ export async function allowComputerFromScreen(ownerId: string, brickId: string, 
   const changed = { ok: false as const, status: 409 as const, error: 'This changed since you saw it' };
   if (allowed && revision === undefined) return changed;
   return prisma.$transaction(async (tx) => {
+    // The lock a new item is made under: a check being made copies its goal's answer, so it is made wholly before or after this one
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-items:${ownerId}`}))`;
     // The item first: a change to it holds its row, so the yes is checked against what that change saved
     const moved = await tx.brickItem.updateMany({ where: { id: item.id, ownerId, ...(allowed ? { revision } : {}) }, data });
     if (moved.count === 0) return changed;

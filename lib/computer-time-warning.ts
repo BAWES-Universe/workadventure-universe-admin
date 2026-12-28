@@ -49,7 +49,7 @@ export async function markTimeWarnings(reports: { jobId: string; kind: string; t
 }
 
 /** The ending that carried the warning was said (it is never said again this month), or can never be (a later job says it). */
-export async function settleTimeWarning(jobId: string, delivered: boolean, now: Date = new Date()): Promise<void> {
-  if (delivered) await prisma.computerTimeWarning.updateMany({ where: { jobId, toldAt: null }, data: { toldAt: now } });
-  else await prisma.computerTimeWarning.deleteMany({ where: { jobId, toldAt: null } });
+export async function settleTimeWarning(jobId: string, delivered: boolean, now: Date = new Date(), db: Pick<typeof prisma, 'computerTimeWarning'> = prisma): Promise<void> {
+  if (delivered) await db.computerTimeWarning.updateMany({ where: { jobId, toldAt: null }, data: { toldAt: now } });
+  else await db.computerTimeWarning.deleteMany({ where: { jobId, toldAt: null } });
 }

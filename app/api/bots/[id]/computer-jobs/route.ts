@@ -223,6 +223,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (person.lookupFailed) return NextResponse.json({ error: 'Could not tell who this was for, ask again', retry: true }, { status: 503 });
     // A guest never has a Brick computer: a Brick belongs to an account
     if (!person.personId) return NextResponse.json({ ok: false, reason: 'not_owner' });
+    // Every answer that names a job in line for the person's month says when that renews, a replayed one too: it starts by itself then, and Brick says when, with a reminder on offer
+    const say = (body: object) => {
+      const { ok, job } = body as { ok?: boolean; job?: { queuedFor?: string | null } };
+      return NextResponse.json(ok === true && job?.queuedFor === 'allowance' ? { ...body, renewsAt: nextMonthStart(began).toISOString() } : body);
+    };
     // GPT eighth note, A2: the start is known by the first key Orbit saw with its identity (a redelivery of one event under another time prefix is the same start, judged from the first consent time)
     const startKey = attempt?.success ? await canonicalStartKey(id, person.personId, attempt.data) : null;
     const startIssued = acking && startKey ? (issuedOfKey(startKey) ?? issued) : null;
@@ -230,7 +235,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (acking && startKey && startIssued) {
       key = { id, personId: person.personId, startKey };
       const registered = await registerStart(id, person.personId, startKey, began, startIssued);
-      if ('answer' in registered) return NextResponse.json(startAnswerBody(registered.answer));
+      if ('answer' in registered) return say(startAnswerBody(registered.answer));
       registration = registered.registration;
     }
     // A refusal decided here is kept on the key (round 8, A1), so its retry is the same answer
@@ -243,7 +248,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         if (kept === 'decided') {
           // The complete answer on record, the key's own job included (another request may have made it since this one looked): never this request's local refusal for a key that has a job, and when nothing can be read, a retry (CodeRabbit on #1025, N2)
           const decided = await storedStartAnswer(key.id, key.personId, key.startKey);
-          if (decided) return NextResponse.json(decided);
+          if (decided) return say(decided);
           return NextResponse.json({ error: 'Could not read the answer on record, ask again', retry: true }, { status: 503 });
         }
       }
@@ -252,7 +257,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // Finding 1 (GPT round 6): a key that was answered before with another start's job gets that same answer again, first: after the job was acknowledged, ended, or the game forgot the key, never a job of its own
     if (startKey) {
       const answered = await startAnsweredBefore(id, person.personId, startKey);
-      if (answered) return NextResponse.json(startAnswerBody(answered));
+      if (answered) return say(startAnswerBody(answered));
     }
     if (acking && startKey) {
       const earlier = await earlierUnconfirmedStart(id, person.personId, startKey);
@@ -301,9 +306,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     });
     // The refusal could not be kept on the key: nothing final is answered, the game asks again (CodeRabbit on #1025, I8)
     if (!started.ok && started.reason === 'not_kept') return NextResponse.json({ error: 'Could not keep the answer, ask again', retry: true }, { status: 503 });
-    // In line for the person's month: it starts by itself when that renews, and Brick says when, with a reminder on offer
-    const waits = started.ok && started.job.queuedFor === 'allowance' ? { renewsAt: nextMonthStart(began).toISOString() } : {};
-    return NextResponse.json({ ...startAnswerBody(started), ...waits });
+    return say(startAnswerBody(started));
   } catch (error) {
     // A registered start that failed before it was handed to the start lets its attempt go (only when this request made it): it is asked again under the same key and reopened
     if (registration?.opened && key && !handedOn) await closeRegistered(key);

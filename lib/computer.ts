@@ -32,6 +32,7 @@ import {
   UNHELD_RETURN,
 } from '@/lib/computer-control';
 import { cleanStepLabel } from '@/lib/computer-redact';
+import { runAnswerText } from '@/lib/computer-run-answer';
 import { appendStep } from '@/lib/computer-job-steps';
 import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
@@ -1860,10 +1861,10 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   if (!job || job.status !== 'queued') return job ? (job.status === 'running' ? 'running' : 'gone') : 'gone';
   // A paused job is skipped until it is resumed: a repeated ask for it, the sweep and the line never start it
   if (job.queuedFor === 'paused') return 'queued';
-  // A goal or task's job in line never starts once its yes is taken back or the goal or task was stopped
+  // A goal or task's job in line never starts once its yes is taken back, the goal or task was stopped, or goals used their share
   if (job.runId) {
     const may = await runMayUseComputer(job.runId, job.personId, now);
-    if (may === 'not_agreed' || may === 'goal_stopped') {
+    if (may !== 'ok') {
       await endJob(job.id, 'stopped', 'rule', now, false, 'queued', true, null, false, { note: GOAL_STOP_WORDS[may] });
       return 'gone';
     }
@@ -2902,7 +2903,7 @@ const saidByIntent = (intent: { outcome: string; why: string | null; cause: stri
 async function finishWith(
   jobId: string,
   said: Said,
-  guard: Pick<EndGuard, 'generation' | 'brick' | 'intentFirst' | 'owner' | 'startNextAt'>,
+  guard: Pick<EndGuard, 'generation' | 'brick' | 'intentFirst' | 'owner' | 'startNextAt' | 'answer'>,
   /** Whether the next job in line may start once this one is over. False for a Stop of everything: nothing in line may start while that Stop ends them all. */
   advance = true,
 ): Promise<{ stale: boolean; superseded: boolean; ended: boolean; notBrick: boolean; job: JobView | null }> {
@@ -2923,7 +2924,7 @@ async function finishWith(
       // The run the runner reported is carried whatever else it named: it is where the relay's arrival is looked for (never another run's). Which fault rows are read does not follow it (no turn named: every row of the job)
       const runner = mine.outcome !== 'failed' ? null : { turns: mine.turns ?? null, run: mine.run ?? null, hint: ours ? ('ours' as const) : mine.cause === 'agent' ? ('agent' as const) : ('none' as const) };
       // A finish honors a pool cutoff Orbit decided for this job (`finish`): such a job ends as `pool` (ours, given back), never as the outcome the runner reports after its keys were ended for our own capacity
-      await endJob(jobId, mine.outcome, ours ? 'error' : null, mine.now, advance, undefined, true, runner, true, { generation: guard.generation, brick: guard.brick, intentFirst: guard.intentFirst && round === 0, owner: round === 0 ? guard.owner : undefined, note, startNextAt: guard.startNextAt }, report);
+      await endJob(jobId, mine.outcome, ours ? 'error' : null, mine.now, advance, undefined, true, runner, true, { generation: guard.generation, brick: guard.brick, intentFirst: guard.intentFirst && round === 0, owner: round === 0 ? guard.owner : undefined, note, startNextAt: guard.startNextAt, answer: guard.answer }, report);
     }
     if (!report.intent) break;
   }
@@ -2948,6 +2949,8 @@ export async function finishJobUnder(
   turns?: number[] | null,
   run?: string | null,
   epoch?: EpochSaid,
+  /** What the computer answered, for the check that started the job: kept only by the write that ends the job, and only from the worker that owns it. */
+  answer?: string | null,
 ): Promise<{ stale: boolean; /** Stale because another worker owns the job (not the control generation). */ superseded?: boolean; job: JobView | null }> {
   const intent = await prisma.computerFinishIntent.findUnique({ where: { jobId } });
   // A kept intent is the committed word that stands whoever sends the finish (a replacement, a worker that never claimed): it is completed as it said, so it is never turned away by the epoch
@@ -2961,7 +2964,8 @@ export async function finishJobUnder(
   }
   const at = now ?? new Date();
   const said: Said = intent ? saidByIntent(intent, at) : { outcome, now: at, why, cause, turns, run };
-  const done = await finishWith(jobId, said, { generation, intentFirst: !intent, owner: intent ? undefined : { epoch: epoch ?? null } });
+  const kept = answer ? runAnswerText(answer) : null;
+  const done = await finishWith(jobId, said, { generation, intentFirst: !intent, owner: intent ? undefined : { epoch: epoch ?? null }, ...(kept ? { answer: { text: kept, epoch } } : {}) });
   return { stale: done.stale, ...(done.superseded ? { superseded: true } : {}), job: done.job };
 }
 
@@ -3244,6 +3248,8 @@ interface EndGuard {
   observed?: { status: string; control: string; controlGeneration: number; ownerEpoch: number; leaseVersion: number; handoverSeq: number; unansweredBefore?: Date; lease?: { key: string; expiresAt: Date } };
   /** The runner's sentence about why it could not go on: written in the very write that ends the job, so a take-over that wins leaves no note behind. */
   note?: string | null;
+  /** A check's answer: written in the write that ends the job, only when the job is a check's and the worker that says it still owns it. */
+  answer?: { text: string; epoch: EpochSaid };
   /** The person's own Cancel of one job, or their Stop, of a job that HOLDS the machine: written under the cutoff lock, and an ending already committed governs instead of theirs (GPT round 6, finding 2): a decided pool cutoff ends the job as ours, and a kept finish intent ends it as the runner's committed word said. The person's ending of a job still in line is untouched. */
   personStop?: boolean;
   /** When the job that comes next in line STARTS, if that is not the time of this ending (a sweep that completes a finish intent ends the job as of the intent's time, its own accounting, but the next job starts now: its room, lease and checks begin at its real start). */
@@ -3285,6 +3291,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   // `pool` instead (stopped, ours: its time given back, never counted, with the words the person is told). The decision is read first; and again under the cutoff lock in the very transaction that writes the ending,
   // because a cutoff that commits between the two would otherwise lose to a finish that has already read "not decided". A cutoff takes the same lock and only decides for a job that is still on
   let note = guard.note ?? null;
+  let answer = guard.answer;
   // The person's own Cancel or Stop of a held job reads the committed ending under the cutoff lock. Once it has been read and the ending became the pool's own, this is over: the ending is then written as the
   // finalizer of that cutoff writes it (`orbitSeen`), and reading the decision again would only find it a second time
   let personStop = guard.personStop === true;
@@ -3298,6 +3305,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     personStop = false;
     // The words the person is told are ours (the pool's), not the runner's
     note = null;
+    answer = undefined;
   };
   if (finish && (await hasPoolCutoff(prisma, jobId))) await endForPool();
   // The job can change under this (a person's answer moves it between running and waiting): the end is tried again on what it is now, and
@@ -3358,6 +3366,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
         }
       }
     }
+    const answersCheck = !!answer && job.runId !== null && epochMatches(job.ownerEpoch, answer.epoch);
     // The seconds were worked out from what was read: the end lands only on that same snapshot. A take-over and a hand-back in between leave the status as
     // it was but move the seconds and the stretch, and an end written from the old read would put the smaller count over the newer one
     const endData = {
@@ -3380,6 +3389,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       // The person's own Stop, a computer turned off and a Brick deleted are never told: they just did it
       endToldAt: silentEnding(endedBy) ? now : null,
       ...(note ? { endNote: note } : {}),
+      ...(answersCheck ? { runAnswer: answer!.text } : {}),
       // A job that finished well and writes files hands them over next: it says so in the SAME write that ends it, so there is no moment when it is over and nothing says its time is
       // still to be added (a sweep that settled its room in that gap would settle too little, and a room's first settlement is the one kept). The hand-over clears it when it is
       // done; one that never runs (the server stopped) leaves a mark that ages out after HAND_OVER_ALIVE_MS, and the sweep settles the job then, once
@@ -3395,7 +3405,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     const orbitSeen = runner === null && (endedBy === 'error' || endedBy === 'pool') && job.startedAt !== null;
     const turnHold = held && !!job.firstTurnSentAt && !job.agentResponseId;
     // `pauses` is part of every end write: a pause and a start between the read and the write restore the other fields to what was read, and the end that follows must be made from the pause count of the row it ends (its copy goes with it)
-    const where = { id: jobId, status: job.status, secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, pauses: job.pauses, ...(guard.notStarted ? { queuedFor: job.queuedFor, stepDone: job.stepDone } : {}), ...(guard.reservation ? { reservationKey: guard.reservation } : {}), ...(guard.generation !== undefined && guard.generation !== null ? { controlGeneration: guard.generation } : {}), ...(guard.brick ? { control: 'brick' as const } : {}), ...(guard.owner ? { ownerEpoch: guard.owner.epoch ?? 0 } : {}), ...(guard.observed ? { control: guard.observed.control, controlGeneration: guard.observed.controlGeneration, ownerEpoch: guard.observed.ownerEpoch, leaseVersion: guard.observed.leaseVersion, handoverSeq: guard.observed.handoverSeq } : {}), agentResponseId: job.agentResponseId };
+    const where = { id: jobId, status: job.status, secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, pauses: job.pauses, ...(guard.notStarted ? { queuedFor: job.queuedFor, stepDone: job.stepDone } : {}), ...(guard.reservation ? { reservationKey: guard.reservation } : {}), ...(guard.generation !== undefined && guard.generation !== null ? { controlGeneration: guard.generation } : {}), ...(guard.brick ? { control: 'brick' as const } : {}), ...(guard.owner ? { ownerEpoch: guard.owner.epoch ?? 0 } : {}), ...(guard.observed ? { control: guard.observed.control, controlGeneration: guard.observed.controlGeneration, ownerEpoch: guard.observed.ownerEpoch, leaseVersion: guard.observed.leaseVersion, handoverSeq: guard.observed.handoverSeq } : {}), agentResponseId: job.agentResponseId, ...(answersCheck ? { ownerEpoch: job.ownerEpoch } : {}) };
     // Written under the cutoff lock: a finish (it honors a decided cutoff and a kept intent), a refusal (the finalizer owns the ending once an intent is kept or a cutoff is decided) and the finalizer of a decided cutoff (only while the decision stands)
     const locked = finish || !!guard.refusal || !!guard.cutoffRequired || personStop;
     // What is read under the cutoff lock, before anything is written: null = go on and write; else why nothing is written (an intent is kept first, a cutoff decided for a finish, or an intent, a cutoff, a key that ended or a finalizer's missing decision for the others)

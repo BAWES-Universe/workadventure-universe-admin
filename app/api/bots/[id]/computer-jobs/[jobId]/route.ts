@@ -6,7 +6,7 @@ import { WAITING_FOR, EFFECT_KINDS, FINISH_CAUSES } from '@/lib/computer-values'
 import { beatJob, claimJob, finishJobUnder, getJob, planEffect, recordFinishIntent, releaseJob, renewJob, reportProgressAs, requestHandoverAs, settleEffectAs } from '@/lib/computer';
 import { SUPERSEDED } from '@/lib/computer-owner';
 import { notesSent, pendingNotes } from '@/lib/computer-job-notes';
-import { checkResultOf, keepRunAnswer } from '@/lib/computer-run-answer';
+import { checkResultOf } from '@/lib/computer-run-answer';
 
 export const runtime = 'nodejs';
 // Finishing a job hands its files over before it answers (limited by time: a few minutes), so a host that limits how long a request may run is told how long this one may
@@ -136,9 +136,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         return NextResponse.json({ job: done.job });
       }
       case 'finish': {
-        // Before the job is seen to be over, so the check that started it never finds it ended with no answer yet
-        if (body.answer) await keepRunAnswer(jobId, body.answer);
-        const finished = await finishJobUnder(jobId, body.generation, body.outcome, new Date(), body.why, body.cause, body.turns, body.run, body.epoch);
+        // The answer is kept by the very write that ends the job, so the check that started it never finds it ended with no answer yet
+        const finished = await finishJobUnder(jobId, body.generation, body.outcome, new Date(), body.why, body.cause, body.turns, body.run, body.epoch, body.answer);
         // A finish from an older control generation is business, not an error: HTTP 200 `{ ok: false, reason: 'stale', job }` and nothing changed
         return NextResponse.json(finished.stale ? { ok: false, reason: 'stale', ...(finished.superseded ? { run: 'superseded' } : {}), job: finished.job } : { job: finished.job });
       }

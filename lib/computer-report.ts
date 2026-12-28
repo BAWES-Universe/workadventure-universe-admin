@@ -769,14 +769,17 @@ export async function keepReportTold(jobId: string, kind: ReportKind, seq?: numb
   const found = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { id: true } });
   if (!found) return false;
   const over = { status: { in: ['done', 'stopped', 'failed'] } };
-  if (outcome.delivered) {
-    const told = await prisma.computerJob.updateMany({ where: { id: jobId, endToldAt: null, endUndeliverableAt: null, ...over }, data: { endToldAt: now } });
-    // The line counts as said only when the confirmation that told the job says its message carried it. A later one is no proof: the chat keeps the first
-    // message of a transaction id. One that says nothing leaves the line owed, and the next job's report takes it
-    if (outcome.warned && told.count > 0) await settleTimeWarning(jobId, true, now);
-  } else {
-    await prisma.computerJob.updateMany({ where: { id: jobId, endToldAt: null, endUndeliverableAt: null, ...over }, data: { endUndeliverableAt: now, endUndeliverableWhy: outcome.why } });
-    await settleTimeWarning(jobId, false, now);
-  }
+  // The ending and its time warning are settled together: a confirmation that fails half way can be sent again
+  await prisma.$transaction(async (tx) => {
+    if (outcome.delivered) {
+      const told = await tx.computerJob.updateMany({ where: { id: jobId, endToldAt: null, endUndeliverableAt: null, ...over }, data: { endToldAt: now } });
+      // The line counts as said only when the confirmation that told the job says its message carried it. A later one is no proof: the chat keeps the first
+      // message of a transaction id. One that says nothing leaves the line owed, and the next job's report takes it
+      if (outcome.warned && told.count > 0) await settleTimeWarning(jobId, true, now, tx);
+    } else {
+      await tx.computerJob.updateMany({ where: { id: jobId, endToldAt: null, endUndeliverableAt: null, ...over }, data: { endUndeliverableAt: now, endUndeliverableWhy: outcome.why } });
+      await settleTimeWarning(jobId, false, now, tx);
+    }
+  });
   return true;
 }

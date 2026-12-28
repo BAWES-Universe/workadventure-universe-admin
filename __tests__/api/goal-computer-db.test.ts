@@ -25,14 +25,16 @@ import { jobsNow } from '@/lib/computer-jobs-now';
 import { saveServerLimits } from '@/lib/bot-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
-import { finishJob, giveComputer, renewJob, startJob } from '@/lib/computer';
+import { finishJob, finishJobUnder, giveComputer, renewJob, startJob } from '@/lib/computer';
 import { GOAL_STOP_WORDS } from '@/lib/computer-values';
 import { keepReportTold, reportsToTell } from '@/lib/computer-report';
-import { checkResultOf, keepRunAnswer, markCheckTold, runsHoldingReports } from '@/lib/computer-run-answer';
+import { checkResultOf, markCheckTold, runsHoldingReports } from '@/lib/computer-run-answer';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
 const tag = randomUUID().slice(0, 8);
+/** A runner's finish that carries what the computer answered. */
+const finishWithAnswer = (jobId: string, at: number, answer: string, epoch?: number) => finishJobUnder(jobId, null, 'done', minutes(at), null, null, null, null, epoch, answer);
 const NOW = new Date('2026-11-15T12:00:00Z');
 const minutes = (n: number) => new Date(NOW.getTime() + n * 60_000);
 const people: string[] = [];
@@ -143,6 +145,24 @@ run('goals and the computer', () => {
     expect((await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(63))).ok).toBe(true);
   });
 
+  it('stops a goal’s job in line rather than starting it once goals have used their share', async () => {
+    const sara = await person('sara');
+    const itemId = await goal(sara);
+    await allow(sara.id, sara.brickId, itemId, true);
+    const first = (await claimed(itemId, minutes(61)))!;
+    await saveServerLimits({ bricks: { goalsComputerShare: 30 } }, 'admin');
+    const asked = await startJob({ botId: sara.brickId, personId: sara.id, title: 'For me' }, minutes(62));
+    const askedId = asked.ok ? asked.job.id : '';
+    const inLine = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(62));
+    const inLineId = inLine.ok ? inLine.job.id : '';
+    expect(inLine.ok && inLine.job.status).toBe('queued');
+    // Other goal work takes the share while it waits
+    const before = await prisma.computerJob.create({ data: { botId: sara.brickId, personId: sara.id, title: 'Earlier', status: 'done', endedAt: NOW, endedBy: null, endToldAt: NOW, runId: randomUUID() } as never });
+    await used(sara, before.id, 310_000);
+    await finishJob(askedId, 'done', minutes(63));
+    expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: inLineId } })).toMatchObject({ status: 'stopped', endedBy: 'rule', endNote: GOAL_STOP_WORDS.goals_time, startedAt: null });
+  });
+
   it('lets a check the goal sets for itself follow the goal’s yes, and takes it back with the goal’s', async () => {
     const amal = await person('amal');
     const goalId = await goal(amal);
@@ -196,13 +216,15 @@ run('goals and the computer', () => {
     const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(61));
     const jobId = started.ok ? started.job.id : '';
     expect((await checkResultOf(jobId, minutes(62))).run).toEqual({ over: false, endedBy: null, answer: null });
-    await keepRunAnswer(jobId, 'KWD 96 on Pegasus. [[done]]');
-    await finishJob(jobId, 'done', minutes(63));
+    // A worker that does not own the job ends nothing and leaves no answer
+    expect(await finishWithAnswer(jobId, 63, 'Someone else’s words', 7)).toMatchObject({ stale: true });
+    expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).runAnswer).toBeNull();
+    await finishWithAnswer(jobId, 63, 'KWD 96 on Pegasus. [[done]]');
     expect((await checkResultOf(jobId, minutes(63))).run).toMatchObject({ over: true, answer: 'KWD 96 on Pegasus.' });
     // A job asked for in chat keeps no answer for anyone
     const asked = await startJob({ botId: sara.brickId, personId: sara.id, title: 'For me' }, minutes(64));
     const askedId = asked.ok ? asked.job.id : '';
-    await keepRunAnswer(askedId, 'private');
+    await finishWithAnswer(askedId, 65, 'private');
     expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: askedId } })).runAnswer).toBeNull();
   });
 
@@ -283,8 +305,7 @@ run('goals and the computer', () => {
   it('puts a check’s answer in the job’s own report when the job outlasts the check', async () => {
     const { runId, jobId, who } = await checkJob('lina');
     await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', result: 'Still working', finishedAt: minutes(70) } });
-    await keepRunAnswer(jobId, 'KWD 96 on Pegasus. [[done]]');
-    await finishJob(jobId, 'done', minutes(80));
+    await finishWithAnswer(jobId, 80, 'KWD 96 on Pegasus. [[done]]');
     expect((await reportsToTell(200, minutes(90))).find((one) => one.jobId === jobId)).toMatchObject({ kind: 'done', answer: 'KWD 96 on Pegasus.' });
     // A job asked for in chat carries none
     const asked = await startJob({ botId: who.brickId, personId: who.id, title: 'For me' }, minutes(91));
@@ -296,8 +317,7 @@ run('goals and the computer', () => {
   /** A check's job that is done with an answer, which the check has read. */
   async function readAnswer(name: string) {
     const made = await checkJob(name);
-    await keepRunAnswer(made.jobId, 'KWD 96 on Pegasus.');
-    await finishJob(made.jobId, 'done', minutes(63));
+    await finishWithAnswer(made.jobId, 63, 'KWD 96 on Pegasus.');
     expect((await checkResultOf(made.jobId, minutes(64))).run?.answer).toBe('KWD 96 on Pegasus.');
     return made;
   }
@@ -310,6 +330,17 @@ run('goals and the computer', () => {
     expect(await toldAt(jobId)).toBeNull();
     expect((await finishRun(runId, { attempt: 1, state: 'failed', error: 'The model did not answer' }, minutes(66))).ok).toBe(true);
     expect(await reportOf(jobId, 67)).toMatchObject({ kind: 'done', answer: 'KWD 96 on Pegasus.' });
+  });
+
+  it('leaves the job to say the answer while the question the check asked is not confirmed out', async () => {
+    const { jobId, runId } = await readAnswer('mona');
+    const run = await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', result: 'Which day?', finishedAt: minutes(65) } });
+    await prisma.brickItem.update({ where: { id: run.itemId }, data: { askKind: 'question', askRunId: runId, askToldAt: null } });
+    await reportsToTell(200, minutes(70));
+    expect(await toldAt(jobId)).toBeNull();
+    await prisma.brickItem.update({ where: { id: run.itemId }, data: { askToldAt: minutes(71) } });
+    await reportsToTell(200, minutes(72));
+    expect(await toldAt(jobId)).not.toBeNull();
   });
 
   it('says nothing again once the check read the answer and finished', async () => {
@@ -439,6 +470,27 @@ run('goals and the computer', () => {
     expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: itemId } })).computer).toBe(false);
     // A no needs no reading
     expect((await allowComputerFromScreen(sara.id, sara.brickId, itemId, false)).ok).toBe(true);
+  });
+
+  it('changes a yes only between the items being made, never while one is', async () => {
+    const sara = await person('sara');
+    const itemId = await goal(sara);
+    let release: () => void = () => undefined;
+    let holding: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (holding = resolve));
+    const making = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-items:${sara.id}`}))`;
+      holding();
+      await new Promise<void>((resolve) => (release = resolve));
+    });
+    await held;
+    let said = false;
+    const yes = allow(sara.id, sara.brickId, itemId, true).then(() => (said = true));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(said).toBe(false);
+    release();
+    await Promise.all([making, yes]);
+    expect(said).toBe(true);
   });
 
   it.each([
