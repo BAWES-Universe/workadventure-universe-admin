@@ -83,13 +83,16 @@ const PILL = {
 /** The states that began at a moment worth saying */
 const SINCE = new Set<AppStatusKind>(['refused', 'signin-expired', 'not-answering']);
 
+/** Whether extra headers are saved: said by the list also where the headers themselves are not shown. */
+const sendsHeaders = (server: McpServer) => server.hasHeaders ?? Object.keys(server.headers ?? {}).length > 0;
+
 function line(server: McpServer, status: AppStatus, words: AppCardWords, arabic: boolean): string {
   const name = server.name;
   switch (status.kind) {
     case 'off':
       return words.offLine;
     case 'working':
-      if (server.authType === 'none' && !Object.keys(server.headers ?? {}).length) return words.answersNoKey(name);
+      if (server.authType === 'none' && !sendsHeaders(server)) return words.answersNoKey(name);
       if (!status.at) return words.answersNoKey(name);
       return server.authType === 'oauth' ? words.signInAccepted(name, when(status.at, arabic)) : words.keyAccepted(name, when(status.at, arabic));
     case 'refused':
@@ -166,10 +169,7 @@ export function AppCard({
   onReplaceKey: () => void;
   onSignIn: () => void;
 }) {
-  const status = appStatus({
-    ...server,
-    hasHeaders: server.hasHeaders ?? Object.keys(server.headers ?? {}).length > 0,
-  });
+  const status = appStatus({ ...server, hasHeaders: sendsHeaders(server) });
   const [pill, dot] = PILL[TONE[status.kind]];
   const ranOut = tokenRanOutAt(server);
   const test = server.lastTestResult;
@@ -306,22 +306,21 @@ export function AppCard({
         )}
         <AlertDialog>
           <AlertDialogTrigger asChild>
-            <Button variant="ghost" className="h-11 text-destructive hover:text-destructive" aria-label={`Delete ${server.name}`}>
+            <Button variant="ghost" className="h-11 text-destructive hover:text-destructive" aria-label={words.deleteLabel(server.name)}>
               <Trash2 aria-hidden="true" />
               {words.delete}
             </Button>
           </AlertDialogTrigger>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>Delete app</AlertDialogTitle>
-              <AlertDialogDescription>
-                Are you sure you want to delete &ldquo;{server.name}&rdquo;? This action cannot be undone. The Brick will lose access to this app.
-              </AlertDialogDescription>
+          {/* The box is drawn outside the card, so it is told the card's language again */}
+          <AlertDialogContent dir={arabic ? 'rtl' : undefined} lang={arabic ? 'ar' : undefined}>
+            <AlertDialogHeader className="sm:text-start">
+              <AlertDialogTitle>{words.deleteTitle}</AlertDialogTitle>
+              <AlertDialogDescription>{words.deleteBody(server.name)}</AlertDialogDescription>
             </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogFooter className="sm:gap-2 sm:space-x-0">
+              <AlertDialogCancel>{words.cancel}</AlertDialogCancel>
               <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={onDelete}>
-                Delete
+                {words.delete}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

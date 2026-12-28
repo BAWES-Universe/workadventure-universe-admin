@@ -19,6 +19,8 @@ export function storedResult(result: CheckedResult) {
     errorCode: result.errorCode ?? null,
     wwwAuthenticate: result.wwwAuthenticate ?? null,
     errorBody: result.errorBody ?? null,
+    // Judged on the whole answer, of which only the beginning is kept: the page reads this and does not judge the beginning again
+    ...(typeof result.downOnly === 'boolean' ? { downOnly: result.downOnly } : {}),
   };
 }
 

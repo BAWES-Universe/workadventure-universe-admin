@@ -90,6 +90,8 @@ export async function checkMcpApp(server: Server): Promise<CheckedResult> {
   }
   if (mine?.result !== 'ok') return atTheDoor;
   if (closed) return { ...result, check: 'accepted', proof: 'call' };
-  const theirs = (await testMcpConnection(anonymous, { call: result.probe })).called;
-  return theirs?.result === 'refused' ? { ...result, check: 'accepted', proof: 'call' } : { ...result, check: 'unchecked' };
+  // Without the key it can be turned away while opening too, and that is a refusal as much as one of the call
+  const theirs = await testMcpConnection(anonymous, { call: result.probe });
+  const refused = (!theirs.success && turnedAway(theirs)) || theirs.called?.result === 'refused';
+  return refused ? { ...result, check: 'accepted', proof: 'call' } : { ...result, check: 'unchecked' };
 }

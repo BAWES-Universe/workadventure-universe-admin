@@ -1,5 +1,5 @@
 /** What a Test writes down: only a call that worked with the key counts as the key being seen working. */
-import { recordCheck } from '@/lib/mcp/record-check';
+import { recordCheck, storedResult } from '@/lib/mcp/record-check';
 import { noteToolWorked, reportToolSignIn } from '@/lib/tool-signin';
 import type { CheckedResult } from '@/lib/mcp/check-app';
 
@@ -35,4 +35,11 @@ it('ends "didn’t answer" when the app answered with an error of its own, and n
   await recordCheck('b1', 's1', failed(503, 'HTTP 503: Service Unavailable'), at);
   await recordCheck('b1', 's1', failed(undefined, 'Connection failed'), at);
   expect(updateMany).not.toHaveBeenCalled();
+});
+
+it('keeps what was judged of a busy answer, a "no" included', () => {
+  const answer = { success: false, toolCount: 0, toolNames: [], status: 503, error: 'HTTP 503' } as CheckedResult;
+  expect(storedResult({ ...answer, downOnly: false })).toHaveProperty('downOnly', false);
+  expect(storedResult({ ...answer, downOnly: true })).toHaveProperty('downOnly', true);
+  expect(storedResult(answer)).not.toHaveProperty('downOnly');
 });

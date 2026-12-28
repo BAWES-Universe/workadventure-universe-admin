@@ -173,3 +173,20 @@ describe('saving an OAuth connection guards against a concurrent token refresh',
     expect(updateMany).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('what was seen with the sign-in’s tokens', () => {
+  const written = async (authConfig: Record<string, unknown>) => {
+    findUnique.mockResolvedValueOnce(serverRow(storedBefore)).mockResolvedValueOnce(serverRow('ignored'));
+    updateMany.mockResolvedValueOnce({ count: 1 });
+    expect((await save(authConfig)).status).toBe(200);
+    return updateMany.mock.calls[0][0].data;
+  };
+
+  it('is forgotten when a save puts other tokens in', async () => {
+    expect(await written({ accessToken: 'typed', refreshToken: 'typed-too' })).toMatchObject({ lastWorkedAt: null, lastTestedAt: null });
+  });
+
+  it('is kept when only the scopes change', async () => {
+    expect(await written({ ...endpoints, scopes: 'mcp mcp:write' })).not.toHaveProperty('lastWorkedAt');
+  });
+});

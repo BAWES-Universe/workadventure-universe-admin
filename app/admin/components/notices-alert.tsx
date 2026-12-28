@@ -123,9 +123,11 @@ export function NoticesAlert() {
         // A lost tool sign-in is written here so its times are in the viewer's clock
         const signIn = notice.kind === 'tool-signin' && notice.data?.servers?.length ? notice.data : null;
         const words = signIn ? describeToolSignIn(signIn, clock, typeof navigator !== 'undefined' && navigator.language.startsWith('ar')) : notice;
+        // Only a refused key is written in Arabic, and the page around it is in English, so those words say their own language
+        const inArabic = words.badge === 'المفتاح مرفوض';
         // A refused key is said in red, as its app's card says it
-        const red = words.badge === 'Key refused' || words.badge === 'المفتاح مرفوض';
-        const text = (
+        const red = inArabic || words.badge === 'Key refused';
+        const heading = (
           <>
             <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <strong className="orbit-display text-[17px] font-bold leading-tight">{words.title}</strong>
@@ -137,6 +139,17 @@ export function NoticesAlert() {
               )}
             </span>
             <span className="mt-1 block text-[14px] leading-snug text-muted-foreground">{words.body}</span>
+          </>
+        );
+        const text = (
+          <>
+            {inArabic ? (
+              <span lang="ar" dir="rtl" className="block text-start">
+                {heading}
+              </span>
+            ) : (
+              heading
+            )}
             {failed === notice.id && (
               <span role="alert" className="mt-1 block text-xs text-[#fca5a5]">
                 That didn’t work. Try again.

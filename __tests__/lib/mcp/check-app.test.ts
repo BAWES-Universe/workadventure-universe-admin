@@ -153,6 +153,20 @@ describe('checkMcpApp', () => {
     expect(calls(sent)).toEqual([]);
   });
 
+  it('takes a refusal met while opening again without the key as the key being needed', async () => {
+    app({ callNeedsKey: false });
+    const answer = global.fetch as unknown as (url: string, init?: RequestInit) => Promise<Response>;
+    let openings = 0;
+    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+      const message = init?.method === 'DELETE' ? null : JSON.parse(String(init?.body));
+      const keyed = !!(init?.headers as Record<string, string>)['X-Goog-Api-Key'];
+      // The first look without the key lists; the one that would call is turned away at the door
+      if (message?.method === 'initialize' && !keyed && ++openings > 1) return new Response('{"error":"no"}', { status: 401 });
+      return answer(url, init);
+    }) as unknown as typeof fetch;
+    expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'accepted', proof: 'call' });
+  });
+
   it('cannot tell when the call works for anyone too', async () => {
     app({ callNeedsKey: false });
     expect(await checkMcpApp(STITCH)).toMatchObject({ success: true, check: 'unchecked' });

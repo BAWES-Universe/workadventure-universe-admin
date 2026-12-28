@@ -543,10 +543,15 @@ The migration only adds columns, so the older version runs on the newer database
 API key as `X-API-Key`. An App whose key goes under another header (a Google address, or a name someone chose) stops
 connecting until the older version is left behind, or until the header and key are added again on the App as an extra header.
 Saving a key in the new version also takes out an extra header of the same name, so an App set up that way before needs it
-added again. These are the Apps to look at:
+added again. This lists every API-key App: a Brick's own, and a person's or universe's (lent to Bricks) once each. Look at the
+ones with a `key_header`, and at the ones whose address is Google's, however it is written. A person's or universe's App has no
+`key_header`, so only its address counts:
 
 ```sql
-SELECT id, bot_id, name, key_header, server_url FROM bot_mcp_servers
+SELECT 'brick' AS whose, id, bot_id AS owner, name, key_header, server_url FROM bot_mcp_servers
 WHERE connection_id IS NULL AND auth_type = 'api-key'
-  AND (key_header IS NOT NULL OR server_url ~* '^https://([^/]*\.)?googleapis\.com');
+UNION ALL
+SELECT 'person or universe', id, COALESCE(owner_id, universe_id), name, NULL, server_url FROM app_connections
+WHERE auth_type = 'api-key'
+ORDER BY key_header NULLS LAST, server_url;
 ```

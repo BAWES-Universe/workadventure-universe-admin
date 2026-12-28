@@ -160,6 +160,13 @@ function mergeOAuthConfig(storedEncrypted: string, incomingRaw: string, moved: b
   return encryptApiKey(JSON.stringify(merged));
 }
 
+/** Whether a save puts other tokens in place of the saved sign-in's: what was seen with the old ones says nothing then. */
+function replacesTokens(storedEncrypted: string, savedEncrypted: string): boolean {
+  const before = JSON.parse(decryptApiKey(storedEncrypted));
+  const after = JSON.parse(decryptApiKey(savedEncrypted));
+  return (before.accessToken ?? null) !== (after.accessToken ?? null) || (before.refreshToken ?? null) !== (after.refreshToken ?? null);
+}
+
 /**
  * PATCH /api/bots/[id]/mcp-servers/[serverId]
  * Update an MCP server. Re-encrypts authConfig if changed.
@@ -463,7 +470,8 @@ export async function PATCH(
       validatedData.headers !== undefined && JSON.stringify(Object.entries(validatedData.headers).sort()) !== JSON.stringify(Object.entries((existing.headers as Record<string, string> | null) ?? {}).sort());
     // Taking the saved key or sign-in out counts too: what worked with it says nothing now
     const cleared = validatedData.authConfig === null && !!existing.authConfig;
-    const newKeyOrToken = cleared || (effectiveAuthType !== 'oauth' && !!validatedData.authConfig);
+    const newTokens = mergedFrom !== null && replacesTokens(mergedFrom, updateData.authConfig as string);
+    const newKeyOrToken = cleared || newTokens || (effectiveAuthType !== 'oauth' && !!validatedData.authConfig);
     const movedOrSignInChanged = moved || (validatedData.authType !== undefined && validatedData.authType !== existing.authType);
     if (newKeyOrToken || movedOrSignInChanged || headersChanged) {
       updateData.lastTestResult = Prisma.DbNull;

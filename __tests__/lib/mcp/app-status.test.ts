@@ -62,7 +62,7 @@ describe('the header a key goes under', () => {
   it('refuses a name that is not a header name, or one the request itself uses', () => {
     expect(keyHeaderProblem('X-Goog-Api-Key')).toBeNull();
     expect(keyHeaderProblem('Authorization')).toBeNull();
-    for (const bad of ['', 'two words', 'a:b', 'Cookie', 'host', 'Content-Length', 'mcp-session-id', 'x\r\ny', 'é']) expect(keyHeaderProblem(bad)).not.toBeNull();
+    for (const bad of ['', 'two words', 'a:b', '__proto__', 'Cookie', 'host', 'Content-Length', 'mcp-session-id', 'x\r\ny', 'é']) expect(keyHeaderProblem(bad)).not.toBeNull();
   });
 });
 
@@ -103,5 +103,12 @@ describe('a server error that says something about who asked', () => {
   it('is not called an outage', () => {
     expect(answered('Service unavailable')).toBe('not-answering');
     expect(answered('Your subscription does not include this feature')).toBe('failed');
+  });
+
+  it('goes by what was judged on the whole answer, when that was kept', () => {
+    const judged = (downOnly: boolean, errorBody: string) => appStatus({ ...key, lastTestedAt: T1, lastTestResult: { success: false, toolCount: 0, toolNames: [], status: 503, error: 'HTTP 503: Service Unavailable', errorBody, downOnly } }).kind;
+    // Only the beginning is kept, and the words about the caller were past it
+    expect(judged(false, 'Service unavailable')).toBe('failed');
+    expect(judged(true, 'Service unavailable')).toBe('not-answering');
   });
 });

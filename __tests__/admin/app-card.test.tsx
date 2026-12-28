@@ -93,3 +93,18 @@ it('takes hidden extra headers into account when it says what was refused', () =
   card({ ...STITCH, authType: 'none', headers: null, hasHeaders: true, signInLostAt: '2026-12-25T10:00:00Z' });
   expect(screen.getByTestId('app-status').textContent).toContain(en.status.refused);
 });
+
+it('says the key was accepted for an app whose extra header is saved but not shown', () => {
+  card({ ...STITCH, authType: 'none', headers: null, hasHeaders: true, lastWorkedAt: new Date().toISOString() });
+  expect(screen.getByTestId('app-status-line')).toHaveTextContent('accepted this Brick’s key');
+});
+
+it('asks about deleting in the card’s language', () => {
+  card(STITCH, true);
+  fireEvent.click(screen.getByRole('button', { name: ar.deleteLabel('Stitch') }));
+  const box = screen.getByRole('alertdialog');
+  expect(box).toHaveAttribute('dir', 'rtl');
+  expect(box).toHaveAttribute('lang', 'ar');
+  expect(box).toHaveTextContent(ar.deleteBody('Stitch'));
+  expect(box).not.toHaveTextContent(/Delete|Cancel/);
+});

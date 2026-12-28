@@ -32,6 +32,8 @@ const NOT_FOR_A_KEY = new Set([
   // accept-encoding: the request sets its own (lib/mcp/outbound-guard.ts), so a key put there would never be sent
   'accept', 'accept-encoding', 'connection', 'content-encoding', 'content-length', 'content-type', 'cookie', 'set-cookie', 'expect', 'host', 'keep-alive',
   'mcp-protocol-version', 'mcp-session-id', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+  // Setting it on a set of headers changes the set itself and adds no header
+  '__proto__',
 ]);
 
 /** What is wrong with a header name a person typed, in plain words, or null when a key can go there. */
