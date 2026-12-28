@@ -588,7 +588,7 @@ async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: nu
   // An old cost says nothing about today's prices, so it neither rests an action nor proves one
   if (isLetGoForAge(run.detail)) return;
   if (owed > asNumber(run.topMicros)) await restOverPrice(run, tx, owed, now);
-  else if (basis === 'measured' && !opts.nothingRan) await clearInstantHold(tx, run);
+  else if (basis === 'measured' && run.state === 'succeeded') await clearInstantHold(tx, run);
 }
 
 /** The action that cost too much rests; with another resting already, every action does. */
@@ -794,7 +794,7 @@ export async function applyLateEvidence(run: Row, line: InstantLog, tx: Prisma.T
   // an old cost says nothing about today's prices
   if (owed !== null && !isLetGoForAge(detail)) {
     if (owed > asNumber(run.topMicros)) await restOverPrice(run, tx, owed, now);
-    else await clearInstantHold(tx, run);
+    else if (line.status === 'success') await clearInstantHold(tx, run);
   }
 }
 

@@ -16,7 +16,7 @@ import { setAdapterForTests, type InstantAdapter, type InstantCall, type Instant
 import { applyLateEvidence, evaluatePause, exposureIn, giveBack, instantRunKey, reconcileRun, runInstant, setInstantHooks } from '@/lib/instant/executor';
 import { setInstantFunds, shutFunds, type InstantFunds } from '@/lib/instant/funds';
 import { getInstantPause, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
-import { heldInstantTools } from '@/lib/instant/held';
+import { heldInstantTools, holdInstantTool } from '@/lib/instant/held';
 import { checkPriceDrift } from '@/lib/instant/drift';
 import { forgetDriftClock, sweepInstant } from '@/lib/instant/sweep';
 import { customerAmountOf, instantReportingGaps, instantRunsUnsettled, reportInstantRun, repairInstantReporting } from '@/lib/instant/report';
@@ -4445,6 +4445,22 @@ run('the bounded Instant executor, in a real database', () => {
       const after = await runOf(rowId);
       expect(after.detail).toMatchObject({ lateBatch: 1, lateToldAt: expect.any(String), lateEvidence: { status: 'success', chargeMicros: TOP - 1_000 }, adjustment: { estimatedMicros: TOP, verifiedMicros: TOP - 1_000 + FEE } });
       expect(after.providerBasis).toBe('measured');
+    });
+
+    it('only a late figure for a run that worked ends a resting action’s count: a failed run or a zero charge leaves it', async () => {
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      const counted = async () => Object.keys(((await prisma.appSetting.findUnique({ where: { key: 'instant-held-tools' } }))?.value ?? {}) as object);
+      for (const [status, charge, left] of [['failed', 0, ['EXA_SEARCH']], ['failed', TOP - FEE, ['EXA_SEARCH']], ['success', TOP - FEE, []]] as const) {
+        await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
+        const one = await released(p, f);
+        // The action was stopped before this run went out
+        const before = new Date((one.row.sentAt ?? one.row.createdAt).getTime() - MIN);
+        await prisma.$transaction((tx) => holdInstantTool(tx, { ...one.row, sentAt: new Date(before.getTime() - MIN) }, TOP + 1, before));
+        expect(await counted()).toEqual(['EXA_SEARCH']);
+        await prisma.$transaction((tx) => applyLateEvidence(one.row, p.line(one.row.providerUserId, status, charge), tx, new Date(one.at.getTime() + 60 * MIN)));
+        expect(await counted()).toEqual(left);
+      }
     });
 
     it('a late charge counts the call fee before it is held against the top price: the table price stops nothing, one micro more rests the action', async () => {
