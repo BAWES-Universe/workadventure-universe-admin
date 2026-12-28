@@ -1,0 +1,168 @@
+/**
+ * The App page's Send or post and Pay or delete for good rows, and who may tap, against a real database (run with ROLES_DB_TEST=yes, as
+ * app-sharing-db). Synthetic rows only.
+ */
+import { randomUUID } from 'node:crypto';
+import { NextRequest } from 'next/server';
+const mockUser: { current: { id: string } | null } = { current: null };
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
+import { prisma } from '@/lib/db';
+import { checkAppUse } from '@/lib/app-connections';
+import { mayTap } from '@/lib/app-actions/may-tap';
+import { readServerTools, saveServerSettings, setToolSetting } from '@/lib/mcp-tool-policy';
+import { GET } from '@/app/api/bots/[id]/shared-apps/route';
+import { PUT } from '@/app/api/bots/[id]/shared-apps/[connectionId]/route';
+
+const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
+const tag = randomUUID();
+const req = (method: string, body?: object) =>
+  new NextRequest('https://fixture.invalid/api', { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+
+run('paying and deleting for good', () => {
+  const people: Record<'owner' | 'visitor', { id: string; uuid: string }> = {} as never;
+  let universe = '';
+  let world = '';
+  let room = '';
+
+  beforeAll(async () => {
+    process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+    for (const who of ['owner', 'visitor'] as const) {
+      const uuid = `tap-${who}-${tag}`;
+      const user = await prisma.user.create({ data: { uuid, email: `${uuid}@example.test`, name: who } });
+      people[who] = { id: user.id, uuid };
+    }
+    universe = (await prisma.universe.create({ data: { ownerId: people.owner.id, slug: `tap-${tag}`, name: 'Demo' } })).id;
+    world = (await prisma.world.create({ data: { universeId: universe, name: 'Demo', slug: `tap-${tag}` } })).id;
+    room = (await prisma.room.create({ data: { worldId: world, slug: `tap-${tag}`, name: 'Lobby' } })).id;
+  });
+
+  afterAll(async () => {
+    await prisma.universe.deleteMany({ where: { id: universe } });
+    await prisma.user.deleteMany({ where: { id: { in: Object.values(people).map((person) => person.id) } } });
+    await prisma.$disconnect();
+  });
+
+  const app = async (name: string) =>
+    (await prisma.appConnection.create({ data: { ownerId: people.owner.id, connectedById: people.owner.id, name, serverUrl: `https://sample.example.org/${name}-${randomUUID()}`, source: 'link' } })).id;
+  const roomBot = async () => (await prisma.bot.create({ data: { name: 'Greeter', roomId: room, createdById: people.owner.id, behaviorConfig: {} } })).id;
+
+  const TOOLS = { send_email: 'deletesOrSends', delete_file: 'deletesOrSends', trash_message: 'deletesOrSends', create_charge: 'changesThings', update_page: 'changesThings' } as const;
+
+  /** A grant as it was before the split: these choices, these tools, confirmed. */
+  async function oldGrant(settings: { changeSetting?: string; deleteSendSetting?: string }) {
+    const botId = (await prisma.bot.create({ data: { name: 'Mine', ownerId: people.owner.id, createdById: people.owner.id, behaviorConfig: {} } })).id;
+    const serverId = (await prisma.botMcpServer.create({ data: { botId, name: 'Mine', serverUrl: 'https://mine.example.org/mcp', ...settings } })).id;
+    for (const [name, heading] of Object.entries(TOOLS)) await prisma.botMcpTool.create({ data: { serverId, name, fingerprint: `f-${name}`, heading, confirmedAt: new Date() } });
+    return { botId, serverId };
+  }
+
+  const views = async (botId: string, serverId: string) => {
+    const read = await readServerTools(botId, serverId);
+    return Object.fromEntries(read.tools.map((tool) => [tool.name, { row: tool.row, heading: tool.heading, does: tool.setting ?? read.settings[tool.heading!] }]));
+  };
+
+  it('tells every reader a delete or a charge is under Deletes or sends, on a tap, where it ran right away before', async () => {
+    const { botId, serverId } = await oldGrant({ changeSetting: 'rightAway', deleteSendSetting: 'rightAway' });
+    expect(await views(botId, serverId)).toEqual({
+      send_email: { row: 'sendOrPost', heading: 'deletesOrSends', does: 'rightAway' },
+      trash_message: { row: 'changesThings', heading: 'deletesOrSends', does: 'rightAway' },
+      update_page: { row: 'changesThings', heading: 'changesThings', does: 'rightAway' },
+      delete_file: { row: 'payOrDelete', heading: 'deletesOrSends', does: 'asksFirst' },
+      create_charge: { row: 'payOrDelete', heading: 'deletesOrSends', does: 'asksFirst' },
+    });
+    // Nothing stored moved
+    expect((await prisma.botMcpTool.findMany({ where: { serverId }, orderBy: { name: 'asc' }, select: { name: true, heading: true, setting: true } })).every((tool) => tool.setting === null && tool.heading === TOOLS[tool.name as keyof typeof TOOLS])).toBe(true);
+  });
+
+  it('keeps each row apart on the App page: a choice on one moves no other', async () => {
+    const { botId, serverId } = await oldGrant({ changeSetting: 'off', deleteSendSetting: 'asksFirst' });
+    // The charge was off with Change things and stays off; the delete asked and stays a tap
+    expect((await views(botId, serverId)).create_charge.does).toBe('off');
+    await saveServerSettings(botId, serverId, { changesThings: 'rightAway' }, { rows: true });
+    let now = await views(botId, serverId);
+    expect(now.update_page.does).toBe('rightAway');
+    expect(now.create_charge.does).toBe('off');
+    expect(now.delete_file.does).toBe('asksFirst');
+    await saveServerSettings(botId, serverId, { deletesOrSends: 'off' }, { rows: true });
+    now = await views(botId, serverId);
+    expect(now.send_email.does).toBe('off');
+    expect(now.delete_file.does).toBe('asksFirst');
+    // The trash asked before and was not the Change things row's: it stays as it was
+    expect(now.trash_message.does).toBe('asksFirst');
+    await saveServerSettings(botId, serverId, { payDelete: 'off' });
+    now = await views(botId, serverId);
+    expect(now.delete_file.does).toBe('off');
+    expect(now.send_email.does).toBe('off');
+  });
+
+  it('moves the trash with Change things when they said the same', async () => {
+    const { botId, serverId } = await oldGrant({ changeSetting: 'asksFirst', deleteSendSetting: 'asksFirst' });
+    await saveServerSettings(botId, serverId, { changesThings: 'off' }, { rows: true });
+    const now = await views(botId, serverId);
+    expect(now.trash_message.does).toBe('off');
+    expect(now.send_email.does).toBe('asksFirst');
+    expect(now.delete_file.does).toBe('asksFirst');
+    // The charge sat under Change things before and is in its own row now: it did not move with it
+    expect(now.create_charge.does).toBe('asksFirst');
+  });
+
+  it('lets an older page’s one Never turn paying and deleting off, and never turns it back on', async () => {
+    const { botId, serverId } = await oldGrant({});
+    await saveServerSettings(botId, serverId, { payDelete: 'asksFirst' });
+    await saveServerSettings(botId, serverId, { deletesOrSends: 'off' });
+    expect((await views(botId, serverId)).delete_file.does).toBe('off');
+    await saveServerSettings(botId, serverId, { deletesOrSends: 'rightAway' });
+    const now = await views(botId, serverId);
+    expect(now.send_email.does).toBe('rightAway');
+    expect(now.delete_file.does).toBe('off');
+  });
+
+  it('never saves Right away on a delete', async () => {
+    const { botId, serverId } = await oldGrant({});
+    const tool = await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: 'delete_file' } });
+    await setToolSetting(botId, serverId, tool.id, 'rightAway');
+    expect((await prisma.botMcpTool.findUniqueOrThrow({ where: { id: tool.id } })).setting).toBe('asksFirst');
+    const send = await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: 'send_email' } });
+    await setToolSetting(botId, serverId, send.id, 'rightAway');
+    expect((await prisma.botMcpTool.findUniqueOrThrow({ where: { id: send.id } })).setting).toBe('rightAway');
+  });
+
+  it('keeps a shared App’s choices on a room Brick, and an older sheet’s save keeps paying off', async () => {
+    const botId = await roomBot();
+    const connectionId = await app('Shared');
+    mockUser.current = { id: people.owner.id };
+    const put = (body: object) => PUT(req('PUT', body), { params: Promise.resolve({ id: botId, connectionId }) });
+    const listed = async () => (await (await GET(req('GET'), { params: Promise.resolve({ id: botId }) })).json()).shares[0].settings;
+    expect((await put({ audience: 'everyone' })).status).toBe(201);
+    expect(await listed()).toEqual({ lookUp: 'asksFirst', make: 'asksFirst', change: 'asksFirst', deleteSend: 'asksFirst', payDelete: 'asksFirst' });
+    const old = { lookUp: 'asksFirst', make: 'asksFirst', change: 'asksFirst', deleteSend: 'asksFirst' } as const;
+    expect((await put({ audience: 'everyone', settings: { ...old, payDelete: 'off' } })).status).toBe(200);
+    expect((await put({ audience: 'onlyMe', settings: old })).status).toBe(200);
+    expect((await listed()).payDelete).toBe('off');
+    expect((await put({ audience: 'onlyMe', settings: { ...old, deleteSend: 'rightAway', payDelete: 'asksFirst' } })).status).toBe(200);
+    expect(await listed()).toMatchObject({ deleteSend: 'rightAway', payDelete: 'asksFirst' });
+  });
+
+  it('lets only the person who lent an App tap for it, and counts no use when only asked', async () => {
+    const botId = await roomBot();
+    const connectionId = await app('Lent');
+    await prisma.appLend.create({ data: { connectionId, universeId: universe, lentById: people.owner.id, usesPerDay: 2 } });
+    const serverId = (await prisma.botMcpServer.create({ data: { botId, connectionId, name: 'Lent', serverUrl: '' } })).id;
+    expect(await mayTap(botId, serverId, people.owner.uuid)).toBe(true);
+    expect(await mayTap(botId, serverId, people.visitor.uuid)).toBe(false);
+    expect(await mayTap(botId, serverId, undefined)).toBe(false);
+    expect(await checkAppUse(botId, serverId, { tapCheck: true, requesterKey: people.visitor.uuid })).toMatchObject({ allowed: false, reason: 'not_owner' });
+    expect(await checkAppUse(botId, serverId, { tapCheck: true, requesterKey: people.owner.uuid })).toMatchObject({ allowed: true });
+    const use = (requesterKey: string, tool: string, heading: 'lookUp' | 'deleteSend', callId = randomUUID()) => checkAppUse(botId, serverId, { requesterKey, tool, heading, callId });
+    // A visitor's delete is refused before anything is counted, even by an older bot server that never asked
+    expect(await use(people.visitor.uuid, 'delete_file', 'deleteSend')).toMatchObject({ allowed: false, reason: 'not_owner' });
+    expect(await use(people.visitor.uuid, 'send_email', 'deleteSend')).toMatchObject({ allowed: true });
+    expect(await use(people.owner.uuid, 'delete_file', 'deleteSend')).toMatchObject({ allowed: true });
+  });
+
+  it('leaves a Brick’s own server as it was: no person’s account, so whoever may say OK still may', async () => {
+    const botId = await roomBot();
+    const serverId = (await prisma.botMcpServer.create({ data: { botId, name: 'Own', serverUrl: 'https://own.example.org/mcp' } })).id;
+    expect(await mayTap(botId, serverId, people.visitor.uuid)).toBe(true);
+  });
+});

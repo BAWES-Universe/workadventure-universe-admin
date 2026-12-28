@@ -1716,6 +1716,9 @@ model BotMcpServer {
   makeSetting        String @default("rightAway") @map("make_setting") @db.VarChar(20)
   changeSetting      String @default("asksFirst") @map("change_setting") @db.VarChar(20)
   deleteSendSetting  String @default("asksFirst") @map("delete_send_setting") @db.VarChar(20)
+  // "Pay or delete for good": asksFirst (Tap) or off (Never). Null until someone picks one: each such tool then does what it did
+  // before the two rows were split, on a tap (lib/app-actions/tap.ts).
+  payDeleteSetting   String? @map("pay_delete_setting") @db.VarChar(20)
   // Goes up whenever a heading setting, a tool's heading or a tool's confirmation changes, so a card or a remembered
   // approval made under an older policy can be told apart.
   policyRevision     Int    @default(1) @map("policy_revision")

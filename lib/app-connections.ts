@@ -27,6 +27,7 @@ import { logoPath } from '@/lib/provider-apps/directory';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { ownCopyOf, ownGrantsOf } from '@/lib/app-same';
+import { isTapTool, mayTap } from '@/lib/app-actions/may-tap';
 
 /**
  * Apps a person connects once (game #2001, "Apps").
@@ -122,6 +123,11 @@ export const useCheckSchema = z
     /** Someone else asking a Brick for a job its owner shared (game #2006): the tool by its name in the app, and the names (never the values) of the inputs the ask carries. Both are required, else the ask is refused as `incomplete`. */
     tool: z.string().trim().min(1).max(255).optional(),
     argumentNames: z.array(z.string().max(200)).max(100).optional(),
+    /**
+     * Only asks whether this person's tap may run something that pays or deletes for good here (lib/app-actions/may-tap.ts): nothing
+     * is used or counted. The bot server asks before it shows such a card, and again when it is tapped.
+     */
+    tapCheck: z.literal(true).optional(),
   })
   .strict();
 
@@ -153,8 +159,15 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     include: { connection: true, bot: { select: { roomId: true, ownerId: true, deletedAt: true } } },
   });
   if (!row) return null;
+  if (input.tapCheck) {
+    const may = row.enabled && (await mayTap(botId, serverId, input.requesterKey));
+    return { allowed: may, ...(may ? {} : { reason: row.enabled ? ('not_owner' as const) : ('off' as const) }), viaConnection: !!row.connectionId };
+  }
   if (!row.connectionId) return { allowed: row.enabled, ...(row.enabled ? {} : { reason: 'off' as const }), viaConnection: false };
   const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection: true });
+  // A lent App, or one added on a map Brick before shares: paying or deleting for good runs only for the person whose App it is.
+  // (A shared App asks its owner; a person's own Brick is its owner's alone.)
+  const notTheirTap = async (): Promise<boolean> => input.heading === 'deleteSend' && !!input.tool && (await isTapTool(serverId, input.tool)) && !(await mayTap(botId, serverId, input.requesterKey));
   const connection = row.connection;
   if (!connection) return refuse('gone');
   // A custom map App stays with the original bot. It is neither lent nor paid for by its
@@ -167,6 +180,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
       const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey) : null;
       if (!asker || asker.isGuest || asker.id !== connection.connectedById) return refuse('not_owner');
     }
+    if (await notTheirTap()) return refuse('not_owner');
     return { allowed: true, viaConnection: true };
   }
   // A person's own App on a map Brick they chose to let use it (lib/map-share.ts): its audience decides, on every use
@@ -212,6 +226,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     if (!input.heading) return refuse('incomplete');
     const things = Array.isArray(lend.things) ? (lend.things as unknown[]) : null;
     if (things && !things.includes(input.heading)) return refuse('not_lent');
+    if (await notTheirTap()) return refuse('not_owner');
     const outcome = await recordUse({ connectionId: connection.id, universeId, botId, callId: input.callId, limit: lend.usesPerDay, serverId: row.id, lend: true });
     // Taken back while this check was waiting: nothing is recorded, and nothing is let through
     if (outcome === 'gone') return refuse('gone');
@@ -235,6 +250,8 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   // Someone else (or nobody we can name): only a job the owner chose to share, and only inside what they picked (game #2006). A
   // grant with no share, and an app signed in as the person, stay "not the owner's use", exactly as before.
   if (!isAppShareable(connection)) return refuse('not_owner');
+  // Paying or deleting for good only ever runs on the owner's tap, so never for someone else's job, picked or not
+  if (input.tool && (await isTapTool(serverId, input.tool))) return refuse('not_shared');
   const botName = await prisma.bot.findUnique({ where: { id: botId }, select: { name: true } });
   const shared = await checkSharedUse({ id: row.id, botId, connectionId: connection.id }, connection.name, botName?.name ?? 'Your Brick', input);
   if (!shared) return refuse('not_owner');

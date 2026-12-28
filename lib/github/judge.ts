@@ -3,6 +3,7 @@ import { actionJudgeFor, slugKey, startingChoice, stricterSetting, type ActionJu
 import { nameRule } from '@/lib/app-actions/sort';
 import { settingsOf, type Heading, type Setting } from '@/lib/mcp-tool-policy';
 import { GITHUB_ACTIONS, GITHUB_ACTIONS_KEY } from '@/lib/github/actions';
+import { paysOrDeletes, tapSetting } from '@/lib/app-actions/tap';
 
 /**
  * What a Brick may do with each of its owner's GitHub actions, wherever Orbit runs one: the app link (chat and goals, behind the bot
@@ -22,6 +23,7 @@ export async function gitHubJudgeFor(botId: string, connectionId: string): Promi
       makeSetting: true,
       changeSetting: true,
       deleteSendSetting: true,
+      payDeleteSetting: true,
       tools: { select: { name: true, heading: true, suggestedHeading: true, setting: true } },
     },
   });
@@ -48,7 +50,9 @@ export async function gitHubJudgeFor(botId: string, connectionId: string): Promi
       // An action Universe's list does not have: by its name, else the strictest heading
       const heading = action?.heading ?? nameRule(slug) ?? 'deletesOrSends';
       const now = action ? (startingChoice(GITHUB_ACTIONS_KEY, action.slug, settings[heading]) ?? settings[heading]) : settings[heading];
-      return { slug, title: action?.title ?? slug, heading, setting: stricterSetting(now, before.get(key) ?? null)! };
+      const verdict = { slug, title: action?.title ?? slug, heading, setting: stricterSetting(now, before.get(key) ?? null)! };
+      // Paying or deleting for good is a tap or never (lib/app-actions/tap.ts)
+      return paysOrDeletes({ name: slug }) ? { ...verdict, heading: 'deletesOrSends', setting: tapSetting(null, grant.payDeleteSetting, verdict.setting), tap: true } : verdict;
     },
   };
 }

@@ -14,6 +14,7 @@ import { WITH_CONNECTION, addLinkSchema, connectedState, effectiveServer } from 
 import { sharedJobsOf } from '@/lib/app-share';
 import { isReadyMade, ownCopyOf, ownGrantsOf } from '@/lib/app-same';
 import { sameAppOnBrick } from '@/lib/map-share-check';
+import { connectionKind } from '@/lib/github/access';
 
 export const runtime = 'nodejs';
 
@@ -157,10 +158,17 @@ export async function GET(
             // If decrypt fails, assume not connected
           }
         }
+        // "Connected as name" on the App's page: only an account Universe knows the name of (GitHub does today), and only to its own
+        // person. Never guessed, and never the person's Universe email
+        const account =
+          s.connection?.source === 'github' && s.connection.ownerId === userId && s.connectionId
+            ? (await connectionKind(s.connectionId)).login
+            : null;
           return {
             id: s.id,
             botId: s.botId,
             name: s.name,
+            ...(account ? { account } : {}),
             serverUrl: seesWay(s) ? s.serverUrl : '',
             authType: s.authType,
             // A person's GitHub (game #2041) is answered by Orbit itself: its token is never handed out, not even to the bot server
