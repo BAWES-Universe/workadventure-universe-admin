@@ -4,6 +4,7 @@ const send = jest.fn();
 jest.mock('@aws-sdk/client-s3', () => ({
   S3Client: jest.fn(() => ({ send: (command: unknown) => send(command) })),
   PutObjectCommand: jest.fn(),
+  CopyObjectCommand: jest.fn((input: unknown) => ({ input })),
   GetObjectCommand: jest.fn(),
   DeleteObjectsCommand: jest.fn((input: unknown) => ({ input })),
 }));
@@ -34,4 +35,11 @@ describe('artifactFiles.remove', () => {
     send.mockResolvedValue({ Errors: [{ Key: 'b', Code: 'InternalError' }] });
     await expect(artifactFiles.remove(['a', 'b'])).rejects.toThrow(/would not remove 1 file/);
   });
+});
+
+it('publishes staged pictures only to an absent destination without changing ordinary copies', async () => {
+  await artifactFiles.copy('stage', 'card', { ifAbsent: true });
+  expect(send.mock.calls[0][0].input).toEqual({ Bucket: 'bucket', CopySource: 'bucket/stage', Key: 'card', IfNoneMatch: '*' });
+  await artifactFiles.copy('old', 'new');
+  expect(send.mock.calls[1][0].input).toEqual({ Bucket: 'bucket', CopySource: 'bucket/old', Key: 'new' });
 });
