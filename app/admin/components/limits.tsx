@@ -532,6 +532,32 @@ export function fileLimits(values: FileLimits): Limit[] {
         { value: 30, label: '30 days', meaning: 'Uses more storage.' },
       ],
     },
+    {
+      id: 'zipTotalMb',
+      label: 'Opened ZIP, all files together',
+      hint: 'The most a ZIP may unpack to when a Brick reads it, PDFs included. Files past it are skipped, and the Brick says which.',
+      unit: 'MB',
+      value: values.zipTotalMb,
+      recommended: recommended.zipTotalMb,
+      options: [
+        { value: 50, label: '50 MB', meaning: 'Everyday folders of documents.' },
+        { value: 100, label: '100 MB', meaning: 'Many or long PDFs.' },
+        { value: 200, label: '200 MB', meaning: 'Very large folders. The server works harder.' },
+      ],
+    },
+    {
+      id: 'zipFileMb',
+      label: 'One file inside a ZIP',
+      hint: 'The largest file inside a ZIP a Brick reads. A bigger one is skipped, and the Brick says which.',
+      unit: 'MB',
+      value: values.zipFileMb,
+      recommended: recommended.zipFileMb,
+      options: [
+        { value: 5, label: '5 MB', meaning: 'Most documents.' },
+        { value: 10, label: '10 MB', meaning: 'Long reports with pictures.' },
+        { value: 25, label: '25 MB', meaning: 'Scanned or picture-heavy files.' },
+      ],
+    },
   ], LIMIT_RANGES.files);
 }
 
