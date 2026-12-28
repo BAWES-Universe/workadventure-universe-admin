@@ -62,6 +62,7 @@ import { POST as notice } from '@/app/api/app-pay/notice/[orderId]/route';
 import { GET as salesList } from '@/app/api/me/apps/pages/[jobId]/sales/route';
 import { POST as salesRefunds } from '@/app/api/me/apps/pages/[jobId]/refunds/route';
 import { PATCH as saleMark } from '@/app/api/me/apps/sales/[orderId]/route';
+import { GET as everySale, POST as everyRefund } from '@/app/api/me/apps/sales/route';
 import { PATCH as itemMark } from '@/app/api/me/apps/pages/[jobId]/items/[itemId]/route';
 jest.mock('@/lib/app-direct/catalog', () => jest.requireActual('../helpers/example-gateway').catalogWithExample());
 
@@ -258,6 +259,45 @@ run('payments for pages, in a real database', () => {
       expect(body.refundsReported).toBe(true);
       mockUser.current = { id: omar };
       expect((await salesList(request(`/api/me/apps/pages/${jobId}/sales`), params({ jobId }))).status).toBe(404);
+    });
+
+    it('gives the seller everything sold from all their pages, and says who has the Sales row and how many wait', async () => {
+      gateway({ record: (order) => paidRecord(order) });
+      const all = async (query = '', who = sara) => {
+        mockUser.current = { id: who };
+        return (await everySale(request(`/api/me/apps/sales${query}`))).json();
+      };
+      // Before anyone's page takes payments: no row
+      expect(await all('?summary=1', omar)).toEqual({ sells: false, toSend: 0 });
+      const one = await shop();
+      const two = await shop();
+      expect(await all('?summary=1')).toMatchObject({ sells: true });
+      const first = await paidFor(one.artifactId, 'every-one-1');
+      const second = await paidFor(two.artifactId, 'every-two-2');
+      await prisma.artifact.update({ where: { id: two.artifactId }, data: { title: 'Candle stall' } });
+      await prisma.appPageOrder.updateMany({ where: { id: { in: [first, second] } }, data: { mode: 'live' } });
+      const before = (await all('?summary=1')).toSend as number;
+      expect(before).toBeGreaterThanOrEqual(2);
+      expect(await mark(second, true)).toBe(200);
+      expect((await all('?summary=1')).toSend).toBe(before - 1);
+
+      const body = await all();
+      const mine = body.live.orders.filter((sale: { id: string }) => sale.id === first || sale.id === second);
+      expect(mine.map((sale: { id: string; page: string; reported: boolean }) => [sale.id, sale.page, sale.reported])).toEqual([
+        [second, 'Candle stall', true],
+        [first, 'Shop', true],
+      ]);
+      expect(body.refundsReported).toBe(true);
+      expect(body.page).toBeUndefined();
+      // A page that stopped taking payments keeps its sales here, and the seller keeps the row
+      mockUser.current = { id: sara };
+      expect((await stopPage(request(`/api/me/apps/pages/${two.jobId}`, { method: 'DELETE' }), params({ jobId: two.jobId }))).status).toBe(200);
+      expect((await all()).live.orders.map((sale: { id: string }) => sale.id)).toEqual(expect.arrayContaining([first, second]));
+      // Nobody else's sales, and no row from them
+      expect((await all('', omar)).live.orders).toEqual([]);
+      expect(await all('?summary=1', omar)).toEqual({ sells: false, toSend: 0 });
+      mockUser.current = { id: sara };
+      expect((await everyRefund(request('/api/me/apps/sales', { method: 'POST' }))).status).toBe(200);
     });
 
     it('numbers each sale, names only an account that was told, never a guest, and finds it by name, item or number', async () => {

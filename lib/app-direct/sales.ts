@@ -57,6 +57,9 @@ export interface SaleView {
   /** The payment service's own id of the payment, to find it there (for a refund). */
   ref: string | null;
   buyer: SaleBuyer | null;
+  /** In the list of everything sold: the page it was sold from, and whether that sale's payment service tells Universe about refunds. */
+  page?: string;
+  reported?: boolean;
 }
 
 export interface SalesList {
@@ -161,13 +164,13 @@ const FILTERS: Record<SaleFilter, Prisma.AppPageOrderWhereInput> = {
   refunded: { status: 'paid', refundedAt: { not: null } },
 };
 
-/** The page's orders that match what the seller typed: the buyer's name, an item's name or the order number. */
-async function idsMatching(ownerId: string, artifactId: string, words: string): Promise<string[]> {
+/** The orders of a page, or of every page (`artifactId` null), that match what the seller typed: the buyer's name, an item's name or the order number. */
+async function idsMatching(ownerId: string, artifactId: string | null, words: string): Promise<string[]> {
   const like = `%${words.replace(/[\\%_]/g, '\\$&')}%`;
   const number = Number(/^#?\s*(\d{1,9})$/.exec(words)?.[1] ?? -1);
   const rows = await prisma.$queryRaw<{ id: string }[]>`
     SELECT "id" FROM "app_page_orders"
-    WHERE "artifact_id" = ${artifactId} AND "owner_id" = ${ownerId} AND (
+    WHERE (${artifactId}::text IS NULL OR "artifact_id" = ${artifactId}) AND "owner_id" = ${ownerId} AND (
       ("status" = 'paid' AND "buyer_name" ILIKE ${like})
       OR "number" = ${number}
       OR EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof("items") = 'array' THEN "items" ELSE '[]'::jsonb END) AS line WHERE line->>'name' ILIKE ${like}))`;
@@ -178,7 +181,7 @@ async function idsMatching(ownerId: string, artifactId: string, words: string): 
  * A page's orders are found by the page and its owner, not by the payment job: disconnecting the app removes the job, and the sales of the
  * page are still its sales when it takes payments again.
  */
-async function rowsOf(ownerId: string, artifactId: string, test: boolean, ask: SalesAsk, ids: string[] | null): Promise<{ shown: SaleRow[]; next: string | null }> {
+async function rowsOf(ownerId: string, artifactId: string | null, test: boolean, ask: SalesAsk, ids: string[] | null) {
   const size = ask.all ? SALES_EXPORT : SALES_PAGE;
   const before = ask.before && (ask.before.kind === 'test') === test ? ask.before : undefined;
   const earlier: Prisma.AppPageOrderWhereInput[] = before
@@ -186,14 +189,14 @@ async function rowsOf(ownerId: string, artifactId: string, test: boolean, ask: S
     : [];
   const rows = await prisma.appPageOrder.findMany({
     where: {
-      artifactId,
+      ...(artifactId === null ? {} : { artifactId }),
       ownerId,
       ...(ids ? { id: { in: ids } } : {}),
       AND: [FILTERS[ask.filter ?? 'all'], test ? { mode: 'test' } : LIVE, ...earlier],
     },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     take: size + 1,
-    include: { connection: { select: { name: true } } },
+    include: { connection: true },
   });
   const shown = rows.slice(0, size);
   const last = shown.at(-1);
@@ -201,8 +204,8 @@ async function rowsOf(ownerId: string, artifactId: string, test: boolean, ask: S
 }
 
 /** What was taken, less what was given back. A part refund the service names no amount for cannot be taken off: the sale says "part refunded". */
-async function statsOf(ownerId: string, artifactId: string, today: Date, week: Date): Promise<SalesStats> {
-  const kept: Prisma.AppPageOrderWhereInput = { artifactId, ownerId, status: 'paid', AND: [LIVE, NOT_ALL_BACK] };
+async function statsOf(ownerId: string, artifactId: string | null, today: Date, week: Date): Promise<SalesStats> {
+  const kept: Prisma.AppPageOrderWhereInput = { ...(artifactId === null ? {} : { artifactId }), ownerId, status: 'paid', AND: [LIVE, NOT_ALL_BACK] };
   const since = async (from: Date): Promise<SalesTotal> => {
     const sums = await prisma.appPageOrder.groupBy({ by: ['currency'], where: { ...kept, paidAt: { gte: from } }, _count: { _all: true }, _sum: { amountMinor: true, refundedMinor: true } });
     return {
@@ -254,8 +257,63 @@ export async function pageSales(ownerId: string, jobId: string, ask: SalesAsk = 
   ]);
   const faces = await facesOf([...live.shown, ...test.shown]);
   const list = (part: { shown: SaleRow[]; next: string | null }): SalesList => ({ orders: part.shown.map((row) => saleView(row, faces)), next: part.next });
-  const lookup = job?.connection.kind === 'direct' ? definitionOf(job.connection)?.payment?.lookup : undefined;
-  return { page, live: list(live), test: list(test), refundsReported: !!(lookup?.refundPath || lookup?.refundStates?.length), stats };
+  return { page, live: list(live), test: list(test), refundsReported: !!job && reportsRefunds(job.connection), stats };
+}
+
+/** Whether what this app's payment record shows says that money was given back. */
+function reportsRefunds(connection: Parameters<typeof definitionOf>[0] & { kind: string }): boolean {
+  const lookup = connection.kind === 'direct' ? definitionOf(connection)?.payment?.lookup : undefined;
+  return !!(lookup?.refundPath || lookup?.refundStates?.length);
+}
+
+export type AllSales = Omit<Sales, 'page'>;
+
+/**
+ * For the "Sales" row beside the seller's apps: whether they have it (a page that takes payments now, or any order ever made of them,
+ * a checkout never paid left out), and how many paid orders are still to send.
+ */
+export async function salesSummary(ownerId: string): Promise<{ sells: boolean; toSend: number }> {
+  const [taking, order, toSend] = await Promise.all([
+    prisma.appPageJob.findFirst({ where: { ownerId, status: 'active' }, select: { id: true } }),
+    prisma.appPageOrder.findFirst({ where: { ownerId, ...FILTERS.all }, select: { id: true } }),
+    prisma.appPageOrder.count({ where: { ownerId, status: 'paid', sentAt: null, AND: [LIVE, NOT_ALL_BACK] } }),
+  ]);
+  return { sells: !!(taking || order), toSend };
+}
+
+/** Everything the seller sold, from all their pages (a page that no longer takes payments included), each sale with its page's name. */
+export async function allSales(ownerId: string, ask: SalesAsk = {}): Promise<AllSales> {
+  await numberSales(ownerId);
+  const words = ask.q?.trim().slice(0, BUYER_NAME_CHARS);
+  const ids = words ? await idsMatching(ownerId, null, words) : null;
+  const now = Date.now();
+  const [live, test, stats] = await Promise.all([
+    rowsOf(ownerId, null, false, ask, ids),
+    rowsOf(ownerId, null, true, ask, ids),
+    statsOf(ownerId, null, ask.today ?? new Date(now - 24 * HOUR), ask.week ?? new Date(now - 7 * 24 * HOUR)),
+  ]);
+  const rows = [...live.shown, ...test.shown];
+  const [faces, pages, jobs] = await Promise.all([
+    facesOf(rows),
+    prisma.artifact.findMany({ where: { id: { in: [...new Set(rows.map((row) => row.artifactId))] } }, select: { id: true, title: true } }),
+    prisma.appPageJob.findMany({ where: { ownerId }, include: { connection: true } }),
+  ]);
+  const titles = new Map(pages.map((page) => [page.id, page.title]));
+  // A sale whose app was disconnected is looked at through its page's app as it is now (`lookForRefund`)
+  const reported = new Map(jobs.map((job) => [job.artifactId, reportsRefunds(job.connection)]));
+  // An export holds many sales of few apps: each app's description is read once
+  const byConnection = new Map<string, boolean>();
+  const saysRefunds = (row: (typeof rows)[number]): boolean => {
+    if (!row.connection) return reported.get(row.artifactId) ?? false;
+    let says = byConnection.get(row.connection.id);
+    if (says === undefined) byConnection.set(row.connection.id, (says = reportsRefunds(row.connection)));
+    return says;
+  };
+  const list = (part: typeof live): SalesList => ({
+    orders: part.shown.map((row) => ({ ...saleView(row, faces), page: titles.get(row.artifactId) ?? '', reported: saysRefunds(row) })),
+    next: part.next,
+  });
+  return { live: list(live), test: list(test), refundsReported: [...reported.values()].includes(true), stats };
 }
 
 /** The seller marks a paid sale as sent (or takes the mark back). False when it is not a paid sale of theirs. */
@@ -467,14 +525,15 @@ export async function lookForRefund(orderId: string, spacingSeconds: number, dep
  * ones. One looked at within the last sixty payment-look spacings is not due yet. The whole pass stops after the time one call to a
  * service may take, so the screen is never held up by it; the next visit goes on with the rest.
  */
-export async function checkRefunds(ownerId: string, jobId: string, deps: GuardDeps = {}): Promise<{ refunded: string[]; unread?: string[] } | null> {
-  const job = await prisma.appPageJob.findFirst({ where: { id: jobId, ownerId }, select: { artifactId: true } });
-  if (!job) return null;
+export async function checkRefunds(ownerId: string, jobId: string | null, deps: GuardDeps = {}): Promise<{ refunded: string[]; unread?: string[] } | null> {
+  // No job named: the orders of all their pages, under the same pass limits
+  const job = jobId === null ? null : await prisma.appPageJob.findFirst({ where: { id: jobId, ownerId }, select: { artifactId: true } });
+  if (jobId !== null && !job) return null;
   const limits = await getBrickLimits();
   const spacing = limits.paymentCheckSeconds * 60;
   const due = (mode: Prisma.AppPageOrderWhereInput, take: number) =>
     prisma.appPageOrder.findMany({
-      where: { artifactId: job.artifactId, ownerId, status: 'paid', AND: [NOT_ALL_BACK, dueForRefundLook(new Date(), spacing), mode] },
+      where: { ...(job ? { artifactId: job.artifactId } : {}), ownerId, status: 'paid', AND: [NOT_ALL_BACK, dueForRefundLook(new Date(), spacing), mode] },
       orderBy: [{ refundCheckedAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'desc' }],
       take,
       select: { id: true },
