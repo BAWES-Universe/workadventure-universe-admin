@@ -83,8 +83,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const changed = !!key || headerChanged;
 
     const saved = row.headers as Record<string, string> | null;
-    // An extra header of the key's name would be sent in its place: saving the key here replaces it
-    const headers = changed && header ? withoutHeader(saved, header) : saved;
+    // An extra header of the key's name would be sent in its place: saving the key here replaces it. One under the name the key
+    // had until now can hold the old key, so it goes too
+    const headers = changed && header ? withoutHeader(withoutHeader(saved, header), headerChanged ? current : header) : saved;
     // Written only when one was really taken out
     const removed = Object.keys(headers ?? {}).length !== Object.keys(saved ?? {}).length;
     // The address's own name is not stored, so it keeps following the address

@@ -482,7 +482,7 @@ export async function PATCH(
       let saved = false;
       for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt += 1) {
         const result = await prisma.botMcpServer.updateMany({
-          where: { id: serverId, authConfig: expected },
+          where: { id: serverId, authConfig: expected, serverUrl: existing.serverUrl },
           data: updateData,
         });
         if (result.count === 1) {
@@ -491,9 +491,9 @@ export async function PATCH(
         }
         const current = await prisma.botMcpServer.findUnique({
           where: { id: serverId },
-          select: { authType: true, authConfig: true },
+          select: { authType: true, authConfig: true, serverUrl: true },
         });
-        if (!current?.authConfig || current.authType !== 'oauth') break;
+        if (!current?.authConfig || current.authType !== 'oauth' || current.serverUrl !== existing.serverUrl) break;
         expected = current.authConfig;
         updateData.authConfig = mergeOAuthConfig(current.authConfig, validatedData.authConfig ?? '{}', moved);
       }
@@ -508,10 +508,21 @@ export async function PATCH(
         return NextResponse.json({ error: 'App not found' }, { status: 404, headers: corsHeaders(request) });
       }
     } else {
-      updated = await prisma.botMcpServer.update({
-        where: { id: serverId },
-        data: updateData,
-      });
+      // A key or extra headers were typed for the address as it was read here: an address another save has put in its place
+      // since never gets them
+      const guarded = !!validatedData.authConfig || validatedData.headers !== undefined;
+      try {
+        updated = await prisma.botMcpServer.update({
+          where: { id: serverId, ...(guarded ? { serverUrl: existing.serverUrl } : {}) },
+          data: updateData,
+        });
+      } catch (error) {
+        if (!guarded || (error as { code?: string }).code !== 'P2025') throw error;
+        return NextResponse.json(
+          { error: 'This app was changed while it was being saved. Reload it and try again.' },
+          { status: 409, headers: corsHeaders(request) }
+        );
+      }
     }
 
     // A new key or token is a new connection: remember who made it and clear a lost sign-in at once (game #1819). So is

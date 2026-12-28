@@ -124,7 +124,7 @@ describe('when it was seen', () => {
 
 
 describe('which key it was', () => {
-  const row = { id: 'srv-1', botId: 'bot-1', connectionId: null, authType: 'api-key', authConfig: 'sealed-new', headers: null, keyHeader: null };
+  const row = { id: 'srv-1', botId: 'bot-1', connectionId: null, serverUrl: 'https://app.example.com/mcp', authType: 'api-key', authConfig: 'sealed-new', headers: null, keyHeader: null };
   const find = prisma.botMcpServer.findFirst as jest.Mock;
 
   it('changes nothing for a report about a key that has been replaced', async () => {
@@ -146,9 +146,15 @@ describe('which key it was', () => {
     expect(worked).toHaveBeenCalledTimes(2);
   });
 
+  it('names the address too, so what was met at the old one is not taken for the new one', () => {
+    const open = { ...row, authType: 'none', authConfig: null };
+    expect(credentialStamp(open)).not.toBe(credentialStamp({ ...open, serverUrl: 'https://other.example.com/mcp' }));
+    expect(credentialStamp(open)).toBe(credentialStamp({ ...open, serverUrl: 'https://APP.example.com:443/mcp' }));
+  });
+
   it('names a sign-in by when it was made, so a renewed token is the same one', () => {
     process.env.ENCRYPTION_KEY = 'ab'.repeat(32);
-    const stamp = (config: object) => credentialStamp({ authType: 'oauth', authConfig: encryptApiKey(JSON.stringify(config)) });
+    const stamp = (config: object) => credentialStamp({ serverUrl: row.serverUrl, authType: 'oauth', authConfig: encryptApiKey(JSON.stringify(config)) });
     expect(stamp({ accessToken: 'a', signedInAt: 1 })).toBe(stamp({ accessToken: 'b', signedInAt: 1 }));
     expect(stamp({ accessToken: 'a', signedInAt: 1 })).not.toBe(stamp({ accessToken: 'a', signedInAt: 2 }));
     expect(stamp({ accessToken: 'a' })).toBeNull();

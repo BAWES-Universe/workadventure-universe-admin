@@ -316,9 +316,11 @@ async function describeFailure(
     error,
     // Judged here, before the body is cut to what is kept
     // Never for an answer that was not read to its end: what was left out may be about the caller
-    ...(DOWN.has(response.status) ? { downOnly: whole && saysOnlyDown(error, rawBody) } : {}),
-    ...(refusedOnFailure(rawBody, response.status) ? { refusedOnCall: true } : {}),
-    ...(refusedAtTheDoor(rawBody, response.status) ? { refusedAtDoor: true } : {}),
+    // Read from the words as they came: taking a short secret out of "Invalid API key" can leave nothing that reads as a refusal.
+    // Only the yes or no is kept
+    ...(DOWN.has(response.status) ? { downOnly: whole && saysOnlyDown(error, read) } : {}),
+    ...(refusedOnFailure(read, response.status) ? { refusedOnCall: true } : {}),
+    ...(refusedAtTheDoor(read, response.status) ? { refusedAtDoor: true } : {}),
     status: response.status,
     statusText,
     errorCode,
@@ -329,21 +331,25 @@ async function describeFailure(
   };
 }
 
-/** What a server's error answer says, redacted and bounded but not yet cut to what is kept: whether it is a refusal is read from this. */
-function rpcErrorWords(error: unknown, secrets: Secrets): string {
+/**
+ * What a server's error answer says, as it came, bounded. Only for reading whether it is a refusal: it can hold the credentials, so it
+ * is never kept or returned (rpcErrorText is).
+ */
+function rpcErrorHeard(error: unknown): string {
   const message = error && typeof error === 'object' ? (error as { message?: unknown }).message : undefined;
-  // The message is cleaned as it reads; the JSON of the whole error is cleaned in its own spelling (the secret's JSON form), then again as text
-  const text = typeof message === 'string' && message ? message : withoutSecrets(JSON.stringify(error), secrets);
-  return withoutSecrets(text, secrets).slice(0, MAX_ERROR_BODY_BYTES);
+  return (typeof message === 'string' && message ? message : (JSON.stringify(error) ?? '')).slice(0, MAX_ERROR_BODY_BYTES);
 }
 
 /** The same, redacted and cut like every other text a server sends back: it may echo the credentials it was sent. */
 function rpcErrorText(error: unknown, secrets: Secrets): string {
-  return truncateDetail(rpcErrorWords(error, secrets)) ?? 'unknown error';
+  const message = error && typeof error === 'object' ? (error as { message?: unknown }).message : undefined;
+  // The message is cleaned as it reads; the JSON of the whole error is cleaned in its own spelling (the secret's JSON form), then again as text
+  const text = typeof message === 'string' && message ? message : withoutSecrets(JSON.stringify(error), secrets);
+  return truncateDetail(withoutSecrets(text, secrets).slice(0, MAX_ERROR_BODY_BYTES)) ?? 'unknown error';
 }
 
 /** Marks a list or opening that answered with an error whose words, in whole, turn the caller away. */
-const doorMark = (error: unknown, secrets: Secrets): { refusedAtDoor?: boolean } => (refusedAtTheDoor(rpcErrorWords(error, secrets), undefined) ? { refusedAtDoor: true } : {});
+const doorMark = (error: unknown): { refusedAtDoor?: boolean } => (refusedAtTheDoor(rpcErrorHeard(error), undefined) ? { refusedAtDoor: true } : {});
 
 /** Reads the answer of one tool call for whether the app accepted who asked. Its words are cleaned of the secrets like every other. */
 function outcomeOfCall(answer: { success: boolean; data?: Record<string, unknown>; status?: number; errorBody?: string | null; refusedOnCall?: boolean }, secrets: Secrets): McpCallOutcome {
@@ -354,7 +360,7 @@ function outcomeOfCall(answer: { success: boolean; data?: Record<string, unknown
   }
   const data = answer.data;
   if (data?.error) {
-    return { result: readsAsRefusal(rpcErrorWords(data.error, secrets)) ? 'refused' : 'other', errorBody: rpcErrorText(data.error, secrets) };
+    return { result: readsAsRefusal(rpcErrorHeard(data.error)) ? 'refused' : 'other', errorBody: rpcErrorText(data.error, secrets) };
   }
   const result = data?.result as { isError?: unknown; content?: unknown } | undefined;
   if (!result || typeof result !== 'object') return { result: 'other' };
@@ -688,7 +694,7 @@ export async function testMcpConnection(
         toolNames: [],
         error: `Initialize error: ${rpcErrorText(initResult.data.error, secrets)}`,
         ...failureFields(initResult),
-        ...doorMark(initResult.data.error, secrets),
+        ...doorMark(initResult.data.error),
       };
     }
 
@@ -747,7 +753,7 @@ export async function testMcpConnection(
           toolNames: [],
           error: `MCP error: ${rpcErrorText(data.error, secrets)}`,
           ...failureFields(resultResponse),
-          ...doorMark(data.error, secrets),
+          ...doorMark(data.error),
         };
       }
 

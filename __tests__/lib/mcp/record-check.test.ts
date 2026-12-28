@@ -3,6 +3,7 @@ import { recordCheck } from '@/lib/mcp/record-check';
 import { noteToolWorked, reportToolSignIn } from '@/lib/tool-signin';
 import type { CheckedResult } from '@/lib/mcp/check-app';
 
+import { prisma } from '@/lib/db';
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: {} }));
 jest.mock('@/lib/tool-signin', () => ({ noteToolWorked: jest.fn(), reportToolSignIn: jest.fn() }));
@@ -22,4 +23,16 @@ it('writes a list that needed the key as no more than a list', async () => {
   await recordCheck('b1', 's1', result('accepted', 'list'), at);
   expect(noteToolWorked).not.toHaveBeenCalled();
   expect(reportToolSignIn).toHaveBeenCalledWith('b1', 's1', { state: 'ok', at });
+});
+
+it('ends "didn’t answer" when the app answered with an error of its own, and not when it was only down', async () => {
+  const updateMany = jest.fn();
+  Object.assign(prisma, { botMcpServer: { findFirst: jest.fn(async () => ({ connectionId: null })), updateMany } });
+  const failed = (status: number | undefined, error: string) => ({ success: false, toolCount: 0, toolNames: [], status, error }) as CheckedResult;
+  await recordCheck('b1', 's1', failed(400, 'HTTP 400: Bad Request'), at);
+  expect(updateMany).toHaveBeenCalledWith({ where: { id: 's1', botId: 'b1', noAnswerAt: { lte: at } }, data: { noAnswerAt: null } });
+  updateMany.mockClear();
+  await recordCheck('b1', 's1', failed(503, 'HTTP 503: Service Unavailable'), at);
+  await recordCheck('b1', 's1', failed(undefined, 'Connection failed'), at);
+  expect(updateMany).not.toHaveBeenCalled();
 });

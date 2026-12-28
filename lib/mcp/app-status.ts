@@ -77,9 +77,10 @@ export function appStatus(app: AppFacts): AppStatus {
 
   if (test && !test.success && testedAt >= workedAt) {
     if (test.check === 'refused' || test.status === 401 || test.status === 403) return lost(app.lastTestedAt ?? null);
-    // "Too many requests" with nothing about the caller is a moment to wait out, like a gateway's answer
-    const busy = test.status === 429 && saysOnlyDown(test.error ?? '', test.errorBody ?? '');
-    const silent = busy || (test.status ?? 0) >= 500 || /timed out|couldn’t reach/i.test(test.error ?? '');
+    // "Too many requests" or a server error with nothing about the caller is a moment to wait out. One that says something about
+    // the caller is not an outage
+    const down = (test.status === 429 || (test.status ?? 0) >= 500) && saysOnlyDown(test.error ?? '', test.errorBody ?? '');
+    const silent = down || /timed out|couldn’t reach/i.test(test.error ?? '');
     return { kind: silent ? 'not-answering' : 'failed', at: app.lastTestedAt ?? null };
   }
   if (app.lastWorkedAt) return { kind: 'working', at: app.lastWorkedAt };

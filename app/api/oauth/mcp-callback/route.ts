@@ -344,7 +344,8 @@ async function storeAuthorizedTokens(
   for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
     // Only while this is still the newest sign-in: the generation is part of the guard
     const where = { id: serverId, serverUrl, authConfig: expected, signInGeneration: generation };
-    const data = { authConfig: encryptApiKey(JSON.stringify(toStore)) };
+    // What the sign-in before this one did says nothing about this one. Cleared with the tokens, so a use of them is never undone
+    const data = { authConfig: encryptApiKey(JSON.stringify(toStore)), lastWorkedAt: null };
     const result = onConnection ? await prisma.appConnection.updateMany({ where, data }) : await prisma.botMcpServer.updateMany({ where, data });
     if (result.count === 1) return 'stored';
 

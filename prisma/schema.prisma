@@ -1725,6 +1725,8 @@ model BotMcpServer {
   signInLostStatus   Int?      @map("sign_in_lost_status")
   // The refusal was met on a real call, not only when the app was opened: an app that lists its tools to anyone cannot clear it by listing them
   signInLostOnCall   Boolean   @default(false) @map("sign_in_lost_on_call")
+  /// When a list of its tools last opened: an opening refused before that is old news. Says nothing about a key
+  listOpenedAt       DateTime? @map("list_opened_at")
   noAnswerAt         DateTime? @map("no_answer_at")
   reconnectedAt      DateTime? @map("reconnected_at")
   // When a real call with the current key or sign-in last worked. Null until one has: a list of tools is not proof (some apps show it to anyone)
@@ -1801,6 +1803,8 @@ model AppConnection {
   signInLostStatus   Int?      @map("sign_in_lost_status")
   // As on a bot's server: the refusal was met on a real call
   signInLostOnCall   Boolean   @default(false) @map("sign_in_lost_on_call")
+  /// When a list of its tools last opened: an opening refused before that is old news. Says nothing about a key
+  listOpenedAt       DateTime? @map("list_opened_at")
   noAnswerAt         DateTime? @map("no_answer_at")
   reconnectedAt      DateTime? @map("reconnected_at")
   // When a call with the current key last worked (written at most once a minute): a refusal seen before it is old news

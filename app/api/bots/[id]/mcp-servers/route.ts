@@ -167,7 +167,7 @@ export async function GET(
             // A person's GitHub (game #2041) is answered by Orbit itself: its token is never handed out, not even to the bot server
             ...(isAdminToken && s.connection?.source !== 'github' ? { authConfig: authConfigToServe } : {}),
             // For the bot server only: which key or sign-in it was handed, said back with what a call with it met
-            ...(isAdminToken ? { credential: credentialStamp(s) } : {}),
+            ...(isAdminToken ? { credential: credentialStamp({ ...s, authConfig: authConfigToServe }) } : {}),
             oauthConnected,
             oauthExpiresAt,
             // Set when refreshing is impossible and only a human can fix it (#187).

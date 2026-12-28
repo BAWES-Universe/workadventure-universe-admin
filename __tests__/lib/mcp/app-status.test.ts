@@ -96,3 +96,12 @@ describe('a sign-in token that ran out', () => {
     expect(tokenRanOutAt({ ...signedIn, authType: 'api-key' }, after)).toBeNull();
   });
 });
+
+describe('a server error that says something about who asked', () => {
+  const answered = (errorBody: string) => appStatus({ ...key, lastTestedAt: T1, lastTestResult: { success: false, toolCount: 0, toolNames: [], status: 503, error: 'HTTP 503: Service Unavailable', errorBody } }).kind;
+
+  it('is not called an outage', () => {
+    expect(answered('Service unavailable')).toBe('not-answering');
+    expect(answered('Your subscription does not include this feature')).toBe('failed');
+  });
+});

@@ -75,13 +75,10 @@ run('a tool sign-in card that is a duplicate, in a real database', () => {
     expect(await app.read()).toMatchObject({ signInLostAt: null, lastWorkedAt: at(3) });
   });
 
-  it('keeps a use recorded after the new key was saved, and forgets one from before', async () => {
-    const newer = await keyApp('newer', { lastWorkedAt: at(5) });
-    await markToolReconnected(newer.id, null, at(4));
-    expect((await newer.read()).lastWorkedAt).toEqual(at(5));
-    const older = await keyApp('older', { lastWorkedAt: at(3) });
-    await markToolReconnected(older.id, null, at(4));
-    expect((await older.read()).lastWorkedAt).toBeNull();
+  it('keeps a use recorded since the new key was saved', async () => {
+    const app = await keyApp('newer', { lastWorkedAt: at(5) });
+    await markToolReconnected(app.id, null, at(4));
+    expect((await app.read()).lastWorkedAt).toEqual(at(5));
   });
 
   it('does not let a list clear a call refused with a key sent in an extra header, on a connection', async () => {
@@ -89,5 +86,21 @@ run('a tool sign-in card that is a duplicate, in a real database', () => {
     const connection = await prisma.appConnection.create({ data: { ownerId: owner.id, name: 'Headed', serverUrl: 'https://headed.example.test/mcp', authType: 'none', headers: { 'X-Custom-Key': 'k' }, signInLostAt: at(1), signInLostOnCall: true } });
     await reportConnectionSignIn(connection.id, { state: 'ok' }, at(5));
     expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).toMatchObject({ signInLostAt: at(1), reconnectedAt: null });
+  });
+
+  it('keeps a refusal met when the app was opened from coming back after its list opened, and lets one met on a call through', async () => {
+    const app = await keyApp('reopened', { signInLostAt: at(1) });
+    await reportToolSignIn(app.botId, app.id, { state: 'ok', at: at(5) });
+    expect(await app.read()).toMatchObject({ signInLostAt: null, reconnectedAt: null, listOpenedAt: at(5) });
+    await reportToolSignIn(app.botId, app.id, { state: 'expired', at: at(2) });
+    expect((await app.read()).signInLostAt).toBeNull();
+    await reportToolSignIn(app.botId, app.id, { state: 'expired', at: at(3), onCall: true });
+    expect((await app.read()).signInLostAt).toEqual(at(3));
+  });
+
+  it('leaves what a newer key met alone when an older save finishes late', async () => {
+    const app = await keyApp('slow', { reconnectedAt: at(5), signInLostAt: at(6) });
+    await markToolReconnected(app.id, null, at(4));
+    expect(await app.read()).toMatchObject({ reconnectedAt: at(5), signInLostAt: at(6) });
   });
 });

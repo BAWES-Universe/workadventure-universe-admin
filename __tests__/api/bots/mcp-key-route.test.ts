@@ -204,3 +204,10 @@ it('turns away Accept-Encoding, which the request sets itself', async () => {
   expect((await call({ key: 'new', header: 'Accept-Encoding' })).status).toBe(400);
   expect(check).not.toHaveBeenCalled();
 });
+
+it('takes away an extra header under the old name when the header changes, which can hold the old key', async () => {
+  db.findUnique.mockResolvedValue({ ...ROW, keyHeader: 'X-Custom-Key', headers: { 'x-custom-key': 'old', 'X-Tenant': '1' } });
+  await call({ key: 'new', header: 'X-New-Key' });
+  expect(check).toHaveBeenCalledWith(expect.objectContaining({ headers: { 'X-Tenant': '1' } }));
+  expect(db.updateMany.mock.calls[0][0].data.headers).toEqual({ 'X-Tenant': '1' });
+});

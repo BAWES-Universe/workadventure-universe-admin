@@ -307,6 +307,21 @@ describe('testMcpConnection', () => {
       jest.dontMock('@/lib/encryption');
     });
 
+    it('reads a refusal from the words as they came, also when taking a short key out of them would leave nothing to read', async () => {
+      jest.resetModules();
+      jest.doMock('@/lib/encryption', () => ({ decryptApiKey: () => 'key' }));
+      const { testMcpConnection: run } = await import('@/lib/mcp/test-connection');
+      pretend(() => new Response('Invalid API key', { status: 400 }));
+      const atDoor = await run({ ...base, authType: 'api-key', authConfig: 'x' });
+      expect(atDoor.refusedAtDoor).toBe(true);
+      expect(atDoor.errorBody).toBe('Invalid API [removed]');
+      pretend(({ message }) => json({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Invalid API key' } }));
+      const inAnswer = await run({ ...base, authType: 'api-key', authConfig: 'x' });
+      expect(inAnswer.refusedAtDoor).toBe(true);
+      expect(inAnswer.error).not.toContain('API key');
+      jest.dontMock('@/lib/encryption');
+    });
+
     it('never returns a credential an app echoes as the reason phrase of a redirect that has no Location', async () => {
       const key = 'plainkey123456';
       jest.resetModules();
