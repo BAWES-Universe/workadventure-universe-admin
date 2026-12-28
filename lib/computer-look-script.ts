@@ -286,17 +286,22 @@ def secret_pair(raw):
     low = raw.casefold()
     return ('name' in low or 'key' in low or 'label' in low) and any(secret_named(found.group(2)) for found in PAIR_NAME.finditer(raw))
 
-# A character written by its number, as \u0061 in JSON or \x61, says the letter it stands for: every rule reads the text that way too. A quote, a backslash or an unprintable one
-# stays as written, so strings and lines end where they did
-ESCAPED = re.compile(r'(?<!\\)\\+(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2}))')
+# A character written by its number, as \u0061 in JSON, \x61, &#97; in markup or %61 in a web address, says the letter it stands for: every rule reads the text that way too. A quote, a backslash or an
+# unprintable one stays as written, and so does a sign of markup written as a reference (markup reads those itself), so strings, tags and lines end where they did
+ESCAPED = re.compile(r'(?<!\\)\\+(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2}))|&#(?:[xX]0*([0-9a-fA-F]{1,6})|0*([0-9]{1,7}));?|%([0-9a-fA-F]{2})')
 
 def spelled(text):
-    if '\\' not in text:
+    if '\\' not in text and '&#' not in text and '%' not in text:
         return text
     def letter(one):
-        point = int(one.group(1) or one.group(2) or one.group(3) or one.group(4), 16)
+        written = one.group(0)
+        number = one.group(6)
+        point = int(number) if number else int(one.group(1) or one.group(2) or one.group(3) or one.group(4) or one.group(5) or one.group(7), 16)
         mark = chr(point) if point < 0x110000 else ''
-        return mark if mark and mark.isprintable() and mark not in '"\'\\\x60' else one.group(0)
+        # A web address writes plain ASCII this way; a sign of markup or another "%" stays as written
+        if not mark or not mark.isprintable() or mark in '"\'\\\x60' or (written[0] == '&' and mark in '<>&') or (written[0] == '%' and (point > 126 or mark in '<>&%')):
+            return written
+        return mark
     return ESCAPED.sub(letter, text)
 
 # JSON, and what is written like it, is also read as what it is: brackets and strings say where a record begins and ends, never the indent, and a string is the text it decodes to
@@ -309,9 +314,9 @@ def decoded(token):
     if token[0] not in '"\'':
         return token
     if len(token) > 1 and token[-1] == token[0] and '\\' not in token:
-        return token[1:-1]
+        return spelled(token[1:-1])
     try:
-        return json.loads(token) if token[0] == '"' else spelled(token[1:-1])
+        return spelled(json.loads(token) if token[0] == '"' else token[1:-1])
     except ValueError:
         return spelled(token.strip('"'))
 
@@ -564,19 +569,27 @@ def markup_spans(text, unclosed=None):
     ends = [found.start() for found in re.finditer('\n', text)]
     spans = []
     for reading in readings:
-        spans += tag_spans(COMMENT.sub(lambda one: ' ' * len(one.group(0)), reading), ends, unclosed)
+        spans += tag_readings(COMMENT.sub(lambda one: ' ' * len(one.group(0)), reading), ends, unclosed)
         # What was commented out is read too, on its own
         for comment in COMMENT.finditer(reading):
             at = comment.start() + 4
             inner = comment.group(0)[4:-3]
-            spans += [(at + start, at + end) for start, end in tag_spans(inner, [found.start() for found in re.finditer('\n', inner)])]
+            spans += [(at + start, at + end) for start, end in tag_readings(inner, [found.start() for found in re.finditer('\n', inner)])]
     return spans
 
 def points(value, quoted):
     # A value that only names another: a resource, a template's variable, or an expression in page code
     return bool(REFERENCE.fullmatch(value) or (not quoted and EXPRESSION.fullmatch(value.rstrip('/'))))
 
-def tag_spans(flat, ends, unclosed=None):
+def tag_readings(flat, ends, unclosed=None):
+    # A web page takes no notice of the case of a tag's name: where names differ in case alone, the tags are paired that way as well, and what either reading hides is hidden
+    spans = tag_spans(flat, ends, unclosed)
+    names = {found.group(2) for found in MARKUP.finditer(flat)}
+    if len({name.lower() for name in names}) < len(names):
+        spans += tag_spans(flat, ends, unclosed, True)
+    return spans
+
+def tag_spans(flat, ends, unclosed=None, any_case=False):
     # Given a set as unclosed, the elements that hold a secret and never close in this text are noted in it, as (where, name)
     tags = []
     for found in MARKUP.finditer(flat):
@@ -584,6 +597,8 @@ def tag_spans(flat, ends, unclosed=None):
         tags.append((kind, found.start(), found.end(), found.group(2), found.group(3)))
     waiting, partner = {}, {}
     for at, (kind, _, _, name, _) in enumerate(tags):
+        if any_case:
+            name = name.lower()
         if kind == 'open':
             waiting.setdefault(name, []).append(at)
         elif kind == 'close' and waiting.get(name):
@@ -702,13 +717,17 @@ def markup_lines(data):
     text = data[:MARKUP_BYTES].decode('utf-8', 'replace')
     ends = [found.start() for found in re.finditer('\n', text)]
     cut = len(data) > MARKUP_BYTES
-    lines, done, unclosed, lost = set(), 0, set() if cut else None, False
-    # Every rule here needs a secret's name somewhere, so a text without one is not read as markup at all
-    for start, end in sorted(markup_spans(text, unclosed)) if holds_any(text, NAME_HINTS) else ():
-        first, last = bisect.bisect_left(ends, start), bisect.bisect_left(ends, max(start, end - 1))
-        lines.update(range(max(first, done), last + 1))
-        done = max(done, last + 1)
+    lines, crossing, lost = set(), set(), False
     plain = spelled(text)
+    # Read as written and as spelled. Every rule here needs a secret's name somewhere, so a text without one is not read as markup at all
+    for read in ([text] if plain == text else [text, plain]) if holds_any(plain, NAME_HINTS) else ():
+        breaks = ends if read is text else [found.start() for found in re.finditer('\n', read)]
+        done, unclosed = 0, set() if cut else None
+        for start, end in sorted(markup_spans(read, unclosed)):
+            first, last = bisect.bisect_left(breaks, start), bisect.bisect_left(breaks, max(start, end - 1))
+            lines.update(range(max(first, done), last + 1))
+            done = max(done, last + 1)
+        crossing |= {(bisect.bisect_left(breaks, start), name) for start, name in unclosed or ()}
     if holds_any(plain, PAIR_HINTS):
         paired, lost = pair_lines(plain.split('\n'))
         lines |= paired
@@ -718,7 +737,6 @@ def markup_lines(data):
             recorded = record_lines(text)
         # One too large to read whole has records nothing here follows: past that part, a value written beside a name is not shown
         lost = lost or cut
-    crossing = {(bisect.bisect_left(ends, start), name) for start, name in unclosed or ()}
     return lines, max(0, len(ends) - 200) if cut else None, crossing, lost and cut, recorded
 
 CROSS_TAG = re.compile(r'<(/?)([^\W\d][\w.:-]*)(?![\w.:-])([^<>]{0,2000})')
@@ -726,7 +744,9 @@ CROSS_TAG = re.compile(r'<(/?)([^\W\d][\w.:-]*)(?![\w.:-])([^<>]{0,2000})')
 def crossing_lines(handle, opened_at):
     # Where each element that holds a secret and goes on past the part read whole closes: the stretches of lines from its first to its last, found in one reading of the file.
     # One that never closes anywhere is no element, and is judged as in a small file
-    wanted = {name for _, name in opened_at}
+    # Looked for by the name as written, and in any case, as a web page reads it
+    wanted = {name.lower() for _, name in opened_at}
+    any_case = {(first, (name.lower(),)) for first, name in opened_at}
     waiting, stretches, number = {}, [], 0
     handle.seek(0)
     while True:
@@ -734,22 +754,23 @@ def crossing_lines(handle, opened_at):
         if not data:
             return sorted(stretches)
         if b'<' in data or b'&' in data:
-            read = data.decode('utf-8', 'replace')
+            read = spelled(data.decode('utf-8', 'replace'))
             if '&' in read:
                 read = ENTITY.sub(unescaped, read)
             if '<!--' in read:
                 read = COMMENT.sub(' ', read)
             for found in CROSS_TAG.finditer(read):
                 name = found.group(2)
-                if name not in wanted:
+                if name.lower() not in wanted:
                     continue
-                if found.group(1):
-                    if waiting.get(name):
-                        first = waiting[name].pop()
-                        if (first, name) in opened_at:
-                            stretches.append((first, number))
-                elif not found.group(3).rstrip().endswith('/'):
-                    waiting.setdefault(name, []).append(number)
+                for key, opened in ((name, opened_at), ((name.lower(),), any_case)):
+                    if found.group(1):
+                        if waiting.get(key):
+                            first = waiting[key].pop()
+                            if (first, key) in opened:
+                                stretches.append((first, number))
+                    elif not found.group(3).rstrip().endswith('/'):
+                        waiting.setdefault(key, []).append(number)
         if data.endswith(b'\n'):
             number += 1
 
@@ -839,11 +860,11 @@ def judged(handle, name):
     markup, alone, crossing, lost, recorded = markup_lines(handle.read(MARKUP_BYTES + 1))
     stretches = crossing_lines(handle, crossing) if crossing else []
     next_stretch, hidden_to, auth_open = 0, -1, 0
-    notes, secrets_file = of_notes(name), bool(speaks(name))
+    notes, secrets_file = of_notes(name), bool(speaks(spelled(name)))
     # A program read as notes for its name (login.py): there a line that only looks like code is left to the shapes
     code = os.path.splitext(name)[1].lower() in PROGRAMS
     # A file whose name says it holds passwords: any line of it may be one, however it is written, so none is shown. A program is judged line by line
-    sealed = not code and holds_passwords(name)
+    sealed = not code and holds_passwords(spelled(name))
     # What a line that spoke of a password leaves to hide under it: the rows of its table, the lines it announced, or one word on its own
     table, under = None, None
     handle.seek(0)
@@ -1029,6 +1050,7 @@ def mentions(handle, relative):
     """True when the file's name or content speaks of a password or key. Also true when that could not be checked in time: it then stays closed."""
     until = time.time() + MENTION_SECONDS
     handle.seek(0)
+    relative = spelled(relative)
     if any(judge(relative) for _, judge in SIGNS if judge is NAMED) or any(word in folded(relative) for word, judge in SIGNS[-SPOKEN:]):
         return True
     # Read as text, not bytes: only then is a capital outside English the same letter as its small one

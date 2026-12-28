@@ -269,17 +269,20 @@ type Line = { indent: number; aside: boolean; names: Set<string>; value: number 
 const braces = (text: string): number => text.split('{').length - text.split('}').length;
 
 /**
- * A character written by its number, as \u0061 in JSON or \x61, says the letter it stands for: every rule reads the text that way too. A quote, a backslash or an unprintable one
- * stays as written, so strings and lines end where they did (lib/computer-look-script says the same).
+ * A character written by its number, as \u0061 in JSON, \x61, &#97; in markup or %61 in a web address, says the letter it stands for: every rule reads the text that way too. A quote, a backslash or an
+ * unprintable one stays as written, and so does a sign of markup written as a reference (markup reads those itself), so strings, tags and lines end where they did
+ * (lib/computer-look-script says the same).
  */
-const ESCAPED = /(?<!\\)\\+(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2}))/g;
+const ESCAPED = /(?<!\\)\\+(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2}))|&#(?:[xX]0*([0-9a-fA-F]{1,6})|0*([0-9]{1,7}));?|%([0-9a-fA-F]{2})/g;
 
 function spelled(text: string): string {
-  if (!text.includes('\\')) return text;
-  return text.replace(ESCAPED, (whole: string, ...numbers: (string | undefined)[]) => {
-    const point = parseInt(numbers[0] ?? numbers[1] ?? numbers[2] ?? numbers[3] ?? '', 16);
+  if (!text.includes('\\') && !text.includes('&#') && !text.includes('%')) return text;
+  return text.replace(ESCAPED, (whole: string, braced?: string, four?: string, eight?: string, two?: string, hexed?: string, counted?: string, percent?: string) => {
+    const point = typeof counted === 'string' ? parseInt(counted, 10) : parseInt(braced || four || eight || two || hexed || percent || '', 16);
     const mark = point < 0x110000 ? String.fromCodePoint(point) : '';
-    return mark && !/[\p{C}\p{Zl}\p{Zp}"'\\`]/u.test(mark) ? mark : whole;
+    // A web address writes plain ASCII this way; a sign of markup or another "%" stays as written
+    if (!mark || /[\p{C}\p{Zl}\p{Zp}"'\\`]/u.test(mark) || (whole[0] === '&' && '<>&'.includes(mark)) || (whole[0] === '%' && (point > 126 || '<>&%'.includes(mark)))) return whole;
+    return mark;
   });
 }
 
@@ -293,7 +296,7 @@ function decoded(token: string): string {
   if (token[0] !== '"' && token[0] !== "'") return token;
   if (token[0] === "'") return spelled(token.slice(1, -1));
   try {
-    return JSON.parse(token) as string;
+    return spelled(JSON.parse(token) as string);
   } catch {
     return spelled(token.replace(/^"+|"+$/g, ''));
   }
@@ -602,18 +605,26 @@ function markupSpans(text: string): [number, number][] {
   const ends = lineBreaks(text);
   const spans: [number, number][] = [];
   for (const reading of readings) {
-    for (const span of tagSpans(reading.replace(COMMENT, (comment) => ' '.repeat(comment.length)), ends)) spans.push(span);
+    for (const span of tagReadings(reading.replace(COMMENT, (comment) => ' '.repeat(comment.length)), ends)) spans.push(span);
     // What was commented out is read too, on its own
     for (const comment of reading.matchAll(COMMENT)) {
       const at = comment.index + 4;
       const inner = comment[0].slice(4, -3);
-      for (const [start, end] of tagSpans(inner, lineBreaks(inner))) spans.push([at + start, at + end]);
+      for (const [start, end] of tagReadings(inner, lineBreaks(inner))) spans.push([at + start, at + end]);
     }
   }
   return spans;
 }
 
-function tagSpans(flat: string, ends: number[]): [number, number][] {
+/** A web page takes no notice of the case of a tag's name: where names differ in case alone, the tags are paired that way as well, and what either reading hides is hidden. */
+function tagReadings(flat: string, ends: number[]): [number, number][] {
+  const names = new Set([...flat.matchAll(MARKUP)].map((found) => found[2]));
+  const spans = tagSpans(flat, ends);
+  if (new Set([...names].map((name) => name.toLowerCase())).size === names.size) return spans;
+  return spans.concat(tagSpans(flat, ends, true));
+}
+
+function tagSpans(flat: string, ends: number[], anyCase = false): [number, number][] {
   const tags: Tag[] = [];
   for (const found of flat.matchAll(MARKUP)) {
     const [all, slash, name, attributes] = found;
@@ -622,12 +633,13 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
   const waiting = new Map<string, number[]>();
   const partner = new Map<number, number>();
   tags.forEach((tag, at) => {
+    const name = anyCase ? tag.name.toLowerCase() : tag.name;
     if (tag.kind === 'open') {
-      const same = waiting.get(tag.name);
+      const same = waiting.get(name);
       if (same) same.push(at);
-      else waiting.set(tag.name, [at]);
+      else waiting.set(name, [at]);
     } else if (tag.kind === 'close') {
-      const open = waiting.get(tag.name)?.pop();
+      const open = waiting.get(name)?.pop();
       if (open !== undefined) partner.set(open, at);
     }
   });
@@ -738,13 +750,17 @@ function tagSpans(flat: string, ends: number[]): [number, number][] {
 
 /** The numbers of the lines of a text that hold a secret written as markup. */
 function markupLines(text: string): Set<number> {
-  const ends = lineBreaks(text);
   const lines = new Set<number>();
-  let done = 0;
-  for (const [start, end] of markupSpans(text).sort((a, b) => a[0] - b[0])) {
-    const last = lineOf(ends, Math.max(start, end - 1));
-    for (let line = Math.max(lineOf(ends, start), done); line <= last; line++) lines.add(line);
-    done = Math.max(done, last + 1);
+  const plain = spelled(text);
+  // Read as written and as spelled
+  for (const read of plain === text ? [text] : [text, plain]) {
+    const ends = lineBreaks(read);
+    let done = 0;
+    for (const [start, end] of markupSpans(read).sort((a, b) => a[0] - b[0])) {
+      const last = lineOf(ends, Math.max(start, end - 1));
+      for (let line = Math.max(lineOf(ends, start), done); line <= last; line++) lines.add(line);
+      done = Math.max(done, last + 1);
+    }
   }
   return lines;
 }

@@ -866,6 +866,46 @@ describe('JSON is read by its structure, and a name written with escapes is the 
     rmSync(join(home, 'Outputs/escaped.json'), { force: true });
   });
 
+  it.each([
+    ['numbered characters in a tag name', 'Outputs/settings.xml', '<add key="p&#97;ssword" value="hunter22"/>\n'],
+    ['numbered characters without their end mark, in hex', 'Outputs/settings.xml', '<setting name="p&#x61ssword">hunter22</setting>\n'],
+    ['numbered characters in an element over several lines', 'Outputs/settings.xml', '<string name="db_p&#0097;ssword">\nhunter22\n</string>\n'],
+    ['a letter written as a web address writes it', 'Outputs/links.md', 'https://a.example/?p%61ssword=hunter22\n'],
+    ['a whole query written that way', 'Outputs/links.py', 'URL = "https://a.example/?db%5Fp%61ssword%3Dhunter22"\n'],
+    ['the same inside JSON', 'Outputs/links.json', '{"p%61ssword": "hunter22"}\n'],
+  ])('asks first, then hides: %s', (_, name, content) => {
+    write(name.slice('Outputs/'.length), content);
+    try {
+      expect(look({ verb: 'read', path: name })).toMatchObject({ needsYes: true });
+      for (const shown of [run({ verb: 'read', path: name }).text, redactFileText(content)]) expect(shown).not.toContain('hunter22');
+    } finally {
+      rmSync(join(home, name), { force: true });
+    }
+  });
+
+  it.each([
+    ['the closing tag in another case', '<span id="password">\norchid\n</SPAN>\n<p>after</p>\n'],
+    ['an element that holds others', '<DbPassword>\n  <em>\n  orchid\n  </EM>\n</dbpassword>\n<p>after</p>\n'],
+    ['the name and the value in tags of mixed case', '<Key>password</KEY>\n<String>\norchid\n</string>\n<p>after</p>\n'],
+  ])('takes no notice of the case of a web page tag: %s', (_, content) => {
+    for (const shown of shownAfterYes(content, 'Outputs/settings.html')) {
+      expect(shown).not.toContain('orchid');
+      expect(shown).toContain('<p>after</p>');
+    }
+  });
+
+  it('pairs tags of another case past the part of a very large file that is read whole', () => {
+    write('large.html', `${'<p>filler</p>\n'.repeat(285_000)}<password>\n${'<i>x</i>\n'.repeat(20_000)}orchid\n</PASSWORD>\n`);
+    let text = '';
+    for (let offset: number | null = 3_990_000; offset !== null; ) {
+      const page = run({ verb: 'read', path: 'Outputs/large.html', offset }) as unknown as { text: string; next: number | null };
+      text += page.text;
+      offset = page.next;
+    }
+    expect(text).not.toContain('orchid');
+    rmSync(join(home, 'Outputs/large.html'), { force: true });
+  });
+
   it('hides an escaped name in a file that is not JSON too', () => {
     for (const shown of shownAfterYes('- name: "DB_P\\u0041SSWORD"\n  "v\\u0061lue": hunter22\n', 'Outputs/env.yaml')) expect(shown).not.toContain('hunter22');
   });

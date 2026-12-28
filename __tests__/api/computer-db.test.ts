@@ -559,6 +559,38 @@ run('a Brick’s computer, in a real database', () => {
       expect((await endingClosed(job.job.id)).endFiles).toBeNull();
     }, 30_000);
 
+    it('a list taken after a job the person was holding the computer for is the computer’s, not the job’s, also when nothing of theirs is still on its way', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      provider.execAnswer = (command) => (command === FILES_LIST_COMMAND ? { stdout: '4\t1000000000\ttheir-copy.pdf\n' } : command === 'universe-clean' ? { stdout: 'cleaned=1\n' } : {});
+      const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!job.ok) throw new Error('no');
+      // Theirs as the job ends, and given back by the ending itself before the list is read
+      await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready', humanInputUntil: null } });
+      await finishJob(job.job.id, 'done', minutes(1));
+      await eventually(async () => (await computerView(sara.brickId, sara.id))?.files.list?.items.length === 1);
+      expect((await endingClosed(job.job.id)).endFiles).toBeNull();
+    }, 30_000);
+
+    it('a list read as a job ends never replaces one read later', async () => {
+      const sara = await person('sara');
+      await giveComputer(sara.brickId, sara.id);
+      const job = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
+      if (!job.ok) throw new Error('no');
+      provider.execAnswer = async (command: string) => {
+        if (command !== FILES_LIST_COMMAND) return command === 'universe-clean' ? { stdout: 'cleaned=1\n' } : {};
+        await new Promise((done) => setTimeout(done, 20));
+        const newer = { items: [{ path: 'newer.pdf', bytes: 1, modifiedAt: new Date().toISOString() }], more: false, listedAt: new Date().toISOString() };
+        await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { filesList: newer } });
+        await new Promise((done) => setTimeout(done, 20));
+        return { stdout: '12\t1000000000.0\tolder.pdf\n' };
+      };
+      await finishJob(job.job.id, 'done', minutes(1));
+      const kept = (await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).filesList;
+      expect(JSON.stringify(kept)).toContain('newer.pdf');
+      expect(JSON.stringify(kept)).not.toContain('older.pdf');
+    }, 30_000);
+
     it('a late list never replaces one kept while it was being read', async () => {
       const sara = await person('sara');
       await giveComputer(sara.brickId, sara.id);

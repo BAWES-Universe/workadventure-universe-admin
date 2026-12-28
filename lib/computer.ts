@@ -3118,7 +3118,7 @@ async function untilBricks(botId: string): Promise<boolean> {
  * effort and quick: a machine that is not awake is left alone (a command would wake it), and a step that fails never holds up the end of
  * the job (it is logged for the one who looks; the list from the last job stays).
  */
-async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = []): Promise<FilesList | null> {
+async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[], atEnd: { controlState: string; controlEpoch: number } | null): Promise<FilesList | null> {
   let claimedAt: Date | null = null;
   let taken: FilesList | null = null;
   try {
@@ -3147,6 +3147,7 @@ async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [])
       return null;
     }
     try {
+      const began = new Date().toISOString();
       const listed = bricks && (await agentMayAct(botId)) ? await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 }) : null;
       if (!listed) {
         console.error('[Computer] The files after a job are listed later: the computer was not the Brick’s again in time');
@@ -3155,13 +3156,14 @@ async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[] = [])
         if (!(await underTurnHold(botId))) reading.push(listOnceBricks(botId, row.providerRef, provider));
       } else if (listed.exitCode === 0 && !listed.truncated) {
         const list = parseFilesList(listed.stdout, new Date());
-        // A person still had the computer as the job ended: what they added while their turn drained is on this list, and a file keeps whatever date it came with. So it is
-        // the computer's list and not the job's: what the job made is then not said
-        if (row.controlState === 'agent') taken = list;
+        // The job's only when the computer was the Brick's, untouched by anyone, from the job's end until the list was read. A person who had it may have added files, and a file
+        // keeps whatever date it came with: the list is then the computer's and not the job's, and what the job made is not said
+        const after = await prisma.brickComputer.findUnique({ where: { botId }, select: { controlState: true, controlEpoch: true } });
+        if (atEnd?.controlState === 'agent' && after?.controlState === 'agent' && after.controlEpoch === atEnd.controlEpoch) taken = list;
         // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). The one before is kept with the new
         // list, and the new one is read on the side: the person is told their job is done without waiting for it, only the machine's rest does
         const ref = row.providerRef;
-        await keepFilesList(botId, ref, list);
+        await keepFilesList(botId, ref, list, began);
         // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
         if (!(await underTurnHold(botId))) reading.push(keepInventory(botId, ref, provider));
       }
@@ -3618,6 +3620,8 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   if (!job || ended.count === 0) return;
   report.ended = true;
   const held = job.status === 'running' || job.status === 'waiting';
+  // Who had the computer as the job ended, asked before anything here waits or gives it back
+  const atEnd = outside && held ? await prisma.brickComputer.findUnique({ where: { botId: job.botId }, select: { controlState: true, controlEpoch: true } }).catch(() => null) : null;
   // The job's computer holds no key from here on: a call it makes after this is refused
   await revokeJobTokens(jobId, now).catch((error) => console.error('[Computer] Could not revoke a job’s keys:', error instanceof Error ? error.message : 'unknown'));
   // A turn the agent was still running is cancelled, so it does not go on working (and spending) for a job that is over
@@ -3674,7 +3678,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     }
     if (outside) {
       const reading: Promise<unknown>[] = [];
-      endFiles = await closeOutIfUnheld(job.botId, reading);
+      endFiles = await closeOutIfUnheld(job.botId, reading, atEnd);
       // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
       if (await underTurnHold(job.botId)) await settleTurnHold(job.botId);
       else await restAfterReads(job.botId, now, job.id, reading);
