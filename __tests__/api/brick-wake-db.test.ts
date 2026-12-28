@@ -26,7 +26,7 @@ import * as Sentry from '@sentry/nextjs';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { createConnection, grantToBrick } from '@/lib/app-connections';
 import { monthOf } from '@/lib/meter-values';
-import { changeItem, claimDueRuns, claimWork, finishRun, itemActionSchema, markHeldTold, runReportSchema, listItems } from '@/lib/brick-items';
+import { changeItem, claimDueRuns, claimWork, finishRun, itemActionSchema, markDelivered, markHeldTold, runReportSchema, listItems } from '@/lib/brick-items';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
@@ -68,7 +68,7 @@ const triggers = {
     return { triggerId, atOnce: true };
   }),
   remove: jest.fn(async (triggerId: string) => void subscriptions.delete(triggerId)),
-  signingSecret: jest.fn(async () => SECRET),
+  signingSecret: jest.fn(async () => ({ id: 'ws_1', secret: SECRET })),
 };
 const adapter = { triggers } as unknown as ReadyMadeAdapter;
 
@@ -1070,6 +1070,51 @@ run('an App wakes a Brick, in a real database', () => {
     expect(again.body.item).toMatchObject({ id: itemId, state: 'on', wake: { maxPerDay: 3 } });
     expect(await prisma.brickItem.count({ where: { ownerId: omar.id } })).toBe(1);
     await prisma.brickItem.deleteMany({ where: { ownerId: omar.id } });
+  });
+
+  it('reads the days of a watch asked for again in the zone it is asked from now', async () => {
+    const who = await person('zone-again');
+    const itemId = (await watch(who)).body.item.id;
+    await watch(who, { timeZone: 'Europe/London' });
+    expect((await itemOf(itemId)).timeZone).toBe('Europe/London');
+    await prisma.brickItem.deleteMany({ where: { ownerId: who.id } });
+  });
+
+  it('looks again for what its sent message left unread, though the last report leaves that out', async () => {
+    const who = await person('sent-more');
+    const itemId = (await watch(who)).body.item.id;
+    await send(message(who));
+    const now = later(1000);
+    const [first] = await claim(itemId, now);
+    expect((await markDelivered(first.runId, '$sent', now, { outcome: 'spoke', result: 'Drafted', raised: [{ source: 'gmail', ref: 'msg_1', state: 'new' }], more: true })).ok).toBe(true);
+    await finishRun(first.runId, runReportSchema.parse({ attempt: first.attempt, state: 'done', outcome: 'spoke', result: 'Drafted', more: true }), now);
+    expect(await claim(itemId, new Date(now.getTime() + 5 * MIN))).toHaveLength(1);
+  });
+
+  it('takes back a look refused for usage as the same one: what woke it kept, and no second place in the day used', async () => {
+    const who = await person('taken-back');
+    const itemId = (await watch(who, { maxPerDay: 1 })).body.item.id;
+    await send(message(who));
+    const now = later(1000);
+    const [first] = await claim(itemId, now);
+    // As a try that ran out of time and was then refused for usage leaves it
+    await prisma.brickItemRun.update({ where: { id: first.runId }, data: { state: 'dropped', error: 'Your account has no Universe AI usage right now', finishedAt: now, leaseUntil: new Date(now.getTime() - 1) } });
+    await prisma.brickItem.update({ where: { id: itemId }, data: { nextDueAt: now } });
+    const [back] = await claim(itemId, new Date(now.getTime() + MIN));
+    expect(back.runId).toBe(first.runId);
+    expect(back.wake).toMatchObject({ arrivedAt: first.wake!.arrivedAt });
+    await prisma.brickItem.deleteMany({ where: { ownerId: who.id } });
+  });
+
+  it('keeps a subscription it could not write down to be ended', async () => {
+    const who = await person('unwritten');
+    triggers.create.mockImplementationOnce(async (input) => {
+      // The watch goes while the provider is asked
+      await prisma.brickItem.deleteMany({ where: { ownerId: who.id } });
+      return { triggerId: `ti_${input.providerAccountId}_gone`, atOnce: true };
+    });
+    await watch(who).catch(() => undefined);
+    expect(await prisma.appTriggerRemoval.count({ where: { triggerId: `ti_${who.accountId}_gone` } })).toBe(1);
   });
 
   it('tells the owner once when App use is used up, naming what waits and when it returns', async () => {

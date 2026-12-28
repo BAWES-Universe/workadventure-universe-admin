@@ -401,24 +401,31 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       await change('DELETE', `/trigger_instances/manage/${encodeURIComponent(triggerId)}`);
     },
 
-    async signingSecret(url) {
+    async signingSecret(url, held) {
       const events = ['composio.trigger.message', 'composio.trigger.disabled'];
+      const subscribe = () => call('/webhook_subscriptions', { webhook_url: url, enabled_events: events, version: 'V3' });
       const list = await call('/webhook_subscriptions', null);
       const current = readFields(list.items)[0];
-      let subscription: Record<string, unknown>;
-      if (!current) {
-        subscription = await call('/webhook_subscriptions', { webhook_url: url, enabled_events: events, version: 'V3' });
-      } else {
+      let subscription = current ?? (await subscribe());
+      let made = !current;
+      if (current) {
         if (str(current.webhook_url) !== url) throw new AdapterError('provider', 'The provider project already sends its events to another address');
         const has = Array.isArray(current.enabled_events) ? (current.enabled_events as unknown[]) : [];
         const missing = events.filter((event) => !has.includes(event));
         const id = str(current.id);
-        if (missing.length > 0 && id) await change('PATCH', `/webhook_subscriptions/${encodeURIComponent(id)}`, { webhook_url: url, enabled_events: [...has, ...missing] });
-        subscription = current;
+        // Only V3 events are read here, so an older subscription is moved to V3
+        if (id && (missing.length > 0 || current.version !== 'V3') && (await change('PATCH', `/webhook_subscriptions/${encodeURIComponent(id)}`, { webhook_url: url, enabled_events: [...has, ...missing], version: 'V3' })) === 'gone') {
+          subscription = await subscribe();
+          made = true;
+        }
       }
-      const secret = str(subscription.secret);
+      const id = str(subscription.id);
+      if (!id) throw new AdapterError('provider', 'Provider gave no id for the event address');
+      // The provider shows the whole secret only when it makes it: a list answers a masked one, which signs nothing
+      if (!made && held?.id === id) return { id, secret: held.secret };
+      const secret = str((made ? subscription : await call(`/webhook_subscriptions/${encodeURIComponent(id)}/rotate_secret`, {})).secret);
       if (!secret) throw new AdapterError('provider', 'Provider gave no signing secret');
-      return secret;
+      return { id, secret };
     },
   };
 

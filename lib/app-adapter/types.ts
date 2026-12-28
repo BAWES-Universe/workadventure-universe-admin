@@ -200,9 +200,11 @@ export interface TriggerAdapter {
   remove(triggerId: string): Promise<void>;
   /**
    * The provider sends every event of this project to one address, signed with one secret. Makes that address ours when the
-   * project has none and answers the secret; throws rather than taking over an address that is somewhere else.
+   * project has none and answers its id and the secret; throws rather than taking over an address that is somewhere else.
+   * `held` is what we kept last time: the provider shows a secret only once, so for an address we do not hold one for it
+   * makes a new one.
    */
-  signingSecret(url: string): Promise<string>;
+  signingSecret(url: string, held: { id: string | null; secret: string } | null): Promise<{ id: string; secret: string }>;
 }
 
 export interface ReadyMadeAdapter {

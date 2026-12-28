@@ -179,10 +179,11 @@ async function takeEvent(deliveryId: string, event: NonNullable<ReturnType<typeo
     return tryAccountLock(event.accountId, async (tx): Promise<Received> => {
       await notWhileMaking(tx);
       if ((await receipt(tx, deliveryId, now)).count === 0) return 'repeated';
-      const itemIds = mine.map((wake) => wake.itemId);
-      await tx.brickWake.updateMany({ where: { itemId: { in: itemIds }, awaySince: null }, data: { awaySince: now, awayUntil: null } });
+      // Only those still on the subscription this is about: one that has moved to another keeps it
+      const still = { itemId: { in: mine.map((wake) => wake.itemId) }, triggerId: event.triggerId, accountId: event.accountId };
+      await tx.brickWake.updateMany({ where: { ...still, awaySince: null }, data: { awaySince: now, awayUntil: null } });
       // The look after being away covers anything not heard before
-      await tx.brickWake.updateMany({ where: { itemId: { in: itemIds } }, data: { triggerId: null, accountId: null, ending: false, unheard: false } });
+      await tx.brickWake.updateMany({ where: still, data: { triggerId: null, accountId: null, ending: false, unheard: false } });
       return 'ignored';
     });
   }
@@ -212,7 +213,9 @@ async function takeEvent(deliveryId: string, event: NonNullable<ReturnType<typeo
       const { itemId } = one.wake;
       // The item first, then what wakes it: the order every other writer takes
       const on = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "brick_items" WHERE "id" = ${itemId} AND "state" = 'on' FOR UPDATE`;
-      const current = on.length ? await tx.brickWake.findUnique({ where: { itemId } }) : null;
+      const found = on.length ? await tx.brickWake.findUnique({ where: { itemId } }) : null;
+      // Moved to another subscription since it was looked up: this delivery is not about it
+      const current = found?.triggerId === event.triggerId && found.accountId === event.accountId ? found : null;
       // A look already owed with nothing known to have arrived now has an arrival to tell of. It is owed either way, so this costs nothing
       if (current && current.arrivedAt !== null && current.catchUp) await tx.brickWake.update({ where: { itemId }, data: { arrivedAt: now, catchUp: false } });
       // One already waiting to be looked at needs no more, and no more are paid for in a day than the owner's most

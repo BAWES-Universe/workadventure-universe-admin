@@ -1516,7 +1516,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         }
 
         // A watch on an App keeps to the owner's most a day: over it, nothing is due until it rests no more (lib/brick-wake)
-        const { hold, wake } = await takeWake(tx, id, now, false);
+        const { hold, wake } = await takeWake(tx, id, now, false, takeBack?.wake ? takeBack : undefined);
         if (hold) {
           await tx.brickItem.update({ where: { id }, data: { nextDueAt: null, ...NOT_SNOOZED, ...NOT_HELD } });
           return null;
@@ -1933,7 +1933,9 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     }
     const updated = await tx.brickItem.update({ where: { id: item.id }, data });
     // Only after it got somewhere (it raised something), so the next look starts past that and can't go round on the same ones
-    if (onApp && report.state === 'done' && report.more && report.raised?.length) await owedMore(tx, item.id, now);
+    // The final report may leave out what its message already carried, which was saved when the message went out
+    const raisedSome = !!report.raised?.length || (canKeep(item, run) && !!readDeliveredReport(run.deliveredReport)?.raised?.length);
+    if (onApp && report.state === 'done' && report.more && raisedSome) await owedMore(tx, item.id, now);
     // A reminder or a briefing tells the person on the first failure; a watch or a goal after a number of failures in a row that a
     // super admin sets. Told once as it reaches that number, never again for each failure after it.
     return { ok: true as const, item: viewOf(updated), applied: true, failuresInRow, tellPerson, askPerson };
