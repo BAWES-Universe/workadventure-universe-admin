@@ -75,9 +75,9 @@ async function checkJob(name: string) {
 const claimed = async (itemId: string, at: Date) => (await claimDueRuns(at)).find((one) => one.itemId === itemId);
 
 /** Computer time already on the books for a job, as money of the person's month. */
-async function used(who: { id: string; brickId: string }, jobId: string, micros: number) {
+async function used(who: { id: string; brickId: string }, jobId: string, micros: number, at: Date = NOW) {
   await prisma.meterEvent.create({
-    data: { eventId: `used-${randomUUID()}`, kind: 'computer_time', pool: 'computer', occurredAt: NOW, personKey: `person:${who.id}`, personId: who.id, botId: who.brickId, brick: true, payerKind: 'universe', route: 'computer', jobId, quantity: BigInt(1), unit: 'second', costMicros: BigInt(micros), basis: 'measured' } as never,
+    data: { eventId: `used-${randomUUID()}`, kind: 'computer_time', pool: 'computer', occurredAt: at, personKey: `person:${who.id}`, personId: who.id, botId: who.brickId, brick: true, payerKind: 'universe', route: 'computer', jobId, quantity: BigInt(1), unit: 'second', costMicros: BigInt(micros), basis: 'measured' } as never,
   });
 }
 
@@ -229,6 +229,30 @@ run('goals and the computer', () => {
     // The same confirmation again, and another job: still once this month
     await keepReportTold(first, 'done', null, { delivered: true, warned: true }, minutes(51));
     expect((await mine(await finished(52), 60))?.timeWarning).toBeUndefined();
+  });
+
+  it('leaves a new month’s line to a job that ended in it, not to a repeat of last month’s message', async () => {
+    const sara = await person('sara-month');
+    const nextMonth = (n: number) => new Date(Date.UTC(2026, 11, 1) + n * 60_000);
+    const finished = async (at: Date) => {
+      const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Chart' }, at);
+      const jobId = started.ok ? started.job.id : '';
+      await finishJob(jobId, 'done', new Date(at.getTime() + 60_000));
+      return jobId;
+    };
+    const mine = async (jobId: string, at: Date) => (await reportsToTell(200, at, { accepts: ['time_warning'] })).find((one) => one.jobId === jobId);
+    await saveServerLimits({ bricks: { computerWarnPercent: 85 } }, 'admin');
+    const last = await finished(minutes(1));
+    await used(sara, last, 900_000);
+    expect((await mine(last, minutes(3)))?.timeWarning).toBe(true);
+    // Its confirmation never arrives, and the new month is already over the warning mark when the report is offered again
+    await used(sara, last, 900_000, nextMonth(1));
+    expect((await mine(last, nextMonth(2)))?.timeWarning).toBeUndefined();
+    await keepReportTold(last, 'done', null, { delivered: true }, nextMonth(3));
+    const next = await finished(nextMonth(4));
+    expect((await mine(next, nextMonth(6)))?.timeWarning).toBe(true);
+    await keepReportTold(next, 'done', null, { delivered: true, warned: true }, nextMonth(7));
+    expect((await mine(await finished(nextMonth(8)), nextMonth(10)))?.timeWarning).toBeUndefined();
   });
 
   it('keeps the line owed when the message that told the job did not carry it', async () => {

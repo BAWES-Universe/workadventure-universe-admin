@@ -12,7 +12,7 @@ import { goalStopOf, type GoalStop, outwardWait, screenHeldByPerson, silentEndin
 import { HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { TELLING_KINDS, keepTellingTold, tellingsToTell, type TellingKind } from '@/lib/computer-tellings';
 import { cardsOfJobs, handedPathsOf, HAND_OVER_ALIVE_MS, HAND_OVER_LATEST_MS, madeInJob, type Card } from '@/lib/computer-file-cards';
-import { nextMonthStart } from '@/lib/meter-values';
+import { monthOf, nextMonthStart } from '@/lib/meter-values';
 import { markTimeWarnings, settleTimeWarning } from '@/lib/computer-time-warning';
 import { markCheckTold, runsHoldingReports } from '@/lib/computer-run-answer';
 
@@ -725,7 +725,9 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
     });
   }
   // Only a reader that says it says the line (`time_warning`) is given it, so it is never marked as said by one that drops it
-  if (options.accepts?.includes('time_warning')) await markTimeWarnings(reports, new Map(jobs.map((job) => [job.id, job.personId])), now);
+  // Only a job that ended this month takes the line: an earlier one's message may already sit in the chat from last month, and a repeat of it is that same message
+  const thisMonth = jobs.filter((job) => job.endedAt && job.endedAt >= monthOf(now).start);
+  if (options.accepts?.includes('time_warning')) await markTimeWarnings(reports, new Map(thisMonth.map((job) => [job.id, job.personId])), now);
   return [...reports, ...late];
 }
 
