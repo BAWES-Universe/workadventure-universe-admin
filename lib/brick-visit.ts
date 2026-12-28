@@ -268,13 +268,14 @@ export async function universesOfBrick(botId: string, now: Date = new Date()): P
  * a place (and is removed by the next sweep). A Brick that is off or waits deleted is nowhere. A home does not depend on
  * the Visiting Bricks switch: that switch is about visits.
  */
-export async function whereIsBrick(botId: string, roomUrl: string | null, now: Date = new Date()): Promise<(BrickHere & { place: Omit<Place, 'roomUrl'> }) | null> {
+export async function whereIsBrick(botId: string, roomUrl: string | null, now: Date = new Date(), only?: BrickHere['kind']): Promise<(BrickHere & { place: Omit<Place, 'roomUrl'> }) | null> {
   const candidates = await roomsHolding(botId, now);
-  if (candidates.length === 0) return null;
-  let chosen = candidates[0];
+  const asKind = only ? candidates.filter((one) => one.kind === only) : candidates;
+  if (asKind.length === 0) return null;
+  let chosen = asKind[0];
   if (roomUrl) {
     const asked = await placeOfRoomUrl(roomUrl);
-    const match = asked ? candidates.find((one) => one.roomId === asked.roomId) : undefined;
+    const match = asked ? asKind.find((one) => one.roomId === asked.roomId) : undefined;
     if (!match) return null;
     chosen = match;
   }
