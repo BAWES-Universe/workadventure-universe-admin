@@ -1,4 +1,4 @@
-import { keyHeaderFor } from '@/lib/mcp/key-header';
+import { headerStandsIn, keyHeaderFor } from '@/lib/mcp/key-header';
 import { credentialStamp } from '@/lib/mcp/credential-stamp';
 import { AppsFull, claimAppSlot } from '@/lib/bot-limits';
 import { botUniverseId } from '@/lib/app-uses';
@@ -198,6 +198,8 @@ export async function GET(
             ...(borrowed ? { borrowed: true } : {}),
             // Whether extra headers are sent, also for someone who may not see them: it decides what the page says about a refusal
             hasHeaders: Object.keys((s.headers as Record<string, string> | null) ?? {}).length > 0,
+            // One of them goes in the saved key's place: a refusal is the header's, and the key was never tried
+            ...(headerStandsIn(s) ? { headerStandsIn: true } : {}),
             lastTestedAt: s.lastTestedAt,
             lastTestResult: s.lastTestResult,
             // What the bot server saw when it really used the server, not only the last Test (game #1819)

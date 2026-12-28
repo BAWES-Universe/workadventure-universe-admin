@@ -142,6 +142,27 @@ it('does not send a lent App to Edit server', () => {
   expect(screen.getByTestId('app-status-line')).not.toHaveTextContent('Edit server');
 });
 
+it('speaks of the extra header, not the key, when one goes in the key’s place', () => {
+  const over = { ...STITCH, headers: null, hasHeaders: true, headerStandsIn: true };
+  card({ ...over, signInLostAt: '2026-12-25T10:00:00Z' });
+  expect(screen.getByTestId('app-status')).toHaveTextContent('Extra header rejected');
+  expect(screen.getByTestId('app-status-line')).toHaveTextContent('tap Edit server to change it');
+  expect(screen.queryByRole('button', { name: en.replaceKey })).toBeNull();
+  expect(screen.queryByTestId('app-what-to-check')).toBeNull();
+});
+
+it('says nothing was accepted of a key that an extra header stands in for', () => {
+  card({ ...STITCH, headerStandsIn: true, lastWorkedAt: new Date().toISOString() });
+  expect(screen.getByTestId('app-status')).toHaveTextContent(en.status.working);
+  expect(screen.queryByTestId('app-status-line')).toBeNull();
+});
+
+it('offers no new sign-in when what was refused is a header sent in its place', () => {
+  card({ ...STITCH, authType: 'oauth', oauthConnected: true, headerStandsIn: true, signInLostAt: '2026-12-25T10:00:00Z' });
+  expect(screen.getByTestId('app-status')).toHaveTextContent('Extra header rejected');
+  expect(screen.queryByRole('button', { name: en.reconnect })).toBeNull();
+});
+
 it('says a typed key was rejected and the old one is kept', async () => {
   fetcher.mockResolvedValueOnce({ ok: true, json: async () => ({ saved: false, check: 'refused', success: false }) });
   render(<ReplaceKeySheet botId="b1" server={{ ...STITCH, serverUrl: 'https://tools.quaybakery.example/mcp' }} words={en} arabic={false} onClose={jest.fn()} />);

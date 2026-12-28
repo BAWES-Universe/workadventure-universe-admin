@@ -35,6 +35,7 @@ export interface McpServer {
   headers?: Record<string, string> | null;
   /** Sent with the list, also where `headers` itself is not shown. */
   hasHeaders?: boolean;
+  headerStandsIn?: boolean;
   /** The header an API key is sent under */
   keyHeader?: string;
   /** Set for an app lent to this Brick: its key is changed on the app's own page */
@@ -88,6 +89,9 @@ const SINCE = new Set<AppStatusKind>(['refused', 'signin-expired', 'not-answerin
 /** Whether extra headers are saved: said by the list also where the headers themselves are not shown. */
 const sendsHeaders = (server: McpServer) => server.hasHeaders ?? Object.keys(server.headers ?? {}).length > 0;
 
+/** What a refusal turned away is an extra header: nothing else is sent to sign in, or one goes in the key's place. */
+const refusesHeader = (server: McpServer) => server.authType === 'none' || !!server.headerStandsIn;
+
 /** The states only whoever manages a lent App can put right */
 const NEEDS_OWNER = new Set<AppStatusKind>(['refused', 'signin-expired', 'signin-needed', 'not-signed-in']);
 
@@ -96,18 +100,20 @@ function line(server: McpServer, status: AppStatus, words: AppCardWords, arabic:
   // Someone else's App has no Test here, so no line asks for one
   if (server.borrowed && (status.kind === 'not-tested' || (status.kind === 'unchecked' && !status.tested))) return '';
   if (server.borrowed && NEEDS_OWNER.has(status.kind)) {
-    return status.kind === 'refused' && server.authType === 'none' ? words.borrowedHeader(name) : words.borrowedReconnect(name);
+    return status.kind === 'refused' && refusesHeader(server) ? words.borrowedHeader(name) : words.borrowedReconnect(name);
   }
   switch (status.kind) {
     case 'off':
       return words.offLine;
     case 'working':
+      // The saved key or sign-in was never sent, so nothing is said of it
+      if (server.headerStandsIn) return '';
       if (server.authType === 'none' && !sendsHeaders(server)) return words.answersNoKey(name);
       if (!status.at) return words.answersNoKey(name);
       return server.authType === 'oauth' ? words.signInAccepted(name, when(status.at, arabic)) : words.keyAccepted(name, when(status.at, arabic));
     case 'refused':
       // With no sign-in set there is no key to replace: only the extra headers were sent
-      if (server.authType === 'none') return server.connectionId ? words.refusedExtraShared(name) : words.refusedExtra(name);
+      if (refusesHeader(server)) return server.connectionId ? words.refusedExtraShared(name) : words.refusedExtra(name);
       return server.connectionId ? words.refusedShared(name) : words.refused(name);
     case 'signin-expired':
       return words.expired(name);
@@ -118,6 +124,7 @@ function line(server: McpServer, status: AppStatus, words: AppCardWords, arabic:
     case 'signed-in':
       return words.signedIn(name);
     case 'unchecked':
+      if (server.headerStandsIn) return status.tested ? '' : words.pressTest;
       return status.tested ? words.cantTell(name) : words.pressTestKey;
     case 'not-answering':
       return words.notAnswering(name);
@@ -186,7 +193,7 @@ export function AppCard({
   const ownKey = hasOwnKey(server);
   const refused = status.kind === 'refused';
   // Also under another status: an app that did not answer can be signed out too, and only signing in again mends that
-  const needsSignIn = server.authType === 'oauth' && !server.borrowed && (status.kind === 'signin-expired' || status.kind === 'not-signed-in' || server.oauthConnected === false);
+  const needsSignIn = server.authType === 'oauth' && !server.borrowed && !(refused && server.headerStandsIn) && (status.kind === 'signin-expired' || status.kind === 'not-signed-in' || server.oauthConnected === false);
   const header = server.keyHeader;
   const said = test && !test.success ? test.errorBody || test.error : null;
   const names = test?.toolNames ?? [];
@@ -202,7 +209,7 @@ export function AppCard({
             </h3>
             <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-[13px] font-semibold', pill)} data-testid="app-status">
               <i className={cn('h-2 w-2 rounded-full', dot)} aria-hidden="true" />
-              {status.kind === 'refused' && server.authType === 'none' ? words.extraRejected : words.status[status.kind]}
+              {status.kind === 'refused' && refusesHeader(server) ? words.extraRejected : words.status[status.kind]}
               {SINCE.has(status.kind) && status.at ? ` · ${when(status.at, arabic)}` : ''}
             </span>
           </div>
@@ -245,7 +252,7 @@ export function AppCard({
         </div>
       )}
 
-      {refused && ownKey && (
+      {refused && ownKey && !server.headerStandsIn && (
         <>
           <div>
             <Button className="h-11 px-5 max-sm:w-full" onClick={onReplaceKey}>

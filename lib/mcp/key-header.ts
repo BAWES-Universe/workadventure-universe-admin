@@ -24,6 +24,16 @@ export const suggestedKeyHeader = (serverUrl: string): string => (isGoogleApi(se
 /** The name this App's key is sent under: the one saved with it, else the address's own. */
 export const keyHeaderFor = (serverUrl: string, saved?: string | null): string => saved?.trim() || suggestedKeyHeader(serverUrl);
 
+/**
+ * Whether an extra header goes where the saved key or sign-in would, so that one is never what is sent: whatever the App accepts or
+ * refuses then is the header. The game's bot server reads the same rule.
+ */
+export function headerStandsIn(app: { serverUrl: string; authType: string; headers?: unknown; keyHeader?: string | null }): boolean {
+  if (app.authType === 'none') return false;
+  const own = (app.authType === 'api-key' ? keyHeaderFor(app.serverUrl, app.keyHeader) : 'Authorization').toLowerCase();
+  return Object.keys((app.headers as Record<string, string> | null | undefined) ?? {}).some((name) => name.toLowerCase() === own);
+}
+
 /** A header name is letters, digits and the punctuation of RFC 9110 tokens. */
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 

@@ -40,6 +40,8 @@ export interface AppFacts {
   enabled: boolean;
   authType: string;
   hasHeaders?: boolean;
+  /** An extra header is sent in the saved key's or sign-in's place */
+  headerStandsIn?: boolean;
   oauthConnected?: boolean;
   oauthReconnectRequired?: boolean;
   oauthExpiresAt?: string | null;
@@ -67,7 +69,7 @@ export function tokenRanOutAt(app: AppFacts, now: Date = new Date()): string | n
 export function appStatus(app: AppFacts): AppStatus {
   const signsIn = app.authType === 'oauth';
   const sendsNothing = app.authType === 'none' && !app.hasHeaders;
-  const lost = (at: string | null): AppStatus => ({ kind: signsIn ? 'signin-expired' : sendsNothing ? 'signin-needed' : 'refused', at });
+  const lost = (at: string | null): AppStatus => ({ kind: app.headerStandsIn ? 'refused' : signsIn ? 'signin-expired' : sendsNothing ? 'signin-needed' : 'refused', at });
 
   if (!app.enabled) return { kind: 'off', at: null };
   if (app.signInLostAt) return lost(app.signInLostAt);

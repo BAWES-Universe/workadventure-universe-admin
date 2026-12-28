@@ -1,3 +1,4 @@
+import { headerStandsIn } from '@/lib/mcp/key-header';
 import { managesTeamApp } from '@/lib/app-team-access';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
@@ -88,11 +89,11 @@ export async function syncToolSignInNotices(botId: string, fresh?: { serverId: s
       const downRows = bot
         ? await tx.botMcpServer.findMany({
             where: { botId, OR: [{ signInLostAt: { not: null }, connectionId: null }, { connection: { signInLostAt: { not: null } } }] },
-            select: { id: true, name: true, authType: true, headers: true, signInLostAt: true, connectedById: true, connectionId: true, connection: { select: { name: true, authType: true, headers: true, kind: true, signInLostAt: true, connectedById: true, ownerId: true, universeId: true } } },
+            select: { id: true, name: true, authType: true, serverUrl: true, headers: true, keyHeader: true, signInLostAt: true, connectedById: true, connectionId: true, connection: { select: { name: true, authType: true, serverUrl: true, headers: true, kind: true, signInLostAt: true, connectedById: true, ownerId: true, universeId: true } } },
           })
         : [];
       const lost = downRows
-        .map((row) => (row.connection ? { id: row.id, name: row.connection.name, authType: row.connection.authType, headers: row.connection.headers, direct: row.connection.kind === 'direct', lent: true, signInLostAt: row.connection.signInLostAt, connectedById: row.connection.connectedById, keyOwnerId: row.connection.ownerId, held: { id: row.connectionId as string, ownerId: row.connection.ownerId, universeId: row.connection.universeId } } : row))
+        .map((row) => (row.connection ? { id: row.id, name: row.connection.name, authType: row.connection.authType, serverUrl: row.connection.serverUrl, headers: row.connection.headers, keyHeader: null, direct: row.connection.kind === 'direct', lent: true, signInLostAt: row.connection.signInLostAt, connectedById: row.connection.connectedById, keyOwnerId: row.connection.ownerId, held: { id: row.connectionId as string, ownerId: row.connection.ownerId, universeId: row.connection.universeId } } : row))
         .filter((row) => row.signInLostAt !== null)
         .sort((a, b) => (a.signInLostAt as Date).getTime() - (b.signInLostAt as Date).getTime());
       const byPerson = new Map<string, typeof lost>();
@@ -120,12 +121,12 @@ export async function syncToolSignInNotices(botId: string, fresh?: { serverId: s
           servers: servers.map((server) => ({
             id: server.id,
             name: server.name,
-            kind: 'direct' in server && server.direct ? 'direct' : server.authType === 'oauth' ? 'oauth' : server.authType === 'none' ? 'open' : 'key',
+            kind: 'direct' in server && server.direct ? 'direct' : headerStandsIn(server) ? 'open' : server.authType === 'oauth' ? 'oauth' : server.authType === 'none' ? 'open' : 'key',
             at: (server.signInLostAt as Date).toISOString(),
             ...('lent' in server && server.lent ? { shared: true } : {}),
             // Told to someone who does not manage it: they are asked to ask whoever does
             ...('held' in server && server.held && !(server.held.ownerId ? server.held.ownerId === userId : teamAppManagers.has(`${userId}:${server.held.id}`)) ? { borrowed: true } : {}),
-            ...(server.authType === 'none' && server.headers && Object.keys(server.headers).length ? { header: true } : {}),
+            ...(headerStandsIn(server) || (server.authType === 'none' && server.headers && Object.keys(server.headers).length) ? { header: true } : {}),
           })),
         };
         const words = describeToolSignIn(data);

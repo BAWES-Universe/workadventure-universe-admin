@@ -441,6 +441,13 @@ describe('the card on Orbit home', () => {
     expect(created()).toEqual(expect.objectContaining({ badge: 'Key refused', href: '/admin/bots/bot-1/mcp-servers?replace=s1' }));
   });
 
+  it('names the extra header, not the key, when one is sent in the key’s place', async () => {
+    db.botMcpServer.findMany.mockResolvedValue([{ ...tavily, authType: 'bearer', headers: { authorization: 'mine' } }]);
+    await syncToolSignInNotices('bot-1', { serverId: 's1', at: T1 });
+    expect(created()).toEqual(expect.objectContaining({ href: '/admin/bots/bot-1/mcp-servers' }));
+    expect((created() as { data: ToolSignInNoticeData }).data.servers).toEqual([expect.objectContaining({ kind: 'open', header: true })]);
+  });
+
   it('keeps the card for the one still down when the other comes back', async () => {
     db.botMcpServer.findMany.mockResolvedValue([attio]);
     db.userNotice.findMany.mockResolvedValue([{ id: 'n1', userId: 'yousef' }]);
