@@ -54,7 +54,8 @@ describe('markModels', () => {
     ['universe-ai', ['gpt-a'], `Add credit or raise your limit at OpenAI to fix this: it says there isn’t enough for this model on your key. Until then, Bricks that use it reply with another model on this key. If none can, they use Universe AI. ${after}`],
     ['stop', ['gpt-a'], `Add credit or raise your limit at OpenAI to fix this: it says there isn’t enough for this model on your key. Until then, Bricks that use it reply with another model on this key. If none can, they stop replying until one works again. ${after}`],
   ])('says whether there is anything to do and what Bricks do meanwhile (%s, unpaid %j)', async (ifDown, unpaid, body) => {
-    db.findUnique.mockImplementation(async () => ({ settings: stored, ifDown }));
+    // The Brick still has a model that works (the check model), so these are the words for Bricks that go on replying
+    db.findUnique.mockImplementation(async () => ({ settings: stored, model: 'gpt-b', ifDown }));
     await markModels(key, { refused: ['gpt-a'], unpaid });
     expect(notice.mock.calls[0][0].body).toBe(body);
   });
