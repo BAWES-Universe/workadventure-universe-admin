@@ -363,7 +363,10 @@ function answeringPicker(key: KeyForModels, info: AiKeyKindInfo | null, facts: M
     const suggested = info?.suggestedModel;
     if (!info || !readable) return { answered: false, why: 'rejected' };
     const found = await firstAnswering({ kind: info.kind, address: key.endpoint ?? undefined, apiKey, withTool: true }, models, suggested, asked, facts);
-    if (found.ok) return { model: found.model, answered: true };
+    if (found.ok) {
+      await noteAnswered(key, found.model);
+      return { model: found.model, answered: true };
+    }
     // None answering with a 403 is those models' refusal, not the key's
     return { answered: false, why: found.reason === 'rejected' && found.status === 403 ? 'gone' : found.reason };
   };

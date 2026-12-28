@@ -2,6 +2,8 @@
 
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { KeyModels } from '@/app/admin/you/ai-keys/key-models';
+import type { AiKeySummary } from '@/lib/ai-keys';
 
 /** The AI keys page (#374): your keys, what each spent this month, and Revoke with its confirm. */
 
@@ -194,6 +196,18 @@ describe('Every model on a key, by name', () => {
     ]);
     fireEvent.click(screen.getByRole('button', { name: 'Show all 9 models' }));
     expect(texts()).toHaveLength(9);
+  });
+
+  it('drops the rows read before once a model is newly refused and they can’t be read again', async () => {
+    let listed: unknown = { models: [model('deepseek-v4-flash'), model('deepseek-v4-pro')] };
+    fetchMock.mockImplementation(() => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(listed) }));
+    const at = (extra: Record<string, unknown>) => <KeyModels keyItem={{ ...key, ...extra } as unknown as AiKeySummary} fallback={<p data-testid="fallback">fallback</p>} />;
+    const { rerender } = render(at({ notWorking: [] }));
+    await screen.findByTestId('ai-key-models');
+    listed = {};
+    await act(async () => rerender(at({})));
+    expect(screen.getByTestId('fallback')).toBeTruthy();
+    expect(screen.queryByTestId('ai-key-models')).toBeNull();
   });
 
   it('keeps saying what isn’t working when the names can’t be read', async () => {

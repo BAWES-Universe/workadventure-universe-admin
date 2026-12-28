@@ -147,10 +147,14 @@ async function stoppedBricks(providerId: string, model: string): Promise<{ count
   if (!key) return null;
   let thisOne = false;
   const stopped = bricks.flatMap((brick) => {
-    const lend = brick.room ? lendModels(lends.find((one) => one.universeId === brick.room!.world.universeId)?.models) : null;
-    if (!noModelWorks(brick, key, lend)) return [];
-    if (!lend || lend.includes(model) || brick.aiModel === model) thisOne = true;
-    return [lend];
+    // A Brick in a room replies under that universe's lend. An owner's Brick replies to them on the whole key, and to other people under each lend
+    const under = brick.room
+      ? [lendModels(lends.find((one) => one.universeId === brick.room!.world.universeId)?.models)]
+      : [null, ...lends.map((one) => lendModels(one.models))];
+    const quiet = under.filter((lend) => noModelWorks(brick, key, lend));
+    if (quiet.length === 0) return [];
+    if (quiet.some((lend) => !lend || lend.includes(model) || brick.aiModel === model)) thisOne = true;
+    return [quiet.includes(null) ? null : quiet[0]];
   });
   if (!thisOne) return null;
   // From the list as last read: none is asked for from here

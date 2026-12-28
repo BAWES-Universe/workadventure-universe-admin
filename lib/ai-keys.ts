@@ -136,7 +136,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     prisma.bot.findMany({
       where: { aiProviderRef: { in: ids } },
       orderBy: { name: 'asc' },
-      select: { id: true, name: true, aiProviderRef: true, aiModel: true, room: { select: { world: { select: { universeId: true } } } } },
+      select: { id: true, name: true, aiProviderRef: true, aiModel: true, deletedAt: true, room: { select: { world: { select: { universeId: true } } } } },
     }),
     prisma.botsAiUsage.groupBy({
       by: ['providerId', 'botId'],
@@ -176,7 +176,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       modelCount: typeof settings.modelCount === 'number' && settings.modelCount > 0 ? settings.modelCount : null,
       modelsFine:
         listedFine(row.settings) ??
-        knownModels(row, [...own, ...bots.filter((bot) => bot.aiProviderRef === row.providerId)].map((brick) => brick.aiModel)).filter((model) => !isRefusedModel(row.settings, model)).length,
+        knownModels(row, [...own, ...bots.filter((bot) => bot.aiProviderRef === row.providerId && !bot.deletedAt)].map((brick) => brick.aiModel)).filter((model) => !isRefusedModel(row.settings, model)).length,
       caps: capsOf(row.settings),
       address: info?.group === 'own-computer' ? hostOf(row.endpoint) : null,
       last4: row.apiKeyLast4,

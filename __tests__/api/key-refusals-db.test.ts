@@ -21,7 +21,7 @@ import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
 import { checkAndRecord, checkKey, clearBrickRefusals, clearBricksRefusals, readRefusedBricks, recordReply } from '@/lib/ai-key-health';
 import { probeChat, probeModels } from '@/lib/ai-key-models';
-import { lockKeysOfRun } from '@/lib/ai-key-refusals';
+import { keyVersionOf, lockKeysOfRun } from '@/lib/ai-key-refusals';
 import { credentialsForBot } from '@/lib/bot-ai-credentials';
 import { askSentModelIfDue, askModelNow, askRefusedModelsIfDue, markModels, modelNoticePrefix, refreshStoppedNotices } from '@/lib/ai-key-model-marks';
 import { editSavedKey } from '@/lib/ai-key-edit';
@@ -1045,7 +1045,10 @@ run('a key\'s refused replies, in a real database', () => {
   it('keeps when each model last answered, once an hour, only for the key’s address and secret as they are', async () => {
     const key = await listedKey('sara', ['mine', 'other'], (model) => (model === 'mine' ? ok : broke));
     const at = async () => lastAnswered(await key.read());
+    // A report that names no version of the key may be from before an edit: it is no answer to show
     await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'mine' });
+    expect(await at()).toEqual({});
+    await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'mine', keyVersion: keyVersionOf(await key.read()) });
     const first = (await at()).mine;
     expect(Date.now() - Date.parse(first)).toBeLessThan(10_000);
     // Within the hour nothing is written; after it, the newer time is kept beside the other models'
@@ -1061,7 +1064,7 @@ run('a key\'s refused replies, in a real database', () => {
     // Another address: the times count for nothing, and the next answer starts over
     await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { endpoint: 'https://elsewhere.example.test' } });
     expect(await at()).toEqual({});
-    await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'other' });
+    await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'other', keyVersion: keyVersionOf(await key.read()) });
     expect(Object.keys(await at())).toEqual(['other']);
   });
 
@@ -1100,6 +1103,40 @@ run('a key\'s refused replies, in a real database', () => {
     await refreshStoppedNotices(ownerId);
     expect(await stoppedNotice(key.providerId, 'retired')).toMatch(/^1 Brick on this key has stopped replying\./);
     await done();
+  });
+
+  it('counts an owner’s Brick that stopped for other people under a restricted lend, once', async () => {
+    const done = await withUniverseAi();
+    const key = await listedKey('sara', ['good', 'mine'], () => ok);
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'good', ifDown: 'stop' } });
+    await brickOn(key.providerId, 'mine');
+    await lentBotOn(key.providerId, 'mine', ['mine']);
+    await markModels(await key.read(), { refused: ['mine'] });
+    expect(await stoppedNotice(key.providerId, 'mine')).toMatch(/^2 Bricks on this key have stopped replying\./);
+    await done();
+  });
+
+  it('a deleted Brick’s model is counted on neither the card nor the list, and a picture model stays named with no list to read', async () => {
+    const key = await listedKey('sara', ['good'], () => ok);
+    const ownerId = (await key.read()).ownerId!;
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'good', settings: { kind: 'lmstudio' } } });
+    const gone = await brickOn(key.providerId, 'deleted-only');
+    await deleteBrick(gone, ownerId, new Date());
+    const seeing = await brickOn(key.providerId, 'good');
+    await prisma.bot.update({ where: { id: seeing }, data: { behaviorConfig: { vision: { choice: 'another', keyId: key.providerId, model: 'eyes' } } } });
+    expect((await listAiKeys(ownerId))[0].modelsFine).toBe(1);
+    (probeModels as jest.Mock).mockResolvedValue({ ok: false, reason: 'unreachable', message: 'no answer' });
+    const models = (await modelHealthOfKey(ownerId, key.providerId))!;
+    expect(models.map((model) => [model.id, model.pictures])).toEqual([['good', false], ['eyes', true]]);
+  });
+
+  it('names the model a text Brick looks at pictures with when nothing was picked', async () => {
+    const key = await listedKey('sara', ['deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'], () => ok);
+    const ownerId = (await key.read()).ownerId!;
+    await prisma.botsAiProvider.update({ where: { providerId: key.providerId }, data: { model: 'deepseek-v4-flash', supportsVision: false, endpoint: null, settings: { kind: 'deepseek' } } });
+    await brickOn(key.providerId, 'deepseek-v4-flash');
+    const models = (await modelHealthOfKey(ownerId, key.providerId))!;
+    expect(models.filter((model) => model.pictures).map((model) => model.id)).toEqual(['deepseek-v4-flash-vision-exp']);
   });
 
   it('keeps the Use Universe AI words for an owner who chose it', async () => {
@@ -1239,6 +1276,14 @@ run('a key\'s refused replies, in a real database', () => {
     await markModels(read, { refused: ['gpt-x'], standIn: 'p1' });
     await replaceCheckModelFollowing(read, 'p1', { settings: read.settings as never, supportsVision: false });
     expect((await key.read()).settings).toMatchObject({ standIn: 'p1', lostSight: true });
+  });
+
+  it('a replaced check model keeps an answer noted after the key was read', async () => {
+    const key = await listedKey('lina', ['gpt-x', 'p1'], () => ok);
+    const read = await key.read();
+    await noteAnswered(await key.read(), 'p1');
+    await replaceCheckModelFollowing(read, 'p1', { settings: read.settings as never });
+    expect(Object.keys(lastAnswered(await key.read()))).toEqual(['p1']);
   });
 
   it('gives each request of a check a person waits for only the time that is left', async () => {

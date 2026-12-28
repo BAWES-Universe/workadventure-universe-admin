@@ -32,23 +32,28 @@ function notWorkingText(key: AiKeySummary): string {
  * first, then the rest. Shows `fallback` until the names are read, and keeps it if they can't be.
  */
 export function KeyModels({ keyItem, fallback }: { keyItem: AiKeySummary; fallback: React.ReactNode }) {
-  const [models, setModels] = useState<KeyModelHealth[] | null>(null);
+  const [read, setRead] = useState<{ of: string; models: KeyModelHealth[] } | null>(null);
   const [all, setAll] = useState(false);
-  // Read again when what is refused changes
-  const marks = (keyItem.notWorking ?? []).join('\n');
+  // What the rows were read for: once any of it changes, the old rows say nothing
+  const of = JSON.stringify([keyItem.id, keyItem.address, keyItem.model, keyItem.modelCount, keyItem.notWorking]);
+  // Read again each time the key is (an edit that leaves all of the above as it was may still change the names)
   useEffect(() => {
     let gone = false;
     void authenticatedFetch(`/api/me/ai-keys/${encodeURIComponent(keyItem.id)}/models`)
       .then(async (response) => {
         const body = response.ok ? ((await response.json()) as { models?: KeyModelHealth[] }) : null;
-        if (!gone && Array.isArray(body?.models) && body.models.every((model) => typeof model?.id === 'string')) setModels(body.models);
+        if (gone) return;
+        setRead(Array.isArray(body?.models) && body.models.every((model) => typeof model?.id === 'string') ? { of, models: body.models } : null);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!gone) setRead(null);
+      });
     return () => {
       gone = true;
     };
-  }, [keyItem.id, marks]);
+  }, [keyItem, of]);
 
+  const models = read?.of === of ? read.models : null;
   if (!models || models.length === 0) return fallback;
   const rows = models
     .map((model) => ({ ...model, replied: model.notWorking ? null : repliedText(model.answeredAt) }))

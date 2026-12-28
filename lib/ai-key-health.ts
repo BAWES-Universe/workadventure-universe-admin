@@ -777,7 +777,8 @@ export async function recordReply(
   // Already Down: replies are not going through this key now, so a report says nothing new
   if (key.downSince) return;
   if (outcome.ok) {
-    if (sent) await noteAnswered(key, sent);
+    // Only for a report that says which address and secret it went out on: one that doesn't may be from the ones before an edit
+    if (sent && keyVersion !== undefined) await noteAnswered(key, sent);
     // A reply that works ends both runs, on the key as it was read (one edited since has runs of its own). Which run there is, is asked of the row:
     // a refusal counted since the read is ended too
     await prisma.botsAiProvider.updateMany({
