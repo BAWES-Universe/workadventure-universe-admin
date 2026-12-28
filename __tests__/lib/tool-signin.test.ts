@@ -159,6 +159,32 @@ describe('the words of the card', () => {
   });
 });
 
+describe('the words for someone told about an App that is not theirs to fix', () => {
+  const lent = (id: string, name: string, extra: object) => ({ id, name, kind: 'oauth' as const, at: T1.toISOString(), shared: true, borrowed: true, ...extra });
+
+  it('asks them to ask whoever shared it, for a sign-in and for a key, in both languages', () => {
+    const words = describeToolSignIn(data([lent('s1', 'Tavily', {})]));
+    expect(words.body).toContain('Tavily needs to be reconnected. Ask the person who shared it with you to reconnect it in Apps.');
+    const key = describeToolSignIn(data([lent('s1', 'Tavily', { kind: 'key' })]));
+    expect(key.body).toContain('refused this Brick’s key. Tavily needs to be reconnected.');
+    expect(key.body).not.toContain('Replace key');
+    expect(describeToolSignIn(data([lent('s1', 'Tavily', { kind: 'key' })]), undefined, true).body).toContain('اطلب ممّن شاركه معك إعادة ربطه');
+  });
+
+  it('asks them to ask the owner about a refused header, without telling them to disconnect or edit', () => {
+    const words = describeToolSignIn(data([lent('s1', 'Stitch', { kind: 'open', header: true })]));
+    expect(words.badge).toBe('Extra header rejected');
+    expect(words.body).toContain('Stitch rejected an extra header. Ask the owner to update the server settings.');
+    expect(words.body).not.toMatch(/disconnect|Edit server/);
+  });
+
+  it('keeps the way to fix their own beside it', () => {
+    const words = describeToolSignIn(data([{ id: 's1', name: 'Attio', kind: 'key', at: T1.toISOString() }, lent('s2', 'Tavily', { kind: 'key' })]));
+    expect(words.body).toContain('Tap to replace the key of Attio.');
+    expect(words.body).toContain('Tavily needs to be reconnected.');
+  });
+});
+
 describe('the words for a refused extra header', () => {
   it('does not ask for a sign-in: it says where the header is changed', () => {
     const words = describeToolSignIn(data([{ id: 's1', name: 'Stitch', kind: 'open', at: T1.toISOString(), header: true }]));
@@ -362,6 +388,17 @@ describe('the card on Orbit home', () => {
     db.botMcpServer.findMany.mockResolvedValue([{ ...tavily, connectedById: null }]);
     await syncToolSignInNotices('bot-1', { serverId: 's1', at: T1 });
     expect(created().userId).toBe('maker');
+  });
+
+  it('marks a lent App as not theirs to fix when the person told does not own it', async () => {
+    const lent = (ownerId: string) => ({ ...tavily, connectionId: 'c1', connection: { name: 'Tavily', authType: 'oauth', kind: 'link', signInLostAt: T1, connectedById: 'yousef', ownerId, universeId: null } });
+    db.botMcpServer.findMany.mockResolvedValue([lent('sara')]);
+    await syncToolSignInNotices('bot-1', { serverId: 's1', at: T1 });
+    expect(created().data.servers[0]).toMatchObject({ shared: true, borrowed: true });
+    addNotice.mockClear();
+    db.botMcpServer.findMany.mockResolvedValue([lent('yousef')]);
+    await syncToolSignInNotices('bot-1', { serverId: 's1', at: T1 });
+    expect(created().data.servers[0]).not.toHaveProperty('borrowed');
   });
 
   describe('a key app (the key belongs to the person who gave it)', () => {

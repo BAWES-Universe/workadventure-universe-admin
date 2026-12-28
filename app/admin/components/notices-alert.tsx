@@ -175,7 +175,7 @@ export function NoticesAlert() {
               {signIn && (
                 <span className="mt-3 flex flex-wrap gap-2">
                   {signIn.servers
-                    .filter((server) => server.kind === 'oauth')
+                    .filter((server) => server.kind === 'oauth' && !server.borrowed)
                     .map((server) => (
                       <button
                         key={server.id}

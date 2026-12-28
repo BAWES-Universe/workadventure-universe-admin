@@ -1,3 +1,4 @@
+import { managesTeamApp } from '@/lib/app-team-access';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
@@ -42,19 +43,25 @@ function clampAt(at: Date | undefined, now = new Date()): Date {
  * Every connection's connector is checked, not only those signed out now: this runs before the lock, so a connection that
  * expires while another sync is running must already have its person in the set, or that sync would take their card down.
  */
-async function peopleWhoCanManageTools(botId: string): Promise<Set<string>> {
+async function peopleWhoCanManageTools(botId: string): Promise<{ told: Set<string>; teamAppManagers: Set<string> }> {
   const bot = await prisma.bot.findUnique({
     where: { id: botId },
-    select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true, mcpServers: { select: { connectedById: true, connection: { select: { connectedById: true } } } } },
+    select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true, mcpServers: { select: { connectedById: true, connection: { select: { id: true, universeId: true, connectedById: true } } } } },
   });
-  if (!bot) return new Set();
+  if (!bot) return { told: new Set(), teamAppManagers: new Set() };
   const candidates = new Set([bot.createdById, ...bot.mcpServers.map((server) => server.connection?.connectedById ?? server.connectedById)].filter((id): id is string => !!id));
   const told = new Set<string>();
   for (const userId of candidates) {
     const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
     if (await canManageBotMcpServers(userId, user?.email ?? null, bot)) told.add(userId);
   }
-  return told;
+  // Of those, who manages which of the universe's own Apps this bot uses, as `person:connection`
+  const teamAppManagers = new Set<string>();
+  for (const { connection } of bot.mcpServers) {
+    if (!connection?.universeId) continue;
+    for (const userId of told) if (await managesTeamApp(userId, connection)) teamAppManagers.add(`${userId}:${connection.id}`);
+  }
+  return { told, teamAppManagers };
 }
 
 /**
@@ -70,7 +77,7 @@ async function peopleWhoCanManageTools(botId: string): Promise<Set<string>> {
 export async function syncToolSignInNotices(botId: string, fresh?: { serverId: string; at: Date }): Promise<boolean> {
   try {
     // Who may be told is worked out first, outside the lock: it reads roles and rules, not the notices
-    const mayBeTold = await peopleWhoCanManageTools(botId);
+    const { told: mayBeTold, teamAppManagers } = await peopleWhoCanManageTools(botId);
     await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${TOOL_SIGNIN_KIND}:${botId}`}))`;
       const bot = await tx.bot.findUnique({
@@ -81,11 +88,11 @@ export async function syncToolSignInNotices(botId: string, fresh?: { serverId: s
       const downRows = bot
         ? await tx.botMcpServer.findMany({
             where: { botId, OR: [{ signInLostAt: { not: null }, connectionId: null }, { connection: { signInLostAt: { not: null } } }] },
-            select: { id: true, name: true, authType: true, headers: true, signInLostAt: true, connectedById: true, connectionId: true, connection: { select: { name: true, authType: true, headers: true, kind: true, signInLostAt: true, connectedById: true, ownerId: true } } },
+            select: { id: true, name: true, authType: true, headers: true, signInLostAt: true, connectedById: true, connectionId: true, connection: { select: { name: true, authType: true, headers: true, kind: true, signInLostAt: true, connectedById: true, ownerId: true, universeId: true } } },
           })
         : [];
       const lost = downRows
-        .map((row) => (row.connection ? { id: row.id, name: row.connection.name, authType: row.connection.authType, headers: row.connection.headers, direct: row.connection.kind === 'direct', lent: true, signInLostAt: row.connection.signInLostAt, connectedById: row.connection.connectedById, keyOwnerId: row.connection.ownerId } : row))
+        .map((row) => (row.connection ? { id: row.id, name: row.connection.name, authType: row.connection.authType, headers: row.connection.headers, direct: row.connection.kind === 'direct', lent: true, signInLostAt: row.connection.signInLostAt, connectedById: row.connection.connectedById, keyOwnerId: row.connection.ownerId, held: { id: row.connectionId as string, ownerId: row.connection.ownerId, universeId: row.connection.universeId } } : row))
         .filter((row) => row.signInLostAt !== null)
         .sort((a, b) => (a.signInLostAt as Date).getTime() - (b.signInLostAt as Date).getTime());
       const byPerson = new Map<string, typeof lost>();
@@ -116,6 +123,8 @@ export async function syncToolSignInNotices(botId: string, fresh?: { serverId: s
             kind: 'direct' in server && server.direct ? 'direct' : server.authType === 'oauth' ? 'oauth' : server.authType === 'none' ? 'open' : 'key',
             at: (server.signInLostAt as Date).toISOString(),
             ...('lent' in server && server.lent ? { shared: true } : {}),
+            // Told to someone who does not manage it: they are asked to ask whoever does
+            ...('held' in server && server.held && !(server.held.ownerId ? server.held.ownerId === userId : teamAppManagers.has(`${userId}:${server.held.id}`)) ? { borrowed: true } : {}),
             ...(server.authType === 'none' && server.headers && Object.keys(server.headers).length ? { header: true } : {}),
           })),
         };

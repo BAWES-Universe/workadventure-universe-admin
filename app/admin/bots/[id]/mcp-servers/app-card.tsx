@@ -39,6 +39,8 @@ export interface McpServer {
   keyHeader?: string;
   /** Set for an app lent to this Brick: its key is changed on the app's own page */
   connectionId?: string | null;
+  /** Lent by someone else: the person looking cannot sign it in again or change it */
+  borrowed?: boolean;
   lastTestedAt?: string | null;
   lastTestResult?: CardTestResult | null;
   /** What the bot server saw when it really used the server (game #1819) */
@@ -86,8 +88,14 @@ const SINCE = new Set<AppStatusKind>(['refused', 'signin-expired', 'not-answerin
 /** Whether extra headers are saved: said by the list also where the headers themselves are not shown. */
 const sendsHeaders = (server: McpServer) => server.hasHeaders ?? Object.keys(server.headers ?? {}).length > 0;
 
+/** The states only whoever manages a lent App can put right */
+const NEEDS_OWNER = new Set<AppStatusKind>(['refused', 'signin-expired', 'signin-needed', 'not-signed-in']);
+
 function line(server: McpServer, status: AppStatus, words: AppCardWords, arabic: boolean): string {
   const name = server.name;
+  if (server.borrowed && NEEDS_OWNER.has(status.kind)) {
+    return status.kind === 'refused' && server.authType === 'none' ? words.borrowedHeader(name) : words.borrowedReconnect(name);
+  }
   switch (status.kind) {
     case 'off':
       return words.offLine;
@@ -176,7 +184,7 @@ export function AppCard({
   const ownKey = hasOwnKey(server);
   const refused = status.kind === 'refused';
   // Also under another status: an app that did not answer can be signed out too, and only signing in again mends that
-  const needsSignIn = server.authType === 'oauth' && (status.kind === 'signin-expired' || status.kind === 'not-signed-in' || server.oauthConnected === false);
+  const needsSignIn = server.authType === 'oauth' && !server.borrowed && (status.kind === 'signin-expired' || status.kind === 'not-signed-in' || server.oauthConnected === false);
   const header = server.keyHeader;
   const said = test && !test.success ? test.errorBody || test.error : null;
   const names = test?.toolNames ?? [];

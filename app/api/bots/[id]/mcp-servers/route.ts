@@ -8,6 +8,7 @@ import { isReconnectRequired, parseOAuthConfig, refreshBlockedReason } from '@/l
 import { ensureFreshOAuthConfig } from '@/lib/mcp/oauth-refresh';
 import { getSessionUser } from '@/lib/auth-session';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
+import { managesConnection } from '@/lib/app-team-access';
 import { encryptApiKey, decryptApiKey } from '@/lib/encryption';
 import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
@@ -112,6 +113,8 @@ export async function GET(
     const ownGrants = servers.some((row) => isReadyMade(row.connection)) ? await ownGrantsOf(botId, (own) => connectedState(own).connected) : [];
     const transformed = await Promise.all(
       servers.map(async (s) => {
+        // Lent by someone else: the page then says who can put it right. Not for the bot server, which is nobody
+        const borrowed = !isAdminToken && !!s.connection && !(await managesConnection(userId!, s.connection));
         let oauthConnected = false;
         let oauthReconnectReason: string | null = null;
         // The access token's expiry, exposed to the UI so a stored green result can
@@ -192,6 +195,7 @@ export async function GET(
             notCheckedYet: s.legacyText === true,
             policyRevision: s.policyRevision ?? 1,
             headers: seesWay(s) ? s.headers : null,
+            ...(borrowed ? { borrowed: true } : {}),
             // Whether extra headers are sent, also for someone who may not see them: it decides what the page says about a refusal
             hasHeaders: Object.keys((s.headers as Record<string, string> | null) ?? {}).length > 0,
             lastTestedAt: s.lastTestedAt,

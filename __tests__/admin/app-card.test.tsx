@@ -49,6 +49,21 @@ it('offers no key replacement for an app lent to the Brick', () => {
   expect(screen.getByTestId('app-status-line')).toHaveTextContent('Open the App in Apps and choose Replace key.');
 });
 
+it('tells a borrower to ask whoever shared the App, never to disconnect or change it', () => {
+  const lent = { ...STITCH, connectionId: 'c1', borrowed: true, signInLostAt: new Date().toISOString() };
+  const ask = 'Stitch needs to be reconnected. Ask the person who shared it with you to reconnect it in Apps.';
+  const { unmount } = card(lent);
+  expect(screen.getByTestId('app-status-line')).toHaveTextContent(ask);
+  unmount();
+  const signIn = card({ ...lent, authType: 'oauth', oauthConnected: false });
+  expect(screen.getByTestId('app-status-line')).toHaveTextContent(ask);
+  expect(screen.queryByRole('button', { name: /Reconnect|Sign in/ })).not.toBeInTheDocument();
+  signIn.unmount();
+  card({ ...lent, authType: 'none', hasHeaders: true, headers: null });
+  expect(screen.getByTestId('app-status-line')).toHaveTextContent('Stitch rejected an extra header. Ask the owner to update the server settings.');
+  expect(screen.getByTestId('app-card')).not.toHaveTextContent(/disconnect|Edit server/);
+});
+
 it('reads right to left in Arabic', () => {
   card({ ...STITCH, signInLostAt: new Date().toISOString() }, true);
   expect(screen.getByTestId('app-card')).toHaveAttribute('dir', 'rtl');

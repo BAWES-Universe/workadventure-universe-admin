@@ -9,12 +9,24 @@ export interface ToolSignInNoticeData {
   bot: string;
   universe: string | null;
   /** direct: a key app (game #2044) whose key the service stopped accepting, replaced in Apps. oauth: reconnect from the card; key: a key or token that was rejected (`shared`: of an app lent to the Brick, replaced on its own page in Apps); open: a connection with no sign-in that the tool server now wants one for (`header`: it sends an extra header, which was refused). */
-  servers: { id: string; name: string; kind: 'oauth' | 'key' | 'open' | 'direct'; at: string; shared?: boolean; header?: boolean }[];
+  servers: { id: string; name: string; kind: 'oauth' | 'key' | 'open' | 'direct'; at: string; shared?: boolean; header?: boolean; borrowed?: boolean }[];
 }
 
 const listOf = (names: string[]) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
 
 const IN_GAME = 'In the game, open Chat, then Bricks, then Apps, and tap Replace key.';
+
+/** For an App lent by someone else: the person told can only ask whoever manages it. */
+function askToReconnect(names: string[], arabic = false) {
+  const one = names.length === 1;
+  if (arabic) {
+    const list = names.map((name) => `«\u2068${name}\u2069»`).join(' و');
+    return one
+      ? `يحتاج تطبيق ${list} إلى إعادة الربط. اطلب ممّن شاركه معك إعادة ربطه من «التطبيقات».`
+      : `تحتاج التطبيقات ${list} إلى إعادة الربط. اطلب ممّن شاركها معك إعادة ربطها من «التطبيقات».`;
+  }
+  return `${listOf(names)} ${one ? 'needs' : 'need'} to be reconnected. Ask the person who shared ${one ? 'it' : 'them'} with you to reconnect ${one ? 'it' : 'them'} in Apps.`;
+}
 
 /** Where a tap on a notice about refused keys goes: the Brick's Apps page, with that app's Replace key box open when there is just one. */
 export function toolSignInHref(data: ToolSignInNoticeData): string | null {
@@ -30,6 +42,7 @@ function refusedKeys(data: ToolSignInNoticeData, formatTime: ((iso: string) => s
   const names = servers.map((server) => server.name);
   const one = servers.length === 1;
   const shared = servers.every((server) => server.shared);
+  const borrowed = servers.every((server) => server.borrowed);
   const at = one && formatTime ? formatTime(servers[0].at) : null;
   if (arabic) {
     const list = names.join(' و');
@@ -37,7 +50,7 @@ function refusedKeys(data: ToolSignInNoticeData, formatTime: ((iso: string) => s
       title: `${data.bot} لا يستطيع استخدام ${list}`,
       badge: 'المفتاح مرفوض',
       body: `${data.universe ? `في ${data.universe}. ` : ''}رفض ${list} مفتاح هذا الـBrick${at ? ` الساعة ${at}` : ''}. ${
-        shared ? 'في اللعبة، افتح المحادثة ثم Bricks ثم التطبيقات واضغط «استبدال المفتاح».' : one ? 'اضغط لاستبداله.' : 'اضغط لاستبدال المفاتيح.'
+        borrowed ? askToReconnect(names, true) : shared ? 'في اللعبة، افتح المحادثة ثم Bricks ثم التطبيقات واضغط «استبدال المفتاح».' : one ? 'اضغط لاستبداله.' : 'اضغط لاستبدال المفاتيح.'
       }`,
     };
   }
@@ -48,7 +61,7 @@ function refusedKeys(data: ToolSignInNoticeData, formatTime: ((iso: string) => s
   return {
     title: `${data.bot} can’t use ${listOf(names)}`,
     badge: 'Key refused',
-    body: `${data.universe ? `In ${data.universe}. ` : ''}${what} ${shared ? IN_GAME : one ? 'Tap to replace it.' : 'Tap to replace them.'}`,
+    body: `${data.universe ? `In ${data.universe}. ` : ''}${what} ${borrowed ? askToReconnect(names) : shared ? IN_GAME : one ? 'Tap to replace it.' : 'Tap to replace them.'}`,
   };
 }
 
@@ -70,7 +83,7 @@ export function describeToolSignIn(data: ToolSignInNoticeData, formatTime?: (iso
     };
   }
   // Keys alone, and all of them replaced in one place (this Brick's page, or the game's Apps for one lent to it)
-  if (!direct.length && servers.every((server) => server.kind === 'key') && servers.every((server) => !!server.shared === !!servers[0].shared)) {
+  if (!direct.length && servers.every((server) => server.kind === 'key') && servers.every((server) => !!server.shared === !!servers[0].shared && !!server.borrowed === !!servers[0].borrowed)) {
     return refusedKeys(data, formatTime, arabic);
   }
   // A mix: the connections of the bot are told as before, and the key apps get their own sentence (they are never removed and added again)
@@ -78,14 +91,17 @@ export function describeToolSignIn(data: ToolSignInNoticeData, formatTime?: (iso
   const directNote = direct.length ? ` ${listOf(direct.map((server) => server.name))} ${direct.length === 1 ? 'stopped accepting your key' : 'stopped accepting your keys'}: in the game, open Chat, then Bricks, then Apps, and tap Replace key.` : '';
   // A key is replaced on the Brick's page. A lent app's key is replaced on its own page, and an app that now wants a sign-in is added again
   const replaceHere = rest.filter((server) => server.kind === 'key' && !server.shared);
-  const lentKeys = rest.filter((server) => server.kind === 'key' && server.shared);
-  const open = rest.filter((server) => server.kind === 'open');
+  const lentKeys = rest.filter((server) => server.kind === 'key' && server.shared && !server.borrowed);
+  const open = rest.filter((server) => server.kind === 'open' && !server.borrowed);
+  // Someone else's App: whatever went wrong, only they can change it
+  const borrowedHeader = rest.filter((server) => server.borrowed && server.kind === 'open' && server.header);
+  const borrowedOther = rest.filter((server) => server.borrowed && !borrowedHeader.includes(server));
   const signIns = rest.filter((server) => server.kind === 'oauth');
   const times = formatTime ? rest.map((server) => formatTime(server.at)) : [];
   const where = data.universe ? `In ${data.universe}. ` : '';
   const one = rest.length === 1;
   const restNames = rest.map((server) => server.name);
-  const keys = replaceHere.length + lentKeys.length;
+  const keys = rest.filter((server) => server.kind === 'key').length;
   const what = keys === 0 ? 'sign-in' : keys === rest.length ? 'key' : 'sign-in or key';
   const stopped = one
     ? `${restNames[0]} stopped accepting this Brick’s ${what}${formatTime ? ` at ${times[0]}` : ''}.`
@@ -110,9 +126,12 @@ export function describeToolSignIn(data: ToolSignInNoticeData, formatTime?: (iso
   const badHeader = open.filter((server) => server.header);
   if (wantSignIn.length) next.push(`${listOf(wantSignIn.map((server) => server.name))} now ${wantSignIn.length === 1 ? 'asks' : 'ask'} for a sign-in. ${fix(wantSignIn, 'add')}`);
   if (badHeader.length) next.push(`${listOf(badHeader.map((server) => server.name))} refused what ${badHeader.length === 1 ? 'its' : 'their'} extra header sends. ${fix(badHeader, 'change')}`);
+  if (borrowedOther.length) next.push(askToReconnect(borrowedOther.map((server) => server.name)));
+  if (borrowedHeader.length) next.push(`${listOf(borrowedHeader.map((server) => server.name))} rejected an extra header. Ask the owner to update the server settings.`);
+  const opened = rest.filter((server) => server.kind === 'open');
   return {
     title: `${data.bot} can’t use ${listOf(names)}`,
-    badge: signIns.length ? 'Sign-in expired' : open.length === rest.length ? (open.every((server) => server.header) ? 'Extra header rejected' : 'Sign-in needed') : keys === rest.length ? 'Key refused' : 'Not working',
+    badge: signIns.length ? 'Sign-in expired' : opened.length === rest.length ? (opened.every((server) => server.header) ? 'Extra header rejected' : 'Sign-in needed') : keys === rest.length ? 'Key refused' : 'Not working',
     body: `${where}${stopped} ${next.join(' ')}${directNote}`,
   };
 }
