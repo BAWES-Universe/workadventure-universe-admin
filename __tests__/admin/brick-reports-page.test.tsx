@@ -190,6 +190,19 @@ describe('one problem', () => {
     expect(screen.getByText('Earlier report')).toBeTruthy();
   });
 
+  it('writes every count on an Arabic screen in Arabic digits, and keeps the version and the code as they are', async () => {
+    const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-KW');
+    fetchMock.mockImplementation(() => ok(detail({ times: 12, bricks: 2, retried: 4, ownKeys: 2, knownKeys: 12, version: 'v0.5.9' })));
+    render(<BrickReportPage />);
+    const text = (await screen.findByTestId('brick-report-page')).textContent;
+    expect(text).toContain('١٢ بلاغًا مقبولًا');
+    expect(text).toContain('٢ Bricks');
+    expect(text).toContain('أعيدت المحاولة ٤');
+    expect(text).toContain('بلاغات أُرسلت أثناء استخدام مفتاح المالك · ٢ من ١٢');
+    expect(text).toContain('v0.5.9');
+    language.mockRestore();
+  });
+
   it('names an earlier report in Arabic for an Arabic reader, since its stored title is English', async () => {
     const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-KW');
     fetchMock.mockImplementation(() => ok(detail({ code: null, operation: 'open_file', operationKey: 'open_file', failure: 'failed', title: 'Failed: Files' })));

@@ -127,7 +127,7 @@ export default function BrickReportPage() {
         <div className={styles.meta}>
           <b>{states(ar)[problem.state]}</b>
           <span>{t.firstSeen} <bdi>{day(problem.firstSeenAt, ar)}</bdi></span>
-          {problem.knownKeys > 0 && <span>{t.ownKey} <bdi>{problem.ownKeys}/{problem.knownKeys}</bdi></span>}
+          {problem.knownKeys > 0 && <span>{t.ownKeyOf(problem.ownKeys, problem.knownKeys)}</span>}
           {problem.issue && <a href={problem.issue} target="_blank" rel="noreferrer">{t.linkedIssue}</a>}
         </div>
         <CaseSummary p={problem} ar={ar} explain />

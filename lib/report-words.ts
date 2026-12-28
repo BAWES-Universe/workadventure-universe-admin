@@ -81,7 +81,7 @@ const AREAS: Record<string, Pair> = {
 const CODES: Record<string, { headline: Pair; sentence: Pair }> = {
   stale_job: {
     headline: ['Computer returned an earlier job', 'أعاد الكمبيوتر مهمة سابقة'],
-    sentence: ['The Brick asked for a new computer job and got back one that had already finished. Nothing new ran.', 'أعاد الكمبيوتر مهمة منتهية بدلًا من بدء مهمة جديدة. لم تُشغَّل مهمة جديدة.'],
+    sentence: ['The computer returned a finished job instead of starting a new one. No new job ran.', 'أعاد الكمبيوتر مهمة منتهية بدلًا من بدء مهمة جديدة. لم تُشغَّل مهمة جديدة.'],
   },
   start_failed: {
     headline: ['Computer couldn’t start a job', 'تعذر بدء مهمة على الكمبيوتر'],

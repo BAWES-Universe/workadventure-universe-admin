@@ -30,13 +30,16 @@ export const states = (ar: boolean): Record<ReportState, string> => ar
   ? { new: 'جديد', working: 'قيد العمل', fixed: 'تم الإصلاح', not_a_problem: 'ليست مشكلة' }
   : { new: 'New', working: 'Working on', fixed: 'Fixed', not_a_problem: 'Not a problem' };
 
+/** A count as the reader writes it: Arabic digits on an Arabic screen, like its days and hours. Versions and codes keep theirs. */
+export const figure = (n: number, ar: boolean) => (ar ? n.toLocaleString('ar-SA') : String(n));
+
 /** Arabic counts by its plural rules: none, one, two, a few (3-10), many (11-99), and the rest (100, 101...). `{n}` is the number. */
 type ArabicForms = Record<Intl.LDMLPluralRule, string>;
 const arabicRules = new Intl.PluralRules('ar');
-const arabicCount = (n: number, forms: ArabicForms) => forms[arabicRules.select(n)].replace('{n}', String(n));
+const arabicCount = (n: number, forms: ArabicForms) => forms[arabicRules.select(n)].replace('{n}', figure(n, true));
 const REPORTS_AR: ArabicForms = { zero: 'لا بلاغات مقبولة', one: 'بلاغ مقبول واحد', two: 'بلاغان مقبولان', few: '{n} بلاغات مقبولة', many: '{n} بلاغًا مقبولًا', other: '{n} بلاغ مقبول' };
 const EVENTS_AR: ArabicForms = { zero: 'لا أحداث تشخيصية', one: 'حدث تشخيصي واحد', two: 'حدثان تشخيصيان', few: '{n} أحداث تشخيصية', many: '{n} حدثًا تشخيصيًا', other: '{n} حدث تشخيصي' };
-const BRICKS_AR: ArabicForms = { zero: '0 Bricks', one: 'Brick واحد', two: '2 Bricks', few: '{n} Bricks', many: '{n} Bricks', other: '{n} Bricks' };
+const BRICKS_AR: ArabicForms = { zero: '{n} Bricks', one: 'Brick واحد', two: '{n} Bricks', few: '{n} Bricks', many: '{n} Bricks', other: '{n} Bricks' };
 const PEOPLE_AR: ArabicForms = { zero: 'لا أشخاص', one: 'شخص واحد', two: 'شخصان', few: '{n} أشخاص', many: '{n} شخصًا', other: '{n} شخص' };
 
 const counter = (one: string, many: string, arabic: ArabicForms) => (n: number, ar: boolean) => (ar ? arabicCount(n, arabic) : `${n} ${n === 1 ? one : many}`);
@@ -61,7 +64,7 @@ const EN = {
   brickReports: 'Brick reports',
   reportsWithdrawn: 'This report was taken back.',
   firstSeen: 'First seen',
-  ownKey: 'Own key',
+  ownKeyOf: (own: number, known: number) => `Reports using the owner’s key · ${own} of ${known}`,
   linkedIssue: 'Linked GitHub issue',
   fixLive: 'Fix live',
   waitingForLiveVerification: 'We haven’t confirmed the fix is live yet.',
@@ -76,7 +79,7 @@ const EN = {
   thisIssueIsAlready: 'We’re creating the issue. Please wait.',
   theIssueWasOpened: 'The issue was created, but the report changed before we could link it. ',
   openTheIssue: 'Open the issue',
-  thisIsExactlyWhat: 'This is exactly what gets posted on GitHub. Codes and counts only.',
+  thisIsExactlyWhat: 'This is what will appear publicly on GitHub.',
   createTheIssue: 'Create the issue',
   cancel: 'Cancel',
   couldntCreateItFrom: 'Create the issue on GitHub, then paste its link here.',
@@ -107,7 +110,7 @@ const AR: typeof EN = {
   brickReports: 'بلاغات Bricks',
   reportsWithdrawn: 'سُحب هذا البلاغ.',
   firstSeen: 'أول ظهور',
-  ownKey: 'بمفتاح خاص',
+  ownKeyOf: (own: number, known: number) => `بلاغات أُرسلت أثناء استخدام مفتاح المالك · ${figure(own, true)} من ${figure(known, true)}`,
   linkedIssue: 'المهمة المرتبطة على GitHub',
   fixLive: 'الإصلاح متاح',
   waitingForLiveVerification: 'لم نتأكّد بعد من إتاحة الإصلاح.',
@@ -122,7 +125,7 @@ const AR: typeof EN = {
   thisIssueIsAlready: 'جارٍ إنشاء المهمة. يُرجى الانتظار.',
   theIssueWasOpened: 'أُنشئت المهمة، لكن البلاغ تغيّر قبل أن نتمكّن من ربطها به. ',
   openTheIssue: 'فتح المهمة',
-  thisIsExactlyWhat: 'هذا ما سيُنشر على GitHub بالضبط: رموز وأعداد فقط.',
+  thisIsExactlyWhat: 'هذا ما سيظهر للجميع على GitHub.',
   createTheIssue: 'إنشاء المهمة',
   cancel: 'إلغاء',
   couldntCreateItFrom: 'أنشئ المهمة على GitHub، ثم الصق رابطها هنا.',
