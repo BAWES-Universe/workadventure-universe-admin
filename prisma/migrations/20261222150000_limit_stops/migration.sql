@@ -25,6 +25,11 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$;
+-- The trigger locks writers of app_settings out while it is made: give up after 5 s rather than queue every settings write behind a slow one
+SET lock_timeout = '5s';
+
 CREATE TRIGGER "meter_drop_zero_app_price" BEFORE INSERT OR UPDATE ON "app_settings" FOR EACH ROW EXECUTE FUNCTION "meter_drop_zero_app_price"();
 
 UPDATE "app_settings" SET "value" = "value" - 'appUseMicros', "updated_at" = CURRENT_TIMESTAMP WHERE "key" = 'meter' AND "value"->>'appUseMicros' = '0';
+
+RESET lock_timeout;

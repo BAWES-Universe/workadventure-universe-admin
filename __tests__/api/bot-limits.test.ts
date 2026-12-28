@@ -17,7 +17,7 @@ jest.mock('@/lib/db', () => {
     prisma: {
       appSetting,
       botsAiProvider: { findFirst: jest.fn(), updateMany: jest.fn() },
-      $transaction: jest.fn(async (run: (tx: unknown) => unknown) => run({ appSetting })),
+      $transaction: jest.fn(async (run: (tx: unknown) => unknown) => run({ appSetting, $executeRaw: jest.fn() })),
     },
   };
 });

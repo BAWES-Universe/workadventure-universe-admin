@@ -95,6 +95,8 @@ ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = now
 
 A database that applied the earlier 246 (dev and local ones) keeps working: `migrate deploy` does not run an applied file again, and 252 finds the index there. `migrate dev` on such a local database offers a reset because the file changed; this avoids it: `UPDATE "_prisma_migrations" SET "checksum" = 'ac621af6b735a2d1015e13c37207f74b0e59a68766da63b3a8674d2c4917a801' WHERE "migration_name" = '20261217080000_check_item_actions';`
 
+**The limit migrations (`20261222150000_limit_stops`, `20261222151000_limit_extras`)** set a 5 s lock limit: the first adds a trigger on `app_settings`, the second a foreign key to `users`, and each locks writers of that table out while it is made. If one gives up, nothing of it was applied: run `prisma migrate resolve --rolled-back <migration name>` and deploy again in a quieter moment.
+
 **Migration 258** (`20261224090000_bot_file_upload_proven`) adds one column with a constant default to `bot_files` (no table rewrite, an ACCESS EXCLUSIVE lock for the moment it runs) under the same 5 s lock timeout, then sets it for the rows of files people sent in a nearby chat that have a stored file (a bucket and an id; a row that only keeps a link gets no mark); recover as above. It also creates the table `bot_file_removal_queue` (no existing table is touched by that part), with when each removal was first handed to the bot server and when it confirmed it: from the handout on, no new reference to that stored file is taken, also after it is confirmed: that row stays, holding a bucket, a random file id and a Brick id, and nothing about a person. **Running beside an older Orbit, or after a rollback:** an older Orbit hands the bot server every row of `bot_file_removals` at once, so no file removal that may have to wait is written there. This Orbit writes all of its removals to the new table, which an older Orbit does not read, and still hands out and finishes what is left in the old one. While only an older Orbit is running, the removals in the new table wait; they go on after rolling forward. An older Orbit does not set the new column, so a file sent nearby through it while both run is kept when its sender deletes it.
 
 **Start the bot servers only once no older Orbit is running.** Stop them before this Orbit deploys. An older Orbit does not look at the new table, so while it still takes requests it can add a file row or a nearby-list entry for a file this Orbit has handed out, and that entry then opens nothing. While no bot server asks, nothing is handed out; Bricks are away for that time. The same holds after a rollback for a file already removed: an older Orbit can still take an entry for it, which opens nothing. It answers as for any other, so Nearby Shared tells the person it was saved; rolling forward does not bring the file back.
@@ -254,8 +256,9 @@ the statements it sends keep working against the new columns, which are all null
   credit books have not yet confirmed. Let the rollout finish before relying on the rule. **Before rolling back**, read
   `SELECT id FROM instant_runs WHERE customer_state = 'held' AND detail->>'old' = 'true';` and, if it returns rows, call this version's `/api/instant/sweep` until it returns none.
 - **"Ran out last month" counts from migration 275.** The Limits page says how many people a limit turned away only for a month wholly after that migration wrote
-  `limitStopsSince`. An older Orbit records no App or voice stops, and notes no change of the App amount each person gets, so after a rollback and a
-  new upgrade, set that setting to the time of the new upgrade.
+  `limitStopsSince`, and only when it did so a day or more before the month began, so the hand-over from the old Orbit is never inside a counted month. An older
+  Orbit records no App or voice stops, and notes no change of the App amount or the replies each person gets, so after a rollback and a new upgrade, set that
+  setting to the time of the new upgrade.
 
 ## The list
 

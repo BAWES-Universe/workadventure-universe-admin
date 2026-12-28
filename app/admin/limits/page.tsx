@@ -178,6 +178,21 @@ export default function LimitsPage() {
   const [open, setOpen] = useState<Open>(null);
   // "computers" names both a person's row and the shared one, so the shared card opens its own
   const [sharedOpen, setSharedOpen] = useState<SharedKey | null>(null);
+  // Which editor is on screen, counted: a save that finishes after its editor was dismissed must not close the one opened since
+  const [opening, setOpening] = useState(0);
+  const onScreen = useRef(0);
+  const nextEditor = () => {
+    onScreen.current += 1;
+    setOpening(onScreen.current);
+  };
+  const edit = (which: Open) => {
+    nextEditor();
+    setOpen(which);
+  };
+  const editShared = (which: SharedKey) => {
+    nextEditor();
+    setSharedOpen(which);
+  };
 
   // Only the newest read is shown: a save reads again, and the earlier read finishing last must not put old figures back
   const latest = useRef(0);
@@ -207,7 +222,10 @@ export default function LimitsPage() {
   }, [read, show]);
 
   const saved = () => {
-    setOpen(null);
+    if (onScreen.current === opening) {
+      setOpen(null);
+      setSharedOpen(null);
+    }
     load();
   };
   const typed = data && open ? typedRows(data)[open] : undefined;
@@ -224,16 +242,16 @@ export default function LimitsPage() {
         <>
           <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2">
             <Card icon={<User className="h-5 w-5" />} title="Each person">
-              <Row label="AI replies" value={`${data.each.aiReplies.signedIn.toLocaleString('en')} every ${data.each.aiReplies.windowHours} hours`} onOpen={() => setOpen('aiReplies')} />
-              <Row label="Computer time" value={moneyEachWords(data.each.computers)} onOpen={() => setOpen('computers')} />
-              <Row label="Files" value={bytesWords(data.each.files)} onOpen={() => setOpen('files')} />
-              <Row label="App uses" value={data.each.appUses === null ? 'Not set' : `${usd(data.each.appUses)} a month`} onOpen={() => setOpen('appUses')} />
-              <Row label="Instant Apps" value={moneyEachWords(data.each.instant)} onOpen={() => setOpen('instant')} />
+              <Row label="AI replies" value={`${data.each.aiReplies.signedIn.toLocaleString('en')} every ${data.each.aiReplies.windowHours} hours`} onOpen={() => edit('aiReplies')} />
+              <Row label="Computer time" value={moneyEachWords(data.each.computers)} onOpen={() => edit('computers')} />
+              <Row label="Files" value={bytesWords(data.each.files)} onOpen={() => edit('files')} />
+              <Row label="App uses" value={data.each.appUses === null ? 'Not set' : `${usd(data.each.appUses)} a month`} onOpen={() => edit('appUses')} />
+              <Row label="Instant Apps" value={moneyEachWords(data.each.instant)} onOpen={() => edit('instant')} />
             </Card>
             <Card icon={<Users className="h-5 w-5" />} title="Everyone together">
               {data.together.map((row) => {
                 const state = sharedState(row);
-                return <Row key={row.key} label={SHARED_NAME[row.key]} value={state.words} share={state.share} onOpen={() => setSharedOpen(row.key)} />;
+                return <Row key={row.key} label={SHARED_NAME[row.key]} value={state.words} share={state.share} onOpen={() => editShared(row.key)} />;
               })}
             </Card>
           </div>
@@ -261,10 +279,7 @@ export default function LimitsPage() {
             key={`shared-${sharedOpen ?? ''}`}
             row={sharedTyped ?? null}
             onClose={() => setSharedOpen(null)}
-            onSaved={() => {
-              setSharedOpen(null);
-              load();
-            }}
+            onSaved={saved}
           />
         </>
       )}

@@ -326,6 +326,7 @@ export async function reserveVoiceNote(
   const universeAi = hearing.payer === 'universe-ai';
 
   let capped = null as SpeechStop | null;
+  let outOfReplies = null as string | null;
   const reserved = await prisma.$transaction(async (tx): Promise<Reservation | typeof AGAIN> => {
     // One lock for every reservation: they are short and few, and nothing can take the last minute twice
     await lockSpeech(tx);
@@ -354,6 +355,7 @@ export async function reserveVoiceNote(
       const used = await tx.botsAiUsage.count({ where: slot.usage });
       if (used + onTheWay >= slot.limit) {
         await tx.botReplyLimitHit.createMany({ data: [slot.hit], skipDuplicates: true });
+        outOfReplies = slot.personId;
         return { ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: slot.kind, resetsAt: slot.resetsAt, who: slot.who } };
       }
     }
@@ -411,6 +413,7 @@ export async function reserveVoiceNote(
     return { ok: true, turn: view(turn), replay: false };
   }, SPEECH_LOCK);
   // Written once the speech lock is let go
+  if (outOfReplies) await recordLimitStop({ product: 'replies', personId: outOfReplies, botId, reason: 'person' }, now);
   if (capped) await recordLimitStop({ product: 'speech', personId: personKey.startsWith('person:') ? personKey.slice('person:'.length) : null, botId, reason: capped.stopped }, now);
   return reserved === AGAIN ? reserveVoiceNote(input, now, true) : reserved;
 }

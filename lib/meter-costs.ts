@@ -314,7 +314,8 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
     sure: perGb === null ? 'Unknown' : 'Estimated',
   };
   // Runs let go unconfirmed in this range, said on the Instant row so a free run is never hidden
-  const releasedUnconfirmed = await prisma.instantRun.count({ where: { finishedAt: { gte: from, lt: until }, detail: { path: ['releasedUnconfirmed'], equals: true } } });
+  // Both names a run nobody could vouch for is let go under (`releasedOld`: one closed for its age)
+  const releasedUnconfirmed = await prisma.instantRun.count({ where: { finishedAt: { gte: from, lt: until }, OR: [{ detail: { path: ['releasedUnconfirmed'], equals: true } }, { detail: { path: ['releasedOld'], equals: true } }] } });
   const goes: GoesRow[] = [row('models', 'AI models', ['model_call']), row('voice', 'Voice', ['speech']), row('computers', 'Computers', ['computer_time', 'size_change']), { ...row('instant', 'Instant Apps', ['app_use:instant']), releasedUnconfirmed }, row('apps', 'Apps overhead', ['app_use']), files];
 
   // Guests of a Brick are paid for from their own table, so their cost is added to the headline as well

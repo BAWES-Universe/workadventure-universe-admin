@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, Info, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -1791,8 +1791,17 @@ export function UniverseAiLimits() {
     loadCodeJobs();
   }, []);
 
+  // One save of the meter settings at a time, in the order they were made: each answers with all of them, so an older answer arriving
+  // last would put old figures back on screen
+  const meterQueue = useRef<Promise<unknown>>(Promise.resolve());
+  function sendMeter(change: unknown): ReturnType<typeof sendLimits> {
+    const next = meterQueue.current.then(() => sendLimits('/api/admin/meter-settings', change));
+    meterQueue.current = next.catch(() => undefined);
+    return next;
+  }
+
   async function saveAllowance(dollars: number): Promise<boolean> {
-    const result = await sendLimits('/api/admin/meter-settings', { memberAllowanceMicros: dollarsToMicros(dollars) });
+    const result = await sendMeter({ memberAllowanceMicros: dollarsToMicros(dollars) });
     if (!result.ok) {
       addToast({ description: result.error, variant: 'error' });
       return false;
@@ -1806,7 +1815,7 @@ export function UniverseAiLimits() {
 
   async function saveMoney(id: string, dollars: number): Promise<boolean> {
     if (id !== ROLLOUT_BUDGET_ID) return false;
-    const result = await sendLimits('/api/admin/meter-settings', { rolloutBudgetMicros: dollarsToMicros(dollars) });
+    const result = await sendMeter({ rolloutBudgetMicros: dollarsToMicros(dollars) });
     if (!result.ok) {
       addToast({ description: result.error, variant: 'error' });
       return false;
@@ -1822,7 +1831,7 @@ export function UniverseAiLimits() {
   }
 
   async function saveMeter(change: MeterSettings): Promise<boolean> {
-    const result = await sendLimits('/api/admin/meter-settings', change);
+    const result = await sendMeter(change);
     if (!result.ok) {
       addToast({ description: result.error, variant: 'error' });
       return false;

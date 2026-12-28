@@ -411,8 +411,14 @@ export default function PeoplePage() {
     readPerson(id);
   }
 
+  // The list as it is filtered now: an action sent before the search or tab changed must not put the old list back
+  const listNow = useRef(readList);
+  useEffect(() => {
+    listNow.current = readList;
+  }, [readList]);
+
   const changed = () => {
-    readList().then(showList);
+    listNow.current().then(showList);
     if (openNow.current) readPerson(openNow.current);
   };
 

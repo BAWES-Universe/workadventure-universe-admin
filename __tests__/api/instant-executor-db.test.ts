@@ -657,6 +657,32 @@ run('the bounded Instant executor, in a real database', () => {
       expect(Number((await runOf(await runIdOf(over))).providerMicros)).toBe(TOP + 1);
       expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
     });
+
+    it('a run the books let go for its age does not stop Instant, however high its cost; one they charge does, once', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      // The books judge the day under their own lock: the ask got there late, so they take nothing
+      f.funds.settle.mockImplementationOnce(async () => ({ ok: true as const, chargedMicros: 0 }));
+      const late = callId();
+      p.script.runs.push({ kind: 'done', successful: true, data: {}, error: null, logId: 'late', chargeMicros: TOP * 5 });
+      await runInstant(ask({ callId: late }), { adapter: p.adapter, funds: f.funds });
+      expect(await runOf(await runIdOf(late))).toMatchObject({ customerState: 'released', detail: { old: true } });
+      expect(await getInstantPause()).toMatchObject({ paused: false });
+
+      // Books that do not answer: the cost is over while the run is fresh, so Instant stops now, and a later look does not stop it again
+      f.state.settleOk = false;
+      const unsaid = callId();
+      p.script.runs.push({ kind: 'done', successful: true, data: {}, error: null, logId: 'unsaid', chargeMicros: TOP * 5 });
+      await runInstant(ask({ callId: unsaid }), { adapter: p.adapter, funds: f.funds });
+      const rowId = await runIdOf(unsaid);
+      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
+      await resumeInstant(sara);
+      f.state.settleOk = true;
+      await reconcileRun(rowId, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + MIN) });
+      expect(await runOf(rowId)).toMatchObject({ customerState: 'charged', detail: { overTopPaused: true } });
+      expect(await getInstantPause()).toMatchObject({ paused: false });
+    });
   });
 
   describe('a failure never costs the person, and our provider charge stays on our books (test 5)', () => {

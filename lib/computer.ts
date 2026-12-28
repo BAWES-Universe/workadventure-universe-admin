@@ -7,7 +7,7 @@ import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
 import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { drawComputerCredit } from '@/lib/computer-credit';
-import { recordLimitStop } from '@/lib/limit-stops';
+import { recordLimitStop, turnedAwaySince } from '@/lib/limit-stops';
 import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
 import { checkSpend } from '@/lib/spend-rules';
@@ -1947,8 +1947,9 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   const room = await reserveRoom({ key, personId: job.personId, amountMicros: roomFor(settings.renewMinutes, provider.microsPerMinute()), botId: job.botId, jobId: job.id, ...(alsoFits > 0 ? { alsoFits } : {}) }, now);
   if (!room.ok) {
     if (room.reason === 'not_set') return 'not_set';
-    // Kept so an admin can count who their own month turned away: once, not on every later look at a job already waiting for it
-    if (room.reason === 'allowance' && job.queuedFor !== 'allowance') await recordLimitStop({ product: 'computer', personId: job.personId, botId: job.botId, reason: 'person' }, now);
+    // Kept so an admin can count who their own month turned away: once, not on every later look at a job already waiting for it,
+    // and once more in each new month it is still turned away in
+    if (room.reason === 'allowance' && (job.queuedFor !== 'allowance' || !(await turnedAwaySince('computer', job.personId, monthOf(now).start)))) await recordLimitStop({ product: 'computer', personId: job.personId, botId: job.botId, reason: 'person' }, now);
     // A job that already ran and was paused (its time so far is charged) does not end because its month or a limit it was resumed under refuses its next start: it stays paused, saying why, and is carried on later.
     // Nothing is held and no stretch starts: zero new billable time (round 8, C). A carry-on that is paused again is not carrying on any more (its pending mark goes in the same write)
     if ((room.reason === 'rule' || room.reason === 'allowance') && job.pauses > 0) {

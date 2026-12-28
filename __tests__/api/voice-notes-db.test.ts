@@ -84,6 +84,7 @@ import { prisma } from '@/lib/db';
 import { saveVoiceLimits } from '@/lib/voice-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { leaseVoiceNoteStage, recordVoiceNote, reserveVoiceNote, sweepStaleReservations, type Reservation } from '@/lib/voice-note-turns';
+import { saveServerLimits } from '@/lib/bot-limits';
 import { checkVoiceAllowance, releaseVoiceReply } from '@/lib/voice-allowance';
 import { lockSpeech, speechReserved, SPEECH_LOCK } from '@/lib/speech-reserved';
 import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
@@ -700,6 +701,25 @@ run('voice notes for every bot, in a real database', () => {
       expect(await reserveFor(capped, person, { source: 'own-key', seconds: 10 })).toMatchObject({ ok: true });
       await prisma.botsAiUsage.create({ data: { botId: capped, providerId: 'universe-ai', talkedUserId: person, talkedGuest: true } });
       expect(await reserveFor(capped, person, { source: 'own-key', seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: 'bot' } });
+    });
+
+    it('notes that a signed-in person ran out of replies when their note is refused for it, under the lock too', async () => {
+      const before = await prisma.appSetting.findUnique({ where: { key: 'bot-limits' }, select: { value: true } });
+      await prisma.botsAiProvider.upsert({ where: { providerId: 'universe-ai' }, create: { providerId: 'universe-ai', name: 'Universe AI', type: 'universe-ai', enabled: true }, update: {} });
+      const signed = await prisma.user.create({ data: { uuid: `out-${randomUUID()}`, email: `out-${randomUUID()}@example.test`, name: 'Out' } });
+      people.push(signed.id);
+      const stops = () => prisma.limitStop.count({ where: { product: 'replies', personId: signed.id, reason: 'person' } });
+      await saveServerLimits({ fairUsage: { signedIn: 1 } }, makerId);
+      try {
+        const bot = await newBot('Out of replies');
+        const results = await Promise.all([reserveFor(bot, signed.uuid, { isGuest: false, source: 'universe-ai', seconds: 10 }), reserveFor(bot, signed.uuid, { isGuest: false, source: 'universe-ai', seconds: 10 })]);
+        expect(results.filter((result) => result.ok)).toHaveLength(1);
+        expect(results.find((result) => !result.ok)).toMatchObject({ reason: 'reply-limit', allowance: { limit: 'universe-ai' } });
+        expect(await stops()).toBe(1);
+      } finally {
+        if (before) await prisma.appSetting.update({ where: { key: 'bot-limits' }, data: { value: before.value as never } });
+        else await prisma.appSetting.deleteMany({ where: { key: 'bot-limits' } });
+      }
     });
 
     it('takes the last reply under the reservation lock: two notes at the same instant never both get it', async () => {
