@@ -7,6 +7,7 @@ import { botContentReadDenied, getViewer, isPrivileged } from '@/lib/access-scop
 import { corsHeaders } from '@/lib/cors';
 import { visibleUserUuid } from '@/lib/visible-identity';
 import { isBotHidden } from '@/lib/bot-privacy';
+import { repliesSoFar } from '@/lib/bot-usage-report';
 import { storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
@@ -309,7 +310,7 @@ export async function GET(
     // Hide bot conversations (#435): no transcript for anyone, super admins included. The count comes from usage rows.
     if (await isBotHidden(botId)) {
       return NextResponse.json(
-        { botId, private: true, conversations: [], count: 0, replies: await prisma.botsAiUsage.count({ where: { botId } }) },
+        { botId, private: true, conversations: [], count: 0, replies: await repliesSoFar(botId) },
         { headers: corsHeaders(request) }
       );
     }
