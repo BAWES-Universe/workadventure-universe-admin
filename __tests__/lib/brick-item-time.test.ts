@@ -85,6 +85,19 @@ describe('hours a clock change skips', () => {
     expect(runs('00:30', '04:30', 120, 'Europe/London', '2027-03-28T00:00:00Z', 2)).toEqual(['2027-03-28T00:30:00.000Z', '2027-03-28T03:30:00.000Z']);
   });
 
+  it('keeps them apart from one day’s hours to the next when clocks jump between the two', () => {
+    // London: the 27th ends at 00:00 and the 28th starts at 03:00, two real hours later
+    expect(runs('03:00', '00:00', 180, 'Europe/London', '2027-03-27T20:00:00Z', 3)).toEqual(['2027-03-27T21:00:00.000Z', '2027-03-28T00:00:00.000Z', '2027-03-28T05:00:00.000Z']);
+    // Lord Howe moves half an hour: 01:45 and 02:45 are then only 30 minutes apart
+    expect(runs('02:45', '01:45', 60, 'Australia/Lord_Howe', '2027-10-02T13:30:00Z', 3)).toEqual(['2027-10-02T14:15:00.000Z', '2027-10-02T15:15:00.000Z', '2027-10-02T16:45:00.000Z']);
+    // Kuwait never changes
+    expect(runs('03:00', '00:00', 180, 'Asia/Kuwait', '2027-03-27T17:00:00Z', 3)).toEqual(['2027-03-27T18:00:00.000Z', '2027-03-27T21:00:00.000Z', '2027-03-28T00:00:00.000Z']);
+  });
+
+  it('still runs a once-a-day window every day across a clock change', () => {
+    expect(runs('08:00', '09:00', 1435, 'Europe/London', '2027-03-27T00:00:00Z', 3)).toEqual(['2027-03-27T08:00:00.000Z', '2027-03-28T07:00:00.000Z', '2027-03-29T07:00:00.000Z']);
+  });
+
   it('runs a time that happens twice once when clocks go back', () => {
     // 31 Oct 2027: 01:30 happens twice, and runs the first time
     expect(runs('00:30', '03:30', 60, 'Europe/London', '2027-10-30T23:00:00Z', 4)).toEqual(['2027-10-30T23:30:00.000Z', '2027-10-31T00:30:00.000Z', '2027-10-31T02:30:00.000Z', '2027-10-31T03:30:00.000Z']);
@@ -99,6 +112,31 @@ describe('hours a clock change skips', () => {
     const cadence = readCadence({ type: 'every', minutes: 20, from: '01:10', to: '01:50' })!;
     expect(iso(firstDue(cadence, 'Europe/London', new Date('2027-03-28T00:00:00Z')))).toBe('2027-03-29T00:10:00.000Z');
   });
+});
+
+describe('hours across a year of clock changes', () => {
+  it('never brings two closer than the hours themselves do, and never names a time outside them', () => {
+    const wrong: string[] = [];
+    for (const zone of ['Europe/London', 'America/Havana', 'Australia/Lord_Howe']) {
+      for (const [from, to] of [['00:00', '23:00'], ['03:00', '00:00'], ['02:45', '01:45'], ['00:30', '03:30']]) {
+        for (const minutes of [60, 180]) {
+          const cadence = readCadence({ type: 'every', minutes, from, to })!;
+          if (cadence.type !== 'every' || !hasHours(cadence)) throw new Error('no hours');
+          const closest = repeatMinutes(cadence)! * 60_000;
+          // The weeks around each change are enough: nothing else moves
+          for (const [first, last] of [['2027-03-01', '2027-04-15'], ['2027-09-25', '2027-11-15']]) {
+            let due = firstDue(cadence, zone, new Date(`${first}T00:00:00Z`))!;
+            while (due < new Date(`${last}T00:00:00Z`)) {
+              const next = nextDue(cadence, zone, due, due)!;
+              if (next.getTime() - due.getTime() < closest || !withinHours(cadence, zone, next)) wrong.push(`${zone} ${from}-${to} every ${minutes}: ${iso(due)} then ${iso(next)}`);
+              due = next;
+            }
+          }
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+  }, 60_000);
 });
 
 describe('isTimeZone', () => {
