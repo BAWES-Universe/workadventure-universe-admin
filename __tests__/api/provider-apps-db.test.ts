@@ -1913,7 +1913,7 @@ run('every App the provider lists, in a real database', () => {
           expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('allowance') } });
         });
         await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
-          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('are paused') } });
+          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('are off right now') } });
         });
         expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toEqual({ ok: true, data: { fine: true } });
       });

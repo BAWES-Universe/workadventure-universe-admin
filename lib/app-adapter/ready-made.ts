@@ -382,7 +382,7 @@ export function appStoppedWords(why: AppStop | 'paused', now: Date = new Date())
   const still = 'Still working: Apps you connected with your own key, and chat with me.';
   if (why === 'not_set') return `Apps that Universe pays for aren’t set up yet, so nothing was done. ${still}`;
   // A Limit of nothing never comes back by itself, so no date is promised
-  if (why === 'paused') return `Apps that Universe pays for are paused. Nothing was done. ${still}`;
+  if (why === 'paused') return `Apps that Universe pays for are off right now, so nothing was done. ${still}`;
   const name = (date: Date, options: Intl.DateTimeFormatOptions) => date.toLocaleDateString('en-GB', { ...options, timeZone: 'UTC' });
   const month = name(now, { month: 'long' });
   const used = why === 'person' ? `Your App allowance for ${month} is used up.` : `The App allowance everyone shares is used up for ${month}.`;
