@@ -6,7 +6,7 @@ import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { LoadError, LoadingRows } from '../components/ds';
 import type { Inbox, ReportTab } from '@/lib/brick-reports';
 import { CaseSummary, useArabic } from './CaseSummary';
-import { screenWords, states } from './brick-reports-words';
+import { figure, screenWords, states } from './brick-reports-words';
 import styles from './brick-reports.module.css';
 
 const TABS: ReportTab[] = ['new', 'working', 'fixed'];
@@ -59,7 +59,7 @@ export default function BrickReportsPage() {
         {TABS.map((state) => (
           <button key={state} type="button" className={styles.tab} aria-pressed={tab === state} onClick={() => setTab(state)} data-testid={`brick-reports-tab-${state}`}>
             {states(ar)[state]}
-            {counts ? ` ${counts[state].toLocaleString()}` : ''}
+            {counts ? ` ${figure(counts[state], ar)}` : ''}
           </button>
         ))}
       </div>

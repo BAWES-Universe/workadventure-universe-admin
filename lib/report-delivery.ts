@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from './db';
-import { RECEIPT_WAIT_MS, type ReportEffect } from './brick-reports';
+import { RECEIPT_WAIT_MS, publicAppName, type ReaderLang, type ReportEffect } from './brick-reports';
+import { reportHeadline } from './report-words';
 import { EVENT_KEY, REPORT_TOOLS, VERSION, reportTool, reasonsFor, versionAtLeast } from './report-codes';
 
 const active = { takenBackAt: null, deliveredAt: { not: null } };
@@ -59,9 +60,9 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
   // The owner can have several Bricks, but only one transaction per problem and release.
   const lease = new Date(now.getTime() + RECEIPT_WAIT_MS);
   // `idea` picks the words: an idea that was built is not a problem that was fixed
-  const rows = await prisma.$queryRaw<Array<{ key: string; botId: string; address: string; release: string; idea: boolean }>>`
+  const rows = await prisma.$queryRaw<Array<{ key: string; botId: string; address: string; release: string; idea: boolean; problemId: string; lang: ReaderLang | null }>>`
     WITH eligible AS (
-      SELECT n.created_at, n.bot_id, u.matrix_chat_id, p.release, p.kind = 'idea' AS idea,
+      SELECT n.created_at, n.bot_id, n.owner_hash, p.id AS problem_id, u.matrix_chat_id, p.release, p.kind = 'idea' AS idea,
              encode(sha256(convert_to(p.id || '|' || p.release || '|' || u.id,'UTF8')), 'hex') AS key
       FROM brick_report_notes n
       JOIN brick_report_problems p ON p.id = n.problem_id
@@ -81,9 +82,33 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
       WHERE brick_report_notices.sent_at IS NULL AND brick_report_notices.lease <= ${now}
       RETURNING key
     )
-    SELECT key, bot_id AS "botId", matrix_chat_id AS address, release, idea
+    SELECT key, bot_id AS "botId", matrix_chat_id AS address, release, idea, problem_id AS "problemId",
+           (SELECT o.context->>'lang' FROM brick_report_notes o
+            WHERE o.owner_hash = candidate.owner_hash AND o.taken_back_at IS NULL AND o.context->>'lang' IN ('ar', 'en')
+            ORDER BY o.created_at DESC LIMIT 1) AS lang
     FROM candidate JOIN claimed USING (key)`;
-  return rows[0] ?? claimSuggestionNotice(held, lease, now);
+  if (!rows[0]) return claimSuggestionNotice(held, lease, now);
+  const { problemId, lang, ...notice } = rows[0];
+  const title = notice.idea ? undefined : await noticeTitle(problemId);
+  return { ...notice, ...(lang ? { lang } : {}), ...(title ? { title } : {}) };
+}
+
+/**
+ * The problem's name for its fix notice, from our own fixed words only (never a chat's or a report's). None for an earlier report with no
+ * reason code, for "the person was unhappy", or for an App with no public name: the notice then says "A problem you reported".
+ */
+async function noticeTitle(problemId: string): Promise<{ en: string; ar: string } | undefined> {
+  try {
+    const problem = await prisma.brickReportProblem.findUnique({ where: { id: problemId }, select: { code: true, failure: true, operation: true, area: true } });
+    if (!problem?.code || problem.failure === 'corrected' || !reasonsFor(problem.operation, problem.failure).includes(problem.code)) return undefined;
+    const tool = reportTool(problem.operation);
+    const appName = await publicAppName(problem.operation);
+    if (tool === 'app' && !appName) return undefined;
+    const words = { code: problem.code, tool, failure: problem.failure, area: problem.area, appName };
+    return { en: reportHeadline(words), ar: reportHeadline(words, true) };
+  } catch {
+    return undefined;
+  }
 }
 
 /**

@@ -511,13 +511,28 @@ export async function addReportWords(id: string, key: string, words: unknown, no
   return done.count > 0 ? { added: true, words: clean } : { added: false, reason: 'taken_back' };
 }
 
+/** The two languages a fix notice can be written in. */
+export type ReaderLang = 'ar' | 'en';
+
+/** Arabic readers get Arabic; a reader of any other language gets English, as the screens do; unknown is neither. */
+export function readerLang(acceptLanguage: string | null): ReaderLang | undefined {
+  const first = /^\s*([a-z]{2,3})(?![a-z])/i.exec(acceptLanguage ?? '')?.[1]?.toLowerCase();
+  return first ? (first === 'ar' ? 'ar' : 'en') : undefined;
+}
+
 export type NoteStatus = { state: 'live' | 'taken_back'; words: string; canTakeBack: boolean; receipt?: { reference: string; status: string; frequency: string; symptom?: string } } | { state: 'not_found' };
 
 /** What became of a note, for whoever holds its key (another device, a fresh chat): still there or taken back, and the words it holds. */
-export async function reportNoteStatus(id: string, key: string, now: Date = new Date()): Promise<NoteStatus> {
+export async function reportNoteStatus(id: string, key: string, now: Date = new Date(), lang?: ReaderLang): Promise<NoteStatus> {
   const row = await noteFor(id, key);
   if (!row) return { state: 'not_found' };
   if (row.takenBackAt) return { state: 'taken_back', words: '', canTakeBack: false };
+  // Kept only on an owner's note, so the notice that it was fixed can be in the language they read it in
+  if (lang) {
+    await prisma.$executeRaw`
+      UPDATE brick_report_notes SET context = (CASE WHEN jsonb_typeof(context) = 'object' THEN context ELSE '{}'::jsonb END) || jsonb_build_object('lang', ${lang}::text)
+      WHERE id = ${id} AND taken_back_at IS NULL AND owner_hash IS NOT NULL`;
+  }
   // The chat holds the key, so its receipt arrived: it is never withdrawn as lost
   await acceptNote(row, now);
   const active = await prisma.brickReportNote.findFirst({
@@ -747,8 +762,14 @@ const countsOf = (row: CountRow) =>
     cameBack: row.came_back,
   });
 
+/** One App's public name, for a fix notice; null when no list knows it. */
+export async function publicAppName(operation: string): Promise<string | null> {
+  if (!operation.startsWith('app:')) return null;
+  return (await appNamesOf([{ operation }])).get(operation.slice(4)) ?? null;
+}
+
 /** The public names of the Apps these problems are kept under. A list that can't be read leaves them unnamed: the inbox still opens. */
-async function appNamesOf(rows: CountRow[]): Promise<Map<string, string>> {
+async function appNamesOf(rows: Array<{ operation: string }>): Promise<Map<string, string>> {
   const keys = [...new Set(rows.filter((row) => row.operation.startsWith('app:')).map((row) => row.operation.slice(4)))];
   const names = new Map<string, string>();
   if (keys.length === 0) return names;

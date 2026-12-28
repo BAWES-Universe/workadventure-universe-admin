@@ -89,16 +89,46 @@ it('a pasted link must carry this report’s mark', async () => {
   expect(await verifiedReportIssue('operator', url(3), draft.mark)).toBe(true);
 });
 
-it('says to open it by hand only when nothing was sent or GitHub plainly refused', async () => {
+it('says to open it by hand only once it has seen that no issue is there', async () => {
   jest.mocked(existingGitHub).mockResolvedValueOnce(null);
+  notSearched().mockResolvedValueOnce(answers([]));
   expect(await createReportIssue('operator', draft)).toBe('no_github');
   jest.mocked(tokenForRepo).mockResolvedValueOnce({ status: 'reconnect', reason: 'x' } as never);
+  notSearched().mockResolvedValueOnce(answers([]));
   expect(await createReportIssue('operator', draft)).toBe('no_github');
-  expect(api).not.toHaveBeenCalled();
-  api.mockResolvedValueOnce(answers({ message: 'Not Found' }, 404));
-  expect(await createReportIssue('operator', draft)).toBe('no_github');
+  // The public repository was read without a token, and nothing was written
+  expect(api.mock.calls.every(([token, , init]) => token === null && !init)).toBe(true);
   notSearched().mockResolvedValueOnce(answers([])).mockResolvedValueOnce(answers({ message: 'Resource not accessible' }, 403));
   expect(await createReportIssue('operator', draft)).toBe('no_github');
+});
+
+it('finds the issue an earlier press opened, though the connection is gone or refused since', async () => {
+  jest.mocked(existingGitHub).mockResolvedValueOnce(null);
+  api.mockResolvedValueOnce(found([listed(3)]));
+  expect(await createReportIssue('operator', draft)).toEqual({ issue: url(3) });
+  api.mockResolvedValueOnce(answers({ message: 'Resource not accessible' }, 403)).mockResolvedValueOnce(found([listed(3)]));
+  expect(await createReportIssue('operator', draft)).toEqual({ issue: url(3) });
+  expect(api).toHaveBeenLastCalledWith(null, expect.stringContaining('/search/issues?'));
+});
+
+it('a lookup that fails or is rejected does not show that no issue is there', async () => {
+  jest.mocked(existingGitHub).mockResolvedValue(null);
+  for (const answer of [answers({ message: 'rate limit' }, 403, true), answers({ message: 'Validation Failed' }, 422), answers(null, 502)]) {
+    api.mockReset();
+    api.mockResolvedValueOnce(answer);
+    expect(await createReportIssue('operator', draft)).toBe('unavailable');
+    api.mockReset();
+    notSearched().mockResolvedValueOnce(answer);
+    expect(await createReportIssue('operator', draft)).toBe('unavailable');
+    api.mockReset();
+    api.mockResolvedValueOnce(answer);
+    expect(await createReportIssue('operator', draft, url(5))).toBe('unavailable');
+  }
+  jest.mocked(existingGitHub).mockResolvedValue({ id: 'conn' });
+  jest.mocked(tokenForRepo).mockResolvedValueOnce({ status: 'unavailable' } as never);
+  api.mockReset();
+  expect(await createReportIssue('operator', draft)).toBe('unavailable');
+  expect(api).not.toHaveBeenCalled();
 });
 
 it('asks for another press when GitHub did not answer clearly, and creates nothing it can’t check first', async () => {

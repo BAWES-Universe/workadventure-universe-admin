@@ -2,7 +2,7 @@
  * Brick reports (mock "Brick reports inbox"): the cleaning every note goes through, how alike two titles read, and the priority with its
  * reasons. No database needed.
  */
-import { reportSentence } from '@/lib/report-words';
+import { reportHeadline, reportSentence } from '@/lib/report-words';
 import { OPERATION_PATTERN, REPORT_AREAS, REPORT_FAILURES, TEXT_MAX, TITLE_MAX, cleanReportText, priorityOf, reportTitle } from '@/lib/brick-reports';
 import { AREA_WORDS } from '@/app/admin/brick-reports/brick-reports-words';
 import { versionAtLeast } from '@/lib/report-codes';
@@ -172,7 +172,11 @@ describe('report sentences', () => {
     // An App's name is put in as it is written, whatever signs it holds
     expect(reportSentence({ ...words, code: 'app_http_400', tool: 'app', failure: 'failed', appName: 'Price $$ $&' })).toContain('Price $$ $&');
     expect(reportSentence({ ...words, tool: 'app', failure: 'corrected' })).toBe('While using Gmail, the person corrected the Brick.');
-    expect(reportSentence({ ...words, tool: 'read_page', failure: 'timed_out' })).toBe('While reading a web page, the step took too long.');
+    expect(reportSentence({ ...words, tool: 'read_page', failure: 'timed_out' })).toBe('Reading a web page took too long.');
+    expect(reportSentence({ ...words, tool: 'read_page', failure: 'timed_out' }, true)).toBe('استغرقت خطوة قراءة صفحة ويب وقتًا أطول من اللازم.');
+    // An App with no public name has its capital only at the start of a line
+    expect(reportHeadline({ ...words, code: 'app_failed', tool: 'app', failure: 'failed', appName: null })).toBe('A step using an App failed');
+    expect(reportHeadline({ ...words, code: 'app_http_400', tool: 'app', failure: 'failed', appName: null })).toBe('An App rejected the request');
   });
 });
 

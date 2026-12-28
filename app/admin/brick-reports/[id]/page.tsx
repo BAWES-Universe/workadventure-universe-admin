@@ -133,7 +133,7 @@ export default function BrickReportPage() {
         <div className={styles.meta}>
           <b>{states(ar)[problem.state]}</b>
           <span>{t.firstSeen} <bdi>{day(problem.firstSeenAt, ar)}</bdi></span>
-          {problem.knownKeys > 0 && <span>{t.ownKey} <bdi>{problem.ownKeys}/{problem.knownKeys}</bdi></span>}
+          {problem.knownKeys > 0 && <span>{t.ownKeyOf(problem.ownKeys, problem.knownKeys)}</span>}
           {problem.issue && <a href={problem.issue} target="_blank" rel="noreferrer">{t.linkedIssue}</a>}
         </div>
         <CaseSummary p={problem} ar={ar} explain />
@@ -152,7 +152,7 @@ export default function BrickReportPage() {
         <div className={styles.btns}>
           {problem.state === 'new' && suggestion && <button type="button" disabled={moving} className={`${styles.tab} ${styles.go}`} data-testid="brick-suggestion-working" onClick={() => void move('working')}>{t.workingOnIt}</button>}
           {problem.state === 'new' && !earlier && !suggestion && <button type="button" className={`${styles.tab} ${styles.go}`} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => togglePreview(!preview)}>{t.openAnIssue}</button>}
-          {!suggestion && <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => setCopied(true)).catch(() => setMoveFailed(true))}>
+          {!suggestion && <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => { setCopied(true); setMoveFailed(false); }).catch(() => setMoveFailed(true))}>
             {copied ? t.copied : t.copyForAnAgent}
           </button>}
           {earlier && problem.state === 'new' && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-earlier-working" onClick={() => void move('working')}>{t.workingOnIt}</button>}
@@ -184,7 +184,7 @@ export default function BrickReportPage() {
           <p>{suggestion ? t.theSenderIsSent : t.eachReportingOwnerIs}</p>
           <form className={styles.editor} onSubmit={(e) => { e.preventDefault(); void move('fixed'); }}>
             <label htmlFor="release">{t.fixRelease}</label>
-            <input id="release" dir="ltr" required value={release} placeholder="v1.44.3" onChange={(e) => setRelease(e.target.value)} />
+            <input id="release" dir="ltr" required value={release} placeholder="v0.6.0" onChange={(e) => setRelease(e.target.value)} />
             {suggestion && <>
               <label htmlFor="now-words">{t.finishYouCanNow}</label>
               <input id="now-words" dir="auto" maxLength={120} required={problem.wantsToHear} value={nowWords} placeholder={t.sortFilesByDate} onChange={(e) => setNowWords(e.target.value)} />

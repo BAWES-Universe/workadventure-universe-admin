@@ -3,7 +3,7 @@ import { useSyncExternalStore } from 'react';
 import type { ProblemRow } from '@/lib/brick-reports';
 import { reportHeadline, reportSentence } from '@/lib/report-words';
 import styles from './brick-reports.module.css';
-import { countOf, screenWords, states } from './brick-reports-words';
+import { countOf, figure, screenWords, states } from './brick-reports-words';
 
 export function useArabic() {
   return useSyncExternalStore(
@@ -26,7 +26,8 @@ export const wordsOf = (p: ProblemRow) => ({ code: p.code ?? '', tool: p.operati
 export function CaseSummary({ p, ar, explain = false }: { p: ProblemRow; ar: boolean; explain?: boolean }) {
   const max = Math.max(1, ...p.trend);
   const t = screenWords(ar);
-  // An earlier report has no code: its own title (fixed words) says which area and failure it is; "Earlier report" is a badge beside it
+  // An earlier report has no code: its own title (fixed words) says which area and failure it is; "Earlier report" is a badge beside it.
+  // That title was kept in English, so in Arabic it is made again from our own fixed words
   const sentence = explain && p.code ? reportSentence(wordsOf(p), ar) : '';
   return <>
     <div className={styles.meta}>
@@ -38,20 +39,20 @@ export function CaseSummary({ p, ar, explain = false }: { p: ProblemRow; ar: boo
       {p.rising && <span>{t.rising}</span>}
       {!p.suggestion && <bdi dir="ltr">{p.operationKey} · {p.code ?? p.failure}</bdi>}
     </div>
-    <h2 className={styles.title} dir="auto">{p.code ? reportHeadline(wordsOf(p), ar) : p.title}</h2>
+    <h2 className={styles.title} dir="auto">{p.code || (ar && !p.suggestion) ? reportHeadline(wordsOf(p), ar) : p.title}</h2>
     {sentence && <p>{sentence}</p>}
     <div className={styles.summary}>
       <div className={styles.meta}>
         <b>{countOf.reports(p.times, ar)}</b>
         <span>{countOf.events(p.events, ar)}</span>
         <span><bdi>{countOf.bricks(p.bricks, ar)}</bdi> · <bdi>{countOf.people(p.people, ar)}</bdi></span>
-        <span>{t.retried} {p.retried}</span>
+        <span>{t.retried} {figure(p.retried, ar)}</span>
         <span>{t.version} <bdi>{p.version ?? '—'}</bdi></span>
         <span>{t.lastSeen} <bdi>{day(p.lastSeenAt, ar)}</bdi></span>
       </div>
       <div>
-        <div className={styles.trend} role="img" aria-label={p.trend.join(', ')}>
-          {p.trend.map((n,i) => <i key={i} title={String(n)} style={{height: n/max*100+'%', opacity:n ? 1 : 0.25}} />)}
+        <div className={styles.trend} role="img" aria-label={p.trend.map((n) => figure(n, ar)).join(ar ? '، ' : ', ')}>
+          {p.trend.map((n,i) => <i key={i} title={figure(n, ar)} style={{height: n/max*100+'%', opacity:n ? 1 : 0.25}} />)}
         </div>
         <span className={styles.note}>{t.last14Days}</span>
       </div>

@@ -35,8 +35,8 @@ export async function verifiedReportIssue(owner: string, url: string, mark: stri
 }
 
 /**
- * `no_github`: nothing was opened and their connection can't do it, so opening it by hand is safe. `unavailable`: GitHub did not answer
- * clearly, so it may or may not exist; pressing Create again finds it by its mark and never opens a second.
+ * `no_github`: no issue carries the mark and their connection can't open one, so opening it by hand is safe. `unavailable`: GitHub did not
+ * answer clearly, so it may or may not exist; pressing Create again finds it by its mark and never opens a second.
  */
 export type CreatedIssue = { issue: string } | 'no_github' | 'unavailable';
 
@@ -64,20 +64,25 @@ export async function createReportIssue(
   try {
     if (late()) return 'unavailable';
     const token = await operatorToken(owner);
-    if (token?.status !== 'ok') return token?.status === 'unavailable' ? 'unavailable' : 'no_github';
+    if (token?.status === 'unavailable') return 'unavailable';
+    const own = token?.status === 'ok' ? token.token : null;
+    // The repository is public: with no connection, or one that is refused, what is already there can still be looked for
+    const read = async <T>(path: string) => {
+      if (late()) return null;
+      const answer = await gitHubRequest<T>(own, path);
+      if (answer.ok || !own || refused(answer) !== 'no_github' || late()) return answer;
+      return gitHubRequest<T>(null, path);
+    };
     const before = linked ? numberOf(linked) : null;
     if (before) {
-      if (late()) return 'unavailable';
-      const one = await gitHubRequest<Listed>(token.token, ISSUES + '/' + before);
-      if (one.ok && carries(one.data, mark)) return { issue: PREFIX + before };
-      if (!one.ok && one.status !== 404 && one.status !== 410) return refused(one);
+      const one = await read<Listed>(ISSUES + '/' + before);
+      if (one?.ok && carries(one.data, mark)) return { issue: PREFIX + before };
+      if (!one || (!one.ok && one.status !== 404 && one.status !== 410)) return 'unavailable';
     }
 
-    if (late()) return 'unavailable';
     const query = `repo:${REPORT_REPO} is:issue is:open in:body "${mark}"`;
-    const searched = await gitHubRequest<Found>(token.token, '/search/issues?per_page=100&q=' + encodeURIComponent(query));
-    if (!searched.ok) return refused(searched);
-    if (!Array.isArray(searched.data?.items)) return 'unavailable';
+    const searched = await read<Found>('/search/issues?per_page=100&q=' + encodeURIComponent(query));
+    if (!searched?.ok || !Array.isArray(searched.data?.items)) return 'unavailable';
     const match = searched.data.items.find((one) => carries(one, mark));
     if (match) return found(match);
     // A search GitHub cut short, or one with more than a page of matches, has not ruled it out
@@ -87,16 +92,18 @@ export async function createReportIssue(
     const oldest = Math.max(Date.now() - DAY, since ? Date.parse(since) - DAY : 0);
     let all = false;
     for (let page = 1; page <= PAGES && !all; page++) {
-      if (late()) return 'unavailable';
-      const listed = await gitHubRequest<Listed[]>(token.token, ISSUES + '?state=all&sort=created&direction=desc&per_page=100&page=' + page);
-      if (!listed.ok || !Array.isArray(listed.data)) return refused(listed);
+      const listed = await read<Listed[]>(ISSUES + '?state=all&sort=created&direction=desc&per_page=100&page=' + page);
+      if (!listed?.ok || !Array.isArray(listed.data)) return 'unavailable';
       const same = listed.data.find((one) => carries(one, mark));
       if (same) return found(same);
       all = listed.data.length < 100 || Date.parse(listed.data[listed.data.length - 1].created_at ?? '') < oldest;
     }
     // Not all of the recent ones seen: it may be there, so nothing is opened
-    if (!all || late()) return 'unavailable';
-    const made = await gitHubRequest<Listed>(token.token, ISSUES, { method: 'POST', body: { title, body } });
+    if (!all) return 'unavailable';
+    // None is there
+    if (!own) return 'no_github';
+    if (late()) return 'unavailable';
+    const made = await gitHubRequest<Listed>(own, ISSUES, { method: 'POST', body: { title, body } });
     if (!made.ok) return refused(made);
     return found(made.data);
   } catch {
