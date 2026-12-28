@@ -31,8 +31,11 @@ export interface McpOAuthConfig {
   reconnectRequired?: { at: string; reason: string } | null;
   /** Set when the App takes the client's secret only as a Basic header. */
   tokenAuthMethod?: string | null;
-  /** The client the stored tokens were issued to, while a new client waits for the person to sign in again. */
-  issuedTo?: ClientCredentials | null;
+  /**
+   * A changed setup waiting for the person to sign in again. Everything beside it is what the stored tokens came with, and is what renews
+   * and takes them back until then.
+   */
+  next?: McpOAuthConfig | null;
   [key: string]: unknown;
 }
 
@@ -41,6 +44,9 @@ export interface ClientCredentials {
   clientSecret?: string | null;
   tokenAuthMethod?: string | null;
 }
+
+/** What a new sign-in is made with: the setup waiting for it, when there is one. */
+export const setupForSignIn = <T extends { next?: unknown }>(config: T): T => (config.next && typeof config.next === 'object' ? (config.next as T) : config);
 
 /**
  * Says who the client is at a token address: the secret as a Basic header when the App takes only that (RFC 6749 2.3.1), else in the

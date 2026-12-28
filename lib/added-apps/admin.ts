@@ -168,7 +168,7 @@ const shown = (tool: ListedTool): CheckedAction => ({ name: tool.name, title: to
 
 /** Why the sign-in of an App added here could not be set up. */
 function whyNot(prepared: Exclude<PreparedSignIn, { status: 'ok' }>, name: string, cannot: 'added' | 'used'): string {
-  if (prepared.status === 'refused') return prepared.message;
+  if (prepared.status === 'refused' || prepared.status === 'changed') return prepared.message;
   if (prepared.status === 'register') return `${name} needs a Client ID. Add it under Advanced.`;
   return `Its sign-in page isn’t secure (https), so it can’t be ${cannot}.`;
 }

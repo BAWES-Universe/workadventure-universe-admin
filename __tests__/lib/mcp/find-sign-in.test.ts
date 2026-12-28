@@ -107,6 +107,33 @@ describe('an address that sends elsewhere', () => {
   });
 });
 
+describe('what is read about a sign-in', () => {
+  const metadata = { authorization_endpoint: 'https://acme.com/authorize', token_endpoint: 'https://acme.com/token' };
+
+  it('is given up past the size a sign-in description could be', async () => {
+    expect(await find({ padding: 'a'.repeat(600 * 1024) })).toBeNull();
+  });
+
+  it('keeps the page for developers that a refusal names', async () => {
+    const found = await findSignIn('https://mcp.acme.com/mcp', async (_url, init) =>
+      init?.method === 'POST' ? json({ error: { data: { ...metadata, service_documentation: 'https://acme.com/developers' } } }, 401) : new Response('', { status: 404 }),
+    );
+    expect(found).toMatchObject({ source: 'mcp_401', documentationUrl: 'https://acme.com/developers' });
+  });
+
+  it.each([
+    ['before its path, as the standard has it', 'https://acme.com/.well-known/oauth-authorization-server/tenant'],
+    ['after its path, as some have it', 'https://acme.com/tenant/.well-known/oauth-authorization-server'],
+  ])('is found for a sign-in server with a path, the well-known part %s', async (_what, page) => {
+    const found = await findSignIn('https://mcp.acme.com/mcp', async (url, init) => {
+      if (init?.method === 'POST') return new Response('', { status: 401, headers: { 'WWW-Authenticate': 'Bearer resource_metadata="https://mcp.acme.com/resource"' } });
+      if (url === 'https://mcp.acme.com/resource') return json({ authorization_servers: ['https://acme.com/tenant'] });
+      return url === page ? json(metadata) : new Response('', { status: 404 });
+    });
+    expect(found?.tokenUrl).toBe('https://acme.com/token');
+  });
+});
+
 describe('registering at an App', () => {
   const found = (over: Partial<FoundSignIn> = {}): FoundSignIn => ({
     authorizeUrl: 'https://acme.com/authorize',
@@ -114,6 +141,7 @@ describe('registering at an App', () => {
     registrationEndpoint: 'https://acme.com/register',
     scopesSupported: null,
     authMethodsSupported: ['none'],
+    grantTypesSupported: null,
     revocationUrl: null,
     documentationUrl: null,
     issuer: null,

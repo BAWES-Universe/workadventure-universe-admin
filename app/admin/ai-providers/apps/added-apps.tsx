@@ -88,8 +88,8 @@ type Link =
   | { state: 'idle' | 'looking' | 'not_found' | 'refused' | 'failed' }
   /** A link to use as it is: typed as a link, or found for a website and confirmed. */
   | { state: 'address'; address: string; found?: Found; name?: string }
-  /** Found for a website: nothing is checked until it is confirmed. */
-  | { state: 'website'; found: Found };
+  /** Found for a website: nothing is checked until it is confirmed. How people use it may not be known yet. */
+  | { state: 'website'; found: Pick<Found, 'serverUrl' | 'name' | 'logo'> & { auth?: Found['auth'] } };
 
 /**
  * The MCP link for what is typed. A link typed as one is used as given; one found for a website has to be confirmed first, so that
@@ -118,7 +118,11 @@ function useLink(typed: string, known: string): [Link, () => void] {
         });
         const found = response.ok ? ((await response.json()) as FindLinkResult) : null;
         if (found?.status === 'found') link = found.foundBy === 'given' ? { state: 'address', address: found.serverUrl, found } : { state: 'website', found };
-        else if (found?.status === 'unknown') link = { state: 'address', address: found.serverUrl, name: found.name };
+        else if (found?.status === 'unknown') {
+          // The finder could not tell how it works. Typed as it stands it is used as given; found for a website it is confirmed first
+          const typedOne = found.serverUrl === (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+          link = typedOne ? { state: 'address', address: found.serverUrl, name: found.name } : { state: 'website', found: { serverUrl: found.serverUrl, name: found.name, logo: null } };
+        }
         else if (found) link = { state: found.status };
       } catch {
         // Said as a search that failed
@@ -314,6 +318,9 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
       if (done) {
         await onSaved();
         onClose();
+      } else if (tokenHost) {
+        // Where sign-ins finish may be what moved: looked at again, so the next save goes by what is shown
+        checkAgain();
       }
     } catch {
       setError(words.saveFailed);

@@ -119,3 +119,45 @@ it('still takes a link with an unusual path, once the admin says so', async () =
   await settle();
   expect(sent('/api/admin/added-apps/check').at(-1)).toMatchObject({ serverUrl: 'https://songs.example/api/tools' });
 });
+
+it('asks before using a link found for a website, also when it did not say how it works', async () => {
+  found = { status: 'unknown', serverUrl: 'https://mcp.songs.example/mcp', name: 'Songs' };
+  type('apps-added-address', 'songs.example');
+  await settle();
+  await settle();
+  expect(screen.getByTestId('apps-added-found').textContent).toContain('https://mcp.songs.example/mcp');
+  expect(sent('/api/admin/added-apps/check')).toEqual([]);
+  expect((screen.getByTestId('apps-added-save') as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByTestId('apps-added-use-link'));
+  await settle();
+  expect(sent('/api/admin/added-apps/check').at(-1)).toMatchObject({ serverUrl: 'https://mcp.songs.example/mcp' });
+});
+
+it('uses a typed link that did not say how it works as it stands', async () => {
+  found = { status: 'unknown', serverUrl: 'https://songs.example/mcp', name: 'Songs' };
+  type('apps-added-address', 'songs.example/mcp');
+  await settle();
+  await settle();
+  expect(screen.queryByTestId('apps-added-found')).toBeNull();
+  expect(sent('/api/admin/added-apps/check').at(-1)).toMatchObject({ serverUrl: 'https://songs.example/mcp' });
+});
+
+it('looks again at where sign-ins finish when a save is refused', async () => {
+  found = { ...website, auth: 'signIn', foundBy: 'given' };
+  let host = 'codes.first.example';
+  fetchMock.mockImplementation((path: string) => {
+    if (path.endsWith('/find-link')) return ok(found);
+    if (path.endsWith('/check')) return ok({ status: 'reached', actions: [], signIn: true, needsKey: false, tokenHost: host, tokenElsewhere: true });
+    return Promise.resolve({ ok: false, status: 422, json: () => Promise.resolve({ error: 'The sign-in at this address changed since it was checked. Check it again.' }) });
+  });
+  type('apps-added-address', 'https://mcp.songs.example/mcp');
+  await settle();
+  await settle();
+  type('apps-added-blurb', 'Songs');
+  host = 'codes.second.example';
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('apps-added-save'));
+  });
+  await settle();
+  expect(screen.getByTestId('apps-added-elsewhere').textContent).toContain('codes.second.example');
+});

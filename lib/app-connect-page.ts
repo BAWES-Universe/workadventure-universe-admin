@@ -60,7 +60,7 @@ async function readyMadeActions(key: string): Promise<'changes' | 'reads' | null
 export async function readConnectPage(key: string, now: Date = new Date()): Promise<ConnectPageView | null> {
   const [view, app] = await Promise.all([readOwnSignIn(key), resolveApp(key)]);
   if (!view || !app || !view.available) return null;
-  const [connected, uses, actions, kept] = await Promise.all([connectedPeople(key), usesThisMonth(key, now), readyMadeActions(key), prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, enabled: true }, select: { authConfig: true } })]);
+  const [connected, uses, actions, kept] = await Promise.all([connectedPeople(key), usesThisMonth(key, now), readyMadeActions(key), prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, ownSignInOn: true }, select: { authConfig: true } })]);
   const ended = await codesEnded(key, kept?.authConfig ?? null);
   return {
     ...view,

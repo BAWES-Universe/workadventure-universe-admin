@@ -35,14 +35,14 @@ const CARD_PATHS = ['/.well-known/mcp-server-card', '/.well-known/mcp/server-car
 
 const limit = (overall: AbortSignal): AbortSignal => AbortSignal.any([overall, AbortSignal.timeout(REQUEST_MS)]);
 
-/** A request that follows a few redirects, each one checked like the first. */
-async function ask(url: string, init: { method?: string; headers?: Record<string, string>; body?: string }, signal: AbortSignal, httpsOnly: boolean): Promise<Response> {
+/** A request that follows a few redirects, each one checked like the first, and says which address answered. */
+async function ask(url: string, init: { method?: string; headers?: Record<string, string>; body?: string }, signal: AbortSignal, httpsOnly: boolean): Promise<{ response: Response; from: string }> {
   let next = url;
   for (let hop = 0; ; hop += 1) {
     if (!isAllowedServerUrl(next) || (httpsOnly && !next.startsWith('https://'))) throw new Error('Address not allowed');
     const response = await pinnedFetch(next, { ...init, signal });
     const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
-    if (!location) return response;
+    if (!location) return { response, from: next };
     await response.body?.cancel().catch(() => undefined);
     if (hop >= MAX_HOPS) throw new Error('Too many redirects');
     next = new URL(location, next).toString();
@@ -73,7 +73,7 @@ async function start(response: Response, enough: (text: string) => boolean = () 
 
 async function json(url: string, overall: AbortSignal): Promise<unknown> {
   try {
-    const response = await ask(url, { headers: { accept: 'application/json' } }, limit(overall), true);
+    const { response } = await ask(url, { headers: { accept: 'application/json' } }, limit(overall), true);
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       return null;
@@ -92,14 +92,44 @@ type Answer = 'open' | 'auth' | 'unauthorized' | 'denied' | 'no';
 
 const refused = (answer: Answer): boolean => answer === 'unauthorized' || answer === 'denied';
 
+const KNOCK_ID = 'find';
+/** How long ending the session a knock opened may take. */
+const END_MS = 2_000;
+
+/** True once the text holds the successful answer to the knock: as JSON, or as one event of an event stream. */
+function initialized(text: string): boolean {
+  const data = text
+    .split(/\r\n\r\n|\n\n|\r\r/)
+    .map((event) => event.split(/\r\n|\r|\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).replace(/^ /, '')).join('\n'))
+    .filter(Boolean);
+  return [text, ...data].some((one) => {
+    try {
+      const message = record(JSON.parse(one));
+      return message.jsonrpc === '2.0' && message.id === KNOCK_ID && typeof record(message.result).protocolVersion === 'string';
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** A server that keeps sessions is told this one is over. Never fails. */
+async function end(url: string, session: string): Promise<void> {
+  try {
+    const response = await pinnedFetch(url, { method: 'DELETE', headers: { 'mcp-session-id': session }, signal: AbortSignal.timeout(END_MS) });
+    await response.body?.cancel();
+  } catch {
+    // It runs out by itself
+  }
+}
+
 async function knock(url: string, overall: AbortSignal): Promise<Answer> {
   try {
-    const response = await ask(
+    const { response, from } = await ask(
       url,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 'find', method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'universe', version: '1.0.0' } } }),
+        body: JSON.stringify({ jsonrpc: '2.0', id: KNOCK_ID, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'universe', version: '1.0.0' } } }),
       },
       limit(overall),
       false,
@@ -113,8 +143,10 @@ async function knock(url: string, overall: AbortSignal): Promise<Answer> {
       await response.body?.cancel().catch(() => undefined);
       return 'no';
     }
-    const said = (text: string) => text.includes('"jsonrpc"');
-    return said(await start(response, said)) ? 'open' : 'no';
+    const answer = initialized(await start(response, initialized)) ? 'open' : 'no';
+    const session = response.headers.get('mcp-session-id');
+    if (session) await end(from, session);
+    return answer;
   } catch {
     return 'no';
   }
@@ -134,13 +166,16 @@ async function within<T, F>(work: Promise<T>, signal: AbortSignal, otherwise: F)
   }
 }
 
-async function authOf(url: string, answer: Answer, overall: AbortSignal): Promise<LinkAuth> {
+/** How a link that answered is signed in to, or null when the check that would tell did not finish. */
+async function authOf(url: string, answer: Answer, overall: AbortSignal): Promise<LinkAuth | null> {
   let challenge: string | null = null;
   if (answer === 'open') {
     // Some answer the first message to anyone and ask for the sign-in at the next one
-    const tried = await within(testMcpConnection({ serverUrl: url, authType: 'none', authConfig: null }, { signal: overall }), overall, null);
-    if (!tried || (tried.status !== 401 && tried.status !== 403)) return 'none';
-    challenge = tried.wwwAuthenticate ?? null;
+    const onChallenge = (sent: string) => (challenge = sent);
+    const tried = await within(testMcpConnection({ serverUrl: url, authType: 'none', authConfig: null }, { signal: overall, onChallenge }), overall, null);
+    // "No sign-in" is said only of a link that listed its tools without one
+    if (tried?.success) return 'none';
+    if (!tried || (tried.status !== 401 && tried.status !== 403)) return null;
   }
   const fetcher: DiscoveryFetch = (address, init) => pinnedFetch(address, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, overall]) : limit(overall) });
   const found = await within(findSignIn(url, fetcher, { challenge }).catch(() => null), overall, null);
@@ -154,7 +189,8 @@ function addressOf(typed: string): { text: string; url: URL } | null {
   const text = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
     const url = new URL(text);
-    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password || !url.hostname.includes('.')) return null;
+    // A name with a dot in it, or an IPv6 address written in its brackets
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password || !(url.hostname.includes('.') || url.hostname.startsWith('['))) return null;
     return { text, url };
   } catch {
     return null;
@@ -166,6 +202,8 @@ const looksLikeLink = (url: URL): boolean => /(^|\/)(mcp|sse)(\/|$)/i.test(url.p
 /** The names a website goes by: the host typed (without www) and the domain it belongs to (`app.asana.com` is Asana's `asana.com`). */
 function sitesOf(url: URL): string[] {
   const host = url.hostname.toLowerCase().replace(/^www\./, '');
+  // A numbered IPv6 address is no site to look anything up for
+  if (host.startsWith('[')) return [];
   const domain = parse(host, { allowPrivateDomains: true }).domain;
   return [...new Set(domain ? [host, domain] : [])];
 }
@@ -204,7 +242,7 @@ function remoteOf(entry: unknown, base?: string): string | null {
 async function fromList(sites: string[]): Promise<Candidate[]> {
   const entries = await prisma.appCatalogEntry.findMany({
     // An App used with Universe's key keeps its address to Orbit: it is never handed to whoever asks about its website
-    where: { enabled: true, OR: [{ access: null }, { access: { not: 'universe' } }] },
+    where: { AND: [{ OR: [{ enabled: true }, { ownSignInOn: true }] }, { OR: [{ access: null }, { access: { not: 'universe' } }] }] },
     select: { name: true, serverUrl: true },
     orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
   });
@@ -256,6 +294,7 @@ async function foundAs(candidate: Candidate, answer: Answer, overall: AbortSigna
     candidate.name ? Promise.resolve(candidate.name) : Promise.resolve(nameFromAddress(candidate.serverUrl)),
   ]);
   const name = listed ?? new URL(candidate.serverUrl).host;
+  if (!auth) return { status: 'unknown', serverUrl: candidate.serverUrl, name };
   const app = await prisma.providerApp.findFirst({ where: { nameKey: name.toLowerCase(), duplicateOf: null, logoUrl: { not: null } }, select: { key: true } });
   return { status: 'found', serverUrl: candidate.serverUrl, auth, name, logo: app ? logoPath(app.key) : null, foundBy: candidate.foundBy };
 }

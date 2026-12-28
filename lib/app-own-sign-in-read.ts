@@ -33,8 +33,8 @@ export const canSignInItsOwnWay = (app: { key: string; baseConnect: string }): b
 /** Of these App keys, the ones that have their own sign-in now, or had it (`on: false`). */
 export async function ownSignIns(keys: readonly string[]): Promise<Map<string, OwnSignIn>> {
   if (keys.length === 0) return new Map();
-  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, key: { in: [...keys] } }, select: { key: true, serverUrl: true, enabled: true, authConfig: true } });
-  return new Map(entries.map((entry) => [entry.key, { on: entry.enabled, serverUrl: entry.serverUrl, secure: allHttps(entry.serverUrl, entry.authConfig) }]));
+  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, key: { in: [...keys] } }, select: { key: true, serverUrl: true, ownSignInOn: true, authConfig: true } });
+  return new Map(entries.map((entry) => [entry.key, { on: entry.ownSignInOn, serverUrl: entry.serverUrl, secure: allHttps(entry.serverUrl, entry.authConfig) }]));
 }
 
 /** What a person is told before they connect: where the App's own sign-in goes. Nothing while it is off. */
@@ -55,14 +55,16 @@ export async function ownSignInAppKeys(): Promise<Set<string>> {
 
 /** Every App that has its own sign-in on now. */
 export async function ownSignInKeys(): Promise<string[]> {
-  return (await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, enabled: true }, select: { key: true } })).map((entry) => entry.key);
+  return (await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, ownSignInOn: true }, select: { key: true } })).map((entry) => entry.key);
 }
 
 /** The person finished its sign-in at some time, whether or not it still works. */
 function signedInOnce(connection: AppConnection): boolean {
   if (!connection.authConfig) return false;
   try {
-    return !!parseOAuthConfig(decryptApiKey(connection.authConfig))?.accessToken;
+    const config = parseOAuthConfig(decryptApiKey(connection.authConfig));
+    // A renewal that failed for good takes the tokens away and leaves this mark
+    return !!(config?.accessToken || config?.reconnectRequired);
   } catch {
     return false;
   }

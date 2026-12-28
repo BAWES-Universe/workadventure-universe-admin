@@ -35,7 +35,7 @@ export async function revokeAtApp(connection: { authType: string; authConfig: st
         signal: deadline,
       });
     // The client the token was issued to, said the way it is said at the token address: in the form body for most apps
-    const client = config.issuedTo ?? config;
+    const client = config;
     const form = new URLSearchParams({ token, token_type_hint: hint });
     const response = await send(addClientAuth(form, client), form);
     if (response.ok) return true;

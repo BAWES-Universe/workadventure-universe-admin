@@ -11,6 +11,13 @@ jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => 
 const mockApp = jest.fn();
 jest.mock('@/lib/mcp/outbound-guard', () => ({ ...jest.requireActual('@/lib/mcp/outbound-guard'), pinnedFetch: (...args: unknown[]) => mockApp(...args) }));
 
+// Set by a test to do something between a notice being decided on and being written
+const mockBeforeNotice: { run: (() => Promise<unknown>) | null } = { run: null };
+jest.mock('@/lib/notices', () => {
+  const real = jest.requireActual('@/lib/notices');
+  return { ...real, addNotice: async (input: unknown) => { await mockBeforeNotice.run?.(); return real.addNotice(input); } };
+});
+
 import { prisma } from '@/lib/db';
 import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { forgetOverrides } from '@/lib/app-adapter/settings';
@@ -34,6 +41,8 @@ import { listReadyMadeForPerson } from '@/lib/app-adapter/ready-made';
 import { GET as startSignIn } from '@/app/api/me/apps/[connectionId]/sign-in/route';
 import { GET as startBrickSignIn } from '@/app/api/bots/[id]/mcp-servers/[serverId]/oauth/start/route';
 import { createBrick } from '@/lib/brick-create';
+import { changeCatalogEntry, listCatalogForAdmin, removeCatalogEntry } from '@/lib/app-catalog';
+import { beginConnectionSignIn } from '@/lib/app-connections';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -207,7 +216,7 @@ run('an App with its own sign-in, in a real database', () => {
     expect(saved.body).toEqual(expect.objectContaining({ available: true, name: `Attio ${tag}`, on: true, address: ADDRESS, hasClient: true }));
     expect(JSON.stringify(saved.body)).not.toContain('registered-client');
     const made = await entry();
-    expect(made).toMatchObject({ ownSignIn: true, enabled: true, authType: 'oauth', serverUrl: ADDRESS });
+    expect(made).toMatchObject({ ownSignIn: true, ownSignInOn: true, enabled: false, authType: 'oauth', serverUrl: ADDRESS });
     expect(JSON.parse(decryptApiKey(made!.authConfig!))).toMatchObject({ clientId: 'registered-client', tokenUrl: `https://auth.${tag}.example/token` });
 
     // Off and on again with the same address: nothing is asked of the app, and the client is the one kept
@@ -230,6 +239,7 @@ run('an App with its own sign-in, in a real database', () => {
     appAnswers({ register: false });
     const refused = await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', clientSecret: 'very-secret', tokenHost: 'auth.shown-before.example' });
     expect(refused.status).toBe(422);
+    expect(refused.body.code).toBe('changed');
     expect(await entry()).toBeNull();
     expect((await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', clientSecret: 'very-secret', tokenHost: `auth.${tag}.example` })).status).toBe(200);
   });
@@ -279,6 +289,23 @@ run('an App with its own sign-in, in a real database', () => {
     await save({ on: true, serverUrl: ADDRESS, clientId: `new-${tag}`, clientSecret: 'another' });
     expect(await told()).toEqual([]);
     expect((await read()).codesEnded).toBeNull();
+  });
+
+  it('leaves nothing said about codes that were replaced while it was being said', async () => {
+    appAnswers({ register: false });
+    await save({ on: true, serverUrl: ADDRESS, clientId: `mine-${tag}`, clientSecret: 'very-secret' });
+    let replaced = false;
+    mockBeforeNotice.run = async () => {
+      replaced = true;
+      await save({ on: true, serverUrl: ADDRESS, clientId: `new-${tag}`, clientSecret: 'another' });
+    };
+    try {
+      await tellCodesEnded({ clientId: `mine-${tag}`, clientSecret: 'very-secret', tokenUrl: `https://auth.${tag}.example/token` });
+    } finally {
+      mockBeforeNotice.run = null;
+    }
+    expect(replaced).toBe(true);
+    expect(await prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } })).toBe(0);
   });
 
   it('says nothing about codes Orbit registered itself', async () => {
@@ -356,6 +383,34 @@ run('an App with its own sign-in, in a real database', () => {
     expect(after).toMatchObject({ connect: 'key', connectionId: made.body.id });
     expect(after.ownSignIn).toBeUndefined();
     expect(await prisma.appConnection.findUnique({ where: { id: made.body.id! } })).toMatchObject({ catalogKey: KEY });
+  });
+
+  it('keeps a connection whose sign-in ran out as theirs when the App is turned off', async () => {
+    setAdapterForTests(adapter());
+    await turnOn();
+    const made = (await connect()).body.id!;
+    await prisma.appConnection.update({ where: { id: made }, data: { authConfig: encryptApiKey(JSON.stringify({ clientId: 'registered-client', authorizeUrl: 'https://a.example/a', tokenUrl: 'https://a.example/t', reconnectRequired: { at: new Date().toISOString(), reason: 'ended' } })) } });
+    await save({ on: false });
+    expect(await page()).toMatchObject({ connectionId: made });
+  });
+
+  it('is kept as a row that is off to the App list, which cannot show, change or remove it', async () => {
+    await turnOn();
+    const made = (await entry())!;
+    expect(made.enabled).toBe(false);
+    expect((await listCatalogForAdmin()).map((one) => one.key)).not.toContain(KEY);
+    expect(await changeCatalogEntry(made.id, { enabled: true })).toBeNull();
+    expect(await removeCatalogEntry(made.id)).toBe(false);
+    expect(await entry()).toMatchObject({ enabled: false, ownSignInOn: true });
+  });
+
+  it('gives no ticket for a setup that was changed after it was read', async () => {
+    await turnOn();
+    const made = (await connect()).body.id!;
+    const read = (await kept(made)).row.authConfig;
+    await prisma.appConnection.update({ where: { id: made }, data: { authConfig: encryptApiKey(JSON.stringify({ clientId: 'another' })) } });
+    expect(await beginConnectionSignIn(made, read)).toBeNull();
+    expect(await beginConnectionSignIn(made, (await kept(made)).row.authConfig)).not.toBeNull();
   });
 
   it('says an https address whose sign-in is not https is not secure', async () => {
@@ -456,7 +511,8 @@ run('an App with its own sign-in, in a real database', () => {
     const started = await (await startSignIn(request(`/api/me/apps/${made}/sign-in`), params({ connectionId: made }))).json();
     expect(new URL(started.authorizeUrl).searchParams.get('client_id')).toBe('second');
     const after = await kept(made);
-    expect(after.config).toMatchObject({ clientId: 'second', clientSecret: 'second-secret', accessToken: 'token', refreshToken: 'refresh', issuedTo: { clientId: 'first', clientSecret: 'first-secret' } });
+    // The tokens stay beside the client they were given to, and the new setup waits to be signed in with
+    expect(after.config).toMatchObject({ clientId: 'first', clientSecret: 'first-secret', accessToken: 'token', refreshToken: 'refresh', next: { clientId: 'second', clientSecret: 'second-secret' } });
     // Writing the new setup and beginning the sign-in each move the count: a sign-in begun on the old setup cannot finish on the new one
     expect(after.row.signInGeneration).toBe(generation + 2);
   });

@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { decryptApiKey } from '@/lib/encryption';
-import { beginConnectionSignIn, newSignInNonce, NOT_FOUND } from '@/lib/app-connections';
+import { beginConnectionSignIn, newSignInNonce, NOT_FOUND, SETUP_MOVED } from '@/lib/app-connections';
 import { getManagedConnection } from '@/lib/app-team-access';
 import { startOAuth } from '@/lib/mcp/oauth-start';
 import { gitHubSignInUrl } from '@/lib/github/connection';
@@ -40,12 +40,14 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     } catch {
       return respond({ error: 'Failed to decrypt OAuth configuration' }, 500);
     }
+    const ticket = await beginConnectionSignIn(connectionId, connection.authConfig);
+    if (!ticket) return respond({ error: SETUP_MOVED }, 409);
     const started = startOAuth({
       request,
       oauthConfig,
       serverUrl: connection.serverUrl,
       fallbackPath: '/admin',
-      state: { botId: '', serverId: '', connectionId, ...(await beginConnectionSignIn(connectionId)), personId: user.id },
+      state: { botId: '', serverId: '', connectionId, ...ticket, personId: user.id },
     });
     if (!started.ok) return respond({ error: started.error }, started.status);
     return respond({ authorizeUrl: started.authorizeUrl });

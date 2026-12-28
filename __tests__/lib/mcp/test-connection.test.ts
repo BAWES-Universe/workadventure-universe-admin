@@ -43,6 +43,14 @@ describe('testMcpConnection', () => {
     expect(sent[2].headers['Mcp-Session-Id']).toBe('sess-1');
   });
 
+  it('hands the caller the whole of what a refusal says about signing in, however long', async () => {
+    const challenge = `Bearer scope="${'read '.repeat(200)}", resource_metadata="https://app.example.com/resource"`;
+    pretend(() => new Response('', { status: 401, headers: { 'www-authenticate': challenge } }));
+    const said: string[] = [];
+    await testMcpConnection(base, { onChallenge: (one) => said.push(one) });
+    expect(said[0]).toBe(challenge);
+  });
+
   it('ends its requests with the caller’s own deadline', async () => {
     const signals: AbortSignal[] = [];
     global.fetch = jest.fn(async (_url: string | URL | Request, init?: RequestInit) => {

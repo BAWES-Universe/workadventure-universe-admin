@@ -99,7 +99,8 @@ describe('what a record says about a request', () => {
 });
 
 
-// Anyone can send a header or words of any length: reading them must not hold up the server
+// Anyone can send a header or words of any length: reading them must not hold up the server. One pass takes a few
+// milliseconds; re-reading from each character takes seconds. The bound sits far from both, so a busy runner passes
 const LONG = [
   ['slashes', '/'.repeat(100_000)],
   ['dots', 'a.'.repeat(50_000)],
@@ -139,7 +140,7 @@ describe('addresses and long texts', () => {
   it.each(LONG)('reads a long run of %s quickly', (_name, text) => {
     const started = performance.now();
     withoutQueries(text);
-    expect(performance.now() - started).toBeLessThan(50);
+    expect(performance.now() - started).toBeLessThan(500);
   });
 
   it('masks a header before cutting it, so an email on the cut is not left in part', () => {

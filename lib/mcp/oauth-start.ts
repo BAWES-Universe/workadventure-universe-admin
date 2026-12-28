@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { NextRequest } from 'next/server';
-import { resolveRequestedScopes } from '@/lib/mcp/oauth-token';
+import { resolveRequestedScopes, setupForSignIn } from '@/lib/mcp/oauth-token';
 import { encryptApiKey } from '@/lib/encryption';
 import { ownOrigin } from '@/lib/origin-policy';
 import { getOAuthCallbackUrl, getOAuthCallbackBase, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
@@ -12,7 +12,7 @@ import { getOAuthCallbackUrl, getOAuthCallbackBase, validateOAuthCallbackUrl } f
  */
 export interface OAuthStartInput {
   request: NextRequest;
-  oauthConfig: { clientId?: string; scopes?: string; authorizeUrl?: string; scopesSupported?: string[] | null };
+  oauthConfig: { clientId?: string; scopes?: string; authorizeUrl?: string; scopesSupported?: string[] | null; next?: unknown };
   /** The resource the authorization is addressed to (the app's link). */
   serverUrl: string | null;
   /** Where to send the person back to, when it did not come in the request's query (a POST that carries it in its body). Checked the same way. */
@@ -26,7 +26,9 @@ export interface OAuthStartInput {
 export type OAuthStartResult = { ok: true; authorizeUrl: string } | { ok: false; status: number; error: string };
 
 export function startOAuth(input: OAuthStartInput): OAuthStartResult {
-  const { request, oauthConfig, serverUrl, fallbackPath, state } = input;
+  const { request, serverUrl, fallbackPath, state } = input;
+  // A sign-in that is being made again uses the setup that waits for it (lib/app-own-sign-in.ts)
+  const oauthConfig = setupForSignIn(input.oauthConfig);
   if (!oauthConfig.clientId) {
     return {
       ok: false,
