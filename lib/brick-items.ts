@@ -51,8 +51,6 @@ const MAX_TRIES = 3;
 const MINUTE = 60 * 1000;
 /** Inside the scheduler only, never a setting: a run this far behind its time is told as late. */
 const LATE_GRACE = 15 * MINUTE;
-/** How late a check that keeps to hours may be taken up and still count as on time: the time between two asks, no more. */
-const HOURS_SLACK = 2 * MINUTE;
 const DAY = 24 * 60 * MINUTE;
 /** How many of each (handed out again, asked for, due) one ask for work looks at, at most. The next ask takes the rest. */
 const CLAIM_BATCH = 50;
@@ -1408,11 +1406,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         const lost = await tx.brickItemRun.findFirst({ where: { itemId: id, manual: false, itemReminder: false }, orderBy: { claimedAt: 'desc' } });
         const takeBack = lost && lost.state === 'dropped' && lost.revision === item.revision && !lost.deliveredEventId && (lost.error === NO_USAGE || lost.error === NO_ROOM || lost.error === NO_HOURS) && lost.finishedAt && (lost.attempts > 1 || lost.leaseUntil <= lost.finishedAt) && (!item.recordsClearedAt || lost.claimedAt > item.recordsClearedAt) ? lost : null;
 
-        // A check that keeps to hours never starts outside them: one that comes late (an outage, a wait for usage) waits for the next hours,
-        // and that run looks over the whole gap. A snooze is the person's own time, so it runs when they said, if taken up then. Looked at
-        // before the usage, so nobody is told at night that a check is waiting.
+        // A late poll, a snooze or a wait for usage cannot extend the hours of a scheduled check.
+        // Check before usage so nobody is told at night that a check is waiting.
         const windowed = cadence && hasHours(cadence) ? cadence : null;
-        if (windowed && !withinHours(windowed, item.timeZone, now) && !(behind <= HOURS_SLACK && item.heldSince === null && (item.snoozedUntil !== null || withinHours(windowed, item.timeZone, dueAt)))) {
+        if (windowed && !withinHours(windowed, item.timeZone, now)) {
           const next = item.regularDueAt && item.regularDueAt.getTime() > now.getTime() ? item.regularDueAt : nextDue(windowed, item.timeZone, item.regularDueAt ?? dueAt, now);
           // A wait already under way goes on while its reason still holds: cleared here, the owner would be told of it a second time
           let waits = false;

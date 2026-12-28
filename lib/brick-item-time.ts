@@ -161,7 +161,12 @@ const windowLength = (cadence: Windowed): number => (minuteOfDay(cadence.to) - m
 /** Whether the wall clock of `timeZone` is inside the hours at this instant (both ends count). */
 export function withinHours(cadence: Windowed, timeZone: string, at: Date): boolean {
   const local = localParts(at.getTime(), timeZone);
-  return (local.hour * 60 + local.minute - minuteOfDay(cadence.from) + 24 * 60) % (24 * 60) <= windowLength(cadence);
+  const minute = local.hour * 60 + local.minute;
+  const end = minuteOfDay(cadence.to);
+  if ((minute - minuteOfDay(cadence.from) + 24 * 60) % (24 * 60) > windowLength(cadence)) return false;
+  // Before midnight in an overnight window, closing is tomorrow. Otherwise count the exact
+  // closing instant, not the rest of its minute. If the clock repeats, the first closing stands.
+  return minute > end || at.getTime() <= zonedToUtc(local.year, local.month, local.day, 0, end, timeZone);
 }
 
 /** The first run strictly after `after` of a cadence that keeps to hours: `from`, then every step after it up to `to`, each day. */
