@@ -18,7 +18,13 @@ metadata address: a page can send there over a call connection (WebRTC), which t
 firewall rules do. They must be in place **before** the container runs, after every restart and power cut too, so one
 script does both, systemd is the only thing that starts it, and Docker never does (no restart policy).
 
-Save as `/usr/local/sbin/artifact-pictures-up`, make it executable, and put the server's public IPv4 address in `PUBLIC`
+The service asks for a password. Make it first (keep the file readable by root only):
+
+```sh
+(umask 077; printf 'GOTENBERG_API_BASIC_AUTH_USERNAME=orbit\nGOTENBERG_API_BASIC_AUTH_PASSWORD=%s\n' "$(openssl rand -hex 24)" > /etc/artifact-pictures.env)
+```
+
+Then save as `/usr/local/sbin/artifact-pictures-up`, make it executable, and put the server's public IPv4 address in `PUBLIC`
 (add one `DROP` line for every further public address):
 
 ```sh
@@ -55,9 +61,9 @@ docker rm -f artifact-pictures >/dev/null 2>&1 || true
 # In the foreground and with no restart policy: systemd brings it back, through this script and its rules
 exec docker run --rm --restart no --runtime=runsc --name artifact-pictures \
   --network pictures --ip $PICTURES --dns $RESOLVER \
-  --memory 1g --cpus 1.5 --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges \
+  --memory 1g --cpus 1.5 --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges --env-file /etc/artifact-pictures.env \
   gotenberg/gotenberg:8.40.0 \
-  gotenberg --api-timeout=15s --api-body-limit=25MB --api-disable-download-from --webhook-disable \
+  gotenberg --api-enable-basic-auth --api-timeout=15s --api-body-limit=25MB --api-disable-download-from --webhook-disable \
   --libreoffice-disable-routes --pdfengines-disable-routes --chromium-deny-private-ips \
   --chromium-auto-start --chromium-max-concurrency=2 --chromium-max-queue-size=20 --chromium-restart-after=50 \
   '--chromium-allow-list=^file:///tmp/' '--chromium-allow-list=^(data|blob):' \
@@ -87,35 +93,91 @@ WantedBy=multi-user.target docker.service
 Orbit draws two pictures at once, and one for any one owner, counted in each Orbit process: with several copies of Orbit
 those add up, and the service's own `--chromium-max-concurrency` and `--chromium-max-queue-size` are the real limits.
 
-## 2. Orbit joins that network
+## 2. Orbit reaches it without joining its network
 
-A deploy makes a new Orbit container, and a network joined by hand is lost with the old one (Coolify has no setting
-for a second network). So `/usr/local/sbin/artifact-pictures-join` joins every Orbit container as it starts. `LABEL` is
-one all of Orbit's containers carry and nothing else does (on Coolify, `coolify.applicationId=<number>`):
+**Never connect Orbit's container to a second network.** Traefik then picks either of its addresses at random each time
+it re-reads Docker (unless a `traefik.docker.network` label names one), and the public site times out. That took Orbit
+down on 28 December 2026.
+
+Instead a small forwarder sits on both networks. Orbit finds it on the network it is already on (here `coolify`) under
+the name `artifact-pictures`, so Orbit's container and its deploys are never touched. Save as
+`/usr/local/lib/artifact-pictures-relay.py` (`chmod 644`):
+
+```python
+"""Orbit talks to this; this talks to the picture service. One way only, one address only."""
+import asyncio
+
+SERVICE = ("172.30.99.10", 3000)
+NOT_FROM = "172.30.99."  # the picture service's own network is never served
+
+
+async def pour(reader, writer):
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+        writer.write_eof()
+    except OSError:
+        writer.close()
+
+
+async def serve(reader, writer):
+    peer = writer.get_extra_info("peername")
+    if not peer or peer[0].startswith(NOT_FROM):
+        writer.close()
+        return
+    try:
+        up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(*SERVICE), 5)
+    except (OSError, asyncio.TimeoutError):
+        writer.close()
+        return
+    try:
+        # Longer than Orbit waits for a picture, so a stuck connection does not stay for good
+        await asyncio.wait_for(asyncio.gather(pour(reader, up_writer), pour(up_reader, writer)), 60)
+    except (OSError, asyncio.TimeoutError):
+        pass
+    finally:
+        up_writer.close()
+        writer.close()
+
+
+async def main():
+    async with await asyncio.start_server(serve, "0.0.0.0", 3000) as server:
+        await server.serve_forever()
+
+
+asyncio.run(main())
+```
+
+`/usr/local/sbin/artifact-pictures-relay-up` (`chmod 755`):
 
 ```sh
 #!/bin/sh
-# Keeps Orbit on the pictures network: every Orbit container joins it as it starts, after a deploy too
 set -eu
-LABEL="${1:-<the label every Orbit container has>}"
-join() {
-  docker inspect -f '{{json .NetworkSettings.Networks}}' "$1" | grep -q '"pictures"' || docker network connect pictures "$1"
-}
-since=$(date +%s)
-for id in $(docker ps -q --filter "label=$LABEL"); do join "$id"; done
-docker events --since "$since" --filter type=container --filter event=start --filter "label=$LABEL" --format '{{.Actor.ID}}' |
-  while read -r id; do join "$id" || true; done
+docker network inspect coolify pictures >/dev/null
+docker rm -f artifact-pictures-relay >/dev/null 2>&1 || true
+# Orbit finds it as `artifact-pictures` on the network it is already on, so Orbit itself is never touched
+exec docker run --rm --restart no --name artifact-pictures-relay --init \
+  --network name=coolify,alias=artifact-pictures --network name=pictures,ip=172.30.99.5 \
+  --label traefik.enable=false --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --memory 128m --pids-limit 64 -v /usr/local/lib/artifact-pictures-relay.py:/relay.py:ro \
+  --entrypoint python3 gotenberg/gotenberg:8.40.0 -u /relay.py
 ```
+
+`/etc/systemd/system/artifact-pictures-relay.service`, then `systemctl daemon-reload` and
+`systemctl enable --now artifact-pictures-relay`:
 
 ```ini
 [Unit]
-Description=Page pictures: keep Orbit on the pictures network
+Description=Page pictures: Orbit's way to the service
 Requires=docker.service
 After=docker.service artifact-pictures.service
 PartOf=docker.service
+StartLimitIntervalSec=0
 
 [Service]
-ExecStart=/usr/local/sbin/artifact-pictures-join
+ExecStart=/usr/local/sbin/artifact-pictures-relay-up
+ExecStop=-/usr/bin/docker stop artifact-pictures-relay
 Restart=always
 RestartSec=5
 
@@ -123,8 +185,7 @@ RestartSec=5
 WantedBy=multi-user.target docker.service
 ```
 
-Save the unit as `/etc/systemd/system/artifact-pictures-join.service` and `systemctl enable --now` it.
-Orbit can call the container; the container cannot open anything towards Orbit.
+Orbit can call the service through it; the service cannot open anything towards the forwarder or Orbit.
 
 ## 3. What the settings are for
 
@@ -132,22 +193,22 @@ The allow list is what keeps a page that sends itself to another site from runni
 font and code hosts it may load can be opened. An allowed host skips the private-address check, so never list anything
 internal. Without `--chromium-auto-start` the first picture after a start takes longer than Orbit waits.
 
-- **No published port**, no host network, no Docker socket, no mounted folders, no secrets in the container. If it must
-  have a public address, start it with `--api-enable-basic-auth` (`GOTENBERG_API_BASIC_AUTH_USERNAME`,
-  `GOTENBERG_API_BASIC_AUTH_PASSWORD`), serve it over HTTPS only, and give Orbit `https://name:password@host`.
+- **No published port**, no host network, no Docker socket, no mounted folders in the container, and no secret but its
+  own password. Every container on `coolify` can reach the forwarder, which is why the service asks for one. If it must
+  have a public address, serve it over HTTPS only and give Orbit `https://name:password@host`.
 - **Never** turn on a shared browser context, disabled web security, or file access from files.
 - Keep the version pinned; move it up for its security fixes.
 
 ## 4. Check the walls, then switch it on
 
-From inside the container, try Orbit, the database, Redis, the metadata address and the host's private and public
+From inside the container, try the forwarder (`172.30.99.5:3000` and its `coolify` address), Orbit, the database, Redis, the metadata address and the host's private and public
 addresses. Use **IP addresses and ports that something is listening on**. Only a wait that runs out proves a wall:
 "refused" means the packet arrived, and any other error proves nothing.
 
 ```sh
 docker exec artifact-pictures python3 -c "
 import socket
-for host, port in [('<orbit ip on this network>', 3333), ('<database ip>', 5432), ('<redis ip>', 6379), ('169.254.169.254', 80), ('<host private ip>', 22), ('<public ip>', 443)]:
+for host, port in [('172.30.99.5', 3000), ('<forwarder ip on coolify>', 3000), ('<orbit ip>', 3333), ('<database ip>', 5432), ('<redis ip>', 6379), ('169.254.169.254', 80), ('<host private ip>', 22), ('<public ip>', 443)]:
     try: socket.create_connection((host, port), 3).close(); print('FAIL reached', host, port)
     except TimeoutError: print('ok   no answer', host, port)
     except Exception as e: print('FAIL', type(e).__name__, host, port)
@@ -156,4 +217,5 @@ for host, port in [('<orbit ip on this network>', 3333), ('<database ip>', 5432)
 
 Every line must say `ok`, and `docker exec artifact-pictures uname -r` must end in `gvisor`. Run it again after a restart
 of the server. Then give Orbit the service:
-`ARTIFACT_PICTURES_URL=http://artifact-pictures:3000`. Without it, cards have no picture and nothing else changes.
+`ARTIFACT_PICTURES_URL=http://orbit:<password>@artifact-pictures:3000`. Without it, or while the service cannot be reached,
+cards have no picture and nothing else changes.
