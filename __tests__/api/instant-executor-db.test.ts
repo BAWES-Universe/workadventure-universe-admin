@@ -16,6 +16,7 @@ import { setAdapterForTests, type InstantAdapter, type InstantCall, type Instant
 import { applyLateEvidence, evaluatePause, exposureIn, giveBack, instantRunKey, reconcileRun, runInstant, setInstantHooks } from '@/lib/instant/executor';
 import { setInstantFunds, shutFunds, type InstantFunds } from '@/lib/instant/funds';
 import { getInstantPause, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
+import { heldInstantTools } from '@/lib/instant/held';
 import { checkPriceDrift } from '@/lib/instant/drift';
 import { forgetDriftClock, sweepInstant } from '@/lib/instant/sweep';
 import { customerAmountOf, instantReportingGaps, instantRunsUnsettled, reportInstantRun, repairInstantReporting } from '@/lib/instant/report';
@@ -130,6 +131,12 @@ async function giveApp(botId: string, ownerId: string, toolkit: string, enabled 
   await prisma.botMcpServer.create({ data: { botId, name: toolkit, serverUrl: connection.serverUrl, connectionId: connection.id, enabled } as never });
   return connection;
 }
+/** One action over its price rests on its own: nothing else stops. */
+const expectResting = async (): Promise<void> => {
+  expect(Object.keys(await heldInstantTools())).toHaveLength(1);
+  expect(await getInstantPause()).toMatchObject({ paused: false });
+};
+
 const runOf = (id: string) => prisma.instantRun.findUniqueOrThrow({ where: { id } });
 const runIdOf = async (key: string) => (await prisma.instantRun.findUniqueOrThrow({ where: { runKey: instantRunKey(brick, key) } })).id;
 
@@ -626,7 +633,7 @@ run('the bounded Instant executor, in a real database', () => {
       expect(Number(row.customerMicros)).toBe(5_000 + FEE);
     });
 
-    it('a charge above the top price still settles, the person pays the hold at most, and Instant stops', async () => {
+    it('a charge above the top price still settles, the person pays the hold at most, and that action rests', async () => {
       await setLimits();
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
@@ -636,10 +643,10 @@ run('the bounded Instant executor, in a real database', () => {
       const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
       expect(Number(row.providerMicros)).toBe(TOP * 5 + FEE);
       expect(Number(row.customerMicros)).toBe(TOP);
-      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
+      await expectResting();
     });
 
-    it('our provider cost counts the call fee the same way measured or estimated: the table price settles at the top price, one micro more stops Instant', async () => {
+    it('our provider cost counts the call fee the same way measured or estimated: the table price settles at the top price, one micro more rests the action', async () => {
       await setLimits();
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
@@ -656,9 +663,8 @@ run('the bounded Instant executor, in a real database', () => {
       p.script.runs.push({ kind: 'done', successful: true, data: {}, error: null, logId: 'l2', chargeMicros: TOP - FEE + 1 });
       expect(await runInstant(ask({ callId: over }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'done', chargedMicros: TOP });
       expect(Number((await runOf(await runIdOf(over))).providerMicros)).toBe(TOP + 1);
-      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
-      // Back on, that tool alone stays held until our price covers what it cost
-      await resumeInstant(sara);
+      await expectResting();
+      // That action rests until our price covers what it cost, or its wait is over
       expect(await runInstant(ask(), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'price_held' });
     });
   });
@@ -3695,8 +3701,8 @@ run('the bounded Instant executor, in a real database', () => {
       expect(Number(row.providerMicros)).toBe(38_000 + FEE);
       expect(f.funds.settle).not.toHaveBeenCalled();
       expect(f.left()).toBe(1_000_000);
-      // Above the top price: the table is too low, so Instant stops
-      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
+      // Above the top price: the table is too low for that action, so it rests
+      await expectResting();
     });
 
     it('a tool that failed with a charge only in its log is settled from that log at once', async () => {
@@ -4441,7 +4447,7 @@ run('the bounded Instant executor, in a real database', () => {
       expect(after.providerBasis).toBe('measured');
     });
 
-    it('a late charge counts the call fee before it is held against the top price: the table price stops nothing, one micro more stops Instant', async () => {
+    it('a late charge counts the call fee before it is held against the top price: the table price stops nothing, one micro more rests the action', async () => {
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
       const atTable = await released(p, f);
@@ -4451,7 +4457,7 @@ run('the bounded Instant executor, in a real database', () => {
       const over = await released(p, f);
       await prisma.$transaction((tx) => applyLateEvidence(over.row, p.line(over.row.providerUserId, 'success', TOP - FEE + 1), tx, new Date(over.at.getTime() + 60 * MIN)));
       expect(Number((await runOf(over.rowId)).providerMicros)).toBe(TOP + 1);
-      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
+      await expectResting();
       expect(f.left()).toBe(1_000_000);
     });
 
@@ -4468,8 +4474,8 @@ run('the bounded Instant executor, in a real database', () => {
       expect(await eventOf(rowId)).toMatchObject({ costMicros: BigInt(TOP + 2_000 + FEE), basis: 'measured' });
       expect(after.customerState).toBe('released');
       expect(f.left()).toBe(1_000_000);
-      // A late figure above the top price says the table is too low, as one found on time does: Instant stops
-      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
+      // A late figure above the top price says the table is too low, as one found on time does: the action rests
+      await expectResting();
     });
 
     it('a late success line that has no charge yet is not the evidence: it is looked for again, and the charge found later replaces the estimate', async () => {

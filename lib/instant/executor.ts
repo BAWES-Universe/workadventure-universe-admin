@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import type { InstantAdapter, InstantCall, InstantLog, ReadyMadeAdapter } from '@/lib/app-adapter/types';
-import { heldInstantTools, holdInstantTool } from '@/lib/instant/held';
+import { clearInstantHold, heldInstantTools, holdInstantTool } from '@/lib/instant/held';
 import { reportInstantRunIn } from '@/lib/instant/report';
 import { monthOf } from '@/lib/meter-values';
 import { brickHasApp } from '@/lib/instant/asker';
@@ -564,7 +564,7 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
 
 /**
  * Composio's charge is known: written on the run (provider side) and once to the meter's books. A charge above the top price
- * means the table is too low: the run still settles, the excess is ours, and Instant stops.
+ * means the table is too low for that action: the run still settles, the excess is ours, and the action rests (see held.ts).
  */
 async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: number, basis: 'measured' | 'estimated', now: Date, opts: { nothingRan?: boolean } = {}): Promise<void> {
   if (run.providerState === 'settled') return;
@@ -585,11 +585,15 @@ async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: nu
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT instant_meter_event`;
     console.error('[Instant] Could not write the meter event:', error instanceof Error ? error.message : 'unknown');
   }
-  // An old cost over the top price says nothing about today's prices, so it never stops Instant now
-  if (!isLetGoForAge(run.detail) && owed > asNumber(run.topMicros)) {
-    await pauseInstant('price_over_top', null, tx, undefined, run.sentAt ?? run.createdAt);
-    await holdInstantTool(tx, run, owed, now);
-  }
+  // An old cost says nothing about today's prices, so it neither rests an action nor proves one
+  if (isLetGoForAge(run.detail)) return;
+  if (owed > asNumber(run.topMicros)) await restOverPrice(run, tx, owed, now);
+  else if (basis === 'measured' && !opts.nothingRan) await clearInstantHold(tx, run);
+}
+
+/** The action that cost too much rests; with another resting already, every action does. */
+async function restOverPrice(run: Row, tx: Prisma.TransactionClient, owed: number, now: Date): Promise<void> {
+  if (await holdInstantTool(tx, run, owed, now)) await pauseInstant('price_over_top', null, tx, undefined, run.sentAt ?? run.createdAt);
 }
 
 /** A measured `micros` is Composio's charge for the tool (`instant_charge`), billed apart from the call fee; an estimate is the top price, fee included. */
@@ -786,11 +790,11 @@ export async function applyLateEvidence(run: Row, line: InstantLog, tx: Prisma.T
   });
   // The event says the figure that was found: the one writer of the event corrects it (once; a second look finds nothing to change), and keeps what it said before
   if (verified !== null) await reportInstantRunIn(tx, run.id, now, { insertIsBestEffort: true });
-  // A figure found late that is above the top price means the table is too low, as for one found on time: Instant stops (the person's side is not touched)
-  // Not for a run that was let go for its age: an old cost says nothing about today's prices
-  if (owed !== null && owed > asNumber(run.topMicros) && !isLetGoForAge(detail)) {
-    await pauseInstant('price_over_top', null, tx, undefined, run.sentAt ?? run.createdAt);
-    await holdInstantTool(tx, run, owed, now);
+  // A figure found late counts as one found on time (the person's side is not touched). Not for a run that was let go for its age:
+  // an old cost says nothing about today's prices
+  if (owed !== null && !isLetGoForAge(detail)) {
+    if (owed > asNumber(run.topMicros)) await restOverPrice(run, tx, owed, now);
+    else await clearInstantHold(tx, run);
   }
 }
 

@@ -3,7 +3,7 @@
  */
 import '@testing-library/jest-dom';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import StatusPage, { statusTitle } from '@/app/admin/status/page';
+import StatusPage, { afterWords, statusTitle } from '@/app/admin/status/page';
 
 const fetchMock = jest.fn();
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
@@ -37,6 +37,13 @@ it('counts the things that stopped in its title', () => {
   expect(statusTitle(0)).toBe('Everything works');
   expect(statusTitle(1)).toBe('Everything works, except one thing');
   expect(statusTitle(2)).toBe('Everything works, except two things');
+});
+
+it('says "later today" once the "tomorrow" it promised has come', () => {
+  const now = new Date(2027, 0, 2, 9, 0);
+  const after = 'It tries again tomorrow. Still too much? Then after 7 days, then 30.';
+  expect(afterWords({ after, tomorrowAt: new Date(2027, 0, 3, 9, 0).toISOString() }, now)).toBe(after);
+  expect(afterWords({ after, tomorrowAt: new Date(2027, 0, 2, 22, 0).toISOString() }, now)).toBe('It tries again later today. Still too much? Then after 7 days, then 30.');
 });
 
 it('says what broke, who notices, the fix and what happens next, with one link to the fix and the rest as working', async () => {

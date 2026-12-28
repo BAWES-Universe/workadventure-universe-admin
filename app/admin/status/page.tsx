@@ -56,6 +56,10 @@ export function readStatus(answer: unknown): Status | null {
   return value && Array.isArray(value.stops) && Array.isArray(value.working) && typeof value.checkedAt === 'string' ? (value as Status) : null;
 }
 
+/** "tomorrow" was said for a day that may since have come, in the viewer's own time. */
+export const afterWords = (stop: Pick<Stop, 'after' | 'tomorrowAt'>, now = new Date()): string =>
+  stop.tomorrowAt && new Date(stop.tomorrowAt).toDateString() === now.toDateString() ? stop.after.replace('tomorrow', 'later today') : stop.after;
+
 function Column({ label, children }: { label: string; children: string }) {
   return (
     <div className="grid min-w-0 content-start gap-0.5">
@@ -87,9 +91,9 @@ function StopCard({ stop, busy, run }: { stop: Stop; busy: string | null; run: (
         </div>
       </div>
       <dl className="grid min-w-0 gap-3 sm:grid-cols-3 sm:gap-6">
-        <Column label="Who notices">{peopleWords(stop.people)}</Column>
+        <Column label="Who notices">{stop.who ?? peopleWords(stop.people)}</Column>
         <Column label="What fixes it">{stop.jobsWaiting ? `${stop.fix} ${stop.jobsWaiting === 1 ? '1 job is' : `${stop.jobsWaiting} jobs are`} waiting and will carry on.` : stop.fix}</Column>
-        <Column label="After that">{retry ? `${stop.after} Next try after ${retry}.` : stop.after}</Column>
+        <Column label="After that">{retry ? `${stop.after} Next try after ${retry}.` : afterWords(stop)}</Column>
       </dl>
       <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap">
         {stop.link &&

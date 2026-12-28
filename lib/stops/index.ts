@@ -5,9 +5,9 @@ import { isWindingDown, windingDownSince } from '@/lib/computer';
 import { getComputerProvider } from '@/lib/computer-provider';
 import { giveBackOverview } from '@/lib/computer-fault-ops';
 import { instantPauseNow, instantRetryAt } from '@/lib/instant/recover';
-import { heldInstantTools } from '@/lib/instant/held';
+import { heldInstantTools, heldWaitMinutes } from '@/lib/instant/held';
 import { getInstantLimits, getInstantPause, type InstantPause } from '@/lib/instant/state';
-import { instantAppOf, instantCatalog } from '@/lib/instant/values';
+import { instantActionName, instantAppOf, type InstantLimits } from '@/lib/instant/values';
 import { peopleStopped, type StopKey } from '@/lib/stops/noticed';
 import { codeJobPauseNow, codeJobRetryAt } from '@/lib/workbench/state';
 
@@ -31,6 +31,10 @@ export interface Stop {
   since: string | null;
   /** How many people have met it since it began. */
   people: number;
+  /** Said under "Who notices" instead of the usual words. */
+  who?: string;
+  /** When the "tomorrow" in `after` is: the page says "later today" once that day has come. */
+  tomorrowAt?: string;
   fix: string;
   after: string;
   /** When Universe next tries by itself, when there is such a time. */
@@ -126,7 +130,7 @@ async function instantStop(now: Date): Promise<Stop | null> {
     case 'price_drift':
       return {
         ...stop,
-        cause: pause.reason === 'price_over_top' ? 'A run cost more than the most Universe allows for it.' : 'The service’s prices went above what Universe charges.',
+        cause: pause.reason !== 'price_over_top' ? 'The service’s prices went above what Universe charges.' : Object.keys(await heldInstantTools(now)).length > 1 ? 'A second App action cost more than expected.' : 'A run cost more than the most Universe allows for it.',
         fix: 'Universe needs the new price, or the service has to bring it down.',
         after: 'It reads the prices again by itself and starts only when none is higher.',
         link: null,
@@ -136,31 +140,47 @@ async function instantStop(now: Date): Promise<Stop | null> {
   }
 }
 
-/** Tools held for having cost more than Universe charges for them (lib/instant/held). */
+/** "tomorrow" for a day, else "after …". */
+const inWords = (minutes: number): string => (minutes === 1440 ? 'tomorrow' : `after ${minutesWords(minutes)}`);
+
+/** "7 days, then 30": the second unit is not said twice when it is the same. */
+const thenWords = (second: number, later: number): string => (second % 1440 === 0 && later % 1440 === 0 && second >= 2880 ? `${minutesWords(second)}, then ${later / 1440}` : `${minutesWords(second)}, then ${minutesWords(later)}`);
+
+/** What happens next for an action that has cost too much this many times in a row. */
+function nextTries(times: number, limits: InstantLimits): string {
+  const { heldFirstMinutes: first, heldSecondMinutes: second, heldLaterMinutes: later } = limits;
+  if (times <= 1) return `It tries again ${inWords(first)}. Still too much? Then after ${thenWords(second, later)}.`;
+  if (times === 2) return `It tries again ${inWords(second)}. Still too much? Then after ${second % 1440 === 0 && later % 1440 === 0 && second >= 2880 ? later / 1440 : minutesWords(later)}.`;
+  return `It tries again ${inWords(later)}.`;
+}
+
+/** App actions resting for having cost more than Universe charges for them (lib/instant/held). */
 async function heldToolStop(now: Date): Promise<Stop | null> {
   const held = await heldInstantTools(now);
   const tools = Object.keys(held).sort();
   if (tools.length === 0) return null;
-  // One thing an App does can be held while the rest of it still runs, and the title says which of the two it is
-  const catalog = instantCatalog();
-  const toolkits = [...new Set(catalog.filter((row) => tools.includes(row.tool)).map((row) => row.toolkit))];
-  const names = toolkits.map((toolkit) => `${catalog.some((row) => row.toolkit === toolkit && !tools.includes(row.tool)) ? 'part of ' : ''}${instantAppOf(toolkit)?.name ?? toolkit}`);
-  const title = `${names.join(' and ')} ${names.length === 1 ? 'is' : 'are'} resting`;
-  // The run that cost too much also rests every Instant App for a while: then the others are not said to be unaffected
+  const limits = await getInstantLimits();
+  const since = new Date(Math.min(...tools.map((tool) => Date.parse(held[tool].at)))).toISOString();
+  // The one that comes back first says when
+  const dueAt = (tool: string) => Date.parse(held[tool].at) + heldWaitMinutes(held[tool].times, limits) * 60_000;
+  const next = [...tools].sort((a, b) => dueAt(a) - dueAt(b))[0];
+  const due = now.getTime() >= dueAt(next);
+  const one = tools.length === 1;
+  // With every action resting too, the others are not said to work
   const all = (await getInstantPause()).paused;
-  const stamps = tools.map((tool) => Date.parse(held[tool].at));
-  const since = new Date(Math.min(...stamps)).toISOString();
-  const forget = (await getInstantLimits()).forgetStopsMinutes;
+  const people = await peopleStopped('instant-price', since);
   return {
     key: 'instant-price',
-    why: tools.join(','),
+    why: tools.map((tool) => `${tool}:${held[tool].times}`).join(','),
     since,
-    people: await peopleStopped('instant-price', since),
-    title: title.charAt(0).toUpperCase() + title.slice(1),
-    cause: `A run cost more than Universe charges for it, so ${all ? 'this stays off even after the other Instant Apps come back.' : 'this is not offered. Other Instant Apps are not affected.'}`,
-    fix: 'Universe needs the new price.',
-    after: `Universe offers it again by itself after ${minutesWords(forget)}, to see what it costs then.`,
-    retryAt: new Date(Math.min(...stamps) + forget * 60_000).toISOString(),
+    people,
+    ...(all || people === 0 ? {} : { who: people === 1 ? '1 person. Their Brick uses something else for now.' : `${people.toLocaleString('en')} people. Their Bricks use something else for now.` }),
+    title: `${tools.map(instantActionName).join(' and ')} ${one ? 'is' : 'are'} resting`,
+    cause: `${one ? 'It' : 'They'} cost more than expected, so Universe stopped ${one ? 'it' : 'them'}.${all ? '' : ' All other Apps still work.'}`,
+    fix: 'Nothing for you to do. Universe checks the price by itself.',
+    after: due ? 'It tries again once the price checks out.' : nextTries(held[next].times, limits),
+    ...(!due && heldWaitMinutes(held[next].times, limits) === 1440 ? { tomorrowAt: new Date(dueAt(next)).toISOString() } : {}),
+    retryAt: null,
     link: null,
     action: null,
   };

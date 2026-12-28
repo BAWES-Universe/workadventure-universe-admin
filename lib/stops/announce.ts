@@ -22,7 +22,7 @@ interface Told {
 
 const BACK: Record<StopKey, string> = {
   instant: 'Instant Apps are working again.',
-  'instant-price': 'The Instant App that was resting is offered again.',
+  'instant-price': 'The App action that was resting is offered again.',
   'code-jobs': 'Code jobs are working again.',
   'computer-route': 'Computer work is going again.',
   apps: 'Apps are working again.',

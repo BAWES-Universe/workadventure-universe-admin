@@ -23,7 +23,7 @@ import { prisma } from '@/lib/db';
 import { setAdapterForTests } from '@/lib/app-adapter';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 import { tellPerson, tellingState, tellingsToSay } from '@/lib/brick-tell';
-import { heldInstantTools, holdInstantTool } from '@/lib/instant/held';
+import { clearInstantHold, heldInstantTools, holdInstantTool } from '@/lib/instant/held';
 import { INSTANT_PRICE_VERSION, instantCallFeeMicros, instantListedPrices } from '@/lib/instant/values';
 import { createBrick } from '@/lib/brick-create';
 import { getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
@@ -237,31 +237,84 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect(await tellings()).toHaveLength(1);
   });
 
-  it('a tool that cost more than its price stays held after Instant is back, is said, and is tried again after a week', async () => {
-    const hold = (charged: number) => prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'TAVILY_SEARCH', topMicros: 8_600, priceVersion: INSTANT_PRICE_VERSION, units: 1 }, charged));
-    await hold(900_000_000);
-    expect(Object.keys(await heldInstantTools())).toEqual(['TAVILY_SEARCH']);
+  const overran = (toolSlug: string, sentAt = new Date(), at = sentAt, charged = 900_000_000) =>
+    prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug, topMicros: 8_600, priceVersion: INSTANT_PRICE_VERSION, units: 1, sentAt }, charged, at));
+  const resting = async (at = new Date()) => Object.keys(await heldInstantTools(at, priceList.adapter));
+  const priceList = {
+    higher: false,
+    adapter: { instant: { tool: async (tool: string) => ({ instantSupported: true, priceWords: priceList.higher ? '$999 per call' : instantListedPrices().find((row) => row.tool === tool)!.listed }) } } as unknown as ReadyMadeAdapter,
+  };
+  const DAY = 24 * 60;
+  beforeEach(() => {
+    priceList.higher = false;
+  });
+
+  it('only the action that cost too much rests, and it says what happens next', async () => {
+    expect(await overran('TAVILY_SEARCH')).toBe(false);
+    expect((await getInstantPause()).paused).toBe(false);
+    await noteStopped('instant-price', people[0]);
     const [stop] = await readStops();
-    expect(stop).toMatchObject({ key: 'instant-price', action: null, after: 'Universe offers it again by itself after 7 days, to see what it costs then.' });
-    expect(stop).toMatchObject({ title: 'Tavily is resting', cause: 'A run cost more than Universe charges for it, so this is not offered. Other Instant Apps are not affected.' });
-    // While every Instant App rests too, the others are not called unaffected
+    expect(stop).toMatchObject({
+      key: 'instant-price',
+      title: 'Tavily search is resting',
+      cause: 'It cost more than expected, so Universe stopped it. All other Apps still work.',
+      who: '1 person. Their Brick uses something else for now.',
+      fix: 'Nothing for you to do. Universe checks the price by itself.',
+      after: 'It tries again tomorrow. Still too much? Then after 7 days, then 30.',
+      retryAt: null,
+      action: null,
+    });
+    expect(stop.tomorrowAt).toBeDefined();
+  });
+
+  it('it is offered again after a day with a clean price read, then waits a week, then 30 days, until a run stays within its price', async () => {
+    const start = new Date();
+    await overran('TAVILY_SEARCH', start);
+    expect(await resting(later(DAY - 1))).toEqual(['TAVILY_SEARCH']);
+    expect(await resting(later(DAY + 1))).toEqual([]);
+    // It costs too much again: a week
+    await overran('TAVILY_SEARCH', later(DAY + 2));
+    expect((await readStops(later(DAY + 3)))[0].after).toBe('It tries again after 7 days. Still too much? Then after 30.');
+    // One that went out before that wait began is the same fault
+    await overran('TAVILY_SEARCH', later(DAY + 1), later(DAY + 4));
+    expect(await resting(later(8 * DAY))).toEqual(['TAVILY_SEARCH']);
+    expect(await resting(later(8 * DAY + 3))).toEqual([]);
+    await overran('TAVILY_SEARCH', later(8 * DAY + 4));
+    expect((await readStops(later(8 * DAY + 5)))[0].after).toBe('It tries again after 30 days.');
+    expect(await resting(later(38 * DAY))).toEqual(['TAVILY_SEARCH']);
+    expect(await resting(later(38 * DAY + 5))).toEqual([]);
+    // A run within its price, sent after the wait began, starts the count over
+    await prisma.$transaction((tx) => clearInstantHold(tx, { toolSlug: 'TAVILY_SEARCH', sentAt: later(38 * DAY + 6) }));
+    await overran('TAVILY_SEARCH', later(39 * DAY));
+    expect((await readStops(later(39 * DAY + 1)))[0].after).toBe('It tries again tomorrow. Still too much? Then after 7 days, then 30.');
+  });
+
+  it('the price is read before it is offered again: a rise keeps it resting and rests every action', async () => {
+    await overran('TAVILY_SEARCH');
+    priceList.higher = true;
+    expect(await resting(later(DAY + 1))).toEqual(['TAVILY_SEARCH']);
+    expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_drift' });
+  });
+
+  it('a second action costing too much says to rest every one, and none is then called working', async () => {
+    await overran('TAVILY_SEARCH');
+    expect(await overran('EXA_SEARCH')).toBe(true);
     await pauseInstant('price_over_top');
-    const [, held] = await readStops();
-    expect(held).toMatchObject({ key: 'instant-price', cause: 'A run cost more than Universe charges for it, so this stays off even after the other Instant Apps come back.' });
-    await prisma.appSetting.deleteMany({ where: { key: 'instant-state' } });
-    // One thing an App does is held, the rest of it still runs
-    await prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'EXA_SEARCH', topMicros: 7_600, priceVersion: INSTANT_PRICE_VERSION, units: 1 }, 900_000_000));
-    expect((await readStops())[0].title).toBe('Part of Exa and Tavily are resting');
-    expect(await heldInstantTools(later(7 * 24 * 60 + 1))).toEqual({});
-    await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
-    // A charge our price covers holds nothing
-    await hold(1);
+    const stops = await readStops();
+    expect(stops.map((stop) => stop.key)).toEqual(['instant', 'instant-price']);
+    expect(stops[0].cause).toBe('A second App action cost more than expected.');
+    expect(stops[1]).toMatchObject({ title: 'Exa search and Tavily search are resting', cause: 'They cost more than expected, so Universe stopped them.' });
+    expect(stops[1].who).toBeUndefined();
+  });
+
+  it('a charge our price covers holds nothing', async () => {
+    expect(await overran('TAVILY_SEARCH', new Date(), new Date(), 1)).toBe(false);
     expect(await heldInstantTools()).toEqual({});
   });
 
-  it('a held page reader is compared page for page, and a forgotten or old-table charge is not brought back', async () => {
+  it('a resting page reader is compared page for page, and the latest try says what it costs', async () => {
     const hold = (pages: number, charged: number, at = new Date(), priceVersion = INSTANT_PRICE_VERSION, units: number | null = pages) =>
-      prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'EXA_GET_CONTENTS_ACTION', topMicros: pages * 1_000 + instantCallFeeMicros(), priceVersion, units }, charged, at));
+      prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'EXA_GET_CONTENTS_ACTION', topMicros: pages * 1_000 + instantCallFeeMicros(), priceVersion, units, sentAt: at }, charged, at));
     const tenPages = 10_000 + instantCallFeeMicros();
     // Ten pages within today's price for ten pages: not held, though far above the price of one
     await hold(10, tenPages);
