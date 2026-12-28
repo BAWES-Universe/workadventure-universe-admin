@@ -169,9 +169,11 @@ async function takeEvent(deliveryId: string, event: NonNullable<ReturnType<typeo
   const wakes = await prisma.brickWake.findMany({ where: { triggerId: event.triggerId, accountId: event.accountId }, include: HELD });
   if (wakes.length === 0) return endUnknown(deliveryId, event, now);
   const mine = wakes.filter((wake) => event.person === null || event.person === wake.item.ownerId);
-  /** Another watch of this account may be being set up, and is to hear this too. */
+  /** Another watch of this account may be being set up, or have finished since the watches were read: it is to hear this too. */
   const notWhileMaking = async (tx: Prisma.TransactionClient) => {
     if ((await callUnderWay(tx, event.accountId))?.kind === 'making') throw new AccountBusy();
+    const joined = await tx.brickWake.count({ where: { triggerId: event.triggerId, accountId: event.accountId, itemId: { notIn: wakes.map((wake) => wake.itemId) } } });
+    if (joined > 0) throw new AccountBusy();
   };
 
   // The provider stopped the subscription itself (a sign-in that ran out): it is away until it can be made again

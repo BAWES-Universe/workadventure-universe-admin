@@ -387,7 +387,10 @@ async function dropSubscription(itemId: string, wait = true): Promise<boolean> {
   if (!marked.value) return true;
   const { triggerId, token } = marked.value;
   try {
-    await getAdapter()?.triggers?.remove(triggerId);
+    // With no way to ask the provider it is still subscribed there: the id is kept, and ending it is tried again
+    const triggers = getAdapter()?.triggers;
+    if (!triggers) throw new Error('No adapter to end it with');
+    await triggers.remove(triggerId);
     await withAccountLock(accountId, (tx) => tx.brickWake.updateMany({ where: { itemId, triggerId }, data: { triggerId: null, accountId: null, ending: false } }));
     return true;
   } catch (error) {
@@ -423,6 +426,15 @@ async function noteCatchUp(itemId: string, now: Date, where: Prisma.BrickWakeWhe
 export async function dueNow(tx: Prisma.TransactionClient | typeof prisma, itemId: string, now: Date): Promise<void> {
   const until = (await tx.brickWake.findUnique({ where: { itemId }, select: { windowUntil: true } }))?.windowUntil;
   await tx.brickItem.updateMany({ where: { id: itemId, state: 'on', nextDueAt: null }, data: { nextDueAt: until && until > now ? until : now } });
+}
+
+/** Due only while something still waits: a run claimed since that was read has taken it, and is not followed by an empty one. */
+async function dueWhileWaiting(itemId: string, now: Date): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    // The item first, as a claim does
+    await tx.$queryRaw`SELECT "id" FROM "brick_items" WHERE "id" = ${itemId} FOR UPDATE`;
+    if (await tx.brickWake.findFirst({ where: { itemId, arrivedAt: { not: null } }, select: { itemId: true } })) await dueNow(tx, itemId, now);
+  }, SHORT);
 }
 
 export type WakeState = 'gone' | 'idle' | 'listening' | 'no_room' | 'not_at_once' | 'failed';
@@ -493,7 +505,7 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
       }
     }
     // Whatever waits to be looked at is due, unless it rests
-    if (arrivedAt && !resting) await dueNow(prisma, itemId, now);
+    if (arrivedAt && !resting) await dueWhileWaiting(itemId, now);
   }
 
   // It cannot hear: the day's paid events are used up, there is no room for one, or the App is switched off. A watch switched
@@ -518,7 +530,7 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
     // It hears again: the one look at what it could not hear meanwhile. Not before, so a provider that keeps refusing costs no
     // runs. Only for what was already so on arriving here: an event noted while this call ran is left for its retry
     if (heard === 'listening' && !resting && (wake.unheard || (wake.ending && !claimed)) && (await noteCatchUp(itemId, now, { unheard: true }))) {
-      await dueNow(prisma, itemId, now);
+      await dueWhileWaiting(itemId, now);
       if (!(await dropSubscription(itemId, wait))) return 'failed';
     }
     return heard;
