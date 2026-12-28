@@ -35,7 +35,9 @@ async function person(name: string) {
   people.push(user.id);
   await prisma.userPreference.create({ data: { userId: user.id, key: 'timeZone', value: 'Asia/Kuwait' } });
   const { brick } = await ensureDefaultBrick(user.id);
-  return { id: user.id, uuid: user.uuid, brickId: brick!.id };
+  // The App the cards name: its row on the Brick, without which no card is saved
+  const app = await prisma.botMcpServer.create({ data: { botId: brick!.id, name: `linear-${unique}`, serverUrl: 'https://linear.example/mcp' } });
+  return { id: user.id, uuid: user.uuid, brickId: brick!.id, serverId: app.id };
 }
 
 async function goalOf(who: { uuid: string; brickId: string }, over: Partial<NewItemInput> = {}) {
@@ -44,11 +46,11 @@ async function goalOf(who: { uuid: string; brickId: string }, over: Partial<NewI
   return answer.item;
 }
 
-const card = (who: { uuid: string }, itemId: string, over: Partial<CreateRequestInput> = {}): CreateRequestInput => ({
+const card = (who: { uuid: string; serverId: string }, itemId: string, over: Partial<CreateRequestInput> = {}): CreateRequestInput => ({
   proposalKey: `run-${randomUUID()}`,
   requesterKey: who.uuid,
   conversationKey: taskConversationKey(itemId),
-  connectionRef: 'linear:acme',
+  connectionRef: who.serverId,
   toolName: 'create_issue',
   heading: 'changesThings',
   toolFingerprint: 'fp-1',
@@ -145,7 +147,7 @@ run('goal and task cards, in a real database', () => {
     const omar = await person('omar');
     const goal = await goalOf(sara);
     expect(await refusal(createRequest(sara.brickId, card(omar, goal.id), NOW))).toEqual({ status: 403, code: 'not_owner' });
-    expect(await refusal(createRequest(sara.brickId, card({ uuid: 'nobody' }, goal.id), NOW))).toEqual({ status: 403, code: 'not_owner' });
+    expect(await refusal(createRequest(sara.brickId, card({ uuid: 'nobody', serverId: sara.serverId }, goal.id), NOW))).toEqual({ status: 403, code: 'not_owner' });
     expect(await refusal(createRequest(omar.brickId, card(sara, goal.id), NOW))).toEqual({ status: 404, code: 'task_not_found' });
     expect(await refusal(createRequest(sara.brickId, card(sara, randomUUID()), NOW))).toEqual({ status: 404, code: 'task_not_found' });
     expect(await refusal(createRequest(sara.brickId, card(sara, goal.id, { conversationKey: 'task:not-an-id' }), NOW))).toEqual({ status: 400, code: 'task_key_invalid' });

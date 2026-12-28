@@ -7,7 +7,8 @@ import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { prisma } from '@/lib/db';
 import { lendAccess } from '@/lib/ai-key-lend';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { endApprovalsForServers } from '@/lib/bot-actions';
+import { endApprovalsForServers, forgetAppCardWords, holdBricks } from '@/lib/bot-actions';
+import { removeAfterDisconnect, thisServer } from '@/lib/app-account-removal';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
 import { botUniverseId, recordUse } from '@/lib/app-uses';
@@ -267,6 +268,7 @@ export async function createConnection(ownerId: string, input: NewConnection, db
       requestKey: input.requestKey ?? null,
       providerToolkit: input.providerToolkit ?? null,
       providerAccountId: input.providerAccountId ?? null,
+      accountMadeBy: input.providerAccountId ? thisServer() : null,
       connectKind: input.connectKind ?? null,
     },
   });
@@ -506,9 +508,11 @@ export async function removeGrant(ownerId: string, connectionId: string, botId: 
   const removed = await prisma.$transaction(async (tx) => {
     const row = await tx.botMcpServer.findFirst({ where: { botId, connectionId }, select: { id: true } });
     if (!row) return false;
+    await holdBricks(tx, Prisma.sql`${botId}`);
     await clearAppCheckReferences(tx, [{ id: row.id, botId }]);
     await endApprovalsForServers(tx, [row.id]);
-    await tx.botMcpServer.delete({ where: { id: row.id } });
+    // Gone already when the Brick was deleted while this waited for it
+    await tx.botMcpServer.deleteMany({ where: { id: row.id } });
     return true;
   });
   if (removed) await syncToolSignInNotices(botId);
@@ -516,8 +520,10 @@ export async function removeGrant(ownerId: string, connectionId: string, botId: 
 }
 
 /**
- * "Disconnect": the app is taken away from every Brick at once. The connection and every grant of it are deleted, and every
- * approval for them ends. Nothing in the person's account at the app is touched. False when it is not theirs.
+ * "Disconnect": the app is taken away from every Brick at once. The connection and every grant of it are deleted, every approval
+ * for them ends, and the words on their approval cards are cleared. A ready-made app's stored sign-in, and any the person made at it
+ * inside a chat, are removed at the App company too, each by the server that made it (lib/app-account-removal.ts). Nothing the person has inside the app is touched. False when it is not
+ * theirs.
  */
 export async function disconnect(ownerId: string, connectionId: string): Promise<boolean> {
   if (!(await getManagedConnection(connectionId, ownerId))) return false;
@@ -526,6 +532,7 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
   const letGo = await holdRefreshLease(connectionId);
   let connection: AppConnection | null;
   let bots: string[];
+  let providerAccountId: string | null = null;
   try {
     connection = await getManagedConnection(connectionId, ownerId);
     if (!connection) return false;
@@ -533,10 +540,12 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
       // A concurrent grant must finish before we list the references to erase, or wait until its App is gone.
       await tx.$queryRaw`SELECT id FROM app_connections WHERE id = ${connectionId} FOR UPDATE`;
       const rows = await tx.botMcpServer.findMany({ where: { connectionId }, select: { id: true, botId: true } });
+      await holdBricks(tx, Prisma.sql`SELECT "bot_id" FROM "bot_mcp_servers" WHERE "connection_id" = ${connectionId}`);
       await clearAppCheckReferences(tx, rows);
       await endApprovalsForServers(tx, rows.map((row) => row.id));
+      await forgetAppCardWords(tx, connectionId, rows.map((row) => row.id));
       // The rows go with it (onDelete cascade); the connection is gone in the same statement as the rows are
-      await tx.appConnection.delete({ where: { id: connectionId } });
+      ({ providerAccountId } = await tx.appConnection.delete({ where: { id: connectionId } }));
       return [...new Set(rows.map((row) => row.botId))];
     });
   } finally {
@@ -547,6 +556,8 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
   // Best effort, after everything above: the app takes the sign-in back when it said where (never throws)
   if (connection.source === 'github') await revokeGitHub(connection);
   else await revokeAtApp(connection);
+  // Both were written down by the database with the delete above, so they are tried again if the company cannot be reached now
+  if (connection.source === 'ready_made') await removeAfterDisconnect(ownerId, connection.providerToolkit, providerAccountId);
   return true;
 }
 

@@ -72,7 +72,8 @@ async function reset() {
       INSERT INTO universes (id, slug, name, owner_id, updated_at) VALUES ('u1', 'acme', 'Acme', 'owner', now()) ON CONFLICT DO NOTHING;
       INSERT INTO worlds (id, universe_id, slug, name, updated_at) VALUES ('w1', 'u1', 'hq', 'HQ', now()) ON CONFLICT DO NOTHING;
       INSERT INTO rooms (id, world_id, slug, name, updated_at) VALUES ('room1', 'w1', 'lobby', 'Lobby', now()) ON CONFLICT DO NOTHING;
-      INSERT INTO bots (id, room_id, name, updated_at) VALUES ('${BOT}', 'room1', 'Nora', now()) ON CONFLICT DO NOTHING;`);
+      INSERT INTO bots (id, room_id, name, updated_at) VALUES ('${BOT}', 'room1', 'Nora', now()) ON CONFLICT DO NOTHING;
+      INSERT INTO bot_mcp_servers (id, bot_id, name, server_url, updated_at) VALUES ('linear:acme', '${BOT}', 'Linear', 'https://linear.example/mcp', now()) ON CONFLICT DO NOTHING;`);
   } else {
     db.reset();
     db.bots.push({ id: BOT });
@@ -114,6 +115,11 @@ const failsWith = async (promise: Promise<unknown>, status: number, code: string
 };
 
 describe('saving a request', () => {
+  it('saves nothing for an App that is no longer on the Brick', async () => {
+    if (!REAL) db.removedServers.push('linear:gone');
+    await failsWith(createRequest(BOT, input({ connectionRef: 'linear:gone' }), T0), 409, 'connection_gone');
+  });
+
   it('waits for a tap, with the arguments exactly as shown and a time to answer', async () => {
     const { action, created } = await createRequest(BOT, input(), T0);
     expect(created).toBe(true);

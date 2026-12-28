@@ -15,7 +15,7 @@ jest.mock('@/lib/db', () => {
     create: jest.fn(),
     update: jest.fn(),
     updateMany: jest.fn(),
-    delete: jest.fn(),
+    deleteMany: jest.fn(),
     count: jest.fn(),
   };
   const mockBot = {
@@ -42,7 +42,7 @@ jest.mock('@/lib/db', () => {
   };
   return {
     prisma: {
-      $transaction: jest.fn(async (cb: Function) => cb({
+      $transaction: jest.fn(async (cb: (tx: unknown) => unknown) => cb({
         botMcpServer: mockBotMcpServer,
         bot: mockBot,
         user: mockUser,
@@ -832,7 +832,7 @@ describe('/api/bots/[id]/mcp-servers', () => {
         botId: MOCK_BOT_ID,
       });
 
-      (prisma.botMcpServer.delete as jest.Mock).mockResolvedValue({ id: MOCK_SERVER_ID });
+      (prisma.botMcpServer.deleteMany as jest.Mock).mockResolvedValue({ id: MOCK_SERVER_ID });
 
       const request = new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
         method: 'DELETE',
@@ -843,7 +843,7 @@ describe('/api/bots/[id]/mcp-servers', () => {
       });
 
       expect(response.status).toBe(204);
-      expect(prisma.botMcpServer.delete).toHaveBeenCalledWith({
+      expect(prisma.botMcpServer.deleteMany).toHaveBeenCalledWith({
         where: { id: MOCK_SERVER_ID },
       });
       // A sign-in card about the deleted connection goes with it (game #1819)
@@ -942,7 +942,7 @@ describe('/api/bots/[id]/mcp-servers', () => {
         id: MOCK_SERVER_ID,
         botId: MOCK_BOT_ID,
       });
-      (prisma.botMcpServer.delete as jest.Mock).mockResolvedValue({});
+      (prisma.botMcpServer.deleteMany as jest.Mock).mockResolvedValue({});
 
       const request = new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
         method: 'DELETE',
@@ -972,7 +972,7 @@ describe('/api/bots/[id]/mcp-servers', () => {
         ],
       });
       (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({ id: MOCK_SERVER_ID, botId: MOCK_BOT_ID });
-      (prisma.botMcpServer.delete as jest.Mock).mockResolvedValue({});
+      (prisma.botMcpServer.deleteMany as jest.Mock).mockResolvedValue({});
 
       const request = new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
         method: 'DELETE',

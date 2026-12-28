@@ -152,10 +152,35 @@ describe('reading the provider’s list of Apps', () => {
     await adapter.dropAuthConfig!('ac_1');
     expect(calls[0]).toMatchObject({ url: 'https://backend.composio.dev/api/v3.1/auth_configs/ac_1', init: { method: 'DELETE' } });
     await expect(make([]).dropAuthConfig!('ac_1')).resolves.toBeUndefined();
+  });
+
+  it('removes a connected account and says whether it is gone, so a failure is tried again', async () => {
     calls.length = 0;
-    await make([answer({ success: true })]).dropConnectedAccount!('ca_1');
+    await expect(make([answer({ success: true })]).endConnectedAccount!('ca_1')).resolves.toBe(true);
     expect(calls[0]).toMatchObject({ url: 'https://backend.composio.dev/api/v3.1/connected_accounts/ca_1', init: { method: 'DELETE' } });
-    await expect(make([]).dropConnectedAccount!('ca_1')).resolves.toBeUndefined();
+    // Only the stored sign-in is removed: taking it back at the app too could end other connections of the same person there
+    expect(calls[0].url).not.toContain('revoke_on_delete');
+    // Already gone is gone
+    await expect(make([answer({ error: {} }, 404)]).endConnectedAccount!('ca_1')).resolves.toBe(true);
+    // A refusal says which, so one that needs a person is told from one to try again
+    for (const status of [400, 401, 403, 500]) await expect(make([answer({ error: {} }, status)]).endConnectedAccount!('ca_1')).rejects.toMatchObject({ status });
+    // Not reached at all
+    await expect(make([]).endConnectedAccount!('ca_1')).rejects.toThrow();
+  });
+
+  it('lists one person’s accounts at one App, page after page, and never another’s', async () => {
+    calls.length = 0;
+    const item = (id: string, userId = 'p1', slug = 'gmail', createdAt: string | null = '2026-12-01T00:00:00Z') => ({ id, user_id: userId, toolkit: { slug }, created_at: createdAt });
+    const adapter = make([answer({ items: [item('ca_1'), item('ca_other', 'p2'), item('ca_app', 'p1', 'slack')], next_cursor: 'c2' }), answer({ items: [item('ca_2', 'p1', 'gmail', null)] })]);
+    await expect(adapter.listAccounts!({ person: 'p1', toolkit: 'gmail' })).resolves.toEqual([
+      { id: 'ca_1', createdAt: Date.parse('2026-12-01T00:00:00Z') },
+      { id: 'ca_2', createdAt: null },
+    ]);
+    expect(calls.map((call) => call.url)).toEqual([
+      'https://backend.composio.dev/api/v3.1/connected_accounts?user_ids=p1&toolkit_slugs=gmail&limit=100',
+      'https://backend.composio.dev/api/v3.1/connected_accounts?user_ids=p1&toolkit_slugs=gmail&limit=100&cursor=c2',
+    ]);
+    await expect(make([answer({})]).listAccounts!({ person: 'p1', toolkit: 'gmail' })).rejects.toThrow();
   });
 
   it('signs a person in to a self-registering App through a setup of its own kind with no credentials, when the provider has no managed one', async () => {

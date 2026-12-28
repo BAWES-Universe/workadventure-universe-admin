@@ -32,6 +32,13 @@ export async function register() {
     } catch (error) {
       console.error("[CodeJob] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // Stored sign-ins of disconnected Apps that the App company has not removed yet are tried again by this timer.
+    try {
+      const { startAppAccountRemovalSweep } = await import("./lib/app-account-removal");
+      startAppAccountRemovalSweep();
+    } catch (error) {
+      console.error("[Apps] Could not start the sign-in removal sweep:", error instanceof Error ? error.message : "unknown");
+    }
     // What a Discover hold, release or an older Orbit running beside this one left half done is finished by this timer, so no listing waits for
     // somebody to read the check queue. A failure here never takes the server down.
     try {

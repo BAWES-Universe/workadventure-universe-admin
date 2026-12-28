@@ -77,6 +77,9 @@ export function forgetManagedAuthConfigs(): void {
 const ACTION_PAGE = 1000;
 const ACTION_PAGES = 10;
 
+/** The most pages read of one person's accounts at one App (100 a page). */
+const ACCOUNT_PAGES = 10;
+
 /** The most groups the usage API returns for one question. */
 const USAGE_GROUP_LIMIT = 1000;
 
@@ -639,12 +642,33 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         // Only a clean-up
       }
     },
-    async dropConnectedAccount(providerAccountId) {
-      try {
-        await send(`${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal: AbortSignal.timeout(30_000), redirect: 'error' }));
-      } catch {
-        // Only a clean-up
+    async endConnectedAccount(providerAccountId) {
+      // One budget for the call, retries included: it is made while the person's connect of this App waits (lib/app-account-removal.ts)
+      const signal = AbortSignal.timeout(30_000);
+      const response = await send(`${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal, redirect: 'error' }));
+      if (response.ok || response.status === 404) return true;
+      throw new AdapterError('provider', `Provider answered ${response.status}`, response.status);
+    },
+    // GET /connected_accounts?user_ids&toolkit_slugs&limit&cursor -> { items: [{ id, user_id, toolkit: { slug }, created_at }], next_cursor }
+    async listAccounts({ person, toolkit }) {
+      const found: { id: string; createdAt: number | null }[] = [];
+      let cursor: string | null = null;
+      for (let page = 0; page < ACCOUNT_PAGES; page += 1) {
+        const query = new URLSearchParams({ user_ids: person, toolkit_slugs: toolkit, limit: '100', ...(cursor ? { cursor } : {}) });
+        const json = await call(`/connected_accounts?${query.toString()}`, null);
+        if (!Array.isArray(json.items)) throw new AdapterError('provider', 'Provider sent no list of accounts');
+        for (const item of json.items as unknown[]) {
+          if (!isObject(item)) continue;
+          const id = str(item.id);
+          // Each one is checked against what was asked, so a filter the provider did not apply never names someone else's account
+          if (!id || item.user_id !== person || !isObject(item.toolkit) || str(item.toolkit.slug)?.toLowerCase() !== toolkit.toLowerCase()) continue;
+          const at = Date.parse(str(item.created_at) ?? '');
+          found.push({ id, createdAt: Number.isFinite(at) ? at : null });
+        }
+        cursor = str(json.next_cursor);
+        if (!cursor) return found;
       }
+      throw new AdapterError('provider', 'The list of accounts has more pages than are read');
     },
     async startConnect({ person, toolkit, returnUrl, authConfigId: given }): Promise<ConnectStart> {
       // A caller that already read the setting passes it (undefined: read it here), so a caller inside a database transaction never
