@@ -354,8 +354,12 @@ export async function readWorking(stops: Stop[], now: Date = new Date(), today: 
     rows.push({ key: 'computers', name: 'Brick computers', detail: on === 0 ? 'None are on' : `${on} ${on === 1 ? 'is' : 'are'} on`, proven: on > 0 });
   }
   if (getAdapter()?.instant && !stopped.has('instant')) {
-    const runs = await prisma.instantRun.count({ where: { state: 'succeeded', finishedAt: day } });
-    rows.push({ key: 'instant', name: 'Instant Apps', detail: runs === 0 ? `No runs ${period}` : `${count(runs, 'run')} ${period}`, proven: runs > 0 });
+    // Every run that went out is counted, worked or not, so a card about today's run never sits above "no runs". Only one that worked proves it.
+    const [runs, worked] = await Promise.all([
+      prisma.instantRun.count({ where: { OR: [{ sentAt: day }, { state: 'succeeded', finishedAt: day }] } }),
+      prisma.instantRun.count({ where: { state: 'succeeded', finishedAt: day } }),
+    ]);
+    rows.push({ key: 'instant', name: 'Instant Apps', detail: runs === 0 ? `No runs ${period}` : `${count(runs, 'run')} ${period}`, proven: worked > 0 });
   }
   return rows;
 }

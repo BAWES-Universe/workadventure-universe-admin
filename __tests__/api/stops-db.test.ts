@@ -225,6 +225,23 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect((await tellings()).map((row) => row.text).pop()).toBe('Computer work is going again.');
   });
 
+  it('counts a run that went out and did not work, without calling it working', async () => {
+    setAdapterForTests({ instant: { tool: async () => null } } as unknown as ReadyMadeAdapter);
+    await prisma.instantRun.deleteMany({});
+    try {
+      const row = async () => (await readWorking([])).find((one) => one.key === 'instant');
+      expect(await row()).toMatchObject({ detail: 'No runs in the last 24 hours', proven: false });
+      const run = { runKey: `run-${tag}`, botId: brick, personId: boss, toolSlug: 'EXA_SEARCH', toolkit: 'exa', argsHash: 'x', priceVersion: INSTANT_PRICE_VERSION, topMicros: 7_600, holdMicros: 7_600, providerUserId: `u-${tag}` };
+      await prisma.instantRun.create({ data: { ...run, state: 'failed', sentAt: new Date(), finishedAt: new Date() } });
+      expect(await row()).toMatchObject({ detail: '1 run in the last 24 hours', proven: false });
+      await prisma.instantRun.create({ data: { ...run, runKey: `run2-${tag}`, state: 'succeeded', sentAt: new Date(), finishedAt: new Date() } });
+      expect(await row()).toMatchObject({ detail: '2 runs in the last 24 hours', proven: true });
+    } finally {
+      await prisma.instantRun.deleteMany({});
+      setAdapterForTests(undefined);
+    }
+  });
+
   it('calls nothing working that it does not check', async () => {
     const keys = (await readWorking(await readStops())).map((row) => row.key);
     expect(keys).not.toContain('ai');
