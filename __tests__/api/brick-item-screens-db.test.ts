@@ -198,11 +198,11 @@ run('goals and tasks screens, in a real database', () => {
     await finishRun(one.runId, { state: 'done', outcome: 'waiting', ask: 'unsure', result: 'The site says Issued, but there is no visa to download yet.', attempt: one.attempt }, at(HOUR + 120_000));
     signedInAs(rami.id);
     const read = async () => (await (await listOne(req(`/api/bricks/${rami.brickId}/items`), idParams(rami.brickId))).json()).items[0];
-    expect(await read()).toMatchObject({ asking: 'unsure', asked: null });
+    expect(await read()).toMatchObject({ asking: 'unsure', asked: null, askRun: expect.any(String) });
     await prisma.brickItem.update({ where: { id: goal.id }, data: { askToldAt: at(HOUR + 180_000) } });
     expect(await read()).toMatchObject({ asking: 'unsure', asked: 'The site says Issued, but there is no visa to download yet.' });
     await tap(req(`/api/bricks/${rami.brickId}/items/${goal.id}`, { method: 'PATCH', body: { action: 'keep' } }), itemParams(rami.brickId, goal.id));
-    expect(await read()).toMatchObject({ asking: null, asked: null });
+    expect(await read()).toMatchObject({ asking: null, asked: null, askRun: null });
   });
 
   it('reads one item for its owner only: another person, a signed-out visitor and an item that is not there all get nothing', async () => {
