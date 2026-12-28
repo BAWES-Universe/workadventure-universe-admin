@@ -46,8 +46,11 @@ interface Row {
   name: string;
   logo: Parameters<typeof ProviderLogo>[0]['info'];
   down: boolean;
-  /** Models not working on a key that is up. */
-  notWorking: number;
+  /** Models not working on a key that is up, by name, and the one model their Bricks reply with meanwhile. */
+  notWorking: string[];
+  repliesWith: string | null;
+  /** Models on a key that is up with no problem seen, idle ones too; 0 for a voice key, which counts none. */
+  fine: number;
   downSince: string | null;
   downReason: keyof typeof DOWN_PHRASE | null;
   lentTo: { universeName: string; bots: string[] }[];
@@ -63,7 +66,10 @@ const textRow = (key: AiKeySummary): Row => ({
   name: key.name,
   logo: key.kind ? kindInfo(key.kind) : undefined,
   down: key.status === 'down',
-  notWorking: key.status === 'down' ? 0 : (key.notWorking?.length ?? 0),
+  notWorking: key.status === 'down' ? [] : (key.notWorking ?? []),
+  repliesWith: key.repliesWith ?? null,
+  // A key with no list counts its own model
+  fine: key.status === 'down' ? 0 : key.modelCount ? Math.max(0, key.modelCount - (key.notWorking?.length ?? 0)) : key.model && !key.notWorking?.includes(key.model) ? 1 : 0,
   downSince: key.downSince,
   downReason: key.downReason,
   lentTo: key.lentTo.map((lent) => ({ universeName: lent.universeName, bots: lent.bots.map((bot) => bot.name) })),
@@ -78,7 +84,9 @@ const voiceRow = (key: VoiceKeySummary): Row => ({
   name: key.name,
   logo: { logo: voiceKeyCompanyInfo(key.adapter)?.logo },
   down: key.health.status === 'down',
-  notWorking: 0,
+  notWorking: [],
+  repliesWith: null,
+  fine: 0,
   downSince: key.health.downSince,
   downReason: key.health.downReason,
   lentTo: key.lentTo.map((lent) => ({ universeName: lent.universeName, bots: lent.bots.map((bot) => bot.name) })),
@@ -101,8 +109,37 @@ function keyLine(key: Row): string {
   return bots > 0 ? `${where} · ${plural(bots, 'Brick')}` : where;
 }
 
+/** "gpt-5 isn’t working." and what its Bricks do meanwhile, when there is one model to name. */
+function NotWorkingLine({ row }: { row: Row }) {
+  const many = row.notWorking.length > 1;
+  return (
+    <p className="pl-[38px] text-[13px] text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-keys-card-not-working">
+      <span className="text-[#92400E] dark:text-[#F5C451]">
+        {row.notWorking.length > 2 ? `${row.notWorking.length} models aren’t working.` : `${names(row.notWorking)} ${many ? 'aren’t' : 'isn’t'} working.`}
+      </span>
+      {row.repliesWith && (
+        <>
+          {` ${many ? 'Their' : 'Its'} Bricks reply with `}
+          {/* The name moves to the next line whole instead of breaking at its hyphens */}
+          <span className="inline-block max-w-full">{row.repliesWith}.</span>
+        </>
+      )}
+    </p>
+  );
+}
+
 function Dot({ down }: { down: boolean }) {
   return <i aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${down ? 'bg-[#F5C451]' : 'bg-[#4ade80]'}`} />;
+}
+
+/** A dot and what it counts, green or amber, on the card's top line. */
+function Count({ down = false, children }: { down?: boolean; children: ReactNode }) {
+  return (
+    <span className="flex items-center gap-1.5 whitespace-nowrap">
+      <Dot down={down} />
+      <span className={down ? 'text-[#92400E] dark:text-[#F5C451]' : undefined}>{children}</span>
+    </span>
+  );
 }
 
 /** The card itself: one link to the AI keys page, its title on the top line with the arrow, amber while a key is down. */
@@ -163,8 +200,8 @@ export function AiKeysCard() {
   }
 
   const down = keys.filter((key) => key.down).length;
-  const notWorking = keys.reduce((total, key) => total + key.notWorking, 0);
-  const amber = down > 0 || notWorking > 0;
+  const notWorking = keys.reduce((total, key) => total + key.notWorking.length, 0);
+  const fine = keys.reduce((total, key) => total + key.fine, 0);
   const replies = keys.reduce((total, key) => total + key.replies, 0);
   const more = keys.length - MAX_SHOWN;
   // A down key is always among the ones listed, so the card never says "1 down" without showing which.
@@ -179,9 +216,17 @@ export function AiKeysCard() {
         </>
       }
       status={
-        <span className="flex items-center gap-1.5 text-[13px] font-semibold" data-testid="ai-keys-card-status">
-          <Dot down={amber} />
-          <span className={amber ? 'text-[#92400E] dark:text-[#F5C451]' : undefined}>{down > 0 ? `${down} down` : notWorking > 0 ? modelsNotWorking(notWorking) : keys.length === 1 ? 'Working' : 'All working'}</span>
+        <span className="flex flex-wrap items-center justify-end gap-x-3 text-[13px] font-semibold" data-testid="ai-keys-card-status">
+          {down > 0 ? (
+            <Count down>{down} down</Count>
+          ) : (
+            <>
+              {/* Green says no problem seen, idle models too: nothing here claims they are replying right now */}
+              {fine > 0 && <Count>{plural(fine, 'model')}</Count>}
+              {notWorking > 0 && <Count down>{fine > 0 ? `${notWorking} not working` : modelsNotWorking(notWorking)}</Count>}
+              {fine === 0 && notWorking === 0 && <Count>{keys.length === 1 ? 'Working' : 'All working'}</Count>}
+            </>
+          )}
         </span>
       }
     >
@@ -199,6 +244,7 @@ export function AiKeysCard() {
               )}
             </div>
             <p className="pl-[38px] text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{keyLine(key)}</p>
+            {key.notWorking.length > 0 && <NotWorkingLine row={key} />}
           </li>
         ))}
       </ul>

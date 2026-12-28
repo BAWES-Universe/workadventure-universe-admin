@@ -22,6 +22,7 @@ import { ModelPicker } from '../../components/ds/model-picker';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { PickCard, Radio, Segmented } from '@/components/ui/choice';
 import { AiKeyFailure, aiKeyError, aiKeyFailureText, useAiKeys } from '../../hooks/use-ai-keys';
+import { KeyModels } from './key-models';
 import { RenameButton, RenameKey } from './rename-key';
 import { DOWN_PHRASE, StatusPill, isRefusing, names, sinceText, withNotWorking } from './key-text';
 import { RefusingActions, refusingText } from './refusing';
@@ -374,13 +375,18 @@ export default function AiKeysPage() {
               {downText(key)}
             </p>
           )}
-          {key.status !== 'down' && (key.notWorking?.length ?? 0) > 0 && (
-            <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
-              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key.{' '}
-              {key.repliesWith
-                ? `Bricks that use ${key.notWorking.length === 1 ? 'it' : 'them'} reply with ${key.repliesWith} until ${key.notWorking.length === 1 ? 'it answers' : 'they answer'}.`
-                : `Until ${key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use ${key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or ${key.ifDown === 'stop' ? 'stop replying' : 'with Universe AI'} if none can.`}
-            </p>
+          {key.status !== 'down' && (
+            <KeyModels
+              keyItem={key}
+              fallback={(key.notWorking?.length ?? 0) > 0 ? (
+                <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
+                  <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key.{' '}
+                  {key.repliesWith
+                    ? `Bricks that use ${key.notWorking.length === 1 ? 'it' : 'them'} reply with ${key.repliesWith} until ${key.notWorking.length === 1 ? 'it answers' : 'they answer'}.`
+                    : `Until ${key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use ${key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or ${key.ifDown === 'stop' ? 'stop replying' : 'with Universe AI'} if none can.`}
+                </p>
+              ) : null}
+            />
           )}
           {isRefusing(key) && (
             <div className="grid gap-3" data-testid="ai-key-refusing">

@@ -162,6 +162,48 @@ describe('A model that is not working', () => {
   });
 });
 
+describe('Every model on a key, by name', () => {
+  const key = { ...deepseek, modelCount: 9, notWorking: ['deepseek-v4-pro'], repliesWith: 'deepseek-v4-flash' };
+  const model = (id: string, extra: Record<string, unknown> = {}) => ({ id, notWorking: false, answeredAt: null, pictures: false, ...extra });
+  const ago = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+  const models = [
+    model('a-idle'),
+    model('b-pictures', { pictures: true }),
+    model('c-old', { answeredAt: ago(8) }),
+    model('d-idle'),
+    model('deepseek-v4-flash', { answeredAt: ago(0) }),
+    model('deepseek-v4-pro', { notWorking: true }),
+    model('e-idle'),
+    model('f-idle'),
+    model('g-earlier', { answeredAt: ago(3) }),
+  ];
+  const texts = () => screen.getAllByTestId('ai-key-model').map((row) => row.textContent);
+
+  it('lists what isn’t working first, then what replied lately, then the rest, the long tail on request', async () => {
+    fetchMock.mockImplementation((url: string) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(url.endsWith('/models') ? { models } : { keys: [key] }) }));
+    render(<AiKeysPage />);
+    await screen.findByTestId('ai-key-models');
+    expect(screen.queryByTestId('ai-key-not-working')).toBeNull();
+    expect(texts()).toEqual([
+      'deepseek-v4-pro isn’t workingDeepSeek doesn’t answer with it. Its Bricks reply with deepseek-v4-flash until it does.',
+      'deepseek-v4-flashReplied today',
+      'g-earlierReplied 3 days ago',
+      'a-idleNot used lately',
+      'b-picturesLooks at pictures',
+      'c-oldNot used lately',
+    ]);
+    fireEvent.click(screen.getByRole('button', { name: 'Show all 9 models' }));
+    expect(texts()).toHaveLength(9);
+  });
+
+  it('keeps saying what isn’t working when the names can’t be read', async () => {
+    answer([key]);
+    render(<AiKeysPage />);
+    expect(await screen.findByTestId('ai-key-not-working')).toBeTruthy();
+    expect(screen.queryByTestId('ai-key-models')).toBeNull();
+  });
+});
+
 describe('Opened from a notice about one key', () => {
   afterEach(() => {
     window.location.hash = '';

@@ -26,6 +26,7 @@ import { credentialsForBot } from '@/lib/bot-ai-credentials';
 import { askSentModelIfDue, askModelNow, askRefusedModelsIfDue, markModels, modelNoticePrefix, refreshStoppedNotices } from '@/lib/ai-key-model-marks';
 import { editSavedKey } from '@/lib/ai-key-edit';
 import { lastAnswered, noteAnswered } from '@/lib/ai-key-answered';
+import { modelHealthOfKey } from '@/lib/ai-key-model-health';
 import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { reportVoiceKeyCall } from '@/lib/voice-key-health';
 import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
@@ -1061,6 +1062,24 @@ run('a key\'s refused replies, in a real database', () => {
     expect(await at()).toEqual({});
     await recordReply(key.providerId, { ok: true }, undefined, undefined, undefined, { sentModel: 'other' });
     expect(Object.keys(await at())).toEqual(['other']);
+  });
+
+  it('names every model on a key with what is refused, when each last answered and which looks at pictures', async () => {
+    const key = await listedKey('sara', ['mine', 'other', 'eyes'], () => ok);
+    const ownerId = (await key.read()).ownerId!;
+    const brickId = await brickOn(key.providerId, 'mine');
+    await prisma.bot.update({ where: { id: brickId }, data: { behaviorConfig: { vision: { choice: 'another', keyId: key.providerId, model: 'eyes' } } } });
+    await noteAnswered(await key.read(), 'mine');
+    await markModels(await key.read(), { refused: ['other', 'gone-from-the-list'] });
+    const models = (await modelHealthOfKey(ownerId, key.providerId))!;
+    expect(models.map((model) => [model.id, model.notWorking, !!model.answeredAt, model.pictures])).toEqual([
+      ['mine', false, true, false],
+      ['other', true, false, false],
+      ['eyes', false, false, true],
+      ['gone-from-the-list', true, false, false],
+    ]);
+    // Someone else's key is not found
+    expect(await modelHealthOfKey((await person('other-owner')).id, key.providerId)).toBeNull();
   });
 
   it('keeps the Use Universe AI words for an owner who chose it', async () => {
