@@ -961,7 +961,7 @@ run('the runner’s committed word that a job is to end, in a real database', ()
       const { jobId } = await running();
       expect((await getJob(jobId))?.finishPending).toBeNull();
       await recordFinishIntent(jobId, { outcome: 'failed', cause: 'agent', turns: [2, 3], run: 'r1', why: 'It gave up', generation: 0 }, minutes(1));
-      expect((await getJob(jobId))?.finishPending).toEqual({ outcome: 'failed', cause: 'agent', run: 'r1', generation: 0, turns: [2, 3], why: 'It gave up', at: minutes(1) });
+      expect((await getJob(jobId))?.finishPending).toEqual({ outcome: 'failed', cause: 'agent', run: 'r1', generation: 0, turns: [2, 3], why: 'It gave up', basis: null, at: minutes(1) });
       // A replacement (or a replayed finish) that says another outcome changes nothing about how the job ends
       const answered = await finishJobUnder(jobId, 0, 'done', minutes(3), null, null, null, 'r9');
       expect(answered).toMatchObject({ stale: false });
