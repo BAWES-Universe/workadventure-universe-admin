@@ -520,6 +520,7 @@ the statements it sends keep working against the new columns, which are all null
 270. `20261227140200_bot_files_url_file_index`
 271. `20261227140300_nearby_shared_link_file_index`
 272. `20261227140400_nearby_shared_listed_file_index`
+273. `20261227145000_brick_run_told_event`
 <!-- migrations:end -->
 
 `20261223180000_app_wakes` (an App can wake a Brick) only adds five tables and one nullable column on `brick_item_runs`; nothing existing changes.
