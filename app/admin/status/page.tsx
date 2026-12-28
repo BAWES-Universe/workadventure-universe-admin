@@ -18,6 +18,9 @@ interface Status {
   checkedAt: string;
   stops: Stop[];
   working: Working[];
+  checked: string[];
+  missing: string[];
+  lastFullAt: string | null;
   said?: string | null;
 }
 
@@ -25,10 +28,15 @@ const REFRESH_MS = 30_000;
 const NUMBERS = ['one', 'two', 'three', 'four', 'five'];
 const WORKING_ICON: Record<string, LucideIcon> = { computers: Monitor, instant: AppWindow };
 
-export function statusTitle(stops: number): string {
-  if (stops === 0) return 'Everything works';
-  return `Everything works, except ${NUMBERS[stops - 1] ?? stops} ${stops === 1 ? 'thing' : 'things'}`;
+export function statusTitle(stops: number, incomplete = false): string {
+  if (incomplete) return 'Status incomplete';
+  if (stops === 0) return 'No problems found';
+  const number = NUMBERS[stops - 1] ?? String(stops);
+  return `${number.charAt(0).toUpperCase()}${number.slice(1)} ${stops === 1 ? 'problem' : 'problems'} found`;
 }
+
+/** This long without a fresh answer and what is on screen is old. */
+const OLD_AFTER_MS = 4 * REFRESH_MS;
 
 /** The time, or the day and time when it is not today, in the viewer's own time. */
 function clock(at: string | null): string | null {
@@ -53,7 +61,7 @@ const startOfToday = (): string => new Date(new Date().setHours(0, 0, 0, 0)).toI
 
 export function readStatus(answer: unknown): Status | null {
   const value = answer as Partial<Status> | null;
-  return value && Array.isArray(value.stops) && Array.isArray(value.working) && typeof value.checkedAt === 'string' ? (value as Status) : null;
+  return value && Array.isArray(value.stops) && Array.isArray(value.working) && Array.isArray(value.checked) && Array.isArray(value.missing) && typeof value.checkedAt === 'string' ? (value as Status) : null;
 }
 
 function Column({ label, children }: { label: string; children: string }) {
@@ -120,11 +128,20 @@ function StopCard({ stop, busy, run }: { stop: Stop; busy: string | null; run: (
   );
 }
 
+function checkedLine(status: Status, old: boolean): string {
+  if (!old && status.missing.length === 0) return [`Checked ${ago(status.checkedAt)}`, status.checked.join(' and ')].filter(Boolean).join(' · ');
+  const full = clock(old && status.missing.length === 0 ? status.checkedAt : status.lastFullAt);
+  const waiting = `Still waiting for ${old ? 'Universe' : status.missing.join(' and ')}`;
+  return full ? `Last successful check ${full} · ${waiting}` : waiting;
+}
+
 export default function StatusPage() {
   const replacePage = useReplacePage();
   const { addToast } = useToast();
   const [status, setStatus] = useState<Status | null>(null);
   const [failed, setFailed] = useState(false);
+  // When the last try that got nothing was made, to tell how old what is on screen has become
+  const [failedAt, setFailedAt] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   // Only an answer newer than what was asked after it is shown, so a slow read never puts back what a button changed
   const latest = useRef(0);
@@ -144,7 +161,9 @@ export default function StatusPage() {
       setStatus(next);
       setFailed(false);
     } catch {
-      if (mine === latest.current) setFailed(true);
+      if (mine !== latest.current) return;
+      setFailed(true);
+      setFailedAt(Date.now());
     }
   }, [replacePage]);
 
@@ -172,9 +191,13 @@ export default function StatusPage() {
     }
   }
 
+  // Old: it stopped answering a while ago. Incomplete: it answers, but a check did not
+  const old = !!status && failed && failedAt - Date.parse(status.checkedAt) >= OLD_AFTER_MS;
+  const incomplete = old || !!status?.missing.length;
+
   return (
     <div className="grid min-w-0 gap-4">
-      <PageHeader title={status ? statusTitle(status.stops.length) : 'Status'} context={status ? <span>Checked {ago(status.checkedAt)}</span> : undefined} />
+      <PageHeader title={status ? statusTitle(status.stops.length, incomplete) : 'Status'} context={status ? <span>{checkedLine(status, old)}</span> : undefined} />
       {failed && <LoadError label="what is working" retry={() => void load()} />}
       {!status ? (
         !failed && <LoadingRows label="what is working" rows={4} />
@@ -189,14 +212,14 @@ export default function StatusPage() {
                 const Icon = WORKING_ICON[row.key] ?? AppWindow;
                 return (
                   <li key={row.key} className="flex min-w-0 items-center gap-3 border-b border-border py-3.5 last:border-0" data-testid={`working-${row.key}`}>
-                    <span aria-hidden="true" className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-green-500/10 text-green-500">
+                    <span aria-hidden="true" className={`grid h-10 w-10 shrink-0 place-items-center rounded-full ${row.proven ? 'bg-green-500/10 text-green-500' : 'bg-muted text-muted-foreground'}`}>
                       <Icon className="h-4 w-4" />
                     </span>
                     <span className="grid min-w-0 flex-1 gap-0.5">
                       <strong className="text-sm font-semibold leading-snug">{row.name}</strong>
-                      <span className="text-xs leading-snug text-muted-foreground">Working. {row.detail}</span>
+                      <span className="text-xs leading-snug text-muted-foreground">{row.proven ? `Working. ${row.detail}` : row.detail}</span>
                     </span>
-                    <CircleCheck aria-hidden="true" className="h-5 w-5 shrink-0 text-green-500" />
+                    {row.proven && <CircleCheck aria-hidden="true" className="h-5 w-5 shrink-0 text-green-500" />}
                   </li>
                 );
               })}

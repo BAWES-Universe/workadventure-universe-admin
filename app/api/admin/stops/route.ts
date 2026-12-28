@@ -9,7 +9,7 @@ import { getCapabilityPause, resumeCapability } from '@/lib/capability-pause';
 import { liftWindDown } from '@/lib/computer';
 import { instantPauseNow, startHeldInstant } from '@/lib/instant/recover';
 import { getInstantPause } from '@/lib/instant/state';
-import { readStops, readWorking, type Stop } from '@/lib/stops';
+import { readOverview, readStops, type Stop } from '@/lib/stops';
 import { stopWords } from '@/lib/stops/announce';
 import { getCodeJobPause, resumeCodeJobs } from '@/lib/workbench/state';
 
@@ -18,7 +18,7 @@ export const runtime = 'nodejs';
 /**
  * What has stopped, and the one thing to do about each. Super admins only.
  *
- *   GET  -> { checkedAt, stops: [...], working: [...] }. ?today=<ISO> is where the viewer's day began; without it the counts are the last 24 hours
+ *   GET  -> { checkedAt, stops: [...], working: [...], checked: [...], missing: [...], lastFullAt }. ?today=<ISO> is where the viewer's day began; without it the counts are the last 24 hours
  *   POST { key, action } answers as GET does, with `said` for what came of it:
  *     try-again    it stopped itself: try now (a price stop is lifted only if the prices check out)
  *     start-again  a person stopped it, before the buttons were removed: start it
@@ -38,9 +38,8 @@ const refused = () => NextResponse.json({ error: 'Unauthorized: Super admin acce
 
 async function answer(request: NextRequest, said: string | null = null) {
   const now = new Date();
-  const stops = await readStops(now);
   const today = new Date(request.nextUrl.searchParams.get('today') ?? '');
-  return NextResponse.json({ checkedAt: now.toISOString(), stops, working: await readWorking(stops, now, Number.isNaN(today.getTime()) ? null : today), said }, noStore);
+  return NextResponse.json({ checkedAt: now.toISOString(), ...(await readOverview(now, Number.isNaN(today.getTime()) ? null : today)), said }, noStore);
 }
 
 function failed(what: string, error: unknown) {
