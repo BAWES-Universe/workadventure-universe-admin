@@ -96,14 +96,23 @@ export function describeToolSignIn(data: ToolSignInNoticeData, formatTime?: (iso
   }
   if (replaceHere.length) next.push(one && !direct.length ? 'Tap to replace it.' : `Tap to replace the key of ${listOf(replaceHere.map((server) => server.name))}.`);
   if (lentKeys.length) next.push(`For ${listOf(lentKeys.map((server) => server.name))}: ${IN_GAME}`);
-  const again = (count: number) => `delete ${count === 1 ? 'it' : 'them'} on this Brick’s apps page and add ${count === 1 ? 'it' : 'them'} again with`;
+  // A Brick's own App is put right where it is edited; a lent one changes only by connecting it again
+  const fix = (servers: typeof open, verb: 'add' | 'change') => {
+    const own = servers.filter((server) => !server.shared);
+    const lent = servers.filter((server) => server.shared);
+    const named = (some: typeof open) => (own.length && lent.length ? `For ${listOf(some.map((server) => server.name))}: in` : 'In');
+    const how: string[] = [];
+    if (own.length) how.push(`${named(own)} the game, open ${own.length === 1 ? 'this App' : 'each of these Apps'} and tap Edit server to ${verb} it.`);
+    if (lent.length) how.push(`${named(lent)} the game, open Chat, then Bricks, then Apps, disconnect ${lent.length === 1 ? 'it' : 'them'} and connect ${lent.length === 1 ? 'it' : 'them'} again.`);
+    return how.join(' ');
+  };
   const wantSignIn = open.filter((server) => !server.header);
   const badHeader = open.filter((server) => server.header);
-  if (wantSignIn.length) next.push(`${listOf(wantSignIn.map((server) => server.name))} now ${wantSignIn.length === 1 ? 'asks' : 'ask'} for a sign-in: ${again(wantSignIn.length)} one.`);
-  if (badHeader.length) next.push(`${listOf(badHeader.map((server) => server.name))} refused what ${badHeader.length === 1 ? 'its' : 'their'} extra header sends: ${again(badHeader.length)} the right one.`);
+  if (wantSignIn.length) next.push(`${listOf(wantSignIn.map((server) => server.name))} now ${wantSignIn.length === 1 ? 'asks' : 'ask'} for a sign-in. ${fix(wantSignIn, 'add')}`);
+  if (badHeader.length) next.push(`${listOf(badHeader.map((server) => server.name))} refused what ${badHeader.length === 1 ? 'its' : 'their'} extra header sends. ${fix(badHeader, 'change')}`);
   return {
     title: `${data.bot} can’t use ${listOf(names)}`,
-    badge: signIns.length ? 'Sign-in expired' : open.length === rest.length ? (open.every((server) => server.header) ? 'Header refused' : 'Sign-in needed') : keys === rest.length ? 'Key refused' : 'Not working',
+    badge: signIns.length ? 'Sign-in expired' : open.length === rest.length ? (open.every((server) => server.header) ? 'Extra header rejected' : 'Sign-in needed') : keys === rest.length ? 'Key refused' : 'Not working',
     body: `${where}${stopped} ${next.join(' ')}${directNote}`,
   };
 }

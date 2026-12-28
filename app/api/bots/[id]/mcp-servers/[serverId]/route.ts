@@ -254,7 +254,7 @@ export async function PATCH(
     const address = validatedData.serverUrl ?? existing.serverUrl;
     if ((effectiveType === 'api-key' || effectiveType === 'bearer') && (moved || validatedData.authConfig) && !(URL.canParse(address) && new URL(address).protocol === 'https:')) {
       return NextResponse.json(
-        { error: 'This app’s address doesn’t start with https://, so a key can’t be sent to it.', code: 'needs-https' },
+        { error: 'This App’s address doesn’t start with https://, so a key can’t be sent to it.', code: 'needs-https' },
         { status: 400, headers: corsHeaders(request) }
       );
     }
@@ -262,7 +262,7 @@ export async function PATCH(
     // An extra header can hold a key too: it goes to a new address only when the save names it
     const oldHeaders = Object.keys((existing.headers as Record<string, string> | null) ?? {}).length;
     if (moved && validatedData.headers === undefined && oldHeaders > 0) {
-      return NextResponse.json({ error: 'The address changed, so send the extra headers again.' }, { status: 400, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'The address changed, so enter the extra headers again.' }, { status: 400, headers: corsHeaders(request) });
     }
 
     // Build update data
@@ -527,7 +527,7 @@ export async function PATCH(
       } catch (error) {
         if (!guarded || (error as { code?: string }).code !== 'P2025') throw error;
         return NextResponse.json(
-          { error: 'This app was changed while it was being saved. Reload it and try again.' },
+          { error: 'This App was changed while it was being saved. Reload it and try again.' },
           { status: 409, headers: corsHeaders(request) }
         );
       }

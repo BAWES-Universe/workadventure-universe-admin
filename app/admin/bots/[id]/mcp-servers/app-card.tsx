@@ -96,13 +96,13 @@ function line(server: McpServer, status: AppStatus, words: AppCardWords, arabic:
       if (!status.at) return words.answersNoKey(name);
       return server.authType === 'oauth' ? words.signInAccepted(name, when(status.at, arabic)) : words.keyAccepted(name, when(status.at, arabic));
     case 'refused':
-      if (server.connectionId) return words.refusedShared(name);
       // With no sign-in set there is no key to replace: only the extra headers were sent
-      return server.authType === 'none' ? words.refusedExtra(name) : words.refused(name);
+      if (server.authType === 'none') return server.connectionId ? words.refusedExtraShared(name) : words.refusedExtra(name);
+      return server.connectionId ? words.refusedShared(name) : words.refused(name);
     case 'signin-expired':
       return words.expired(name);
     case 'signin-needed':
-      return words.needsSignIn(name);
+      return server.connectionId ? words.needsSignInShared(name) : words.needsSignIn(name);
     case 'not-signed-in':
       return words.notSignedIn(name);
     case 'signed-in':
@@ -191,7 +191,7 @@ export function AppCard({
             </h3>
             <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-[13px] font-semibold', pill)} data-testid="app-status">
               <i className={cn('h-2 w-2 rounded-full', dot)} aria-hidden="true" />
-              {words.status[status.kind]}
+              {status.kind === 'refused' && server.authType === 'none' ? words.extraRejected : words.status[status.kind]}
               {SINCE.has(status.kind) && status.at ? ` · ${when(status.at, arabic)}` : ''}
             </span>
           </div>
@@ -217,7 +217,7 @@ export function AppCard({
       <p className="max-w-2xl text-[15px] leading-relaxed" data-testid="app-status-line">
         {line(server, status, words, arabic)}
       </p>
-      {ranOut && <p className="-mt-2 text-sm text-muted-foreground">{words.tokenRanOut(when(ranOut, arabic))}</p>}
+      {ranOut && <p className="-mt-2 text-sm text-muted-foreground">{words.tokenRanOut(server.name)}</p>}
       {status.kind === 'failed' && test?.error && <p className="-mt-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">{test.error}</p>}
       {server.authType === 'oauth' && server.oauthReconnectRequired && server.oauthReconnectReason && (
         <p className="-mt-2 text-sm text-amber-700 dark:text-amber-300">{server.oauthReconnectReason}</p>

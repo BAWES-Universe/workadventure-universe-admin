@@ -46,7 +46,7 @@ it('says working once a call was accepted', () => {
 it('offers no key replacement for an app lent to the Brick', () => {
   card({ ...STITCH, connectionId: 'c1', signInLostAt: new Date().toISOString() });
   expect(screen.queryByRole('button', { name: 'Replace key' })).not.toBeInTheDocument();
-  expect(screen.getByTestId('app-status-line')).toHaveTextContent('on the app’s own page');
+  expect(screen.getByTestId('app-status-line')).toHaveTextContent('Open the App in Apps and choose Replace key.');
 });
 
 it('reads right to left in Arabic', () => {
@@ -91,7 +91,7 @@ it('keeps Reconnect for a signed-out app that did not answer', () => {
 
 it('takes hidden extra headers into account when it says what was refused', () => {
   card({ ...STITCH, authType: 'none', headers: null, hasHeaders: true, signInLostAt: '2026-12-25T10:00:00Z' });
-  expect(screen.getByTestId('app-status').textContent).toContain(en.status.refused);
+  expect(screen.getByTestId('app-status').textContent).toContain(en.extraRejected);
 });
 
 it('says the key was accepted for an app whose extra header is saved but not shown', () => {
@@ -107,4 +107,24 @@ it('asks about deleting in the card’s language', () => {
   expect(box).toHaveAttribute('lang', 'ar');
   expect(box).toHaveTextContent(ar.deleteBody('Stitch'));
   expect(box).not.toHaveTextContent(/Delete|Cancel/);
+});
+
+it('names the extra header, not a key, and where it is changed', () => {
+  card({ ...STITCH, authType: 'none', headers: null, hasHeaders: true, signInLostAt: '2026-12-25T10:00:00Z' });
+  expect(screen.getByTestId('app-status')).toHaveTextContent('Extra header rejected');
+  expect(screen.getByTestId('app-status-line')).toHaveTextContent('tap Edit server to change it');
+});
+
+it('does not send a lent App to Edit server', () => {
+  card({ ...STITCH, authType: 'none', headers: null, hasHeaders: false, connectionId: 'c1', signInLostAt: '2026-12-25T10:00:00Z' });
+  expect(screen.getByTestId('app-status-line')).toHaveTextContent(en.needsSignInShared('Stitch'));
+  expect(screen.getByTestId('app-status-line')).not.toHaveTextContent('Edit server');
+});
+
+it('says a typed key was rejected and the old one is kept', async () => {
+  fetcher.mockResolvedValueOnce({ ok: true, json: async () => ({ saved: false, check: 'refused', success: false }) });
+  render(<ReplaceKeySheet botId="b1" server={{ ...STITCH, serverUrl: 'https://tools.quaybakery.example/mcp' }} words={en} arabic={false} onClose={jest.fn()} />);
+  fireEvent.change(screen.getByLabelText('New key'), { target: { value: 'secret' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save and check' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Stitch rejected the new key. Your previous key is still saved.');
 });

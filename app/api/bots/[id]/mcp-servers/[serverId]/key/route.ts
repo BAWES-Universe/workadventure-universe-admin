@@ -62,7 +62,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     // A key is not sent over a connection that others on the way can read
     if (!URL.canParse(row.serverUrl) || new URL(row.serverUrl).protocol !== 'https:') {
-      return json(request, { error: 'This app’s address doesn’t start with https://, so a key can’t be sent to it.', code: 'needs-https' }, 400);
+      return json(request, { error: 'This App’s address doesn’t start with https://, so a key can’t be sent to it.', code: 'needs-https' }, 400);
     }
 
     const key = parsed.data.key || null;
@@ -121,7 +121,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       where: { id: serverId, botId, serverUrl: row.serverUrl, authType: row.authType, authConfig: row.authConfig, keyHeader: row.keyHeader, headers: { equals: saved ?? Prisma.AnyNull } },
       data: { authConfig, keyHeader, ...(removed ? { headers: headers ?? {} } : {}), ...(changed ? { reconnectedAt: savedAt, lastWorkedAt: null } : {}) },
     });
-    if (written.count !== 1) return json(request, { error: 'This app was changed while it was being saved. Reload it and try again.' }, 409);
+    if (written.count !== 1) return json(request, { error: 'This App was changed while it was being saved. Reload it and try again.' }, 409);
     if (changed) await markToolReconnected(serverId, userId, savedAt);
     // Dated just after this key was saved, so a key saved after it is newer than all of this
     await recordCheck(botId, serverId, result, new Date(savedAt.getTime() + 1));

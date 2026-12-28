@@ -42,7 +42,7 @@ export function keyHeaderProblem(name: string): string | null {
   if (!typed) return 'Type a header name.';
   if (typed.length > MAX_KEY_HEADER_LENGTH) return 'That header name is too long.';
   if (!TOKEN.test(typed)) return 'A header name can only have letters, numbers and - _ . symbols.';
-  if (NOT_FOR_A_KEY.has(typed.toLowerCase())) return `${typed} is used for the request itself. Pick the name the app asks for.`;
+  if (NOT_FOR_A_KEY.has(typed.toLowerCase())) return `${typed} is used for the request itself. Pick the name the App asks for.`;
   return null;
 }
 

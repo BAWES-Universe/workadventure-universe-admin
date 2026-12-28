@@ -137,8 +137,11 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
               <div>
                 <p className="text-[15px] font-semibold">{words.refusedTitle}</p>
                 <p className="mt-1 text-sm leading-snug">
-                  {suggest ? words.refusedHeader(server.name) : words.refusedKey(server.name)}
-                  {typedKeyRefused ? ` ${words.oldKeyKept}` : ''}
+                  {suggest
+                    ? `${words.refusedHeader(server.name)}${typedKeyRefused ? ` ${words.oldKeyKept}` : ''}`
+                    : typedKeyRefused
+                      ? words.newKeyRejected(server.name)
+                      : words.refusedKey(server.name)}
                 </p>
               </div>
             </div>

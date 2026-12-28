@@ -160,11 +160,22 @@ describe('the words of the card', () => {
 });
 
 describe('the words for a refused extra header', () => {
-  it('does not ask for a sign-in: it says to add the app again with the right header', () => {
+  it('does not ask for a sign-in: it says where the header is changed', () => {
     const words = describeToolSignIn(data([{ id: 's1', name: 'Stitch', kind: 'open', at: T1.toISOString(), header: true }]));
-    expect(words.badge).toBe('Header refused');
-    expect(words.body).toContain('Stitch refused what its extra header sends: delete it on this Brick’s apps page and add it again with the right one.');
+    expect(words.badge).toBe('Extra header rejected');
+    expect(words.body).toContain('Stitch refused what its extra header sends. In the game, open this App and tap Edit server to change it.');
     expect(words.body).not.toContain('asks for a sign-in');
+  });
+
+  it('sends a lent App, which is not edited from a Brick, to be connected again', () => {
+    const words = describeToolSignIn(data([{ id: 's1', name: 'Stitch', kind: 'open', at: T1.toISOString(), shared: true }]));
+    expect(words.body).toContain('Stitch now asks for a sign-in. In the game, open Chat, then Bricks, then Apps, disconnect it and connect it again.');
+    expect(words.body).not.toContain('Edit server');
+  });
+
+  it('says which App each way is for when one is the Brick’s own and one is lent', () => {
+    const words = describeToolSignIn(data([{ id: 's1', name: 'Stitch', kind: 'open', at: T1.toISOString() }, { id: 's2', name: 'Attio', kind: 'open', at: T1.toISOString(), shared: true }]));
+    expect(words.body).toContain('For Stitch: in the game, open this App and tap Edit server to add it. For Attio: in the game, open Chat');
   });
 });
 
@@ -184,11 +195,11 @@ describe('the words when a key app is mixed with the bot’s own connections', (
 });
 
 describe('the words for a server with no sign-in at all', () => {
-  it('is not called a key, and the hint is for the apps page', () => {
+  it('is not called a key, and the hint is where a sign-in is added', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Open', kind: 'open' }]), () => '12:54 PM');
     expect(words.badge).toBe('Sign-in needed');
     expect(words.body).not.toMatch(/API key/);
-    expect(words.body).toMatch(/apps page/);
+    expect(words.body).toContain('tap Edit server to add it.');
   });
 
   it('says which key to replace when the card is mixed', () => {
