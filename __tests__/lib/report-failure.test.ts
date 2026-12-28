@@ -54,16 +54,26 @@ it('takes a code from the error, its status or its class, and nothing that looks
   expect(failureCode('boom')).toBe('no_error_object');
 });
 
+/** All that a report with these tags leaves with, when it was handed in with nothing else worth keeping. */
+const rebuilt = (area = 'unknown', heldSinceLast = 0, contexts = {}) => ({
+  level: 'error',
+  fingerprint: ['our-failure', area, 'unknown', 'unknown'],
+  tags: { area, step: 'unknown', code: 'unknown', report: 'allowlisted' },
+  extra: { heldSinceLast },
+  contexts,
+  exception: { values: [{ type: 'OurFailure', value: `${area}: unknown (unknown)`, mechanism: { type: 'generic', handled: true } }] },
+});
+
 it('drops what the SDK collected around one of these reports, and leaves every other event alone', () => {
   const report = { tags: { report: 'allowlisted' }, breadcrumbs: [{ message: 'chat text' }], request: { data: 'a key' }, user: { email: 'a@b.c' }, extra: { heldSinceLast: 2, other: 'x' }, contexts: { runtime: { name: 'node' }, nextjs: { request_path: '/x' } } };
-  expect(keepAllowlisted(report)).toEqual({ tags: { report: 'allowlisted' }, extra: { heldSinceLast: 2 }, contexts: { runtime: { name: 'node' } } });
+  expect(keepAllowlisted(report)).toEqual(rebuilt('unknown', 2, { runtime: { name: 'node' } }));
   const other = { breadcrumbs: [1], request: { url: '/x' } };
   expect(keepAllowlisted(other)).toEqual({ breadcrumbs: [1], request: { url: '/x' } });
 });
 
 it('removes what a request put on the event: its address, who asked and their room', () => {
   const event = { tags: { report: 'allowlisted', area: 'a', userUuid: 'sara@example.com' }, transaction: 'GET /user/sara@example.com', server_name: 'host' };
-  expect(keepAllowlisted(event)).toEqual({ tags: { report: 'allowlisted', area: 'a' }, extra: { heldSinceLast: 0 }, contexts: {} });
+  expect(keepAllowlisted(event)).toEqual(rebuilt('a'));
 });
 
 it('takes no frame from a message changed after the stack was read, and no key as a code', () => {

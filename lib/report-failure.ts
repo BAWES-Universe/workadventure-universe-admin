@@ -97,28 +97,75 @@ export function reportFailure(area: string, step: string, error?: unknown): void
   }
 }
 
-/** What such a report may leave with. Whatever else the SDK or a request put on it (its address, who asked, their room) is removed. */
-const KEPT = new Set(['event_id', 'timestamp', 'platform', 'level', 'message', 'exception', 'fingerprint', 'tags', 'extra', 'contexts', 'sdk', 'release', 'environment', 'dist', 'debug_meta']);
-const KEPT_TAGS = ['area', 'step', 'code', 'report'];
+/**
+ * What such a report leaves with: a new event built field by field from the list below. Nothing the SDK, a request or a scope put on the
+ * one handed in is carried over, at any depth, so a field a later SDK adds is left out too. The SDK adds its own name afterwards.
+ */
+type Fields = Record<string, unknown>;
 
-interface SentEvent {
-  tags?: Record<string, unknown>;
-  extra?: Record<string, unknown>;
-  contexts?: Record<string, unknown>;
-  exception?: { values?: { stacktrace?: { frames?: { vars?: unknown }[] } }[] };
+const record = (value: unknown): Fields => (value && typeof value === 'object' ? (value as Fields) : {});
+const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+const only = (entries: Fields): Fields => Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined));
+const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
+const count = (value: unknown): number | undefined => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined);
+// An address of a source file without whatever was asked with it
+const file = (value: unknown): string | undefined => text(value)?.split(/[?#]/)[0];
+
+/** A runtime or a system: its name and version, when they are short words. */
+function named(value: unknown): Fields | undefined {
+  const word = (part: unknown) => (typeof part === 'string' && /^[\w .+()-]{1,60}$/.test(part) ? part : undefined);
+  const kept = only({ name: word(record(value).name), version: word(record(value).version) });
+  return Object.keys(kept).length ? kept : undefined;
 }
 
-/** For Sentry's beforeSend: a report made here leaves with its own fields and nothing the SDK collected around it. */
+/** For Sentry's beforeSend: a report made here is rebuilt from its allowed fields; any other event is left as it is. */
 export function keepAllowlisted<E extends object>(event: E): E {
-  const sent = event as SentEvent;
-  const tags = sent.tags;
-  if (tags?.report !== 'allowlisted') return event;
-  for (const key of Object.keys(sent)) if (!KEPT.has(key)) delete (sent as Record<string, unknown>)[key];
-  sent.tags = Object.fromEntries(KEPT_TAGS.filter((key) => tags[key] !== undefined).map((key) => [key, tags[key]]));
-  sent.extra = { heldSinceLast: sent.extra?.heldSinceLast ?? 0 };
-  // No trace ids: they would tie a report to one request, and so to whoever made it
-  const { runtime, os } = sent.contexts ?? {};
-  sent.contexts = { ...(runtime ? { runtime } : {}), ...(os ? { os } : {}) };
-  for (const value of sent.exception?.values ?? []) for (const frame of value.stacktrace?.frames ?? []) delete frame.vars;
-  return event;
+  const sent = event as Fields;
+  const tags = record(sent.tags);
+  if (tags.report !== 'allowlisted') return event;
+  const area = text(tags.area) ?? 'unknown';
+  const step = text(tags.step) ?? 'unknown';
+  const code = text(tags.code) ?? 'unknown';
+  const thrown = record(list(record(sent.exception).values).pop());
+  const frames = list(record(thrown.stacktrace).frames).map((value) => {
+    const frame = record(value);
+    return only({
+      filename: file(frame.filename),
+      abs_path: file(frame.abs_path),
+      lineno: count(frame.lineno),
+      colno: count(frame.colno),
+      in_app: typeof frame.in_app === 'boolean' ? frame.in_app : undefined,
+    });
+  });
+  // What ties a built file to its source map
+  const images = list(record(sent.debug_meta).images)
+    .map(record)
+    .filter((image) => image.type === 'sourcemap')
+    .map((image) => only({ type: 'sourcemap', code_file: file(image.code_file), debug_id: text(image.debug_id) }));
+  const contexts = record(sent.contexts);
+  return only({
+    event_id: text(sent.event_id),
+    timestamp: typeof sent.timestamp === 'number' ? sent.timestamp : undefined,
+    platform: text(sent.platform),
+    level: 'error',
+    release: text(sent.release),
+    environment: text(sent.environment),
+    dist: text(sent.dist),
+    fingerprint: ['our-failure', area, step, code],
+    tags: { area, step, code, report: 'allowlisted' },
+    extra: { heldSinceLast: count(record(sent.extra).heldSinceLast) ?? 0 },
+    // No trace ids: they would tie a report to one request, and so to whoever made it
+    contexts: only({ runtime: named(contexts.runtime), os: named(contexts.os) }),
+    exception: {
+      values: [
+        only({
+          type: 'OurFailure',
+          value: `${area}: ${step} (${code})`,
+          mechanism: { type: 'generic', handled: true },
+          stacktrace: frames.length ? { frames } : undefined,
+        }),
+      ],
+    },
+    debug_meta: images.length ? { images } : undefined,
+  }) as unknown as E;
 }
