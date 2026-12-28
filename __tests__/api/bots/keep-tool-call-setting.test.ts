@@ -52,6 +52,12 @@ describe('PUT /api/bots/:id keeps "Show tool calls" for callers that do not send
     expect(savedConfig()).toEqual({ moves: 'wander', showToolCalls: true });
   });
 
+  it('keeps a short "Answer length" the same way', async () => {
+    (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ id: 'bot-1', roomId: 'room-123', behaviorConfig: { ...stored, answerLength: 'short' } });
+    await save({ moves: 'wander' });
+    expect(savedConfig()).toEqual({ moves: 'wander', showToolCalls: true, answerLength: 'short' });
+  });
+
   it('lets an explicit false or true from the caller win', async () => {
     (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ id: 'bot-1', roomId: 'room-123', behaviorConfig: stored });
     await save({ moves: 'wander', showToolCalls: false });

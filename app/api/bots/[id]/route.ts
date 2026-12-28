@@ -12,7 +12,7 @@ import { z } from 'zod';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { toolTimeoutSecondsSchema } from '@/lib/bot-tool-timeout';
 import { maxReplyTokensSchema, maxStepsSchema } from '@/lib/bot-limits';
-import { keepToolCallSetting, keepVisionPick } from '@/lib/bot-config-helpers';
+import { keepAnswerLength, keepToolCallSetting, keepVisionPick } from '@/lib/bot-config-helpers';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { tellKeyOwnerMovedOff } from '@/lib/ai-key-moved-off';
 import { corsHeaders } from '@/lib/cors';
@@ -551,7 +551,10 @@ export async function PUT(
     if (validatedData.enabled !== undefined) updateData.enabled = validatedData.enabled;
     if (validatedData.behaviorType !== undefined) updateData.behaviorType = validatedData.behaviorType;
     if (validatedData.behaviorConfig !== undefined) {
-      updateData.behaviorConfig = keepVisionPick(existingBot.behaviorConfig, keepToolCallSetting(existingBot.behaviorConfig, validatedData.behaviorConfig));
+      updateData.behaviorConfig = keepAnswerLength(
+        existingBot.behaviorConfig,
+        keepVisionPick(existingBot.behaviorConfig, keepToolCallSetting(existingBot.behaviorConfig, validatedData.behaviorConfig))
+      );
     }
     if (validatedData.chatInstructions !== undefined) updateData.chatInstructions = validatedData.chatInstructions;
     if (validatedData.movementInstructions !== undefined) updateData.movementInstructions = validatedData.movementInstructions;
