@@ -169,19 +169,22 @@ function nextInHours(cadence: Windowed, timeZone: string, after: number): number
   const start = minuteOfDay(cadence.from);
   const length = windowLength(cadence);
   const today = localParts(after, timeZone);
+  const point = (day: number, minutes: number) => zonedToUtc(today.year, today.month, today.day + day, 0, start + minutes, timeZone);
+  // The shortest gap the hours themselves make by the wall clock, also from a day's last run round to the next day's first.
+  // One run a day has none to keep: it is a time of day, and stays one across a clock change.
+  const closest = length < cadence.minutes ? 0 : repeatMinutes(cadence)! * MINUTE;
+  // Clocks that change around these days can bring two times closer than that. The days are then walked in order from two back
+  // and the time that comes too soon is left out, so which are kept never depends on `after`
+  const changed = point(2, length) - point(-2, 0) !== (4 * 24 * 60 + length) * MINUTE;
+  let kept = -Infinity;
   // Yesterday's hours may run over midnight into now
-  for (let ahead = -1; ahead <= 2; ahead++) {
-    const point = (minutes: number) => zonedToUtc(today.year, today.month, today.day + ahead, 0, start + minutes, timeZone);
-    // Clocks that change inside these hours can bring two of the day's times closer than the step: the day is then walked from its
-    // start and the one that comes too soon is left out, so which are kept never depends on `after`
-    const changed = point(length) - point(0) !== length * MINUTE;
+  for (let ahead = changed ? -2 : -1; ahead <= 2; ahead++) {
     // Otherwise skip straight to about where `after` falls
-    let step = changed ? 0 : Math.max(0, Math.floor((after - point(0)) / (cadence.minutes * MINUTE)) - 1);
-    let kept = -Infinity;
+    let step = changed ? 0 : Math.max(0, Math.floor((after - point(ahead, 0)) / (cadence.minutes * MINUTE)) - 1);
     for (; step * cadence.minutes <= length; step++) {
-      const at = point(step * cadence.minutes);
+      const at = point(ahead, step * cadence.minutes);
       // A time the clock skips is moved past the gap, which can be past the end of the hours: that one is not in them
-      if (!withinHours(cadence, timeZone, new Date(at)) || (changed && at - kept < cadence.minutes * MINUTE)) continue;
+      if (!withinHours(cadence, timeZone, new Date(at)) || (changed && at - kept < closest)) continue;
       if (at > after) return at;
       kept = at;
     }
