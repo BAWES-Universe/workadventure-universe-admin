@@ -16,6 +16,10 @@ export interface Place {
   world: string;
   universe: string;
   description?: string;
+  /** In a universe the person owns: their own room, which a Brick offers first. */
+  yours?: true;
+  /** In a world the person belongs to (a team's room), when the universe isn't theirs. */
+  member?: true;
   /** The preview picture of the template the room was made from. A room with its own map link has none. */
   pictureUrl?: string;
 }
@@ -43,7 +47,8 @@ function slugsOf(roomUrl: string | null | undefined): { universe: string; world:
 }
 
 /**
- * The rooms `userId` may enter that match, best first; null when there is no such Brick. A ban on an IP address is not
+ * The rooms `userId` may enter that match, best first: one named exactly as asked, then the person's own, then those of
+ * a world they belong to, then those of the Brick's world; among equals, the one they were in most. Null when there is no such Brick. A ban on an IP address is not
  * seen here, because no address is sent: entry itself still refuses it.
  *
  * "May enter" is the game's own rule: canSeeRoom (public, or theirs, or a world they belong to) and no ban covering
@@ -179,11 +184,32 @@ export async function findPlaces(
     return one !== undefined || words.every((word) => text.includes(word));
   });
 
+  const yours = (room: (typeof found)[number]) => !!viewer && room.world.universe.ownerId === viewer.id;
+  const member = (room: (typeof found)[number]) => !yours(room) && memberWorldIds.has(room.world.id);
   const rank = (room: (typeof found)[number]) =>
-    (room.name.toLocaleLowerCase() === asked ? 4 : 0) +
-    (botWorld && room.world.id === botWorld.id ? 2 : 0) +
-    (memberWorldIds.has(room.world.id) || room.world.universe.ownerId === viewer?.id ? 1 : 0);
-  found.sort((a, b) => rank(b) - rank(a) || a.name.localeCompare(b.name) || a.world.name.localeCompare(b.world.name));
+    (room.name.toLocaleLowerCase() === asked ? 8 : 0) +
+    (yours(room) ? 4 : 0) +
+    (member(room) ? 2 : 0) +
+    (botWorld && room.world.id === botWorld.id ? 1 : 0);
+  // How often the person was in each: with several rooms of their own, the one they use most comes first
+  const visits = new Map<string, number>(
+    viewer && found.length > 1
+      ? (
+          await prisma.roomAccess.groupBy({
+            by: ['roomId'],
+            where: { userId: viewer.id, roomId: { in: found.map((room) => room.id) } },
+            _count: { _all: true },
+          })
+        ).map((row) => [row.roomId, row._count._all])
+      : [],
+  );
+  found.sort(
+    (a, b) =>
+      rank(b) - rank(a) ||
+      (visits.get(b.id) ?? 0) - (visits.get(a.id) ?? 0) ||
+      a.name.localeCompare(b.name) ||
+      a.world.name.localeCompare(b.world.name),
+  );
 
   return found.slice(0, MAX_PLACES).map((room) => ({
     roomUrl: buildPlayUri(playBaseUrl(), room.world.universe.slug, room.world.slug, room.slug),
@@ -191,6 +217,8 @@ export async function findPlaces(
     world: room.world.name,
     universe: room.world.universe.name,
     ...(room.description ? { description: room.description } : {}),
+    ...(yours(room) ? { yours: true as const } : {}),
+    ...(member(room) ? { member: true as const } : {}),
     // A room moved to its own map link keeps its template's id: that template's preview is no longer a picture of it
     ...(room.templateMap?.previewImageUrl && (!room.mapUrl || room.mapUrl === room.templateMap.mapUrl)
       ? { pictureUrl: room.templateMap.previewImageUrl }
