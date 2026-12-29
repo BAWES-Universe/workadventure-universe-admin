@@ -1,8 +1,6 @@
 /** The token of an emailed invitation: handed on after the #, and taken out of anything sent to error reporting. */
 import { loginDestination } from '@/lib/resume-path';
-import { withoutCredentials } from '@/lib/sentry-credentials';
-import { scrubKeyRequest, scrubPrivateAddress } from '@/lib/sentry-private';
-import { cleanSentryRequest } from '@/lib/sentry-request';
+import { scrubBrowserEvent } from '@/lib/sentry-browser';
 import { withoutInviteToken } from '@/lib/sentry-scrub';
 
 const token = 'q3Jr8vK1nB7yTzWm4cHs9dLp2aXe6fGu0oIiYyRrTt_';
@@ -38,7 +36,7 @@ describe('the invitation token in Orbit’s addresses', () => {
       breadcrumbs: [{ data: { from: `/admin/invitations/email#t=${token}`, to: `/admin/login?next=%2Finvite%23t%3D${token}` } }],
       sdkProcessingMetadata: { live },
     };
-    const sent = withoutCredentials(cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(withoutInviteToken(event)))));
+    const sent = scrubBrowserEvent(event);
     expect(JSON.stringify({ ...sent, sdkProcessingMetadata: undefined })).not.toContain(token);
   });
 });

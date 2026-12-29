@@ -18,7 +18,9 @@ export function isPrivateFileTrace(context: { name?: string; attributes?: Record
 // Searches, private collections, profiles and reports arrive in request bodies.
 // Never take a trace of those requests or keep their data in fetch breadcrumbs.
 const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(?:cases|collections))(?:[/?#]|$)/;
-const isDiscoverRequest = (value: unknown) => typeof value === 'string' && DISCOVER_ROUTE.test(value);
+// A Brick's look at its computer (file names, searched words) is a request body too
+const LOOK_ROUTE = /\/api\/bots\/[^/?#]+\/computer-look(?:[/?#]|$)/;
+const isDiscoverRequest = (value: unknown) => typeof value === 'string' && (DISCOVER_ROUTE.test(value) || LOOK_ROUTE.test(value));
 
 /** The sampler for Sentry.init: private files and gallery bodies stay out of traces. */
 export function tracesSamplerAt(rate: number) {
@@ -66,11 +68,11 @@ export function scrubPrivateAddress<E extends object>(event: E): E {
 
 /**
  * A key is typed into the safe form of Keys for Apps (game #2044) and posted to /api/me/apps/key-forms/:id/key, or typed on an App's page
- * and posted with the App's connect (/api/me/apps/ready-made, its `fields`); a super admin's developer app secret is posted to
+ * and posted with the App's connect (/api/me/apps/ready-made, its `fields`); a person's own GitHub key to /api/me/apps/github/key or repo-key; a super admin's developer app secret is posted to
  * /api/admin/provider-apps/:key/setup; an emailed invitation's token to /api/memberships/email-invitations/claim. Each is only ever the
  * body of those requests, so an error report about it is sent without the body, the cookies and the headers, whatever the SDK captured.
  */
-const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup|\/api\/memberships\/email-invitations\/claim/;
+const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/github\/(?:repo-)?key(?:[/?#]|$)|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup|\/api\/memberships\/email-invitations\/claim/;
 
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;

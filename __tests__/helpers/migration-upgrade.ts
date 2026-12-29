@@ -74,11 +74,20 @@ export function stage(names: string[], extras: Array<{ name: string; from: strin
 export function deploy(db: Throwaway, config?: string): { status: number | null; out: string } {
   const result = spawnSync('npx', ['prisma', 'migrate', 'deploy', ...(config ? ['--config', config] : [])], {
     cwd: root,
-    env: { ...process.env, DATABASE_URL: db.url },
+    // Without the last one, a newer Prisma release prints its notice after the result, and the tests read the end of this output
+    env: { ...process.env, DATABASE_URL: db.url, PRISMA_HIDE_UPDATE_MESSAGE: '1' },
     encoding: 'utf8',
     timeout: 240_000,
   });
   return { status: result.status, out: `${result.stdout}\n${result.stderr}` };
+}
+
+/**
+ * A deploy worked when the CLI exited 0. The migration history and the drift check (asserted by the callers) prove what was applied; the output text is NOT
+ * judged, because a harmless npm warning can push Prisma's last line out of any fixed tail. The tail is shown only when the exit status is not 0.
+ */
+export function expectDeployed(result: { status: number | null; out: string }): void {
+  expect({ status: result.status, tail: result.status === 0 ? '' : result.out.slice(-1500) }).toEqual({ status: 0, tail: '' });
 }
 
 /** What `prisma migrate diff` says the database lacks or has beyond schema.prisma, as the SQL that would fix it ('' when none). */
