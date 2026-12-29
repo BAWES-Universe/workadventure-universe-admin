@@ -3907,7 +3907,12 @@ run('the bounded Instant executor, in a real database', () => {
       const charged = Number(row.customerMicros);
       expect(charged).toBeGreaterThan(7_000);
       const [item] = await activityFor(sara);
-      expect(item).toMatchObject({ title: 'Find the weather', state: 'done', category: 'apps', spentMicros: charged, lines: [{ label: 'Instant Apps, 1 use', amountMicros: charged }] });
+      expect(item).toMatchObject({ title: 'Find the weather', state: 'done', category: 'apps', spentMicros: charged, lines: [
+        { label: 'Instant Apps, 1 use', amountMicros: charged, paidBy: 'you' },
+        // What the use cost and who paid it, part by part
+        { label: 'App service', paidBy: 'Universe', status: 'Recorded' },
+        { label: 'Model use', status: 'Unknown' },
+      ] });
     });
 
     it('a run that failed puts a zero on the meter event as what the person was charged (not "not known"), so the receipt does not wait for a price', async () => {

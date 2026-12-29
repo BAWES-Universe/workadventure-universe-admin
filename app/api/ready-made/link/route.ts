@@ -24,6 +24,7 @@ const bodySchema = z
     /** The link's own session id from an earlier answer, when it gave one. */
     sessionId: z.string().trim().min(1).max(500).optional(),
     /** Required for tools/call (it is a use, counted once for each id): the bot server's own id for this call. */
+    taskKey: z.string().trim().min(1).max(255).optional(),
     callId: z.string().trim().min(1).max(200).optional(),
     /**
      * Universe's own GitHub only: a tools/call that is only checked, never run or counted, so the gate knows before its card whether the
@@ -61,7 +62,7 @@ export async function POST(request: NextRequest) {
     const github = row.connection.source === 'github';
     if (check && (!github || message.method !== 'tools/call')) return refusedCheck();
     if (!github && !adapterIsOn()) return json(request, { error: 'Not found' }, 404);
-    const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null };
+    const linkInput = { taskKey:body.data.taskKey, botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null };
     const outcome = github ? await linkGitHub({ ...linkInput, serverId, ...(check ? { check: true } : {}) }) : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
     switch (outcome.status) {
       case 'done':

@@ -163,6 +163,7 @@ export async function recordAppOutcome(line: Observation): Promise<Outcome | nul
 
 type OwnCall = { botId: string; serverId: string; callId: string; attemptId?: string };
 type Grant = OwnCall & {
+  taskKey?: string;
   connectionId: string | null;
   credentialOwnerId: string | null;
   payerPersonId: string | null;
@@ -205,7 +206,7 @@ export async function reserveOwnAppUse(input: Grant, db?: Tx): Promise<boolean> 
     basis: 'measured',
     sourceRef: null,
     detail: { serverId, connectionId, tool: input.tool ?? null, provider: 'own', kind: 'mcp',
-      ...(attemptId ? { attemptId } : {}), ...ownFees(credential, payer) },
+      ...(input.taskKey ? {taskKey: input.taskKey} : {}), ...(attemptId ? { attemptId } : {}), ...ownFees(credential, payer) },
   }, db ?? prisma);
   return written.recorded;
 }

@@ -112,6 +112,8 @@ export type ReceiptCategory = 'apps' | 'computer';
 
 /** One line of "what it used". `amountMicros` is what it took from credit; empty when it took none or the price is not known yet (the note says which). */
 export interface ReceiptLine {
+  paidBy?: string;
+  status?: string;
   label: string;
   amountMicros?: number;
   note?: string;
@@ -121,6 +123,8 @@ export interface ReceiptLine {
 
 /** The part of a meter event a line is made from. */
 export interface LineEvent {
+  action?: string | null;
+  heldAgain?: boolean;
   kind: string;
   route: string | null;
   /** Who paid, when the books say ('universe' is the platform); a call on someone's own key is not the platform's. */
@@ -221,8 +225,8 @@ export function computerTakenOf(events: readonly LineEvent[]): number | null | u
  * for each kind of thing, with counts and amounts added up. A use with no price known is said plainly ("Price not known yet"), never as 0.
  * Sizes of disks and other bookkeeping are not part of a task and are left out.
  */
-export function receiptLines(events: readonly LineEvent[], botName: string): ReceiptLine[] {
-  const groups = new Map<string, Group & { count: number; seconds: number }>();
+export function receiptLines(events: readonly LineEvent[], botName: string, taskPayer?: string): ReceiptLine[] {
+  const groups = new Map<string, Group & { count: number; seconds: number; paidBy?:string }>();
   const group = (key: string, order: number, label: string, charged: boolean) => {
     let found = groups.get(key);
     if (!found) {
@@ -271,11 +275,13 @@ export function receiptLines(events: readonly LineEvent[], botName: string): Rec
       const found = group('app', 2, 'Apps you connected', false);
       found.count += event.quantity;
     } else if (event.kind === 'model_call') {
-      const found = group(`thinking:${thinkingOn(event.route)}`, 3, `${botName}'s own thinking`, false);
+      const found = group(`thinking:${thinkingOn(event.route)}:${event.payerKind ?? ''}`, 3, `${botName}'s own thinking`, false);
       found.note = thinkingOn(event.route);
+      if (taskPayer) found.paidBy = event.payerKind === 'universe' ? 'Universe' : event.payerKind === 'person' ? taskPayer : 'unknown';
     } else if (event.kind === 'speech') {
-      const found = group(`speech:${thinkingOn(event.route)}`, 4, 'Speaking', false);
+      const found = group(`speech:${thinkingOn(event.route)}:${event.payerKind ?? ''}`, 4, 'Speaking', false);
       found.note = thinkingOn(event.route);
+      if (taskPayer) found.paidBy = event.payerKind === 'universe' ? 'Universe' : event.payerKind === 'person' ? taskPayer : 'unknown';
     }
   }
   return [...groups.values()]
@@ -284,7 +290,7 @@ export function receiptLines(events: readonly LineEvent[], botName: string): Rec
       let label = found.label;
       if (found.count > 0) label = `${label}, ${plural(found.count, 'use', 'uses')}`;
       if (found.seconds > 0) label = `${label}, ${found.seconds >= 3600 ? plural(Math.round(found.seconds / 3600), 'hour', 'hours') : plural(Math.max(1, Math.round(found.seconds / 60)), 'minute', 'minutes')}`;
-      if (!found.charged) return found.note ? { label, note: found.note } : { label, note: 'Nothing' };
+      if (!found.charged) return found.note ? { label, note: found.note, ...(found.paidBy ? {paidBy:found.paidBy} : {}) } : { label, note: 'Nothing' };
       // What it took from credit: the known part, and when some use has no price yet, that is said and no total is made up
       if (found.unpriced) return { label, note: 'Price not known yet' };
       if (found.releasing) return { label, note: HOLD_BEING_RELEASED };

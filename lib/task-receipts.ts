@@ -1,3 +1,5 @@
+import { feeLines, sameLinesOnce } from './app-receipt-lines';
+import { currentAppResolutions } from './app-use-resolution';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { givenBackJob } from '@/lib/computer-values';
@@ -546,19 +548,22 @@ const headerOfRow = (row: ReceiptRow): Header => ({
  * A run's own events (no job on them) belong to one task: the first receipt opened for that run (a run can have several receipts, and
  * each must not show the same run-wide cost again). An event that belongs to a job is only ever that job's.
  */
-async function eventsFor(headers: readonly Header[]): Promise<Map<string, LineEvent[]>> {
+async function eventsFor(headers: readonly Header[], readerId: string): Promise<Map<string, LineEvent[]>> {
   const out = new Map<string, LineEvent[]>();
   if (headers.length === 0) return out;
   const keys = headers.map((header) => header.taskKey);
   const bots = [...new Set(headers.map((header) => header.botId))];
   const runs = [...new Set(headers.map((header) => header.runId).filter((run): run is string => !!run))];
   const [rows, opened] = await Promise.all([
-    prisma.$queryRaw<Array<{ kind: string; route: string | null; payerKind: string | null; quantity: bigint; costMicros: bigint | null; detail: unknown; jobId: string | null; botId: string | null }>>(Prisma.sql`
-    SELECT "kind", "route", "payer_kind" AS "payerKind", "quantity", "cost_micros" AS "costMicros", "detail", "job_id" AS "jobId", "bot_id" AS "botId"
-    FROM current_meter_events
-    WHERE "job_id" = ANY(${keys}::text[])
+    prisma.$queryRaw<Array<{ action: string | null; heldAgain: boolean; kind: string; route: string | null; payerKind: string | null; quantity: bigint; costMicros: bigint | null; detail: unknown; jobId: string | null; botId: string | null }>>(Prisma.sql`
+    SELECT r.action, (past.action='release' AND r.action IS NULL) AS "heldAgain", "kind", "route", "payer_kind" AS "payerKind", "quantity", "cost_micros" AS "costMicros", "detail", "job_id" AS "jobId", "bot_id" AS "botId"
+    FROM current_meter_events e
+    LEFT JOIN ${currentAppResolutions} r ON r.event_id=e.event_id
+    LEFT JOIN app_use_resolutions past ON past.event_id=e.event_id
+    WHERE (e.kind <> 'app_use' OR e.route = 'instant' OR e.person_id=${readerId})
+      AND ("job_id" = ANY(${keys}::text[])
        OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND "detail"->>'taskKey' = ANY(${keys}::text[]))
-       OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND ${runs.length > 0 ? Prisma.sql`"detail"->>'runId' = ANY(${runs}::text[])` : Prisma.sql`FALSE`})`),
+       OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND ${runs.length > 0 ? Prisma.sql`"detail"->>'runId' = ANY(${runs}::text[])` : Prisma.sql`FALSE`}))`),
     runs.length === 0 ? Promise.resolve([]) : prisma.taskReceipt.findMany({ where: { runId: { in: runs } }, select: { id: true, botId: true, runId: true }, orderBy: [{ startedAt: 'asc' }, { id: 'asc' }] }),
   ]);
   // The receipt that owns each run's own events: the first one opened for it
@@ -582,7 +587,7 @@ async function eventsFor(headers: readonly Header[]): Promise<Map<string, LineEv
     );
     out.set(
       header.id,
-      mine.map((row) => ({ kind: row.kind, route: row.route, payerKind: row.payerKind, quantity: Number(row.quantity), costMicros: row.costMicros === null ? null : Number(row.costMicros), detail: row.detail })),
+      mine.map((row) => ({ action:row.action, heldAgain:row.heldAgain, kind: row.kind, route: row.route, payerKind: row.payerKind, quantity: Number(row.quantity), costMicros: row.costMicros === null ? null : Number(row.costMicros), detail: row.detail })),
     );
   }
   return out;
@@ -619,6 +624,8 @@ function outcomeOfHeader(header: Header): ActivityOutcome {
 
 function itemOf(header: Header, events: readonly LineEvent[], botName: string, readerId: string): ActivityItem {
   const who = paidBy(header.payer, readerId);
+  // The game adds "Paid by" once around the line's payer.
+  const linePayer = who.payer === 'you' ? 'you' : who.payer === 'universe' ? 'Universe' : who.payerName ?? 'someone else';
   // A hold is pending for any run whose credit is still on hold and that was let go unconfirmed (or whose action did not work), whatever its action says now: late evidence, that
   // it failed or that it worked, does not give the credit back, only the books do. `heldRuns` holds exactly those runs
   const holdPending = header.actions.some((action) => header.heldRuns.has(action.run));
@@ -626,7 +633,7 @@ function itemOf(header: Header, events: readonly LineEvent[], botName: string, r
   // "Refunded, nothing taken" is not said while a hold is still on: it reads as not finished (with the release wording) until the books acknowledge the release
   const outcome: ActivityOutcome = holdPending && stated === 'refunded' ? 'failed' : stated;
   // The computer's line says what became of a cost that was given back: "Refund pending" until the books acknowledge it, then "Given back"
-  const lines = withComputerRefund(receiptLines(events, botName), header.refund);
+  const lines = withComputerRefund(receiptLines(events.filter(e => e.kind !== 'app_use' || e.route === 'instant'), botName, linePayer), header.refund);
   // Once the books acknowledged giving a hold back, the amount that came back is said (never before: a hold still on is "being released")
   const releasedOf = (run: string): number => header.releasedRuns.get(run) ?? 0;
   const releasedMicros = holdPending ? 0 : header.actions.reduce((sum, action) => (action.outcome === 'unknown' || (action.outcome === 'worked' && header.letGoRuns.has(action.run)) ? sum + releasedOf(action.run) : sum), 0);
@@ -681,7 +688,10 @@ function itemOf(header: Header, events: readonly LineEvent[], botName: string, r
     payer: who.payer,
     payerName: who.payerName,
     paidBy: who.label,
-    lines,
+    lines: [
+      ...lines.map(l => ({ ...l, paidBy:l.paidBy ?? linePayer })),
+      ...sameLinesOnce(events.filter(e => e.kind === 'app_use').flatMap(e => feeLines(e,readerId,events.some(m => m.kind === 'model_call')))),
+    ],
   };
 }
 
@@ -801,7 +811,7 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
       letGoRuns: new Set<string>(),
     }));
   const all = [...headers, ...computerHeaders];
-  const [events, bots] = await Promise.all([eventsFor(all), prisma.bot.findMany({ where: { id: { in: [...new Set(all.map((header) => header.botId))] } }, select: { id: true, name: true } })]);
+  const [events, bots] = await Promise.all([eventsFor(all,personId), prisma.bot.findMany({ where: { id: { in: [...new Set(all.map((header) => header.botId))] } }, select: { id: true, name: true } })]);
   const names = new Map(bots.map((bot) => [bot.id, bot.name]));
   // Failed on our side: the same endings `recordComputerTime` gives back
   // (by bot and task key: a job with a receipt of its own is shown as that receipt, whose id is not the job's)

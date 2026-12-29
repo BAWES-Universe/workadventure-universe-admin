@@ -32,7 +32,7 @@ const eventIdOf = (botId: string, callId: string) => `github:${botId}:${callId}`
  * uses their own account. There is no Universe connector fee and the App's own charge is unknown.
  * A tool's own reads and refusals also keep their IDs. A failed read-only workflow check has not reached this point.
  */
-async function firstTime(input: { botId: string; ownerId: string; connectionId: string; eventId: string; tool: string }): Promise<boolean> {
+async function firstTime(input: { taskKey?: string; botId: string; ownerId: string; connectionId: string; eventId: string; tool: string }): Promise<boolean> {
   const written = await recordMeterEvent({
     eventId: input.eventId,
     kind: 'app_use',
@@ -53,6 +53,7 @@ async function firstTime(input: { botId: string; ownerId: string; connectionId: 
     basis: 'measured',
     sourceRef: null,
     detail: {
+      ...(input.taskKey ? {taskKey:input.taskKey} : {}),
       ...ownFees(personPayer(input.ownerId), personPayer(input.ownerId)),
       provider: 'own',
       toolkit: 'github',
@@ -195,7 +196,7 @@ async function checkCall(
 }
 
 export async function linkGitHub(
-  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean; /** The Brick's server row the call goes through (a card's link). */ serverId?: string },
+  input: { taskKey?: string; botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean; /** The Brick's server row the call goes through (a card's link). */ serverId?: string },
   fetchImpl: FetchLike = fetch,
 ): Promise<GitHubLinkOutcome> {
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -294,7 +295,7 @@ export async function linkGitHub(
           )
         : { pins: {}, ask: false };
       const checkIncomplete = 'stop' in plan && (plan.why === 'failed' || plan.why === 'unsure');
-      if (!checkIncomplete && !(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, eventId, tool }))) {
+      if (!checkIncomplete && !(await firstTime({ taskKey:input.taskKey, botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, eventId, tool }))) {
         return { status: 'already_asked' };
       }
       const finish = (outcome: 'ok' | 'failed' | 'unknown') =>
