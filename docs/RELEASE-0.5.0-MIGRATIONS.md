@@ -598,13 +598,14 @@ the statements it sends keep working against the new columns, which are all null
 265. `20261226160000_held_friend_request_reason`
 266. `20261226160100_held_friend_request_ignored`
 267. `20261226200000_player_block_order`
-268. `20261227140000_bot_file_removal_turns`
-269. `20261227140100_bot_files_file_id_index`
-270. `20261227140200_bot_files_url_file_index`
-271. `20261227140300_nearby_shared_link_file_index`
-272. `20261227140400_nearby_shared_listed_file_index`
-273. `20261227145000_brick_run_told_event`
-274. `20261227150000_bot_file_removal_lists_end`
+268. `20261227110000_brick_wake_pace`
+269. `20261227140000_bot_file_removal_turns`
+270. `20261227140100_bot_files_file_id_index`
+271. `20261227140200_bot_files_url_file_index`
+272. `20261227140300_nearby_shared_link_file_index`
+273. `20261227140400_nearby_shared_listed_file_index`
+274. `20261227145000_brick_run_told_event`
+275. `20261227150000_bot_file_removal_lists_end`
 <!-- migrations:end -->
 
 `20261223180000_app_wakes` (an App can wake a Brick) only adds five tables and one nullable column on `brick_item_runs`; nothing existing changes.

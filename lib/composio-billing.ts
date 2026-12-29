@@ -176,8 +176,9 @@ export interface ScannedEvent {
   tierVerified: boolean;
   inner: Record<string, number>;
   legacy: boolean;
-  /** An App's event delivered to us, not a tool run. */
+  /** An App's event delivered to us, not a tool run, and what it lists at: one the provider looks for itself costs more. */
   trigger?: boolean;
+  listMicros?: number;
 }
 
 const num = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0);
@@ -191,7 +192,7 @@ export function readEvent(row: { occurredAt: Date; costMicros: bigint | null; de
   const detail = isRecord(row.detail) ? row.detail : {};
   const toolkit = typeof detail.toolkit === 'string' ? detail.toolkit : '';
   const tool = typeof detail.tool === 'string' ? detail.tool : '';
-  const base = { occurredAt: row.occurredAt, costMicros: row.costMicros === null ? null : Number(row.costMicros), tool, toolkit, ...(detail.kind === 'trigger' ? { trigger: true } : {}) };
+  const base = { occurredAt: row.occurredAt, costMicros: row.costMicros === null ? null : Number(row.costMicros), tool, toolkit, ...(detail.kind === 'trigger' ? { trigger: true, ...(typeof detail.listMicros === 'number' ? { listMicros: num(detail.listMicros) } : {}) } : {}) };
   if (typeof detail.executions === 'number' && typeof detail.tier === 'string' && detail.tier in RATE_MICROS) {
     const inner: Record<string, number> = {};
     if (isRecord(detail.inner)) for (const [slug, count] of Object.entries(detail.inner)) inner[slug] = num(count);
@@ -243,7 +244,7 @@ export function billFrom(events: Iterable<ScannedEvent>, settings: ComposioBilli
     // An event delivered to us is billed by itself: no call was run
     if (event.trigger) {
       out.triggerEvents += 1;
-      if (out.triggerEvents > FREE_TRIGGER_EVENTS_PER_MONTH) out.usageMicros += TRIGGER_EVENT_MICROS;
+      if (out.triggerEvents > FREE_TRIGGER_EVENTS_PER_MONTH) out.usageMicros += event.listMicros ?? TRIGGER_EVENT_MICROS;
       continue;
     }
     if (event.executions === 0 && event.sandboxRuns === 0) out.freeLookups += 1;

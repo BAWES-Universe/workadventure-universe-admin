@@ -61,9 +61,8 @@ const triggers = {
   types: jest.fn(async (toolkit: string) =>
     toolkit === 'gmail'
       ? [
-          { slug: 'GMAIL_NEW_MESSAGE', name: 'New message', atOnce: true, needsSettings: false },
-          { slug: 'GMAIL_POLLED', name: 'Polled', atOnce: false, needsSettings: false },
-          { slug: 'GMAIL_LABEL', name: 'A label', atOnce: true, needsSettings: true },
+          { slug: 'GMAIL_NEW_MESSAGE', name: 'New message', polled: false, searchable: false, needsSettings: false },
+          { slug: 'GMAIL_LABEL', name: 'A label', polled: false, searchable: false, needsSettings: true },
         ]
       : [],
   ),
@@ -71,7 +70,7 @@ const triggers = {
   create: jest.fn(async (input: { event: string; person: string; providerAccountId: string }) => {
     const triggerId = `ti_${input.providerAccountId}_${input.event}`;
     subscriptions.add(triggerId);
-    return { triggerId, atOnce: true };
+    return { triggerId, polled: false };
   }),
   remove: jest.fn(async (triggerId: string) => void subscriptions.delete(triggerId)),
   signingSecret: jest.fn(async () => ({ id: 'ws_1', secret: SECRET })),
@@ -225,6 +224,10 @@ run('an App wakes a Brick, in a real database', () => {
       ['Team Inbox', 'scheduled', null],
       ['Photo Box', 'unavailable', null],
     ]);
+    // One checked at set times takes a pace or a time: with both, one would be kept and not done
+    const both = await watch({ ...sara, grantId: answer.apps[1].serverId }, { event: null, maxPerDay: null, pace: 1440, cadence: { type: 'every', minutes: 60 } });
+    expect(both.status).toBe(400);
+    expect(await prisma.brickItem.count({ where: { ownerId: sara.id } })).toBe(0);
     // Making something new asks first while nobody is there, whatever was chosen for chat; off stays off
     expect(answer.apps[0].may).toEqual([
       { heading: 'lookUp', setting: 'rightAway', stricter: false },
@@ -246,7 +249,7 @@ run('an App wakes a Brick, in a real database', () => {
     const lina = await person('lina');
     const before = await prisma.botMcpServer.findUniqueOrThrow({ where: { id: lina.grantId } });
     expect(await watch(lina, { maxPerDay: null })).toMatchObject({ status: 422, body: { code: 'needs_limit' } });
-    expect(await watch(lina, { event: 'GMAIL_POLLED' })).toMatchObject({ status: 422, body: { code: 'unavailable' } });
+    expect(await watch(lina, { event: 'GMAIL_LABEL' })).toMatchObject({ status: 422, body: { code: 'unavailable' } });
     const first = await watch(lina);
     const again = await watch(lina);
     expect(first.body.item).toMatchObject({ kind: 'watch', state: 'on', nextDueAt: null, wake: { app: 'Shop Inbox', eventName: 'New message', atOnce: true, maxPerDay: 20, restingUntil: null } });
@@ -758,7 +761,7 @@ run('an App wakes a Brick, in a real database', () => {
       subscriptions.add(triggerId);
       asked();
       await released;
-      return { triggerId, atOnce: true };
+      return { triggerId, polled: false };
     });
     return { waiting, answer };
   };
@@ -1177,7 +1180,7 @@ run('an App wakes a Brick, in a real database', () => {
     triggers.create.mockImplementationOnce(async (input) => {
       // The watch goes while the provider is asked
       await prisma.brickItem.deleteMany({ where: { ownerId: who.id } });
-      return { triggerId: `ti_${input.providerAccountId}_gone`, atOnce: true };
+      return { triggerId: `ti_${input.providerAccountId}_gone`, polled: false };
     });
     await watch(who).catch(() => undefined);
     expect(await prisma.appTriggerRemoval.count({ where: { triggerId: `ti_${who.accountId}_gone` } })).toBe(1);

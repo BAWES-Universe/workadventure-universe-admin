@@ -14,7 +14,7 @@ import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
-import { claimAppUsePauses, markAppUsePauseTold, owedAgain, owedMore, takeWake, type RunWake } from '@/lib/brick-wake-run';
+import { allowedDay, claimAppUsePauses, markAppUsePauseTold, owedAgain, owedMore, takeWake, type RunWake } from '@/lib/brick-wake-run';
 import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
@@ -160,7 +160,7 @@ export interface ItemView {
   asking: GoalAsk | null;
   createdAt: string;
   /** A watch on an App (approved item 44): which App, what wakes it and the owner's most a day. Absent for anything else. */
-  wake?: { app: string; eventName: string | null; atOnce: boolean; maxPerDay: number | null; restingUntil: string | null; cantHear: boolean; serverId: string; event: string | null; title: string | null; does: string | null; logo: string | null };
+  wake?: { app: string; eventName: string | null; atOnce: boolean; maxPerDay: number | null; restingUntil: string | null; cantHear: boolean; serverId: string; event: string | null; title: string | null; does: string | null; logo: string | null; paceMinutes: number | null; days: number[]; search: string | null; looksFor: string | null };
 }
 
 type ItemRow = Prisma.BrickItemGetPayload<object>;
@@ -180,6 +180,10 @@ export const wakeViewOf = (wake: Prisma.BrickWakeGetPayload<object>): NonNullabl
   title: wake.title,
   does: wake.does,
   logo: wake.logo,
+  paceMinutes: wake.paceMinutes,
+  days: wake.days,
+  search: wake.search,
+  looksFor: wake.looksFor,
 });
 
 export function viewOf(row: ItemRow & { wake?: Prisma.BrickWakeGetPayload<object> | null }): ItemView {
@@ -1233,6 +1237,18 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: NO_HOURS, finishedAt: now } });
           return null;
         }
+        // The same for a watch's own days: a look that lapsed is taken up again on one of them, as this same run
+        if (run.attempts < MAX_TRIES && !run.manual && !run.itemReminder && !run.deliveredEventId) {
+          const watch = await tx.brickWake.findUnique({ where: { itemId: item.id }, select: { days: true, event: true } });
+          if (watch && !allowedDay(watch.days, item.timeZone, now)) {
+            const next = firstDue({ type: 'daily', time: '00:00', days: watch.days }, item.timeZone, now)!;
+            await keepCarried(tx, run, run.item);
+            await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: NO_HOURS, finishedAt: now } });
+            if (watch.event) await tx.brickWake.update({ where: { itemId: item.id }, data: { restingUntil: next } });
+            if (!item.nextDueAt || item.nextDueAt < next) await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: next } });
+            return null;
+          }
+        }
         if (run.attempts >= MAX_TRIES) {
           await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'failed', error: 'It did not finish in time', finishedAt: now } });
@@ -1520,9 +1536,9 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         }
 
         // A watch on an App keeps to the owner's most a day: over it, nothing is due until it rests no more (lib/brick-wake)
-        const { hold, wake } = await takeWake(tx, id, now, false, takeBack?.wake ? takeBack : undefined);
+        const { hold, wake, until } = await takeWake(tx, id, now, false, takeBack?.wake ? takeBack : undefined);
         if (hold) {
-          await tx.brickItem.update({ where: { id }, data: { nextDueAt: null, ...NOT_SNOOZED, ...NOT_HELD } });
+          await tx.brickItem.update({ where: { id }, data: { nextDueAt: until ?? null, ...NOT_SNOOZED, ...NOT_HELD } });
           return null;
         }
 
