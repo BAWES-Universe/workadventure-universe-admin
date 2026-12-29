@@ -10,6 +10,8 @@ import { moveBotOffGoneModel } from '@/lib/ai-key-model-gone';
  * "use /v1/responses" refusal), says what THAT route does; it must never mark the key Down for everyone on it, and never prove the model gone and move the Brick.
  */
 
+// Kept in the key's row by writes of its own, tested against a real database (key-refusals-db.test.ts)
+jest.mock('@/lib/ai-key-answered', () => ({ noteAnswered: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     $executeRaw: jest.fn(async () => 1),

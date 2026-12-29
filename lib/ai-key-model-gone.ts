@@ -10,6 +10,7 @@ import { allowedModels, forgetKeyModels, isRefusedModel, keyModels, lendModels, 
 import { markModels, tellStillMarked } from '@/lib/ai-key-model-marks';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, replaceCheckModelFollowing, type FollowingBrick } from '@/lib/ai-key-refusals';
+import { noteAnswered } from '@/lib/ai-key-answered';
 import { reportFailure } from '@/lib/report-failure';
 
 /**
@@ -337,6 +338,7 @@ async function askAbout(key: KeyForModels, model: string, asked: Map<string, Cha
     asked.set(model, answer);
   }
   const reply = await answer;
+  if (reply.ok) await noteAnswered(key, model);
   if (reply.ok || reply.reason === 'request') return 'answers';
   // A refusal on the Responses route (the chat route had answered with the refusal that sent the check there) is the same kind of answer as that chat refusal: the model took the key, and
   // the reply's failure counts like any other. It is no verdict on the key as a whole and does not prove the model gone, so nothing is marked Down and nothing moves.
@@ -365,7 +367,10 @@ function answeringPicker(key: KeyForModels, info: AiKeyKindInfo | null, facts: M
     const suggested = info?.suggestedModel;
     if (!info || !readable) return { answered: false, why: 'rejected' };
     const found = await firstAnswering({ kind: info.kind, address: key.endpoint ?? undefined, apiKey, withTool: true }, models, suggested, asked, facts);
-    if (found.ok) return { model: found.model, answered: true };
+    if (found.ok) {
+      await noteAnswered(key, found.model);
+      return { model: found.model, answered: true };
+    }
     // None answering with a 403 is those models' refusal, not the key's
     return { answered: false, why: found.reason === 'rejected' && found.status === 403 ? 'gone' : found.reason };
   };

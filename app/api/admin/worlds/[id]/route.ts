@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
+import { deleteWithBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { validWamSegment } from '@/lib/map-storage';
 import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
@@ -353,17 +353,25 @@ export async function DELETE(
     }
     
     // If using session auth (not admin token), ensure user owns the universe
-    if (userId && !isAdminToken && !isSuperAdminSession && world.universe.ownerId !== userId) {
+    const mustStillOwn = userId && !isAdminToken && !isSuperAdminSession ? userId : null;
+    if (mustStillOwn && world.universe.ownerId !== mustStillOwn) {
       return NextResponse.json(
         { error: 'Forbidden' },
         { status: 403 }
       );
     }
     
-    // Rooms before their world, as a rename takes them, so neither waits for the other.
-    await deleteWithHiddenBotData({ room: { worldId: id } }, () => prisma.world.delete({ where: { id } }), [
-      prisma.$queryRaw`SELECT id FROM rooms WHERE world_id = ${id} ORDER BY id FOR UPDATE`,
-    ]);
+    // The delete asks again in its own statement: the universe may have changed hands since the check above
+    try {
+      await deleteWithBotData({ worldId: id }, (tx) => tx.world.delete({ where: mustStillOwn ? { id, universe: { ownerId: mustStillOwn } } : { id } }));
+    } catch (error) {
+      // No row matched: it is gone already (a second press), or the caller may no longer delete it
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        if (!(await prisma.world.findUnique({ where: { id }, select: { id: true } }))) return NextResponse.json({ error: 'World not found' }, { status: 404 });
+        if (mustStillOwn) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+      }
+      throw error;
+    }
     
     return NextResponse.json({ success: true });
   } catch (error) {

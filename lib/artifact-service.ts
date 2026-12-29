@@ -629,7 +629,22 @@ export interface ChangeInput extends ReferencingCall {
   media?: MediaUpload[];
   /** Names of media the new version leaves out. */
   dropMedia?: string[] | null;
+  /** The change lands only where nobody but the asker sees it, judged on how the page is shared as the version is written. */
+  onlyTheirOwn?: boolean | null;
 }
+
+/** Pages whose next version nobody but the owner sees: just theirs, or made in a direct message with no link that follows every change (`linkFollowsLatest`). */
+const SEEN_BY_OWNER_ALONE: Prisma.ArtifactWhereInput = {
+  OR: [
+    { openScope: 'me' },
+    {
+      AND: [
+        { OR: [{ chatKind: 'dm' }, { chatKind: null }] },
+        { OR: [{ openScope: { not: 'link' } }, { followsLatest: false }, { publishedVersion: { not: null } }] },
+      ],
+    },
+  ],
+};
 
 export async function changeArtifact(input: ChangeInput, ctx: Context = defaultContext()): Promise<Made> {
   const { files, now } = ctx;
@@ -674,6 +689,13 @@ export async function changeArtifact(input: ChangeInput, ctx: Context = defaultC
   checkContent(content, maxBytes);
   const merged = mergeMedia(mediaOf(latest), input.media ?? [], input.dropMedia ?? [], kind, maxMediaBytes, maxMediaFiles);
   const title = cleanLine(input.title, MAX_TITLE_LENGTH);
+  // A copy starts in this chat, so in one that others read they would see it
+  if (copying && input.onlyTheirOwn && input.chat.kind !== 'dm' && !isJustYou(artifact)) {
+    throw new ArtifactError('shared_with_others', 409, 'Others would see this change, so it was not made.');
+  }
+  // Written into someone else's artifact, its owner would see it too
+  // A reply everyone here reads shows what it made to them all, so it is not theirs alone either
+  if (input.onlyTheirOwn && (input.everyoneHere === true || !isOwner(artifact, who))) throw new ArtifactError('shared_with_others', 409, 'Others would see this change, so it was not made.');
   if (copying) return changeInACopy({ input, artifact, latestNumber: latest.number, who, botName, hidden, content, merged, title, ownerAsks: isOwner(artifact, reader) }, ctx);
 
   const next = artifact.latestVersion + 1;
@@ -686,7 +708,13 @@ export async function changeArtifact(input: ChangeInput, ctx: Context = defaultC
       // (made it "Just you", or took back who may ask for changes), the change does not land, and asking again is refused.
       // The same holds for its owner in a reply everyone here reads: it was let in by how it was shared
       const moved = await tx.artifact.updateMany({
-        where: { id: artifact.id, latestVersion: artifact.latestVersion, ...(isOwner(artifact, reader) ? {} : { openScope: artifact.openScope, changeScope: artifact.changeScope }) },
+        where: {
+          id: artifact.id,
+          latestVersion: artifact.latestVersion,
+          ...(isOwner(artifact, reader) ? {} : { openScope: artifact.openScope, changeScope: artifact.changeScope }),
+          // Sharing it writes to this row too, so this is judged on how it is shared now, whatever it was when it was read
+          ...(input.onlyTheirOwn ? { AND: [SEEN_BY_OWNER_ALONE] } : {}),
+        },
         data: {
           latestVersion: next,
           ...(title ? { title } : {}),
