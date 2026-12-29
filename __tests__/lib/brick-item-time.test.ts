@@ -1,4 +1,4 @@
-import { firstDue, isTimeZone, nextDue, readCadence, repeatMinutes, snoozePlan, zonedToUtc } from '@/lib/brick-item-time';
+import { firstDue, hasHours, withinHours, isTimeZone, nextDue, readCadence, repeatMinutes, snoozePlan, zonedToUtc } from '@/lib/brick-item-time';
 
 const iso = (ms: number | Date | null) => (ms === null ? null : new Date(ms).toISOString());
 
@@ -64,6 +64,79 @@ describe('due times', () => {
     expect(nextDue({ type: 'once', at: '2026-11-12T01:00:00.000Z' }, kuwait, new Date('2026-11-12T01:00:00Z'), new Date('2026-11-12T01:00:01Z'))).toBeNull();
     expect(firstDue({ type: 'none' }, kuwait, new Date())).toBeNull();
   });
+});
+
+describe('hours a clock change skips', () => {
+  const runs = (from: string, to: string, minutes: number, zone: string, after: string, count: number) => {
+    const cadence = readCadence({ type: 'every', minutes, from, to })!;
+    const out: (string | null)[] = [];
+    let due = firstDue(cadence, zone, new Date(after));
+    while (due && out.length < count) {
+      out.push(iso(due));
+      due = nextDue(cadence, zone, due, due);
+    }
+    return out;
+  };
+
+  it('never runs two closer than the step when clocks jump forward: the moved one is left out', () => {
+    // 28 Mar 2027: 01:30 never happens and would run at 02:00, half an hour before the 02:30 one
+    expect(runs('00:30', '03:30', 60, 'Europe/London', '2027-03-28T00:00:00Z', 4)).toEqual(['2027-03-28T00:30:00.000Z', '2027-03-28T01:30:00.000Z', '2027-03-28T02:30:00.000Z', '2027-03-28T23:30:00.000Z']);
+    // Every two hours, 02:30 exists but is only one hour after 00:30
+    expect(runs('00:30', '04:30', 120, 'Europe/London', '2027-03-28T00:00:00Z', 2)).toEqual(['2027-03-28T00:30:00.000Z', '2027-03-28T03:30:00.000Z']);
+  });
+
+  it('keeps them apart from one day’s hours to the next when clocks jump between the two', () => {
+    // London: the 27th ends at 00:00 and the 28th starts at 03:00, two real hours later
+    expect(runs('03:00', '00:00', 180, 'Europe/London', '2027-03-27T20:00:00Z', 3)).toEqual(['2027-03-27T21:00:00.000Z', '2027-03-28T00:00:00.000Z', '2027-03-28T05:00:00.000Z']);
+    // Lord Howe moves half an hour: 01:45 and 02:45 are then only 30 minutes apart
+    expect(runs('02:45', '01:45', 60, 'Australia/Lord_Howe', '2027-10-02T13:30:00Z', 3)).toEqual(['2027-10-02T14:15:00.000Z', '2027-10-02T15:15:00.000Z', '2027-10-02T16:45:00.000Z']);
+    // Kuwait never changes
+    expect(runs('03:00', '00:00', 180, 'Asia/Kuwait', '2027-03-27T17:00:00Z', 3)).toEqual(['2027-03-27T18:00:00.000Z', '2027-03-27T21:00:00.000Z', '2027-03-28T00:00:00.000Z']);
+  });
+
+  it('still runs a once-a-day window every day across a clock change', () => {
+    expect(runs('08:00', '09:00', 1435, 'Europe/London', '2027-03-27T00:00:00Z', 3)).toEqual(['2027-03-27T08:00:00.000Z', '2027-03-28T07:00:00.000Z', '2027-03-29T07:00:00.000Z']);
+  });
+
+  it('runs a time that happens twice once when clocks go back', () => {
+    // 31 Oct 2027: 01:30 happens twice, and runs the first time
+    expect(runs('00:30', '03:30', 60, 'Europe/London', '2027-10-30T23:00:00Z', 4)).toEqual(['2027-10-30T23:30:00.000Z', '2027-10-31T00:30:00.000Z', '2027-10-31T02:30:00.000Z', '2027-10-31T03:30:00.000Z']);
+  });
+
+  it('leaves a zone whose clocks never change as it was', () => {
+    expect(runs('00:30', '03:30', 60, 'Asia/Kuwait', '2027-03-27T21:00:00Z', 5)).toEqual(['2027-03-27T21:30:00.000Z', '2027-03-27T22:30:00.000Z', '2027-03-27T23:30:00.000Z', '2027-03-28T00:30:00.000Z', '2027-03-28T21:30:00.000Z']);
+  });
+
+  it('names no time outside them: the next ones are the first', () => {
+    // Europe/London 28 Mar 2027: 01:00 jumps to 02:00, so 01:10 to 01:50 never happens that night
+    const cadence = readCadence({ type: 'every', minutes: 20, from: '01:10', to: '01:50' })!;
+    expect(iso(firstDue(cadence, 'Europe/London', new Date('2027-03-28T00:00:00Z')))).toBe('2027-03-29T00:10:00.000Z');
+  });
+});
+
+describe('hours across a year of clock changes', () => {
+  it('never brings two closer than the hours themselves do, and never names a time outside them', () => {
+    const wrong: string[] = [];
+    for (const zone of ['Europe/London', 'America/Havana', 'Australia/Lord_Howe']) {
+      for (const [from, to] of [['00:00', '23:00'], ['03:00', '00:00'], ['02:45', '01:45'], ['00:30', '03:30']]) {
+        for (const minutes of [60, 180]) {
+          const cadence = readCadence({ type: 'every', minutes, from, to })!;
+          if (cadence.type !== 'every' || !hasHours(cadence)) throw new Error('no hours');
+          const closest = repeatMinutes(cadence)! * 60_000;
+          // The weeks around each change are enough: nothing else moves
+          for (const [first, last] of [['2027-03-01', '2027-04-15'], ['2027-09-25', '2027-11-15']]) {
+            let due = firstDue(cadence, zone, new Date(`${first}T00:00:00Z`))!;
+            while (due < new Date(`${last}T00:00:00Z`)) {
+              const next = nextDue(cadence, zone, due, due)!;
+              if (next.getTime() - due.getTime() < closest || !withinHours(cadence, zone, next)) wrong.push(`${zone} ${from}-${to} every ${minutes}: ${iso(due)} then ${iso(next)}`);
+              due = next;
+            }
+          }
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+  }, 60_000);
 });
 
 describe('isTimeZone', () => {
@@ -135,5 +208,51 @@ describe('snoozePlan: one occurrence moves, the recurrence never does', () => {
   it('is not for one that does not repeat: a one-off moves itself', () => {
     expect(snoozePlan({ type: 'once', at: '2026-11-12T10:00:00.000Z' }, kuwait, null, at('2026-11-12T08:00:00Z'), 10)).toBeNull();
     expect(snoozePlan({ type: 'none' }, kuwait, null, at('2026-11-12T08:00:00Z'), 10)).toBeNull();
+  });
+});
+
+describe('a repeat that keeps to hours of the day', () => {
+  const day = { type: 'every' as const, minutes: 240, from: '08:00', to: '23:00' };
+  const kuwait = (text: string) => new Date(`${text}+03:00`);
+
+  it('is read only with both ends, different, on a wait shorter than a day', () => {
+    expect(readCadence(day)).toEqual(day);
+    expect(hasHours(day)).toBe(true);
+    for (const bad of [{ type: 'every', minutes: 240, to: '23:00' }, { type: 'every', minutes: 240, from: '8:00', to: '23:00' }, { type: 'every', minutes: 240, from: '08:00', to: '08:00' }, { type: 'every', minutes: 1440, from: '08:00', to: '23:00' }]) {
+      expect(readCadence(bad)).toBeNull();
+    }
+  });
+
+  it('runs at the start and every step after it up to the end, on the clock of its zone, and not at night', () => {
+    // Set at 10:02 PM: nothing more today
+    expect(iso(firstDue(day, 'Asia/Kuwait', kuwait('2026-11-12T22:02:00')))).toBe(kuwait('2026-11-13T08:00:00').toISOString());
+    const due: string[] = [];
+    let at = kuwait('2026-11-13T08:00:00');
+    for (let run = 0; run < 4; run++) {
+      at = nextDue(day, 'Asia/Kuwait', at, at)!;
+      due.push(at.toISOString());
+    }
+    expect(due).toEqual(['2026-11-13T12:00:00', '2026-11-13T16:00:00', '2026-11-13T20:00:00', '2026-11-14T08:00:00'].map((one) => kuwait(one).toISOString()));
+    // After an outage, only the next one still to come
+    expect(iso(nextDue(day, 'Asia/Kuwait', kuwait('2026-11-13T12:00:00'), kuwait('2026-11-15T02:00:00')))).toBe(kuwait('2026-11-15T08:00:00').toISOString());
+  });
+
+  it('runs over midnight when the start is after the end', () => {
+    const night = { type: 'every' as const, minutes: 120, from: '22:00', to: '03:00' };
+    expect(iso(firstDue(night, 'Asia/Kuwait', kuwait('2026-11-12T23:00:00')))).toBe(kuwait('2026-11-13T00:00:00').toISOString());
+    expect(iso(nextDue(night, 'Asia/Kuwait', kuwait('2026-11-13T02:00:00'), kuwait('2026-11-13T02:00:00')))).toBe(kuwait('2026-11-13T22:00:00').toISOString());
+    expect(withinHours(night, 'Asia/Kuwait', kuwait('2026-11-13T01:00:00'))).toBe(true);
+    expect(withinHours(night, 'Asia/Kuwait', kuwait('2026-11-13T12:00:00'))).toBe(false);
+  });
+
+  it('keeps the wall clock across a clock change', () => {
+    // London goes forward on 29 Mar 2026
+    expect(iso(nextDue(day, 'Europe/London', new Date('2026-03-28T20:00:00Z'), new Date('2026-03-28T20:00:00Z')))).toBe('2026-03-29T07:00:00.000Z');
+  });
+
+  it('counts the shortest gap, also the one round to the next day', () => {
+    expect(repeatMinutes(day)).toBe(240);
+    expect(repeatMinutes({ type: 'every', minutes: 600, from: '00:00', to: '23:00' })).toBe(240);
+    expect(repeatMinutes({ type: 'every', minutes: 600, from: '09:00', to: '12:00' })).toBe(1440);
   });
 });

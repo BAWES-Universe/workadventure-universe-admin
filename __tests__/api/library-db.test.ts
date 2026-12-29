@@ -14,7 +14,7 @@ import { ensureBuiltInRoles } from '@/lib/roles';
 import { flag } from '@/lib/permissions';
 import { joinUniverse, leaveUniverse } from '@/lib/universe-members';
 import { ArtifactError } from '@/lib/artifacts';
-import { servePrivateFile, UNKNOWN_OUTCOME_WAIT_MS, WRITE_ROOM_MS } from '@/lib/artifact-service';
+import { copyArtifact, deleteArtifact, publishArtifact, restoreVersion, servePrivateFile, setSharing, UNKNOWN_OUTCOME_WAIT_MS, unpublishArtifact, WRITE_ROOM_MS } from '@/lib/artifact-service';
 import { artifactFiles } from '@/lib/artifact-storage';
 import {
   addTeamCopy,
@@ -705,6 +705,112 @@ run('the team Library (real database)', () => {
       expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
       expect(store.files.size).toBe(before + 1);
       expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: added.item.id } })).latestVersion).toBe(2);
+    });
+  });
+
+  describe('the daily record', () => {
+    const receipts = (artifactId: string) => prisma.dailyPublication.findMany({
+      where: { artifactId },
+      orderBy: [{ succeededAt: 'asc' }],
+      select: { action: true, destination: true, version: true, teamCopyVersion: true, teamId: true, personal: true, team: true, timeZone: true },
+    });
+
+    it('records a publish, a withdrawal, a team copy and its update, each with what it changed', async () => {
+      await makeUniverse('record', 'owner');
+      await join('record', 'maker');
+      const source = await makeArtifact('maker', { versions: 2, openScope: 'link' });
+      const viewer = { person: personOf('maker'), inChat: false, chat: { kind: 'nearby' as const, ref: 'bubble-1' } };
+      await publishArtifact(source.id, viewer, { version: 1, timeZone: 'Asia/Kuwait' }, ctx());
+      await publishArtifact(source.id, viewer, { version: 1, timeZone: 'Asia/Kuwait' }, ctx());
+      await unpublishArtifact(source.id, viewer, ctx());
+      const added = await addTeamCopy({ universeId: universes.record, person: personOf('maker'), artifactId: source.id, version: 1, timeZone: 'Not/AZone' }, ctx());
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 2 }, ctx());
+      await setSharing(source.id, viewer, { openScope: 'chat' }, ctx());
+      const team = universes.record;
+      expect(await receipts(source.id)).toEqual([
+        { action: 'publish', destination: 'link', version: 1, teamCopyVersion: null, teamId: null, personal: true, team: false, timeZone: 'Asia/Kuwait' },
+        { action: 'unpublish', destination: 'link', version: 1, teamCopyVersion: null, teamId: null, personal: false, team: false, timeZone: 'Asia/Kuwait' },
+        // Version 1 was already shown by its link, so it counts for the team only
+        { action: 'publish', destination: 'library', version: 1, teamCopyVersion: 1, teamId: team, personal: false, team: true, timeZone: 'Asia/Kuwait' },
+        { action: 'publish', destination: 'library', version: 2, teamCopyVersion: 2, teamId: team, personal: true, team: true, timeZone: 'Asia/Kuwait' },
+        // Nothing was published by then, so it names the latest version
+        { action: 'share', destination: 'link', version: 2, teamCopyVersion: null, teamId: null, personal: false, team: false, timeZone: 'Asia/Kuwait' },
+      ]);
+    });
+  });
+
+  describe('the daily record counts one piece of work once', () => {
+    const viewer = () => ({ person: personOf('maker'), inChat: false, chat: { kind: 'nearby' as const, ref: 'bubble-1' } });
+    const day = (moment: string) => ({ files: fakeFiles, now: new Date(moment) });
+    const credits = (ids: string[]) => prisma.dailyPublication.findMany({
+      where: { artifactId: { in: ids }, action: 'publish' },
+      orderBy: { succeededAt: 'asc' },
+      select: { artifactId: true, personal: true, team: true },
+    });
+    const published = async (id: string, moment: string) => {
+      await setSharing(id, viewer(), { openScope: 'link' }, day(moment));
+      await publishArtifact(id, viewer(), {}, day(moment));
+    };
+
+    it('gives a copy made before either was public no day of its own, also after the original is deleted', async () => {
+      await makeUniverse('copies', 'owner');
+      await join('copies', 'maker');
+      const original = await makeArtifact('maker', { openScope: 'link' });
+      const early = (await copyArtifact(original.id, viewer(), 1, day('2026-12-01T08:00:00Z'))).artifact.id;
+      const spare = (await copyArtifact(original.id, viewer(), 1, day('2026-12-01T08:00:00Z'))).artifact.id;
+      await published(original.id, '2026-12-01T09:00:00Z');
+      await published(early, '2026-12-02T09:00:00Z');
+      await deleteArtifact(original.id, viewer(), day('2026-12-02T10:00:00Z'));
+      await published(spare, '2026-12-03T09:00:00Z');
+      expect(await credits([original.id, early, spare])).toEqual([
+        { artifactId: original.id, personal: true, team: false },
+        { artifactId: early, personal: false, team: false },
+        { artifactId: spare, personal: false, team: false },
+      ]);
+    });
+
+    it('gives a team no second day after the copy it was given from is deleted', async () => {
+      await makeUniverse('gone', 'owner');
+      await join('gone', 'maker');
+      const source = await makeArtifact('maker', { openScope: 'link' });
+      const copy = (await copyArtifact(source.id, viewer(), 1, ctx())).artifact.id;
+      await addTeamCopy({ universeId: universes.gone, person: personOf('maker'), artifactId: copy, version: 1 }, ctx());
+      // From before the record: only the Library revision says the team has had this work
+      await prisma.dailyPublication.deleteMany({ where: { artifactId: copy } });
+      await deleteArtifact(copy, viewer(), ctx());
+      await addTeamCopy({ universeId: universes.gone, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      expect((await credits([source.id])).map((row) => [row.personal, row.team])).toEqual([[false, false]]);
+    });
+
+    it('still finds a team revision written without the identity, while the upgrade was rolling out', async () => {
+      await makeUniverse('rolling', 'owner');
+      await join('rolling', 'maker');
+      const source = await makeArtifact('maker', { versions: 2 });
+      const added = await addTeamCopy({ universeId: universes.rolling, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 2 }, ctx());
+      await prisma.libraryItemVersion.updateMany({ where: { itemId: added.item.id }, data: { workId: null } });
+      await prisma.dailyPublication.deleteMany({ where: { artifactId: source.id } });
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 1 }, ctx());
+      expect((await credits([source.id])).map((row) => [row.personal, row.team])).toEqual([[false, false]]);
+    });
+
+    it('gives a team one day for a page, its copy and its restored versions, also from before the record', async () => {
+      await makeUniverse('once', 'owner');
+      await join('once', 'maker');
+      const source = await makeArtifact('maker', { openScope: 'link' });
+      const added = await addTeamCopy({ universeId: universes.once, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      const copy = (await copyArtifact(source.id, viewer(), 1, ctx())).artifact.id;
+      await addTeamCopy({ universeId: universes.once, person: personOf('maker'), artifactId: copy, version: 1 }, ctx());
+      expect((await credits([source.id, copy])).map((row) => row.team)).toEqual([true, false]);
+      // A team copy from before the record: the Library still holds it, the record does not
+      await prisma.dailyPublication.deleteMany({ where: { artifactId: { in: [source.id, copy] } } });
+      await setSharing(source.id, viewer(), { openScope: 'link' }, ctx());
+      await prisma.artifact.update({ where: { id: source.id }, data: { latestVersion: 2 } });
+      const first = await prisma.artifactVersion.findUniqueOrThrow({ where: { artifactId_number: { artifactId: source.id, number: 1 } } });
+      await prisma.artifactVersion.create({ data: { artifactId: source.id, number: 2, title: 'Later', fileKey: first.fileKey, sizeBytes: first.sizeBytes, askedById: first.askedById } });
+      await restoreVersion(source.id, 1, viewer(), ctx());
+      await updateTeamCopy({ itemId: added.item.id, person: personOf('maker'), version: 3 }, ctx());
+      expect(await credits([source.id])).toEqual([{ artifactId: source.id, personal: false, team: false }]);
     });
   });
 
@@ -1990,12 +2096,16 @@ run('the team Library (real database)', () => {
 
     test('a collection deleted while it is renamed is "no such shelf"; deleting it twice is fine; Start here still stays', async () => {
       const shelf = (await createShelf({ universeId: universes.a, person: personOf('owner'), name: `Twice ${tag}` }, ctx())).shelf;
-      const gone = new Prisma.PrismaClientKnownRequestError('gone', { code: 'P2025', clientVersion: 'test' });
-      const update = jest.spyOn(prisma.libraryShelf, 'update').mockRejectedValueOnce(gone as never);
+      // The shelf is deleted for real just as the rename's write starts (the write is inside the Library's transaction now)
+      const original = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      const racing = jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+        await prisma.libraryShelf.deleteMany({ where: { id: shelf.id } });
+        return original(...args);
+      }) as never);
       try {
         expect(await refused(renameShelf({ shelfId: shelf.id, person: personOf('owner'), name: `Renamed ${tag}` }, ctx()))).toBe('shelf_not_found');
       } finally {
-        update.mockRestore();
+        racing.mockRestore();
       }
       const settled = await Promise.allSettled([deleteShelf({ shelfId: shelf.id, person: personOf('owner') }, ctx()), deleteShelf({ shelfId: shelf.id, person: personOf('admin') }, ctx())]);
       // The one that came second may find it gone before it looks (no such shelf) or after (done): never an error from the database
@@ -2496,4 +2606,188 @@ run('the team Library (real database)', () => {
       });
     });
   });
+
+  describe('the Library asks again when it writes: someone removed or banned while their own upload ran adds nothing (release check, finding 7b)', () => {
+    let n = 0;
+    const newKeys = (before: Set<string>) => [...store.files.keys()].filter((key) => !before.has(key));
+    /** A member who is out by the time the write starts: `leave` runs when their upload is in the bucket. */
+    async function inTheMiddle(role: 'admin' | undefined, leave: (userId: string) => Promise<unknown>) {
+      const who = `mid${n++}x${tag}`;
+      await makeUser(who);
+      await join('a', who, role);
+      let left = false;
+      const files = { ...fakeFiles, put: async (...args: Parameters<typeof fakeFiles.put>) => { const done = await fakeFiles.put(...args); if (!left) { left = true; await leave(people[who].id); } return done; } };
+      return { who, ctxMid: () => ({ files, now: new Date() }) };
+    }
+    const removeFromUniverse = (userId: string) => prisma.universeMember.deleteMany({ where: { universeId: universes.a, userId } });
+    const banFromWorld = async (userId: string) => {
+      const world = await prisma.world.findFirstOrThrow({ where: { universeId: universes.a } });
+      return prisma.ban.create({ data: { userId, worldId: world.id, isActive: true } });
+    };
+
+    test('add: removed during the upload -> not found, no copy, no file left, nothing listed', async () => {
+      const { who, ctxMid } = await inTheMiddle(undefined, removeFromUniverse);
+      const source = await makeArtifact(who, { media: true });
+      const before = new Set(store.files.keys());
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id }, ctxMid()))).toBe('not_found');
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      expect(newKeys(before)).toEqual([]);
+      expect(await prisma.libraryPendingFile.count({ where: { key: { startsWith: `library/${universes.a}/` } } })).toBe(0);
+    });
+
+    test('add: banned from a world during the upload -> not found, no copy', async () => {
+      const { who, ctxMid } = await inTheMiddle(undefined, banFromWorld);
+      const source = await makeArtifact(who);
+      const before = new Set(store.files.keys());
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id }, ctxMid()))).toBe('not_found');
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      expect(newKeys(before)).toEqual([]);
+    });
+
+    test('add onto a shelf: an organizer who lost the right during the upload is told so, and nothing is added', async () => {
+      const { who, ctxMid } = await inTheMiddle('admin', (userId) => prisma.universeMemberRole.deleteMany({ where: { member: { universeId: universes.a, userId } } }));
+      const shelf = (await createShelf({ universeId: universes.a, person: personOf('admin'), name: `Mid ${tag} ${n}` }, ctx())).shelf;
+      const source = await makeArtifact(who);
+      const before = new Set(store.files.keys());
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id, shelfId: shelf.id }, ctxMid()))).toBe('organize_required');
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      expect(newKeys(before)).toEqual([]);
+    });
+
+    test('update: removed during the upload -> not found, still one version, the new file is gone', async () => {
+      const { who, ctxMid } = await inTheMiddle(undefined, removeFromUniverse);
+      const source = await makeArtifact(who, { versions: 2 });
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id, version: 1 }, ctx())).item;
+      const before = new Set(store.files.keys());
+      expect(await refused(updateTeamCopy({ itemId: item.id, person: personOf(who), version: 2 }, ctxMid()))).toBe('not_found');
+      expect(await prisma.libraryItemVersion.count({ where: { itemId: item.id } })).toBe(1);
+      expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } })).latestVersion).toBe(1);
+      expect(newKeys(before)).toEqual([]);
+    });
+
+    test('withdraw, restore and delete: someone who lost Manage (or the Library) just as the write starts changes nothing', async () => {
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      const original = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      const lose = async (name: string, how: 'removed' | 'banned', call: (person: ReturnType<typeof personOf>) => Promise<unknown>) => {
+        const who = `man-${name}-${n++}x${tag}`;
+        await makeUser(who);
+        // A member who is an Administrator: the right to withdraw, restore and delete
+        const role = await prisma.role.findFirstOrThrow({ where: { universeId: universes.a, key: 'root' } });
+        await joinUniverse(prisma, { universeId: universes.a, userId: people[who].id, worlds: { allWorlds: true, worldIds: [] }, roles: [{ roleId: role.id, scope: { allWorlds: true, worldIds: [] } }] });
+        const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+          if (how === 'removed') await prisma.universeMember.deleteMany({ where: { universeId: universes.a, userId: people[who].id } });
+          else await banFromWorld(people[who].id);
+          return original(...args);
+        }) as never);
+        try {
+          expect([name, how, await refused(call(personOf(who)))]).toEqual([name, how, 'not_found']);
+        } finally {
+          spy.mockRestore();
+        }
+      };
+      // The same person, before losing anything, is allowed (the test would mean nothing otherwise)
+      const ok = `man-ok-${n++}x${tag}`;
+      await makeUser(ok);
+      const adminRole = await prisma.role.findFirstOrThrow({ where: { universeId: universes.a, key: 'root' } });
+      await joinUniverse(prisma, { universeId: universes.a, userId: people[ok].id, worlds: { allWorlds: true, worldIds: [] }, roles: [{ roleId: adminRole.id, scope: { allWorlds: true, worldIds: [] } }] });
+      expect((await withdrawTeamCopy(item.id, personOf(ok), ctx())).item.withdrawn).toBe(true);
+      await restoreTeamCopy(item.id, personOf(ok), ctx());
+      for (const how of ['removed', 'banned'] as const) {
+        await lose('withdraw', how, (person) => withdrawTeamCopy(item.id, person, ctx()));
+        expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } })).withdrawnAt).toBeNull();
+        await prisma.libraryItem.update({ where: { id: item.id }, data: { withdrawnAt: new Date(), withdrawnById: people[ok].id } });
+        await lose('restore', how, (person) => restoreTeamCopy(item.id, person, ctx()));
+        expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } })).withdrawnAt).not.toBeNull();
+        await prisma.libraryItem.update({ where: { id: item.id }, data: { withdrawnAt: null, withdrawnById: null } });
+        await lose('delete', how, (person) => deleteTeamCopy(item.id, person, ctx()));
+        expect(await prisma.libraryItem.count({ where: { id: item.id } })).toBe(1);
+        await prisma.ban.deleteMany({ where: { userId: { in: Object.values(people).map((person) => person.id) }, universeId: null, world: { universeId: universes.a } } });
+      }
+    });
+
+    test('shelf rename and delete: an organizer who lost the right just as the write starts changes nothing', async () => {
+      const shelf = (await createShelf({ universeId: universes.a, person: personOf('admin'), name: `Keep ${tag} ${n}` }, ctx())).shelf;
+      const original = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      const calls: [string, (person: ReturnType<typeof personOf>) => Promise<unknown>][] = [
+        ['rename', (person) => renameShelf({ shelfId: shelf.id, person, name: `Gone ${tag}` }, ctx())],
+        ['delete', (person) => deleteShelf({ shelfId: shelf.id, person }, ctx())],
+      ];
+      for (const [name, call] of calls) {
+        const who = `shelf2-${name}-${n++}x${tag}`;
+        await makeUser(who);
+        await join('a', who, 'admin');
+        const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+          await prisma.universeMember.deleteMany({ where: { universeId: universes.a, userId: people[who].id } });
+          return original(...args);
+        }) as never);
+        try {
+          expect([name, await refused(call(personOf(who)))]).toEqual([name, 'not_found']);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+      const still = await prisma.libraryShelf.findUniqueOrThrow({ where: { id: shelf.id } });
+      expect(still.name).toBe(shelf.name);
+    });
+
+    test('update: the version limit lowered while the upload runs is the one that counts, read on the write\'s own connection', async () => {
+      const who = `lim${n++}x${tag}`;
+      await makeUser(who);
+      await join('a', who);
+      const source = await makeArtifact(who, { versions: 2 });
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id, version: 1 }, ctx())).item;
+      const saved = await prisma.appSetting.findUnique({ where: { key: 'bot-limits' } });
+      let lowered = false;
+      // The administrator lowers the limit (a real saved setting) while the person's upload is running
+      const files = { ...fakeFiles, put: async (...args: Parameters<typeof fakeFiles.put>) => { const done = await fakeFiles.put(...args); if (!lowered) { lowered = true; await prisma.appSetting.upsert({ where: { key: 'bot-limits' }, create: { key: 'bot-limits', value: { artifacts: { versions: 1 } } }, update: { value: { artifacts: { versions: 1 } } } }); } return done; } };
+      const before = new Set(store.files.keys());
+      // Every connection the pool has is in use: a read through the pool while the Library's lock is held would wait for one, forever
+      const pooled = jest.spyOn(prisma.appSetting, 'findUnique');
+      try {
+        expect(await refused(updateTeamCopy({ itemId: item.id, person: personOf(who), version: 2 }, { files, now: new Date() }))).toBe('too_many_versions');
+        // The read made while the lock is held did not go through the pool's client: only the one before the upload did
+        expect(pooled).toHaveBeenCalledTimes(1);
+      } finally {
+        pooled.mockRestore();
+        if (saved) await prisma.appSetting.update({ where: { key: 'bot-limits' }, data: { value: saved.value as never } });
+        else await prisma.appSetting.deleteMany({ where: { key: 'bot-limits' } });
+      }
+      expect(await prisma.libraryItemVersion.count({ where: { itemId: item.id } })).toBe(1);
+      expect(newKeys(before)).toEqual([]);
+    });
+
+    test('shelf writes: created, placed, taken off and put in order only by someone who is still an organizer when the write starts', async () => {
+      const source = await makeArtifact('maker');
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id }, ctx())).item;
+      const shelf = (await createShelf({ universeId: universes.a, person: personOf('admin'), name: `Mid shelf ${tag}` }, ctx())).shelf;
+      await placeOnShelf({ shelfId: shelf.id, itemId: item.id, person: personOf('admin') }, ctx());
+      const original = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      // Each call: the person's organizer role is taken away just as the write starts
+      const calls: [string, (person: ReturnType<typeof personOf>) => Promise<unknown>][] = [
+        ['create', (person) => createShelf({ universeId: universes.a, person, name: `Never ${tag}` }, ctx())],
+        ['place', (person) => placeOnShelf({ shelfId: shelf.id, itemId: item.id, person }, ctx())],
+        ['remove', (person) => removeFromShelf({ shelfId: shelf.id, itemId: item.id, person }, ctx())],
+        ['reorder', (person) => reorderShelf({ shelfId: shelf.id, itemIds: [item.id], person }, ctx())],
+      ];
+      for (const [name, call] of calls) {
+        const who = `shelf-${name}-${n++}x${tag}`;
+        await makeUser(who);
+        await join('a', who, 'admin');
+        const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+          await prisma.universeMember.deleteMany({ where: { universeId: universes.a, userId: people[who].id } });
+          return original(...args);
+        }) as never);
+        try {
+          expect([name, await refused(call(personOf(who)))]).toEqual([name, 'not_found']);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+      expect(await prisma.libraryShelf.count({ where: { universeId: universes.a, name: `Never ${tag}` } })).toBe(0);
+      // Untouched: the shelf still holds the copy
+      expect(await prisma.libraryShelfItem.count({ where: { shelfId: shelf.id, itemId: item.id } })).toBe(1);
+    });
+  });
+
 });

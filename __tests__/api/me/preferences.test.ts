@@ -1,18 +1,28 @@
 import { NextRequest } from 'next/server';
 import { GET, OPTIONS, PUT } from '@/app/api/me/preferences/route';
 import { getSessionUser } from '@/lib/auth-session';
+import { showOwnersScreens } from '@/lib/computer-screen-home';
 import { prisma } from '@/lib/db';
 
 type Row = { userId: string; key: string; value: unknown; updatedAt: Date };
 const rows: Row[] = [];
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
+jest.mock('@/lib/computer-screen-home', () => ({ showOwnersScreens: jest.fn(async () => undefined) }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     userPreference: {
       findMany: jest.fn(async ({ where }: { where: { userId: string; key?: string } }) =>
         rows.filter((row) => row.userId === where.userId && (where.key === undefined || row.key === where.key))
-          .map(({ key, value }) => ({ key, value }))),
+          .map(({ key, value, updatedAt }) => ({ key, value, updatedAt }))),
+      updateMany: jest.fn(async ({ where, data }: {
+        where: { userId: string; key: string; NOT: { value: { equals: unknown } } };
+        data: { value: unknown };
+      }) => {
+        const differing = rows.filter((row) => row.userId === where.userId && row.key === where.key && row.value !== where.NOT.value.equals);
+        for (const row of differing) row.value = data.value;
+        return { count: differing.length };
+      }),
       upsert: jest.fn(async ({ where, create, update }: {
         where: { userId_key: { userId: string; key: string } };
         create: { userId: string; key: string; value: unknown };
@@ -105,6 +115,15 @@ describe('/api/me/preferences', () => {
     expect((await get(`?key=${encodeURIComponent(key)}`)).status).toBe(400);
     expect(prisma.userPreference.upsert).not.toHaveBeenCalled();
     expect(prisma.userPreference.findMany).not.toHaveBeenCalled();
+  });
+
+  it('writes the Home pages again only when the language changes', async () => {
+    (getSessionUser as jest.Mock).mockResolvedValue(alice);
+    for (const value of ['ar-SA', 'ar-SA', 'en-US']) expect((await put({ key: 'language', value })).status).toBe(200);
+    expect(showOwnersScreens).toHaveBeenCalledTimes(2);
+    // Only the first save creates the row: nothing writes after the compare-and-write, so a save cannot undo a later one
+    expect(prisma.userPreference.upsert).toHaveBeenCalledTimes(1);
+    expect(await (await put({ key: 'language', value: 'en-US' })).json()).toMatchObject({ key: 'language', value: 'en-US' });
   });
 
   it('rejects an oversized value', async () => {
