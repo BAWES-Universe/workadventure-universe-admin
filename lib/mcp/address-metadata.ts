@@ -29,6 +29,9 @@ export type AddressDetails = {
   manual: string[];
   // Detect changes to the published details even where the owner chose a different endpoint.
   metadataId: string | null;
+  /** The ways the App lists to send a client's secret, and whether it lists renewal: what registration asks for. */
+  secretMethods?: string[];
+  renews?: boolean;
 };
 
 type Json = Record<string, unknown>;
@@ -142,6 +145,14 @@ async function discover(resource: string, signal: AbortSignal): Promise<Json | n
   return details;
 }
 
+const listed = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+
+/** How the secret will be sent. An App that lists nothing means client_secret_basic (RFC 7591 2). */
+function secretMethod(supported: string[]): string {
+  if (!supported.length) return 'client_secret_basic';
+  return ['none', 'client_secret_post', 'client_secret_basic'].find((method) => supported.includes(method)) ?? supported[0];
+}
+
 export function plainAddress(resource: string): AddressDetails {
   return {
     resource, issuer: null, authorizeUrl: null, tokenUrl: null, registrationUrl: null, revocationUrl: null,
@@ -181,6 +192,8 @@ export async function checkAddress(resource: string, oauth: boolean, typed: Manu
     resource, issuer: details ? String(details.issuer) : null, ...chosen, scopes, requireIss, manual,
     offersRead: supported.includes('read') && !manual.length,
     metadataId: details ? fingerprint([details.issuer, found, requireIss, supported.slice().sort()]) : null,
+    secretMethods: listed(details?.token_endpoint_auth_methods_supported),
+    renews: listed(details?.grant_types_supported).includes('refresh_token'),
   };
 }
 
@@ -198,7 +211,11 @@ export async function registerClient(details: AddressDetails, callback: string, 
     signal, method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({
       client_name: 'Universe', redirect_uris: [callback], response_types: ['code'],
-      grant_types: ['authorization_code', 'refresh_token'], token_endpoint_auth_method: 'none',
+      // Renewal is asked for when the App lists it: an App that holds a client to what it registered gives no refresh
+      // token otherwise, and the person has to sign in again when the first token ends
+      grant_types: details.renews ? ['authorization_code', 'refresh_token'] : ['authorization_code'],
+      // Always said, "none" too: left out, it means client_secret_basic
+      token_endpoint_auth_method: secretMethod(details.secretMethods ?? []),
     }),
   });
   if (![200, 201].includes(response.status)) throw new AddressProblem('The App could not register this connection. ' + HOLD);

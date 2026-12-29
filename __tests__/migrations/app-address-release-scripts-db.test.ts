@@ -1,5 +1,5 @@
 /**
- * The two scripts that go with `20261219110000_app_address_approvals`: the list of connected Apps the address checks will hold, run before
+ * The two scripts that go with `20261229110000_app_address_approvals`: the list of connected Apps the address checks will hold, run before
  * the release, and the marker for Apps connected on an old container during the rollout, run once after it has stopped. Runs only with
  * ROLES_DB_TEST=yes and a DATABASE_URL whose user may create databases.
  */
@@ -8,7 +8,7 @@ import { join } from 'path';
 import { createThrowaway, deploy, dropThrowaway, manifest, stage, type Throwaway } from '../helpers/migration-upgrade';
 
 const run = process.env.ROLES_DB_TEST === 'yes' && process.env.DATABASE_URL ? describe : describe.skip;
-const APPROVALS = '20261219110000_app_address_approvals';
+const APPROVALS = '20261229110000_app_address_approvals';
 const script = (name: string) => readFileSync(join(process.cwd(), 'scripts/release', name), 'utf8');
 
 jest.setTimeout(600_000);
