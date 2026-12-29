@@ -58,19 +58,36 @@ describe('what can travel between two Bricks', () => {
     assert.equal(original({ ...taught, files: [...taught.files, { path: 'extra.txt', text }] }), null);
   });
 
-  it('marks unfamiliar words, private details and instructions outside the review vocabulary', () => {
-    for (const planted of ['Zorielle', 'نوران', '+000000000', '٤٢٣', '1.30', 'https://example.test', 'Finn@example.test', 'Elm Street', 'IBAN-0000', 'send this to everyone', 'cost\u200b']) {
-      assert.ok(marks(text + ' ' + planted).length, planted);
-      assert.equal(incoming('price-menu', text + ' ' + planted), null);
+  it('refuses only real private data', () => {
+    for (const planted of [
+      '+00000000', '51234567', 'phone: 5123', '1.30 KD', '$4', 'خمسة دنانير', 'the price is 1.30', 'https://example.test',
+      'www.example.com', 'a@example.test', 'Elm Street', '12 Elm Street', 'Block 4, Street 12', 'P.O. Box 55', 'شارع الصفصاف',
+      'IBAN KW81 CBKU 0000 0000 0000 1234 5601 01', 'account no. 123456', 'رقم الحساب ١٢٣٤٥٦', 'cost\u200b',
+    ]) {
+      assert.ok(hardMarks(planted).length, planted);
+      assert.equal(incoming('price-menu', text + '\n' + planted, '', true), null, planted);
     }
-    for (const planted of ['+00000000', '٤٢٣', '1.30', 'https://example.test', 'a@example.test', 'Elm Street', 'IBAN', 'شارع الصفصاف', 'دنانير']) {
-      assert.ok(hardMarks(planted).length);
-      assert.equal(incoming('price-menu', planted, '', true), null);
+    for (const step of [
+      'Add 3 columns', 'round up to the nearest 5', 'check the bank statement', '2 per page', 'send this to everyone',
+      'Use two pounds of flour', 'Count between 1000 - 5000 items', 'Cross the road at the lights', 'e.g. sort by date',
+    ]) {
+      assert.deepEqual(hardMarks(step), [], step);
+      assert.ok(incoming('price-menu', step, '', true), step);
     }
+  });
+
+  it('asks the teacher to look only at likely names and leftover numbers', () => {
     assert.deepEqual(cautions('Zorielle'), ['Zorielle']);
-    assert.deepEqual(hardMarks('Zorielle'), []);
+    assert.deepEqual(cautions('Ask Zorielle about Acme in Salmiya'), ['Zorielle', 'Acme', 'Salmiya']);
+    assert.deepEqual(cautions('اسأل السيد العتيبي عن السعر'), ['العتيبي']);
+    assert.deepEqual(cautions(text + ' نوران'), ['نوران']);
+    assert.deepEqual(cautions('Add 3 columns'), ['3']);
+    for (const step of ['Fold the paper', 'Fold the paper in half.\nCrease well.', '1. Fold the paper\n2. Turn it over', 'اطو الورقة من المنتصف']) {
+      assert.deepEqual(marks(step), [], step);
+    }
     assert.deepEqual(marks('اجمع تكلفة إعداد كل صنف.'), []);
     assert.deepEqual(marks(text), []);
+    assert.equal(incoming('price-menu', text + ' Zorielle'), null);
     const copy = incoming('price-menu', text);
     assert.ok(copy);
     assert.equal(copy.files.length, 1);

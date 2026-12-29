@@ -141,49 +141,173 @@ export function original(skill: {
   return body.startsWith(head) ? body.slice(head.length) || null : null;
 }
 
-// Common instructions avoid needless cautions. A teacher can keep other words after reviewing them.
-// This vocabulary never authorizes a number, contact, address or link.
-const words = new Set(`
-  a an the with to from for of by on in per at up it its or each all any do not that
-  and if before after then only this what how much more less no too over under than is are into as
-  add sum total cost costs make item items menu ingredient ingredients amount amounts include
-  labor labour time profit margin overhead tax taxes fee fees price prices round people remember can
-  compare three places nearby list sell below above check verify review match count quantity quantities
-  order orders invoice invoices supplier date dates due discounts unit units correct mark flag missing
-  duplicates duplicate differences different line lines first last use large small letters contrast colors
-  colours color colour readable read easy keep simple text short sign shop space clear choose write
-  sketch draw title name place center centre align event plan tasks budget venue schedule start end
-  finish allow breaks stock inventory record actual expected difference shelf remaining sort groups
-  group category numbers estimate multiply divide calculate against twice repeat final confirm every
-  اجمع تكلفة إعداد كل صنف احسب سعر السعر الأسعار قارن بالطلب الطلب الفاتورة الكمية الكميات المخزون
-  راجع تحقق من وضح العناصر الأصناف المجموع المكونات عدد تأكد وقت العمل الربح هامش الضريبة أضف
-  بثلاثة أماكن قريبة قرب قرّب إلى يسهل تذكره اذكر التي تباع بأقل التكلفة حدد القائمة الأصناف
-  استخدم حروفًا حروفا كبيرة ألوان متباينة نصا نصًا واضحا واضحًا عنوان اللوحة اكتب ارسم بخط اجعل
-  اختر موعدًا موعدا المكان التاريخ الوقت رتب المهام والوقت للفعالية حدد البداية النهاية سجل الكمية
-  والكمية الفعلية المتوقعة الفرق المخزون مع وعدد وحدات الوحدة المورد الفواتير ثم قبل بعد في و على
-  لا أي أولا أولًا مرة أخرى قسم اضرب راجع كرر فقط
-`.trim().split(/\s+/));
+// Only real private data is refused: phone, bank, card and account numbers, money amounts, links, emails and street
+// addresses. Hidden characters are refused too, so nothing travels out of sight. Every other step can be taught.
+const amount = String.raw`(?:\d(?:[\d,.]*\d)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|واحد|اثنين|ثلاثة|أربعة|خمسة|ستة|سبعة|ثمانية|تسعة|عشرة|عشرين|خمسين|مئة|مائة|مية|ألف|نصف|ربع)`;
+// "Two pounds of flour" is a weight, not money.
+const currency = String.raw`(?:usd|kwd|kd|k\.d\.?|eur|gbp|aed|sar|qar|bhd|omr|egp|jod|fils|dollars?|dinars?|riyals?|dirhams?|euros?|cents?|pounds?(?!\s+of\b)|دينار(?:ا|اً)?|دنانير|ريال(?:ات)?|درهم|دراهم|دولار(?:ات)?|يورو|فلس|جنيه(?:ات)?|د\.ك)`;
+const notMoney = String.raw`(?![\d,.]*\s*(?:%|percent|days?\b|hours?\b|minutes?\b|weeks?\b|months?\b|times\b))`;
+const digits = String.raw`\d(?:[ -]?\d){3,}`;
+const privateData: RegExp[] = [
+  // Links and emails.
+  /\b(?:https?|ftp|mailto|tel):\S+/giu,
+  /\bwww\.\S+/giu,
+  /(?<![\p{L}\p{N}@.-])(?:[\p{L}\p{N}-]+\.)+(?:com|net|org|io|co|me|app|dev|ai|info|biz|shop|store|site|online|xyz|edu|gov|kw|sa|ae|qa|bh|om|eg|jo|lb|uk)(?![\p{L}\p{N}-])(?:\/\S*)?/giu,
+  /\b\d{1,3}(?:\.\d{1,3}){3}\b/gu,
+  /[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+/giu,
+  /\b(?:at|dot)\s+(?:gmail|outlook|hotmail|yahoo|icloud)\b|\bdot\s+(?:com|net|org)\b/giu,
+  // Phone, bank, card and account numbers that are named as such. Long bare numbers are found below.
+  new RegExp(String.raw`(?:\b(?:phone|mobile|whatsapp|telephone|tel)\b|هاتف|تلفون|جوال|موبايل|واتساب)(?:\s+(?:number|no\.?))?\s*(?:is\s+)?[:#-]?\s*\+?${digits}`, 'giu'),
+  new RegExp(String.raw`(?:\b(?:call|dial|sms)\b|اتصل(?:\s+(?:على|ب))?)\s*(?:(?:on|at)\s+)?[:#-]?\s*\+?\d(?:[ -]?\d){4,}`, 'giu'),
+  new RegExp(String.raw`(?:\b(?:iban|swift|bic|acct|a\/c|account|card|routing|sort code)\b|حساب|بطاقة|ايبان|آيبان)(?:\s*(?:(?:number|num|no|code)\b\.?|رقم|البنكي|المصرفي))*\s*(?:is\s+)?[:=#-]?\s*${digits}`, 'giu'),
+  /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,}(?: ?[A-Z0-9]{1,3})?\b/gu,
+  /\b(?:SWIFT|swift|BIC)(?:\s+code)?\s*[:=#-]?\s*[A-Z]{6}[A-Z0-9]{2,5}\b/gu,
+  // Money.
+  /\p{Sc}\s*\d(?:[\d,.]*\d)?|\d(?:[\d,.]*\d)?\s*\p{Sc}/gu,
+  new RegExp(String.raw`(?<![\p{L}\p{N}])${amount}[\s-]*(?:و|ب|ل)?(?:ال)?${currency}(?![\p{L}\p{M}])`, 'giu'),
+  new RegExp(String.raw`(?<![\p{L}\p{N}])${currency}\s*\d(?:[\d,.]*\d)?`, 'giu'),
+  /(?<![\p{L}])(?:دينارين|ريالين|دولارين|درهمين)(?![\p{L}])/gu,
+  new RegExp(String.raw`\b(?:price[sd]?|costs?|fee)\b\s*(?:each\s+)?(?:is|are|=|:|at)\s*\d(?:[\d,.]*\d)?${notMoney}`, 'giu'),
+  new RegExp(String.raw`\b(?:sell(?:s|ing)?|charge[sd]?)\b\s*(?:(?:it|them|each)\s+)?(?:at|for)\s+\d(?:[\d,.]*\d)?${notMoney}`, 'giu'),
+  new RegExp(String.raw`\bpay\s+(?:(?:them|him|her)\s+)?\d(?:[\d,.]*\d)?${notMoney}`, 'giu'),
+  /(?:بسعر|السعر(?:\s+هو)?|سعره|سعرها|ثمنه|ثمنها)\s*[:=]?\s*\d(?:[\d,.]*\d)?/gu,
+  // Street addresses.
+  /(?<![\p{L}\p{N}])(?!(?:The|A|An|Each|This|That|Every|Check|Use|Open|Find|Cross)\s)\p{Lu}[\p{L}'’-]*\s+(?:Street|Avenue|Road|Lane|Boulevard|Blvd|St\.|Ave\.|Rd\.)(?![\p{L}])/gu,
+  /\b\d+[a-z]?,?\s+(?:\p{Lu}[\p{L}'’-]*\s+){1,3}(?:[Ss]treet|[Aa]venue|[Rr]oad|[Ll]ane|[Bb]oulevard|Blvd|St\b\.?|Ave\b\.?|Rd\b\.?)(?![\p{L}])/gu,
+  /\b\d+[a-z]?,?\s+[\p{L}'’-]+\s+(?:street|avenue|boulevard|blvd)\b/giu,
+  /\bstreet\s+(?:(?:no\.?|number|#)\s*)?\d+(?!\s*(?:times|%))/giu,
+  /\b(?:avenue|road|house|building|apartment|flat|villa|block|suite|unit|floor)\s+(?:no\.?|number|#)\s*\d+/giu,
+  /\b(?:apartment|apt\.?|villa)\s+\d+/giu,
+  /\bp\.?\s?o\.?\s?box\b(?:\s*\d+)?/giu,
+  /\b(?:zip|postal|post)\s?code\b\s*[:#-]?\s*\d{4,}/giu,
+  /(?<![\p{L}])(?:و|ب|ل)?(?:شارع|جادة)\s+(?!رئيسي|تجاري)[\p{L}\p{N}]+/gu,
+  /(?:الشارع|الجادة)\s+\d+/gu,
+  /(?<![\p{L}])(?:و|ب|ل)?(?:قطعة|منزل|بناية|عمارة|شقة|قسيمة|مبنى)\s+(?:رقم\s+)?\d+/gu,
+  /صندوق\s+(?:ال)?بريد(?:\s*\d+)?|(?<![\p{L}])ص\.\s?ب(?![\p{L}])/gu,
+];
 
-const privateField = /(?:\b(?:iban|swift|acct|account|bank|usd|kwd|eur|kd|gbp|aed|riyals?|dirhams?|dollars?|dinars?|euros?|pounds?|postal|postcode|zipcode|address|street|avenue|road|lane|boulevard|apartment|building|blvd|postbox|suite|phone|mobile|tel|e-?mail|https?|ftp|www|mailto)\b|(?:^|\s)(?:الحساب|حساب|بنك|ايبان|الايبان|دينار|دنانير|ريال|درهم|دولار|يورو|هاتف|جوال|موبايل|عنوان|شارع|الشارع|جادة|منزل|مبني|بناية|عمارة|شقة|قطعة|صندوق بريد)(?:\s|$))/iu;
-const hardToken = /[\p{N}\p{Sc}\p{Cf}\p{Cc}@:/\\%#]|\p{L}\.\p{L}/u;
+/** The same text with look-alike digits and dots made plain, character for character, so a match points into the original. */
+function plain(line: string) {
+  let out = '';
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    const code = c.charCodeAt(0);
+    if (code >= 0x0660 && code <= 0x0669) out += String(code - 0x0660);
+    else if (code >= 0x06f0 && code <= 0x06f9) out += String(code - 0x06f0);
+    else if (c === '٫' || c === '。' || c === '．' || c === '｡') out += '.';
+    else if (c === '٬') out += ',';
+    else {
+      const normal = c.normalize('NFKC');
+      out += normal.length === 1 ? normal : c;
+    }
+  }
+  return out;
+}
+
+// A year range or a date is long and is not anybody's number.
+const date = /^(?:\d{4}[.-]\d{1,2}[.-]\d{1,2}|\d{1,2}[.-]\d{1,2}[.-]\d{2,4}|(?:19|20)\d\d-(?:19|20)\d\d)$/;
 
 export function hardMarks(text: string): string[] {
   if (!text.trim() || text !== text.trim()) return [text];
   const marked = new Set<string>();
   for (const line of text.split('\n')) {
-    const normalized = line.normalize('NFKC').replace(/[。．｡]/gu, '.');
-    if (privateField.test(fold(normalized)) || /\b(?:st|rd|ave|dr|ln|apt|p\.?o\.?\s*box)\b/iu.test(normalized) ||
-        /\b(?:at|dot)\s+(?:gmail|outlook|hotmail|com|org|net)\b/iu.test(normalized)) marked.add(line);
+    const read = plain(line);
+    const keep = (start: number, length: number) => marked.add(line.slice(start, start + length).trim());
+    for (const pattern of privateData) {
+      for (const found of read.matchAll(pattern)) keep(found.index, found[0].length);
+    }
+    // Phone, card and account numbers: seven digits or more, or an international prefix.
+    for (const found of read.matchAll(/\+?\(?\d+(?:(?:[ .-]|\) ?| \()\d+)*/gu)) {
+      const count = found[0].replace(/\D/g, '').length;
+      if (found[0].startsWith('+') ? count >= 6 : count >= 7 && !date.test(found[0])) keep(found.index, found[0].length);
+    }
     for (const token of line.split(' ')) {
-      if (hardToken.test(token.normalize('NFKC').replace(/[。．｡]/gu, '.'))) marked.add(token);
+      if (/[^\P{C}\t\r]/u.test(token)) marked.add(token);
     }
   }
-  return [...marked];
+  const all = [...marked];
+  return all.filter(one => !all.some(other => other !== one && other.includes(one)));
 }
 
+
+// A soft mark asks the teacher to look before teaching. It is only for likely names of people, companies and places, and for
+// numbers that were not refused.
+const set = (list: string) => new Set(list.trim().split(/\s+/));
+/** Words that often open a step. A capital there says nothing about a name. */
+const openers = set(`
+  add adjust agree allow apply arrange ask assign attach avoid back bake balance be begin bend blend boil book brush build buy
+  calculate call cancel change charge check choose circle clean clear click close collect colour color combine compare complete
+  confirm connect consider contact continue cook cool copy correct count cover crease create cut date decide deliver describe
+  design discard divide do double download draft drag draw drop dry edit email enter estimate explain export fill filter find
+  finish fit fix flag flatten fold follow format gather get give glue go group hang heat help highlight hold import include
+  insert inspect install invite join keep knead label lay leave let lift line link list load lock log look lower make mark match
+  measure meet merge message mix move multiply name note number offer open order organise organize pack paint paste pay pick
+  pin place plan plant plate point polish post pour prepare press preview price print pull push put raise rate reach read
+  record reduce refill remind remove rename repeat replace reply report request reserve reset resize return review rinse roll
+  rotate round run save say scan schedule score scroll search season seal select sell send separate serve set sew shake shape
+  share shift sign sit sketch slice smooth sort speak spread stack staple start stick stir stop store subtract sum suggest
+  switch tag take talk tap tape taste tear tell test thank tick tie tighten tilt title total trace track transfer translate
+  trim try tuck turn type undo unfold unpack update upload use verify view visit wait walk warm wash watch wear weigh welcome
+  wipe work wrap write
+  again also always carefully finally first gently here last lastly later make never next now once only otherwise please second
+  slowly sometimes soon still then there third today tomorrow twice
+  after although and as at because before both but by during each either every for from how if in into keep like of on or out
+  over per since so than that the their them these they this those though through to under unless until up we what when where
+  whether which while who why with within without you your a an all any another anything everything it its more most much no
+  nothing not one two three four five six seven eight nine ten half some such other others same
+  new old small large big blank good best main final extra remaining total every customers suppliers prices items costs steps
+`);
+/** A capitalised first word followed by one of these is read as an instruction: "Fold the paper". */
+const followers = set(`
+  the a an this that these those it them your our their his her its each every all any some both up down out in on off over
+  back away again together well first then with without to for from by at of into onto as so if when and or not more less
+`);
+const ordinary = set(`
+  i monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october
+  november december ramadan eid english arabic french pdf csv vat ok okay sku qr id url faq usb pos kpi am pm a tv pc
+`);
+const titles = set(fold('السيد السيدة سيد الأستاذ الأستاذة أستاذ الدكتور الدكتورة دكتور المهندس المهندسة شركة مؤسسة مطعم مقهى كافيه مدينة منطقة أبو بن'));
+const callers = set(fold('اسأل اسألي كلم كلمي راسل راسلي اتصل اتصلي أخبر أخبري'));
+const notNames = set(fold('على من عن إذا ماذا كم هل ما أن إلى في مع هو هي هم عند قبل بعد ثم أو أولا مرة لا'));
+const arabic = /\p{Script=Arabic}/u;
+
 export function cautions(text: string) {
-  const tokens = text.match(/[\p{L}\p{M}]+/gu) ?? [];
-  return [...new Set(tokens.filter(token => !words.has(token.toLowerCase())))];
+  const found = new Set<string>();
+  const letters = (script: RegExp) => [...text].filter(c => script.test(c)).length;
+  const [ar, latin] = [letters(/(?=\p{L})\p{Script=Arabic}/u), letters(/\p{Script=Latin}/u)];
+  const lower = new Set(text.match(/(?<![\p{L}\p{M}])\p{Ll}[\p{L}\p{M}]*/gu) ?? []);
+  for (const line of text.split('\n')) {
+    // The number that lists a step is not part of it.
+    const marker = /^\s*\p{N}+[.)]\s+/u.exec(line)?.[0].length ?? 0;
+    const tokens = [...line.matchAll(/\p{N}+(?:[.,٫٬:\/-]\p{N}+)*%?|[\p{L}\p{M}]+(?:['’][\p{L}\p{M}]+)*/gu)].filter(t => t.index >= marker);
+    tokens.forEach((token, i) => {
+      const word = token[0];
+      if (/^\p{N}/u.test(word)) { found.add(word); return; }
+      const key = word.toLowerCase().replace(/['’]s$/, '');
+      if (ordinary.has(key)) return;
+      // A word in the other alphabet is most often a name.
+      if (arabic.test(word) ? ar < latin : latin < ar) { found.add(word); return; }
+      if (arabic.test(word)) {
+        const before = i ? fold(tokens[i - 1][0]) : '';
+        const name = fold(word);
+        if (titles.has(before) && !notNames.has(name)) found.add(word);
+        const called = name.replace(/^ب(?=..)/, '');
+        if (callers.has(before) && !notNames.has(name) && !called.startsWith('ال')) found.add(word);
+        return;
+      }
+      if (!/^\p{Lu}/u.test(word)) return;
+      const before = line.slice(marker, token.index).replace(/[\s"“‘'([]+$/u, '');
+      const opening = !before || (/[.!?:;•*–—-]$/u.test(before) && !/\b(?:Mr|Mrs|Ms|Dr|Prof)\.$/u.test(before));
+      if (opening) {
+        const next = tokens[i + 1];
+        const touching = next && /^\s+$/u.test(line.slice(token.index + word.length, next.index));
+        if (openers.has(key) || followers.has(key) || lower.has(key)) return;
+        if (touching && (followers.has(next[0].toLowerCase()) || /^\p{N}/u.test(next[0]))) return;
+      }
+      found.add(word);
+    });
+  }
+  return [...found];
 }
 
 /** Constrain the form of a question, never the catalogue of activities. No extra sentence, number or named addressee. */

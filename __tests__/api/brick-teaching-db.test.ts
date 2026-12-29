@@ -124,8 +124,8 @@ run('two owners in Orbit, migrated with page and skills', () => {
 
   it('requires a clean preview for an edit and invalidates a previous preview', async () => {
     const { action } = await ready();
-    const bad = await act(teacherId, moss, { action: 'preview', id: action.id, steps: 'Ask Zorielle at 00000' }, now);
-    assert.ok('review' in bad && bad.review === null && bad.marked.includes('00000') && bad.cautions.includes('Zorielle'));
+    const bad = await act(teacherId, moss, { action: 'preview', id: action.id, steps: 'Ask Zorielle to call +965 5123 4567' }, now);
+    assert.ok('review' in bad && bad.review === null && bad.marked.some(mark => mark.includes('5123 4567')) && bad.cautions.includes('Zorielle'));
     await assert.rejects(cards(true, action), Changed);
     const edit = await act(teacherId, moss, { action: 'preview', id: action.id, steps: 'Check each item.' }, now);
     assert.ok('review' in edit && edit.review);
@@ -261,9 +261,10 @@ run('two owners in Orbit, migrated with page and skills', () => {
     await cards(false, { action: 'ask', ...row });
     const [card] = await cards(true);
     const preview = await act(teacherId, moss, { action: 'preview', id: card.id }, now);
-    assert.ok('review' in preview && preview.review && preview.cautions.length);
+    // Ordinary Arabic steps with no name in them need no extra tick.
+    assert.ok('review' in preview && preview.review && !preview.cautions.length);
     assert.equal(preview.steps, steps);
-    await cards(true, { action: 'teach', id: card.id, steps, review: preview.review, acknowledged: true });
+    await cards(true, { action: 'teach', id: card.id, steps, review: preview.review });
     const draft = await prisma.brickSkill.findFirstOrThrow({ where: { botId: scout } });
     assert.ok(JSON.stringify(draft.files).includes('اطو الجناحين بلطف.'));
   });
