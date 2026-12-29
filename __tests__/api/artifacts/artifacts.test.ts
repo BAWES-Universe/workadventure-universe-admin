@@ -1233,6 +1233,18 @@ describe('artifacts', () => {
       expect((await page(id)).byName).toBeNull();
     });
 
+    it('keeps a page that was published before nameless when its link is opened again, until its owner turns the name on', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      // Published, then taken off the link before there was a choice: opening the link again shows that version at once
+      Object.assign(db.artifacts.find((a) => a.id === id)!, { publishedVersion: 1, publishedTitle: 'Quests board', publishedAt: new Date() });
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      expect(db.artifacts.find((a) => a.id === id)!.nameOnLink).toBeNull();
+      expect((await page(id)).byName).toBeNull();
+      await sharing(id, { nameOnLink: true });
+      expect((await page(id)).byName).not.toBeNull();
+    });
+
     it('never puts an email address on the page as a name, and takes only true or false', async () => {
       const made = await makeApp();
       const id = made.artifact.id;

@@ -1049,8 +1049,10 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       if (typeof input.nameOnLink !== 'boolean') throw new ArtifactError('invalid_name_on_link', 422, 'Whether the link shows your name is true or false.');
       // Sent along with sharing it by link, the choice is the offer of a window that shows the switch: it stands only
       // while there is no choice yet and the link is not open already. A window left behind cannot undo what was chosen since.
+      // Nor for a page published before: its link was public and shows again at once, so its owner turns the name on.
       const offer = data.openScope !== undefined && isOpenByLink({ openScope: data.openScope });
-      if (!offer || (artifact.nameOnLink === null && !isOpenByLink(artifact))) data.nameOnLink = input.nameOnLink;
+      const neverPublic = !isOpenByLink(artifact) && artifact.publishedVersion === null;
+      if (!offer || (artifact.nameOnLink === null && neverPublic)) data.nameOnLink = input.nameOnLink;
     }
     // A link that was open without a choice showed no name: closing it keeps it that way when it is opened again
     if (artifact.nameOnLink === null && isOpenByLink(artifact) && data.openScope !== undefined && !isOpenByLink({ openScope: data.openScope })) data.nameOnLink = false;
