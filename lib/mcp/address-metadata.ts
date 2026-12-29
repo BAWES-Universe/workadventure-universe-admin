@@ -98,7 +98,8 @@ async function publicJson(response: Response): Promise<Json> {
 
 async function metadata(address: string, signal: AbortSignal, optional = false): Promise<Json | null> {
   const response = await addressFetch(address, { signal, headers: { Accept: 'application/json' } });
-  if (optional && response.status === 404) {
+  // A well-known page that may not be there: many sites answer 401, 403 or 405 for one instead of 404
+  if (optional && response.status >= 400 && response.status < 500) {
     await response.body?.cancel();
     return null;
   }
@@ -120,14 +121,20 @@ async function discover(resource: string, signal: AbortSignal): Promise<Json | n
   const challenge = probe.headers.get('www-authenticate') ?? '';
   await probe.body?.cancel();
   if (![200, 401, 403, 404, 405].includes(probe.status)) throw new AddressProblem('The App did not answer the connection check. ' + HOLD);
-  const advertised = [...challenge.matchAll(/\bresource_metadata\s*=\s*"([^"]+)"/ig)];
+  // Quoted or not: some Apps leave the quotes off
+  const advertised = [...challenge.matchAll(/(?:^|[\s,])resource_metadata\s*=\s*(?:"([^"]+)"|([^\s,"]+))/ig)];
   if (/\bresource_metadata\b/i.test(challenge) && advertised.length !== 1) throw changed();
   const root = site.origin + '/.well-known/oauth-protected-resource';
   const atPath = root + (site.pathname === '/' ? '' : site.pathname);
   const description = advertised.length
-    ? await metadata(advertised[0][1], signal)
+    ? await metadata(advertised[0][1] ?? advertised[0][2], signal)
     : (await metadata(atPath, signal, true)) ?? (atPath !== root ? await metadata(root, signal, true) : null);
-  if (!description) return null;
+  if (!description) {
+    // No page about the resource: an App that is its own sign-in publishes the details at its own origin. A page that
+    // names anyone else as the issuer is not used, and the owner can still enter the addresses
+    const own = await metadata(site.origin + '/.well-known/oauth-authorization-server', signal, true);
+    return own && typeof own.issuer === 'string' && normalized(own.issuer) === site.origin ? checkedIssuerReply(own) : null;
+  }
   if (typeof description.resource !== 'string' || normalized(description.resource) !== normalized(resource)) {
     throw new AddressProblem('The App named a different resource. ' + HOLD);
   }
@@ -141,6 +148,10 @@ async function discover(resource: string, signal: AbortSignal): Promise<Json | n
     ?? await metadata(base.origin + '/.well-known/openid-configuration' + suffix, signal, true)
     ?? (suffix ? await metadata(normalized(issuer) + '/.well-known/openid-configuration', signal, true) : null);
   if (!details || details.issuer !== issuer) throw new AddressProblem('The sign-in issuer did not match exactly. ' + HOLD);
+  return checkedIssuerReply(details);
+}
+
+function checkedIssuerReply(details: Json): Json {
   if ('authorization_response_iss_parameter_supported' in details && typeof details.authorization_response_iss_parameter_supported !== 'boolean') throw changed();
   return details;
 }
