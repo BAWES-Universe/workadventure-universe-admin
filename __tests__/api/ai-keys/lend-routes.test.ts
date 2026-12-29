@@ -15,6 +15,8 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     botsAiProvider: { findFirst: jest.fn() },
     aiKeyLend: { upsert: jest.fn(), update: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn(), deleteMany: jest.fn() },
+    $executeRaw: jest.fn(),
+    $transaction: jest.fn(),
   },
 }));
 jest.mock('@/lib/ai-key-lend', () => ({
@@ -38,6 +40,8 @@ const del = (id = 'key-1', universeId = 'uni-1') =>
 beforeEach(() => {
   jest.resetAllMocks();
   (getSessionUser as jest.Mock).mockResolvedValue(alice);
+  // A transaction here runs on the same mocks
+  (prisma.$transaction as unknown as jest.Mock).mockImplementation(async (work: (tx: unknown) => Promise<unknown>) => work(prisma));
 });
 
 describe('POST /api/me/ai-keys/:id/lend', () => {
@@ -67,6 +71,16 @@ describe('POST /api/me/ai-keys/:id/lend', () => {
     expect(response.status).toBe(403);
     expect((await response.json()).error).toMatch(/Manage Bricks/);
     expect(lends.upsert).not.toHaveBeenCalled();
+  });
+
+  it('saves the lend with the key’s row held, so a move off a gone model cannot decide on the old one', async () => {
+    key.findFirst.mockResolvedValue({ providerId: 'key-1', model: 'claude-sonnet-5-5' });
+    (lendAccess as jest.Mock).mockResolvedValue('manage');
+    lends.upsert.mockResolvedValue({ models: null });
+    await post({ universeId: 'uni-1' });
+    const held = (prisma as unknown as { $executeRaw: jest.Mock }).$executeRaw;
+    expect((held.mock.calls[0][0] as string[]).join('?')).toContain('FOR UPDATE');
+    expect(held.mock.invocationCallOrder[0]).toBeLessThan(lends.upsert.mock.invocationCallOrder[0]);
   });
 
   it('lends it, and lending again changes nothing', async () => {
