@@ -150,7 +150,7 @@ export default function TemplateDetailPage() {
       setIsSuperAdmin(userIsSuperAdmin);
       
       // Fetch template using public API (by slug if we have it, or by ID from admin API if super admin)
-      let templateData: any = null;
+      let templateData = null;
       
       // Try to get template slug first - if we have template ID, we need to find its slug
       // For now, try public API with template ID lookup, or use admin API if super admin
@@ -171,7 +171,7 @@ export default function TemplateDetailPage() {
           throw new Error('Failed to fetch template');
         }
 
-        templateData = await templateResponse.json();
+        templateData = await templateResponse.json() as { template: Template };
         setTemplate(templateData.template);
         setFormData({
           categoryId: templateData.template.category.id,
@@ -202,8 +202,8 @@ export default function TemplateDetailPage() {
         // First, get all templates and find the one with matching ID
         const templatesResponse = await fetch('/api/templates');
         if (templatesResponse.ok) {
-          const templatesData = await templatesResponse.json();
-          const foundTemplate = templatesData.templates.find((t: any) => t.id === params.id);
+          const templatesData: { templates: Pick<Template, 'id' | 'slug'>[] } = await templatesResponse.json();
+          const foundTemplate = templatesData.templates.find((t) => t.id === params.id);
           if (foundTemplate) {
             // Fetch full template details by slug
             const templateDetailResponse = await fetch(`/api/templates/${foundTemplate.slug}`);
@@ -325,7 +325,7 @@ export default function TemplateDetailPage() {
           <AlertCircle className="h-4 w-4" />
           <AlertTitle>Template not found</AlertTitle>
           <AlertDescription>
-            The template you're looking for doesn't exist.
+            The template you&apos;re looking for doesn&apos;t exist.
           </AlertDescription>
         </Alert>
       </div>
@@ -625,7 +625,7 @@ export default function TemplateDetailPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete template</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete "{template?.name}"? This action cannot be undone.
+              Are you sure you want to delete &quot;{template?.name}&quot;? This action cannot be undone.
               {maps.length > 0 && (
                 <span className="block mt-2 text-destructive font-semibold">
                   This will also delete {maps.length} map(s). This cannot be undone!
