@@ -6,6 +6,7 @@ import {
   COMPOSIO_RATES_READ_ON,
   COMPOSIO_RATES_SOURCE,
   DIRECT_EXECUTION_MICROS,
+  paidDirectCalls,
   FREE_MANAGED_CALLS_PER_MONTH,
   FREE_TOOL_CALLS_PER_MONTH,
   PRO_PLAN_CREDIT_MICROS,
@@ -174,6 +175,7 @@ export interface ScannedEvent {
   tierVerified: boolean;
   inner: Record<string, number>;
   legacy: boolean;
+  keyed?: boolean;
 }
 
 const num = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0);
@@ -223,7 +225,7 @@ async function* scanAppSteps(from: Date, to: Date): AsyncGenerator<ScannedEvent>
  * all, of which 20,000 on its own sign-in apps), the rest are paid at their app's rate, add-ons are paid on every call they
  * cover, and the Pro plan's credit is taken off the usage. Pure given the events, so a test can hand it any month.
  */
-export function billFrom(events: Iterable<ScannedEvent>, settings: ComposioBillingSettings, month: string): ComposioMonth {
+export function billFrom(events: Iterable<ScannedEvent>, settings: ComposioBillingSettings, month: string, onUsage?: (event: ScannedEvent, micros: number) => void): ComposioMonth {
   const pro = settings.plan === 'pro';
   let totalFree = FREE_TOOL_CALLS_PER_MONTH;
   let managedFree = FREE_MANAGED_CALLS_PER_MONTH;
@@ -256,9 +258,12 @@ export function billFrom(events: Iterable<ScannedEvent>, settings: ComposioBilli
     if (!event.tierVerified) out.unsettledPriceExecutions += event.executions;
     out.sandboxRuns += event.sandboxRuns;
     out.zdrCalls += event.zdrCalls;
+    // Count once per account-month across tiers. Keep the list quote separate from the bill.
+    const direct = paidDirectCalls(out.directCalls, event.directCalls);
     out.directCalls += event.directCalls;
-    // The add-ons are paid on every run they cover, free calls or not; paid runs at their app's rate
-    out.usageMicros += paid * RATE_MICROS[event.tier] + event.sandboxRuns * SANDBOX_RUN_MICROS + event.zdrCalls * ZDR_ADD_ON_MICROS + event.directCalls * DIRECT_EXECUTION_MICROS;
+    const micros = paid * RATE_MICROS[event.tier] + event.sandboxRuns * SANDBOX_RUN_MICROS + event.zdrCalls * ZDR_ADD_ON_MICROS + direct * DIRECT_EXECUTION_MICROS;
+    out.usageMicros += micros;
+    onUsage?.(event, micros);
     // Hobby: the free calls run out and Composio refuses the rest
     if (!pro) out.stoppedExecutions += paid;
   }

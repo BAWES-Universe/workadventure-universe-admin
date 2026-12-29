@@ -126,9 +126,22 @@ export async function ensureIssued(personId: string, now: Date = new Date()): Pr
       if (locksFor(personId, plans).some((name) => !held.has(name)) || rulesLocksFor(plans).some((name) => !heldRules.has(name))) return 'again';
       if (plans.length === 0) return { issued: [], skipped };
       const settings = await getMeterSettings(tx);
+      // Once a plan is approved, check the whole remaining promise before
+      // allocating to the next arrival. Replacements use their own path.
+      let short = false;
+      if (plans.some(p => p.rule.fundingAccountId === PLATFORM_ACCOUNT_ID)) {
+        const { lastAppVersion } = await import('./app-limit-history');
+        const version = await lastAppVersion(tx, now);
+        if (version) {
+          const { issuancePlan } = await import('./app-issuance');
+          const account = await getFundingAccount(PLATFORM_ACCOUNT_ID, tx);
+          short = !!account && (await issuancePlan(tx, now)).budget > (budgetOf(account, settings) ?? 0);
+        }
+      }
       const out: IssuedLot[] = [];
       for (const { rule } of plans) {
-        const done = await issueOne(tx, rule, personId, now, settings);
+        const done: Issued = short && rule.fundingAccountId === PLATFORM_ACCOUNT_ID
+          ? { skipped: 'over_budget' } : await issueOne(tx, rule, personId, now, settings);
         if (done.lot) out.push(done.lot);
         else if (done.skipped) skipped.push(skipOf(rule, done.skipped));
         // Left out by the rollout budget: said on the Limits screen as people not given credit this month (once per person, program and month)

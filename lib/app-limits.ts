@@ -1,3 +1,4 @@
+import { fundingView, recordProposal } from './app-funding';
 import type { Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { APP_LIMIT_PREFIX, lastAppVersion } from './app-limit-history';
@@ -32,15 +33,21 @@ export async function appendAppVersion(tx: Tx, next: AppVersion, actor: string, 
 }
 
 export const lockAppLimits = (tx: Tx) => lockAll(tx, [lockOfAccount(PLATFORM_ACCOUNT_ID), lockOfRules('instant_apps'), lockOfRules('computers'), LOCK_METER_SETTINGS]);
-export async function readAppLimits() {
+export async function readAppLimits(explicit?: Partial<AppValues>) {
   return prisma.$transaction(async tx => {
-    const state = await appState(tx, new Date());
+    const now = new Date();
+    const state = await appState(tx, now);
+    if (explicit) proposeLimits(state.version, explicit, now);
+    if (explicit?.instantMonthlyMicros != null && explicit.instantMonthlyMicros > (state.version.active.instantMonthlyMicros ?? 0)) {
+      state.plan = await issuancePlan(tx, now, explicit.instantMonthlyMicros);
+    }
+    const card = await fundingView(tx, now, state, explicit);
     const rows = await tx.appSetting.findMany({ where: { key: { startsWith: APP_LIMIT_PREFIX } }, orderBy: { key: 'desc' }, take: 20 });
-    return { ...state, history: rows.map(row => row.value as unknown as AppVersion) };
+    return { ...state, card, history: rows.map(row => row.value as unknown as AppVersion) };
   }, { isolationLevel: 'RepeatableRead', timeout: 30000 });
 }
 
-export async function changeAppLimits(input: { revision: number; patch: Partial<AppValues>; verified: string[] }, actor: string) {
+export async function changeAppLimits(input: { revision: number; patch: Partial<AppValues>; token: string; action: 'check' | 'approve'; custom: boolean }, actor: string) {
   if (!input?.patch || typeof input.patch !== 'object' || Array.isArray(input.patch)
     || !Object.keys(input.patch).every(key => appKeys.some(k => k === key))) throw new Error('Invalid patch');
   await prisma.$transaction(async tx => {
@@ -48,8 +55,19 @@ export async function changeAppLimits(input: { revision: number; patch: Partial<
     const now = new Date();
     const state = await appState(tx, now);
     if (input.revision !== state.version.revision) throw new Error('Stale version');
-    const next = proposeLimits(state.version, input.patch, now);
-    if (next.funding.some(source => !Array.isArray(input.verified) || !input.verified.includes(source))) throw new Error('Funding verification required');
-    await appendAppVersion(tx, next, actor, now);
+    if (input.custom && input.patch.instantMonthlyMicros != null && input.patch.instantMonthlyMicros > (state.version.active.instantMonthlyMicros ?? 0)) {
+      state.plan = await issuancePlan(tx, now, input.patch.instantMonthlyMicros);
+    }
+    const card = await fundingView(tx, now, state, input.custom ? input.patch : undefined);
+    if (card.token !== input.token) throw new Error('The funding or eligibility changed.');
+    if (input.action === 'check') return recordProposal(tx, card, actor, true);
+    if (input.action !== 'approve') throw new Error('Invalid action');
+    const next = Object.keys(card.patch).length ? proposeLimits(state.version, card.patch, now) : null;
+    if (!next || next.funding.length) {
+      if (!card.checked || card.unknownComputer || (card.room.hobby && card.limit > 0)) throw new Error('Verify funding first');
+      if ((card.patch.rolloutBudgetMicros ?? state.version.active.rolloutBudgetMicros ?? 0) < state.plan.budget) throw new Error('Not everyone is covered');
+      await recordProposal(tx, card, actor, false);
+    }
+    if (next) await appendAppVersion(tx, next, actor, now);
   }, { isolationLevel: 'Serializable', timeout: 30000 });
 }
