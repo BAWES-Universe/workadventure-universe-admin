@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { corsHeaders } from '@/lib/cors';
-import { groupByBrick, whileNotPurged } from '@/lib/brick-purge-lock';
+import { groupByBrick, whileBotStands } from '@/lib/brick-purge-lock';
 
 export const runtime = 'nodejs';
 
@@ -197,7 +197,7 @@ export async function POST(request: NextRequest) {
         const byBrick = groupByBrick(rowsToInsert);
         for (const [botId, data] of byBrick) {
           try {
-            await whileNotPurged(botId, (tx) => tx.botsMetric.createMany({ data }));
+            await whileBotStands(botId, (tx) => tx.botsMetric.createMany({ data }));
           } catch (err) {
             // Log error but don't block response; one Brick's failure does not stop the others
             console.error('Error storing metrics:', err);

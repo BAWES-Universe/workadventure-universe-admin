@@ -126,6 +126,8 @@ export const itemActionSchema = z
     key: z.string().trim().min(1).max(64).optional(),
     /** run, from the waiting card's "Go on": the account it named (`goOn.key`). Refused when the Brick is on another one by now. */
     onKey: z.string().min(1).max(200).optional(),
+    /** An answer to a goal's question: the run that asked it (the screen list's `askRun`). Refused once that question is no longer the open one. */
+    askRun: z.string().min(1).max(36).optional(),
   })
   .strict();
 
@@ -247,17 +249,27 @@ export async function keepWorkweek(viaBrickId: string, userId: string, days: num
   return { ok: true, workdays };
 }
 
+/**
+ * The AI account of the owner's own a Brick is on, when that is who pays: its name as a card says it, and the key that "Go on" sends
+ * back. Null when Universe AI pays, or the account is not theirs.
+ */
+export async function ownAccountOf(bot: { aiProviderRef: string | null; ownerId: string | null; aiModel: string | null }): Promise<{ account: string; key: string } | null> {
+  const key = bot.aiProviderRef;
+  if (!key || (await paidByUniverse(prisma, bot))) return null;
+  const own = await prisma.botsAiProvider.findFirst({ where: { providerId: key, ownerId: bot.ownerId }, select: { name: true, settings: true } });
+  if (!own) return null;
+  // A vendor's own name where there is one; an address of theirs goes by the name they gave the key
+  const kind = kindInfo((own.settings as { kind?: unknown } | null)?.kind);
+  return { account: kind?.group === 'hosted' ? kind.label : own.name, key };
+}
+
 /** The items as their owner sees them: one that waits for their word on an AI account of their own says which. */
 async function viewsForOwner(botId: string, rows: ItemRow[]): Promise<ItemView[]> {
   const waits = (row: ItemRow) => row.state === 'on' && row.heldSince !== null;
   const bot = rows.some(waits) ? await prisma.bot.findUnique({ where: { id: botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } }) : null;
-  const key = bot?.aiProviderRef;
-  const own = key && !(await paidByUniverse(prisma, bot)) ? await prisma.botsAiProvider.findFirst({ where: { providerId: key, ownerId: bot.ownerId }, select: { name: true, settings: true } }) : null;
+  const own = bot ? await ownAccountOf(bot) : null;
   if (!own) return rows.map(viewOf);
-  // A vendor's own name where there is one; an address of theirs goes by the name they gave the key
-  const kind = kindInfo((own.settings as { kind?: unknown } | null)?.kind);
-  const account = kind?.group === 'hosted' ? kind.label : own.name;
-  return rows.map((row) => ({ ...viewOf(row), ...(waits(row) && row.heldGoOnRef !== key ? { goOn: { account, key: key! } } : {}) }));
+  return rows.map((row) => ({ ...viewOf(row), ...(waits(row) && row.heldGoOnRef !== own.key ? { goOn: own } : {}) }));
 }
 
 /** The owner's items for one of their Bricks, the ones still wanted (not deleted), the soonest due first. */
@@ -593,6 +605,8 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-items:${ownerId}`}))`;
     const row = await lockedItem(tx, { id: itemId, ownerId, botId: viaBrickId });
     if (!row || row.state === 'deleted') return { ok: false as const, status: 404 as const, error: 'Not found' };
+    // An answer given from an older message must not land on a question asked since, or on a goal that stopped asking
+    if (input.askRun !== undefined && !(row.askKind && row.askRunId === input.askRun)) return { ok: false as const, status: 409 as const, code: 'wrong_state' as const, error: 'That question is not the one open now' };
     const cadence = readCadence(row.cadence) ?? ({ type: 'none' } as Cadence);
     const bump = { ...NOT_HELD, revision: { increment: 1 } };
     const finish = async (data: Prisma.BrickItemUpdateInput) => ({ ok: true as const, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data })) });
