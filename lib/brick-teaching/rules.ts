@@ -90,6 +90,15 @@ export function label(topic: Topic, language: 'en' | 'ar', question = '') {
   return title ? title[0].toUpperCase() + title.slice(1) : language === 'ar' ? 'مهارة جديدة' : 'A new skill';
 }
 
+/**
+ * The teacher's own short name for a skill outside the five, as a page may show it. Null reads as "a new skill": the name
+ * holds private data or a likely name of a person, company or place.
+ */
+export function publicName(topic: Topic, title: string) {
+  if (topic !== 'custom' || title.length > 80 || hardMarks(title).length) return null;
+  return cautions(title).some(word => !/^\p{N}/u.test(word)) ? null : title;
+}
+
 // The existing 64-character Agent Skills name constraint, including the prefix.
 // https://agentskills.io/specification#name-field
 export function skillName(topic: Topic, question: string) {

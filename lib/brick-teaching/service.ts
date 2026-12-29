@@ -6,7 +6,7 @@ import {
   type Db, type Brick, allowsTeaching, alreadyKnows, atLimit, brick, canMeet, checkedQuestion, credit, lock, muted, shortlist,
 } from './access';
 import {
-  type Action, type Turn, SLOT, SLOTS, cautions, digest, fromTurn, incoming, label, hardMarks, match, original, topicIn,
+  type Action, type Turn, SLOT, SLOTS, cautions, digest, fromTurn, incoming, label, hardMarks, match, original, publicName, topicIn,
 } from './rules';
 
 export class Changed extends Error {}
@@ -81,7 +81,10 @@ async function ready(db: Db, invite: Pending, owner: Brick, now: Date, sending =
   const skill = await db.brickSkill.findFirst({ where: { id: skillId, botId: teacherId } });
   const steps = skill && original(skill);
   if (!skill || !steps || !match(request.topic, skill, request.question)) return null;
-  return { topic: request.topic, learner, steps, taughtAt: skill.createdAt.toISOString(), version: skill.updatedAt.toISOString() };
+  return {
+    topic: request.topic, learner, steps, shown: publicName(request.topic, skill.title),
+    taughtAt: skill.createdAt.toISOString(), version: skill.updatedAt.toISOString(),
+  };
 }
 
 async function invitation(db: Db, invite: Pending, owner: Brick, now: Date) {
@@ -121,7 +124,7 @@ async function answer(db: Db, owner: Brick, action: Answer, now: Date) {
   }
   const details = await ready(db, invite, owner, now, action.action === 'teach');
   if (!details) return changed();
-  const { topic, learner, version } = details;
+  const { topic, learner, version, shown } = details;
   const steps = action.steps ?? details.steps;
   const marked = hardMarks(steps);
   const uncertain = cautions(steps);
@@ -131,7 +134,7 @@ async function answer(db: Db, owner: Brick, action: Answer, now: Date) {
   if (action.action === 'preview') {
     const review = checked ? randomUUID() : null;
     await db.brickTeachingInvite.update({ where: { id: invite.id }, data: { review, digest: review ? proof : null } });
-    return { steps, review, cautions: uncertain, marked: !checked && !marked.length ? [steps] : marked };
+    return { steps, review, cautions: uncertain, marked: !checked && !marked.length ? [steps] : marked, publicName: shown };
   }
   if (!checked || (uncertain.length && !action.acknowledged) || invite.review !== action.review || invite.digest !== proof) return changed();
   const { name, title, description, files } = checked;
@@ -147,7 +150,7 @@ async function answer(db: Db, owner: Brick, action: Answer, now: Date) {
     id: draftId, botId: learner.id, name, title, description, source: 'file', status: 'checking',
     files: files as unknown as Prisma.InputJsonValue,
   } });
-  await db.brickTeachingInvite.update({ where: { id: invite.id }, data: { answer: 'sent', review: null, digest: proof } });
+  await db.brickTeachingInvite.update({ where: { id: invite.id }, data: { answer: 'sent', review: null, digest: proof, publicName: shown } });
 }
 
 async function progress(db: Db, row: Request, learner: Brick, now: Date) {
@@ -183,8 +186,8 @@ async function progress(db: Db, row: Request, learner: Brick, now: Date) {
       });
       if (!added.count) return waiting();
     }
-    await db.$executeRaw`INSERT INTO brick_help(id, bot_id, giver_id, learner_id, kind, topic)
-      VALUES (${id}, ${teacher.id}, ${learner.ownerId}, ${learner.id}, 'skill', ${row.topic}) ON CONFLICT DO NOTHING`;
+    await db.$executeRaw`INSERT INTO brick_help(id, bot_id, giver_id, learner_id, kind, topic, title)
+      VALUES (${id}, ${teacher.id}, ${learner.ownerId}, ${learner.id}, 'skill', ${row.topic}, ${sent.publicName}) ON CONFLICT DO NOTHING`;
     await db.brickTeachingRequest.update({ where: { id }, data: { state: 'learned' } });
   }
   // Withdrawal retires this request for thanks. Do not offer to thank twice.
@@ -194,7 +197,7 @@ async function progress(db: Db, row: Request, learner: Brick, now: Date) {
   if (!receipt) return null;
   return {
     id, kind: 'learned', teacher: teacher.name, teacherId: teacher.id, person: teacher.person,
-    title: label(row.topic, language(row)), steps, helpId: id, thanked: receipt.thanked,
+    title: sent.publicName ?? label(row.topic, language(row)), steps, helpId: id, thanked: receipt.thanked,
   };
 }
 
@@ -225,7 +228,8 @@ async function inbox(db: Db, owner: Brick, now: Date) {
     if (!learner || !topicIn(topic) || !await canMeet(db, learner, owner)) continue;
     const totals = await credit(db, owner, id);
     if (totals.credited) cards.push({
-      id: invite.id, kind: 'credited', person: learner.person, learner: learner.name, title: label(topic, language(invite.request)),
+      id: invite.id, kind: 'credited', person: learner.person, learner: learner.name,
+      title: invite.publicName ?? label(topic, language(invite.request)),
       brickThanks: totals.brick, personThanks: totals.person,
     });
   }

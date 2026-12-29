@@ -198,7 +198,7 @@ run('two owners in Orbit, migrated with page and skills', () => {
     assert.deepEqual(await prisma.$queryRaw`SELECT id FROM brick_help WHERE id = ${request}`, []);
   });
 
-  it('keeps unlisted private activity names off the public receipt and requires confirmation of possible names', async () => {
+  it('puts only the checked skill name on the public receipt and requires confirmation of possible names', async () => {
     const question = 'How do you fold a paper crane?';
     const steps = 'Fold the paper diagonally.\nRaise the wings like Zorielle.';
     await teachSkill(moss, 'Fold a paper crane', steps);
@@ -210,6 +210,8 @@ run('two owners in Orbit, migrated with page and skills', () => {
     const preview = await act(teacherId, moss, { action: 'preview', id: card.id }, now);
     assert.ok('review' in preview && preview.review && preview.cautions.includes('Zorielle'));
     assert.deepEqual(preview.marked, []);
+    // The teacher sees the public name before tapping Teach.
+    assert.ok('publicName' in preview && preview.publicName === 'Fold a paper crane');
     const send = { action: 'teach', id: card.id, steps, review: preview.review } as const;
     await assert.rejects(cards(true, send), Changed);
     await assert.rejects(cards(true, { ...send, acknowledged: true, steps: steps + '!' }), Changed);
@@ -219,10 +221,11 @@ run('two owners in Orbit, migrated with page and skills', () => {
     await prisma.brickSkill.update({ where: { id: draft.id }, data: { lease } });
     assert.ok(await takeVerdict(draft.id, lease, true, ''));
     const [cardAfter] = await cards(false);
-    assert.ok(cardAfter && 'steps' in cardAfter && cardAfter.steps === steps && 'title' in cardAfter && cardAfter.title === 'A new skill');
-    const [receipt] = await prisma.$queryRaw<{ topic: string }[]>`SELECT * FROM brick_help WHERE id = ${row.id}`;
+    assert.ok(cardAfter && 'steps' in cardAfter && cardAfter.steps === steps && 'title' in cardAfter && cardAfter.title === 'Fold a paper crane');
+    const [receipt] = await prisma.$queryRaw<{ topic: string; title: string | null }[]>`SELECT * FROM brick_help WHERE id = ${row.id}`;
     assert.equal(receipt.topic, 'custom');
-    assert.ok(!/crane|paper|Zorielle/i.test(JSON.stringify(receipt)));
+    assert.equal(receipt.title, 'Fold a paper crane');
+    assert.ok(!/Zorielle/i.test(JSON.stringify(receipt)));
     assert.equal(await offer({ ...turn(), topic: 'custom', question }, now), null);
     assert.ok(await offer({ ...turn(), topic: 'custom', question: 'How do you temper chocolate?' }, now));
   });

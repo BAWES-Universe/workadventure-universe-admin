@@ -5680,6 +5680,7 @@ model BrickTeachingInvite {
   answer      String?
   review      String?
   digest      String?
+  publicName  String?   @map("public_name")
   dismissed   Boolean   @default(false)
   request     BrickTeachingRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
   teacher     Bot?      @relation(fields: [teacherId], references: [id], onDelete: SetNull)

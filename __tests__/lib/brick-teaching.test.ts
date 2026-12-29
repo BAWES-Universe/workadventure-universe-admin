@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { skillMd } from '@/lib/brick-skills/format';
-import { actionSchema, askAbout, fromTurn, incoming, marks, match, original, hardMarks, cautions, plainQuestion, repeats, skillName } from '@/lib/brick-teaching/rules';
+import { actionSchema, askAbout, fromTurn, incoming, marks, match, original, hardMarks, cautions, plainQuestion, publicName, repeats, skillName } from '@/lib/brick-teaching/rules';
 
 describe('what can travel between two Bricks', () => {
   const turn = { botId: 'learner', userUuid: 'person', requestId: 'event', topic: 'price-menu', language: 'en', origin: 'owner_dm' };
@@ -74,6 +74,15 @@ describe('what can travel between two Bricks', () => {
       assert.deepEqual(hardMarks(step), [], step);
       assert.ok(incoming('price-menu', step, '', true), step);
     }
+  });
+
+  it('shows a skill name on a page only when nothing private or personal is in it', () => {
+    assert.equal(publicName('custom', 'Fold a paper crane'), 'Fold a paper crane');
+    assert.equal(publicName('custom', 'طي طائر ورقي'), 'طي طائر ورقي');
+    for (const title of ['Email a@example.test', 'Charge 5 KD', 'Visit 12 Elm Street', 'Call Zorielle', 'Check the Acme order']) {
+      assert.equal(publicName('custom', title), null, title);
+    }
+    assert.equal(publicName('price-menu', 'Price a menu'), null);
   });
 
   it('asks the teacher to look only at likely names and leftover numbers', () => {

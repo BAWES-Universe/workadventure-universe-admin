@@ -29,6 +29,7 @@ CREATE TABLE brick_teaching_invites (
   answer text,
   review text,
   digest text,
+  public_name text,
   dismissed boolean NOT NULL DEFAULT false
 );
 CREATE UNIQUE INDEX brick_teaching_invites_request_id_person_id_key ON brick_teaching_invites(request_id, person_id);
