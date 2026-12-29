@@ -2042,9 +2042,10 @@ run('the broker, the fence and keep-awake, in a real database', () => {
       const taken = await takeOver(sara.brickId, sara.id, NOW);
       expect(taken.ok).toBe(true);
       expect(fake.cancelledTurns).toEqual(['resp-5']);
-      // (the Home page's own file, `now.js`, is written beside the take over, at no fixed moment: it is no part of the fence)
-      const fencing = fake.commands.filter((entry) => !entry.command.includes('now.js'));
-      expect(fencing.map((entry) => (isFenceCheckCommand(entry.command) ? 'check' : isPlainFence(entry.command) ? 'fence' : entry.command))).toEqual(['fence', 'check']);
+      // Nothing else runs on the machine before the proof. After it, the computer's Home page is told, without the take-over waiting for that
+      const ran = fake.commands.map((entry) => (isFenceCheckCommand(entry.command) ? 'check' : isPlainFence(entry.command) ? 'fence' : entry.command.includes('/.universe/screen') ? 'home page' : entry.command));
+      expect(ran.slice(0, 2)).toEqual(['fence', 'check']);
+      expect(ran.slice(2).filter((one) => one !== 'home page')).toEqual([]);
       expect((await prisma.brickComputer.findUniqueOrThrow({ where: { botId: sara.brickId } })).machine).toBe('working');
       expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).agentResponseId).toBeNull();
     });
