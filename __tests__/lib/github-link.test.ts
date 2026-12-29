@@ -95,6 +95,7 @@ describe('a GitHub tool call', () => {
     jest.mocked(gitHubToken).mockResolvedValueOnce({ status: 'reconnect', reason: 'GitHub asked for a new sign-in' });
     const asked = await call('call-2', github);
     expect(asked.status).toBe('done');
+    expect(asked).toMatchObject({ dispatch: 'refused' });
     expect(JSON.stringify(asked)).toContain('sign in again');
     expect(written.has('github:b:call-2')).toBe(false);
     jest.mocked(gitHubToken).mockResolvedValue({ status: 'ok', token: 'ghu_x', login: 'sara' });
@@ -117,6 +118,8 @@ describe('a GitHub tool call', () => {
       const first = await call('call-4', github, OPEN_ISSUE);
       expect(JSON.stringify(first)).toContain('isError\\":true');
       expect(written.has('github:b:call-4')).toBe(false);
+      // GitHub was asked and said no: not one of Orbit's own stops
+      expect(first).not.toHaveProperty('dispatch');
       const again = await call('call-4', github, OPEN_ISSUE);
       expect(JSON.stringify(again)).toContain('issues/7');
       expect(await call('call-4', github, OPEN_ISSUE)).toEqual({ status: 'already_asked' });
@@ -198,6 +201,8 @@ describe('what the Brick may do with each GitHub action (second guard after the 
     const body = JSON.parse((outcome as { answer: { body: string } }).answer.body);
     expect(body.result.isError).toBe(true);
     expect(body.result.content[0].text).toContain('Merge a pull request is off for Nudge in GitHub');
+    // Orbit stopped it before GitHub was asked anything
+    expect(outcome).toMatchObject({ dispatch: 'refused' });
     expect(github).not.toHaveBeenCalled();
     expect(written.has('github:b:off-1')).toBe(false);
   });
@@ -373,7 +378,10 @@ describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)
     jest.mocked(gitHubToken).mockClear();
     const github = jest.fn(async () => new Response('{}', { status: 201 })) as unknown as typeof fetch & jest.Mock;
     try {
-      const result = resultOf(await call('unreadable-1', github, OPEN_ISSUE));
+      const outcome = await call('unreadable-1', github, OPEN_ISSUE);
+      // Orbit's own stop, with nothing sent to GitHub
+      expect(outcome).toMatchObject({ dispatch: 'refused' });
+      const result = resultOf(outcome);
       // The sign-in is not even looked up (a due one could wait for a renewal for nothing): the card needs only the repository's name
       expect(gitHubToken).not.toHaveBeenCalled();
       expect(github).not.toHaveBeenCalled();

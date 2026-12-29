@@ -1152,7 +1152,9 @@ run('code jobs for Apps, in a real database', () => {
         message('composio_remote_bash_tool', { command: 'ls' }),
         message('COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'CRM_THING', arguments: {} }, { tool_slug: ' composio_remote_workbench ', arguments: { code_to_execute: 'x' } }] }),
       ]) {
-        const result = await toolResult(await link(msg));
+        const outcome = await link(msg);
+        expect(outcome).toMatchObject({ dispatch: 'refused' });
+        const result = await toolResult(outcome);
         expect(result.isError).toBe(true);
         expect(JSON.stringify(result.body)).toContain('UNIVERSE_CODE_JOB_START');
       }

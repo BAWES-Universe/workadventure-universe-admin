@@ -1693,7 +1693,9 @@ run('every App the provider lists, in a real database', () => {
         // And through the link (read connected again, as a refusal clears it)
         await prisma.appConnection.update({ where: { id: made.id }, data: { providerConfirmedAt: new Date() } });
         const link = await linkApp(serviceRequest('/api/ready-made/link', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, callId: `call-${randomUUID()}`, message: { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'HACKERNEWS_GET_ITEM', arguments: {} } } }));
-        expect(await link.text()).toContain('needs a sign-in');
+        const refused = await link.json();
+        expect(refused.body).toContain('needs a sign-in');
+        expect(refused.dispatch).toBe('refused');
         expect(adapter.use).not.toHaveBeenCalled();
         expect(adapter.callLink).not.toHaveBeenCalled();
         expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(counted);
