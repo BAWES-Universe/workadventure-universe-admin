@@ -398,11 +398,13 @@ describe('files in bot chats (game #1508)', () => {
       await stored(guest, 'sent-nearby');
       db.files[db.files.length - 1].chatKind = 'nearby';
       expect(await pruneGoneFiles({ now: later })).toBe(4);
-      expect(db.removals.map((row) => row.fileId)).toEqual(['alone']);
+      // One a shared list names is listed too: the handout holds it back while the list does (pendingFileRemovals)
+      expect(db.removals.map((row) => row.fileId).sort()).toEqual(['alone', 'on-a-shared-list']);
+      expect(db.removals.every((row) => row.waitsForLists)).toBe(true);
     });
 
-    it('takes the stored file also when the days files can be found end before the guest days, or for someone signed in', async () => {
-      const limits = { text: 2_000_000, findable: 30, guestDays: 60 };
+    it('takes a signed-in file after the days files can be found, and a guest\'s only on their own day', async () => {
+      const limits = { text: 2_000_000, findable: 30, guestDays: 60, zipTotalMb: 50, zipFileMb: 5 };
       const added = async (who: unknown, chat: unknown, fileId: string) => {
         await addFile(song(who as typeof guest, chat as typeof DM) as Parameters<typeof addFile>[0], { now: new Date('2026-09-01T00:00:00Z'), limits });
         Object.assign(db.files[db.files.length - 1], { source: 'person', bucket: 'chat', fileId, url: null });
@@ -413,7 +415,10 @@ describe('files in bot chats (game #1508)', () => {
       await added(person('owner'), DM, 'both');
       await added(person('owner'), DM, 'both');
       db.files[db.files.length - 1].chatKind = 'nearby';
-      expect(await pruneGoneFiles({ now: new Date('2026-10-05T00:00:00Z'), limits })).toBe(4);
+      expect(await pruneGoneFiles({ now: new Date('2026-10-05T00:00:00Z'), limits })).toBe(3);
+      expect(db.removals.map((row) => row.fileId)).toEqual(['signed-in']);
+      // Day 60: the guest's own day
+      expect(await pruneGoneFiles({ now: new Date('2026-10-31T00:00:01Z'), limits })).toBe(1);
       expect(db.removals.map((row) => row.fileId).sort()).toEqual(['guests', 'signed-in']);
     });
 
@@ -424,6 +429,10 @@ describe('files in bot chats (game #1508)', () => {
       // A file the Brick only sent on is not the bot server's own upload: it is refused and left where it is
       (takeForgets as jest.Mock).mockResolvedValueOnce({ everyone: true, userUuids: new Set() });
       await expect(addFile({ ...(song() as Parameters<typeof addFile>[0]), chat: DM as never, store: { bucket: 'chat', fileId: '00000000-0000-4000-8000-000000000002.mp3' } })).rejects.toMatchObject({ code: 'forgotten' });
+      expect(db.removals).toHaveLength(1);
+      // Sent in a nearby chat: the others there had it, so a refused add leaves it where it is
+      (takeForgets as jest.Mock).mockResolvedValueOnce({ everyone: true, userUuids: new Set() });
+      await expect(addFile({ ...(song() as Parameters<typeof addFile>[0]), chat: { kind: 'nearby', ref: 'room-1' } as never, uploadProven: true, store: { bucket: 'chat', fileId: '00000000-0000-4000-8000-000000000003.mp3' } })).rejects.toMatchObject({ code: 'forgotten' });
       expect(db.removals).toHaveLength(1);
     });
   });
@@ -437,7 +446,7 @@ describe('files in bot chats (game #1508)', () => {
     });
 
     it('for the days the super admin sets, and older ones are removed', async () => {
-      const limits = { text: 2_000_000, findable: 30, guestDays: 1 };
+      const limits = { text: 2_000_000, findable: 30, guestDays: 1, zipTotalMb: 50, zipFileMb: 5 };
       const made = await addFile(song() as Parameters<typeof addFile>[0], { now: new Date('2026-09-01T00:00:00Z'), limits });
       const ref = { botId: 'bot1', person: person('owner'), chat: DM as never, ref: made.file.ref };
       await expect(getFile(ref, { now: new Date('2026-09-30T00:00:00Z'), limits })).resolves.toBeTruthy();
@@ -478,7 +487,7 @@ describe('files in bot chats (game #1508)', () => {
     it('refuses more than the super admin\'s limit, so nothing is cut without the bot server knowing, and never keeps the null character', async () => {
       const made = await addFile(song() as Parameters<typeof addFile>[0], { now: new Date() });
       const { keepFileText } = await import('@/lib/bot-files');
-      const ctx = { now: new Date(), limits: { text: 50, findable: 0, guestDays: 1 } };
+      const ctx = { now: new Date(), limits: { text: 50, findable: 0, guestDays: 1, zipTotalMb: 50, zipFileMb: 5 } };
       const input = { botId: 'bot1', person: person('owner'), chat: BUBBLE as never, ref: made.file.ref };
       await expect(keepFileText({ ...input, text: 'x'.repeat(51) }, ctx)).rejects.toMatchObject({ code: 'too_much_text', status: 413 });
       expect(db.parts).toHaveLength(0);
@@ -509,7 +518,7 @@ describe('files in bot chats (game #1508)', () => {
       it('keeps a 3,000,000 character text sent in 3 pieces whole, numbered on from each piece', async () => {
         const made = await addFile(song() as Parameters<typeof addFile>[0], { now: new Date() });
         const { keepFileText } = await import('@/lib/bot-files');
-        const ctx = { now: new Date(), limits: { text: 5_000_000, findable: 0, guestDays: 1 } };
+        const ctx = { now: new Date(), limits: { text: 5_000_000, findable: 0, guestDays: 1, zipTotalMb: 50, zipFileMb: 5 } };
         const input = { botId: 'bot1', person: person('owner'), chat: BUBBLE as never, ref: made.file.ref };
         const pieces = ['a', 'b', 'c'].map((letter) => letter.repeat(TEXT_PIECE_CHARS));
         const first = await keepFileText({ ...input, text: pieces[0], from: 0, last: false }, ctx);
@@ -603,14 +612,6 @@ describe('files in bot chats (game #1508)', () => {
       expect((await call(add, song(person('friend')))).status).toBe(409);
       expect((await call(add, song(guest))).status).toBe(409);
       expect(db.files).toHaveLength(1);
-    });
-
-    it('takes a file out again when Forget was pressed while it was being written', async () => {
-      // The first check passes; the Forget lands before the second
-      forgetting({ uuids: ['uuid-owner'], afterCalls: 1 });
-      const res = await call(add, song(person('owner')));
-      expect(res.status).toBe(409);
-      expect(db.files).toHaveLength(0);
     });
 
     it('keeps no text for a person being forgotten', async () => {

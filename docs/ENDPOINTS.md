@@ -760,7 +760,8 @@ shared list (`lib/cors.ts`): Orbit's own origin, the game's origin and any in `C
   when they may enter the room (public, or theirs, or a world they belong to, and not banned from it).
 - `200` `{ "status": "unavailable" }` (signed in) or `{ "status": "sign_in" }` (guest) when they may not, or there is no
   such room. The two are not told apart.
-- `400` not a room path, `401` the session has run out, `403` an origin outside that list.
+- `400` not a room path, `401` the session has run out, `403` an origin outside that list,
+  `429` more than 300 asks from one address in a minute (`Retry-After: 60`). A `path` over 1024 characters is `400`.
 
 ---
 
@@ -957,6 +958,14 @@ Get a single bot by UUID.
 **Error:** `401 Unauthorized` if authentication required but missing, `404 Not Found` if bot not found
 
 ---
+
+### GET /api/bots/:id/places
+
+Rooms a person may enter, for their Brick to show as a card. Service token only.
+
+**Query:** `userId` (game uuid or email, required), `signedIn=true` when the game checked that they signed in (without it they are answered as a guest), and either `q` (words to match against room, world and universe names) or `roomUrl` (one room; an empty list when the person may not enter it).
+
+**Response:** `{ places: [{ roomUrl, room, world, universe, description?, pictureUrl? }] }`, at most 5. "May enter" is the game's rule: a public room, or one in a world or universe of theirs, and no ban on their account. A ban on an IP address is not checked here (no address is sent); entry itself refuses it. Rooms are looked for, by words or by address, only in the universes the Brick is in now and the person's own. `pictureUrl` is the preview of the template the room was made from.
 
 ### PUT /api/bots/:id
 

@@ -146,6 +146,7 @@ run('purging a deleted Brick, in a real database', () => {
   beforeAll(() => {
     process.env.COMPUTER_PROVIDER = 'fake';
     process.env.BOT_SERVICE_TOKEN = SERVICE_TOKEN;
+    process.env.S3_CDN_USER_REFS_PUBLIC_URL = 'https://cdn.test';
   });
   beforeEach(async () => {
     bucket = memoryStore();

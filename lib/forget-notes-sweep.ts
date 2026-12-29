@@ -1,8 +1,9 @@
 import { sweepForgetNotes } from '@/lib/bot-privacy';
 
 /**
- * How often Orbit drops the notes of Forgets a bot server reported (botMemoryForgetDone) once they are an hour old. A note is
- * only there to stop a save that was on its way, and holds the id the person is saved under, so it does not wait for the next report.
+ * How often Orbit drops the notes of Forgets a bot server reported (botMemoryForgetDone) once their time is over
+ * (FORGET_NOTE_KEPT_MS). A note is only there to stop a save made from before the Forget, and holds the id the person is saved
+ * under, so it does not wait for the next report.
  */
 const EVERY_MS = 10 * 60_000;
 

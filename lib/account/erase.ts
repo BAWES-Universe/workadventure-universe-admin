@@ -4,11 +4,13 @@ import { prisma } from '@/lib/db';
 import { addNotice } from '@/lib/notices';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick, sweepPurges } from '@/lib/brick-purge';
-import { BOT_FILES_DELETE_LOCK, deleteWithBotData } from '@/lib/bot-privacy';
+import { deleteWithBotData } from '@/lib/bot-privacy';
+import { botStands } from '@/lib/brick-purge-lock';
+import { addressesLast, lockForgetNumbers, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
 import { stopComputerWork, stopJobFor } from '@/lib/computer';
 import { retireFiles } from '@/lib/artifact-service';
 import { retireLibraryFiles } from '@/lib/library-service';
-import { fileIdsInRows, fileRowsWithCopy, listedFileIds } from '@/lib/brick-files';
+import { deleteErasedFileRows, inStoredDeletes } from '@/lib/brick-files';
 import { clearOffered } from '@/lib/ownership-offer-ends';
 import { retireDiscoverOf } from '@/lib/discover';
 import { artifactFiles } from '@/lib/artifact-storage';
@@ -233,7 +235,7 @@ async function eraseBricks(userId: string, now: Date, waiting: string[]): Promis
 async function eraseUniverses(userId: string): Promise<void> {
   const universes = await prisma.universe.findMany({ where: { ownerId: userId }, select: { id: true, ownershipOffer: { select: { id: true, toUserId: true } } } });
   for (const universe of universes) {
-    await deleteWithBotData({ room: { world: { universeId: universe.id } } }, () => prisma.universe.delete({ where: { id: universe.id, ownerId: userId } }));
+    await deleteWithBotData({ universeId: universe.id }, (tx) => tx.universe.delete({ where: { id: universe.id, ownerId: userId } }));
     if (universe.ownershipOffer) await clearOffered(universe.ownershipOffer.toUserId, universe.ownershipOffer.id);
   }
 }
@@ -241,43 +243,54 @@ async function eraseUniverses(userId: string): Promise<void> {
 /**
  * What Bricks saved of them: transcripts and memory. A bot server that holds it could save it back, so each gets a Forget
  * mark first (the same marks a person's own Forget leaves; the bot server removes them once it has dropped the person).
+ * Brick by Brick, under the locks every Forget of that Brick takes, so no save or Forget of it crosses this.
  */
 async function eraseChatsAndMemory(person: Person): Promise<void> {
   const mine = { OR: [{ userId: person.userId }, { userUuid: { in: person.refs }, userId: null }] };
-  const [talks, memories] = await Promise.all([
-    prisma.botsConversation.findMany({ where: mine, select: { botId: true, userUuid: true }, distinct: ['botId', 'userUuid'] }),
-    prisma.botsMemory.findMany({ where: mine, select: { botId: true, userUuid: true } }),
-  ]);
   // A bot server may hold them under any of their ids with no row here that says so (the only one left can be history), and
   // would save them back: each id gets a Forget. A Forget stays until that bot server reports it, which for a Brick that is off
   // can be never, so it is written under the saved id alone: no address, and not the chat id or Orbit id, which no bot server
   // names people by. No bot server holds a row set aside.
   const namesNobody = (ref: string) => ref === person.userId || ref.startsWith('@');
   const names = [...new Set(person.refs.filter((ref) => !isSetAsideId(ref) && !namesNobody(ref)).map(storedPlayerId))];
-  const botIds = [...new Set([...talks, ...memories].map((row) => row.botId))];
   // Marks left before (their own "Forget everything", a manager's Forget) can hold the address itself: on every Brick they are
   // written over with the saved id, and those under the chat id or Orbit id go
   const raw = person.refs.filter((ref) => namesNobody(ref) || storedPlayerId(ref) !== ref);
-  await prisma.$transaction(async (tx) => {
-    const before = await tx.botMemoryForget.findMany({ where: { userUuid: { in: raw } }, select: { botId: true, userUuid: true } });
-    const marks = new Map<string, { botId: string; userUuid: string }>();
-    const mark = (botId: string, userUuid: string) => marks.set(JSON.stringify([botId, userUuid]), { botId, userUuid });
-    // Not where a Brick keeps another account's memory under it (one that had the address after them): its bot server would drop that one
-    const others = await tx.botsMemory.findMany({
-      where: { botId: { in: botIds }, userUuid: { in: names }, AND: [{ userId: { not: null } }, { userId: { not: person.userId } }] },
-      select: { botId: true, userUuid: true },
-    });
-    const held = new Set(others.map((row) => JSON.stringify([row.botId, row.userUuid])));
-    for (const botId of botIds) for (const name of names) if (!held.has(JSON.stringify([botId, name]))) mark(botId, name);
-    for (const { botId, userUuid } of before) if (userUuid && !namesNobody(userUuid)) mark(botId, storedPlayerId(userUuid));
-    await tx.botMemoryForget.deleteMany({ where: { userUuid: { in: raw } } });
-    // The database notes each mark that goes, and a chat id holds the address: those notes go too. The saved ids get the
-    // marks below, which hold a late save back themselves
-    await tx.botMemoryForgetDone.deleteMany({ where: { userUuid: { in: raw } } });
-    await tx.botMemoryForget.createMany({ data: [...marks.values()] });
-    await tx.botsConversation.deleteMany({ where: mine });
-    await tx.botsMemory.deleteMany({ where: mine });
-  }, { timeout: 120_000 });
+  const [talks, memories, marked, noted] = await Promise.all([
+    prisma.botsConversation.findMany({ where: mine, select: { botId: true }, distinct: ['botId'] }),
+    prisma.botsMemory.findMany({ where: mine, select: { botId: true }, distinct: ['botId'] }),
+    prisma.botMemoryForget.findMany({ where: { userUuid: { in: raw } }, select: { botId: true }, distinct: ['botId'] }),
+    prisma.botMemoryForgetDone.findMany({ where: { userUuid: { in: raw } }, select: { botId: true }, distinct: ['botId'] }),
+  ]);
+  const spoke = new Set([...talks, ...memories].map((row) => row.botId));
+  for (const botId of new Set([...spoke, ...marked.map((row) => row.botId), ...noted.map((row) => row.botId)])) {
+    await prisma.$transaction(async (tx) => {
+      await lockRowMoves(tx, botId);
+      await lockForgetNumbers(tx, botId);
+      await lockPeople(tx, botId, [...person.refs, ...names]);
+      // A Brick that is gone gets no mark: no save for it is taken
+      const stands = await botStands(tx, botId);
+      const before = await tx.botMemoryForget.findMany({ where: { botId, userUuid: { in: raw } }, select: { userUuid: true } });
+      const marks = new Set<string>();
+      if (spoke.has(botId)) {
+        // Not where the Brick keeps another account's memory under it (one that had the address after them): its bot server would drop that one
+        const others = await tx.botsMemory.findMany({
+          where: { botId, userUuid: { in: names }, AND: [{ userId: { not: null } }, { userId: { not: person.userId } }] },
+          select: { userUuid: true },
+        });
+        const held = new Set(others.map((row) => row.userUuid));
+        for (const name of names) if (!held.has(name)) marks.add(name);
+      }
+      for (const { userUuid } of before) if (userUuid && !namesNobody(userUuid)) marks.add(storedPlayerId(userUuid));
+      await tx.botMemoryForget.deleteMany({ where: { botId, userUuid: { in: raw } } });
+      // The database notes each mark that goes, and a chat id holds the address: those notes go too. The saved ids get the
+      // marks below, which hold a late save back themselves
+      await tx.botMemoryForgetDone.deleteMany({ where: { botId, userUuid: { in: raw } } });
+      if (stands && marks.size > 0) await tx.botMemoryForget.createMany({ data: addressesLast(marks).map((userUuid) => ({ botId, userUuid })) });
+      await tx.botsConversation.deleteMany({ where: { botId, ...mine } });
+      await tx.botsMemory.deleteMany({ where: { botId, ...mine } });
+    }, { timeout: 70_000, maxWait: 10_000 });
+  }
 }
 
 /** Other people's own lists of what was shared in chats name the sender. Erase: those entries go. Keep: the name goes. */
@@ -292,30 +305,17 @@ async function eraseSharedNames(person: Person, messages: string): Promise<void>
 
 /**
  * Files they sent Bricks, and files Bricks made for them: the rows go, and a stored file that goes too is listed for the bot
- * server to remove. Only one known to be theirs (sent by them in a direct chat, or marked proven). "Erase" takes what they
- * sent, wherever they sent it, so what other people listed from a nearby chat does not keep it; one that another row still
- * names is listed and waits until that row goes too (pendingFileRemovals). "Keep" leaves what others saw and takes only what nobody but them ever saw: files in
- * direct chats with a Brick. A file a Brick made is theirs alone only in a direct chat, whichever they chose.
+ * server to remove (deleteErasedFileRows says which). Only one known to be theirs (sent by them in a direct chat, or marked
+ * proven). "Erase" takes what they sent; "Keep" leaves what others saw.
  */
 async function eraseSentFiles(person: Person, messages: string): Promise<void> {
   const refs = Prisma.join(person.refs);
-  const isTheirs = Prisma.sql`("owner_id" IS NOT DISTINCT FROM ${person.userId} OR ("owner_id" IS NULL AND COALESCE("person_ref" IN (${refs}), FALSE)))`;
-  const proven = Prisma.sql`(f."upload_proven" OR (f."chat_kind" = 'dm' AND f."source" = 'person'))`;
-  const privateChat = Prisma.sql`f."chat_kind" = 'dm'
-        AND f."file_id" NOT IN (SELECT "id" FROM (${listedFileIds()} UNION ALL ${fileIdsInRows(Prisma.sql`"chat_kind" <> 'dm'`)}) AS "named" WHERE "id" IS NOT NULL)`;
-  const elsewhere = Prisma.sql`f."file_id" NOT IN (SELECT "id" FROM (${fileIdsInRows(Prisma.sql`NOT ${isTheirs}`)}) AS "named" WHERE "id" IS NOT NULL)`;
-  const free = messages === 'erase' ? Prisma.sql`(f."source" = 'person' OR ${elsewhere})` : elsewhere;
-  const goes = messages === 'erase' ? Prisma.sql`(f."source" = 'person' OR (${privateChat}))` : Prisma.sql`(${privateChat})`;
-  await prisma.$transaction([
-    prisma.$executeRaw(BOT_FILES_DELETE_LOCK),
-    prisma.$executeRaw`INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id")
-      SELECT gen_random_uuid()::text, f."bot_id", f."bucket", f."file_id" FROM ${fileRowsWithCopy()} f
-      WHERE ${isTheirs} AND ${proven} AND ${goes} AND f."file_id" IS NOT NULL AND ${free}
-      ON CONFLICT DO NOTHING`,
-    prisma.$executeRaw`DELETE FROM "bot_files" WHERE ${isTheirs}`,
+  const theirs: Prisma.BotFileWhereInput = { OR: [{ ownerId: person.userId }, { ownerId: null, personRef: { in: person.refs } }] };
+  await inStoredDeletes(async (tx) => {
+    await deleteErasedFileRows(tx, theirs, messages === 'erase');
     // Who was in the chat of someone else's file
-    prisma.$executeRaw`UPDATE "bot_files" SET "seen_by" = ARRAY(SELECT x FROM unnest("seen_by") AS x WHERE x NOT IN (${refs})) WHERE "seen_by" && ARRAY[${refs}]::text[]`,
-  ]);
+    await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = ARRAY(SELECT x FROM unnest("seen_by") AS x WHERE x NOT IN (${refs})) WHERE "seen_by" && ARRAY[${refs}]::text[]`;
+  }, { maxWait: 10_000 });
 }
 
 /** Their artifacts, with their links, Discover listings and files. A copy somebody else made of one is theirs and stays. */

@@ -39,11 +39,14 @@ function rowsWhere(botId: string, who: Remembering): Prisma.BotsMemoryWhereInput
   return { botId, OR: [{ userId: who.userId }, { userUuid: { in: who.refs }, userId: null }] };
 }
 
-/** Their ids, less any under which the Brick keeps another account's memory: nothing is forgotten in that one's name. */
+/**
+ * Their ids, less any under which the Brick keeps another account's memory: nothing is forgotten in that one's name. A bot
+ * server that matches saved ids reads an address as the saved id made from it, so an id is left out where either is held.
+ */
 async function refsNotHeldByOthers(db: Pick<MemoryTx, 'botsMemory'>, botId: string, who: Remembering): Promise<string[]> {
-  const held = await db.botsMemory.findMany({ where: { botId, userUuid: { in: who.refs }, AND: [{ userId: { not: null } }, { userId: { not: who.userId } }] }, select: { userUuid: true } });
+  const held = await db.botsMemory.findMany({ where: { botId, userUuid: { in: who.refs.flatMap((ref) => [ref, storedPlayerId(ref)]) }, AND: [{ userId: { not: null } }, { userId: { not: who.userId } }] }, select: { userUuid: true } });
   const taken = new Set(held.map((row) => row.userUuid));
-  return who.refs.filter((ref) => !taken.has(ref));
+  return who.refs.filter((ref) => !taken.has(ref) && !taken.has(storedPlayerId(ref)));
 }
 
 /** What was forgotten for the people these rows of this bot are kept under, by that id. */
@@ -110,8 +113,14 @@ export async function lockPeople(tx: MemoryTx, botId: string, userUuids: string[
   }
 }
 
-/** How long a reported Forget is noted (lib/forget-notes-sweep.ts). A save may only be written while every note that could stop it is still kept. */
+/** A save may only be written while every note that could stop it for having arrived before a report is surely still kept. */
 export const FORGET_DONE_KEPT_MS = 60 * 60 * 1000;
+
+/**
+ * How long a reported Forget is noted (lib/forget-notes-sweep.ts): longer than a bot server can still hold what it was
+ * made from. What a stopping server leaves for the next one waits up to 7 days.
+ */
+export const FORGET_NOTE_KEPT_MS = 8 * 24 * 60 * 60 * 1000;
 
 /** A whole Forget of this person was reported since this save arrived: the bot server has dropped what it was made from. */
 async function reportedSince(tx: MemoryTx, botId: string, userUuid: string, since: number): Promise<boolean> {
@@ -129,8 +138,88 @@ export async function onDatabaseClock(tx: MemoryTx, moment: number): Promise<Dat
   return new Date(now.getTime() - (performance.now() - moment) - 1);
 }
 
+/**
+ * Taken by every Forget before any person's or row's lock (after lockRowMoves), and by the database when it numbers one
+ * (bot_memory_forgets' trigger): a Brick's numbers then show in order, and two Forgets never wait on each other.
+ */
+export const lockForgetNumbers = (tx: Pick<MemoryTx, '$executeRaw'>, botId: string) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bot_forgets:${botId}`}))`;
+
+/** The order one press puts its Forgets down in: an address last, so that a report of it takes the saved id's notice too (acknowledgeForgets). */
+export const addressesLast = (names: Iterable<string>): string[] => [...names].sort((a, b) => Number(isEmailId(a)) - Number(isEmailId(b)));
+
+/** How far a bot server has heard the Forgets of a Brick: the highest number it has, or, before it has one, since when (performance.now()) it has held anything of the Brick's. */
+export type ForgetsHeard = { number: number } | { since: number };
+
+/** What a bot server that numbers Forgets sends with a save or a read; undefined from one that does not. Durations only: no clock of its is compared. */
+export function forgetsHeardOf(number: unknown, heldMs: unknown, arrived: number): ForgetsHeard | undefined {
+  const read = (value: unknown): number => (typeof value === 'number' ? value : typeof value === 'string' && value !== '' ? Number(value) : NaN);
+  const heard = read(number);
+  if (Number.isInteger(heard) && heard >= 0 && heard < 2 ** 31) return { number: heard };
+  const held = read(heldMs);
+  return Number.isFinite(held) && held >= 0 ? { since: arrived - held } : undefined;
+}
+
+/** A reported whole Forget of this person that the bot server had not heard of when it sent what it sends. */
+async function unheard(tx: MemoryTx, botId: string, userUuid: string, from: ForgetsHeard): Promise<boolean> {
+  const later = 'number' in from ? { number: { gt: from.number } } : { doneAt: { gte: await onDatabaseClock(tx, from.since) } };
+  return !!(await tx.botMemoryForgetDone.findFirst({ where: { botId, ...later, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } }));
+}
+
 /** A save that has waited half as long as reports are noted: the note that would stop it may be gone, so nothing is written from it. */
 const waitedTooLong = (since: number): boolean => performance.now() - since >= FORGET_DONE_KEPT_MS / 2;
+
+/**
+ * Where a copy of what is remembered of a person stands among the others: the number the bot server gave the save (`revision`, never
+ * the same twice and only rising), or, from a bot server that gives none, when it last changed what it holds.
+ */
+const orderOf = (memories: unknown): number | undefined => {
+  const { revision, lastUpdated } = (memories ?? {}) as { revision?: unknown; lastUpdated?: unknown };
+  for (const at of [revision, lastUpdated]) if (typeof at === 'number' && Number.isFinite(at)) return at;
+  return undefined;
+};
+
+/** A time this far past Orbit's own clock is a bot server's clock gone wrong: it must not hold every save after it. */
+const CLOCK_AHEAD_MS = 10 * 60 * 1000;
+
+const numbered = (memories: unknown): boolean => typeof (memories as { revision?: unknown } | null | undefined)?.revision === 'number';
+
+/**
+ * Where the copy sent and the copy stored stand. Two numbered ones go by their numbers, and so do two that are not by when each
+ * changed. Of a numbered one and one that is not, both go by when they changed: a number is when a copy was sent, which may be
+ * long after what it holds last changed, so it cannot be set against a time of change.
+ */
+const places = (sent: unknown, stored: unknown): [number | undefined, number | undefined] => {
+  if (numbered(sent) !== numbered(stored)) {
+    const [a, b] = [sent, stored].map((copy) => (copy as { lastUpdated?: unknown } | null | undefined)?.lastUpdated);
+    if (typeof a === 'number' && Number.isFinite(a) && typeof b === 'number' && Number.isFinite(b)) return [a, b];
+  }
+  return [orderOf(sent), orderOf(stored)];
+};
+
+/** One way to write a value, whatever order its keys came in (the database keeps its own). */
+const written = (value: unknown): string =>
+  JSON.stringify(value, (_key, one) => (one && typeof one === 'object' && !Array.isArray(one) ? Object.fromEntries(Object.keys(one).sort().map((key) => [key, (one as Record<string, unknown>)[key]])) : one));
+
+/** What a copy holds, apart from the number its save was given. */
+const held = (memories: unknown): string => written({ ...(memories as Record<string, unknown>), revision: undefined });
+
+/**
+ * What stands against writing this copy over the stored one: `stored`, where the stored one stands (its number, or when it changed), or 'same' when it is what
+ * is stored already (a save sent twice). An older copy that arrives late is not written over a newer one, one that cannot be
+ * placed does not replace one that can, and of two different copies with one number the first to be written stays.
+ */
+async function against(tx: MemoryTx, botId: string, userUuid: string, memories: unknown, emotions: unknown): Promise<{ stored: number } | 'same' | undefined> {
+  if (!memories) return undefined;
+  const row = await tx.botsMemory.findUnique({ where: { botId_userUuid: { botId, userUuid } }, select: { memories: true, emotions: true } });
+  const [sent, stored] = places(memories, row?.memories);
+  if (stored === undefined || stored > Date.now() + CLOCK_AHEAD_MS) return undefined;
+  if (sent === undefined || sent < stored) return { stored };
+  if (sent > stored) return undefined;
+  if (held(memories) !== held(row?.memories)) return { stored };
+  if (!emotions || written(emotions) === written(row?.emotions)) return 'same';
+  // A bot server that numbers nothing changes how somebody feels without moving the time
+  return numbered(memories) || numbered(row?.memories) ? { stored } : undefined;
+}
 
 /**
  * One rule for what is written to a person's memory row: the save and every Forget run under the same lock, and a save
@@ -138,28 +227,82 @@ const waitedTooLong = (since: number): boolean => performance.now() - since >= F
  * the lock was given is read here; whatever comes after waits until the save is written, and then takes it out.
  * `since` is when the save arrived (performance.now()): a whole Forget the bot server has reported since then holds too, as the save was made
  * from what it held before it dropped the person. Nor is one written that has waited so long that the note of such a report
- * may be gone.
+ * may be gone, or one from a bot server that had not heard of a Forget of theirs (`heard`: what it sent), or one that does not come after what is stored (`onNewer` is then given the stored one's number). 'same':
+ * it is stored already, so there is nothing to write.
  */
-export async function saveMemoryRow<T>(botId: string, userUuid: string, memories: unknown, write: (tx: MemoryTx, memories: unknown) => Promise<T>, since?: number): Promise<T | null | false> {
+export async function saveMemoryRow<T>(
+  botId: string,
+  userUuid: string,
+  memories: unknown,
+  write: (tx: MemoryTx, memories: unknown) => Promise<T>,
+  since?: number,
+  onNewer?: (stored: number) => void,
+  emotions?: unknown,
+  heard?: ForgetsHeard,
+  sent?: string | null,
+  about?: { userName?: string | null; isGuest: boolean; lastEmotionUpdate?: Date },
+): Promise<T | null | false | 'same'> {
   return prisma.$transaction(async (tx) => {
     // Under the lock a purge takes, after looking for its marker again: nothing is written for a Brick that was purged while this save ran, and a
     // purge that begins now waits for this write and deletes it. null: purged, nothing was written.
     if (await purgedUnderLock(tx, botId)) return null;
-    // Nor for a bot that was deleted
-    if (!(await botStands(tx, botId))) return null;
     await lockPeople(tx, botId, [userUuid]);
-    // A whole Forget already waiting, of this person or of everyone, asked for since this save was checked
-    const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
-    if (waiting) return false;
-    // After the look above: a report takes the Forget away and notes it in one go, so one of the two looks sees it
-    if (since !== undefined && (await reportedSince(tx, botId, userUuid, since))) return false;
+    // Nor for a bot that was deleted. After the person's lock, as everyone takes the two: a Forget holds that lock while it waits
+    // for a delete, and the delete waits for whoever holds the bot's row
+    if (!(await botStands(tx, botId))) return null;
+    const forgotten = async () => {
+      // A whole Forget already waiting, of this person or of everyone, asked for since this save was checked
+      const waiting = await tx.botMemoryForget.findFirst({ where: { botId, reportedAt: null, OR: [{ userUuid }, { userUuid: null }] }, select: { id: true } });
+      if (waiting) return true;
+      // After the look above: a report takes the Forget away and notes it in one go, so one of the two looks sees it
+      if (heard && (await unheard(tx, botId, userUuid, heard))) return true;
+      return since !== undefined && (await reportedSince(tx, botId, userUuid, since));
+    };
+    if (await forgotten()) return false;
     // Its age is looked at after the notes were read, so none of this save's could have been dropped before that read
     if (since !== undefined && waitedTooLong(since)) return false;
     const rows = memories ? await tx.botMemoryItemForget.findMany({ where: { botId, userUuid }, select: { userUuid: true, itemKey: true, createdAt: true } }) : [];
     const keys: ForgottenKey[] = rows.map(({ itemKey, createdAt }) => ({ itemKey, createdAt }));
-    return write(tx, keys.length > 0 ? withoutForgotten(memories, keys) : memories);
-  }, { timeout: 70_000, maxWait: 10_000 });
+    const clean = keys.length > 0 ? withoutForgotten(memories, keys) : memories;
+    // Compared and written under the one lock, so of two saves at once the newer one is what stays
+    const stands = await against(tx, botId, userUuid, clean, emotions);
+    if (stands === 'same') {
+      // Nothing remembered to write, but whose the row is follows the address as it does on a write, and so does what the save says
+      // about them: their name, whether they are a guest (never of a row that names an account: a save that does not say reads as
+      // a guest's), and a later time for how they feel. The row keeps its time of change
+      const account = await accountForSave(tx, botId, userUuid, sent ?? null);
+      const where = { botId_userUuid: { botId, userUuid } };
+      const row = await tx.botsMemory.findUnique({ where, select: { userId: true, userName: true, isGuest: true, lastEmotionUpdate: true, updatedAt: true } });
+      if (row) {
+        const felt = about?.lastEmotionUpdate;
+        const named = account === undefined ? row.userId : account;
+        const change = {
+          ...(account !== undefined && row.userId !== account ? { userId: account } : {}),
+          ...(about?.userName && row.userName !== about.userName ? { userName: about.userName } : {}),
+          ...(about && row.isGuest !== about.isGuest && !(about.isGuest && named) ? { isGuest: about.isGuest } : {}),
+          ...(felt && (!row.lastEmotionUpdate || felt > row.lastEmotionUpdate) ? { lastEmotionUpdate: felt } : {}),
+        };
+        if (Object.keys(change).length > 0) await tx.botsMemory.update({ where, data: { ...change, updatedAt: row.updatedAt } });
+      }
+      return stands;
+    }
+    if (stands) {
+      onNewer?.(stands.stored);
+      return false;
+    }
+    const saved = await write(tx, clean);
+    // Looked at again: a clean-up of old rows takes no person's lock, so it can delete the row and put a Forget down between the
+    // look above and this write, which then puts the row back. Its Forget may already be reported too. Undone as a whole
+    if (await forgotten()) throw new ForgottenMeanwhile();
+    return saved;
+  }, { timeout: 70_000, maxWait: 10_000 }).catch((error: unknown) => {
+    if (error instanceof ForgottenMeanwhile) return false as const;
+    throw error;
+  });
 }
+
+/** Ends a save's transaction, so that nothing of it stays. */
+class ForgottenMeanwhile extends Error {}
 
 /**
  * Put a Forget down for good for these people, and drop its thing from their rows, in one go. Under the same lock as a
@@ -173,9 +316,9 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
   const ids = new Set(keys.keys());
   const people = [...new Set(userUuids)];
   await prisma.$transaction(async (tx) => {
+    await lockPeople(tx, botId, people);
     // A late report about a deleted bot writes nothing: its Forgets went with it
     if (!(await botStands(tx, botId))) return;
-    await lockPeople(tx, botId, people);
     // Taken once the lock is held: a Forget that waited for another one is not older than it
     const now = at ?? new Date();
     // Rows kept as history lose the thing too: those of the account this Forget is for
@@ -210,7 +353,7 @@ export async function forgetKeys(botId: string, userUuids: string[], keys: Map<s
     for (const row of fresh) {
       await tx.botsMemory.update({ where: { id: row.id }, data: { memories: (withoutItems(row.memories, ids, at ? asked.get(currentIdOf(row.userUuid)) : undefined).data ?? Prisma.DbNull) as Prisma.InputJsonValue } });
     }
-  });
+  }, { timeout: 70_000, maxWait: 10_000 });
 }
 
 /**
@@ -240,8 +383,13 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
   await adoptEmailRows(botId);
   const found = await prisma.botsMemory.findMany({ where: rowsWhere(botId, who), select: { id: true, userUuid: true } });
   return prisma.$transaction(async (tx) => {
+    await lockRowMoves(tx, botId);
+    await lockForgetNumbers(tx, botId);
     // Locked (with every save of theirs) and read again here, so what a save wrote a moment ago is forgotten too
     await lockPeople(tx, botId, [...who.refs, ...found.map((row) => row.userUuid)]);
+    // Then the Brick, which a delete holds: the two take turns, and no Forget is left for a Brick that is gone. After the locks
+    // above, so nothing that waits for them holds the Brick's row meanwhile
+    if (!(await botStands(tx, botId))) return 0;
     // Taken once the lock is held, and never older than a Forget another one wrote first
     const now = new Date();
     if (found.length > 0) await tx.$queryRaw`SELECT id FROM bots_memory WHERE id IN (${Prisma.join(found.map((row) => row.id))}) FOR UPDATE`;
@@ -263,7 +411,7 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     }
     // The person as a whole, by every id the bot server may name them by, saved or not: it drops them from memory, and
     // Orbit skips their saves until it says it did. A row's own id is one of them too.
-    for (const userUuid of new Set([...(await refsNotHeldByOthers(tx, botId, who)), ...rows.map((row) => row.userUuid)])) {
+    for (const userUuid of addressesLast(new Set([...(await refsNotHeldByOthers(tx, botId, who)), ...rows.map((row) => row.userUuid)]))) {
       // None for a row no bot server holds
       if (!isSetAsideId(userUuid)) await tx.botMemoryForget.create({ data: { botId, userUuid } });
     }
@@ -271,7 +419,7 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     await tx.fileReview.deleteMany({ where: { botId, personId: who.userId } });
     await clearOwnerCheckReferences(tx, botId, who.userId);
     return count;
-  });
+  }, { timeout: 70_000, maxWait: 10_000 });
 }
 
 /**
@@ -599,7 +747,7 @@ export async function adoptEmailRows(botId: string, keep?: number): Promise<stri
       await stripForgotten(tx, botId, userUuid, { OR: [{ userUuid }, ...(await historyRows(tx, botId, userUuid))] });
       if (aside) await stripForgotten(tx, botId, aside.to, { id: aside.rowId });
     }
-  });
+  }, { timeout: 70_000, maxWait: 10_000 });
   return keptOwner;
 }
 

@@ -14,9 +14,35 @@ export interface RoomCard {
   pictureUrl: string | null;
 }
 
+/** A room's path is its three slugs; nothing longer is read or looked up. */
+const PATH_MAX = 1024;
+
+/**
+ * How often one address may ask. A card asks when it is drawn and once a minute while it stays on screen, so this is
+ * far above what people behind one office address send. Counted per server process.
+ */
+export const ASKS_A_MINUTE = 300;
+const ADDRESSES_KEPT = 10_000;
+const asks = new Map<string, { since: number; count: number }>();
+
+/** Whether this address may ask again now. */
+export function allowRoomCardAsk(address: string, now = Date.now()): boolean {
+  let window = asks.get(address);
+  if (!window || now - window.since >= 60_000) {
+    window = { since: now, count: 0 };
+    // Moved to the end, so that the one dropped below is the one whose minute began longest ago
+    asks.delete(address);
+    asks.set(address, window);
+    const oldest = asks.keys().next().value;
+    if (asks.size > ADDRESSES_KEPT && oldest !== undefined) asks.delete(oldest);
+  }
+  window.count += 1;
+  return window.count <= ASKS_A_MINUTE;
+}
+
 /** The slugs of a room's path, `/@/universe/world/room`, or null when it is not one. */
 export function parseRoomPath(path: string | null): { universe: string; world: string; room: string } | null {
-  if (!path?.startsWith('/@/')) return null;
+  if (!path || path.length > PATH_MAX || !path.startsWith('/@/')) return null;
   try {
     const url = new URL(path, 'http://play.invalid');
     if (url.pathname.split('/').filter(Boolean).length !== 4) return null;

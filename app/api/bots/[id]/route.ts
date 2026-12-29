@@ -12,7 +12,7 @@ import { z } from 'zod';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
 import { toolTimeoutSecondsSchema } from '@/lib/bot-tool-timeout';
 import { maxReplyTokensSchema, maxStepsSchema } from '@/lib/bot-limits';
-import { keepToolCallSetting, keepVisionPick } from '@/lib/bot-config-helpers';
+import { keepAnswerLength, keepToolCallSetting, keepVisionPick } from '@/lib/bot-config-helpers';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { tellKeyOwnerMovedOff } from '@/lib/ai-key-moved-off';
 import { corsHeaders } from '@/lib/cors';
@@ -555,9 +555,6 @@ export async function PUT(
     if (validatedData.characterTextureId !== undefined) updateData.characterTextureId = validatedData.characterTextureId;
     if (validatedData.enabled !== undefined) updateData.enabled = validatedData.enabled;
     if (validatedData.behaviorType !== undefined) updateData.behaviorType = validatedData.behaviorType;
-    if (validatedData.behaviorConfig !== undefined) {
-      updateData.behaviorConfig = keepVisionPick(existingBot.behaviorConfig, keepToolCallSetting(existingBot.behaviorConfig, validatedData.behaviorConfig));
-    }
     if (validatedData.chatInstructions !== undefined) updateData.chatInstructions = validatedData.chatInstructions;
     if (validatedData.movementInstructions !== undefined) updateData.movementInstructions = validatedData.movementInstructions;
     if (validatedData.aiProviderRef !== undefined) updateData.aiProviderRef = validatedData.aiProviderRef;
@@ -568,49 +565,60 @@ export async function PUT(
     if (validatedData.maxReplyTokens !== undefined) updateData.maxReplyTokens = validatedData.maxReplyTokens;
     if (validatedData.maxSteps !== undefined) updateData.maxSteps = validatedData.maxSteps;
     if (validatedData.companionTextureId !== undefined) updateData.companionTextureId = validatedData.companionTextureId;
-    // Moving a bot off a key also moves its images off another person's key (#709)
-    if (nextRef !== existingBot.aiProviderRef) {
-      const withoutVision = await dropOthersVisionKey(updateData.behaviorConfig ?? existingBot.behaviorConfig, userId ?? null);
-      if (withoutVision) updateData.behaviorConfig = withoutVision;
-    }
-
     // Update bot (updatedAt is automatically updated by Prisma)
     // Always update updatedById when any field changes
     if (userId) {
       updateData.updatedById = userId;
     }
 
-    const bot = await prisma.bot.update({
-      where: { id },
-      data: updateData,
-      include: {
-        room: {
-          select: {
-            id: true,
-            worldId: true,
-            slug: true,
-            name: true,
-            description: true,
-            mapUrl: true,
-            wamUrl: true,
-            isPublic: true,
-            createdAt: true,
-            updatedAt: true,
+    // The row is held while it is written, and what is saved in the config is read again under that hold: a save made since the
+    // read above is kept
+    const bot = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "bots" WHERE "id" = ${id} FOR NO KEY UPDATE`;
+      const stored = (await tx.bot.findUnique({ where: { id }, select: { behaviorConfig: true } }))?.behaviorConfig;
+      if (validatedData.behaviorConfig !== undefined) {
+        updateData.behaviorConfig = keepAnswerLength(
+          stored,
+          keepVisionPick(stored, keepToolCallSetting(stored, validatedData.behaviorConfig))
+        );
+      }
+      // Moving a bot off a key also moves its images off another person's key (#709)
+      if (nextRef !== existingBot.aiProviderRef) {
+        const withoutVision = await dropOthersVisionKey(updateData.behaviorConfig ?? stored, userId ?? null, tx);
+        if (withoutVision) updateData.behaviorConfig = withoutVision;
+      }
+      return tx.bot.update({
+        where: { id },
+        data: updateData,
+        include: {
+          room: {
+            select: {
+              id: true,
+              worldId: true,
+              slug: true,
+              name: true,
+              description: true,
+              mapUrl: true,
+              wamUrl: true,
+              isPublic: true,
+              createdAt: true,
+              updatedAt: true,
+            },
+          },
+          createdBy: {
+            select: {
+              id: true,
+              name: true,
+            },
+          },
+          updatedBy: {
+            select: {
+              id: true,
+              name: true,
+            },
           },
         },
-        createdBy: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-        updatedBy: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-      },
+      });
     });
 
     // What the bot runs on changed: the notices that said where it was are out of date
@@ -744,7 +752,14 @@ export async function DELETE(
 
     // Delete bot. deleteMany, not delete: when two deletes of the same bot overlap (a double tap), the second finds
     // nothing left to delete; that is "not found", not a server error.
-    const { count } = await deleteWithBotData({ id }, () => prisma.bot.deleteMany({ where: { id } }));
+    const { count } = await deleteWithBotData({ id }, async (tx) => {
+      // Asked again with the bot's row locked: the role may have been taken away, or the bot moved, since the check above
+      if (!isAdminToken && userId) {
+        const current = await tx.bot.findUnique({ where: { id }, select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true } });
+        if (current && !(await canManageThisBot(userId, null, current, { creatorPasses: false, db: tx }))) throw new Error('Forbidden');
+      }
+      return tx.bot.deleteMany({ where: { id } });
+    });
     // Its tools' sign-in cards on Orbit home go with it (game #1819)
     if (count > 0) await syncToolSignInNotices(id);
     if (count === 0) {
@@ -769,6 +784,17 @@ export async function DELETE(
       const response = NextResponse.json(
         { error: 'Unauthorized' },
         { status: 401 }
+      );
+      Object.entries(corsHeaders(request)).forEach(([key, value]) => {
+        response.headers.set(key, value);
+      });
+      return response;
+    }
+    // The check asked again inside the delete said no: nothing was deleted
+    if (error instanceof Error && error.message === 'Forbidden') {
+      const response = NextResponse.json(
+        { error: 'You do not have permission to delete Bricks in this room' },
+        { status: 403 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
         response.headers.set(key, value);

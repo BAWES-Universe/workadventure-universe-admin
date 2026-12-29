@@ -81,9 +81,10 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   UserAvatarGrant: own('userId'),
   VisitCard: own('userId'),
   DailyPublisher: own('userId'),
-  DailyPublication: { parts: [{ mine: id('userId'), erase: 'cascade' }] },
+  DailyPublication: { parts: [{ mine: id('userId'), erase: 'cascade' }], names_nobody: ['personalWaits'] },
   DailyLearningNote: { parts: [{ mine: id('userId'), erase: 'cascade' }] },
   DailyProfilePin: { parts: [{ mine: id('userId'), erase: 'cascade' }] },
+  DailyWorkTie: inside(id('userId')),
   AccountConfirmation: { parts: [{ mine: id('userId'), erase: 'cascade', file: false }] },
   AccountDeletion: own('userId'),
   AccountFile: { parts: [{ mine: id('userId'), erase: 'step', file: false }] },
@@ -97,6 +98,14 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   PlayerBlock: {
     parts: [
       { mine: id('blockerId'), erase: 'cascade' },
+      { mine: id('blockedId'), erase: 'cascade', file: false },
+    ],
+    names_nobody: ['blockerId'],
+  },
+  // That a Block was lifted, kept so an older choice cannot bring it back. Never in a file
+  PlayerBlockLift: {
+    parts: [
+      { mine: id('blockerId'), erase: 'cascade', file: false },
       { mine: id('blockedId'), erase: 'cascade', file: false },
     ],
     names_nobody: ['blockerId'],
@@ -204,6 +213,7 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   BotFilePart: inside((p) => ({ file: { ownerId: p.userId } })),
   BotFileCounter: nothing('A number per Brick.'),
   BotFileRemoval: nothing('Stored files waiting to be removed.'),
+  BotFileRemovalEarlier: nothing('Stored files listed by the release before, waiting to be removed.'),
   BrickRemoval: nothing('Ids of removed Bricks.'),
   FileReview: { parts: [{ mine: id('personId'), erase: 'delete' }], names_nobody: ['fileName'] },
   FileReviewItem: inside((p) => ({ review: { personId: p.userId } }), { names_nobody: ['name'] }),

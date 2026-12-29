@@ -3,9 +3,10 @@ import { prisma } from '@/lib/db';
 import { requireServiceToken, validateServiceToken } from '@/lib/service-tokens';
 import { botContentReadDenied } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { accountForSave, accountIsGone, adoptEmailRows, botServerAsker, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
-import { dropForgottenFrom, forgetNotice, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
+import { accountForSave, accountIsGone, adoptEmailRows, botServerAsker, forgetsHeardOf, sameAccount, saveMemoryRow, takeItemForgets, withoutForgottenFor, withoutForgottenOne } from '@/lib/bot-memory-person';
+import { dropForgottenFrom, forgetNotice, forgetsNotHeard, isBotHidden, memoryTally, takeForgets } from '@/lib/bot-privacy';
 import { isPurged } from '@/lib/brick-purge';
+import { storable } from '@/lib/storable-text';
 import { isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
 
 export const runtime = 'nodejs';
@@ -35,6 +36,7 @@ export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const arrived = performance.now();
   try {
     const isServiceToken = validateServiceToken(request);
     const { id: botId } = await params;
@@ -57,6 +59,10 @@ export async function GET(
       const stored = storedPlayerId(userUuidFilter);
       where.userUuid = stored === userUuidFilter ? userUuidFilter : { in: [userUuidFilter, stored] };
     }
+    // Before the rows are read, so what they hold is as of `heard`: a Forget after this look is told the next time
+    const from = isServiceToken ? forgetsHeardOf(searchParams.get('forgetsHeard'), searchParams.get('forgetsHeldMs'), arrived) : undefined;
+    const numbered = from ? await forgetsNotHeard(botId, await botServerAsker(botId, matchesSavedIds(request)), from) : undefined;
+
     // A restore that fails would have the bot server start everybody afresh, so this one answers from what is there
     if (isServiceToken) await adoptEmailRows(botId).catch((error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown'));
 
@@ -119,7 +125,7 @@ export async function GET(
     const memories = isServiceToken && !matchesSavedIds(request) ? kept.map((memory) => ({ ...memory, userUuid: named.get(memory.userUuid) ?? memory.userUuid })) : kept;
 
     return NextResponse.json(
-      { memories },
+      { memories, ...(numbered ? { forgetsHeard: numbered.heard, ...(numbered.forget ? { forget: numbered.forget } : {}) } : {}) },
       { status: 200, headers: corsHeaders(request) }
     );
   } catch (error: unknown) {
@@ -166,7 +172,8 @@ export async function POST(
     requireServiceToken(request);
 
     const { id: botId } = await params;
-    const body = await request.json();
+    // One character the database refuses would otherwise fail every save of this person for as long as the line is kept
+    const body = storable(await request.json());
 
     const {
       memories,
@@ -229,281 +236,303 @@ export async function POST(
       sent.filter((memory) => !forgets(memory.sentAs) && !forgets(memory.userUuid)),
     );
     
-    // Process memories asynchronously (fire-and-forget pattern)
+    // Awaited: "saved" is answered only once it is written, so the bot server keeps what failed and sends it again, and its
+    // next save cannot be overtaken by this one. A failure answers as an error, which the bot server retries.
     const written: string[] = [];
-    (async () => {
-      try {
-        for (const memory of memoryEntries) {
-          const {
-            userUuid,      // REQUIRED - WorkAdventure UUID
-            sentAs,        // The id as the bot server sent it
-            userId,        // Optional - User.id if authenticated
-            userName,      // Optional - Display name
-            isGuest,       // Optional - true if not authenticated
-            isLogged,      // Alternative field from bot server
-            memories: memoryData,
-            emotions,
-            lastEmotionUpdate,
-          } = memory;
-
-          if (!userUuid) {
-            console.warn('Skipping memory entry without userUuid');
-            continue; // Skip invalid entries
-          }
-
-          // Purged while this save was running: nothing more is written
-          if (await isPurged(botId)) break;
-
-          // An account that was deleted: nothing is written of theirs, and the people after them are still saved
-          if (await accountIsGone(userId)) continue;
-
-          // Determine if user is logged in
-          const userIsLogged = isGuest === false || isLogged === true;
-
-          // Try to match userUuid to User table
-          let finalUserId: string | null = userId || null;
-          let finalIsGuest = true;
-
-          // Check if userUuid looks like an email
-          const isEmail = sentAs.includes('@');
-
-          // Only try to match if user is logged in (isGuest = false) OR if userUuid is an email
-          // (emails are always from authenticated users, even if isGuest flag is wrong)
-          if (!isGuest || isEmail) {
-            try {
-              let user = null;
-              
-              if (isEmail) {
-                // OIDC case: Look up by email
-                user = await prisma.user.findUnique({
-                  where: { email: sentAs },
-                  select: { id: true, uuid: true },
-                });
-              } else {
-                // Normal case: Look up by UUID
-                user = await prisma.user.findUnique({
-                  where: { uuid: userUuid },
-                  select: { id: true, uuid: true },
-                });
+    // What became of each numbered save, under the id the bot server sent: `stored` is the newer number it lost to
+    const rows: Array<{ userUuid: string; revision: number; committed: boolean; stored?: number }> = [];
+    // What it had heard of the Forgets when it made what it sends: one reported since holds against this save
+    const from = forgetsHeardOf(body.forgetsHeard, body.forgetsHeldMs, arrived);
+    const report = (userUuid: unknown, data: unknown, committed: boolean, stored?: number) => {
+      const revision = (data as { revision?: unknown } | null | undefined)?.revision;
+      if (typeof revision === 'number') rows.push({ userUuid: String(userUuid), revision, committed, ...(stored !== undefined ? { stored } : {}) });
+    };
+    // An immediate save says how one person feels at the top and may carry their numbered copy in the list too: the two are
+    // written together, or the second write is refused as a different copy under the same number
+    const urgent = saveType === 'immediate' && body.emotions && body.userUuid ? body : undefined;
+    try {
+      for (const entry of memoryEntries) {
+        const memory =
+          urgent && entry.sentAs === urgent.userUuid && typeof entry.memories?.revision === 'number'
+            ? {
+                ...entry,
+                emotions: urgent.emotions,
+                lastEmotionUpdate: Date.now(),
+                userId: entry.userId || urgent.userId,
+                userName: entry.userName || urgent.userName,
+                isGuest: entry.isGuest ?? urgent.isGuest,
               }
-              
-              if (user) {
-                finalUserId = user.id;
-                finalIsGuest = false;
-              } else {
-                // User not found - treat as guest
-                finalIsGuest = true;
-                if (process.env.NODE_ENV === 'development') {
-                  if (isEmail) {
-                    console.warn('User email not found in database, treating as guest');
-                  } else {
-                    console.warn('User UUID not found in database, treating as guest');
-                  }
-                }
-              }
-            } catch (err) {
-              // Database error during lookup - log but continue as guest
-              // The kind of failure only: a database error can quote what was looked up
-              console.error('Error looking up user:', err instanceof Error ? err.name : 'unknown', (err as { code?: string } | null)?.code ?? '');
-              finalIsGuest = true;
-            }
-          } else {
-            // Guest user (isGuest = true and not an email) - no lookup needed
-            finalIsGuest = true;
-          }
+            : entry;
+        const {
+          userUuid,      // REQUIRED - WorkAdventure UUID
+          sentAs,        // The id as the bot server sent it
+          userId,        // Optional - User.id if authenticated
+          userName,      // Optional - Display name
+          isGuest,       // Optional - true if not authenticated
+          isLogged,      // Alternative field from bot server
+          memories: memoryData,
+          emotions,
+          lastEmotionUpdate,
+        } = memory;
 
-          // If userId was explicitly provided, trust it (but still set isGuest correctly)
-          if (userId) {
-            finalUserId = userId;
-            // If userId provided, user is authenticated
-            if (!finalIsGuest) {
-              // Already set to false above
-            } else {
-              // userId provided but lookup failed - trust the userId
-              finalIsGuest = false;
-            }
-          }
-
-          // Always store userUuid (even for guests with no match)
-          // This allows us to track ephemeral guest sessions
-          // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
-          const saved = await saveMemoryRow(botId, userUuid, memoryData, async (tx, clean) => {
-            const account = await accountForSave(tx, botId, userUuid, finalUserId);
-            const row = await tx.botsMemory.upsert({
-              where: {
-                botId_userUuid: {
-                  botId: botId,
-                  userUuid: userUuid,
-                },
-              },
-              update: {
-                userId: account,
-                userName: userName || undefined,
-                isGuest: finalIsGuest,
-                memories: (clean as typeof memoryData) || undefined,
-                emotions: emotions || undefined,
-                lastEmotionUpdate: lastEmotionUpdate ? new Date(lastEmotionUpdate) : undefined,
-                updatedAt: new Date(),
-              },
-              create: {
-                botId,
-                userUuid,
-                userId: account ?? null,
-                userName: userName || null,
-                isGuest: finalIsGuest,
-                memories: (clean as typeof memoryData) || null,
-                emotions: emotions || null,
-                lastEmotionUpdate: lastEmotionUpdate ? new Date(lastEmotionUpdate) : null,
-              },
-            });
-            return row;
-          }, arrived);
-          // Purged while this save was running: nothing was written, and nothing more is
-          if (saved === null) break;
-          if (saved !== false) written.push(userUuid);
+        if (!userUuid) {
+          console.warn('Skipping memory entry without userUuid');
+          continue; // Skip invalid entries
         }
 
-        // Handle immediate emotion updates (if emotions provided directly)
-        // IMPORTANT: Always store full memory data when provided, regardless of saveType
-        // saveType is just metadata for logging/analytics, not a signal to skip storing full memory
-        const storedUuid = body.userUuid ? storedPlayerId(String(body.userUuid)) : '';
-        if (saveType === 'immediate' && body.emotions && body.userUuid && !forgets(body.userUuid) && !forgets(storedUuid) && !(await accountIsGone(body.userId))) {
-          // Try to match userUuid to User table
-          let finalUserId: string | null = body.userId || null;
-          let finalIsGuest = true;
+        // Purged while this save was running: nothing more is written
+        if (await isPurged(botId)) break;
 
-          // Check if userUuid looks like an email
-          const isEmail = body.userUuid.includes('@');
+        // An account that was deleted: nothing is written of theirs, and the people after them are still saved
+        if (await accountIsGone(userId)) continue;
 
-          // Only try to match if user is logged in (isGuest = false) OR if userUuid is an email
-          // (emails are always from authenticated users, even if isGuest flag is wrong)
-          if (body.isGuest === false || isEmail) {
-            try {
-              let user = null;
-              
-              if (isEmail) {
-                // OIDC case: Look up by email
-                user = await prisma.user.findUnique({
-                  where: { email: body.userUuid },
-                  select: { id: true, uuid: true },
-                });
-              } else {
-                // Normal case: Look up by UUID
-                user = await prisma.user.findUnique({
-                  where: { uuid: body.userUuid },
-                  select: { id: true, uuid: true },
-                });
-              }
-              
-              if (user) {
-                finalUserId = user.id;
-                finalIsGuest = false;
-              } else {
-                // User not found - treat as guest
-                finalIsGuest = true;
-                if (process.env.NODE_ENV === 'development') {
-                  if (isEmail) {
-                    console.warn('User email not found in database, treating as guest');
-                  } else {
-                    console.warn('User UUID not found in database, treating as guest');
-                  }
+        // Determine if user is logged in
+        const userIsLogged = isGuest === false || isLogged === true;
+
+        // Try to match userUuid to User table
+        let finalUserId: string | null = userId || null;
+        let finalIsGuest = true;
+
+        // Check if userUuid looks like an email
+        const isEmail = sentAs.includes('@');
+
+        // Only try to match if user is logged in (isGuest = false) OR if userUuid is an email
+        // (emails are always from authenticated users, even if isGuest flag is wrong)
+        if (!isGuest || isEmail) {
+          try {
+            let user = null;
+            
+            if (isEmail) {
+              // OIDC case: Look up by email
+              user = await prisma.user.findUnique({
+                where: { email: sentAs },
+                select: { id: true, uuid: true },
+              });
+            } else {
+              // Normal case: Look up by UUID
+              user = await prisma.user.findUnique({
+                where: { uuid: userUuid },
+                select: { id: true, uuid: true },
+              });
+            }
+            
+            if (user) {
+              finalUserId = user.id;
+              finalIsGuest = false;
+            } else {
+              // User not found - treat as guest
+              finalIsGuest = true;
+              if (process.env.NODE_ENV === 'development') {
+                if (isEmail) {
+                  console.warn('User email not found in database, treating as guest');
+                } else {
+                  console.warn('User UUID not found in database, treating as guest');
                 }
               }
-            } catch (err) {
-              // Database error during lookup - log but continue as guest
-              // The kind of failure only: a database error can quote what was looked up
-              console.error('Error looking up user:', err instanceof Error ? err.name : 'unknown', (err as { code?: string } | null)?.code ?? '');
-              finalIsGuest = true;
             }
-          } else {
-            // Guest user (isGuest = true and not an email) - no lookup needed
+          } catch (err) {
+            // Database error during lookup - log but continue as guest
+            // The kind of failure only: a database error can quote what was looked up
+            console.error('Error looking up user:', err instanceof Error ? err.name : 'unknown', (err as { code?: string } | null)?.code ?? '');
             finalIsGuest = true;
           }
-
-          // If userId was explicitly provided, trust it (but still set isGuest correctly)
-          if (body.userId) {
-            finalUserId = body.userId;
-            // If userId provided, user is authenticated
-            if (!finalIsGuest) {
-              // Already set to false above
-            } else {
-              // userId provided but lookup failed - trust the userId
-              finalIsGuest = false;
-            }
-          }
-
-          // Extract full memory data if provided (bot sends full memory object even with immediate saves)
-          // Check for memory data in various possible formats:
-          // 1. First check the memories array for matching userUuid (most common format)
-          // 2. Then check top-level fields: body.memories, body.memory, body.memoryData
-          let fullMemoryData = null;
-          
-          // Check memories array first (bot often sends full memory in array format)
-          if (Array.isArray(memories) && memories.length > 0) {
-            const matchingMemory = memories.find((m: any) => m.userUuid === body.userUuid);
-            if (matchingMemory && matchingMemory.memories) {
-              fullMemoryData = matchingMemory.memories;
-            }
-          }
-          
-          // Fallback to top-level fields if not found in array
-          if (!fullMemoryData) {
-            fullMemoryData = body.memories || body.memory || body.memoryData || null;
-          }
-
-          fullMemoryData = (await withoutForgottenOne(botId, storedUuid, fullMemoryData)) as typeof fullMemoryData;
-
-          // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
-          const savedNow = await saveMemoryRow(botId, storedUuid, fullMemoryData, async (tx, clean) => {
-            const account = await accountForSave(tx, botId, storedUuid, finalUserId);
-            const row = await tx.botsMemory.upsert({
-              where: {
-                botId_userUuid: {
-                  botId: botId,
-                  userUuid: storedUuid,
-                },
-              },
-              update: {
-                // Always update emotions when provided
-                emotions: body.emotions,
-                // Always update full memory data when provided (regardless of saveType)
-                memories: clean !== null ? (clean as typeof fullMemoryData) : undefined,
-                userId: account,
-                userName: body.userName || undefined,
-                isGuest: finalIsGuest,
-                lastEmotionUpdate: new Date(),
-                updatedAt: new Date(),
-              },
-              create: {
-                botId,
-                userUuid: storedUuid,
-                userId: account ?? null,
-                userName: body.userName || null,
-                isGuest: finalIsGuest,
-                // Store full memory data if provided, otherwise null
-                memories: clean as typeof fullMemoryData,
-                emotions: body.emotions,
-                lastEmotionUpdate: new Date(),
-              },
-            });
-            return row;
-          }, arrived);
-          if (savedNow !== null && savedNow !== false) written.push(storedUuid);
+        } else {
+          // Guest user (isGuest = true and not an email) - no lookup needed
+          finalIsGuest = true;
         }
-      } catch (err) {
-        // Log error but don't block response (fire-and-forget)
-        console.error('Error processing memory entries:', err);
+
+        // If userId was explicitly provided, trust it (but still set isGuest correctly)
+        if (userId) {
+          finalUserId = userId;
+          // If userId provided, user is authenticated
+          if (!finalIsGuest) {
+            // Already set to false above
+          } else {
+            // userId provided but lookup failed - trust the userId
+            finalIsGuest = false;
+          }
+        }
+
+        // Always store userUuid (even for guests with no match)
+        // This allows us to track ephemeral guest sessions
+        // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
+        let newer: number | undefined;
+        const saved = await saveMemoryRow(botId, userUuid, memoryData, async (tx, clean) => {
+          const account = await accountForSave(tx, botId, userUuid, finalUserId);
+          const row = await tx.botsMemory.upsert({
+            where: {
+              botId_userUuid: {
+                botId: botId,
+                userUuid: userUuid,
+              },
+            },
+            update: {
+              userId: account,
+              userName: userName || undefined,
+              isGuest: finalIsGuest,
+              memories: (clean as typeof memoryData) || undefined,
+              emotions: emotions || undefined,
+              lastEmotionUpdate: lastEmotionUpdate ? new Date(lastEmotionUpdate) : undefined,
+              updatedAt: new Date(),
+            },
+            create: {
+              botId,
+              userUuid,
+              userId: account ?? null,
+              userName: userName || null,
+              isGuest: finalIsGuest,
+              memories: (clean as typeof memoryData) || null,
+              emotions: emotions || null,
+              lastEmotionUpdate: lastEmotionUpdate ? new Date(lastEmotionUpdate) : null,
+            },
+          });
+          return row;
+        }, arrived, (stored) => (newer = stored), emotions, from, finalUserId, { userName, isGuest: finalIsGuest, lastEmotionUpdate: lastEmotionUpdate ? new Date(lastEmotionUpdate) : undefined });
+        // Purged while this save was running: nothing was written, and nothing more is
+        if (saved === null) break;
+        if (saved !== false) written.push(userUuid);
+        report(sentAs, memoryData, saved !== false, newer);
       }
 
+      // Handle immediate emotion updates (if emotions provided directly)
+      // IMPORTANT: Always store full memory data when provided, regardless of saveType
+      // saveType is just metadata for logging/analytics, not a signal to skip storing full memory
+      const storedUuid = body.userUuid ? storedPlayerId(String(body.userUuid)) : '';
+      if (saveType === 'immediate' && body.emotions && body.userUuid && !forgets(body.userUuid) && !forgets(storedUuid) && !(await accountIsGone(body.userId))) {
+        // Try to match userUuid to User table
+        let finalUserId: string | null = body.userId || null;
+        let finalIsGuest = true;
+
+        // Check if userUuid looks like an email
+        const isEmail = body.userUuid.includes('@');
+
+        // Only try to match if user is logged in (isGuest = false) OR if userUuid is an email
+        // (emails are always from authenticated users, even if isGuest flag is wrong)
+        if (body.isGuest === false || isEmail) {
+          try {
+            let user = null;
+            
+            if (isEmail) {
+              // OIDC case: Look up by email
+              user = await prisma.user.findUnique({
+                where: { email: body.userUuid },
+                select: { id: true, uuid: true },
+              });
+            } else {
+              // Normal case: Look up by UUID
+              user = await prisma.user.findUnique({
+                where: { uuid: body.userUuid },
+                select: { id: true, uuid: true },
+              });
+            }
+            
+            if (user) {
+              finalUserId = user.id;
+              finalIsGuest = false;
+            } else {
+              // User not found - treat as guest
+              finalIsGuest = true;
+              if (process.env.NODE_ENV === 'development') {
+                if (isEmail) {
+                  console.warn('User email not found in database, treating as guest');
+                } else {
+                  console.warn('User UUID not found in database, treating as guest');
+                }
+              }
+            }
+          } catch (err) {
+            // Database error during lookup - log but continue as guest
+            // The kind of failure only: a database error can quote what was looked up
+            console.error('Error looking up user:', err instanceof Error ? err.name : 'unknown', (err as { code?: string } | null)?.code ?? '');
+            finalIsGuest = true;
+          }
+        } else {
+          // Guest user (isGuest = true and not an email) - no lookup needed
+          finalIsGuest = true;
+        }
+
+        // If userId was explicitly provided, trust it (but still set isGuest correctly)
+        if (body.userId) {
+          finalUserId = body.userId;
+          // If userId provided, user is authenticated
+          if (!finalIsGuest) {
+            // Already set to false above
+          } else {
+            // userId provided but lookup failed - trust the userId
+            finalIsGuest = false;
+          }
+        }
+
+        // Extract full memory data if provided (bot sends full memory object even with immediate saves)
+        // Check for memory data in various possible formats:
+        // 1. First check the memories array for matching userUuid (most common format)
+        // 2. Then check top-level fields: body.memories, body.memory, body.memoryData
+        let fullMemoryData = null;
+        
+        // Check memories array first (bot often sends full memory in array format)
+        if (Array.isArray(memories) && memories.length > 0) {
+          const matchingMemory = memories.find((m: any) => m.userUuid === body.userUuid);
+          if (matchingMemory && matchingMemory.memories) {
+            fullMemoryData = matchingMemory.memories;
+          }
+        }
+        
+        // Fallback to top-level fields if not found in array
+        if (!fullMemoryData) {
+          fullMemoryData = body.memories || body.memory || body.memoryData || null;
+        }
+
+        fullMemoryData = (await withoutForgottenOne(botId, storedUuid, fullMemoryData)) as typeof fullMemoryData;
+
+        // Under the lock every Forget takes, taking out what was forgotten as it is now (game #2003)
+        let newer: number | undefined;
+        const savedNow = await saveMemoryRow(botId, storedUuid, fullMemoryData, async (tx, clean) => {
+          const account = await accountForSave(tx, botId, storedUuid, finalUserId);
+          const row = await tx.botsMemory.upsert({
+            where: {
+              botId_userUuid: {
+                botId: botId,
+                userUuid: storedUuid,
+              },
+            },
+            update: {
+              // Always update emotions when provided
+              emotions: body.emotions,
+              // Always update full memory data when provided (regardless of saveType)
+              memories: clean !== null ? (clean as typeof fullMemoryData) : undefined,
+              userId: account,
+              userName: body.userName || undefined,
+              isGuest: finalIsGuest,
+              lastEmotionUpdate: new Date(),
+              updatedAt: new Date(),
+            },
+            create: {
+              botId,
+              userUuid: storedUuid,
+              userId: account ?? null,
+              userName: body.userName || null,
+              isGuest: finalIsGuest,
+              // Store full memory data if provided, otherwise null
+              memories: clean as typeof fullMemoryData,
+              emotions: body.emotions,
+              lastEmotionUpdate: new Date(),
+            },
+          });
+          return row;
+        }, arrived, (stored) => (newer = stored), body.emotions, from, finalUserId, { userName: body.userName, isGuest: finalIsGuest });
+        if (savedNow !== null && savedNow !== false) written.push(storedUuid);
+        if (savedNow !== null) report(body.userUuid, fullMemoryData, savedNow !== false, newer);
+      }
+    } finally {
       // A Forget pressed while this save was running (#495): the check above was made before the first person was
-      // written, so take out what was just written for anyone forgotten since. The save itself is already done, so a
-      // failure here is only logged.
+      // written, so take out what was just written for anyone forgotten since. A failure here is only logged: what was
+      // written stays written.
       try {
         await dropForgottenFrom(botId, written);
       } catch (err) {
         console.error('Error checking for a Forget after a memory save:', err instanceof Error ? err.message : 'unknown');
       }
-    })();
+    }
 
     // Only when someone asked the bot to forget: the people to drop from what it keeps in memory.
     // A bot server from before #505 knows some of these people by the email it sent them under
@@ -511,13 +540,18 @@ export async function POST(
     const named = [...sent.map((memory) => String(memory.sentAs)), ...(body.userUuid ? [String(body.userUuid)] : [])];
     const emails = new Map(named.filter((id) => storedPlayerId(id) !== id).map((id) => [storedPlayerId(id), id]));
     const asker = await botServerAsker(botId, matchesSavedIds(request), emails);
-    const forget = forgetNotice(forgetting, asker);
+    // Looked at after the writes, so whatever refused one of them is in it
+    const numbered = from ? await forgetsNotHeard(botId, asker, from) : undefined;
+    const forget = numbered ? numbered.forget : forgetNotice(forgetting, asker);
     const forgetItems = await takeItemForgets(botId, asker);
     return NextResponse.json(
       {
         status: 'saved',
         saveType,
+        // Also empty: a bot server counts a numbered save as taken only when its row here says so
+        ...(rows.length > 0 || [...sent.map((memory) => memory.memories), urgent?.memories || urgent?.memory || urgent?.memoryData].some((data) => typeof data?.revision === 'number') ? { rows } : {}),
         ...(forget ? { forget } : {}),
+        ...(numbered ? { forgetsHeard: numbered.heard } : {}),
         ...(forgetItems.length > 0 ? { forgetItems } : {}),
       },
       { headers: corsHeaders(request) }

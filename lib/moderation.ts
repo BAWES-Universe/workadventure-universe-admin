@@ -35,9 +35,14 @@ export function bansCoveringWorld(world: { id: string; universeId: string }): Pr
           { worldId: null, universeId: null },
         ],
       },
-      { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      { OR: notExpired() },
     ],
   };
+}
+
+/** The end a ban that still counts may have: none, or one not reached yet. */
+export function notExpired(): Prisma.BanWhereInput[] {
+  return [{ expiresAt: null }, { expiresAt: { gt: new Date() } }];
 }
 
 /** The world a play address (`/@/universe/world/room`, with or without a host) points at, with its room. */

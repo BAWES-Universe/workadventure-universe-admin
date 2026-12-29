@@ -675,6 +675,9 @@ run('a person’s data file and account deletion', () => {
   it('takes a file kept as a link like any other, and not one somebody else’s row opens', async () => {
     const s = await seed();
     const [alone, both] = [`${randomUUID()}.png`, `${randomUUID()}.png`];
+    // A link is the uploader's only when it starts at its address
+    const uploader = process.env.UPLOADER_URL;
+    process.env.UPLOADER_URL = 'https://cdn.test';
     const linked = (number: number, owner: { id: string; uuid: string }, fileId: string) =>
       prisma.botFile.create({ data: { botId: s.roomBot.id, number, ownerId: owner.id, personRef: owner.uuid, source: 'person', kind: 'image', name: 'a.png', chatKind: 'dm', chatRef: 'c', url: `https://cdn.test/refs/${fileId}?v=1` } });
     await linked(11, s.leaver, alone);
@@ -683,6 +686,8 @@ run('a person’s data file and account deletion', () => {
     await requestDeletion(s.leaver.id, 'keep', longAgo());
     expect(await eraseAccount(s.leaver.id)).toBe('erased');
     expect(await prisma.botFileRemoval.findMany({ where: { fileId: { in: [alone, both] } }, select: { bucket: true, fileId: true } })).toEqual([{ bucket: 'link', fileId: alone }]);
+    if (uploader === undefined) delete process.env.UPLOADER_URL;
+    else process.env.UPLOADER_URL = uploader;
   });
 
   it('takes the same files from their own Brick and from a bot in their own universe, which go with the account', async () => {
