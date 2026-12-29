@@ -49,10 +49,13 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
   const addressBox = useRef<HTMLInputElement>(null);
   // Only the latest check may speak: an address changed meanwhile has its own
   const latestCheck = useRef(0);
+  /** The address `check` was asked about: an answer, or none, says nothing of any other */
+  const [checkedAddress, setCheckedAddress] = useState<string | null>(null);
 
   const runCheck = useCallback(async (address: string): Promise<ConnectCheck | null> => {
     const mine = ++latestCheck.current;
     setChecking(true);
+    setCheckedAddress(address);
     try {
       const response = await call(path, { method: 'POST', body: { address } });
       if (!response.ok) throw new Error('check');
@@ -167,6 +170,9 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
 
   const app = view.name;
   const works = check?.status === 'works' && check.serverUrl === view.address;
+  // "Working" and "Not working" are what a finished check of the saved link says: with no answer about it, neither is claimed
+  const savedChecked = !checking && checkedAddress === view.address;
+  const couldNotCheck = savedChecked && !check;
   const straightPicked = view.on;
   // A saved address is shown with its check; with none, or while it is being changed, the box asks for one
   const asking = !view.address || editing;
@@ -174,7 +180,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
     check?.status === 'none'
       ? { no_link: words.noLink(app), no_sign_in: words.noSignIn(app), takes_key: words.takesKey(app), not_public: words.notPublic }[check.reason]
       : null;
-  const badge = view.on ? (checking ? null : works ? 'works' : 'broken') : view.readyMadeOn ? 'works' : 'broken';
+  const badge = view.on ? (savedChecked && check ? (works ? 'works' : 'broken') : null) : view.readyMadeOn ? 'works' : 'broken';
   const newApp = !!register && !register.ended && view.connected === 0;
   // Where the sign-in of the link being registered finishes, from the check of that same link. No secret is saved before it is known.
   const registerAt = register && check && check.status !== 'none' && check.serverUrl === register.serverUrl ? check : null;
@@ -279,6 +285,12 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
                   </>
                 )}
                 {checkProblem && <p role="alert" className="text-sm text-destructive" data-testid="connect-problem">{checkProblem}</p>}
+                {!asking && couldNotCheck && (
+                  <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive" data-testid="connect-unchecked">
+                    <span>{words.checkFailed}</span>
+                    <Button type="button" variant="outline" className="h-11" onClick={() => void runCheck(view.address)} data-testid="connect-recheck">{words.checkAgain}</Button>
+                  </div>
+                )}
               </div>
             </Choice>
 
