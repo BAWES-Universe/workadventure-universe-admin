@@ -5,7 +5,9 @@ jest.mock('@/lib/access-scope', () => ({
   viewerUserId: (viewer: { kind: string; user?: { id: string } }) => (viewer.kind === 'user' ? viewer.user!.id : null),
 }));
 
-jest.mock('@/lib/db', () => ({ prisma: { user: { findUnique: jest.fn(), findFirst: jest.fn() } } }));
+jest.mock('@/lib/db', () => ({
+  prisma: { user: { findUnique: jest.fn(), findFirst: jest.fn() }, world: { findFirst: jest.fn() } },
+}));
 
 import { canManageWorldMembers, type Viewer } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
@@ -45,6 +47,18 @@ describe('resolveNavigateIntent', () => {
   it("sends someone who may not manage a world's members home", async () => {
     canManage.mockResolvedValue(false);
     await expect(resolveNavigateIntent(member, 'world-members', { worldId })).resolves.toBe('/admin');
+  });
+
+  it('opens the members of the world a room is in, for someone who manages them', async () => {
+    const findWorld = prisma.world.findFirst as unknown as jest.Mock;
+    findWorld.mockResolvedValue({ id: worldId });
+    canManage.mockResolvedValue(true);
+    await expect(resolveNavigateIntent(member, 'room-members', { roomPath: '/@/sara/main/my-place' }))
+      .resolves.toBe(`/admin/worlds/${worldId}?tab=members`);
+    expect(findWorld).toHaveBeenCalledWith({ where: { slug: 'main', universe: { slug: 'sara' } }, select: { id: true } });
+    canManage.mockResolvedValue(false);
+    await expect(resolveNavigateIntent(member, 'room-members', { roomPath: '/@/sara/main/my-place' })).resolves.toBe('/admin');
+    await expect(resolveNavigateIntent(member, 'room-members', { roomPath: '/~/map.wam' })).resolves.toBe('/admin');
   });
 
   it('sends bad parameters home without asking the database', async () => {
