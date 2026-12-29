@@ -13,7 +13,7 @@ import { viewerWorldId } from '@/lib/viewer-world';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { isStaleSave, staleMessage } from '@/lib/stale-save';
-import { keepBuiltAddress, RoomAddressError } from '@/lib/room-wam';
+import { changingAddress, keepBuiltAddress, RoomAddressError } from '@/lib/room-wam';
 
 const updateUniverseSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -320,8 +320,8 @@ export async function PATCH(
         },
       },
     });
-    const universe = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
-      const leave = await keepBuiltAddress(tx, { kind: 'universe', id, slug: existing.slug, next: updateData.slug as string }, async () =>
+    const universe = updateData.slug === undefined ? await save(prisma) : await changingAddress(prisma, existing.slug, () => prisma.$transaction(async tx => {
+      const leave = await keepBuiltAddress(prisma, tx, { kind: 'universe', id, slug: existing.slug, next: updateData.slug as string }, async () =>
         (await tx.room.findMany({
           where: { world: { universeId: id } },
           select: { id: true, slug: true, wamUrl: true, world: { select: { slug: true } } },
@@ -329,7 +329,7 @@ export async function PATCH(
       const saved = await save(tx);
       await leave();
       return saved;
-    }, { timeout: 120_000 });
+    }, { timeout: 120_000 }));
     
     return NextResponse.json(universe);
   } catch (error) {

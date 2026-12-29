@@ -5628,3 +5628,15 @@ model DiscoverCase {
   @@index([reporterId, createdAt])
   @@map("discover_cases")
 }
+
+// A folder of map files that a rename is moving. It says how to bring them back if the rename is undone.
+model RoomFileMove {
+  id        String   @id @default(uuid())
+  kind      String
+  placeId   String   @map("place_id")
+  from      String
+  to        String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("room_file_moves")
+}

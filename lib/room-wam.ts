@@ -2,10 +2,13 @@ import * as Sentry from '@sentry/nextjs';
 import type { Prisma, PrismaClient, Room } from '@prisma/client';
 import {
   builtIn, checkWamExistsDirect, getWamPath, getWamUrl, isBlankWam, listStoredMaps, lockRoomParents, movesSaveFirst,
-  moveWam, patchWamMapUrl, readLiveWam, readSetAside, readStoredWam, setAsidePath, validWamSegment, wamBelongsTo,
+  moveWam, patchWamMapUrl, readStoredWam, setAsidePath, validWamSegment, wamBelongsTo,
 } from './map-storage';
-import { ADDRESS_BUILT, addressBuiltMessage, type Built, type PlaceKind } from './built-address';
+import { ADDRESS_BUILT, type PlaceKind } from './built-address';
 import { claimAddress, leaveForwards } from './room-forward';
+import {
+  finishRoomFileMoves, hasUnfinishedMove, moveSavedFolders, renamedFolders, retargetMapUrls, type Folder,
+} from './room-move';
 import { staleMessage } from './stale-save';
 
 // A switch or another discovery may have selected a different file while this read was in flight.
@@ -156,137 +159,83 @@ const cannotChangeAddress = () => new RoomAddressError(503,
 
 type AddressedRoom = { id: string; universe: string; world: string; slug: string; wamUrl?: string | null };
 
-type LeftAddress = RoomWamAddress & { roomId: string };
+type RenamedPlace = {
+  kind: PlaceKind; id: string; slug: string; next: string; universe?: { id: string; slug: string };
+};
 
-// The stored file and the editor's copy: a change made seconds ago is only in the second one.
-async function builtAt(
-  storage: string, token: string, { path, url, roomId }: LeftAddress, deadline: number
-): Promise<Built | 'empty' | undefined> {
-  const [left, there] = await Promise.all([
-    readSetAside(storage, path, roomId, token, deadline),
-    checkWamExistsDirect(storage, path, token, deadline),
-  ]);
-  // An interrupted move left something built aside. It goes back before anything else is decided.
-  if (left?.built) {
-    if (there) {
-      reportRoomStorage('A room has a map set aside and another at its address.', setAsidePath(path, roomId));
-      return left.built;
-    }
-    await moveWam(storage, setAsidePath(path, roomId), path, token);
-  } else if (!there) return;
-  const stored = builtIn(await readStoredWam(url, token, deadline));
-  if (stored === 'content') return stored;
-  const live = builtIn(await readLiveWam(url, token, deadline));
-  return (live === 'content' ? live : stored ?? live) ?? 'empty';
-}
+const uncheckedAddress = () => new RoomAddressError(503, 'Could not check this room address. Please try again.');
 
-/**
- * What one of these rooms has saved at its current address, which a new address would leave behind, and the empty map
- * files found there. Refuses the save (503), naming the room, when that cannot be told.
- */
-async function surveyRooms(rooms: AddressedRoom[]): Promise<{ built?: Built; empty: LeftAddress[] }> {
-  const empty: LeftAddress[] = [];
-  if (!rooms.length) return { empty };
+const takenAddress = () =>
+  new RoomAddressError(409, 'This address already has a saved map. Choose another address.', ADDRESS_BUILT);
+
+/** The folders a rename has to move, if map storage holds any. Refuses the save when they could not be moved. */
+async function foldersToMove(place: RenamedPlace, rooms: AddressedRoom[]) {
   const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
   const play = configuredPlayUrl();
   if (!storage || !token || !play) {
     // With no map storage at all there are no files. Half of it set up, or a room that had one, cannot be told.
-    if (!storage && !token && !rooms.some(room => room.wamUrl)) return { empty };
-    console.warn('Could not check for room maps: map storage is not fully configured.');
-    throw new RoomAddressError(503, 'Could not check this room address. Please try again.');
+    if (!storage && !token && !rooms.some(room => room.wamUrl)) return;
+    console.warn('Could not move room maps: map storage is not fully configured.');
+    throw uncheckedAddress();
   }
-  let unread: string | undefined;
-  // The save must not still be checking after the person has been told it failed, so the whole check ends here.
-  const end = Date.now() + 45_000;
+  const address = place.kind === 'universe' ? [place.slug]
+    : place.kind === 'world' ? [place.universe!.slug, place.slug]
+      : [rooms[0].universe, rooms[0].world, place.slug];
+  const holds = (room: AddressedRoom) => [room.universe, room.world, room.slug].every(validWamSegment);
+  // A stored map under an address that cannot be worked out would be left behind.
+  if (![...address, place.next].every(validWamSegment) || rooms.some(room => room.wamUrl && !holds(room))) {
+    if (!rooms.some(room => room.wamUrl)) return;
+    reportRoomStorage(
+      'A room has a map under an address map storage cannot hold, so its address cannot change.', address.join('/'));
+    throw cannotChangeAddress();
+  }
+  let savesFirst: boolean;
   try {
-    const host = new URL(play).hostname;
-    const addresses = rooms.flatMap(room => {
-      const name = `${room.universe}/${room.world}/${room.slug}`;
-      if (![room.universe, room.world, room.slug].every(validWamSegment)) {
-        // Only a legacy room without a stored map can safely be left out of the survey.
-        if (!room.wamUrl) return [];
-        reportRoomStorage('A room has a saved map at an address that cannot be checked, so the address stays.', name);
-        throw cannotChangeAddress();
-      }
-      return roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl)
-        .map(address => ({ ...address, roomId: room.id, room: name }));
-    });
-    let found: Built | undefined;
-    for (let from = 0; from < addresses.length; from += 8) {
-      // Each batch has its own time limit too, so one slow batch does not use up the whole time.
-      if (Date.now() >= end) throw new DOMException('Checking the rooms took too long', 'TimeoutError');
-      const deadline = Math.min(Date.now() + 10_000, end);
-      const built = await Promise.all(addresses.slice(from, from + 8).map(address =>
-        builtAt(storage, token, address, deadline).catch(error => {
-          unread ??= address.room;
-          throw error;
-        })));
-      if (built.includes('content')) return { built: 'content', empty };
-      if (built.includes('settings')) found = 'settings';
-      empty.push(...addresses.slice(from, from + 8).filter((_address, index) => built[index] === 'empty'));
-    }
-    return { built: found, empty };
+    savesFirst = await movesSaveFirst(storage, token);
   } catch (error) {
-    if (error instanceof RoomAddressError) throw error;
-    console.warn('Could not check what is built under this address:', unread, error);
-    // Out of time, the room being read is not the one at fault.
-    throw new RoomAddressError(503, unread && Date.now() < end
-      ? `Could not check the room at ${unread}. Please try again.`
-      : 'Could not check this room address. Please try again.');
+    console.warn('Could not reach map storage to move room maps:', error);
+    throw uncheckedAddress();
+  }
+  if (!savesFirst) {
+    console.warn('Not moving room maps: map-storage does not save waiting edits before a move. Update it with the game.');
+    // This lasts until map-storage is updated, so it does not ask the person to try again.
+    throw cannotChangeAddress();
+  }
+  const host = new URL(play).hostname;
+  // A room's map may still be filed under an earlier host name, which its stored link names.
+  const domains = rooms
+    .filter(holds)
+    .flatMap(room => roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl))
+    .map(({ path }) => path.split('/')[0]);
+  const folders = renamedFolders(address, place.next,
+    [host, ...(process.env.DEFAULT_DOMAIN ? [process.env.DEFAULT_DOMAIN] : []), ...domains]);
+  return { storage, token, folders };
+}
+
+// A room going back to an address it left finds its own map there. The blank one made since makes way for it.
+async function setBlankAside(storage: string, token: string, folders: Folder[], roomId: string) {
+  for (const { from, to } of folders) {
+    const map = `${from}/map.wam`;
+    if (!await checkWamExistsDirect(storage, `${to}/map.wam`, token)) continue;
+    if (!await checkWamExistsDirect(storage, map, token)) continue;
+    const wam = await readStoredWam(`${storage.replace(/\/$/, '')}/${map}`, token);
+    if (isBlankWam(wam) && !builtIn(wam)) {
+      await moveWam(storage, map, `${setAsidePath(map, roomId)}.${crypto.randomUUID()}`, token);
+    }
   }
 }
 
 /**
- * Moves the empty map files off an address being left. Someone inside can still be saving: map-storage puts what is
- * waiting into the file before it moves it, and takes nothing for it afterwards. So each moved file is read again, and
- * if something was built meanwhile all of them go back and the address stays.
- */
-async function setAside(files: LeftAddress[], kind: PlaceKind) {
-  if (!files.length) return;
-  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
-  const moved: { path: string; aside: string }[] = [];
-  const end = Date.now() + 30_000;
-  try {
-    if (!await movesSaveFirst(storage!, token!)) {
-      console.warn('Not moving room maps: map-storage does not save waiting edits before a move. Update it with the game.');
-      // This lasts until map-storage is updated.
-      throw cannotChangeAddress();
-    }
-    for (const { path, url, roomId } of files) {
-      if (Date.now() >= end) throw new DOMException('Leaving the address took too long', 'TimeoutError');
-      const aside = setAsidePath(path, roomId);
-      // An empty one left there by an earlier move makes way.
-      if (await checkWamExistsDirect(storage!, aside, token!, end)) {
-        await moveWam(storage!, aside, `${aside}.${crypto.randomUUID()}`, token!);
-      }
-      // Noted before the call: a move can happen although its reply is lost.
-      moved.push({ path, aside });
-      await moveWam(storage!, path, aside, token!);
-      const built = builtIn(await readStoredWam(setAsidePath(url, roomId), token!, end));
-      if (built) throw new RoomAddressError(409, addressBuiltMessage(kind, built), ADDRESS_BUILT);
-    }
-  } catch (error) {
-    for (const { path, aside } of moved) {
-      await moveWam(storage!, aside, path, token!).catch(failure =>
-        // The next visit or rename finds it under this name and puts it back.
-        reportRoomStorage('A room map was moved aside and could not be put back.', aside, { error: String(failure) }));
-    }
-    if (error instanceof RoomAddressError) throw error;
-    console.warn('Could not move the empty room maps off the old address:', error);
-    throw new RoomAddressError(503, 'Could not check this room address. Please try again.');
-  }
-}
-
-/**
- * Keeps a new address from leaving anything built behind. Run it in the transaction that writes the new address: it
- * first locks what is being renamed, which a first visit waits for before it creates a file, and it refuses a page
- * whose old address (or, for a world, universe address) was renamed meanwhile. It throws 409 while something is
- * built, and returns what must still run after the new address is written, when nobody else can take it: a world or
- * universe is refused if a room would find a saved map there, and the empty files leave the old address.
+ * Brings what is saved under an address to its new one, and leaves the old links leading there. Run it in the
+ * transaction that writes the new address: it first locks what is being renamed, which a first visit waits for before
+ * it creates a file, and it refuses a page whose old address (or, for a world, universe address) was renamed
+ * meanwhile. It returns what must still run after the new address is written, when nobody else can take it: a world
+ * or universe is refused if a room would find a saved map there, and the files move.
  */
 export async function keepBuiltAddress(
+  db: PrismaClient,
   tx: Prisma.TransactionClient,
-  place: { kind: PlaceKind; id: string; slug: string; next: string; universe?: { id: string; slug: string } },
+  place: RenamedPlace,
   rooms: () => Promise<AddressedRoom[]>
 ): Promise<() => Promise<void>> {
   // Rooms first, then their parents, as a first visit takes them. The other way round, each can wait for the other.
@@ -296,8 +245,7 @@ export async function keepBuiltAddress(
     throw new RoomAddressError(409, staleMessage(place.kind, true));
   }
   const addressed = await rooms();
-  const { built, empty } = await surveyRooms(addressed);
-  if (built) throw new RoomAddressError(409, addressBuiltMessage(place.kind, built), ADDRESS_BUILT);
+  const saved = await foldersToMove(place, addressed);
   // Undone with the rest if anything below refuses the save.
   const part = place.kind === 'room' ? 'slug' : place.kind;
   await leaveForwards(tx, addressed, room => ({ ...room, [part]: place.next }));
@@ -306,11 +254,31 @@ export async function keepBuiltAddress(
     if (place.kind !== 'room') {
       await refuseSavedMaps(addressed.map(room => ({ ...room, [place.kind]: place.next })));
     }
-    if (!empty.length) return;
-    await setAside(empty, place.kind);
-    // A stored link to a file that is no longer there would be handed to whatever reads it before the next visit.
-    await tx.room.updateMany({ where: { wamUrl: { in: empty.map(file => file.url) } }, data: { wamUrl: null } });
+    if (!saved) return;
+    const { storage, token, folders } = saved;
+    try {
+      if (place.kind === 'room') await setBlankAside(storage, token, folders, place.id);
+      if (await moveSavedFolders(db, storage, token, place.kind, place.id, folders)) throw takenAddress();
+    } catch (error) {
+      if (error instanceof RoomAddressError) throw error;
+      console.warn('Could not move the room maps to the new address:', error);
+      throw uncheckedAddress();
+    }
+    // A stored link to a file that moved would be handed to whatever reads it before the next visit.
+    await tx.room.updateMany({ where: { id: { in: addressed.map(room => room.id) } }, data: { wamUrl: null } });
+    await retargetMapUrls(tx, storage, folders);
   };
+}
+
+/** Around a change of address: an earlier move is finished first, and this one is finished or undone after. */
+export async function changingAddress<T>(db: PrismaClient, universe: string, change: () => Promise<T>): Promise<T> {
+  await finishRoomFileMoves(db);
+  if (await hasUnfinishedMove(db, universe)) throw uncheckedAddress();
+  try {
+    return await change();
+  } finally {
+    await finishRoomFileMoves(db);
+  }
 }
 
 /**
@@ -339,7 +307,7 @@ async function refuseSavedMaps(rooms: AddressedRoom[]) {
     throw new RoomAddressError(503, 'Could not check this room address. Please try again.');
   }
   if (saved.includes(true)) {
-    throw new RoomAddressError(409, 'This address already has a saved map. Choose another address.', ADDRESS_BUILT);
+    throw takenAddress();
   }
 }
 

@@ -7,6 +7,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), count: jest.fn() },
     roomForward: { findUnique: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },
+    roomFileMove: { findMany: jest.fn(async () => []) },
     $queryRaw: jest.fn(async () => [{ id: 'w' }]),
     $executeRaw: jest.fn(),
     $transaction: (run: (db: unknown) => Promise<unknown>) => run(prisma),
@@ -92,8 +93,11 @@ it.each(['../other', 'a/b', 'a?b', 'a#b', '%2e%2e'])('rejects an ambiguous room 
 
 it('refuses to adopt an occupied address on a slug change', async () => {
   // Nobody has opened this room, so only the address asked for has a file.
-  jest.mocked(fetch).mockImplementation(async (url) =>
-    elsewhere(url) || String(url).includes('/u/w/r/') ? notThere() : Response.json({ mapUrl }));
+  jest.mocked(fetch).mockImplementation(async (url) => {
+    // Map storage saves waiting edits before a move.
+    if (String(url).endsWith('/move')) return new Response('Source does not exist!', { status: 404 });
+    return elsewhere(url) || String(url).includes('/u/w/r/') ? notThere() : Response.json({ mapUrl });
+  });
   (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(room).mockResolvedValueOnce(null);
   expect((await save({ slug: 'vacated' })).status).toBe(409);
   expect(fetch).toHaveBeenCalledWith(canonical.replace('/r/', '/vacated/'), expect.objectContaining({ method: 'HEAD' }));

@@ -54,6 +54,14 @@ export async function register() {
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // A rename that a restart cut off has its map files moved back, or its record cleared, by this timer.
+    try {
+      const { startRoomMoveSweep, finishRoomFileMoves } = await import("./lib/room-move");
+      const { prisma } = await import("./lib/db");
+      startRoomMoveSweep(() => finishRoomFileMoves(prisma));
+    } catch (error) {
+      console.error("[Room moves] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
     // The notes of Forgets a bot server reported go once they are an hour old, also when no later report comes
     try {
       const { startForgetNotesSweep } = await import("./lib/forget-notes-sweep");

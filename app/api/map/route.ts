@@ -7,6 +7,7 @@ import { bindWam, confirmWam, createWamFile, validWamSegment, WamAddressChanged,
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
 import { forwardedRoom } from '@/lib/room-forward';
+import { finishRoomFileMoves } from '@/lib/room-move';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
 export const runtime = 'nodejs';
@@ -233,7 +234,11 @@ export async function GET(request: NextRequest) {
         // Keep the address even when storage is down. Never initialize on an uncertain read.
         wamUrl = addresses[0].url;
         try {
-          const existing = await findRoomWam(publicMapStorageUrl, mapStorageApiToken, addresses);
+          let existing = await findRoomWam(publicMapStorageUrl, mapStorageApiToken, addresses);
+          // A rename that was undone can still have the room's map at the address it did not get.
+          if (!existing && await finishRoomFileMoves(prisma)) {
+            existing = await findRoomWam(publicMapStorageUrl, mapStorageApiToken, addresses);
+          }
           if (!existing) {
             const created = await createOnce(`${roomData.id}:${wamUrl}`, () =>
               createWamFile(prisma, roomData, publicMapStorageUrl, addresses[0].path, mapStorageApiToken, playUrl,

@@ -9,7 +9,7 @@ import { FEATURED_FORBIDDEN, refusesFeaturedChange } from '@/lib/featured';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom, canSeeWorld } from '@/lib/room-visibility';
 import { isStaleSave, staleMessage } from '@/lib/stale-save';
-import { keepBuiltAddress, RoomAddressError } from '@/lib/room-wam';
+import { changingAddress, keepBuiltAddress, RoomAddressError } from '@/lib/room-wam';
 
 const updateWorldSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -263,15 +263,15 @@ export async function PATCH(
         },
       },
     });
-    const world = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
+    const world = updateData.slug === undefined ? await save(prisma) : await changingAddress(prisma, existing.universe.slug, () => prisma.$transaction(async tx => {
       const universe = { id: existing.universeId, slug: existing.universe.slug };
-      const leave = await keepBuiltAddress(tx, { kind: 'world', id, slug: existing.slug, next: updateData.slug as string, universe }, async () =>
+      const leave = await keepBuiltAddress(prisma, tx, { kind: 'world', id, slug: existing.slug, next: updateData.slug as string, universe }, async () =>
         (await tx.room.findMany({ where: { worldId: id }, select: { id: true, slug: true, wamUrl: true } }))
           .map(room => ({ ...room, universe: existing.universe.slug, world: existing.slug })));
       const saved = await save(tx);
       await leave();
       return saved;
-    }, { timeout: 120_000 });
+    }, { timeout: 120_000 }));
     
     return NextResponse.json(world);
   } catch (error) {

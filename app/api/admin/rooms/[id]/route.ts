@@ -6,7 +6,7 @@ import { deleteWithBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { bindWam, lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
 import {
-  configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, keepBuiltAddress, reserveRoomAddress, retireRoomWams, RoomAddressError,
+  changingAddress, configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, keepBuiltAddress, reserveRoomAddress, retireRoomWams, RoomAddressError,
   roomBinding, roomWamAddresses,
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
@@ -421,14 +421,14 @@ export async function PATCH(
       }
       const { world, slug } = existing;
       let leave: (() => Promise<void>) | undefined;
-      const renamed = await reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug, async tx => {
-        leave = await keepBuiltAddress(tx, { kind: 'room', id, slug, next: updateData.slug! }, async () => {
+      const renamed = await changingAddress(prisma, world.universe.slug, () => reserveRoomAddress(prisma, world.universe.slug, world.slug, updateData.slug!, async tx => {
+        leave = await keepBuiltAddress(prisma, tx, { kind: 'room', id, slug, next: updateData.slug! }, async () => {
           // Read under the lock: a visit may just have bound the room to a file under another host name.
           const bound = await tx.room.findUnique({ where: { id }, select: { wamUrl: true } });
           return [{ id, universe: world.universe.slug, world: world.slug, slug, wamUrl: bound?.wamUrl }];
         });
         return tx.room.update({ ...update, data: { ...updateData, wamUrl: null } });
-      }, existing, async () => leave?.());
+      }, existing, async () => leave?.()));
       return NextResponse.json(renamed);
     }
     if (!changeMap || !storage || !token || !play) {

@@ -208,6 +208,30 @@ export async function wamBelongsTo(url: string, owner: WamOwner, apiToken: strin
   return stored?.roomId === owner.roomId && stored?.worldId === owner.worldId;
 }
 
+/**
+ * Moves everything in one storage folder to another. map-storage writes waiting edits into their files first, and
+ * merges into a folder that already holds some of the same files, which finishes a move that was cut off. Throws when
+ * the outcome is not known.
+ */
+export async function moveFolder(
+  publicMapStorageUrl: string, source: string, destination: string, apiToken: string
+): Promise<'moved' | 'nothing' | 'taken'> {
+  const key = (path: string) => new URL(`http://key/${path}`).pathname.slice(1);
+  const response = await fetch(`${publicMapStorageUrl.replace(/\/$/, '')}/move`, {
+    method: 'POST',
+    cache: 'no-store',
+    redirect: 'error',
+    // A folder is moved file by file, which takes longer than one file does.
+    signal: AbortSignal.timeout(60_000),
+    headers: { Authorization: `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: key(source), destination: key(destination), merge: true }),
+  });
+  if (response.ok) return 'moved';
+  if (response.status === 404 && await response.text() === 'Source does not exist!') return 'nothing';
+  if (response.status === 409) return 'taken';
+  throw new Error(`Map folder move failed (HTTP ${response.status})`);
+}
+
 /** map-storage renames the file. Nothing is deleted. */
 export async function moveWam(publicMapStorageUrl: string, source: string, destination: string, apiToken: string) {
   // map-storage names a file by the encoded path of the request that made it: a space is %20 there.

@@ -8,6 +8,21 @@ import { DELETE as deleteWorld, PATCH as patchWorld } from '@/app/api/admin/worl
 import { GET as visit } from '@/app/api/map/route';
 import { discoveryBinding, reserveRoomAddress, retireRoomWams } from '@/lib/room-wam';
 
+/** map-storage's move: a file, or everything in a folder. */
+function moveIn(files: Map<string, string>, storage: string, body: string) {
+  const { source, destination } = JSON.parse(body) as { source: string; destination: string };
+  const from = `${storage}/${source}`;
+  const moved = [...files.keys()].filter(key => key === from || key.startsWith(`${from}/`));
+  if (!moved.length) return new Response('Source does not exist!', { status: 404 });
+  for (const key of moved) {
+    files.set(`${storage}/${destination}${key.slice(from.length)}`, files.get(key)!);
+    files.delete(key);
+  }
+  return new Response(null);
+}
+// The move of the folder itself, not the question whether this map-storage saves before it moves.
+const movesFolder = (url: string, _method: string, body: string) => url.endsWith('/move') && !body.includes('missing-');
+
 // Use one disposable connection pool for the fixtures and both route requests.
 const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
 jest.mock('@/lib/db', () => ({ get prisma() { return prisma; } }));
@@ -110,6 +125,8 @@ run('room address reservations on PostgreSQL', () => {
       const lounge = `${storage}/play.example.test/${universe.slug}/office/lounge/map.wam`;
       const file = { mapUrl: room.mapUrl, vendor: { orbit: { roomId: room.id, worldId: world.id } } };
       jest.spyOn(global, 'fetch').mockImplementation(async (url, request) => {
+        // Nothing is left at the address the room is leaving.
+        if (String(url).endsWith('/move')) return new Response('Source does not exist!', { status: 404 });
         const found = String(url).split('?')[0] === lounge;
         if (!found) return new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
         return request?.method === 'GET' ? Response.json(file) : new Response(null);
@@ -249,7 +266,7 @@ run('room address reservations on PostgreSQL', () => {
         const files = new Map<string, string>();
 
         // One request is held inside storage while it keeps its database lock; the other must wait for it.
-        const hold = (matches: (url: string, method: string) => boolean) => {
+        const hold = (matches: (url: string, method: string, body: string) => boolean, after = false) => {
           let release!: () => void;
           const held = new Promise<void>(resolve => { release = resolve; });
           let reached!: () => void;
@@ -259,23 +276,24 @@ run('room address reservations on PostgreSQL', () => {
             const method = request?.method ?? 'GET';
             const key = String(url).split('?')[0];
             if (key.endsWith('/maps')) return Response.json({ maps: {} });
-            if (waiting && matches(key, method)) {
+            const holds = waiting && matches(key, method, String(request?.body ?? ''));
+            const wait = async () => {
               waiting = false;
               reached();
               await held;
-            }
-            const missing = () => new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
-            if (key === `${storage}/move`) {
-              const { source, destination } = JSON.parse(String(request!.body));
-              const moved = files.get(`${storage}/${source}`);
-              if (moved === undefined) return new Response('Source does not exist!', { status: 404 });
-              files.delete(`${storage}/${source}`);
-              files.set(`${storage}/${destination}`, moved);
-              return new Response(null);
-            }
-            if (method === 'PUT') files.set(key, String(request!.body));
-            const found = files.get(key);
-            return found === undefined ? missing() : new Response(method === 'GET' ? found : null);
+            };
+            if (holds && !after) await wait();
+            const answer = () => {
+              if (key === `${storage}/move`) return moveIn(files, storage, String(request!.body));
+              if (method === 'PUT') files.set(key, String(request!.body));
+              const found = files.get(key);
+              return found === undefined
+                ? new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } })
+                : new Response(method === 'GET' ? found : null);
+            };
+            const response = answer();
+            if (holds && after) await wait();
+            return response;
           });
           return { release, inside };
         };
@@ -286,7 +304,7 @@ run('room address reservations on PostgreSQL', () => {
           return done;
         };
 
-        // The visit is first: the rename waits for the new map, then takes it off the old address.
+        // The visit is first: the rename waits for the new map, then takes it along.
         const creating = hold((_url, method) => method === 'PUT');
         const visiting = visitRoom();
         await creating.inside;
@@ -295,22 +313,23 @@ run('room address reservations on PostgreSQL', () => {
         creating.release();
         await visiting;
         expect((await late).status).toBe(200);
-        expect([...files.keys()]).toEqual([expect.stringContaining(`${current}.left-`)]);
+        expect([...files.keys()]).toEqual([expect.stringMatching(/\/map\.wam$/)]);
+        expect([...files.keys()]).not.toContain(current);
         expect((await prisma.room.findUniqueOrThrow({ where: { id: room.id } })).wamUrl).toBeNull();
 
-        // Back at the old address with an empty map. This time a visit arrives after the map was set aside and
+        // Back at the old address with an empty map. This time a visit arrives after the map has moved and
         // before the new address is committed: it must create nothing under the address that is being left.
         await prisma.universe.update({ where: { id: universe.id }, data: { slug: universe.slug } });
         await prisma.world.update({ where: { id: world.id }, data: { slug: 'office' } });
         await prisma.room.update({ where: { id: room.id }, data: { slug: 'lounge', wamUrl: current } });
         files.clear();
         files.set(current, JSON.stringify({ areas: [], entities: {} }));
-        const readingBack = hold((url, method) => method === 'GET' && url.includes('.left-'));
+        const moved = hold(movesFolder, true);
         const renaming = rename();
-        await readingBack.inside;
+        await moved.inside;
         const visitor = visitRoom();
         expect(await settles(visitor)).toBe(false);
-        readingBack.release();
+        moved.release();
         expect((await renaming).status).toBe(200);
         expect((await (await visitor).json()).code).toBe('ROOM_CHANGED');
         expect(files.has(current)).toBe(false);
@@ -341,10 +360,12 @@ run('room address reservations on PostgreSQL', () => {
       let reached!: () => void;
       const inside = new Promise<void>(resolve => { reached = resolve; });
       // The universe rename is held while it looks for maps, with its locks taken.
-      jest.spyOn(global, 'fetch').mockImplementation(async () => {
+      jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
         reached();
         await held;
-        return new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
+        return String(url).endsWith('/move')
+          ? new Response('Source does not exist!', { status: 404 })
+          : new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
       });
 
       const first = rename('universe', universe.id);
@@ -367,7 +388,8 @@ run('room address reservations on PostgreSQL', () => {
   async function emptyRoomWorld(run: (at: {
     universe: { id: string }; world: { id: string }; room: { id: string }; url: string; files: Map<string, string>;
     rename: () => Promise<Response>; visitRoom: () => Promise<Response>;
-    hold: (matches: (url: string, method: string) => boolean) => { inside: Promise<void>; release: () => void };
+    hold: (matches: (url: string, method: string, body: string) => boolean, after?: boolean) =>
+      { inside: Promise<void>; release: () => void };
   }) => Promise<void>) {
     const storage = 'https://storage.example.test';
     const play = 'https://play.example.test';
@@ -386,7 +408,7 @@ run('room address reservations on PostgreSQL', () => {
       const url = `${storage}/play.example.test/${address}/map.wam`;
       const files = new Map([[url, JSON.stringify({ areas: [], entities: {} })]]);
       const headers = { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN };
-      const hold = (matches: (url: string, method: string) => boolean) => {
+      const hold = (matches: (url: string, method: string, body: string) => boolean, after = false) => {
         let release!: () => void;
         const held = new Promise<void>(resolve => { release = resolve; });
         let reached!: () => void;
@@ -395,23 +417,24 @@ run('room address reservations on PostgreSQL', () => {
         jest.spyOn(global, 'fetch').mockImplementation(async (input, request) => {
           const method = request?.method ?? 'GET';
           const key = String(input).split('?')[0];
-          if (waiting && matches(key, method)) {
+          const holds = waiting && matches(key, method, String(request?.body ?? ''));
+          const wait = async () => {
             waiting = false;
             reached();
             await held;
-          }
-          const missing = () => new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
-          if (key === `${storage}/maps`) return Response.json({ maps: {} });
-          if (key === `${storage}/move`) {
-            const { source, destination } = JSON.parse(String(request!.body));
-            const moved = files.get(`${storage}/${source}`);
-            if (moved === undefined) return new Response('Source does not exist!', { status: 404 });
-            files.delete(`${storage}/${source}`);
-            files.set(`${storage}/${destination}`, moved);
-            return new Response(null);
-          }
-          const found = files.get(key);
-          return found === undefined ? missing() : new Response(method === 'GET' ? found : null);
+          };
+          if (holds && !after) await wait();
+          const answer = () => {
+            if (key === `${storage}/maps`) return Response.json({ maps: {} });
+            if (key === `${storage}/move`) return moveIn(files, storage, String(request!.body));
+            const found = files.get(key);
+            return found === undefined
+              ? new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } })
+              : new Response(method === 'GET' ? found : null);
+          };
+          const response = answer();
+          if (holds && after) await wait();
+          return response;
         });
         return { inside, release };
       };
@@ -428,13 +451,14 @@ run('room address reservations on PostgreSQL', () => {
   }
 
   it('does not store the old map link for a visit that found the file while the address changed', async () => {
-    await emptyRoomWorld(async ({ room, url, rename, visitRoom, hold }) => {
-      const checking = hold((key, method) => method === 'HEAD' && key === url);
+    await emptyRoomWorld(async ({ room, rename, visitRoom, hold }) => {
+      // Held before the file moves, where a visit still finds it.
+      const moving = hold(movesFolder);
       const renaming = rename();
-      await checking.inside;
+      await moving.inside;
       const visiting = visitRoom();
       await new Promise(resolve => setTimeout(resolve, 500));
-      checking.release();
+      moving.release();
       expect((await renaming).status).toBe(200);
       expect((await (await visiting).json()).code).toBe('ROOM_CHANGED');
       expect((await prisma.room.findUniqueOrThrow({ where: { id: room.id } })).wamUrl).toBeNull();
@@ -443,16 +467,16 @@ run('room address reservations on PostgreSQL', () => {
 
   it('never hands a visit the old link when the rename holds its lock longer than the visit can wait', async () => {
     await emptyRoomWorld(async ({ url, files, rename, visitRoom, hold }) => {
-      // Held after the file is set aside, where the rename still has time.
-      const readingBack = hold((key, method) => method === 'GET' && key.includes('.left-'));
+      // Held after the file has moved, where the rename still has time.
+      const moved = hold(movesFolder, true);
       const renaming = rename();
-      await readingBack.inside;
+      await moved.inside;
       // As a visit that looked a moment before the move would find it.
       files.set(url, JSON.stringify({ areas: [], entities: {} }));
       const visiting = visitRoom();
       // Past the visit's transaction limit, within the rename's.
       await new Promise(resolve => setTimeout(resolve, 11_000));
-      readingBack.release();
+      moved.release();
       const answer = await (await visiting).json();
       expect(['WAM_NOT_READY', 'ROOM_CHANGED']).toContain(answer.code);
       expect(answer.wamUrl).toBeUndefined();
@@ -463,14 +487,14 @@ run('room address reservations on PostgreSQL', () => {
   it('does not hand out a stored link whose file the address change then took away', async () => {
     await emptyRoomWorld(async ({ room, url, files, rename, visitRoom, hold }) => {
       await prisma.room.update({ where: { id: room.id }, data: { wamUrl: url } });
-      const readingBack = hold((key, method) => method === 'GET' && key.includes('.left-'));
+      const moved = hold(movesFolder, true);
       const renaming = rename();
-      await readingBack.inside;
+      await moved.inside;
       // As a visit that looked a moment before the move would find it.
       files.set(url, JSON.stringify({ areas: [], entities: {} }));
       const visiting = visitRoom();
       await new Promise(resolve => setTimeout(resolve, 500));
-      readingBack.release();
+      moved.release();
       const answer = await (await visiting).json();
       expect(answer.code).toBe('ROOM_CHANGED');
       expect((await renaming).status).toBe(200);
@@ -480,16 +504,16 @@ run('room address reservations on PostgreSQL', () => {
   it.each(['world', 'universe'] as const)(
     'deletes a %s while a world in it changes address, without either request failing', async (kind) => {
       await emptyRoomWorld(async (at) => {
-        const checking = at.hold((key, method) => method === 'HEAD' && key === at.url);
+        const moving = at.hold(movesFolder);
         const renaming = at.rename();
-        await checking.inside;
+        await moving.inside;
         const id = at[kind].id;
         const deleting = { world: deleteWorld, universe: deleteUniverse }[kind](
           new NextRequest(`https://play.example.test/api/admin/${kind}s/${id}`, {
             method: 'DELETE', headers: { authorization: 'Bearer ' + process.env.ADMIN_API_TOKEN },
           }), { params: Promise.resolve({ id }) });
         await new Promise(resolve => setTimeout(resolve, 500));
-        checking.release();
+        moving.release();
         expect((await renaming).status).toBe(200);
         expect((await deleting).status).toBe(200);
       });

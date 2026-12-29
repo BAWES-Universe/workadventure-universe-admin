@@ -25,9 +25,10 @@ run('old room links on PostgreSQL', () => {
       ...process.env, PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: 'test',
       PLAY_URL: play, DEFAULT_DOMAIN: 'play.example.test',
     });
-    // Map storage with no files at all: nothing is built, so every address may change.
-    jest.spyOn(global, 'fetch').mockImplementation(async () =>
-      new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } }));
+    // Map storage with no files at all, so there is nothing to move and every address may change.
+    jest.spyOn(global, 'fetch').mockImplementation(async (input) => (String(input).endsWith('/move')
+      ? new Response('Source does not exist!', { status: 404 })
+      : new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } })));
     jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     owner = await prisma.user.create({ data: { uuid: randomUUID(), name: 'Link test' } });
   });
