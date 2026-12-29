@@ -499,7 +499,8 @@ export async function reconcileWake(itemId: string, now: Date = new Date(), { wa
     const rested = wake.restingUntil !== null && !resting;
     if (back || rested) {
       await prisma.brickWake.update({ where: { itemId }, data: { ...(back ? { awayUntil: now } : {}), ...(rested ? { restingUntil: null } : {}) } });
-      if (back && !arrivedAt) {
+      // With no room for an event there is no look yet: it is owed as what could not be heard (below), and comes when it can listen
+      if (back && !arrivedAt && room) {
         await noteCatchUp(itemId, now);
         arrivedAt = now;
       }

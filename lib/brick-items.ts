@@ -1935,11 +1935,15 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
       Object.assign(data, { state: 'done', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: lookedAgain ?? report.result ?? item.result, ...NOT_HELD, revision: { increment: 1 } });
       await endTaskCards(tx, item.botId, item.id, now);
     }
-    const updated = await tx.brickItem.update({ where: { id: item.id }, data });
+    let updated = await tx.brickItem.update({ where: { id: item.id }, data });
     // Only after it got somewhere (it raised something), so the next look starts past that and can't go round on the same ones
     // The final report may leave out what its message already carried, which was saved when the message went out
     const raisedSome = !!report.raised?.length || (canKeep(item, run) && !!readDeliveredReport(run.deliveredReport)?.raised?.length);
-    if (onApp && report.state === 'done' && report.more && raisedSome) await owedMore(tx, item.id, now);
+    if (onApp && report.state === 'done' && report.more && raisedSome) {
+      await owedMore(tx, item.id, now);
+      // The answer says when it looks next, as that was just set
+      updated = await tx.brickItem.findUniqueOrThrow({ where: { id: item.id } });
+    }
     // A reminder or a briefing tells the person on the first failure; a watch or a goal after a number of failures in a row that a
     // super admin sets. Told once as it reaches that number, never again for each failure after it.
     return { ok: true as const, item: viewOf(updated), applied: true, failuresInRow, tellPerson, askPerson };

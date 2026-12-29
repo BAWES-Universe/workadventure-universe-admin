@@ -354,7 +354,9 @@ run('an App wakes a Brick, in a real database', () => {
     const [first] = await claim(itemId, now);
     const stopped = (claimed: { runId: string; attempt: number }, raised: unknown[], at: Date) =>
       finishRun(claimed.runId, runReportSchema.parse({ attempt: claimed.attempt, state: 'done', outcome: 'quiet', result: 'Drafted', more: true, raised }), at);
-    await stopped(first, [{ source: 'gmail', ref: 'msg_1', state: 'new' }], now);
+    const answered = await stopped(first, [{ source: 'gmail', ref: 'msg_1', state: 'new' }], now);
+    // The answer already says when it looks again
+    expect(answered).toMatchObject({ ok: true, item: { nextDueAt: expect.anything() } });
     // Once the time in which what arrives is read together is over, with nothing new having come
     expect(await claim(itemId, new Date(now.getTime() + 4 * MIN))).toEqual([]);
     now = new Date(now.getTime() + 5 * MIN);
@@ -630,8 +632,13 @@ run('an App wakes a Brick, in a real database', () => {
     const payload = message(wafa);
     expect((await send(payload, { id })).status).toBe(503);
     expect(await wakeOf(itemId)).toMatchObject({ unheard: true, arrivedAt: null });
+    // Paid for already, and not yet taken: in the books once, as having woken nothing
+    expect((await send(payload, { id })).status).toBe(503);
+    expect(await booked([id])).toMatchObject([{ personId: wafa.id, detail: { woke: false } }]);
     await release();
     expect((await send(payload, { id })).status).toBe(204);
+    expect(await booked([id])).toHaveLength(1);
+    expect((await booked([id]))[0].detail).not.toHaveProperty('woke');
     expect(await wakeOf(itemId)).toMatchObject({ unheard: false, catchUp: false, arrivedAt: expect.any(Date) });
     const [claimed] = await claim(itemId);
     expect(claimed.wake!.arrivedAt).not.toBeNull();
@@ -644,7 +651,9 @@ run('an App wakes a Brick, in a real database', () => {
     const ghada = await person('ghada');
     const itemId = (await watch(ghada)).body.item.id;
     const release = await holdAccount(ghada.accountId);
-    for (let tries = 0; tries < 4; tries += 1) expect((await send(message(ghada))).status).toBe(503);
+    const lost = `evt_${randomUUID()}`;
+    for (let tries = 0; tries < 4; tries += 1) expect((await send(message(ghada), { id: lost })).status).toBe(503);
+    expect(await booked([lost])).toMatchObject([{ personId: ghada.id, detail: { woke: false } }]);
     await release();
     await wakeHousekeeping(later(MIN));
     const looked = await claim(itemId, later(MIN));
@@ -999,6 +1008,26 @@ run('an App wakes a Brick, in a real database', () => {
     expect(claimed.wake!.arrivedAt).toBeNull();
     await finish(claimed);
     expect(await prisma.brickWake.findUniqueOrThrow({ where: { itemId } })).toMatchObject({ awaySince: null, awayUntil: null, awaySignIn: false });
+  });
+
+  it('owes no look on signing in again while there is no room for an event, and looks once when there is', async () => {
+    const rima = await person('rima_room');
+    const itemId = (await watch(rima)).body.item.id;
+    const boss = await prisma.user.findUniqueOrThrow({ where: { uuid: `boss-${tag}` } });
+    const limit = (micros: number) => saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: micros }, boss.id);
+    await prisma.appConnection.update({ where: { id: rima.connectionId }, data: { signInLostAt: new Date(Date.now() - 20 * MIN) } });
+    await wakeHousekeeping();
+    await limit(0);
+    await prisma.appConnection.update({ where: { id: rima.connectionId }, data: { signInLostAt: null } });
+    await reconcileWake(itemId, later(MIN));
+    expect(await claim(itemId, later(MIN))).toEqual([]);
+    expect((await itemOf(itemId)).wake).toMatchObject({ arrivedAt: null, unheard: true });
+    await limit(1_000_000_000);
+    await reconcileWake(itemId, later(2 * MIN));
+    const looked = await claim(itemId, later(2 * MIN));
+    expect(looked).toMatchObject([{ wake: { away: { signedOut: true } } }]);
+    await finish(looked[0], later(2 * MIN));
+    expect(await claim(itemId, later(2 * MIN))).toEqual([]);
   });
 
   it('marks a gap the person did not have to sign in again for, and keeps the mark for a look that is tried again', async () => {

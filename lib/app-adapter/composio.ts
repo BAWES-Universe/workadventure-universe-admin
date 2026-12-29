@@ -71,6 +71,9 @@ export interface ComposioOptions {
 /** The provider allows 2,000 calls a minute for the whole account: a refused call is asked again after the wait it names, a few times. */
 const RETRIES = 3;
 const MAX_WAIT_MS = 5_000;
+/** Setting where events go: the whole of it when the caller names no time, and the least there must be left before a new secret is made. */
+const SECRET_MS = 60_000;
+const NEW_SECRET_MS = 15_000;
 
 /** The managed auth config found or made for each app, kept for the life of the process. */
 const managedAuthConfigs = new Map<string, string>();
@@ -355,12 +358,14 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
 
 
   /** A delete or a change that has no body to send on. 404: it is not there. */
-  async function change(method: 'DELETE' | 'PATCH', path: string, body?: Record<string, unknown>): Promise<Record<string, unknown> | 'gone'> {
+  async function change(method: 'DELETE' | 'PATCH', path: string, body?: Record<string, unknown>, timeoutMs = 30_000): Promise<Record<string, unknown> | 'gone'> {
+    // One limit for the request and every retry of it after a 429
+    const signal = AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, 30_000)));
     const response = await send(`${base}${path}`, () => ({
       method,
       headers: { ...(body ? { 'content-type': 'application/json' } : {}), 'x-api-key': options.apiKey },
       ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(30_000),
+      signal,
       redirect: 'error',
     }));
     if (response.status === 404) return 'gone';
@@ -401,10 +406,18 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       await change('DELETE', `/trigger_instances/manage/${encodeURIComponent(triggerId)}`);
     },
 
-    async signingSecret(url, held) {
+    async signingSecret(url, held, until = Date.now() + SECRET_MS) {
       const events = ['composio.trigger.message', 'composio.trigger.disabled'];
-      const subscribe = () => call('/webhook_subscriptions', { webhook_url: url, enabled_events: events, version: 'V3' });
-      const list = await call('/webhook_subscriptions', null);
+      // One end for the whole of it: the caller holds a lock that does not wait for a slow answer, and a secret made after it has let go would end the next one's
+      const left = () => until - Date.now();
+      const timeForANewOne = () => {
+        if (left() < NEW_SECRET_MS) throw new AdapterError('provider', 'Not enough time left to make a new signing secret');
+      };
+      const subscribe = () => {
+        timeForANewOne();
+        return call('/webhook_subscriptions', { webhook_url: url, enabled_events: events, version: 'V3' }, left());
+      };
+      const list = await call('/webhook_subscriptions', null, left());
       const current = readFields(list.items)[0];
       let subscription = current ?? (await subscribe());
       let made = !current;
@@ -414,7 +427,7 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         const missing = events.filter((event) => !has.includes(event));
         const id = str(current.id);
         // Only V3 events are read here, so an older subscription is moved to V3
-        if (id && (missing.length > 0 || current.version !== 'V3') && (await change('PATCH', `/webhook_subscriptions/${encodeURIComponent(id)}`, { webhook_url: url, enabled_events: [...has, ...missing], version: 'V3' })) === 'gone') {
+        if (id && (missing.length > 0 || current.version !== 'V3') && (await change('PATCH', `/webhook_subscriptions/${encodeURIComponent(id)}`, { webhook_url: url, enabled_events: [...has, ...missing], version: 'V3' }, left())) === 'gone') {
           subscription = await subscribe();
           made = true;
         }
@@ -423,7 +436,8 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       if (!id) throw new AdapterError('provider', 'Provider gave no id for the event address');
       // The provider shows the whole secret only when it makes it: a list answers a masked one, which signs nothing
       if (!made && held?.id === id) return { id, secret: held.secret };
-      const secret = str((made ? subscription : await call(`/webhook_subscriptions/${encodeURIComponent(id)}/rotate_secret`, {})).secret);
+      if (!made) timeForANewOne();
+      const secret = str((made ? subscription : await call(`/webhook_subscriptions/${encodeURIComponent(id)}/rotate_secret`, {}, left())).secret);
       if (!secret) throw new AdapterError('provider', 'Provider gave no signing secret');
       return { id, secret };
     },

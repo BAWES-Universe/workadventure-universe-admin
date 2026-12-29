@@ -294,4 +294,16 @@ describe('the real adapter speaks the provider as its docs say, against a preten
     const other = make([listed({ webhook_url: 'https://other.example/hook' })]);
     await expect(other.triggers!.signingSecret(url, null)).rejects.toThrow('another address');
   });
+
+  it('makes no new signing secret without the time to save it', async () => {
+    const url = 'https://orbit.example/api/apps/events';
+    const listed = answer({ items: [{ id: 'ws_1', webhook_url: url, enabled_events: ['composio.trigger.message', 'composio.trigger.disabled'], version: 'V3', secret: 'whsec_****' }] });
+    calls.length = 0;
+    const late = make([listed]);
+    await expect(late.triggers!.signingSecret(url, null, Date.now() + 5_000)).rejects.toThrow('Not enough time');
+    expect(calls).toHaveLength(1);
+    // The one already held needs none made
+    const held = make([answer({ items: [{ id: 'ws_1', webhook_url: url, enabled_events: ['composio.trigger.message', 'composio.trigger.disabled'], version: 'V3', secret: 'whsec_****' }] })]);
+    expect(await held.triggers!.signingSecret(url, { id: 'ws_1', secret: 'whsec_held' }, Date.now() + 5_000)).toEqual({ id: 'ws_1', secret: 'whsec_held' });
+  });
 });
