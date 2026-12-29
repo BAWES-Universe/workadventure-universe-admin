@@ -1,5 +1,6 @@
 import type { VoiceKeySummary } from '@/lib/voice-keys';
 import { voiceDoesLine } from '@/lib/voice-key-companies';
+import { VOICE_JOB_TITLES } from '../../components/ds/voice-model-picker';
 import { RECHECK_MINUTES } from '@/lib/key-recheck';
 import { count } from '../../components/ds';
 import { DOWN_PHRASE, names, sinceText } from './key-text';
@@ -44,11 +45,43 @@ export function voiceDownText(key: VoiceKeySummary): string {
 /** The line under "If this is down" for a voice key: there is no other voice to move to. */
 export const VOICE_IF_DOWN = 'Bricks reply in text until it’s back. No other voice is used.';
 
+/** "Listens: Scribe v1 · Speaks: Eleven Flash v2.5, Eleven v3": the models on the key, by job. */
+export const keyModelsLine = (key: Pick<VoiceKeySummary, 'models'>) =>
+  VOICE_JOB_TITLES.map(({ kind, title }) => {
+    const list = key.models.filter((model) => model.kind === kind).map((model) => model.label || model.id);
+    return list.length === 0 ? null : `${title}: ${list.join(', ')}`;
+  })
+    .filter(Boolean)
+    .join(' · ');
+
+/** A model of the key by its "kind:id", as people read it; the id when the key no longer lists it. */
+const modelName = (key: Pick<VoiceKeySummary, 'models'>, entry: string) => {
+  const model = key.models.find((model) => `${model.kind}:${model.id}` === entry);
+  return model?.label || model?.id || entry.slice(entry.indexOf(':') + 1);
+};
+
+/**
+ * The universes that would be pulled by saving the key with only the `kept` models ("kind:id"): those that may use only
+ * models taken off. Each with its line above Save: "Plugn may only use Eleven Turbo v2.5, so saving pulls this key from
+ * Plugn. Concierge there replies in text."
+ */
+export function pulledBySaving(key: Pick<VoiceKeySummary, 'models' | 'lentTo'>, kept: string[]): { universeId: string; text: string }[] {
+  return key.lentTo
+    .filter((lent) => lent.models && lent.models.length > 0 && !lent.models.some((entry) => kept.includes(entry)))
+    .map((lent) => {
+      const bots = lent.bots.map((bot) => bot.name);
+      const after = bots.length === 0 ? '' : ` ${names(bots)} there ${bots.length === 1 ? 'replies' : 'reply'} in text.`;
+      return {
+        universeId: lent.universeId,
+        text: `${lent.universeName} may only use ${names(lent.models!.map((entry) => modelName(key, entry)))}, so saving pulls this key from ${lent.universeName}.${after}`,
+      };
+    });
+}
+
 /** "All models", or "Only Scribe v1, Eleven Flash v2.5" for a lend that names some. */
 export function lentModelsLine(key: VoiceKeySummary, lent: VoiceLent): string {
   if (!lent.models) return 'All models';
-  const label = (entry: string) => key.models.find((model) => `${model.kind}:${model.id}` === entry);
-  return `Only ${lent.models.map((entry) => label(entry)?.label || label(entry)?.id || entry.slice(entry.indexOf(':') + 1)).join(', ')}`;
+  return `Only ${lent.models.map((entry) => modelName(key, entry)).join(', ')}`;
 }
 
 /** One bot under a lend: "Sales Researcher · Eleven Flash v2.5 · 186 voice replies". */
