@@ -6,7 +6,7 @@
  */
 import { prisma } from '@/lib/db';
 import { LIMIT_RANGES, RUN_TRIES } from '@/lib/bot-limit-values';
-import { hasMachineDetail, hasSecretShape } from '@/lib/computer-redact';
+import { HIDDEN_LINE, hasMachineDetail, hasSecretShape, redactFileText } from '@/lib/computer-redact';
 import { goalStopOf } from '@/lib/computer-values';
 
 const ANSWER_MAX = 4000;
@@ -14,13 +14,15 @@ const OVER = ['done', 'stopped', 'failed'];
 /** The longest a job's own report waits for its check: every try a run has, each as long as a run can ever be set to. */
 const CHECK_HOLD_MS = RUN_TRIES * LIMIT_RANGES.bricks.longestRun.max * 60_000;
 
-/** The computer's answer as it is kept on a check's job: line by line, leaving out any line that looks like a secret or a path inside the machine. Null when nothing is left. */
+/**
+ * The computer's answer as it is kept on a check's job: line by line, leaving out any line that looks like a secret or a path inside the machine.
+ * The whole answer is read first as a file from the machine is (a password written as a setting, a key over several lines). Null when nothing is left.
+ */
 export function runAnswerText(answer: string): string | null {
-  const kept = answer
-    .replace(/\[\[[^\]]*\]\]/g, ' ')
+  const kept = redactFileText(answer.replace(/\[\[[^\]]*\]\]/g, ' '))
     .split('\n')
     .map((line) => line.trim())
-    .filter((line) => line !== '' && !hasSecretShape(line) && !hasMachineDetail(line))
+    .filter((line) => line !== '' && line !== HIDDEN_LINE && !hasSecretShape(line) && !hasMachineDetail(line))
     .join('\n')
     .slice(0, ANSWER_MAX);
   return kept || null;
@@ -37,9 +39,10 @@ export async function checkResultOf(jobId: string, now: Date = new Date()): Prom
   if (!job?.runId) return {};
   // Over once everything its end does is finished, the hand-over of what it made included
   const over = OVER.includes(job.status) && job.endClosedAt !== null;
-  let answer = job.runAnswer;
+  // Given only once the job is over and finished well: until then its files are not known, and nothing notes that the check read it
+  let answer = over && job.status === 'done' ? job.runAnswer : null;
   if (job.endToldAt || (job.endedAt && now.getTime() - job.endedAt.getTime() >= CHECK_HOLD_MS)) answer = null;
-  else if (over && job.status === 'done' && answer) {
+  else if (answer) {
     if ((await prisma.computerJobFile.count({ where: { jobId, resultId: { not: null }, deliveredAt: null } })) > 0) answer = null;
     // Told meanwhile: nothing is noted and nothing is given
     else if ((await prisma.computerJob.updateMany({ where: { id: jobId, endToldAt: null }, data: { checkReadAt: now } })).count === 0) answer = null;

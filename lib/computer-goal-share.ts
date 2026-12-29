@@ -30,10 +30,11 @@ export async function computerMonth(personId: string, now: Date): Promise<{ tota
 /** What goals and tasks have taken of this person's computer month: what their jobs cost so far, and the room running ones hold. */
 async function takenByGoals(personId: string, now: Date): Promise<number> {
   const { start, end } = monthOf(now);
+  // A line in the books says itself which run it was for (`detail.runId`), so it still counts once its Brick and its job are purged
   const rows = await prisma.$queryRaw<{ micros: bigint | null }[]>`
     SELECT (
-      COALESCE((SELECT SUM(e."cost_micros") FROM "meter_events" e JOIN "computer_jobs" j ON j."id" = e."job_id"
-        WHERE j."person_id" = ${personId} AND j."run_id" IS NOT NULL AND e."pool" = 'computer' AND e."payer_kind" = 'universe'
+      COALESCE((SELECT SUM(e."cost_micros") FROM "meter_events" e LEFT JOIN "computer_jobs" j ON j."id" = e."job_id"
+        WHERE (j."run_id" IS NOT NULL OR e."detail"->>'runId' IS NOT NULL) AND e."pool" = 'computer' AND e."payer_kind" = 'universe'
           -- what was given back is charged to nobody, here as in the person's month
           AND e."person_key" = ${`person:${personId}`}
           AND e."occurred_at" >= ${start} AND e."occurred_at" < ${end}), 0)
@@ -42,6 +43,12 @@ async function takenByGoals(personId: string, now: Date): Promise<number> {
           -- a job that is over and whose time is already in the books still holds its room for a moment: it is counted once
           AND NOT (j."status" IN ('done', 'stopped', 'failed') AND r."reservation_key" = j."reservation_key"
             AND EXISTS (SELECT 1 FROM "meter_events" x WHERE x."event_id" = 'computer:' || j."id" || ':time'))), 0)
+      -- a paused stretch whose room is settled and whose line is not in the books yet (as the person's month counts it)
+      + COALESCE((SELECT SUM(r."settled_micros") FROM "computer_job_pauses" p
+          JOIN "meter_reservations" r ON r."reservation_key" = p."room_key" JOIN "computer_jobs" j ON j."id" = p."job_id"
+        WHERE j."person_id" = ${personId} AND j."run_id" IS NOT NULL AND p."booked_at" IS NULL AND r."state" = 'settled'
+          AND r."person_key" = ${`person:${personId}`} AND p."at" >= ${start} AND p."at" < ${end}
+          AND NOT EXISTS (SELECT 1 FROM "meter_events" x WHERE x."event_id" = 'computer:' || p."job_id" || ':time:' || p."n")), 0)
     )::bigint AS micros`;
   return Number(rows[0]?.micros ?? 0);
 }

@@ -15,7 +15,13 @@ jest.mock('@/lib/computer-run-answer', () => {
   return { ...actual, markCheckTold: jest.fn(actual.markCheckTold), runsHoldingReports: jest.fn(actual.runsHoldingReports) };
 });
 
+jest.mock('@/lib/computer-goal-share', () => {
+  const actual = jest.requireActual('@/lib/computer-goal-share');
+  return { ...actual, runMayUseComputer: jest.fn(actual.runMayUseComputer) };
+});
+
 import { prisma } from '@/lib/db';
+import { runMayUseComputer } from '@/lib/computer-goal-share';
 import { createBrick } from '@/lib/brick-create';
 import { changeItem, claimDueRuns, createItem, finishRun, markDelivered } from '@/lib/brick-items';
 import { allowComputerFromScreen, didByBrick } from '@/lib/brick-item-screens';
@@ -28,7 +34,9 @@ import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/compute
 import { finishJob, finishJobUnder, giveComputer, renewJob, startJob } from '@/lib/computer';
 import { GOAL_STOP_WORDS } from '@/lib/computer-values';
 import { keepReportTold, reportsToTell } from '@/lib/computer-report';
-import { checkResultOf, markCheckTold, runsHoldingReports } from '@/lib/computer-run-answer';
+import { checkResultOf, markCheckTold, runAnswerText, runsHoldingReports } from '@/lib/computer-run-answer';
+import { goalsHaveComputerTime } from '@/lib/computer-goal-share';
+import { recordGrant } from '@/lib/meter-grants';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -161,6 +169,19 @@ run('goals and the computer', () => {
     await used(sara, before.id, 310_000);
     await finishJob(askedId, 'done', minutes(63));
     expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: inLineId } })).toMatchObject({ status: 'stopped', endedBy: 'rule', endNote: GOAL_STOP_WORDS.goals_time, startedAt: null });
+    // The same run asking again hears the goal's own stop, not a rule the person never said, and its one job is kept
+    expect(await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(64))).toEqual({ ok: false, reason: 'goals_time' });
+    expect(await prisma.computerJob.count({ where: { id: inLineId } })).toBe(1);
+  });
+
+  it('leaves a job running when its person takes the computer while the goal is being looked at', async () => {
+    const { jobId } = await checkJob('huda');
+    jest.mocked(runMayUseComputer).mockImplementationOnce(async () => {
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'waiting', waitingFor: 'answer', control: 'person', controlGeneration: { increment: 1 } } });
+      return 'goals_time';
+    });
+    expect(await renewJob(jobId, minutes(62))).not.toMatchObject({ reason: 'rule' });
+    expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'waiting', control: 'person', endedBy: null, endNote: null });
   });
 
   it('lets a check the goal sets for itself follow the goal’s yes, and takes it back with the goal’s', async () => {
@@ -520,6 +541,15 @@ run('goals and the computer', () => {
     expect((await memberUsage(sara.id, NOW)).computer?.canAskForMore).toBe(true);
   });
 
+  it('asks for nothing while running extra usage already covers the waiting job', async () => {
+    const mona = await person('mona');
+    const chat = await prisma.computerJob.create({ data: { botId: mona.brickId, personId: mona.id, title: 'Mine', status: 'done', endedAt: NOW, endToldAt: NOW } as never });
+    await used(mona, chat.id, 1_200_000);
+    await prisma.computerJob.create({ data: { botId: mona.brickId, personId: mona.id, title: 'Next', status: 'queued', queuedFor: 'allowance' } as never });
+    await recordGrant({ grantKey: `grant-${mona.id}`, personId: mona.id, settlement: 'gift', multiplier: 2, noLimit: false, startsAt: minutes(-1), endsAt: minutes(600), givenById: mona.id });
+    expect((await memberUsage(mona.id, NOW)).computer?.canAskForMore).toBe(false);
+  });
+
   it('keeps the month’s warning for a reader that says it, and passes it on when its job can never be told', async () => {
     const sara = await person('sara');
     const finished = async (at: number) => {
@@ -541,5 +571,38 @@ run('goals and the computer', () => {
     expect((await mine(second, 50))?.timeWarning).toBeUndefined();
     await prisma.computerJob.delete({ where: { id: first } });
     expect((await mine(second, 51))?.timeWarning).toBe(true);
+  });
+
+  it('keeps no password the computer wrote into its answer', () => {
+    expect(runAnswerText('KWD 96 on Pegasus.\nPassword: example-value\nAPI_KEY = "not-a-real-one"')).toBe('KWD 96 on Pegasus.');
+  });
+
+  it('still counts what a goal used once its job is purged with its Brick', async () => {
+    const { who, jobId } = await checkJob('lama');
+    await prisma.meterEvent.create({
+      data: { eventId: `used-${randomUUID()}`, kind: 'computer_time', pool: 'computer', occurredAt: NOW, personKey: `person:${who.id}`, personId: who.id, botId: who.brickId, brick: true, payerKind: 'universe', route: 'computer', jobId, quantity: BigInt(1), unit: 'second', costMicros: BigInt(310_000), basis: 'measured', detail: { runId: 'run-of-a-goal' } },
+    });
+    await saveServerLimits({ bricks: { goalsComputerShare: 30 } }, 'admin');
+    await prisma.computerJob.delete({ where: { id: jobId } });
+    expect(await goalsHaveComputerTime(who.id, minutes(63))).toBe(false);
+  });
+
+  it('counts a paused stretch of a goal’s job before its line is in the books', async () => {
+    const { who, jobId } = await checkJob('dana');
+    await saveServerLimits({ bricks: { goalsComputerShare: 30 } }, 'admin');
+    expect(await goalsHaveComputerTime(who.id, minutes(63))).toBe(true);
+    const roomKey = `paused-${randomUUID()}`;
+    await prisma.meterReservation.create({ data: { reservationKey: roomKey, personKey: `person:${who.id}`, personId: who.id, botId: who.brickId, jobId, amountMicros: BigInt(310_000), settledMicros: BigInt(310_000), state: 'settled', expiresAt: minutes(70), closedAt: minutes(62) } });
+    await prisma.computerJobPause.create({ data: { jobId, n: 1, why: 'person', roomKey, at: minutes(62) } });
+    expect(await goalsHaveComputerTime(who.id, minutes(63))).toBe(false);
+  });
+
+  it('says when a month that ran out starts again from when it ran out, not from when that is read', async () => {
+    const { jobId } = await checkJob('reem');
+    const ran = new Date('2026-11-30T20:00:00Z');
+    await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'stopped', endedBy: 'allowance', endedAt: ran, endClosedAt: ran, runId: null } });
+    const read = async (at: Date) => (await reportsToTell(500, at, { accepts: ['time_warning'] })).find((one) => one.jobId === jobId);
+    expect((await read(new Date('2026-11-30T20:05:00Z')))?.renewsAt).toBe('2026-12-01T00:00:00.000Z');
+    expect(await read(new Date('2026-12-01T09:00:00Z'))).not.toHaveProperty('renewsAt');
   });
 });

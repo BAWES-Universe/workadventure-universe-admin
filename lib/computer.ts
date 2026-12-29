@@ -60,7 +60,7 @@ import { epochMatches, leaseUntil, lockJob, lockJobRow, noEndingWhere, ownerWher
 import { POOL_BUSY_WORDS } from '@/lib/task-receipt-words';
 import { recordRefundObligationsForBrick, sweepRefundObligations } from '@/lib/computer-refunds';
 import { decidePendingForPurge, decideRunnerFinish, lockPerson, readGiveBackLimits, writeDecision, writeOrbitDecision, markDeliveredLate, noteEffectSettled, sweepGiveBackDecisions, sweepLateEvidence, type Verdict } from '@/lib/computer-giveback';
-import { GOAL_STOP_WORDS, type GoalStop,
+import { GOAL_STOP_WORDS, goalStopOf, type GoalStop,
   AFTER_TAKE_OVER,
   HOLDS_MACHINE,
   PERSON_ONLY,
@@ -1620,6 +1620,9 @@ async function tryNewJob(input: StartInput, now: Date, created: { id: string }):
   }
   // The same, seen after that ask stopped the job and before it took it away
   if (job.status === 'stopped' && job.endedBy === 'rule' && job.startedAt === null) {
+    // A goal or task stopped between this start's first look and its first try: refused as that first look would have refused it
+    const stop = goalStopOf(job);
+    if (stop) return refuseReused(input.botId, job, { ok: false, reason: stop }, { id: job.id, status: 'stopped', endedBy: 'rule', startedAt: null });
     const words = (await ruleWordsOf(input.botId, input.personId, now, job.id)) ?? 'A rule you said stopped this job';
     return refuseReused(input.botId, job, { ok: false, reason: 'rule', words }, { id: job.id, status: 'stopped', endedBy: 'rule', startedAt: null });
   }
@@ -1748,6 +1751,12 @@ async function reuseJob(botId: string, where: Prisma.ComputerJobWhereUniqueInput
       const words = await ruleWordsOf(botId, owner, now, jobId);
       return words !== null ? { ok: false, reason: 'rule', words } : { ok: false, reason: 'not_set' };
     }
+  }
+  // A goal or task's job that Orbit's own stop ended before it ran is answered as that stop, never as a rule the person said. It is
+  // kept: the run started this one job, and its report says why it ended
+  if (found.status === 'stopped' && found.endedBy === 'rule' && found.startedAt === null) {
+    const stop = goalStopOf(found);
+    if (stop) return { ok: false, reason: stop };
   }
   // A job a rule the person said has just stopped at the start (it never ran), seen before the ask that stopped it took it away: the same
   // answer as that ask. A job that ran and was stopped later by a rule is over like any other and is returned as it stands, never removed
@@ -2695,8 +2704,9 @@ export async function renewJob(
   if (may !== 'ok' && !(may === 'goals_time' && first.status === 'waiting')) {
     const words = GOAL_STOP_WORDS[may];
     const report: EndReport = {};
-    await endJob(jobId, 'stopped', 'rule', now, true, undefined, true, null, false, { owner: { epoch: first.ownerEpoch }, refusal: {}, note: words }, report);
-    return refusedAnswer(report, { ok: false, reason: 'rule', words } as const);
+    await endJob(jobId, 'stopped', 'rule', now, true, undefined, true, null, false, { owner: { epoch: first.ownerEpoch }, brick: true, generation: first.controlGeneration, refusal: {}, note: words }, report);
+    // The person took the computer while the goal was looked at: nothing was written, their job runs on, and it is renewed below
+    if (!report.notBrick && !(report.stale && !report.superseded)) return refusedAnswer(report, { ok: false, reason: 'rule', words } as const);
   }
   const settings = await getMeterSettings();
   const moreMicros = roomFor(settings.renewMinutes, provider ? provider.microsPerMinute() : null);

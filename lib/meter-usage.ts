@@ -2,6 +2,8 @@ import { prisma } from '@/lib/db';
 import { getMeterSettings, getMeterSettingsStrict } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
+import { getComputerProvider } from '@/lib/computer-provider';
+import { roomFor } from '@/lib/computer-values';
 import { openRequestFor } from '@/lib/meter-requests';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { monthOf, nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
@@ -119,6 +121,20 @@ async function waitsForMonth(personId: string): Promise<boolean> {
   return !!found;
 }
 
+/**
+ * Whether one of their waiting jobs still needs more than the month has left: its room to run and, when a model call is what paused it, that
+ * call too (lib/computer-limit-pause reads the same). A job stays in line for a moment after enough arrived, and nothing is asked for it then.
+ */
+async function waitsForMore(personId: string, availableMicros: number, renewMinutes: number): Promise<boolean> {
+  const jobs = await prisma.computerJob.findMany({ where: { personId, status: 'queued', OR: [{ queuedFor: 'allowance' }, { queuedFor: 'paused', pausedWhy: 'allowance' }] }, select: { id: true, pauses: true }, orderBy: { createdAt: 'asc' }, take: 20 });
+  const run = roomFor(renewMinutes, getComputerProvider()?.microsPerMinute() ?? null);
+  for (const job of jobs) {
+    const pause = job.pauses > 0 ? await prisma.computerJobPause.findUnique({ where: { jobId_n: { jobId: job.id, n: job.pauses } }, select: { blockedKind: true, blockedMicros: true } }) : null;
+    if (run + (pause?.blockedKind === 'call' ? Number(pause.blockedMicros ?? 0) : 0) > availableMicros) return true;
+  }
+  return false;
+}
+
 /** A job of theirs that the month's end stopped, this month. */
 async function stoppedByMonth(personId: string, now: Date): Promise<boolean> {
   const found = await prisma.computerJob.findFirst({ where: { personId, status: 'stopped', endedBy: 'allowance', endedAt: { gte: monthOf(now).start } }, select: { id: true } });
@@ -173,6 +189,8 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
       const available = allowance.unlimited ? 0 : Math.max(0, (allowance.leftMicros ?? 0) - held);
       const left = allowance.unlimited ? 1 : total > 0 ? Math.min(1, Math.max(0, available / total)) : 0;
       const words = allowance.unlimited ? 'plenty' : usageWords(left);
+      // With extra usage running the job may only not have started yet: then what it needs is looked at
+      const short = waits && !allowance.unlimited && (!grant || (await waitsForMore(personId, available, settings.renewMinutes)));
       const inProgress = await prisma.meterReservation.aggregate({ where: { personKey: `person:${personId}`, state: 'held', expiresAt: { gt: now } }, _sum: { amountMicros: true } });
       computer = {
         left,
@@ -181,7 +199,7 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
         unlimited: allowance.unlimited,
         asked,
         // A little left can still be too little for a job: one that waits for the month, or that its end stopped, can ask too
-        canAskForMore: words === 'out' || (!allowance.unlimited && (waits || (!grant && words !== 'plenty' && (await stoppedByMonth(personId, now))))),
+        canAskForMore: words === 'out' || (!allowance.unlimited && (short || (!grant && words !== 'plenty' && (await stoppedByMonth(personId, now))))),
         ...(allowance.unlimited ? {} : { kind: 'monthly' as const, availableMicros: available, totalMicros: total, inProgressMicros: Number(inProgress._sum.amountMicros ?? 0), renewsAt: nextMonthStart(now).toISOString(), unavailable: false as const }),
       };
     }

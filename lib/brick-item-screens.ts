@@ -182,6 +182,7 @@ export async function allowComputerFromScreen(ownerId: string, brickId: string, 
     const moved = await tx.brickItem.updateMany({ where: { id: item.id, ownerId, ...(allowed ? { revision } : {}) }, data });
     if (moved.count === 0) return changed;
     await tx.brickItem.updateMany({ where: { parentId: item.id, ownerId, kind: { not: 'reminder' } }, data });
-    return { ok: true as const, item: viewOf({ ...item, ...data }) };
+    // The row as it now stands: an edit saved while this waited for the lock is in the answer
+    return { ok: true as const, item: viewOf(await tx.brickItem.findUniqueOrThrow({ where: { id: item.id } })) };
   });
 }

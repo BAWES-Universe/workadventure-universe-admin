@@ -474,7 +474,7 @@ export async function giveBackModelCalls(jobId: string, personId: string, now: D
 /** The figures of a finished call go to the books once, and its room is settled. Safe to say twice. Not for a call nobody authorized. */
 export async function settleModelCall(jobId: string, callId: string, facts: CallFacts, now: Date = new Date()): Promise<{ ok: true } | { ok: false; reason: 'unknown_call' }> {
   if (!CALL_ID.test(callId)) return { ok: false, reason: 'unknown_call' };
-  const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { id: true, botId: true, personId: true, status: true, endedBy: true } });
+  const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { id: true, botId: true, personId: true, status: true, endedBy: true, runId: true } });
   if (!job) return { ok: false, reason: 'unknown_call' };
   const reservation = await prisma.meterReservation.findUnique({ where: { reservationKey: callRoomKey(job.id, callId) } });
   // A call on the owner's own key took no room, so there is none to find: it is still recorded. Anything else with no room was never authorized
@@ -491,7 +491,7 @@ export async function settleModelCall(jobId: string, callId: string, facts: Call
   // ...and only a call of the job's last stretch: one authorized before the job was paused stays the person's, whenever it reports
   const givenBack = !paidByOther && givenBackJob(job.status, job.endedBy) && (await callInLastStretch(job.id, callId));
   const givenBackDetail = givenBack ? { givenBack: true, forPersonId: job.personId } : {};
-  const reportedDetail = { ...(facts.tokens ? { tokens: facts.tokens } : {}), ...(facts.cutShort ? { cutShort: true } : {}), ...(overrun > 0 ? { overrunMicros: overrun } : {}), ...givenBackDetail };
+  const reportedDetail = { ...(facts.tokens ? { tokens: facts.tokens } : {}), ...(facts.cutShort ? { cutShort: true } : {}), ...(overrun > 0 ? { overrunMicros: overrun } : {}), ...(job.runId ? { runId: job.runId } : {}), ...givenBackDetail };
   // Credit given on purpose (a gift for computers) is drawn first, before the event is written, so the allowance never counts what credit paid:
   // asked twice it is the same draw. A call on the owner's own key, with no price known, or on a job that failed on our side draws nothing
   if (!givenBack && !paidByOther && cost !== null && cost > 0) await drawComputerCredit({ eventId, personId: job.personId, botId: job.botId, jobId: job.id, costMicros: cost, chargeClass: 'computer_model' }, now);

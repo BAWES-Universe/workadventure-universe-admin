@@ -420,7 +420,8 @@ export async function goalIsOn(tx: Tx, goalId: string): Promise<boolean> {
 const NOT_HELD = { heldSince: null, heldToldAt: null, heldNoticeAt: null, heldNoUsage: false } as const;
 
 /** Whatever takes an item out of "on", or sets its time afresh, ends a snoozed occurrence: nothing is snoozed and the recurrence stands alone. */
-const NOT_SNOOZED = { regularDueAt: null, snoozedUntil: null, computerWaitSince: null } as const;
+const UNSNOOZED = { regularDueAt: null, snoozedUntil: null } as const;
+const NOT_SNOOZED = { ...UNSNOOZED, computerWaitSince: null } as const;
 
 /** What the person's answer, or the end of the goal, does to its open question: none is open, none is owed. */
 const NOT_ASKING = { askKind: null, askRunId: null, askToldAt: null } as const;
@@ -1422,6 +1423,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           WHERE i."id" = ${id} AND i."state" = 'on' AND i."next_due_at" <= ${now}
             AND b."enabled" = true AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
             ${ofKinds}
+            -- Asked again here: the owner may have taken the computer since the list was read
+            AND NOT (${computerHeld})
           FOR UPDATE OF i SKIP LOCKED`);
         if (!locked.length) return null;
         // A later check cannot use a stale checkpoint while the previous run is delivering, reporting or awaiting recovery.
@@ -1458,7 +1461,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
               waits = !room.ok && !!room.noUsage === item.heldNoUsage;
             }
           }
-          await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...NOT_SNOOZED, ...(waits ? {} : NOT_HELD) } });
+          // Put off to the next hours, not run: a wait for the computer is still to be said by the run that does happen
+          await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...UNSNOOZED, ...(waits ? {} : NOT_HELD) } });
           return null;
         }
 

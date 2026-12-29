@@ -518,6 +518,12 @@ async function lateReports(size: number, now: Date): Promise<Report[]> {
   return out;
 }
 
+/** When the month that ran out at `ranOutAt` starts again, however late the report is read; left out once that has passed. */
+function renewal(ranOutAt: Date, now: Date): { renewsAt?: string } {
+  const at = nextMonthStart(ranOutAt);
+  return at > now ? { renewsAt: at.toISOString() } : {};
+}
+
 /** What Brick is to say about jobs the person's month or a limit paused, to a reader that understands those kinds. Isolated like the follow-up: a failure here never holds an ending or a wait. */
 async function tellingReportsSafely(size: number, now: Date, accepts: readonly string[]): Promise<Report[]> {
   const kinds = TELLING_KINDS.filter((kind) => accepts.includes(kind));
@@ -557,7 +563,7 @@ async function tellingReportsSafely(size: number, now: Date, accepts: readonly s
         givenBack: false,
         ...(one.kind === 'paused' && one.why ? { pausedWhy: one.why } : {}),
         // The month ran out: when it starts again, so Brick can offer to remind them then
-        ...(one.kind === 'paused' && one.why === 'allowance' ? { renewsAt: nextMonthStart(now).toISOString() } : {}),
+        ...(one.kind === 'paused' && one.why === 'allowance' ? renewal(one.createdAt, now) : {}),
         // The pause took the screen back from the person (section 7): the held-screen line is said in place of the usual pause line
         ...(one.kind === 'paused' && one.heldScreen ? { heldScreen: true } : {}),
       });
@@ -695,7 +701,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       handed: kind === 'done' ? (cardsOf.get(job.id) ?? []).map((card) => ({ id: card.id, name: card.name, bytes: card.bytes, mime: card.mime })) : [],
       givenBack,
       ...(pendingRefund > 0 ? { refundPendingMicros: pendingRefund } : {}),
-      ...(kind === 'month' ? { renewsAt: nextMonthStart(now).toISOString() } : {}),
+      ...(kind === 'month' ? renewal(job.endedAt ?? now, now) : {}),
       ...(kind === 'rule' && goalStopOf(job) ? { goalStop: goalStopOf(job)! } : {}),
       ...(kind === 'done' && job.runId && job.runAnswer ? { answer: job.runAnswer } : {}),
     });
