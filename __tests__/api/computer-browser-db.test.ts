@@ -383,6 +383,35 @@ run('“Open browser”, in a real database', () => {
     expect((await jobsOf(sara.brickId))[0]).toMatchObject({ status: 'waiting', control: 'person' });
   });
 
+  it('looks at the computer’s hands again as it writes the ending: a change begun since the pick keeps the session', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    await saveServerLimits({ bricks: { browserIdleMinutes: 15 } }, 'admin');
+    let lease = 60_000;
+    // The sign-ins are read between the sweep's pick and its ending: the change of hands starts there
+    during = async (command) => {
+      if (command.includes('owner-signins')) await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'returning', controlLeaseUntil: new Date(Date.now() + lease) } });
+    };
+    expect(await sweepBrowserSessions(minutes(20))).toBe(0);
+    expect((await jobsOf(sara.brickId))[0]).toMatchObject({ status: 'waiting', control: 'person' });
+    // A change nobody is leading any more does not keep it
+    await prisma.brickComputer.update({ where: { botId: sara.brickId }, data: { controlState: 'human_ready' } });
+    lease = -1000;
+    expect(await sweepBrowserSessions(minutes(20))).toBe(1);
+    expect((await jobsOf(sara.brickId))[0]).toMatchObject({ status: 'stopped', endedBy: 'person' });
+  });
+
+  it('counts a tap on Open browser as use of one already open, and counts no time for it', async () => {
+    const sara = await person('sara');
+    await openBrowser(sara.brickId, sara.id, 'Browser', NOW);
+    await saveServerLimits({ bricks: { browserIdleMinutes: 15 } }, 'admin');
+    const before = (await jobsOf(sara.brickId))[0];
+    expect((await openBrowser(sara.brickId, sara.id, 'Browser', minutes(20))).ok).toBe(true);
+    expect(await sweepBrowserSessions(minutes(21))).toBe(0);
+    const after = (await jobsOf(sara.brickId))[0];
+    expect(after).toMatchObject({ status: 'waiting', browserUsedAt: minutes(20), secondsRun: before.secondsRun, stretchStarted: before.stretchStarted });
+  });
+
   it('takes the screen back before it closes one whose screen is gone, so a screen that returns is never closed under them', async () => {
     const sara = await person('sara');
     await openBrowser(sara.brickId, sara.id, 'Browser', NOW);

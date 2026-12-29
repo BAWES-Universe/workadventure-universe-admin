@@ -3391,6 +3391,8 @@ interface EndGuard {
   cutoffRequired?: boolean;
   /** What the job must still match, looked at before anything is shut down and again in the write that lands the ending: what a sweep selected it on (someone may have used it since), or that an opening never handed its screen over. */
   still?: Prisma.ComputerJobWhereInput;
+  /** The idle sweep's close: written only while no change of the computer's hands is being led, read under its row's lock in the transaction that writes it (`deferred` otherwise). */
+  handsSettled?: boolean;
   /** A sweep's ending: the values the job was selected on. It is written only if the job, read again under its lock, still has every one of them (status, control, control generation, owner epoch, lease version, hand-over count) and the condition it was selected for still holds at that moment: the wait is still past its limit (`unansweredBefore`), the reservation is still held and expired as it was seen (`lease`). Anything else is skipped (`deferred`) and judged again next pass. */
   observed?: { status: string; control: string; controlGeneration: number; ownerEpoch: number; leaseVersion: number; handoverSeq: number; unansweredBefore?: Date; lease?: { key: string; expiresAt: Date } };
   /** The runner's sentence about why it could not go on: written in the very write that ends the job, so a take-over that wins leaves no note behind. */
@@ -3686,10 +3688,17 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       ended = written;
     } else {
       // A Resume of the job that is still pending is settled from the job as it stands BEFORE the ending, in the same commit (N23; a job that ran and then ended too)
-      ended = await prisma.$transaction(async (tx) => {
+      const botId = job.botId;
+      const written = await prisma.$transaction(async (tx) => {
+        if (guard.handsSettled && !(await lockSettledHands(tx, jobId, botId))) return null;
         await settlePendingResumesIn(tx, jobId);
         return tx.computerJob.updateMany({ where, data: endData });
       });
+      if (!written) {
+        report.deferred = true;
+        return;
+      }
+      ended = written;
     }
   }
   // Someone else ended it between the read and the write: that one counts and settles
@@ -5260,7 +5269,11 @@ export async function openBrowser(botId: string, ownerId: string, title: string,
     const open = live.find((job) => job.route === 'browser');
     // Another tap is opening it right now: still queued, or made a moment ago and its screen not handed over yet. One left like that for longer died half way, and this tap finishes it
     if (open && (open.status === 'queued' || (open.browserUsedAt === null && open.createdAt.getTime() > Date.now() - BROWSER_STRAY_MS))) return null;
-    if (open) return { id: open.id, fresh: false, used: open.browserUsedAt !== null };
+    if (open) {
+      // Coming back to it is using it: the idle close counts from this tap. The counted time is not touched
+      await tx.computerJob.updateMany({ where: { id: open.id, status: { in: ['running', 'waiting'] }, browserUsedAt: { not: null, lt: now } }, data: { browserUsedAt: now } });
+      return { id: open.id, fresh: false, used: open.browserUsedAt !== null };
+    }
     if (live.some((job) => job.status !== 'queued')) return null;
     const made = await tx.computerJob.create({ data: { botId, personId: ownerId, title: title.trim().slice(0, 200) || 'Browser', route: 'browser', expectedMicros: BigInt(0), startAckedAt: now } });
     return { id: made.id, fresh: true, used: false };
@@ -5429,6 +5442,18 @@ function afterAnswer(work: Promise<unknown>): void {
   }
 }
 
+/**
+ * The job's row, then the computer's, both locked, and true when nobody is leading a change of the computer's hands (its lease, by the clock at this moment). The computer's row
+ * is taken with SKIP LOCKED, in the order `handBackWhenScreenGone` takes them: one that is busy is left for the next sweep.
+ */
+async function lockSettledHands(tx: Prisma.TransactionClient, jobId: string, botId: string): Promise<boolean> {
+  if (!(await lockJobRow(tx, jobId))) return false;
+  const locked = await tx.$queryRaw<Array<{ one: number }>>(Prisma.sql`SELECT 1 AS one FROM "brick_computers" WHERE "bot_id" = ${botId} FOR UPDATE SKIP LOCKED`);
+  if (locked.length !== 1) return false;
+  const row = await tx.brickComputer.findUnique({ where: { botId }, select: { controlState: true, controlLeaseUntil: true } });
+  return !((row?.controlState === 'fencing' || row?.controlState === 'returning') && row.controlLeaseUntil && row.controlLeaseUntil.getTime() > Date.now());
+}
+
 /** The owner's own browser whose screen was never handed to them. */
 const neverHandedOver = (job: { route: string; browserUsedAt: Date | null }): boolean => job.route === 'browser' && job.browserUsedAt === null;
 
@@ -5459,7 +5484,8 @@ export async function sweepBrowserSessions(now: Date = new Date(), batch: number
   let closed = 0;
   for (const { id } of open) {
     const report: EndReport = {};
-    await endJob(id, 'stopped', 'person', now, true, undefined, true, null, false, { still: abandoned }, report);
+    // The hands are looked at again as the ending is written: a change that began since the pick keeps the session
+    await endJob(id, 'stopped', 'person', now, true, undefined, true, null, false, { still: abandoned, handsSettled: true }, report);
     if (report.ended) closed++;
   }
   return closed;
