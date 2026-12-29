@@ -174,7 +174,7 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261229100100_people_met_friend_links",
+    "lastMigration": "20261229190100_people_met_friend_links",
     "count": 275,
     "migrations": [
       "20251205145742_init",
@@ -450,8 +450,8 @@
       "20261227140400_nearby_shared_listed_file_index",
       "20261227145000_brick_run_told_event",
       "20261227150000_bot_file_removal_lists_end",
-      "20261229100000_house_rules",
-      "20261229100100_people_met_friend_links"
+      "20261229190000_house_rules",
+      "20261229190100_people_met_friend_links"
     ]
   }
 }
