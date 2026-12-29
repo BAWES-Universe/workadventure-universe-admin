@@ -19,7 +19,7 @@ import { memberUsage } from '@/lib/meter-usage';
 import { voiceRepliesLeft } from '@/lib/voice-allowance';
 import { goalsRoom } from '@/lib/brick-items';
 import { costsReport } from '@/lib/meter-costs';
-import { botUsageReport } from '@/lib/bot-usage-report';
+import { botUsageReport, repliesSoFar } from '@/lib/bot-usage-report';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -125,6 +125,22 @@ run('a look Universe AI takes at an image, in a real database', () => {
     // Replies still count as ever: 30 of them and the window is used up
     await rows(kai, 30);
     expect((await ask()).allowed).toBe(false);
+  });
+
+  it('is left out of the replies so far that a Brick which hides its chats says, which are those of its Usage tab', async () => {
+    const mona = await person('mona');
+    const counts = async () => [await repliesSoFar(mona.brickId), (await botUsageReport({ id: mona.brickId, createdById: mona.id }, { range: '30d', timeZone: 'UTC' })).totals.replies];
+    await report(mona);
+    await settle();
+    expect(await counts()).toEqual([1, 1]);
+    await report(mona, { greeting: true });
+    await settle();
+    expect(await counts()).toEqual([2, 2]);
+    await report(mona, { error: true });
+    await report(mona, imageLook);
+    await settle();
+    expect(await prisma.botsAiUsage.count({ where: { botId: mona.brickId } })).toBe(4);
+    expect(await counts()).toEqual([2, 2]);
   });
 
   it('never takes the room goals and tasks have in the window', async () => {
