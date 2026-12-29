@@ -8,6 +8,10 @@ import { decideBotAccess } from '@/lib/bot-access';
 import { ADMIN_KEY, worldAccessFor } from '@/lib/roles';
 import { has } from '@/lib/permissions';
 
+// GitHub's default page size for a list. Every list on a page is one such page.
+// https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api
+export const PAGE = 30;
+
 export type Visibility = 'visible' | 'friends' | 'onlyMe';
 export const defaultVisibility: Visibility = 'visible';
 

@@ -15,6 +15,8 @@ CREATE TABLE brick_help (
   artifact_id text UNIQUE REFERENCES artifacts(id) ON DELETE CASCADE,
   kind text NOT NULL,
   topic text,
+  -- A taught skill's short name, checked before it may show. Null reads as "a new skill".
+  title text,
   created_at timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   thanked_at timestamp(3),
   revoked_at timestamp(3),

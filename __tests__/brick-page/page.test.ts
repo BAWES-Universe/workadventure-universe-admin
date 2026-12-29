@@ -6,7 +6,8 @@ import { decide } from '@/lib/brick-thanks/service';
 jest.mock('@/lib/db', () => ({ prisma: {
   bot: { findFirst: jest.fn(), findMany: jest.fn() }, user: { findUnique: jest.fn() },
   brickHelp: { findMany: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn() },
-  friendship: { findUnique: jest.fn() }, playerBlock: { findFirst: jest.fn() }, ban: { findFirst: jest.fn() },
+  friendship: { findUnique: jest.fn(), findMany: jest.fn() }, playerBlock: { findFirst: jest.fn(), findMany: jest.fn() },
+  ban: { findFirst: jest.fn() },
   libraryItem: { findMany: jest.fn() }, $queryRaw: jest.fn(), $transaction: jest.fn(),
 } }));
 jest.mock('@/lib/friends', () => ({ orderedPair: (a: string, b: string) => ({ user1Id: a, user2Id: b }) }));
@@ -34,7 +35,7 @@ const card = (id: string, visibility = 'visible', ownerId = 'sky') => ({
 });
 const help = (id: string, botId = 'scout') => ({
   id, botId, kind: 'page', giverId: 'river', giver: { name: 'River' }, hidden: false, thankedAt: stamp,
-  revokedAt: null as Date | null, learnerId: null as string | null, topic: null as string | null,
+  revokedAt: null as Date | null, learnerId: null as string | null, topic: null as string | null, title: null as string | null,
 });
 let bricks: ReturnType<typeof card>[];
 let rows: ReturnType<typeof help>[];
@@ -51,6 +52,8 @@ beforeEach(() => {
   db.bot.findFirst.mockImplementation((async ({ where }: { where: { id: string } }) =>
     bricks.find(b => b.id === where.id) ?? null) as never);
   db.bot.findMany.mockImplementation((async ({ where }: { where: { owner?: object } }) => where.owner ? bricks : []) as never);
+  db.playerBlock.findMany.mockResolvedValue([]);
+  db.friendship.findMany.mockResolvedValue([]);
   db.user.findUnique.mockResolvedValue({ uuid: 'viewer', isGuest: false } as never);
   db.brickHelp.findMany.mockImplementation((async ({ where }: { where: { OR: { botId: string }[] } }) =>
     rows.filter(r => r.botId === where.OR[0].botId || r.learnerId === where.OR[0].botId)) as never);
@@ -134,4 +137,30 @@ test('only the recipient can thank once for the line previewed, never self, and 
   expect(db.brickHelp.updateMany).toHaveBeenLastCalledWith({
     where: { id: 'one', giverId: 'river', revokedAt: null, thankedAt: { not: null } }, data: { revokedAt: expect.any(Date) },
   });
+});
+
+test('a long record is read in batches and shown one page at a time, with every line counted', async () => {
+  const at = (n: number) => String(n).padStart(3, '0');
+  rows = Array.from({ length: 130 }, (_, i) => ({ ...help(at(i)), thankedAt: new Date(+stamp + i * 1000) }));
+  db.brickHelp.findMany.mockImplementation((async ({ where, take }: { where: { id?: { gt: string } }; take: number }) =>
+    rows.filter(r => !where.id || r.id > where.id.gt).slice(0, take)) as never);
+  const page = await read();
+  expect([page?.thanks, page?.people, page?.helped.length]).toEqual([130, 1, 30]);
+  expect(page?.helped[0].id).toBe('129');
+  expect(db.brickHelp.findMany).toHaveBeenCalledTimes(2);
+  expect(db.playerBlock.findMany).toHaveBeenCalledTimes(1);
+});
+
+test('someone blocked in either direction drops out of the lines and the totals', async () => {
+  rows = [help('one'), { ...help('two'), giverId: 'lake', giver: { name: 'Lake' } }];
+  db.playerBlock.findMany.mockResolvedValue([{ blockerId: 'lake', blockedId: 'visitor' }] as never);
+  const page = await read();
+  expect([page?.thanks, page?.helped.map(l => l.id)]).toEqual([1, ['one']]);
+});
+
+test('a taught skill carries its checked name', async () => {
+  bricks.push(card('echo', 'visible', 'river'));
+  rows = [{ ...help('lesson'), kind: 'skill', learnerId: 'echo', topic: 'custom', title: 'Fold a paper crane' }];
+  expect((await read())?.skills).toEqual([{ id: 'taught:custom:Fold a paper crane', topic: 'custom', title: 'Fold a paper crane', taught: 1 }]);
+  expect((await read('echo'))?.skills).toMatchObject([{ title: 'Fold a paper crane', from: 'scout' }]);
 });

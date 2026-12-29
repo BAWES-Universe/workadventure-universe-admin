@@ -1115,6 +1115,7 @@ model BrickHelp {
   artifactId String?   @unique @map("artifact_id")
   kind       String
   topic      String?
+  title      String?
   createdAt  DateTime  @default(now()) @map("created_at")
   thankedAt  DateTime? @map("thanked_at")
   revokedAt  DateTime? @map("revoked_at")

@@ -6,6 +6,7 @@ import { requireMayOpen } from '@/lib/artifact-service';
 import { artifactFiles } from '@/lib/artifact-storage';
 import { pictureKeyFor } from '@/lib/artifact-picture';
 import { ArtifactError } from '@/lib/artifacts';
+import { PAGE } from './access';
 
 type Published = { id: string; version: number; kind: string; title: string; fileKey: string };
 
@@ -54,7 +55,8 @@ function tile(row: Published) {
 }
 
 export async function workFor(botId: string, viewer: string, uuid: string) {
-  const keys = await prisma.$queryRaw<Published[]>(publishedQuery(botId, viewer, new Date()));
+  const newestPage = () => Prisma.sql`${publishedQuery(botId, viewer, new Date())} LIMIT ${PAGE}`;
+  const keys = await prisma.$queryRaw<Published[]>(newestPage());
   const allowed = new Map<string, Published>();
   for (const row of keys) {
     try {
@@ -78,9 +80,9 @@ export async function workFor(botId: string, viewer: string, uuid: string) {
       SELECT i.id, i.universe_id AS "teamId", v.number AS version, v.title, i.kind
       FROM library_items i JOIN library_item_versions v ON v.item_id = i.id AND v.number = i.latest_version
       WHERE i.maker_bot_id = ${botId} AND i.universe_id IN (${Prisma.join(ids)}) AND i.withdrawn_at IS NULL
-      ORDER BY v.created_at DESC, i.id`;
+      ORDER BY v.created_at DESC, i.id LIMIT ${PAGE}`;
   }, { isolationLevel: 'RepeatableRead' });
   // Re-check after asynchronous access calls. Do not mix an earlier title with a new version.
-  const final = allowed.size ? await prisma.$queryRaw<Published[]>(publishedQuery(botId, viewer, new Date())) : [];
-  return [...final.filter(r => allowed.get(r.id)?.version === r.version).map(tile), ...copies];
+  const final = allowed.size ? await prisma.$queryRaw<Published[]>(newestPage()) : [];
+  return [...final.filter(r => allowed.get(r.id)?.version === r.version).map(tile), ...copies].slice(0, PAGE);
 }
