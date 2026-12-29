@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { authenticatedFetch } from '@/lib/client-auth';
 import { EmptyCard, LoadError, LoadingRows } from '../../components/ds';
+import { emailInvitationLookedUp } from '../../components/orbit-bridge';
 
 type State =
   | { state: 'opening' }
@@ -47,6 +48,7 @@ export default function OpenEmailInvitationPage() {
       const body = await response.json().catch(() => ({}));
       if (cancelled) return null;
       if (response.ok && typeof body.id === 'string') {
+        emailInvitationLookedUp();
         router.replace(`/admin/invitations/${body.id}`);
         return null;
       }
@@ -57,7 +59,10 @@ export default function OpenEmailInvitationPage() {
     }
     open()
       .then((next) => {
-        if (!cancelled && next) setLoad(next);
+        if (cancelled || !next) return;
+        setLoad(next);
+        // Without a token nothing was looked up, and a lookup that failed can still work: the game keeps the link then
+        if (next.state !== 'none' && next.state !== 'error') emailInvitationLookedUp();
       })
       .catch(() => {
         if (!cancelled) setLoad({ state: 'error' });
