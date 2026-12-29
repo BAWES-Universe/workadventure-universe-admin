@@ -128,12 +128,12 @@ describe('AdminShell', () => {
       mockPathname = '/admin/bots';
       view.rerender(
         <AdminShell>
-          <div>bots page</div>
+          <div>Bricks page</div>
         </AdminShell>,
       );
     });
     // The new page is there at once; the session check runs behind it.
-    expect(screen.getByText('bots page')).toBeTruthy();
+    expect(screen.getByText('Bricks page')).toBeTruthy();
     expect(screen.queryByText(/Loading your orbit/)).toBeNull();
     await waitFor(() => expect(mockAuthenticatedFetch).toHaveBeenCalledTimes(2));
     expect(mockAuthenticatedFetch.mock.calls[1][0]).toBe('/api/auth/me');
@@ -165,7 +165,7 @@ describe('AdminShell', () => {
       mockSearch = '';
       view.rerender(
         <AdminShell>
-          <div>bots page</div>
+          <div>Bricks page</div>
         </AdminShell>,
       );
     });
@@ -658,7 +658,7 @@ describe('AdminShell', () => {
     await renderShell('/admin');
     fireEvent.click(screen.getByTestId('orbit-menu-button'));
     const menu = await screen.findByRole('dialog');
-    for (const label of ['Avatar sets', 'Bots', 'Universe AI', 'AI usage', 'Bot database', 'Apps']) {
+    for (const label of ['Avatar sets', 'Bricks', 'Universe AI', 'AI usage', 'Brick database', 'Apps']) {
       expect(menu.textContent).toContain(label);
     }
     for (const label of ['Your universes', 'Stars', 'Memberships', 'Profile', 'Room templates', 'People']) {

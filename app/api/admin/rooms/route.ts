@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { reserveRoomAddress, RoomAddressError } from '@/lib/room-wam';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
@@ -335,6 +336,7 @@ export async function POST(request: NextRequest) {
         universe: {
           select: {
             id: true,
+            slug: true,
             ownerId: true,
           },
         },
@@ -387,7 +389,7 @@ export async function POST(request: NextRequest) {
       );
     }
     
-    const room = await prisma.room.create({
+    const room = await reserveRoomAddress(prisma, world.universe.slug, world.slug, data.slug, tx => tx.room.create({
       data: {
         worldId: data.worldId,
         slug: data.slug,
@@ -416,10 +418,13 @@ export async function POST(request: NextRequest) {
           },
         },
       },
-    });
-    
+    }));
+
     return NextResponse.json(room, { status: 201 });
   } catch (error) {
+    if (error instanceof RoomAddressError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }

@@ -15,10 +15,18 @@ export function isPrivateFileTrace(context: { name?: string; attributes?: Record
   return Object.values(context.attributes ?? {}).some(holdsPrivateAddress);
 }
 
-/** The sampler for Sentry.init: never a private file's request, everything else at the usual rate. */
+// Searches, private collections, profiles and reports arrive in request bodies.
+// Never take a trace of those requests or keep their data in fetch breadcrumbs.
+const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(?:cases|collections))(?:[/?#]|$)/;
+// A Brick's look at its computer (file names, searched words) is a request body too
+const LOOK_ROUTE = /\/api\/bots\/[^/?#]+\/computer-look(?:[/?#]|$)/;
+const isDiscoverRequest = (value: unknown) => typeof value === 'string' && (DISCOVER_ROUTE.test(value) || LOOK_ROUTE.test(value));
+
+/** The sampler for Sentry.init: private files and gallery bodies stay out of traces. */
 export function tracesSamplerAt(rate: number) {
   return (context: { name?: string; attributes?: Record<string, unknown>; normalizedRequest?: { url?: string }; inheritOrSampleWith: (fallback: number) => number }): number =>
-    isPrivateFileTrace(context) ? 0 : context.inheritOrSampleWith(rate);
+    isPrivateFileTrace(context) || isDiscoverRequest(context.name) || isDiscoverRequest(context.normalizedRequest?.url)
+      || Object.values(context.attributes ?? {}).some(isDiscoverRequest) ? 0 : context.inheritOrSampleWith(rate);
 }
 
 /** The same text with every pass taken out. */
@@ -60,17 +68,17 @@ export function scrubPrivateAddress<E extends object>(event: E): E {
 
 /**
  * A key is typed into the safe form of Keys for Apps (game #2044) and posted to /api/me/apps/key-forms/:id/key, or typed on an App's page
- * and posted with the App's connect (/api/me/apps/ready-made, its `fields`); a super admin's developer app secret is posted to
+ * and posted with the App's connect (/api/me/apps/ready-made, its `fields`); a person's own GitHub key to /api/me/apps/github/key or repo-key; a super admin's developer app secret is posted to
  * /api/admin/provider-apps/:key/setup. The key is only ever the
  * body of those requests, so an error report about it is sent without the body, the cookies and the headers, whatever the SDK captured.
  */
-const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup/;
+const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/github\/(?:repo-)?key(?:[/?#]|$)|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup/;
 
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;
-  const holdsKeyRoute = (value: unknown) => typeof value === 'string' && KEY_ROUTE.test(value);
+  const sensitiveRoute = (value: unknown) => isDiscoverRequest(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
   const contexts = (event as { contexts?: { nextjs?: { request_path?: unknown } } }).contexts;
-  if (request && (holdsKeyRoute(request.url) || holdsKeyRoute(contexts?.nextjs?.request_path))) {
+  if (request && (sensitiveRoute(request.url) || sensitiveRoute(contexts?.nextjs?.request_path))) {
     delete request.data;
     delete request.cookies;
     delete request.headers;
@@ -78,6 +86,6 @@ export function scrubKeyRequest<E extends object>(event: E): E {
   }
   // The breadcrumbs the SDK keeps of a failed fetch carry its request body too
   const breadcrumbs = (event as { breadcrumbs?: { data?: { url?: unknown; request_body?: unknown } }[] }).breadcrumbs;
-  if (Array.isArray(breadcrumbs)) for (const crumb of breadcrumbs) if (crumb?.data && holdsKeyRoute(crumb.data.url)) delete crumb.data.request_body;
+  if (Array.isArray(breadcrumbs)) for (const crumb of breadcrumbs) if (crumb?.data && sensitiveRoute(crumb.data.url)) delete crumb.data.request_body;
   return event;
 }

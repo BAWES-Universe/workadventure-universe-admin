@@ -48,9 +48,6 @@ interface TemplateMap {
   mapUrl: string;
   previewImageUrl: string | null;
   sizeLabel: string | null;
-  orientation: string;
-  tileSize: number;
-  recommendedWorldTags: string[];
   order: number;
   isActive: boolean;
   template: {
@@ -68,6 +65,8 @@ interface TemplateMap {
     rooms: number;
   };
 }
+
+type PublicMap = Omit<TemplateMap, 'template' | 'isActive'>;
 
 interface Room {
   id: string;
@@ -257,7 +256,7 @@ export default function MapDetailPage() {
       // Always set the state explicitly
       setIsSuperAdmin(userIsSuperAdmin);
       
-      let mapData: any = null;
+      let mapData: TemplateMap | null = null;
       
       if (userIsSuperAdmin) {
         // Super admin can use admin API for full data
@@ -272,7 +271,7 @@ export default function MapDetailPage() {
           throw new Error('Failed to fetch map');
         }
 
-        const data = await response.json();
+        const data: { map: TemplateMap } = await response.json();
         mapData = data.map;
       } else {
         // Regular users use public API - need to find map by searching through templates
@@ -282,16 +281,16 @@ export default function MapDetailPage() {
         }
         
         const templatesData = await templatesResponse.json();
-        let foundMap: any = null;
-        let foundTemplate: any = null;
+        let foundMap: PublicMap | null = null;
+        let foundTemplate: TemplateMap['template'] | null = null;
         
         // Search through all templates to find the map
         for (const template of templatesData.templates || []) {
           // Fetch full template details to get maps
           const templateDetailResponse = await fetch(`/api/templates/${template.slug}`);
           if (templateDetailResponse.ok) {
-            const detailData = await templateDetailResponse.json();
-            const map = detailData.template.maps.find((m: any) => m.id === params.id);
+            const detailData: { template: TemplateMap['template'] & { maps: PublicMap[] } } = await templateDetailResponse.json();
+            const map = detailData.template.maps.find((m) => m.id === params.id);
             if (map) {
               foundMap = map;
               foundTemplate = detailData.template;
@@ -319,11 +318,12 @@ export default function MapDetailPage() {
           _count: {
             rooms: foundMap._count?.rooms || 0,
           },
+          // The search assigns both values together before breaking on a match.
           template: {
-            id: foundTemplate.id || '',
-            slug: foundTemplate.slug,
-            name: foundTemplate.name,
-            category: foundTemplate.category,
+            id: foundTemplate!.id || '',
+            slug: foundTemplate!.slug,
+            name: foundTemplate!.name,
+            category: foundTemplate!.category,
           },
         };
       }
@@ -593,7 +593,7 @@ export default function MapDetailPage() {
           <AlertCircle className="h-4 w-4" />
           <AlertTitle>Map not found</AlertTitle>
           <AlertDescription>
-            The map you're looking for doesn't exist.
+            The map you&apos;re looking for doesn&apos;t exist.
           </AlertDescription>
         </Alert>
       </div>
@@ -769,7 +769,7 @@ export default function MapDetailPage() {
                 <Alert>
                   <AlertCircle className="h-4 w-4" />
                   <AlertDescription>
-                    You don't have any worlds you can manage. Create a universe and world first.
+                    You don&apos;t have any worlds you can manage. Create a universe and world first.
                   </AlertDescription>
                 </Alert>
               ) : (
@@ -943,7 +943,7 @@ export default function MapDetailPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete map</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete "{map.name}"? This action cannot be undone.
+              Are you sure you want to delete &quot;{map.name}&quot;? This action cannot be undone.
               {map._count.rooms > 0 && (
                 <span className="block mt-2 text-destructive">
                   This map has {map._count.rooms} room(s) and cannot be deleted.

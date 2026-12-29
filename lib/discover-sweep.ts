@@ -5,7 +5,7 @@ import { reconcileMissingBatch, type SweepCursor } from '@/lib/discover';
  * its original was released, a version that was unpublished by something that skipped the step, a listing nobody made). A listing that waits
  * for this is never shown meanwhile (the lists check every hold and every rule themselves), so the wait costs nothing but time.
  */
-const EVERY_MS = 60_000;
+export const DISCOVER_SWEEP_MS = 60_000;
 /** One tick looks at `batch` items at a time and goes on while it finds that many, but never for more than `rounds` rounds (a test seam). */
 export const sweepLimits = { batch: 100, rounds: 20 };
 
@@ -35,7 +35,7 @@ export async function runDiscoverSweep(): Promise<number> {
  * `run` throws at once instead of returning a promise. Another process sweeping at the same moment is safe: every item is brought in line under
  * its own lock, and doing it twice changes nothing.
  */
-export function startDiscoverSweep(run: () => Promise<unknown> = runDiscoverSweep, everyMs: number = EVERY_MS): void {
+export function startDiscoverSweep(run: () => Promise<unknown> = runDiscoverSweep, everyMs: number = DISCOVER_SWEEP_MS): void {
   if (slot[SLOT]) return;
   let running = false;
   const timer = setInterval(() => {

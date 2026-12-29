@@ -74,7 +74,7 @@ describe('Your stars on Orbit', () => {
     // You're in Headquarters: it says so instead of a count.
     expect(hq.textContent).toContain('You’re here');
     expect(library.textContent).not.toMatch(/here/);
-    expect(row.textContent).not.toMatch(/bot/);
+    expect(row.textContent).not.toMatch(/bot|brick/i);
     expect(within(row).getByRole('link', { name: 'View all' }).getAttribute('href')).toBe('/admin/stars');
   });
 

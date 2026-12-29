@@ -88,7 +88,7 @@ describe('The invitation page', () => {
     expect(screen.getByTestId('invitation-message').textContent).toContain('Come build with us');
     expect(screen.getByText('3 rooms · 9 members')).toBeTruthy();
     expect(screen.getByText('Private')).toBeTruthy();
-    expect(screen.getByTestId('invitation-role').textContent).toMatch(/edit its maps, rooms and bots/);
+    expect(screen.getByTestId('invitation-role').textContent).toMatch(/edit its maps, rooms and Bricks/);
     const actions = screen.getByTestId('invitation-actions');
     expect(within(actions).getByRole('button', { name: 'Accept' })).toBeTruthy();
     expect(within(actions).getByRole('button', { name: 'Decline' })).toBeTruthy();

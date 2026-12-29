@@ -123,7 +123,7 @@ const wholeOf = (value: unknown, name: string, min: number, max: number): number
 };
 
 const readAdapterList = (value: unknown): Set<string> => {
-  if (!Array.isArray(value) || value.length > 20) throw new VoiceNoteError('adapters must be a list of the providers the bot server can send a file to', 400);
+  if (!Array.isArray(value) || value.length > 20) throw new VoiceNoteError('adapters must be a list of the providers the Brick server can send a file to', 400);
   // Read the way the discovery list is (lib/voice-note-hearing.ts): trimmed and lower-case, then checked
   return new Set(value.filter((name): name is string => typeof name === 'string').map((name) => name.trim().toLowerCase()).filter((name) => /^[a-z0-9][a-z0-9-]{0,48}$/.test(name)));
 };
@@ -567,7 +567,8 @@ export async function leaseVoiceNoteStage(id: string, input: { stage?: unknown; 
  * What the bot server holding a stage says happened, with the generation it was given (a late one is refused, 409):
  * - submitted { refs }: the provider took the note; its ids, so a lost hearing is looked up instead of sent again;
  * - heard { transcript, seconds?, costMicros? }: the words, kept encrypted for the answer stage;
- * - hearing-failed { charged: "no" | "yes" | "unknown" }: only "no" gives the reservation back. A timeout is "unknown", never "no";
+ * - hearing-failed { charged: "no" | "yes" | "unknown" }: only "no" gives the reservation back. A timeout is "unknown", never "no".
+ *   "yes" goes into the books with the note's seconds, as a heard note does;
  * - answered { answer }: kept encrypted until the device has it, 15 minutes at most;
  * - answer-failed: the words stay, so the answer can be tried again without hearing the note again;
  * - delivered (no generation): the device has the answer; it is deleted.
@@ -589,10 +590,10 @@ export async function recordVoiceNote(id: string, input: Record<string, unknown>
 
   const generation = wholeOf(input.generation, 'generation', 1, 1_000_000);
   const holding = (state: TurnState) => {
-    if (turn.generation !== generation || turn.state !== state) throw new VoiceNoteError('Another bot server has this turn now', 409);
+    if (turn.generation !== generation || turn.state !== state) throw new VoiceNoteError('Another Brick server has this turn now', 409);
   };
   const fenced = (count: number) => {
-    if (count === 0) throw new VoiceNoteError('Another bot server has this turn now', 409);
+    if (count === 0) throw new VoiceNoteError('Another Brick server has this turn now', 409);
   };
 
   switch (event) {
@@ -638,6 +639,15 @@ export async function recordVoiceNote(id: string, input: Record<string, unknown>
           fenced(done.count);
           await release(turn, tx);
         });
+      } else if (charged === 'yes') {
+        // The provider did the work, words or not: the note's seconds move from waiting into the books in one step under the speech
+        // lock, as when it is heard (lib/speech-reserved.ts)
+        await prisma.$transaction(async (tx) => {
+          await lockSpeech(tx);
+          const done = await tx.voiceNoteTurn.updateMany({ where: { id: turn.id, state: 'hearing', generation }, data: { state: 'failed', heardSeconds: turn.seconds, leaseUntil: null } });
+          fenced(done.count);
+          await recordSpeechHeard(turn, turn.seconds, null, now, tx);
+        }, SPEECH_LOCK);
       } else {
         fenced((await moveOn(turn, { state: 'failed', leaseUntil: null })).count);
       }
