@@ -13,7 +13,10 @@ const PLACE_TEMPLATE = { template: 'knowledge-room', map: 'quiet-observatory' };
 /** The tag the game reads to know a player is standing in their own place. */
 export const PLACE_OWNER_TAG = 'place-owner';
 
-/** Gives a new account its place. Signing up never fails over it. */
+/**
+ * Gives a new account its place. Signing up never fails over it: the account stays due one, and the next visit tries
+ * again. Once made it is never due again, so a place somebody deletes does not come back.
+ */
 export async function makeYourPlace(user: { id: string; name?: string | null }): Promise<void> {
   try {
     const map = await prisma.roomTemplateMap.findFirst({
@@ -25,7 +28,7 @@ export async function makeYourPlace(user: { id: string; name?: string | null }):
       where: { isPlace: true, world: { universe: { ownerId: user.id } } },
       select: { id: true },
     });
-    if (has) return;
+    if (has) return await settled(user.id);
     const world = await ownWorld(user, prisma, { ownedOnly: true });
     const called = calledBy(user.name);
     await reserveRoomAddress(prisma, world.universe.slug, world.slug, PLACE_ROOM_SLUG, (tx) =>
@@ -41,8 +44,13 @@ export async function makeYourPlace(user: { id: string; name?: string | null }):
         },
       }),
     );
+    await settled(user.id);
   } catch (error) {
     console.warn('Could not make a place for a new account:', error);
     Sentry.captureException(error);
   }
+}
+
+async function settled(userId: string): Promise<void> {
+  await prisma.user.update({ where: { id: userId }, data: { placeDue: false } });
 }

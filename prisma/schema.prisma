@@ -18,6 +18,8 @@ model User {
   companionTextureId String? @map("companion_texture_id")
   lastIpAddress String? @map("last_ip_address") // Last known IP address
   isGuest      Boolean  @default(false) @map("is_guest") // True for unauthenticated guest users
+  // Set at sign-up until their own place is made, so a failed try happens again on their next visit.
+  placeDue     Boolean  @default(false) @map("place_due")
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 

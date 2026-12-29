@@ -2,10 +2,12 @@
 const findMap = jest.fn();
 const findRoom = jest.fn();
 const createRoom = jest.fn();
+const updateUser = jest.fn();
 jest.mock('@/lib/db', () => ({
   prisma: {
     roomTemplateMap: { findFirst: (...a: unknown[]) => findMap(...a) },
     room: { findFirst: (...a: unknown[]) => findRoom(...a) },
+    user: { update: (...a: unknown[]) => updateUser(...a) },
   },
 }));
 const ownWorld = jest.fn();
@@ -49,10 +51,16 @@ describe('your place', () => {
     expect(createRoom).not.toHaveBeenCalled();
   });
 
-  it('never stops someone signing up', async () => {
+  it('never stops someone signing up, and leaves them due one for next time', async () => {
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     ownWorld.mockRejectedValue(new Error('down'));
     await expect(makeYourPlace({ id: 'u1' })).resolves.toBeUndefined();
+    expect(updateUser).not.toHaveBeenCalled();
+  });
+
+  it('is not due again once made', async () => {
+    await makeYourPlace({ id: 'u1' });
+    expect(updateUser).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { placeDue: false } });
   });
 
   it('starts with a door to Headquarters, on the map it was measured on', () => {

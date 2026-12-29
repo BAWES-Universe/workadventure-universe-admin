@@ -47,19 +47,19 @@ export async function exchangeOidcAccessToken(accessToken: string): Promise<Sess
     }
   }
 
-  const signingUp = !user || user.isGuest;
   if (user) {
     user = await prisma.user.update({
       where: { id: user.id },
-      data: { email: email ?? user.email, isGuest: false },
+      // A guest who signs up is a new account too.
+      data: { email: email ?? user.email, isGuest: false, ...(user.isGuest ? { placeDue: true } : {}) },
     });
   } else {
     user = await prisma.user.create({
-      data: { uuid: subject, email, name: suggestedName, isGuest: false },
+      data: { uuid: subject, email, name: suggestedName, isGuest: false, placeDue: true },
     });
   }
 
-  if (signingUp) await makeYourPlace(user);
+  if (user.placeDue) await makeYourPlace(user);
 
   const created = await sessionStore.createSession({
     userId: user.id,

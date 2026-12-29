@@ -106,7 +106,7 @@ export async function GET(request: NextRequest) {
       
       // Only create/find User records for authenticated users
       // But also try to find existing user by identifier even if not authenticated in this request
-      let user: { id: string; name: string | null; email: string | null; uuid: string; matrixChatId: string | null; isGuest: boolean; companionTextureId: string | null } | null = null;
+      let user: { id: string; name: string | null; email: string | null; uuid: string; matrixChatId: string | null; isGuest: boolean; companionTextureId: string | null; placeDue?: boolean } | null = null;
       let membership = null;
       let avatar = null;
       
@@ -135,9 +135,9 @@ export async function GET(request: NextRequest) {
               name: userName,
               lastIpAddress: ipAddress || null,
               isGuest: false,
+              placeDue: !isBotIdentifier(finalUuid),
             },
           });
-          if (!isBotIdentifier(finalUuid)) await makeYourPlace(user);
           // Update userName and userEmail from created user record (prefer user record)
           if (user) {
             userName = user.name || userName;
@@ -151,10 +151,13 @@ export async function GET(request: NextRequest) {
             lastIpAddress?: string | null;
             isGuest?: boolean;
             uuid?: string;
+            placeDue?: boolean;
           } = {};
           
           if (user.isGuest) {
             updateData.isGuest = false; // User is now authenticated
+            // A guest who signs up is a new account too.
+            if (!isBotIdentifier(finalUuid)) updateData.placeDue = true;
           }
           
           if (userEmail && !user.email) {
@@ -172,13 +175,10 @@ export async function GET(request: NextRequest) {
           }
           
           if (Object.keys(updateData).length > 0) {
-            const wasGuest = user.isGuest;
             user = await prisma.user.update({
               where: { id: user.id },
               data: updateData,
             });
-            // A guest who signs up is a new account too.
-            if (wasGuest && !isBotIdentifier(finalUuid)) await makeYourPlace(user);
           }
           // Update userName and userEmail from user record (prefer user record)
           if (user) {
@@ -186,6 +186,7 @@ export async function GET(request: NextRequest) {
             userEmail = user.email || userEmail;
           }
         }
+        if (user?.placeDue) await makeYourPlace(user);
       } else if (user) {
         // User exists but not authenticated in this request - update name/email from user record
         userName = user.name || userName;
