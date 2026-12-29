@@ -136,6 +136,11 @@ export default function InvitationPage() {
       if (!response.ok) throw new Error('accept failed');
       const answer = await response.json().catch(() => ({}));
       setNotGiven(Array.isArray(answer?.rolesNotGiven) ? answer.rolesNotGiven : []);
+      // A private room to visit is named to members only, so ask again now that they are one
+      const fresh = await authenticatedFetch(`/api/memberships/invitations/${encodeURIComponent(invitation.id)}`)
+        .then((again) => (again.ok ? again.json() : null))
+        .catch(() => null);
+      if (fresh?.invitation?.world) setLoad({ state: 'ready', invitation: fresh.invitation as InvitationDetail });
       setOutcome('accepted');
       window.dispatchEvent(new CustomEvent(ORBIT_REFRESH_EVENT, { detail: { topic: 'memberships' } }));
     } catch {

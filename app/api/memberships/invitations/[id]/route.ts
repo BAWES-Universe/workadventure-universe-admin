@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { RESTRICTED_ROOMS } from '@/lib/room-entry';
+import { RESTRICTED_ROOMS, unseenRooms } from '@/lib/room-entry';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
@@ -93,10 +93,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
             description: true,
             isPublic: true,
             thumbnailUrl: true,
-            universe: { select: { id: true, name: true, slug: true, ownerId: true } },
+            universe: { select: { id: true, name: true, slug: true, ownerId: true, isPublic: true } },
             _count: { select: { rooms: true, members: true } },
             // Never a room open to chosen roles only: somebody invited may not hold one of them
-            rooms: { where: { NOT: RESTRICTED_ROOMS }, select: { slug: true, name: true }, orderBy: { createdAt: 'asc' }, take: 1 },
+            rooms: { where: { NOT: RESTRICTED_ROOMS }, select: { id: true, slug: true, name: true }, orderBy: { createdAt: 'asc' }, take: 1 },
           },
         },
       },
@@ -107,6 +107,18 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     }
 
     const { world } = invitation;
+    // A private room is named once they are a member, not to somebody only invited: until then, the first public one
+    let firstRoom: { id: string; slug: string; name: string } | null = world.rooms[0] ?? null;
+    if (firstRoom && (await unseenRooms(sessionUser, { id: firstRoom.id })).has(firstRoom.id)) {
+      firstRoom =
+        world.isPublic && world.universe.isPublic
+          ? await prisma.room.findFirst({
+              where: { worldId: world.id, isPublic: true },
+              select: { id: true, slug: true, name: true },
+              orderBy: { createdAt: 'asc' },
+            })
+          : null;
+    }
     const people = await membersByRank(world.id, world.universe.ownerId);
     const wokas = await wokaLayersForMany(
       [invitation.invitedBy.id, ...people.map((person) => person.id)],
@@ -137,7 +149,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
           thumbnailUrl: world.thumbnailUrl,
           universe: { id: world.universe.id, name: world.universe.name, slug: world.universe.slug },
           counts: { rooms: world._count.rooms, members: world._count.members },
-          firstRoom: world.rooms[0] ? { slug: world.rooms[0].slug, name: world.rooms[0].name } : null,
+          firstRoom: firstRoom ? { slug: firstRoom.slug, name: firstRoom.name } : null,
           members: people.map((person) => ({ ...person, woka: wokas.get(person.id) ?? [] })),
         },
       },

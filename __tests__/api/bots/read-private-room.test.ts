@@ -10,7 +10,7 @@ jest.mock('@/lib/db', () => ({
     room: { findUnique: jest.fn(), findFirst: jest.fn() },
     bot: { findMany: jest.fn(), findUnique: jest.fn() },
     user: { findFirst: jest.fn(), findUnique: jest.fn(), create: jest.fn() },
-    worldMember: { findUnique: jest.fn() },
+    ban: { findMany: jest.fn(async () => []) }, worldMember: { findUnique: jest.fn() },
   },
 }));
 

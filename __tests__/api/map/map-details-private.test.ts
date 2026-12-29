@@ -4,8 +4,21 @@ import { prisma } from '@/lib/db';
 import { checkWamExistsDirect, safeWamExists, createWamFile } from '@/lib/map-storage';
 import { validateAccessToken } from '@/lib/oidc';
 
+// Who the signed-in account is, and whether it is a member of the room's world
+let member = true;
 jest.mock('@/lib/db', () => ({
-  prisma: { room: { findFirst: jest.fn(), update: jest.fn() } },
+  prisma: {
+    room: {
+      findFirst: jest.fn(),
+      update: jest.fn(),
+      // The rooms that are not public among those asked about; none is kept to chosen roles
+      findMany: jest.fn(async ({ where }: { where: { AND: [unknown, { OR?: unknown }] } }) =>
+        where.AND[1].OR ? [{ id: 'room-1', world: { id: 'world-1', universe: { ownerId: 'somebody' } } }] : []),
+    },
+    user: { findFirst: jest.fn(async () => ({ id: 'user-1' })), findUnique: jest.fn(async () => ({ email: 'u@example.test' })) },
+    worldMember: { findMany: jest.fn(async () => (member ? [{ worldId: 'world-1' }] : [])) },
+    ban: { findMany: jest.fn(async () => []) },
+  },
 }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 // Only 'oidc-token' is a real sign-in; any other token is made up
@@ -107,7 +120,16 @@ describe('map details of members-only rooms', () => {
       expect(prisma.room.update).not.toHaveBeenCalled();
     });
 
-    it('gives the full details to somebody who has signed in, so Orbit can then decide whether they may enter', async () => {
+    it('tells a signed-in person who is not a member no more than a guest', async () => {
+      member = false;
+      const json = await (await call('oidc-token')).json();
+      member = true;
+      const body = JSON.stringify(json);
+      for (const secret of SECRETS) expect(body).not.toContain(secret);
+      expect(json.authenticationMandatory).toBe(true);
+    });
+
+    it('gives the full details to a member who has signed in', async () => {
       const res = await call('oidc-token');
       const json = await res.json();
       expect(json.wamUrl).toBe('https://maps.example.test/secret-universe/secret-world/secret-room/map.wam');

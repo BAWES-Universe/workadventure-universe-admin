@@ -8,7 +8,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     universe: { findUnique: jest.fn() },
     user: { findUnique: jest.fn() },
-    worldMember: { findMany: jest.fn() },
+    ban: { findMany: jest.fn(async () => []) }, worldMember: { findMany: jest.fn() },
     favorite: { groupBy: jest.fn() },
     $queryRaw: jest.fn(),
   },

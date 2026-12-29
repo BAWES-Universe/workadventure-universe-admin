@@ -8,7 +8,7 @@ jest.mock('@/lib/db', () => ({
     room: { findUnique: jest.fn(), findFirst: jest.fn() },
     roomAccess: { groupBy: jest.fn(async () => []) },
     user: { findMany: jest.fn() },
-    worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
+    ban: { findMany: jest.fn(async () => []) }, worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
     role: { findMany: jest.fn() },
     userPreference: { findMany: jest.fn() },
     friendship: { findMany: jest.fn() },

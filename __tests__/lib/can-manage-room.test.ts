@@ -7,6 +7,7 @@ let worldMembers: { worldId: string; userId: string; tags: string[] }[] = [];
 
 jest.mock('@/lib/db', () => ({
   prisma: {
+    ban: { findMany: async () => [] },
     room: {
       findUnique: jest.fn(async ({ where }: { where: { id: string } }) => {
         const room = rooms.get(where.id);

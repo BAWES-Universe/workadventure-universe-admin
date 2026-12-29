@@ -1,4 +1,4 @@
-import { lockedRoomsOfAccount } from '@/lib/room-entry';
+import { unseenRoomsOfAccount } from '@/lib/room-entry';
 import { prisma } from '@/lib/db';
 
 /**
@@ -74,7 +74,7 @@ export async function loadActivity(userId: string, { all = false }: { all?: bool
 
   // A room since closed to them is not named, even by its own star
   const starred = stars.flatMap((star) => (star.room ? [star.room.id] : []));
-  const locked = starred.length > 0 ? await lockedRoomsOfAccount(userId, { id: { in: starred } }) : new Set<string>();
+  const locked = starred.length > 0 ? await unseenRoomsOfAccount(userId, { id: { in: starred } }) : new Set<string>();
 
   const events: ActivityEvent[] = [];
   for (const invitation of invitations) {

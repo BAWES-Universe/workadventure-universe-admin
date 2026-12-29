@@ -7,11 +7,13 @@ import { prisma } from '@/lib/db';
 import { patchWamMapUrl } from '@/lib/map-storage';
 import { discoveryBinding, findRoomWam, roomWamAddresses } from '@/lib/room-wam';
 import { validateAccessToken } from '@/lib/oidc';
+import { unseenRoomsOfAccount } from '@/lib/room-entry';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn(), delete: jest.fn(), count: jest.fn(async () => 0) },
     roomTemplateMap: { findUnique: jest.fn() },
+    user: { findFirst: jest.fn(async () => ({ id: 'account' })) },
     $queryRaw: jest.fn(async () => [{ id: 'world' }]),
     $executeRaw: jest.fn(),
     $transaction: (run: (db: unknown) => Promise<unknown>) => run(prisma),
@@ -21,6 +23,8 @@ jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/oidc', () => ({ validateAccessToken: jest.fn() }));
 jest.mock('@/lib/bot-privacy', () => ({ deleteWithBotData: (_what: unknown, run: (db: unknown) => unknown) => run(jest.requireMock('@/lib/db').prisma) }));
 jest.mock('@/lib/access-scope', () => ({}));
+// Who may go into a private room is its own file's subject; here they may, unless a test says not
+jest.mock('@/lib/room-entry', () => ({ unseenRoomsOfAccount: jest.fn(async () => new Set()) }));
 
 const play = 'https://play.example.test';
 const storage = 'https://storage.example.test';
@@ -532,8 +536,16 @@ describe('a room made private during its first visit', () => {
     expect(details.wamUrl).toBeUndefined();
   });
 
-  it('gives a signed-in visitor the private policy', async () => {
-    jest.mocked(validateAccessToken).mockResolvedValue({} as never);
+  it('tells a signed-in stranger no more than it tells a guest', async () => {
+    jest.mocked(validateAccessToken).mockResolvedValue({ sub: 'stranger' } as never);
+    jest.mocked(unseenRoomsOfAccount).mockResolvedValueOnce(new Set([String(room.id)]));
+    const details = await (await open('&authToken=token')).json();
+    expect(details).toMatchObject({ policy: 'private', authenticationMandatory: true });
+    expect(details.wamUrl).toBeUndefined();
+  });
+
+  it('gives a signed-in member the private policy', async () => {
+    jest.mocked(validateAccessToken).mockResolvedValue({ sub: 'member' } as never);
     const details = await (await open('&authToken=token')).json();
     expect(details).toMatchObject({ policy: 'private', authenticationMandatory: true, wamUrl: storage + '/' + at('r') });
   });

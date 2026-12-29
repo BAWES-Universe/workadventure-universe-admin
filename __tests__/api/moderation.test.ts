@@ -10,11 +10,14 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(),
     user: { findFirst: jest.fn() },
-    world: { findFirst: jest.fn(), findUnique: jest.fn(), count: jest.fn() },
+    world: { findFirst: jest.fn(), findUnique: jest.fn(), count: jest.fn(), findUniqueOrThrow: async () => ({ universeId: 'v' }) },
+    // Nobody reported here holds a role, so whoever may moderate may ban them
+    universe: { findUnique: async () => ({ ownerId: 'u-khalid' }) },
+    universeMember: { findMany: async () => [] },
     room: { findFirst: jest.fn() },
-    worldMember: { findFirst: jest.fn() },
+    worldMember: { findFirst: jest.fn(), findMany: async () => [] },
     report: { create: jest.fn(), count: jest.fn(), updateMany: jest.fn() },
-    ban: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+    ban: { create: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
   },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -43,6 +46,8 @@ const safety = (body: unknown) => act(json(`http://orbit.test/api/admin/worlds/$
 beforeEach(() => {
   jest.resetAllMocks();
   delete process.env.PLAY_URL;
+  // Nobody here is banned from managing
+  db.ban.findMany.mockResolvedValue([]);
   db.$transaction.mockImplementation(async (operations: unknown[]) => Promise.all(operations));
 });
 

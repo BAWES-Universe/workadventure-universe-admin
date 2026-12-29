@@ -7,7 +7,7 @@ jest.mock('@/lib/access-scope', () => ({ memberWorldIdsOf: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findFirst: jest.fn() },
-    ban: { findFirst: jest.fn() },
+    ban: { findFirst: jest.fn(), findMany: jest.fn(async () => []) },
     worldMember: { findMany: jest.fn() },
     role: { findMany: jest.fn() },
   },

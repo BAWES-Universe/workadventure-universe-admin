@@ -3,8 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
-import { isLockedOut } from '@/lib/room-entry';
-import { isRestricted } from '@/lib/room-visibility';
+import { unseenRoomsOfAccount } from '@/lib/room-entry';
 import { bindWam, confirmWam, createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
@@ -99,6 +98,16 @@ function getSignInBootstrap(request: NextRequest): MapDetailsData {
     loginSceneLogo: `${baseUrl}/assets/logo-300x150.svg`,
     modules: ["teleport", "bots"],
   };
+}
+
+/** Whether the signed-in account may go into this private room: a member or the owner, with its roles and no ban. */
+async function doorLetsIn(signedIn: { sub: string; email?: unknown }, roomId: string): Promise<boolean> {
+  const account = await prisma.user.findFirst({
+    where: { OR: [{ uuid: signedIn.sub }, ...(typeof signedIn.email === 'string' ? [{ email: signedIn.email }] : [])] },
+    select: { id: true },
+  });
+  // Somebody with no account yet is a member of nothing
+  return !!account && (await unseenRoomsOfAccount(account.id, { id: roomId }, { editorsPass: false })).size === 0;
 }
 
 export async function GET(request: NextRequest) {
@@ -198,16 +207,9 @@ export async function GET(request: NextRequest) {
       if (!isPublicRoom && !signedIn) {
         return NextResponse.json(getSignInBootstrap(request));
       }
-      // Somebody signed in whom a room's chosen roles keep out is told no more than that either: the door then refuses them
-      if (signedIn && isRestricted(roomData)) {
-        const account = await prisma.user.findFirst({
-          where: { OR: [{ uuid: signedIn.sub }, ...(typeof signedIn.email === 'string' ? [{ email: signedIn.email }] : [])] },
-          select: { id: true },
-        });
-        // Somebody with no account yet holds none of the roles either
-        if (!account || (await isLockedOut(account.id, roomData.id))) {
-          return NextResponse.json(getSignInBootstrap(request));
-        }
+      // Somebody signed in whom the door would refuse is told no more than that either
+      if (signedIn && !(await doorLetsIn(signedIn, roomData.id))) {
+        return NextResponse.json(getSignInBootstrap(request));
       }
 
       // Step 4-6: Prepare map-storage paths and check/create WAM file
@@ -239,7 +241,8 @@ export async function GET(request: NextRequest) {
             // The new file carries the current selection. If the room was made private while this visit
             // waited, answer as for a private room, not from the visibility read before.
             if (isPublicRoom && created.isPublic === false) {
-              if (!(authToken && (await validateAccessToken(authToken)))) {
+              const late = authToken ? await validateAccessToken(authToken) : null;
+              if (!late || !(await doorLetsIn(late, roomData.id))) {
                 return NextResponse.json(getSignInBootstrap(request));
               }
               roomData.isPublic = false;
