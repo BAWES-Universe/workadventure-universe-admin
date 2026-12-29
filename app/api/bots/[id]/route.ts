@@ -19,6 +19,7 @@ import { corsHeaders } from '@/lib/cors';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
+import { jobsFollowAccount } from '@/lib/brick-items';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -582,7 +583,7 @@ export async function PUT(
         const withoutVision = await dropOthersVisionKey(updateData.behaviorConfig ?? stored, userId ?? null, tx);
         if (withoutVision) updateData.behaviorConfig = withoutVision;
       }
-      return tx.bot.update({
+      const saved = await tx.bot.update({
         where: { id },
         data: updateData,
         include: {
@@ -614,6 +615,9 @@ export async function PUT(
           },
         },
       });
+      // A Brick moved onto its owner's own key has its repeating jobs wait for their word, in this same save
+      if (nextRef !== existingBot.aiProviderRef) await jobsFollowAccount(tx, id, existingBot);
+      return saved;
     });
 
     // What the bot runs on changed: the notices that said where it was are out of date

@@ -12,6 +12,7 @@ import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { keepToolCallSetting } from '@/lib/bot-config-helpers';
 import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
 import { clearBotRunsOnNotices } from '@/lib/notices';
+import { jobsFollowAccount } from '@/lib/brick-items';
 import { corsHeaders } from '@/lib/cors';
 import { answerLengthSchema, answerPartsChanged, answerSettingOf, withAnswerStamps } from '@/lib/bot-answer-length';
 
@@ -164,6 +165,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         },
       });
       if (assignmentChanged) await clearBrickRefusals(id, tx);
+      // Moved onto their own key, its repeating jobs wait for their word, in this same save
+      if (newRef !== heldRef) await jobsFollowAccount(tx, id, { aiProviderRef: heldRef, aiModel: held[0].ai_model, ownerId: owner.userId });
       return { assignmentChanged };
     });
     // The key to take comes from a read made before the hold: when that was out of date, or the database ended this one as the loser of a deadlock (40P01),
