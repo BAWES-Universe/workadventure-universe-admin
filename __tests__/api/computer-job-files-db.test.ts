@@ -448,7 +448,8 @@ run('a chat file on the computer for one job, in a real database', () => {
       // a clean machine takes the last one at the next start, and says nothing about it
       fake.execAnswer = () => ({});
       expect(await bringJobFiles(next.job.id, {})).toEqual({ ok: true, ready: [], pending: [], copying: [] });
-    });
+      // Twelve jobs end here, and each machine rest now holds for a moment so that no look can be running on another server
+    }, 30_000);
   });
 
   describe('the copy goes with the job', () => {
