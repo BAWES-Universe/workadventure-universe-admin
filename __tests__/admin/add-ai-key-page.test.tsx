@@ -567,7 +567,7 @@ describe('Add a key for voice', () => {
     expect(within(group).getAllByTestId('provider-logo')).toHaveLength(2);
     // One line on how many keys a bot's voice needs (#1911)
     expect(within(group).getByTestId('voice-one-key-hint').textContent).toBe(
-      'A company that listens and speaks needs one key for a bot’s whole voice. You can also mix: one company listens, another speaks.',
+      'A company that listens and speaks needs one key for a Brick’s whole voice. You can also mix: one company listens, another speaks.',
     );
     const hosted = screen.getByText('Hosted, with an API key');
     expect(hosted.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -612,16 +612,16 @@ describe('Add a key for voice', () => {
     expect(await screen.findByText(/It answered\. ElevenLabs has 3 models\./)).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledWith('/api/me/voice-keys/check', expect.objectContaining({ method: 'POST', body: JSON.stringify({ adapter: 'elevenlabs', apiKey: 'sk-elevenlabs-key' }) }));
     expect(fetchMock.mock.calls.some(([url]) => url === '/api/me/ai-keys/models')).toBe(false);
-    expect(screen.getByText(/Nothing to pick here\. Each bot picks one of these on its own page/)).toBeTruthy();
+    expect(screen.getByText(/Nothing to pick here\. Each Brick picks one of these on its own page/)).toBeTruthy();
     // A key that listens and speaks is all a bot needs, and it can still be split on the bot (#1911)
     expect(screen.getByTestId('voice-one-key').textContent).toBe(
-      'This key listens and speaks, so it’s all a bot needs. On a bot’s Voice row you can still split: listen with one company, speak with another.',
+      'This key listens and speaks, so it’s all a Brick needs. On a Brick’s Voice row you can still split: listen with one company, speak with another.',
     );
     expect(within(screen.getByTestId('voice-models-recognition')).getByText('Scribe v1')).toBeTruthy();
     // A model with no label is shown by its id
     expect(within(screen.getByTestId('voice-models-speech')).getAllByTestId('model-row').map((row) => row.textContent)).toEqual(['Eleven Flash v2.5', 'eleven_v3']);
     expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('My ElevenLabs');
-    expect(screen.getByText('Shown here, and under Voice for the bots that use it.')).toBeTruthy();
+    expect(screen.getByText('Shown here, and under Voice for the Bricks that use it.')).toBeTruthy();
   });
 
   it('asks an Azure key for its endpoint, checks the key there, then takes the deployment name as its one talking model', async () => {
@@ -686,7 +686,7 @@ describe('Add a key for voice', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Load models' }));
     await screen.findByText(/It answered/);
     // A talking model can't be split between two companies on a bot, so the page doesn't offer that
-    expect(screen.getByTestId('voice-one-key').textContent).toBe('This key talks live, so it’s all a bot needs. A bot on it listens and speaks with the same model.');
+    expect(screen.getByTestId('voice-one-key').textContent).toBe('This key talks live, so it’s all a Brick needs. A Brick on it listens and speaks with the same model.');
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ adapter: 'aws', apiKey: 'AKIAIOSFODNN7EXAMPLE:wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', region: 'eu-north-1' });
     fireEvent.click(addButton());
     await waitFor(() => expect(push).toHaveBeenCalledWith('/admin/you/ai-keys'));
@@ -850,7 +850,7 @@ describe('Add a key for your own speech server', () => {
     expect(await screen.findByText(/It answered\. Your server has 2 models\./)).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'What it does' })).toBeTruthy();
     expect(screen.getByTestId('own-speech-pause').textContent).toBe('It hears a person once they pause, so no words show while they talk.');
-    expect(screen.getByTestId('own-speech-voices').textContent).toBe('67 voices from your server. Each bot picks one on its Voice row.');
+    expect(screen.getByTestId('own-speech-voices').textContent).toBe('67 voices from your server. Each Brick picks one on its Voice row.');
     expect(screen.getByTestId('voice-one-key').textContent).toContain('This server listens and speaks');
     expect(fetchMock).toHaveBeenCalledWith('/api/me/voice-keys/check', expect.objectContaining({ body: JSON.stringify({ adapter: 'openai-compatible', apiKey: '', address: 'https://speech.example.com' }) }));
     fireEvent.click(addButton());
@@ -861,7 +861,7 @@ describe('Add a key for your own speech server', () => {
   it('says when the server lists no voices', async () => {
     await pickOwn();
     await load({ ok: true, models: [{ id: 'kokoro', kind: 'speech' }], unsure: [], voices: null });
-    expect((await screen.findByTestId('own-speech-voices')).textContent).toBe('Your server doesn’t list its voices. Each bot types its voice’s name on its Voice row.');
+    expect((await screen.findByTestId('own-speech-voices')).textContent).toBe('Your server doesn’t list its voices. Each Brick types its voice’s name on its Voice row.');
     expect(screen.queryByTestId('own-speech-pause')).toBeNull();
   });
 

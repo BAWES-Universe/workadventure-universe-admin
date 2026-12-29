@@ -55,6 +55,15 @@ async function areFriends(oneId: string, otherId: string): Promise<boolean> {
   return pair?.status === 'accepted';
 }
 
+/** A Block of either kind, by either of the two: neither is told where the other is. It can leave the friendship as it is. */
+async function isBlocked(oneId: string, otherId: string): Promise<boolean> {
+  const block = await prisma.playerBlock.findFirst({
+    where: { OR: [{ blockerId: oneId, blockedId: otherId }, { blockerId: otherId, blockedId: oneId }] },
+    select: { kind: true },
+  });
+  return block !== null;
+}
+
 /** A person who shares their room with someone, or null. */
 async function sharingPerson(userId: string): Promise<{ uuid: string; name: string; email: string | null } | null> {
   const person = await prisma.user.findFirst({
@@ -102,7 +111,7 @@ export async function friendCameIn(visitorId: string, roomId: string): Promise<v
   if (ownerId === visitorId) return;
   // Off unless switched on, so this answers for nearly everyone before anything else is read.
   if (!(await getPushSettings(ownerId)).friendInRoom) return;
-  if (!(await areFriends(ownerId, visitorId))) return;
+  if (!(await areFriends(ownerId, visitorId)) || (await isBlocked(ownerId, visitorId))) return;
   const visitor = await sharingPerson(visitorId);
   if (!visitor || isFront(await getActivity(ownerId), new Date()) || (await isBanned(ownerId, room))) return;
   await sendPushEvery(
@@ -154,7 +163,7 @@ export async function friendWentLive(broadcasterId: string, slugs: { universe: s
       if (!canSeeRoom(room, asFriend, await memberWorldIdsOf(userId, [room.world.id]))) continue;
       if (isFront(await getActivity(userId), new Date()) || (await isBanned(userId, room))) continue;
       // Asked again just before sending: telling many friends takes a while, and either may have changed their mind.
-      if (!(await areFriends(broadcasterId, userId))) continue;
+      if (!(await areFriends(broadcasterId, userId)) || (await isBlocked(broadcasterId, userId))) continue;
       if (!(await sharingPerson(broadcasterId))) return;
       // Live talks are short: a device that comes online much later is not told.
       await sendPushEvery(FRIEND_LIVE_EVERY_MS, userId, 'friendLive', message, { ttl: 15 * 60 });

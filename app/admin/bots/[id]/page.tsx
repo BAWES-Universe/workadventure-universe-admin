@@ -102,6 +102,7 @@ interface UsageStats {
   totalCalls: number;
   totalTokens: number;
   totalCost: number;
+  estimateCost: number;
   oldEstimateCost: number;
   unknownCalls: number;
   totalDuration: number;
@@ -113,6 +114,7 @@ interface UsageStats {
     calls: number;
     tokens: number;
     cost: number;
+    estimateCost: number;
     oldEstimateCost: number;
     unknownCalls: number;
     duration: number;
@@ -279,7 +281,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
 
       if (!response.ok) {
         if (response.status === 404) {
-          setError('Bot not found');
+          setError('Brick not found');
           setLoading(false);
           return;
         }
@@ -287,7 +289,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
           replacePage('/admin');
           return;
         }
-        throw new Error('Failed to fetch bot details');
+        throw new Error('Failed to fetch Brick details');
       }
 
       const data = await response.json();
@@ -299,9 +301,9 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
       
       // If bot doesn't exist but we have usage data, show a warning
       if (!data.botExists && data.usage && data.usage.length > 0) {
-        setError('Bot was deleted, but usage history is preserved below.');
+        setError('Brick was deleted, but usage history is preserved below.');
       } else if (!data.botExists) {
-        setError('Bot not found');
+        setError('Brick not found');
       } else {
         setError(null);
       }
@@ -520,9 +522,9 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
     return new Intl.NumberFormat().format(num);
   }
 
-  /** One reply's cost: its price, "No price" when nobody knows it, or the old flat-rate guess marked as one. */
+  /** One reply's cost: its price, marked when it is the estimate for a stopped reply, "No price" when nobody knows it, or the old flat-rate guess marked as one. */
   function entryCost(entry: UsageEntry): string {
-    if (entry.costMicros !== null) return formatUsd(entry.costMicros / 1e6);
+    if (entry.costMicros !== null) return `${formatUsd(entry.costMicros / 1e6)}${entry.costBasis === 'estimated' ? ' stopped reply (estimate)' : ''}`;
     if (entry.costBasis === 'unknown') return 'No price';
     return entry.cost ? `${formatUsd(entry.cost)} old estimate` : 'N/A';
   }
@@ -571,7 +573,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
     
     switch (endReason) {
       case 'user_left': return 'User Left';
-      case 'bot_shutdown': return 'Bot Shutdown';
+      case 'bot_shutdown': return 'Brick Shutdown';
       case 'timeout': return 'Timeout';
       case 'manual': return 'Manual';
       default: return endReason;
@@ -585,7 +587,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
   if (loading || initialLoad) {
     return (
       <div className="grid min-w-0 gap-6">
-        <LoadingRows label="the bot" rows={3} />
+        <LoadingRows label="the Brick" rows={3} />
       </div>
     );
   }
@@ -594,10 +596,10 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
   if (!bot && usage.length === 0) {
     return (
       <div className="grid min-w-0 gap-6">
-        {error && error !== 'Bot not found' ? (
-          <LoadError label="this bot" retry={fetchBot} />
+        {error && error !== 'Brick not found' ? (
+          <LoadError label="this Brick" retry={fetchBot} />
         ) : (
-          <EmptyCard kind="bot" title="This bot doesn’t exist." text="It may have been deleted." href="/admin/bots" action="All bots" />
+          <EmptyCard kind="bot" title="This Brick doesn’t exist." text="It may have been deleted." href="/admin/bots" action="All Bricks" />
         )}
       </div>
     );
@@ -630,7 +632,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
     <div className="grid min-w-0 gap-6">
       <PageHeader
         kind="bot"
-        title={bot ? bot.name : 'Deleted bot'}
+        title={bot ? bot.name : 'Deleted Brick'}
         context={
           bot ? (
             <InContext
@@ -716,7 +718,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
                   <details className="mt-4 border-t pt-4">
                     <summary className="cursor-pointer text-sm text-muted-foreground hover:text-foreground">Advanced</summary>
                     <dl className="mt-3">
-                      <Detail label="Bot ID">
+                      <Detail label="Brick ID">
                         <code className="font-mono text-xs">{bot.id}</code>
                       </Detail>
                     </dl>
@@ -730,14 +732,14 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
                       behaviorConfig: { ...current.behaviorConfig, showToolCalls },
                     } : current)}
                   />
-                  {privacyFailed && !privacy && <LoadError label="the bot chat telemetry setting" retry={fetchPrivacy} />}
+                  {privacyFailed && !privacy && <LoadError label="the Brick chat telemetry setting" retry={fetchPrivacy} />}
                 </div>
               </section>
 
               <BotTexturePicker botId={bot.id} currentTextureId={bot.characterTextureId} onTextureChanged={fetchBot} />
             </>
           ) : (
-            <p className="text-sm text-muted-foreground">This bot was deleted. Its usage history is under Usage.</p>
+            <p className="text-sm text-muted-foreground">This Brick was deleted. Its usage history is under Usage.</p>
           )}
         </TabsContent>
 
@@ -747,6 +749,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
               <Figure value={stats.totalCalls} label="API calls" />
               <Figure value={stats.totalTokens} label="tokens" />
               <Figure value={formatUsd(stats.totalCost)} label="cost" />
+              {stats.estimateCost > 0 && <Figure value={formatUsd(stats.estimateCost)} label="stopped replies (estimate)" />}
               {stats.oldEstimateCost > 0 && <Figure value={formatUsd(stats.oldEstimateCost)} label="old estimate" />}
               {stats.unknownCalls > 0 && <Figure value={stats.unknownCalls} label="calls with no price" />}
               <Figure value={formatDuration(stats.totalDuration)} label="duration" />
@@ -780,6 +783,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
                     aside={
                       <span className="grid justify-items-end">
                         <strong className="text-sm">{formatUsd(provider.cost)}</strong>
+                        {provider.estimateCost > 0 && <span className="text-xs text-muted-foreground">{formatUsd(provider.estimateCost)} stopped replies (estimate)</span>}
                         {provider.oldEstimateCost > 0 && <span className="text-xs text-muted-foreground">{formatUsd(provider.oldEstimateCost)} old estimate</span>}
                         {provider.unknownCalls > 0 && <span className="text-xs text-muted-foreground">{count(provider.unknownCalls, 'call')} with no price</span>}
                       </span>
@@ -855,7 +859,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
           ) : tabErrors.metrics ? (
             <LoadError label="metrics" retry={fetchMetrics} />
           ) : !metrics || metrics.length === 0 ? (
-            <EmptyCard kind="bot" title="No metrics yet." text="Metrics appear here once the bot starts collecting performance data." />
+            <EmptyCard kind="bot" title="No metrics yet." text="Metrics appear here once the Brick starts collecting performance data." />
           ) : (
             <>
               {(() => {
@@ -903,7 +907,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
                       <Figure value={avgRepetition.toFixed(2)} label="avg repetition score" />
                     </Figures>
                     {notSent.length > 0 && (
-                      <p className="text-xs text-muted-foreground">Not sent by this bot: {notSent.join(', ')}.</p>
+                      <p className="text-xs text-muted-foreground">Not sent by this Brick: {notSent.join(', ')}.</p>
                     )}
                   </div>
                 );
@@ -989,7 +993,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
           ) : tabErrors.conversations ? (
             <LoadError label="conversations" retry={fetchConversations} />
           ) : conversations.length === 0 ? (
-            <EmptyCard kind="bot" title="No conversations yet." text="Conversations appear here once players talk to this bot." />
+            <EmptyCard kind="bot" title="No conversations yet." text="Conversations appear here once players talk to this Brick." />
           ) : (
             <div className="grid min-w-0 gap-2">
               {conversations.map((conv) => (
@@ -1028,7 +1032,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
                               msg.sender === 'bot' ? 'bg-muted' : 'bg-primary text-primary-foreground'
                             }`}
                           >
-                            <div className="mb-1 text-xs opacity-70">{msg.sender === 'bot' ? 'Bot' : 'Player'}</div>
+                            <div className="mb-1 text-xs opacity-70">{msg.sender === 'bot' ? 'Brick' : 'Player'}</div>
                             <div className="text-sm [overflow-wrap:anywhere]">{msg.message}</div>
                             <div className="mt-1 text-xs opacity-70">{new Date(msg.timestamp).toLocaleTimeString()}</div>
                           </div>
@@ -1063,7 +1067,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
           ) : tabErrors.emotions ? (
             <LoadError label="emotions" retry={fetchEmotions} />
           ) : emotions.length === 0 ? (
-            <EmptyCard kind="bot" title="No emotions yet." text="Emotions appear here once the bot starts tracking how it and players feel." />
+            <EmptyCard kind="bot" title="No emotions yet." text="Emotions appear here once the Brick starts tracking how it and players feel." />
           ) : (
             <div className="grid min-w-0 gap-3 md:grid-cols-2">
               {emotions.map((emotion) => (
@@ -1074,7 +1078,7 @@ export default function BotDetailPage({ params }: { params: Promise<{ id: string
                     </h3>
                     {emotion.isGuest && <Pill>Guest</Pill>}
                   </div>
-                  {emotion.emotions.botEmotion && <EmotionRings title="Bot emotion" values={emotion.emotions.botEmotion} />}
+                  {emotion.emotions.botEmotion && <EmotionRings title="Brick emotion" values={emotion.emotions.botEmotion} />}
                   {emotion.emotions.personEmotion && <EmotionRings title="Player emotion" values={emotion.emotions.personEmotion} />}
                   {emotion.lastEmotionUpdate && (
                     <p className="border-t pt-2 text-xs text-muted-foreground">

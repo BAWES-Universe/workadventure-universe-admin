@@ -127,7 +127,7 @@ export default function CategoryDetailPage() {
       setIsSuperAdmin(userIsSuperAdmin);
       
       // Fetch category - try admin endpoint first if super admin, otherwise use public list
-      let categoryData: any = null;
+      let categoryData: Category | null = null;
       let categorySlug: string | null = null;
       
       if (userIsSuperAdmin) {
@@ -135,7 +135,7 @@ export default function CategoryDetailPage() {
           const { authenticatedFetch } = await import('@/lib/client-auth');
           const categoryResponse = await authenticatedFetch(`/api/admin/templates/categories/${categoryId}`);
           if (categoryResponse.ok) {
-            const data = await categoryResponse.json();
+            const data: { category: Category } = await categoryResponse.json();
             categoryData = data.category;
             categorySlug = data.category.slug;
           }
@@ -148,8 +148,8 @@ export default function CategoryDetailPage() {
       if (!categoryData) {
         const categoriesResponse = await fetch('/api/templates/categories');
         if (categoriesResponse.ok) {
-          const categoriesData = await categoriesResponse.json();
-          const foundCategory = categoriesData.categories.find((cat: any) => cat.id === categoryId);
+          const categoriesData: { categories: Category[] } = await categoriesResponse.json();
+          const foundCategory = categoriesData.categories.find((cat) => cat.id === categoryId);
           if (foundCategory) {
             categoryData = {
               ...foundCategory,
@@ -283,7 +283,7 @@ export default function CategoryDetailPage() {
           <AlertCircle className="h-4 w-4" />
           <AlertTitle>Category not found</AlertTitle>
           <AlertDescription>
-            The category you're looking for doesn't exist.
+            The category you&apos;re looking for doesn&apos;t exist.
           </AlertDescription>
         </Alert>
       </div>
@@ -468,7 +468,7 @@ export default function CategoryDetailPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete category</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete "{category.name}"? This action cannot be undone.
+              Are you sure you want to delete &quot;{category.name}&quot;? This action cannot be undone.
               {templates.length > 0 && (
                 <span className="block mt-2 text-destructive font-semibold">
                   This will also delete {templates.length} template(s) and all their maps. This cannot be undone!

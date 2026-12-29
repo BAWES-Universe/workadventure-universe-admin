@@ -17,7 +17,10 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { useErrorInView } from '@/app/admin/hooks/use-error-in-view';
+import { SaveError } from '@/app/admin/components/save-error';
+import { AddressRefusal } from '@/app/admin/components/address-refusal';
+import { ADDRESS_BUILT } from '@/lib/built-address';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -28,7 +31,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { AlertCircle, ArrowLeft, ChevronLeft, Loader2, Navigation, Pencil, Star, Trash2 , LogIn } from 'lucide-react';
+import { ArrowLeft, ChevronLeft, Loader2, Navigation, Pencil, Star, Trash2 , LogIn } from 'lucide-react';
 import { TemplateLibrary } from '@/components/templates/TemplateLibrary';
 import { TemplateDetail } from '@/components/templates/TemplateDetail';
 import { cn } from '@/lib/utils';
@@ -100,6 +103,9 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [saveAttempt, setSaveAttempt] = useState(0);
+  const errorRef = useErrorInView(error, saveAttempt);
+  const [addressError, setAddressError] = useState<string | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [analytics, setAnalytics] = useState<any>(null);
   const [waNavigating, setWaNavigating] = useState(false);
@@ -141,6 +147,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
     isPublic: true,
   });
   const [useCustomMap, setUseCustomMap] = useState(false);
+  const [typedMapUrl, setTypedMapUrl] = useState(false);
   const [selectedTemplateSlug, setSelectedTemplateSlug] = useState<string | null>(null);
   const [selectedMapId, setSelectedMapId] = useState<string | null>(null);
   const [selectedMapUrl, setSelectedMapUrl] = useState<string | null>(null);
@@ -188,6 +195,13 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
   }
 
   async function fetchRoom() {
+    // Cancel and Save both reload the room. A selection belongs only to the edit that made it.
+    setTypedMapUrl(false);
+    setSelectedMapId(null);
+    setSelectedMapUrl(null);
+    setSelectedMapPreviewImageUrl(null);
+    setSelectedTemplateName(null);
+    setSelectedMapName(null);
     try {
       setLoading(true);
       const { authenticatedFetch } = await import('@/lib/client-auth');
@@ -216,7 +230,6 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       setUseCustomMap(!data.templateMapId);
       // Preserve original templateMapId for restoration when switching back from custom map
       setOriginalTemplateMapId(data.templateMapId || null);
-      // Don't set selectedMapId on initial load - we'll use room.templateMapId to check if template exists
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load room');
     } finally {
@@ -293,7 +306,9 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
 
   async function handleSave() {
     setSaving(true);
+    setSaveAttempt((attempts) => attempts + 1);
     setError(null);
+    setAddressError(null);
 
     // Validate based on mode
     if (useCustomMap) {
@@ -313,39 +328,54 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       
-      // Build request body based on mode
-      const requestBody: any = {
-        slug: formData.slug,
-        name: formData.name,
-        description: formData.description || null,
-        isPublic: formData.isPublic,
-      };
-      
+      if (!room) return;
+      // A form left open while someone else switches maps must not put its old selection back.
+      const requestBody: Partial<Room> = {};
+      if (formData.slug !== room.slug) requestBody.slug = formData.slug;
+      if (formData.name !== room.name) requestBody.name = formData.name;
+      if ((formData.description || null) !== (room.description || null)) requestBody.description = formData.description || null;
+      if (formData.isPublic !== room.isPublic) requestBody.isPublic = formData.isPublic;
       if (useCustomMap) {
-        requestBody.mapUrl = formData.mapUrl.trim();
-        requestBody.templateMapId = null; // Clear template reference
-      } else {
+        const mapUrl = formData.mapUrl.trim();
+        // Typing the address again, even the same one, also asks Orbit to check the saved file.
+        if (mapUrl !== room.mapUrl || room.templateMapId || typedMapUrl) {
+          requestBody.mapUrl = mapUrl;
+          requestBody.templateMapId = null;
+        }
+      } else if (formData.templateMapId !== room.templateMapId || selectedMapId === formData.templateMapId) {
+        // A map chosen again is sent even when nothing looks different: Orbit then checks the saved file.
         requestBody.templateMapId = formData.templateMapId;
-        // Explicitly don't send mapUrl - API will set it from template
-        // This ensures the old mapUrl value doesn't interfere
-        requestBody.mapUrl = undefined;
       }
-      
+      if (Object.keys(requestBody).length === 0) {
+        setIsEditing(false);
+        // An earlier save may have landed without its answer: show what is saved now.
+        await fetchRoom();
+        return;
+      }
+
       const response = await authenticatedFetch(`/api/admin/rooms/${id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(requestBody),
+        body: JSON.stringify({
+          ...requestBody,
+          // Orbit refuses to change these when someone else has changed them since this page loaded.
+          loaded: { slug: room.slug, isPublic: room.isPublic, mapUrl: room.mapUrl, templateMapId: room.templateMapId ?? null },
+        }),
       });
 
       if (!response.ok) {
         const data = await response.json();
+        if (data.code === ADDRESS_BUILT) {
+          setAddressError(data.error);
+          return;
+        }
         throw new Error(data.error || 'Failed to update room');
       }
 
-      const updated = await response.json();
-      setRoom((current) => (current ? { ...current, ...updated } : updated));
+      // The page and its form are refreshed together. Taking only the answer here would leave the form older than
+      // what the page says it loaded, if the refresh then failed.
       setIsEditing(false);
       await fetchRoom();
     } catch (err) {
@@ -470,18 +500,11 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       }
 
       const data = await response.json();
-      setRoom({
-        ...room,
-        isStarred: data.isStarred,
-        starCount: data.starCount,
-      });
+      // Only the star: a save may have reloaded the room since the click.
+      setRoom((current) => (current ? { ...current, isStarred: data.isStarred, starCount: data.starCount } : current));
     } catch (err) {
       // Revert on error
-      setRoom({
-        ...room,
-        isStarred: previousIsStarred,
-        starCount: previousStarCount,
-      });
+      setRoom((current) => (current ? { ...current, isStarred: previousIsStarred, starCount: previousStarCount } : current));
       alert(err instanceof Error ? err.message : 'Failed to toggle star');
     } finally {
       setTogglingStar(false);
@@ -644,11 +667,9 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
       )}
 
       {error && (
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Error</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
+        <div ref={errorRef}>
+          <SaveError error={error} kind="room" />
+        </div>
       )}
 
       {isEditing ? (
@@ -910,8 +931,12 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
                     id="slug"
                     required
                     value={formData.slug}
-                    onChange={(e) => setFormData({ ...formData, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') })}
+                    onChange={(e) => {
+                      setAddressError(null);
+                      setFormData({ ...formData, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') });
+                    }}
                   />
+                  <AddressRefusal message={addressError} />
                 </div>
 
                 <div className="space-y-2">
@@ -938,7 +963,10 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
                       type="url"
                       required
                       value={formData.mapUrl}
-                      onChange={(e) => setFormData({ ...formData, mapUrl: e.target.value })}
+                      onChange={(e) => {
+                        setTypedMapUrl(true);
+                        setFormData({ ...formData, mapUrl: e.target.value });
+                      }}
                     />
                     {room?.templateMapId && (
                       <p className="text-xs text-muted-foreground mt-1">
@@ -963,6 +991,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
                     variant="outline"
                     onClick={() => {
                       setIsEditing(false);
+                      setAddressError(null);
                       fetchRoom();
                     }}
                   >

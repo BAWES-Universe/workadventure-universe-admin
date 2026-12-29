@@ -16,6 +16,7 @@ jest.mock('@/lib/db', () => ({
     friendship: { findUnique: jest.fn(), findMany: jest.fn() },
     pushDevice: { findMany: jest.fn() },
     ban: { findFirst: jest.fn() },
+    playerBlock: { findFirst: jest.fn() },
     pushSend: { updateMany: jest.fn(), createMany: jest.fn(), deleteMany: jest.fn() },
   },
 }));
@@ -38,6 +39,7 @@ beforeEach(() => {
   (getActivity as jest.Mock).mockResolvedValue(null);
   (getPushSettings as jest.Mock).mockResolvedValue(settings);
   (memberWorldIdsOf as jest.Mock).mockResolvedValue(new Set());
+  (prisma.playerBlock.findFirst as jest.Mock).mockResolvedValue(null);
   (prisma.ban.findFirst as jest.Mock).mockResolvedValue(null);
   (prisma.room.findUnique as jest.Mock).mockResolvedValue(room());
   (prisma.room.findFirst as jest.Mock).mockResolvedValue(room());
@@ -72,6 +74,16 @@ describe('a friend in your room', () => {
     await friendCameIn(visitor, 'r1');
     expect(sendPush).not.toHaveBeenCalled();
     expect(prisma.pushSend.createMany).not.toHaveBeenCalled();
+  });
+
+  // A card or chat Block leaves the friendship "accepted", whichever of the two made it.
+  it('says nothing when either of the two has Blocked the other', async () => {
+    (prisma.playerBlock.findFirst as jest.Mock).mockResolvedValue({ kind: 'requests' });
+    await friendCameIn('ali', 'r1');
+    expect(sendPush).not.toHaveBeenCalled();
+    expect((prisma.playerBlock.findFirst as jest.Mock).mock.calls[0][0].where).toEqual({
+      OR: [{ blockerId: 'owner', blockedId: 'ali' }, { blockerId: 'ali', blockedId: 'owner' }],
+    });
   });
 
   it('once a day per friend: a second visit is quiet', async () => {
@@ -144,6 +156,12 @@ describe('a friend goes live', () => {
       isActive: true,
       AND: [{ OR: [{ worldId: 'w1' }, { worldId: null, universeId: 'un1' }, { worldId: null, universeId: null }] }, expect.anything()],
     });
+  });
+
+  it('says nothing when either of the two has Blocked the other', async () => {
+    (prisma.playerBlock.findFirst as jest.Mock).mockResolvedValue({ kind: 'person' });
+    await friendWentLive('ali', slugs);
+    expect(sendPush).not.toHaveBeenCalled();
   });
 
   it('acts on one report a minute from the same person', async () => {

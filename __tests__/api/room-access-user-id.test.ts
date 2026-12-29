@@ -21,7 +21,6 @@ jest.mock('@/lib/db', () => ({
 }));
 jest.mock('@/lib/oidc', () => ({ authenticateRequest: jest.fn() }));
 jest.mock('@/lib/user-outfits', () => ({ currentOutfit: jest.fn().mockResolvedValue(null), recordOutfitPick: jest.fn().mockResolvedValue(undefined) }));
-jest.mock('@/lib/discord', () => ({ notifyRoomAccess: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('@/lib/woka-wearable', () => ({
   wearableHere: jest.fn().mockResolvedValue({ wearable: true }),
   companionWearableHere: jest.fn().mockResolvedValue({ wearable: true }),
@@ -42,10 +41,10 @@ import { GET as roomAccess } from '@/app/api/room/access/route';
 const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
 const PERSON = { id: 'u-sara', uuid: 'uuid-sara', email: 'sara@example.test', name: 'Sara', isGuest: false };
 
-async function enter(withToken: boolean) {
+async function enter(withToken: boolean, extra = '') {
   const url = `http://localhost/api/room/access?userIdentifier=${PERSON.uuid}&playUri=${encodeURIComponent(
     'http://play.test/@/uni/world/room',
-  )}${withToken ? '&accessToken=signed-in-token' : ''}`;
+  )}${withToken ? '&accessToken=signed-in-token' : ''}${extra}`;
   const request = new NextRequest(url, { headers: { Authorization: process.env.ADMIN_API_TOKEN as string } });
   return (await roomAccess(request)).json();
 }
@@ -79,6 +78,13 @@ describe('GET /api/room/access, userId', () => {
     (currentOutfit as jest.Mock).mockResolvedValueOnce({ textureIds: ['woka-1'] });
     expect((await enter(true)).isCharacterTexturesValid).toBe(true);
     expect(friendCameIn).toHaveBeenCalledWith('u-sara', 'r');
+  });
+
+  it('says nothing for the page-load ask, which is not an entry', async () => {
+    (authenticateRequest as jest.Mock).mockResolvedValue({ isAuthenticated: true, identifier: PERSON.uuid, email: PERSON.email });
+    (currentOutfit as jest.Mock).mockResolvedValueOnce({ textureIds: ['woka-1'] });
+    expect((await enter(true, '&recordVisit=0')).isCharacterTexturesValid).toBe(true);
+    expect(friendCameIn).not.toHaveBeenCalled();
   });
 
   it("sends the account's own id, which is neither its uuid nor its email", async () => {

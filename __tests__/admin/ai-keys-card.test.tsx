@@ -18,6 +18,7 @@ const claude = {
   kindLabel: 'Claude',
   model: null,
   modelCount: 10,
+  modelsFine: 10,
   address: null,
   last4: '4f2a',
   month: { replies: 412, tokens: 900_000 },
@@ -43,7 +44,7 @@ describe('AI keys card', () => {
   it('with no key yet says what a key does and shows what you can bring, and the card opens the AI keys page', async () => {
     answer({ ok: true, keys: [] });
     render(<AiKeysCard />);
-    expect(await screen.findByText(/Bots you make run on Universe AI/)).toBeTruthy();
+    expect(await screen.findByText(/Bricks you make run on Universe AI/)).toBeTruthy();
     const card = screen.getByTestId('ai-keys-card');
     expect(card.getAttribute('href')).toBe('/admin/you/ai-keys');
     expect(within(screen.getByTestId('ai-keys-card-logos')).getAllByTestId('provider-logo')).toHaveLength(6);
@@ -52,21 +53,43 @@ describe('AI keys card', () => {
     expect(card.querySelectorAll('a')).toHaveLength(0);
   });
 
-  it('with working keys says All working, where each is lent and the month’s replies', async () => {
+  it('with nothing wrong counts the models, and says where each key is lent and the month’s replies', async () => {
     answer({ ok: true, keys: [claude, router] });
     render(<AiKeysCard />);
-    expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('All working');
+    expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('20 models');
     const [first, second] = screen.getAllByTestId('ai-keys-card-key');
-    expect(first.textContent).toContain('Lent to Sandbox Universe and BAWES Universe · 3 bots');
+    expect(first.textContent).toContain('Lent to Sandbox Universe and BAWES Universe · 3 Bricks');
     expect(second.textContent).toContain('Not lent to a universe yet');
     expect(screen.getByText('508 replies on your keys this month')).toBeTruthy();
     expect(screen.getByRole('heading').textContent).toBe('AI keys 2');
   });
 
-  it('says Working for one key, and counts the keys past three', async () => {
-    answer({ ok: true, keys: [claude] });
+  it('counts the models with no problem seen, and beside them the ones not working, named under their key', async () => {
+    answer({ ok: true, keys: [{ ...claude, modelCount: 3, modelsFine: 2, notWorking: ['a'], repliesWith: 'b' }] });
+    render(<AiKeysCard />);
+    expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('2 models1 not working');
+    expect(screen.getByTestId('ai-keys-card-not-working').textContent).toBe('a isn’t working. Its Bricks reply with b.');
+  });
+
+  it.each([
+    [['a', 'b'], 'a and b aren’t working.'],
+    [['a', 'b', 'c'], '3 models aren’t working.'],
+  ])('says it for %j', async (notWorking, words) => {
+    answer({ ok: true, keys: [{ ...claude, notWorking, repliesWith: null }] });
+    render(<AiKeysCard />);
+    expect((await screen.findByTestId('ai-keys-card-not-working')).textContent).toBe(words);
+  });
+
+  it('shows no count of zero: only what isn’t working', async () => {
+    answer({ ok: true, keys: [{ ...claude, model: 'a', modelCount: null, modelsFine: 0, notWorking: ['a'] }] });
+    render(<AiKeysCard />);
+    expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('1 model not working');
+  });
+
+  it('counts one model on a key with no list, and the keys past three', async () => {
+    answer({ ok: true, keys: [{ ...claude, model: 'own', modelCount: null, modelsFine: 1 }] });
     const { unmount } = render(<AiKeysCard />);
-    expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('Working');
+    expect((await screen.findByTestId('ai-keys-card-status')).textContent).toBe('1 model');
     unmount();
     answer({ ok: true, keys: [claude, router, { ...router, id: 'k3' }, { ...router, id: 'k4' }, { ...router, id: 'k5' }] });
     render(<AiKeysCard />);
@@ -89,7 +112,7 @@ describe('AI keys card', () => {
   it('reads the down count in a darker amber on the light card, and the lighter one in dark mode', async () => {
     answer({ ok: true, keys: [{ ...claude, status: 'down', downReason: 'credit', downSince: new Date().toISOString() }, router] });
     render(<AiKeysCard />);
-    const down = (await screen.findByTestId('ai-keys-card-status')).querySelector('span:last-child') as HTMLElement;
+    const down = (await screen.findByTestId('ai-keys-card-status')).querySelector('span:last-child > span:last-child') as HTMLElement;
     expect(down.className).toContain('text-[#92400E]');
     expect(down.className).toContain('dark:text-[#F5C451]');
   });
