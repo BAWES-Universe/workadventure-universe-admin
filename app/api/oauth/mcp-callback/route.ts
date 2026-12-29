@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { addClientAuth, normalizeExpiresIn, setupForSignIn } from '@/lib/mcp/oauth-token';
 import { checkOutboundUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
-import { namesTokenAddress } from '@/lib/mcp/oauth-discovery';
+import { issuerTokenAddress } from '@/lib/mcp/oauth-discovery';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
@@ -201,15 +201,17 @@ export async function GET(request: NextRequest) {
       return new NextResponse('OAuth configuration missing required fields (clientId, tokenUrl)', { status: 400 });
     }
 
-    // RFC 9207: a return that names its issuer must name the one kept for this sign-in, or be of the site the code is sent to. With no
-    // issuer kept (a sign-in set up before it was), the issuer's own page may name the token address instead.
+    // RFC 9207: a return that names its issuer must name exactly the one kept for this sign-in. With none kept (typed in by hand, or set
+    // up before it was), the named one is taken when it is of the token address's site, or its own page names that address, or it has no
+    // page and is of the site the person was sent to.
     const from = searchParams.get('iss');
-    const bare = (address: string) => address.replace(/\/+$/, '');
-    const kept = oauthConfig.issuer ? bare(oauthConfig.issuer) : null;
-    const belongs = async (issuer: string): Promise<boolean> =>
-      sameSite(issuer, oauthConfig.tokenUrl) ||
-      (!kept && issuer.startsWith('https://') && (await namesTokenAddress(issuer, oauthConfig.tokenUrl, (url, init) => pinnedFetch(url, init))));
-    if (from && bare(from) !== kept && !(await belongs(from))) {
+    const belongs = async (issuer: string): Promise<boolean> => {
+      if (sameSite(issuer, oauthConfig.tokenUrl)) return true;
+      if (!issuer.startsWith('https://')) return false;
+      const page = await issuerTokenAddress(issuer, oauthConfig.tokenUrl, (url, init) => pinnedFetch(url, init));
+      return page === 'same' || (page === 'none' && !!oauthConfig.authorizeUrl && sameSite(issuer, oauthConfig.authorizeUrl));
+    };
+    if (from && (oauthConfig.issuer ? from !== oauthConfig.issuer : !(await belongs(from)))) {
       console.error('[OAuthCallback] The return came from another sign-in than the one set up');
       if (redirectUrl) return popupRedirect(openerBase, { oauth: 'error', message: 'sign_in_mismatch' });
       return new NextResponse('This sign-in did not match its setup, so it was not completed.', { status: 400 });

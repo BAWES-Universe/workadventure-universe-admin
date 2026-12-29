@@ -12,7 +12,7 @@ import { startOAuth } from '@/lib/mcp/oauth-start';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
 import { forgetCodesEnded } from '@/lib/app-codes-ended';
-import { canSignInItsOwnWay } from '@/lib/app-own-sign-in-read';
+import { canSignInItsOwnWay, signedInOnce } from '@/lib/app-own-sign-in-read';
 import { resolveApp, resolveOnApp, type ResolvedApp } from '@/lib/provider-apps/resolve';
 
 /**
@@ -85,21 +85,34 @@ export type PreparedSignIn =
   | { status: 'changed'; message: string }
   | { status: 'refused'; message: string };
 
-/**
- * The sign-in setup of an App at an address: found at the address, with the client typed in or one registered there. Used for an App's own
- * sign-in and for an App a super admin adds (lib/added-apps). The answer holds the client's secret: it is encrypted before it is kept.
- */
-export async function prepareSignIn(name: string, serverUrl: string, input: { clientId: string; clientSecret: string; acceptInsecure: boolean; tokenHost?: string }): Promise<PreparedSignIn> {
-  const refused = (message: string): PreparedSignIn => ({ status: 'refused', message });
+type FoundSignIn = NonNullable<Awaited<ReturnType<typeof signInOf>>>;
+
+/** The sign-in an address has now, refused when it has none or finishes somewhere else than what the super admin was shown. */
+async function findSignIn(name: string, serverUrl: string, tokenHost?: string): Promise<{ status: 'found'; found: FoundSignIn } | { status: 'changed' | 'refused'; message: string }> {
   let found;
   try {
     found = await signInOf(serverUrl, fetcher);
   } catch {
     found = null;
   }
-  if (!found) return refused(`We couldn’t find a sign-in at this address. Check it in ${name}’s help pages.`);
+  if (!found) return { status: 'refused', message: `We couldn’t find a sign-in at this address. Check it in ${name}’s help pages.` };
   // Where sign-ins finish is where the codes go: nothing is kept when it moved since the super admin was shown it
-  if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return { status: 'changed', message: 'The sign-in at this address changed since it was checked. Check it again.' };
+  if (tokenHost && new URL(found.tokenUrl).host !== tokenHost) return { status: 'changed', message: 'The sign-in at this address changed since it was checked. Check it again.' };
+  return { status: 'found', found };
+}
+
+/**
+ * The sign-in setup of an App at an address: found at the address, with the client typed in or one registered there. Used for an App's own
+ * sign-in and for an App a super admin adds (lib/added-apps). The answer holds the client's secret: it is encrypted before it is kept.
+ */
+export async function prepareSignIn(name: string, serverUrl: string, input: { clientId: string; clientSecret: string; acceptInsecure: boolean; tokenHost?: string }): Promise<PreparedSignIn> {
+  const at = await findSignIn(name, serverUrl, input.tokenHost);
+  return at.status === 'found' ? setUpSignIn(name, serverUrl, at.found, input) : { status: at.status, message: at.message };
+}
+
+/** The setup to keep for a sign-in that was found. */
+async function setUpSignIn(name: string, serverUrl: string, found: FoundSignIn, input: { clientId: string; clientSecret: string; acceptInsecure: boolean }): Promise<PreparedSignIn> {
+  const refused = (message: string): PreparedSignIn => ({ status: 'refused', message });
   if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
 
   let client: { clientId: string; clientSecret: string | null; authMethod: string } | null = input.clientId
@@ -160,13 +173,17 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   // Asked once for each new address: one already saved was chosen before
   if (!sameAddress && !isSecure(serverUrl) && !input.acceptInsecure) return { status: 'insecure' };
 
-  // The same address with nothing typed keeps the sign-in it has, so turning it off and on again registers nothing new
-  if (existing && sameAddress && !clientId && existing.authConfig) {
+  const at = await findSignIn(app.name, serverUrl, input.tokenHost);
+  if (at.status === 'changed') return { status: 'changed', message: at.message };
+  if (at.status === 'refused') return refused(at.message);
+  // The same address with nothing typed keeps the sign-in it has, so turning it off and on again registers nothing new, as long as the
+  // address still signs in at the same places
+  if (existing && sameAddress && !clientId && signsInAt(existing.authConfig, at.found)) {
     await prisma.appCatalogEntry.update({ where: { key: input.key }, data: { ownSignInOn: true } });
     return saved();
   }
 
-  const prepared = await prepareSignIn(app.name, serverUrl, { clientId, clientSecret, acceptInsecure: !!input.acceptInsecure, tokenHost: input.tokenHost });
+  const prepared = await setUpSignIn(app.name, serverUrl, at.found, { clientId, clientSecret, acceptInsecure: !!input.acceptInsecure });
   if (prepared.status === 'insecure') return { status: 'insecure' };
   if (prepared.status === 'refused') return refused(prepared.message);
   if (prepared.status === 'changed') return { status: 'changed', message: prepared.message };
@@ -183,12 +200,23 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   return saved();
 }
 
+/** Whether a kept setup still sends people, and their codes, where the address says now. */
+function signsInAt(authConfig: string | null, found: { authorizeUrl: string; tokenUrl: string }): boolean {
+  if (!authConfig) return false;
+  try {
+    const config = parseOAuthConfig(decryptApiKey(authConfig));
+    return config?.authorizeUrl === found.authorizeUrl && config?.tokenUrl === found.tokenUrl;
+  } catch {
+    return false;
+  }
+}
+
 /** What makes a sign-in: the address, the client and where the person is sent. Never the tokens. */
 function setupOf(serverUrl: string, authConfig: string | null): string | null {
   if (!authConfig) return null;
   try {
     const config = setupForSignIn(JSON.parse(decryptApiKey(authConfig)) as McpOAuthConfig);
-    return JSON.stringify([serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes]);
+    return JSON.stringify([serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes, config.issuer ?? null, config.revocationUrl ?? null]);
   } catch {
     return null;
   }
@@ -203,6 +231,9 @@ function besideItsTokens(current: string, next: string): string {
   const old = JSON.parse(decryptApiKey(current)) as McpOAuthConfig;
   return encryptApiKey(JSON.stringify({ ...old, next: JSON.parse(decryptApiKey(next)) as McpOAuthConfig }));
 }
+
+/** The App's setup for a connection that was signed in once: nothing of the old sign-in comes with it, only that there was one. */
+const asSignedInBefore = (setup: string): string => encryptApiKey(JSON.stringify({ ...(JSON.parse(decryptApiKey(setup)) as McpOAuthConfig), signedInBefore: true }));
 
 function sameTokenAddress(a: string | null, b: string | null): boolean {
   try {
@@ -226,7 +257,7 @@ async function takeSetupAsItIsNow(connection: AppConnection, entry: { serverUrl:
     where: { id: connection.id, authConfig: connection.authConfig, signInGeneration: connection.signInGeneration },
     data: {
       serverUrl: entry.serverUrl,
-      authConfig: keep ? besideItsTokens(connection.authConfig!, entry.authConfig!) : entry.authConfig,
+      authConfig: keep ? besideItsTokens(connection.authConfig!, entry.authConfig!) : signedInOnce(connection) ? asSignedInBefore(entry.authConfig!) : entry.authConfig,
       signInGeneration: { increment: 1 },
       signInNonce: null,
     },

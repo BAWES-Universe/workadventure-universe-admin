@@ -683,8 +683,17 @@ describe('OAuth return names who signed the person in', () => {
   });
 
   it.each([
-    ['the one set up, with or without a slash at its end', 'https://other.test/', other],
-    ['the site the code is sent to', 'https://id.example.com', { ...providerConfig, issuer: 'https://somewhere.else.test' }],
+    ['differs from the one kept by a slash at its end', 'https://other.test/', other],
+    ['is only of the site the code is sent to, while another one is kept', 'https://id.example.com', { ...providerConfig, issuer: 'https://somewhere.else.test' }],
+  ])('is not completed when the issuer named %s', async (_what, iss, config) => {
+    const result = await back(iss, config);
+    expect(result.sent).toBe(0);
+    expect(result.to).toContain('sign_in_mismatch');
+  });
+
+  it.each([
+    ['exactly the one set up', 'https://other.test', other],
+    ['the site the code is sent to, when none is kept', 'https://id.example.com', providerConfig],
     ['nothing', null, other],
     ['a company’s other domain, when nothing was kept', 'https://accounts.google.com', { ...providerConfig, tokenUrl: 'https://oauth2.googleapis.com/token' }],
   ])('completes a return that names %s', async (_what, iss, config) => {
@@ -712,6 +721,28 @@ describe('the return names who it came from, and the secret is sent the way the 
     const { response, tokens } = await back(elsewhere);
     expect(tokens).toHaveBeenCalledTimes(1);
     expect(response.headers.get('location')).toContain('oauth=success');
+  });
+
+  // Typed in by hand: the sign-in page and the token address are of different sites, and no issuer was ever written down
+  const typed = { ...providerConfig, authorizeUrl: 'https://login.identity-host.test/authorize' };
+
+  it('completes a sign-in typed in by hand whose issuer publishes no page, when it is of the site the person was sent to', async () => {
+    stored(typed);
+    mockPinned.mockImplementation(async () => new Response('Not found', { status: 404 }));
+    const { response, tokens } = await back(elsewhere);
+    expect(tokens).toHaveBeenCalledTimes(1);
+    expect(response.headers.get('location')).toContain('oauth=success');
+  });
+
+  it.each([
+    ['its page names another token address', async () => new Response(JSON.stringify({ issuer: 'https://login.identity-host.test/tenant', token_endpoint: 'https://login.identity-host.test/token' }), { status: 200 })],
+    ['its page cannot be asked just now', async () => new Response('', { status: 503 })],
+  ])('does not complete one when %s', async (_what, page) => {
+    stored(typed);
+    mockPinned.mockImplementation(page);
+    const { response, tokens } = await back(elsewhere);
+    expect(tokens).not.toHaveBeenCalled();
+    expect(response.headers.get('location')).toContain('sign_in_mismatch');
   });
 
   it.each([

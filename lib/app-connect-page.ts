@@ -111,7 +111,8 @@ export async function checkConnectAddress(key: string, typed: string, now: Date 
   let serverUrl = typed.trim();
   // The address already saved for this App is a link, however it is written: it is checked as it is, not searched
   const saved = await prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, serverUrl } });
-  if (!saved && !looksLikeALink(serverUrl)) {
+  const searched = !saved && !looksLikeALink(serverUrl);
+  if (searched) {
     const link = await findMcpLink(serverUrl);
     if (link.status === 'refused') return { status: 'none', reason: 'not_public' };
     if (link.status === 'not_found') return { status: 'none', reason: 'no_link' };
@@ -120,7 +121,16 @@ export async function checkConnectAddress(key: string, typed: string, now: Date 
   }
   if (!createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'none' }).success) return { status: 'none', reason: 'not_public' };
 
-  const found = await signInOf(serverUrl, fetcher).catch(() => null);
+  let found = await signInOf(serverUrl, fetcher).catch(() => null);
+  // A page of a website has a path too (/pricing): with no sign-in there, the site's link is looked for
+  if (!found && !saved && !searched) {
+    const link = await findMcpLink(serverUrl);
+    if (link.status === 'found' && link.foundBy !== 'given') {
+      if (link.auth === 'key') return { status: 'none', reason: 'takes_key' };
+      serverUrl = link.serverUrl;
+      found = await signInOf(serverUrl, fetcher).catch(() => null);
+    }
+  }
   if (!found) return { status: 'none', reason: 'no_sign_in' };
 
   const at = { serverUrl, tokenHost: new URL(found.tokenUrl).host, tokenElsewhere: !sameSite(found.authorizeUrl, found.tokenUrl), checkedAt: now.toISOString() };

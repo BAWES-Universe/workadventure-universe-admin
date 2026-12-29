@@ -59,12 +59,12 @@ export async function ownSignInKeys(): Promise<string[]> {
 }
 
 /** The person finished its sign-in at some time, whether or not it still works. */
-function signedInOnce(connection: AppConnection): boolean {
+export function signedInOnce(connection: AppConnection): boolean {
   if (!connection.authConfig) return false;
   try {
     const config = parseOAuthConfig(decryptApiKey(connection.authConfig));
-    // A renewal that failed for good takes the tokens away and leaves this mark
-    return !!(config?.accessToken || config?.reconnectRequired);
+    // A renewal that failed for good takes the tokens away and leaves its mark; a setup that replaced them leaves `signedInBefore`
+    return !!(config?.accessToken || config?.reconnectRequired || config?.signedInBefore);
   } catch {
     return false;
   }
