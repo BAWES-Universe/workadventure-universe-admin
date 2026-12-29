@@ -512,7 +512,7 @@ export async function keepFingerprint(input: BotCall & { ref: string; sha256: st
   // Theirs: sent by them or made for them, not one they can only see because they were in the chat
   if (!((who.userId && row.ownerId === who.userId) || row.personRef === who.personRef)) throw notFound();
   await prisma.botFile.updateMany({ where: { id: row.id }, data: { sha256: input.sha256, ...(row.sizeBytes == null && input.sizeBytes ? { sizeBytes: input.sizeBytes } : {}) } });
-  return { file: viewOf(row, who, input.chat), hidden };
+  return { file: viewOf({ ...row, sizeBytes: row.sizeBytes ?? (input.sizeBytes || null) }, who, input.chat), hidden };
 }
 
 export async function keepFileText(input: KeepTextInput, ctx: Context = defaultContext()): Promise<{ file: BotFileView; hidden: boolean }> {

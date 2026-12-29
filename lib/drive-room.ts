@@ -26,7 +26,18 @@ export async function driveRoomCheck(
   return async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`drive-room:${userId}`}, 0))`;
     const { used } = await driveUsage(userId, now, { db: tx, findable: files.findable });
+    // Files taken without a size and not measured yet keep that room too, or each next one would be let in past them
+    const unmeasured = await tx.botFile.count({
+      where: {
+        ownerId: userId,
+        source: 'person',
+        sizeBytes: null,
+        bot: { ownerId: userId, roomId: null, deletedAt: null },
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        ...(files.findable > 0 ? { createdAt: { gte: new Date(now.getTime() - files.findable * 24 * 60 * 60 * 1000) } } : {}),
+      },
+    });
     // A file of unknown size is taken only while there is room for the most it can be measured as
-    return used + (bytes === null || bytes <= 0 ? MEASURED_UP_TO : bytes) <= limit;
+    return used + unmeasured * MEASURED_UP_TO + (bytes === null || bytes <= 0 ? MEASURED_UP_TO : bytes) <= limit;
   };
 }

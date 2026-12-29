@@ -23,12 +23,12 @@ export function DriveSpace({ userId, name }: { userId: string; name: string }) {
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
-    setFailed(false);
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch(`/api/admin/users/${encodeURIComponent(userId)}/drive`);
       if (!response.ok) throw new Error('load');
       setDrive((await response.json()) as Drive);
+      setFailed(false);
     } catch {
       setFailed(true);
     }

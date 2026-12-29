@@ -69,10 +69,15 @@ export async function listTrash(userId: string, now: Date = new Date()): Promise
 /** What clearing the bin would free: the stored files no live file still opens. */
 export async function trashSize(userId: string): Promise<{ bytes: number; count: number }> {
   const rows = await prisma.$queryRaw<{ bytes: bigint; count: bigint }[]>`
-    SELECT COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM bot_files f WHERE f.bucket = t.bucket AND f.file_id = t.file_id AND t.bucket <> '')
-                             THEN 0 ELSE GREATEST(t.size_bytes, 0) END), 0)::bigint AS bytes,
-           COUNT(*)::bigint AS count
-    FROM drive_trash t WHERE t.owner_id = ${userId}`;
+    -- One stored file that several entries name is freed once
+    SELECT (SELECT COALESCE(SUM(kept.bytes), 0)::bigint FROM (
+              SELECT DISTINCT ON (COALESCE(NULLIF(t.bucket, '') || '/' || NULLIF(t.file_id, ''), NULLIF(t."row"->>'url', ''), t.id))
+                     CASE WHEN EXISTS (SELECT 1 FROM bot_files f WHERE f.bucket = t.bucket AND f.file_id = t.file_id AND t.bucket <> '')
+                          THEN 0 ELSE GREATEST(t.size_bytes, 0) END AS bytes
+              FROM drive_trash t WHERE t.owner_id = ${userId}
+              ORDER BY COALESCE(NULLIF(t.bucket, '') || '/' || NULLIF(t.file_id, ''), NULLIF(t."row"->>'url', ''), t.id)
+            ) kept) AS bytes,
+           (SELECT COUNT(*)::bigint FROM drive_trash WHERE owner_id = ${userId}) AS count`;
   return { bytes: Number(rows[0]?.bytes ?? 0), count: Number(rows[0]?.count ?? 0) };
 }
 
@@ -105,11 +110,12 @@ export async function restoreFile(userId: string, id: string, now: Date = new Da
 
 /** Removes the matching entries for good, releasing their stored files. Returns how many went. */
 export async function purgeTrash(where: Prisma.DriveTrashWhereInput, take: number = PURGE_BATCH): Promise<number> {
-  const entries = await prisma.driveTrash.findMany({ where, select: { id: true, row: true }, take });
+  const entries = await prisma.driveTrash.findMany({ where, select: { id: true, row: true, deletedAt: true }, take });
   let removed = 0;
   for (const entry of entries) {
     removed += await inStoredDeletes(async (tx) => {
-      const { count } = await tx.driveTrash.deleteMany({ where: { id: entry.id } });
+      // This very deletion, and still one the caller asked for: a file put back and deleted again meanwhile starts its 30 days over
+      const { count } = await tx.driveTrash.deleteMany({ where: { AND: [where, { id: entry.id, deletedAt: entry.deletedAt }] } });
       if (count) await dropTrashedCopy(tx, entry.row);
       return count;
     });

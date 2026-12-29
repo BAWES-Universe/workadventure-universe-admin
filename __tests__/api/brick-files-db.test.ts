@@ -1002,6 +1002,54 @@ run('a Brick’s files (real database)', () => {
     await prisma.universe.delete({ where: { id: universe.id } });
   });
 
+  it('forgets the matching Deleted files for good, and no one else’s', async () => {
+    const universe = await prisma.universe.create({ data: { slug: `forget-bin-${tag}`, name: 'Bin', ownerId: people.sara.id, isPublic: false } });
+    const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });
+    const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
+    const botId = (await prisma.bot.create({ data: { roomId: room.id, name: 'Melody', createdById: people.sara.id, hideConversations: true } })).id;
+    const guest = `guest-${tag}`;
+    const remember = (userUuid: string, userId: string | null) => prisma.botsMemory.create({ data: { botId, userUuid, userId, userName: 'x' } });
+    const bin = (ownerId: string, seenBy: string[]) =>
+      prisma.driveTrash.create({ data: { id: randomUUID(), ownerId, botId, name: 'n.pdf', kind: 'document', sizeBytes: 1, row: { seenBy } } });
+    const left = async () => (await prisma.driveTrash.findMany({ where: { botId }, select: { id: true, row: true } })).map((entry) => [entry.id, (entry.row as { seenBy: string[] }).seenBy]).sort();
+    const press = async (body: unknown) => {
+      session.mockResolvedValue({ id: people.sara.id, email: `sara-${tag}@example.test`, isSuperAdmin: false });
+      const request = new NextRequest(`http://localhost/api/bots/${botId}/forget`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      return (await forget(request, { params: Promise.resolve({ id: botId }) })).status;
+    };
+    try {
+      const omars = await bin(people.omar.id, [guest]);
+      // A row with no account is forgotten as that name: an account's deleted files stay, without the name
+      const unnamed = await remember(guest, null);
+      expect(await press({ memoryId: unnamed.id })).toBe(200);
+      expect(await left()).toEqual([[omars.id, []]]);
+      // A picked account: its own deleted files of this Brick go, another's stay
+      await bin(people.sara.id, []);
+      const account = await remember(people.sara.uuid, people.sara.id);
+      expect(await press({ memoryId: account.id })).toBe(200);
+      expect(await left()).toEqual([[omars.id, []]]);
+      await bin(people.sara.id, []);
+      expect(await press({ everyone: true })).toBe(200);
+      expect(await left()).toEqual([]);
+    } finally {
+      await prisma.botMemoryForget.deleteMany({ where: { botId } });
+      await prisma.botFileRemoval.deleteMany({ where: { botId } });
+      await prisma.bot.delete({ where: { id: botId } });
+      await prisma.universe.delete({ where: { id: universe.id } });
+    }
+  });
+
+  it('keeps a stored file the uploader still holds for Deleted files when its other row is deleted', async () => {
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+    const kept = await file(brickId, people.sara.id);
+    const entry = await prisma.driveTrash.create({ data: { id: randomUUID(), ownerId: people.sara.id, botId: otherBrickId, name: 'n.pdf', kind: 'document', sizeBytes: 1, bucket: 'refs', fileId: kept.fileId, row: {} } });
+    expect(await deleteFileRows({ id: kept.id })).toBe(1);
+    expect((await pendingFileRemovals(brickId)).map((row) => row.fileId)).toEqual([]);
+    await prisma.driveTrash.delete({ where: { id: entry.id } });
+    expect((await pendingFileRemovals(brickId)).map((row) => row.fileId)).toEqual([kept.fileId]);
+    await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
+  });
+
   it('holds up no other Brick’s files while a Forget of one person waits for that person', async () => {
     const universe = await prisma.universe.create({ data: { slug: `forget-waits-${tag}`, name: 'Waits', ownerId: people.sara.id, isPublic: false } });
     const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });

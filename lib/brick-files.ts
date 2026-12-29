@@ -3,7 +3,6 @@ import { prisma } from '@/lib/db';
 import type { FileLimits } from '@/lib/bot-files';
 import { moveToTrash } from '@/lib/drive-trash';
 import { resultTotalsOf, resultsOf, type ResultDelivery } from '@/lib/computer-file-cards';
-import { readFilesList } from '@/lib/computer-files';
 
 /**
  * A Brick's files in one place (game #2003): what it made for its person, what they sent it, and, later, what is on its
@@ -37,7 +36,11 @@ export interface BrickFile {
 export interface BrickComputerFiles {
   /** `on` while Computer is on (working or resting), `off` once it is turned off. */
   state: 'on' | 'resting' | 'off';
-  files: number;
+  /**
+   * Unknown: the saved copy keeps no count, and the list taken when a job ends is of another moment and stops at 200. So
+   * `count` below has none of them either.
+   */
+  files: null;
   bytes: number;
   /** When the last copy was saved, ISO. */
   savedAt: string | null;
@@ -212,17 +215,17 @@ export async function listBrickFiles(botId: string, userId: string, limits: File
     computer,
     results: results.map((result) => ({ id: result.id, name: result.name, sizeBytes: result.bytes, job: result.jobTitle, at: result.at.toISOString(), delivery: result.delivery })),
     count: madeTotal.count + sentTotal.count + resultTotals.count,
-    bytes: madeTotal.bytes + sentTotal.bytes + resultTotals.bytes,
+    bytes: madeTotal.bytes + sentTotal.bytes + resultTotals.bytes + (computer?.bytes ?? 0),
   };
 }
 
 /** What Orbit's own record says is kept of the computer's files. Null until a copy was saved: there is nothing to browse or download before that. */
 async function computerOf(botId: string): Promise<BrickComputerFiles | null> {
-  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { enabled: true, filesBytes: true, filesSavedAt: true, filesList: true } });
+  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { enabled: true, filesBytes: true, filesSavedAt: true } });
   if (!row?.filesSavedAt) return null;
   return {
     state: row.enabled ? 'on' : 'off',
-    files: readFilesList(row.filesList)?.items.length ?? 0,
+    files: null,
     bytes: Number(row.filesBytes),
     savedAt: row.filesSavedAt.toISOString(),
   };
@@ -564,13 +567,14 @@ export async function dropCopyForPurged(row: StoredRow): Promise<void> {
  * rows are gone. What the Brick made stays. The lock is taken first, so this never waits on a delete that waits on it.
  */
 export async function sentCopiesOf(tx: Prisma.TransactionClient, botId: string): Promise<() => Promise<void>> {
+  // The turn with the deletes before anything is read: a file being put back from Deleted files is then in one place or the other,
+  // never missed by both reads
+  await lockStoredDeletes(tx);
   const rows = await tx.botFile.findMany({ where: { AND: [{ botId, source: 'person' }, STORED] }, select: STORED_SELECT });
   // And the ones they deleted that still wait in their Deleted files: those entries go with the Brick
   const trashed = await tx.driveTrash.findMany({ where: { botId }, select: { row: true } });
   const waiting = trashed.map((entry) => entry.row as unknown as StoredRow).filter((row) => row.source === 'person');
   const files = [...rows, ...waiting].flatMap((row) => storedOf({ ...row, botId }) ?? []);
-  if (files.length === 0) return async () => undefined;
-  await lockStoredDeletes(tx);
   return () => queueSent(tx, files);
 }
 

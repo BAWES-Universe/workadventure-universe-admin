@@ -148,11 +148,11 @@ export async function driveSearch(userId: string, query: string | null, now: Dat
 // - a copy others saw in another chat stays, as the kept one would not work for them there;
 // - a copy whose text was read, or whose file is stored here, stays when the kept one has no text or is only a link.
 const copiesOf = (userId: string, since: Date | null) => Prisma.sql`
-  SELECT f.id, f.keep_id, f.bucket, f.file_id,
+  SELECT f.id, f.keep_id, f.bucket, f.file_id, f.url,
          -- A copy that opens the very same stored file as the one kept takes no room of its own
          CASE WHEN f.bucket = f.first_bucket AND f.file_id = f.first_file AND f.bucket <> '' THEN 0 ELSE f.size_bytes END AS size_bytes
   FROM (
-    SELECT id, bucket, file_id, size_bytes,
+    SELECT id, bucket, file_id, url, size_bytes,
            ROW_NUMBER() OVER same AS place,
            FIRST_VALUE(id) OVER same AS keep_id,
            FIRST_VALUE(bucket) OVER same AS first_bucket,
@@ -163,6 +163,8 @@ const copiesOf = (userId: string, since: Date | null) => Prisma.sql`
            text_state, FIRST_VALUE(text_state) OVER same AS keep_text
     FROM bot_files
     WHERE owner_id = ${userId} AND sha256 IS NOT NULL AND source IN ('bot', 'person') AND expires_at IS NULL
+      -- Only on their own Bricks: what they sent someone else's Brick is not theirs to tidy
+      AND bot_id IN (SELECT id FROM bots WHERE owner_id = ${userId} AND room_id IS NULL AND deleted_at IS NULL)
       AND (${since}::timestamp IS NULL OR created_at >= ${since}::timestamp)
     WINDOW same AS (PARTITION BY bot_id, sha256, source ORDER BY created_at DESC, id DESC)
   ) f
@@ -173,7 +175,7 @@ const copiesOf = (userId: string, since: Date | null) => Prisma.sql`
     AND NOT (f.text_state = 'kept' AND f.keep_text <> 'kept')
     AND NOT (COALESCE(f.bucket, '') <> '' AND COALESCE(f.first_bucket, '') = '')`;
 
-type Copy = { id: string; keep_id: string; bucket: string | null; file_id: string | null; size_bytes: number | null };
+type Copy = { id: string; keep_id: string; bucket: string | null; file_id: string | null; url: string | null; size_bytes: number | null };
 
 async function findableSince(now: Date): Promise<Date | null> {
   const { files } = await getServerLimits();
@@ -183,7 +185,13 @@ async function findableSince(now: Date): Promise<Date | null> {
 export async function copiesSize(userId: string, now: Date = new Date()): Promise<{ bytes: number; count: number }> {
   const since = await findableSince(now);
   const rows = await prisma.$queryRaw<{ bytes: bigint; count: bigint }[]>`
-    SELECT COALESCE(SUM(GREATEST(c.size_bytes, 0)), 0)::bigint AS bytes, COUNT(*)::bigint AS count FROM (${copiesOf(userId, since)}) c`;
+    WITH c AS (${copiesOf(userId, since)})
+    -- One stored file that several extra rows open is freed once
+    SELECT (SELECT COALESCE(SUM(GREATEST(one.size_bytes, 0)), 0)::bigint FROM (
+              SELECT DISTINCT ON (COALESCE(NULLIF(bucket, '') || '/' || NULLIF(file_id, ''), NULLIF(url, ''), id)) size_bytes FROM c
+              ORDER BY COALESCE(NULLIF(bucket, '') || '/' || NULLIF(file_id, ''), NULLIF(url, ''), id), size_bytes
+            ) one) AS bytes,
+           (SELECT COUNT(*)::bigint FROM c) AS count`;
   return { bytes: Number(rows[0]?.bytes ?? 0), count: Number(rows[0]?.count ?? 0) };
 }
 
@@ -192,10 +200,15 @@ export async function copiesSize(userId: string, now: Date = new Date()): Promis
  * copy is added to who saw it.
  */
 export async function removeCopies(userId: string, now: Date = new Date()): Promise<number> {
-  const copies = await prisma.$queryRaw<Copy[]>(copiesOf(userId, await findableSince(now)));
+  const since = await findableSince(now);
+  const copies = await prisma.$queryRaw<Copy[]>(copiesOf(userId, since));
   let removed = 0;
-  for (const copy of copies) {
+  for (const chosen of copies) {
     removed += await inStoredDeletes(async (tx) => {
+      // Looked at again with both rows held: a name, who saw it, its text or whose Brick it is may have changed since
+      await tx.$queryRaw`SELECT "id" FROM "bot_files" WHERE "id" IN (${chosen.id}, ${chosen.keep_id}) ORDER BY "id" FOR UPDATE`;
+      const [copy] = await tx.$queryRaw<Copy[]>`SELECT * FROM (${copiesOf(userId, since)}) c WHERE c.id = ${chosen.id}`;
+      if (!copy || copy.keep_id !== chosen.keep_id) return 0;
       await tx.$executeRaw`
         UPDATE "bot_files" k SET "seen_by" = ARRAY(SELECT DISTINCT unnest(k."seen_by" || c."seen_by"))
         FROM "bot_files" c WHERE k."id" = ${copy.keep_id} AND c."id" = ${copy.id}`;
@@ -225,6 +238,12 @@ export interface Leftovers {
 
 /** What building leftovers take on the person's computers, from their last saved copies. Never turns one on. */
 export async function leftoversSize(userId: string): Promise<Leftovers> {
+  return (await lookAtComputers(userId)).found;
+}
+
+/** The same, and which Bricks' saved copies are still being read. */
+async function lookAtComputers(userId: string): Promise<{ found: Leftovers; reading: { id: string; name: string }[] }> {
+  const reading: { id: string; name: string }[] = [];
   const bricks = await myBricks(userId);
   // One already asked to be cleared is not counted again
   const computers = await prisma.brickComputer.findMany({
@@ -240,13 +259,16 @@ export async function leftoversSize(userId: string): Promise<Leftovers> {
       return null;
     });
     if (!read) continue;
-    if (read.state === 'preparing') found.looking = true;
+    if (read.state === 'preparing') {
+      found.looking = true;
+      reading.push({ id: botId, name: names.get(botId) as string });
+    }
     if (read.state !== 'ready' || read.index.leftovers <= 0) continue;
     found.bytes += read.index.leftovers;
     found.bricks.push({ id: botId, name: names.get(botId) as string, bytes: read.index.leftovers });
   }
   found.bricks.sort((a, b) => b.bytes - a.bytes);
-  return found;
+  return { found, reading };
 }
 
 /**
@@ -254,10 +276,12 @@ export async function leftoversSize(userId: string): Promise<Leftovers> {
  * each one starts. Returns the names of those Bricks.
  */
 export async function queueLeftovers(userId: string, now: Date = new Date()): Promise<string[]> {
-  const found = await leftoversSize(userId);
-  for (const brick of found.bricks) {
+  const { found, reading } = await lookAtComputers(userId);
+  // A copy still being read is asked for too: the computer removes by the same rules, and the ask would otherwise be lost
+  const asked = [...found.bricks, ...reading];
+  for (const brick of asked) {
     // By the owner again in the write itself: a Brick that changed hands meanwhile is left alone
     await prisma.brickComputer.updateMany({ where: { botId: brick.id, bot: { ownerId: userId } }, data: { clearLeftoversAt: now } });
   }
-  return found.bricks.map((brick) => brick.name);
+  return asked.map((brick) => brick.name);
 }

@@ -35,9 +35,13 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!brick || !account || account.isGuest) return no(404, 'File not found');
     done = downloads.take(ticket.userId);
     if (!done) return busy();
+    // A browser that gives up while the copy is still being read gives its place back at once
+    request.signal.addEventListener('abort', done, { once: true });
     if (!spendTicket(given as string)) return ranOut();
     // The copy may have to be read again (another server, or a list that was dropped from memory)
     const read = await readCopy(id, READ_MAX_MS, ticket.userId);
+    // Nobody is waiting for it any more: the place is given back below, and nothing is opened
+    if (request.signal.aborted) return ranOut();
     if (read.state === 'preparing') return busy();
     if (read.state !== 'ready') return no(404, 'File not found');
     const files = filesFor(read.index, ticket.kind, ticket.path);
@@ -59,6 +63,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       },
     });
     sending = true;
+    // From here the stream owns the place: it gives it back when it closes
+    request.signal.removeEventListener('abort', done);
     return response;
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'computer', step: 'file_download' } });

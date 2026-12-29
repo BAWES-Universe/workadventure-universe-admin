@@ -149,6 +149,8 @@ export async function* readTar(input: AsyncIterable<Buffer | Uint8Array>): Async
   let longName: string | null = null;
   let longLink: string | null = null;
   let extended = new Map<string, string>();
+  // A global extended header holds for every file after it, until another one changes it
+  const forAll = new Map<string, string>();
   const body = async (size: number): Promise<Buffer> => {
     if (size > HEADER_MAX) throw new TarBroken('a header too long');
     const data = await source.take(Math.ceil(size / BLOCK) * BLOCK);
@@ -176,7 +178,10 @@ export async function* readTar(input: AsyncIterable<Buffer | Uint8Array>): Async
       continue;
     }
     if (type === 'g') {
-      await body(size);
+      for (const [key, value] of pax(await body(size))) {
+        if (value) forAll.set(key, value);
+        else forAll.delete(key);
+      }
       continue;
     }
     // A GNU sparse file's extra headers sit between its header and its data
@@ -188,21 +193,23 @@ export async function* readTar(input: AsyncIterable<Buffer | Uint8Array>): Async
         flag = extra[504];
       }
     }
+    // What this file's own header says stands over what holds for all
+    const records = new Map([...forAll, ...extended]);
     const prefix = header.toString('latin1', 257, 262) === 'ustar' && header[262] === 0 ? text(header, 345, 155) : '';
     const short = text(header, 0, 100);
-    const name = extended.get('path') ?? longName ?? (prefix ? `${prefix}/${short}` : short);
-    const paxSize = extended.get('size');
+    const name = records.get('path') ?? longName ?? (prefix ? `${prefix}/${short}` : short);
+    const paxSize = records.get('size');
     if (paxSize !== undefined) {
       size = Number(paxSize);
       if (!Number.isSafeInteger(size) || size < 0) throw new TarBroken('a bad size');
     }
     // A sparse file's stored bytes are not its content: it is skipped, never handed out as something it is not
-    const sparse = type === 'S' || [...extended.keys()].some((key) => key.startsWith('GNU.sparse'));
+    const sparse = type === 'S' || [...records.keys()].some((key) => key.startsWith('GNU.sparse'));
     let kind: TarKind = sparse ? 'other' : KINDS[type] ?? 'other';
     // Old archives mark a folder only by the slash at the end of its name
     if (kind === 'file' && name.endsWith('/')) kind = 'directory';
-    const mtime = dateOf(extended.get('mtime'), header);
-    const linkName = extended.get('linkpath') ?? longLink ?? text(header, 157, 100);
+    const mtime = dateOf(records.get('mtime'), header);
+    const linkName = records.get('linkpath') ?? longLink ?? text(header, 157, 100);
     longName = null;
     longLink = null;
     extended = new Map();

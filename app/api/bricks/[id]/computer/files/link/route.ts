@@ -3,6 +3,7 @@ import { brickJson } from '@/lib/brick-api';
 import { brickOf } from '@/lib/computer';
 import { asOwner, notFound, optionsFor } from '@/lib/computer-api';
 import { downloads, filesFor, folderAsked, mintTicket, readCopy, WAIT_MS } from '@/lib/computer-browse';
+import { shownPath } from '@/lib/computer-file-secrets';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -28,7 +29,8 @@ export const POST = (request: NextRequest, { params }: { params: Promise<{ id: s
     const body = (await request.json().catch(() => null)) as { kind?: unknown; path?: unknown } | null;
     const kind = body?.kind;
     if (kind !== 'file' && kind !== 'folder') return privateJson(request, { error: 'kind is file or folder' }, 400);
-    const path = folderAsked(body?.path);
+    // A file's own name may hold a backslash, which a folder asked for may not: it is checked as the list checks names
+    const path = kind === 'file' ? (typeof body?.path === 'string' && shownPath(body.path) ? body.path : null) : folderAsked(body?.path);
     const gone = () => privateJson(request, { error: 'File not found' }, 404);
     if (path === null || (kind === 'file' && path === '')) return gone();
     const read = await readCopy(id, WAIT_MS, ownerId);

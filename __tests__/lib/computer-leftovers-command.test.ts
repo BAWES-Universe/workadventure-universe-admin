@@ -1,6 +1,6 @@
 /** @jest-environment node */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CLEAR_LEFTOVERS_COMMAND } from '@/lib/computer-leftovers';
@@ -33,6 +33,15 @@ describe('clearing building leftovers on a computer', () => {
     expect([there('site/package.json'), there('kept/node_modules/mine.txt'), there('.tool/node_modules/b')]).toEqual([true, true, true]);
   });
 
+  it('leaves a cache folder reached through a link: what it points at is the person’s', () => {
+    rmSync(join(home, '.cache'), { recursive: true, force: true });
+    put('work/pip/notes.txt');
+    symlinkSync(join(home, 'work'), join(home, '.cache'));
+    expect(run()).toBe(0);
+    expect(there('work/pip/notes.txt')).toBe(true);
+    expect(there('site/node_modules')).toBe(false);
+  });
+
   it('passes by a folder it cannot open, instead of failing the whole run', () => {
     put('shut/inside');
     chmodSync(join(home, 'shut'), 0o000);
@@ -55,7 +64,7 @@ describe('clearing building leftovers on a computer', () => {
     for (const step of [0, 1, 2, 3]) {
       failing(step);
       expect([step, run(`${bin}:${process.env.PATH}`)]).toEqual([step, step === 0 ? 0 : 1]);
-      expect(readFileSync(join(home, '.steps'), 'utf8').trim().split('\n')).toEqual(['find', 'find', 'rm']);
+      expect(readFileSync(join(home, '.steps'), 'utf8').trim().split('\n')).toEqual(['find', 'find', 'sh']);
     }
   });
 });

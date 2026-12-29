@@ -98,7 +98,7 @@ function secretInsidePack(name: string): boolean {
 }
 
 /** Cheap look before the exact ones: no shape below can match a text without one of these. */
-const MAYBE = /-----BEGIN|PuTTY-User-Key|AKIA|ASIA|gh[pousr]_|github_pat_|sk-|sk_live_|rk_live_|xox[abprs]-|AIza|ya29\.|1\/\/0|npm_|SG\.|eyJ|cjt_|glpat-|hf_|[Bb]earer|httpOnly|HttpOnly|Netscape HTTP Cookie|:\/\/|AccountKey=|:AA[A-Za-z0-9_-]{30}/;
+const MAYBE = /-----BEGIN|PuTTY-User-Key|AKIA|ASIA|gh[pousr]_|github_pat_|sk-|sk_live_|rk_live_|xox[abprs]-|AIza|ya29\.|1\/\/0|npm_|SG\.|eyJ|cjt_|glpat-|hf_|[Bb]earer|httpOnly|HttpOnly|HTTP Cookie File|Netscape HTTP Cookie|:\/\/|AccountKey=|:AA[A-Za-z0-9_-]{30}/;
 /** A token's body must hold a digit: `sk-xxxxxxxx…` in a document is not a key. */
 const WITH_DIGIT = String.raw`(?=[A-Za-z_-]{0,200}\d)`;
 const KEY_SHAPES: readonly RegExp[] = [

@@ -48,13 +48,10 @@ export async function driveUsage(
   // The same "still findable" rule the Files lists use
   const since = findable > 0 ? new Date(now.getTime() - findable * DAY_MS) : null;
   const rows = await (inside?.db ?? prisma).$queryRaw<Row[]>(Prisma.sql`
-    SELECT bot_id,
-           CASE WHEN kind IN ('image', 'audio', 'video') THEN 'media' WHEN kind = 'document' THEN 'documents' ELSE 'other' END AS part,
-           NULL::text AS name,
-           COALESCE(SUM(GREATEST(size_bytes, 0)), 0)::bigint AS bytes
-    FROM (
+    WITH live AS (
       -- One stored file that several rows open is kept once
-      SELECT DISTINCT ON (COALESCE(NULLIF(bucket, '') || '/' || NULLIF(file_id, ''), NULLIF(url, ''), id)) bot_id, kind, size_bytes
+      SELECT DISTINCT ON (COALESCE(NULLIF(bucket, '') || '/' || NULLIF(file_id, ''), NULLIF(url, ''), id))
+             COALESCE(NULLIF(bucket, '') || '/' || NULLIF(file_id, ''), NULLIF(url, ''), id) AS stored, bot_id, kind, size_bytes
       FROM bot_files
       WHERE owner_id = ${userId} AND source IN ('bot', 'person')
         -- Only on their own Bricks: what they sent to someone else's is not in their Drive, and they could not clear it there
@@ -62,7 +59,12 @@ export async function driveUsage(
         AND (expires_at IS NULL OR expires_at > ${now})
         AND (${since}::timestamp IS NULL OR created_at >= ${since}::timestamp)
       ORDER BY COALESCE(NULLIF(bucket, '') || '/' || NULLIF(file_id, ''), NULLIF(url, ''), id), created_at
-    ) chat
+    )
+    SELECT bot_id,
+           CASE WHEN kind IN ('image', 'audio', 'video') THEN 'media' WHEN kind = 'document' THEN 'documents' ELSE 'other' END AS part,
+           NULL::text AS name,
+           COALESCE(SUM(GREATEST(size_bytes, 0)), 0)::bigint AS bytes
+    FROM live
     GROUP BY 1, 2
     UNION ALL
     SELECT maker_bot_id, 'result', name, size_bytes::bigint FROM owned_results WHERE owner_id = ${userId}
@@ -88,9 +90,16 @@ export async function driveUsage(
     UNION ALL
     -- Deleted files take room until they are cleared or their 30 days pass
     SELECT bot_id, 'other', NULL, COALESCE(SUM(GREATEST(size_bytes, 0)), 0)::bigint
-    FROM drive_trash t
-    WHERE t.owner_id = ${userId}
-      AND NOT EXISTS (SELECT 1 FROM bot_files f WHERE f.bucket = t.bucket AND f.file_id = t.file_id AND t.bucket <> '')
+    FROM (
+      -- Once per stored file, and not again when a file still here (counted above) opens the same one
+      SELECT DISTINCT ON (stored) bot_id, size_bytes
+      FROM (
+        SELECT COALESCE(NULLIF(bucket, '') || '/' || NULLIF(file_id, ''), NULLIF("row"->>'url', ''), id) AS stored, bot_id, size_bytes, deleted_at
+        FROM drive_trash WHERE owner_id = ${userId}
+      ) t
+      WHERE t.stored NOT IN (SELECT stored FROM live)
+      ORDER BY stored, deleted_at
+    ) binned
     GROUP BY 1`);
   const parts: DriveParts = { projects: 0, media: 0, documents: 0, other: 0 };
   const byBrick = new Map<string | null, number>();

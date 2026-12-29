@@ -186,6 +186,23 @@ run('a Brick computer’s files (real database)', () => {
     expect((await fetchWith(mintTicket({ botId: brickId, userId: people.omar.id, kind: 'file', path: 'notes.md' }))).status).toBe(404);
   });
 
+  it('gives one file whose own name holds a backslash', async () => {
+    copies.save(brickId, rawTar([{ name: './a\\b.txt', data: 'slash' }]), new Date('2026-11-09T11:00:00Z'));
+    const made = await ask('sara', { kind: 'file', path: 'a\\b.txt' });
+    expect(made.body.state).toBe('ready');
+    expect((await fetchWith(made.body.ticket)).bytes.toString()).toBe('slash');
+  });
+
+  it('keeps no download place for a browser that left while the copy was being read', async () => {
+    const gone = new AbortController();
+    gone.abort();
+    session.mockResolvedValue(null);
+    const ticket = mintTicket({ botId: brickId, userId: people.sara.id, kind: 'file', path: 'notes.md' });
+    const request = new NextRequest(`http://localhost/api/bricks/${brickId}/computer/files/download`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ ticket }).toString(), signal: gone.signal });
+    expect((await download(request, params(brickId))).status).not.toBe(200);
+    expect(downloads.free(people.sara.id)).toBe(true);
+  });
+
   it('takes a ticket once', async () => {
     const ticket = (await ask('sara', { kind: 'file', path: 'notes.md' })).body.ticket as string;
     expect((await fetchWith(ticket)).status).toBe(200);
@@ -282,7 +299,7 @@ run('a Brick computer’s files (real database)', () => {
   });
 
   it('tells the Files list what is kept, on or off, once a copy was saved', async () => {
-    expect((await filesOf()).computer).toEqual({ state: 'on', files: 0, bytes: 1_288_490_188, savedAt: '2026-11-09T10:00:00.000Z' });
+    expect((await filesOf()).computer).toEqual({ state: 'on', files: null, bytes: 1_288_490_188, savedAt: '2026-11-09T10:00:00.000Z' });
     await prisma.brickComputer.update({ where: { botId: brickId }, data: { enabled: false } });
     expect((await filesOf()).computer).toMatchObject({ state: 'off' });
     await prisma.brickComputer.update({ where: { botId: brickId }, data: { filesSavedAt: null } });

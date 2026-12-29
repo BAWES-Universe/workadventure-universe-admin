@@ -151,9 +151,11 @@ function entriesOf(stream: Readable, moved?: () => void) {
 
 /** How the copy's names start: the home folder's contents, or the path to the home folder itself. The same rule a restore reads them by (`prefix_for`). */
 function prefixOf(first: string): string {
-  const clean = first.startsWith('./') ? first.slice(2) : first;
+  const relative = first.startsWith('./');
+  const clean = relative ? first.slice(2) : first;
   if (clean === 'home/node' || clean.startsWith('home/node/')) return 'home/node/';
-  if (clean.split('/')[0] === 'node') return 'node/';
+  // `./node/...` is a folder called node inside the home folder, in an archive made from there
+  if (!relative && clean.split('/')[0] === 'node') return 'node/';
   return '';
 }
 
@@ -193,7 +195,11 @@ export async function indexCopy(stream: Readable): Promise<CopyIndex> {
         const target = fromHome(one.linkName, prefix ?? '') ?? '';
         links.push([path, target]);
         const held = files.get(target);
-        if (held && shownPath(path)) files.set(path, { ...held, path });
+        if (held && shownPath(path)) {
+          // Another name is another line of the list, so it counts towards the most the list holds
+          if (files.size >= INDEX_MAX && !files.has(path)) cut = true;
+          else files.set(path, { ...held, path });
+        }
         continue;
       }
       // A later entry of the same name takes its place, as unpacking would

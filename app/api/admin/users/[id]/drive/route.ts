@@ -48,10 +48,15 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     return NextResponse.json({ error: `Type a whole number of GB, from 1 to ${MAX_GB.toLocaleString('en')}` }, { status: 400 });
   }
   try {
-    const { count } = await prisma.user.updateMany({ where: { id, isGuest: false }, data: { driveGb: gb as number | null } });
-    if (!count) return NextResponse.json({ error: 'Person not found' }, { status: 404 });
     const now = new Date();
-    if (gb !== null) await answerRequests(id, `drive:${now.getTime()}`, now, now, 'storage');
+    // The amount and the answer to their ask are saved together or not at all
+    const found = await prisma.$transaction(async (tx) => {
+      const { count } = await tx.user.updateMany({ where: { id, isGuest: false }, data: { driveGb: gb as number | null } });
+      if (!count) return false;
+      if (gb !== null) await answerRequests(id, `drive:${now.getTime()}`, now, now, 'storage', tx);
+      return true;
+    });
+    if (!found) return NextResponse.json({ error: 'Person not found' }, { status: 404 });
     return NextResponse.json(await driveOf(id));
   } catch (error) {
     console.error('[Drive] Could not give space:', error instanceof Error ? error.message : 'unknown');

@@ -128,6 +128,7 @@ describe('contents that are left out, whatever the file is called', () => {
     ['a bearer header in a script', 'run.sh', `curl -H "Authorization: Bearer ${digits}" x\n`],
     ['a login in an address', 'clone.sh', `git clone https://bot:${'s3cretPassw0rd'}@github.com/a/b\n`],
     ['a cookie file', 'saved.dat', '# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\n'],
+    ['a cookie file written without the browser’s name', 'jar.dat', '# HTTP Cookie File\n.example.com\tTRUE\t/\n'],
     ['cookies a driver saved', 'state-of-play.json', '{"cookies":[{"name":"sid","domain":".x.com","httpOnly": true}]}'],
     ['a password written in notes', 'notes.md', 'Site login\nPassword: Hunter2abc!\n'],
     ['a key in settings', 'config.yaml', 'model:\n  api_key: 9f8e7d6c5b4a39281706\n'],
@@ -367,8 +368,11 @@ describe('contents that are left out, whatever the file is called', () => {
       if (looking) setImmediate(turn);
     };
     setImmediate(turn);
-    expect(await holds(name, content)).toBe(false);
-    looking = false;
+    try {
+      expect(await holds(name, content)).toBe(false);
+    } finally {
+      looking = false;
+    }
     // One turn or more for each 64 KB looked at
     expect(turns).toBeGreaterThanOrEqual(30);
   });

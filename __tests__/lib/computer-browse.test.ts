@@ -149,6 +149,22 @@ describe('what a copy shows', () => {
     ).toEqual(['ok.txt']);
   });
 
+  it('takes a global pax header for every file after it, and a file’s own header over it', async () => {
+    const record = (key: string, value: string) => {
+      const body = ` ${key}=${value}\n`;
+      let length = Buffer.byteLength(body) + 1;
+      while (String(length).length + Buffer.byteLength(body) !== length) length++;
+      return `${length}${body}`;
+    };
+    // Every file after it is the same key file by name, whatever its own header says
+    expect(await raw([{ name: 'g', type: 'g', data: record('path', './.ssh/id_rsa') }, { name: 'notes.txt', data: 'x' }])).toEqual([]);
+    expect(await raw([{ name: 'g', type: 'g', data: record('path', './.ssh/id_rsa') }, { name: 'h', type: 'x', data: record('path', './own.txt') }, { name: 'notes.txt', data: 'x' }])).toEqual(['own.txt']);
+  });
+
+  it('keeps a folder called node inside home, and drops only the home/node in front', async () => {
+    expect(await raw([{ name: './node/app.txt', data: 'x' }, { name: './other.txt', data: 'x' }])).toEqual(['node/app.txt', 'other.txt']);
+  });
+
   it('takes the last entry of a name, as unpacking would', async () => {
     expect(await raw([{ name: 'a.txt', data: 'fine' }, { name: 'a.txt', type: '2', link: '.ssh/id_rsa' }])).toEqual([]);
     expect(await raw([{ name: 'a.txt', data: 'fine' }, { name: 'a.txt', data: PRIVATE_KEY }])).toEqual([]);

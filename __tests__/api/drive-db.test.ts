@@ -22,7 +22,8 @@ import { getServerLimits, saveServerLimits } from '@/lib/bot-limits';
 import { setCopySourceForTests } from '@/lib/computer-browse';
 import { driveRoomCheck } from '@/lib/drive-room';
 import { copiesSize, removeCopies } from '@/lib/drive';
-import { purgeOldTrash, emptyTrash, restoreFile } from '@/lib/drive-trash';
+import { purgeOldTrash, emptyTrash, restoreFile, trashSize } from '@/lib/drive-trash';
+import { driveUsage } from '@/lib/drive-usage';
 import { storedPlayerId } from '@/lib/player-id';
 import { GET as drive } from '@/app/api/bricks/drive/route';
 import { GET as clearable, POST as clear } from '@/app/api/bricks/drive/clear/route';
@@ -202,10 +203,16 @@ run('the Drive', () => {
       { name: './shop/node_modules/a/index.js', data: 'x'.repeat(50) },
       { name: './loose/node_modules/a.js', data: 'y'.repeat(9) },
       { name: './.cache/pip/http/1', data: 'z'.repeat(20) },
+      // Removed with its node_modules, so counted with it, hidden as it is
+      { name: './shop/node_modules/.bin/run', data: 'w'.repeat(5) },
     ]));
+    // Without a whole saved list, how many files the computer holds is not known; its bytes count in the Brick's total
+    const listed = await listBrickFiles(brickId, people.sara.id, (await getServerLimits()).files);
+    expect(listed.computer).toMatchObject({ files: null, bytes: 400 });
+    expect(listed.bytes).toBeGreaterThanOrEqual(400);
     signIn('sara');
     const can = await (await clearable(new NextRequest(url('/clear')))).json();
-    expect(can.leftovers).toEqual({ bytes: 70, looking: false, bricks: [{ id: brickId, name: `Scout ${tag}`, bytes: 70 }] });
+    expect(can.leftovers).toEqual({ bytes: 75, looking: false, bricks: [{ id: brickId, name: `Scout ${tag}`, bytes: 75 }] });
     const done = await (await clear(posted('/clear', { leftovers: true }))).json();
     expect(done.waiting).toEqual([`Scout ${tag}`]);
     const computer = await prisma.brickComputer.findUniqueOrThrow({ where: { botId: brickId } });
@@ -258,5 +265,49 @@ run('the Drive', () => {
     });
     expect(await restoring).toBe(true);
     expect((await prisma.botFile.findUniqueOrThrow({ where: { id } })).seenBy).toEqual([people.sara.uuid]);
+  });
+
+  const twice = (name: string, fileId: string, bytes: number) =>
+    [1, 2].map((n) => ({ id: randomUUID(), ownerId: people.sara.id, botId: brickId, name: `${n}-${name}`, kind: 'document', sizeBytes: bytes, bucket: 'chat', fileId, row: {} }));
+
+  let onOmar = 0;
+  const onOmars = (data: { name: string; sizeBytes: number; fileId: string; sha256?: string }) =>
+    prisma.botFile.create({ data: { botId: otherId, number: 9000 + ++onOmar, ownerId: people.sara.id, source: 'person', kind: 'document', chatKind: 'dm', chatRef: 'dm-sara', bucket: 'chat', seenBy: [people.sara.uuid], ...data } });
+
+  it('counts one stored file once, in Deleted files and in what a second copy frees', async () => {
+    const before = (await driveUsage(people.sara.id)).used;
+    const binned = (await trashSize(people.sara.id)).bytes;
+    const fileId = `${randomUUID()}.pdf`;
+    await prisma.driveTrash.createMany({ data: twice('shared.pdf', fileId, 700) });
+    expect((await trashSize(people.sara.id)).bytes).toBe(binned + 700);
+    expect((await driveUsage(people.sara.id)).used).toBe(before + 700);
+    // A file that opens it on someone else's Brick is not in this Drive, so it does not hide what Deleted files keep
+    await onOmars({ name: 'shared.pdf', sizeBytes: 700, fileId });
+    expect((await driveUsage(people.sara.id)).used).toBe(before + 700);
+    await prisma.driveTrash.deleteMany({ where: { fileId } });
+    await prisma.botFile.deleteMany({ where: { botId: otherId, fileId } });
+  });
+
+  it('never tidies what was sent to someone else’s Brick', async () => {
+    const extra = (await copiesSize(people.sara.id)).count;
+    // Kept there from when the Brick was open to them
+    for (let n = 0; n < 2; n++) await onOmars({ name: 'flyer.pdf', sizeBytes: 100, fileId: `${randomUUID()}.pdf`, sha256: hash('e') });
+    expect((await copiesSize(people.sara.id)).count).toBe(extra);
+    await removeCopies(people.sara.id);
+    expect(await prisma.botFile.count({ where: { botId: otherId, name: 'flyer.pdf' } })).toBe(2);
+  });
+
+  it('keeps room for files taken without a size until they are measured', async () => {
+    await prisma.user.update({ where: { id: people.sara.id }, data: { driveGb: 1 } });
+    const { used } = await driveUsage(people.sara.id);
+    // Room for one file of unknown size (25 MB at most), not for two
+    await sent('sara', brickId, 'almost.bin', 1024 ** 3 - used - 40 * 1024 * 1024);
+    const fits = async () => {
+      const check = await driveRoomCheck(brickId, people.sara.id, null, new Date());
+      return prisma.$transaction((tx) => check!(tx));
+    };
+    expect(await fits()).toBe(true);
+    await addFile({ botId: brickId, person: { signedIn: true, identifier: people.sara.uuid, name: 'sara' }, chat: { kind: 'dm', ref: 'dm-sara' }, source: 'person', kind: 'document', name: 'unsized.bin', store: { bucket: 'chat', fileId: `${randomUUID()}.bin` } });
+    expect(await fits()).toBe(false);
   });
 });
