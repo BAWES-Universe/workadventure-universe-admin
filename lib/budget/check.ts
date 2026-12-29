@@ -75,7 +75,7 @@ export function toTell<T extends { id: string; item: string; urgentAt: Date | nu
 }
 
 function noticeWords(facts: WarningFacts) {
-  return { title: warningTitle(facts), body: `${warningBody(facts, 'en', 'UTC')} ${facts.fix === 'topup' ? 'Tap to top up.' : facts.ownBudget ? 'Tap to see the limits.' : 'Tap to change the limit.'}` };
+  return { title: warningTitle(facts), body: `${warningBody(facts, 'en', 'UTC')} ${facts.fix === 'topup' ? 'Tap to top up.' : 'Tap to change the limit.'}` };
 }
 
 async function close(warningId: string, now: Date, db: Pick<Prisma.TransactionClient, 'budgetWarning' | 'userNotice'> = prisma): Promise<void> {
@@ -101,7 +101,7 @@ export async function settleShares(shares: ShareRow[], now: Date): Promise<void>
   const month = monthOf(now);
   // The old one is closed and the new one opened together: a check running beside this one never finds neither and says a quiet step
   const start = async (row: ShareRow, share: 50 | 75 | 100, quiet: number, instead?: string) => {
-    const facts: WarningFacts = { item: row.item, fix: 'limit', days: null, out: share === 100, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: null, resetsAt: month.end.toISOString(), share, quiet, used: row.used, ceiling: row.ceiling, measure: row.measure, atLeast: row.atLeast, ownBudget: row.ownBudget };
+    const facts: WarningFacts = { item: row.item, fix: 'limit', days: null, out: share === 100, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: null, resetsAt: month.end.toISOString(), share, quiet, used: row.used, ceiling: row.ceiling, measure: row.measure, atLeast: row.atLeast };
     try {
       await prisma.$transaction(async (tx) => {
         if (instead) await close(instead, now, tx);
@@ -132,7 +132,7 @@ export async function settleShares(shares: ShareRow[], now: Date): Promise<void>
     }
     // Use that dipped under the step already said leaves its words as they were said
     if (row.reached < share) continue;
-    const facts: WarningFacts = { ...before, share: row.reached as 50 | 75 | 100, out: row.reached === 100, used: row.used, ceiling: row.ceiling, atLeast: row.atLeast, ownBudget: row.ownBudget };
+    const facts: WarningFacts = { ...before, share: row.reached as 50 | 75 | 100, out: row.reached === 100, used: row.used, ceiling: row.ceiling, atLeast: row.atLeast };
     await prisma.budgetWarning.update({ where: { id: current.id }, data: { facts: facts as unknown as Prisma.InputJsonValue } });
   }
 }

@@ -214,8 +214,6 @@ export interface WarningFacts {
   quiet?: number;
   /** Some use this month has no price, so `used` is the least it can be. */
   atLeast?: boolean;
-  /** Gifts and extra goes by the platform funding account's own budget, not the number on Limits. */
-  ownBudget?: boolean;
 }
 
 /** Another paid account that is switched on: one row each, told apart by a mark of the provider. */
@@ -287,11 +285,8 @@ function shareBody(facts: WarningFacts, lang: Lang, timeZone?: string): string {
   const ceiling = seconds ? `${amount(facts.ceiling ?? 0)} ${ar ? 'دقيقة' : 'minutes'}` : amount(facts.ceiling ?? 0);
   const taken = facts.item === 'share_gifts' ? ['given', 'مُنح'] : facts.item === 'share_computers' ? ['used or set aside', 'استُخدم أو حُجز'] : ['used', 'استُخدم'];
   const sum = ar ? `${taken[1]} ${used}${facts.atLeast ? ' على الأقل' : ''} من ${ceiling} هذا الشهر.` : `${facts.atLeast ? 'At least ' : ''}${used} of ${ceiling} ${taken[0]} this month.`;
-  // Raising the number on Limits would do nothing here, so it is not offered
-  const own = facts.ownBudget ? (ar ? ' المعمول به هو ميزانية حساب التمويل الخاص بالمنصة، لا الرقم في صفحة الحدود.' : ' The platform funding account’s own budget is the one in force, not the number on Limits.') : '';
-  if (facts.share !== 100) return `${sum}${own}`;
-  // Gifts and extra can be full with money left: not enough of it for someone who is due credit. A smaller grant still goes out
-  if (own) return `${sum} ${shortForSomeone(facts) ? (ar ? 'لا يمكن منح شخص رصيده المستحق' : 'Someone due credit cannot be given it') : AT_LIMIT.share_gifts[ar ? 1 : 0]}.${own}`;
+  if (facts.share !== 100) return sum;
+  // Gifts and extra can be full with money left: not enough of it for someone who is due credit
   if (shortForSomeone(facts)) {
     const until = facts.resetsAt ? dayWords(new Date(facts.resetsAt), lang, timeZone) : null;
     return ar ? `${sum} لا يمكن منح شخص رصيده المستحق حتى ترفع الحد${until ? ` أو حتى ${until}` : ''}.` : `${sum} Someone due credit cannot be given it until you raise it${until ? `, or until ${until}` : ''}.`;

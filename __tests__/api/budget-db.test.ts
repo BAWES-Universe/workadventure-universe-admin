@@ -738,22 +738,6 @@ run('the Budget page and its warnings', () => {
     expect((await openNotices(people.boss.id)).map((notice) => notice.body).join(' ')).toContain('$1.20 of $2.00 used or set aside this month.');
   });
 
-  it('does not offer to raise the Limits number for gifts that go by the funding account’s own budget', async () => {
-    await meter({ rolloutBudgetMicros: 100_000_000 });
-    await prisma.fundingAccount.update({ where: { id: 'funding-platform' }, data: { budgetMicros: BigInt(10_000_000) } });
-    try {
-      await prisma.creditLot.create({ data: { slotKey: `gift:budget-test-${tag}`, subjectKey: `person:${people.other.id}`, periodKey: 'gift', fundingAccountId: 'funding-platform', personId: people.other.id, source: 'gift', amountMicros: BigInt(10_000_000), covers: ['computer'], startsAt: now, issuedAt: at(-0.05) } });
-      await look(now);
-      const body = (await openNotices(people.boss.id))[0].body;
-      expect(body).toBe('$10.00 of $10.00 given this month. No more credit is given out. The platform funding account’s own budget is the one in force, not the number on Limits. Tap to see the limits.');
-      // Short for one person's $5 grant with $2 left: a smaller one still goes out, so it does not say no more is given
-      const short = warningBody({ item: 'share_gifts', fix: 'limit', share: 100, used: 8_000_000, ceiling: 10_000_000, measure: 'usd', ownBudget: true } as WarningFacts);
-      expect(short).toBe('$8.00 of $10.00 given this month. Someone due credit cannot be given it. The platform funding account’s own budget is the one in force, not the number on Limits.');
-    } finally {
-      await prisma.fundingAccount.update({ where: { id: 'funding-platform' }, data: { budgetMicros: null } });
-    }
-  });
-
   it('keeps the other warnings working when the shared limits cannot be read', async () => {
     await meter({ rolloutBudgetMicros: 10_000_000 });
     await settleShares([{ item: 'share_apps', used: 80_000_000, ceiling: 100_000_000, measure: 'usd', percent: 80, reached: 75 }], now);

@@ -102,8 +102,6 @@ export interface ShareRow {
   reached: ShareStep | 0;
   /** Some use this month has no price, so `used` is the least it can be. */
   atLeast?: boolean;
-  /** Gifts and extra goes by the platform funding account's own budget, not the number on Limits. */
-  ownBudget?: boolean;
 }
 
 /** Too little left for a call of the usual size: the same test that turns new computer work away. */
@@ -158,7 +156,7 @@ export async function sharedLimits(now: Date = new Date()): Promise<ShareRow[]> 
     ...shareRow('share_computers', 'usd', Math.max(0, envelope.totalMicros - envelope.reservedMicros), computers, computers !== null && computersOut(envelope, computers), unpricedComputer > 0),
     ...shareRow('share_apps', 'usd', apps.everyone.usedMicros, apps.everyone.limitMicros, apps.everyone.atLimit, appPace.unpriced > 0),
     ...shareRow('share_speech', 'seconds', apps.speech.usedSeconds, speech, speech !== null && speechOut(apps.speech.usedSeconds, voice.limits.replySeconds, speech)),
-    ...shareRow('share_gifts', 'usd', rollout.issuedMicros, gifts, giftsOut).map((row) => (rollout.accountBudgetMicros === null ? row : { ...row, ownBudget: true })),
+    ...shareRow('share_gifts', 'usd', rollout.issuedMicros, gifts, giftsOut),
   ];
 }
 
