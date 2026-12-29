@@ -174,8 +174,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   if (!sameAddress && !isSecure(serverUrl) && !input.acceptInsecure) return { status: 'insecure' };
 
   const at = await findSignIn(app.name, serverUrl, input.tokenHost);
-  if (at.status === 'changed') return { status: 'changed', message: at.message };
-  if (at.status === 'refused') return refused(at.message);
+  if (at.status !== 'found') return at.status === 'changed' ? { status: 'changed', message: at.message } : refused(at.message);
   // The same address with nothing typed keeps the sign-in it has, so turning it off and on again registers nothing new, as long as the
   // address still signs in at the same places
   if (existing && sameAddress && !clientId && signsInAt(existing.authConfig, at.found)) {
