@@ -206,7 +206,7 @@ export interface TriggerAdapter {
    * `held` is what we kept last time: the provider shows a secret only once, so for an address we do not hold one for it
    * makes a new one.
    */
-  signingSecret(url: string, held: { id: string | null; secret: string } | null): Promise<{ id: string; secret: string }>;
+  signingSecret(url: string, held: { id: string | null; secret: string } | null, until?: number): Promise<{ id: string; secret: string }>;
 }
 
 export interface ReadyMadeAdapter {

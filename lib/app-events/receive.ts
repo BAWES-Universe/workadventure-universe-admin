@@ -118,18 +118,24 @@ async function isPolled(event: string | null, toolkit: string): Promise<boolean>
   }
 }
 
+/** For a subscription nothing here holds: the account's App still says what a delivery is priced at, and whose it is. */
+async function pricedByAccount(accountId: string, event: string | null): Promise<{ priced: Priced; member: string | null }> {
+  const connection = await prisma.appConnection.findFirst({ where: { providerAccountId: accountId }, select: { providerToolkit: true, connectKind: true, ownerId: true } });
+  const toolkit = connection?.providerToolkit ?? '';
+  const priced: Priced = { toolkit, own: toolkit ? pricedOwn(await resolveApp(toolkit), connection!.connectKind) : false, exempt: capExemptConnection(connection?.connectKind ?? null), event, botId: null, polled: await isPolled(event, toolkit) };
+  return { priced, member: connection?.ownerId ?? null };
+}
+
 /** A subscription nothing here holds (its Brick or account is gone): ended, so the App stops being asked to send. */
 async function endUnknown(deliveryId: string, event: NonNullable<ReturnType<typeof readEvent>>, now: Date): Promise<Received> {
-  // A late one for a subscription just ended lands here too: the account's App still says what it is priced at
-  const connection = await prisma.appConnection.findFirst({ where: { providerAccountId: event.accountId }, select: { providerToolkit: true, connectKind: true, ownerId: true } });
-  const toolkit = connection?.providerToolkit ?? '';
-  const priced: Priced = { toolkit, own: toolkit ? pricedOwn(await resolveApp(toolkit), connection!.connectKind) : false, exempt: capExemptConnection(connection?.connectKind ?? null), event: event.event, botId: null, polled: await isPolled(event.event, toolkit) };
+  // A late one for a subscription just ended lands here too
+  const { priced, member } = await pricedByAccount(event.accountId, event.event);
   const found = await tryAccountLock(event.accountId, async (tx): Promise<{ answer: Received; token?: string }> => {
     // One may be being set up this moment, and this may be about it
     if (await callUnderWay(tx, event.accountId)) throw new AccountBusy();
     if ((await tx.brickWake.count({ where: { triggerId: event.triggerId, accountId: event.accountId } })) > 0) throw new AccountBusy();
     if ((await receipt(tx, deliveryId, now)).count === 0) return { answer: 'repeated' };
-    if (event.kind === 'arrived') await recordMeterEvent(line(deliveryId, priced, connection?.ownerId ?? null, false), tx);
+    if (event.kind === 'arrived') await recordMeterEvent(line(deliveryId, priced, member, false), tx);
     if ((await tx.brickWake.count({ where: { triggerId: event.triggerId } })) > 0) return { answer: 'ignored' };
     return { answer: 'ignored', token: await markCall(tx, event.accountId, 'ending', null) };
   });
@@ -166,6 +172,24 @@ async function noteUnheard(event: NonNullable<ReturnType<typeof readEvent>>): Pr
   await prisma.brickWake.updateMany({ where: { itemId: { in: on.map((item) => item.id) }, arrivedAt: null }, data: { unheard: true } });
 }
 
+/**
+ * The provider charged for a delivery whether or not it could be taken, and it may never be sent again: it is in the books now,
+ * as one that woke nothing, with no receipt, so a retry is still taken. The retry that wakes by it takes that mark off the line.
+ */
+async function noteCost(deliveryId: string, event: NonNullable<ReturnType<typeof readEvent>>): Promise<void> {
+  if (event.kind !== 'arrived') return;
+  const wakes = await prisma.brickWake.findMany({ where: { triggerId: event.triggerId, accountId: event.accountId }, include: HELD });
+  const about = wakes.find((wake) => event.person === null || event.person === wake.item.ownerId) ?? wakes[0];
+  const { priced, member } = about ? { priced: await pricing(about), member: about.item.ownerId } : await pricedByAccount(event.accountId, event.event);
+  await recordMeterEvent(line(deliveryId, priced, member, false));
+}
+
+/** The line a busy account left for this delivery now says what it did: it woke this Brick. */
+async function nowWoke(tx: Prisma.TransactionClient, deliveryId: string, priced: Priced, ownerId: string): Promise<void> {
+  const { eventId, detail } = line(deliveryId, priced, ownerId, true);
+  await tx.meterEvent.updateMany({ where: { eventId, detail: { path: ['woke'], equals: false } }, data: { botId: priced.botId, detail: detail as Prisma.InputJsonValue } });
+}
+
 /** Throws AccountBusy when it cannot be taken just now: the sender is to send it again. */
 export async function receiveEvent(deliveryId: string, payload: unknown, now: Date = new Date()): Promise<Received> {
   const event = readEvent(payload);
@@ -175,6 +199,7 @@ export async function receiveEvent(deliveryId: string, payload: unknown, now: Da
   } catch (error) {
     if (error instanceof AccountBusy) {
       await noteUnheard(event).catch((failed) => console.error('[BrickWake] Could not note an event not taken:', failed instanceof Error ? failed.message : 'unknown'));
+      await noteCost(deliveryId, event).catch((failed) => console.error('[BrickWake] Could not count an event not taken:', failed instanceof Error ? failed.message : 'unknown'));
     }
     throw error;
   }
@@ -248,6 +273,7 @@ async function takeEvent(deliveryId: string, event: NonNullable<ReturnType<typeo
       if (payer) await tx.brickWake.updateMany({ where: { itemId: { in: listening.map((one) => one.wake.itemId) } }, data: { restingUntil: new Date(now.getTime() + shortestRepeat * 60 * 1000), unheard: true } });
       return 'ignored';
     }
+    await nowWoke(tx, deliveryId, payer.priced, payer.wake.item.ownerId);
     await tx.appEventReceipt.update({ where: { id: deliveryId }, data: { itemId: payer.wake.itemId } });
     for (const { wake, resting } of listening) {
       await tx.brickWake.update({ where: { itemId: wake.itemId }, data: { arrivedAt: now, catchUp: false, unheard: false } });

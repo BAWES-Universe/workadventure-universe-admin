@@ -50,6 +50,14 @@ const addTo = (split: Split, channel: string | null, n: number) => {
   else split.notSplit += n;
 };
 
+/**
+ * How many replies a bot has given since the start, counted as the Usage tab counts them: greetings too, but not a reply that failed or a
+ * look at an image. The tabs that hide a bot's chats say this number and point to Usage.
+ */
+export function repliesSoFar(botId: string): Promise<number> {
+  return prisma.botsAiUsage.count({ where: { botId, error: false, imageRead: false } });
+}
+
 export function readTimeZone(value: string | null): string {
   if (!value) return 'UTC';
   try {

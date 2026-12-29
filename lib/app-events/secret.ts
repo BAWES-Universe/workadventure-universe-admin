@@ -13,6 +13,9 @@ const SETTING_KEY = 'app-events';
 // So a flood of unsigned requests does not become a flood of database reads
 const KEEP_MS = 10_000;
 let kept: { at: number; secret: string | null } | null = null;
+/** How long the lock on the secret may be held, and how much of that the provider has. */
+const HELD_MS = 100_000;
+const ASK_MS = 70_000;
 
 /** Our public address for events; null when Orbit has no https address of its own, and then nothing can arrive at once. */
 export function appEventsUrl(): string | null {
@@ -52,12 +55,14 @@ export async function ensureEventAddress(): Promise<void> {
   // One at a time: making a new secret ends the one before it, so what is kept must be the last one made
   await prisma.$transaction(
     async (tx) => {
+      // Counted from before the wait for the lock: the provider must be done, with room to save, before this transaction is ended under it
+      const until = Date.now() + ASK_MS;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${SETTING_KEY}))`;
-      const made = await triggers.signingSecret(url, await readKept(tx));
+      const made = await triggers.signingSecret(url, await readKept(tx), until);
       const value = { id: made.id, secret: encryptApiKey(made.secret) } as Prisma.InputJsonValue;
       await tx.appSetting.upsert({ where: { key: SETTING_KEY }, create: { key: SETTING_KEY, value }, update: { value } });
     },
-    { maxWait: 10_000, timeout: 100_000 },
+    { maxWait: 10_000, timeout: HELD_MS },
   );
   forgetEventSecret();
 }
