@@ -122,6 +122,34 @@ export function withAnswerStamps(config: Record<string, unknown>, parts: string[
   return next;
 }
 
+/** What one save from a chat did, kept a day under the name its caller gave it, so its card can be made again. */
+export interface AnswerReceipt {
+  ref: string;
+  length: AnswerLength;
+  topic?: string;
+  before: AnswerSetting;
+  after: AnswerSetting;
+  change?: string;
+  at: number;
+}
+
+export const ANSWER_RECEIPT_FOR_MS = 24 * 60 * 60 * 1000;
+export const ANSWER_RECEIPTS_MAX = 10;
+
+function answerReceiptsOf(config: unknown, now = Date.now()): AnswerReceipt[] {
+  const saved = record(config).answerReceipts;
+  if (!Array.isArray(saved)) return [];
+  return (saved as AnswerReceipt[]).filter((one) => typeof one?.ref === 'string' && now - one.at < ANSWER_RECEIPT_FOR_MS);
+}
+
+export function answerReceiptOf(config: unknown, ref: string): AnswerReceipt | undefined {
+  return answerReceiptsOf(config).find((one) => one.ref === ref);
+}
+
+export function withAnswerReceipt(config: Record<string, unknown>, receipt: AnswerReceipt): Record<string, unknown> {
+  return { ...config, answerReceipts: [...answerReceiptsOf(config), receipt].slice(-ANSWER_RECEIPTS_MAX) };
+}
+
 /**
  * "Undo" on the card of one change (`to` is what was there before it, `from` what it made). Only what that change changed
  * is put back, so a later wish about another subject stays and does not stop it. `changed` when the thing the card is

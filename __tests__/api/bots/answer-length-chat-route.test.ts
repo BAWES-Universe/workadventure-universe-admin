@@ -67,6 +67,25 @@ describe('POST /api/bots/:id/answer-length', () => {
     db.bot.update.mockReset();
   });
 
+  it('keeps a receipt of a named save: asked again it answers the same, and it is read without writing', async () => {
+    let config: Record<string, unknown> = { answerLength: 'match' };
+    db.$queryRaw.mockImplementation(async () => [{ behavior_config: config }]);
+    db.bot.update.mockImplementation(async ({ data }: { data: { behaviorConfig: Record<string, unknown> } }) => { config = data.behaviorConfig; });
+    const set = { userId: 'sara', set: { length: 'full', topic: 'travel' }, ref: 'save-1' };
+    const first = await (await ask(set)).json();
+    const receipt = { length: 'full', topic: 'travel', before: first.before, after: first.after, change: first.change };
+    db.bot.update.mockClear();
+    expect(await (await ask({ userId: 'sara', receiptOf: 'save-1' })).json()).toEqual({ receipt });
+    expect(await (await ask(set)).json()).toEqual(first);
+    expect(await (await ask({ userId: 'sara', receiptOf: 'save-2' })).json()).toEqual({ receipt: null });
+    expect(db.bot.update).not.toHaveBeenCalled();
+    // A day later it is gone
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 24 * 60 * 60 * 1000 + 1);
+    expect(await (await ask({ userId: 'sara', receiptOf: 'save-1' })).json()).toEqual({ receipt: null });
+    jest.restoreAllMocks();
+    db.bot.update.mockReset();
+  });
+
   it('takes it back only while nothing changed it since', async () => {
     const undo = { from: { length: 'match', topics: [travel] }, to: { length: 'match', topics: [] } };
     db.$queryRaw.mockResolvedValue([{ behavior_config: { answerLength: 'match', answerTopics: [travel] } }]);

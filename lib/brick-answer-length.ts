@@ -15,10 +15,13 @@ import {
   answerStampsOf,
   answerTopicNameSchema,
   changeAnswerSetting,
+  answerReceiptOf,
+  withAnswerReceipt,
   sameAnswerSetting,
   undoAnswerSetting,
   withAnswerSetting,
   withAnswerStamps,
+  type AnswerReceipt,
   type AnswerSetting,
 } from '@/lib/bot-answer-length';
 
@@ -29,8 +32,11 @@ export const chatAnswerLengthSchema = z.union([
       set: z
         .object({ length: answerLengthSchema, topic: answerTopicNameSchema.optional() })
         .strict(),
+      /** The caller's own name for this save, to ask for its receipt by when the answer is lost. */
+      ref: z.string().min(1).max(64).optional(),
     })
     .strict(),
+  z.object({ userId: z.string().trim().min(1).max(255), receiptOf: z.string().min(1).max(64) }).strict(),
   z
     .object({
       userId: z.string().trim().min(1).max(255),
@@ -42,7 +48,10 @@ export const chatAnswerLengthSchema = z.union([
 
 export type ChatAnswerLength =
   | { before: AnswerSetting; after: AnswerSetting; change?: string }
+  | { receipt: Omit<AnswerReceipt, 'ref' | 'at'> | null }
   | { state: 'undone' | 'changed' };
+
+const receiptAnswer = ({ length, topic, before, after, change }: AnswerReceipt) => ({ length, ...(topic ? { topic } : {}), before, after, ...(change ? { change } : {}) });
 
 export async function changeAnswerLengthFromChat(
   brickId: string,
@@ -57,6 +66,15 @@ export async function changeAnswerLengthFromChat(
     );
     if (held.length === 0) return null;
     const before = answerSettingOf(held[0].behavior_config);
+    // What one save did, asked for again (its answer was lost, or the server that asked stopped): nothing is written.
+    // Read under the same hold, so a save still under way is waited for
+    if ('receiptOf' in input) {
+      const found = answerReceiptOf(held[0].behavior_config, input.receiptOf);
+      return { receipt: found ? receiptAnswer(found) : null };
+    }
+    // The same save sent twice writes once, and both get the same answer
+    const saved = 'set' in input && input.ref ? answerReceiptOf(held[0].behavior_config, input.ref) : undefined;
+    if (saved) return { before: saved.before, after: saved.after, ...(saved.change ? { change: saved.change } : {}) };
     let after: AnswerSetting;
     if ('set' in input) after = changeAnswerSetting(before, input.set);
     else {
@@ -75,13 +93,13 @@ export async function changeAnswerLengthFromChat(
     const stamp = 'set' in input ? randomUUID() : undefined;
     const written = 'set' in input ? [...new Set([...parts, input.set.topic?.toLowerCase() ?? ''])] : parts;
     if ('set' in input || !sameAnswerSetting(before, after)) {
-      await tx.bot.update({
-        where: { id: brickId },
-        data: {
-          behaviorConfig: withAnswerStamps(withAnswerSetting(held[0].behavior_config, after), written, stamp) as Prisma.InputJsonValue,
-          updatedById: ownerId,
-        },
-      });
+      let config = withAnswerStamps(withAnswerSetting(held[0].behavior_config, after), written, stamp);
+      // Kept with the change itself, so there is never one without the other. A save that changed nothing has no card
+      if ('set' in input && input.ref && parts.length) {
+        const { length, topic } = input.set;
+        config = withAnswerReceipt(config, { ref: input.ref, length, ...(topic ? { topic } : {}), before, after, change: stamp, at: Date.now() });
+      }
+      await tx.bot.update({ where: { id: brickId }, data: { behaviorConfig: config as Prisma.InputJsonValue, updatedById: ownerId } });
     }
     return 'set' in input ? { before, after, ...(parts.length ? { change: stamp } : {}) } : { state: 'undone' as const };
   });
