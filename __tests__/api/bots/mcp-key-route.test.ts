@@ -67,6 +67,19 @@ it('does not save a key the app refuses: the one in use stays', async () => {
   expect(recordCheck).not.toHaveBeenCalled();
 });
 
+it('writes nothing when the check outran its limit, so a page that lost the answer is not proved wrong later', async () => {
+  let now = 1_000_000;
+  const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+  check.mockImplementation(async () => {
+    now += 120_000;
+    return { success: true, check: 'accepted', toolCount: 1, toolNames: [] };
+  });
+  const { body } = await call({ key: 'new' });
+  clock.mockRestore();
+  expect(body).toMatchObject({ saved: false, success: false });
+  expect(db.updateMany).not.toHaveBeenCalled();
+});
+
 it('keeps the saved key when only the header name changes', async () => {
   await call({ header: 'X-Goog-Api-Key' });
   expect(db.updateMany.mock.calls[0][0].data).toEqual({ authConfig: 'enc:old', keyHeader: null, reconnectedAt: expect.any(Date), lastWorkedAt: null });

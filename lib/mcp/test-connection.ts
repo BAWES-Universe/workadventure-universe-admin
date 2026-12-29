@@ -1,5 +1,5 @@
 import { decryptApiKey } from '@/lib/encryption';
-import { extractErrorCode, readBodyWithLimit, truncateDetail, MAX_ERROR_BODY_BYTES, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
+import { extractErrorCode, readBodyWithLimit, truncateDetail, MAX_ERROR_BODY_BYTES, MAX_TOOL_PAGES, MCP_REQUEST_MS } from '@/lib/mcp/test-result';
 import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { keyHeaderFor } from '@/lib/mcp/key-header';
@@ -577,7 +577,7 @@ export async function testMcpConnection(
         method: 'POST',
         headers: withSession(url, headers),
         body,
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(MCP_REQUEST_MS),
       });
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get('location');
@@ -619,7 +619,7 @@ export async function testMcpConnection(
         method: 'POST',
         headers: withSession(server.serverUrl, headers),
         body,
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(MCP_REQUEST_MS),
       });
 
       // Handle redirect via the same SSRF-safe followRedirect

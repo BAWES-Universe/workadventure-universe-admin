@@ -9,6 +9,7 @@ import { corsHeaders } from '@/lib/cors';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { unsendableCharacter, unsendableMessage } from '@/lib/mcp/header-text';
 import { keyHeaderFor, keyHeaderProblem, suggestedKeyHeader, withoutHeader } from '@/lib/mcp/key-header';
+import { KEY_SAVE_LIMIT_MS } from '@/lib/mcp/test-result';
 import { checkMcpApp, didNotAnswer } from '@/lib/mcp/check-app';
 import { recordCheck, storedResult } from '@/lib/mcp/record-check';
 import { markToolReconnected } from '@/lib/tool-signin';
@@ -36,6 +37,7 @@ const bodySchema = z.object({
  * own page) or one changed while this ran.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string; serverId: string }> }) {
+  const received = Date.now();
   try {
     const { id: botId, serverId } = await params;
 
@@ -113,6 +115,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // Refused, or the app answered with an error that may be about the key: the one in use stays, as it cannot be read back.
     // Only an app that did not answer at all has a new key saved unchecked.
     if (changed && (result.check === 'refused' || (!result.success && !didNotAnswer(result)))) return json(request, { saved: false, ...answer });
+
+    // A check that ran this long writes nothing: the page that asked may already have been told it was not saved
+    if (changed && Date.now() - received >= KEY_SAVE_LIMIT_MS) return json(request, { ...answer, saved: false, success: false });
 
     // Written with the key itself: from here on, what was seen of the one before it is old news, even if the rest below is cut off
     const savedAt = new Date();

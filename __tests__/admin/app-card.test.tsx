@@ -219,13 +219,42 @@ describe('when the answer to a save never arrives', () => {
     expect(screen.getByRole('status')).not.toHaveTextContent(/accepted|can use/);
   });
 
-  it('says it could not save when the request never arrived, and can be tried again', async () => {
+  const later = (ms: number) => {
+    const from = Date.now();
+    return jest.spyOn(Date, 'now').mockReturnValue(from + ms);
+  };
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    ['the connection dropped', new Error('network')],
+    ['a gateway answered', said({ error: 'Bad gateway' }, 502)],
+  ])('does not say it was not saved while Orbit may still be checking, and finds it saved on a second look (%s)', async (_, answer) => {
+    answers([answer], [{ reconnectedAt: BEFORE }, { reconnectedAt: BEFORE }, checked('accepted')]);
+    open();
+    expect(await screen.findByRole('alert')).toHaveTextContent(en.cantTellSaved);
+    expect(screen.getByRole('alert')).not.toHaveTextContent(en.saveFailed);
+    fireEvent.click(screen.getByRole('button', { name: en.lookAgain }));
+    expect(await screen.findByRole('status')).toHaveTextContent('Your Brick can use Stitch now.');
+    expect(sent()).toHaveLength(1);
+  });
+
+  it('says it could not save once the check must have ended, and can be tried again', async () => {
     answers([new Error('network')], [{ reconnectedAt: BEFORE }]);
     const closed = open();
-    expect(await screen.findByRole('alert')).toHaveTextContent(en.saveFailed);
+    expect(await screen.findByRole('alert')).toHaveTextContent(en.cantTellSaved);
+    later(130_000);
+    fireEvent.click(screen.getByRole('button', { name: en.lookAgain }));
+    expect(await screen.findByText(en.saveFailed)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Save and check' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: en.close }));
     expect(closed).toHaveBeenCalledWith(true);
+  });
+
+  it('says at once it could not save when Orbit itself answered with an error and nothing changed', async () => {
+    answers([said({ error: 'Internal server error' }, 500)], [{ reconnectedAt: BEFORE }]);
+    open();
+    expect(await screen.findByRole('alert')).toHaveTextContent(en.saveFailed);
+    expect(screen.queryByRole('button', { name: en.lookAgain })).toBeNull();
   });
 
   it('says it cannot tell when the App cannot be read either, and looks again without saving again', async () => {

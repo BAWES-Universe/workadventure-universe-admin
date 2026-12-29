@@ -8,6 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import { DEFAULT_KEY_HEADER, GOOGLE_KEY_HEADER, isGoogleApi } from '@/lib/mcp/key-header';
+import { KEY_SAVE_LIMIT_MS, MCP_REQUEST_MS } from '@/lib/mcp/test-result';
 import type { McpServer } from './app-card';
 import type { AppCardWords } from './app-card-words';
 
@@ -15,6 +16,12 @@ import type { AppCardWords } from './app-card-words';
 type Outcome = 'refused' | 'accepted' | 'cant-tell' | 'silent' | 'unchecked' | 'unknown' | null;
 
 const same = (a: string, b: string) => a.trim().toLowerCase() === b.toLowerCase();
+
+/** This long after a save was sent Orbit writes nothing more for it: its own limit, and one request's time to send and write. */
+const SETTLED_MS = KEY_SAVE_LIMIT_MS + MCP_REQUEST_MS;
+
+/** A save whose answer was lost: when the key was last saved before it, when it was sent, and whether Orbit is done with it. */
+type Lost = { before: string | null; sentAt: number; ended: boolean };
 
 const FIELD = 'h-[52px] rounded-2xl px-4 text-base';
 
@@ -33,16 +40,14 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
   const [error, setError] = useState<string | null>(null);
   const [typedKeyRefused, setTypedKeyRefused] = useState(false);
   const [saved, setSaved] = useState(false);
-  // An answer was lost: the card behind is read again on closing, whatever was found
-  const [lost, setLost] = useState(false);
-  // When the key was last saved, as read just before the save whose answer was lost
-  const [before, setBefore] = useState<string | null>(null);
+  // Kept once an answer was lost: the card behind is then read again on closing, whatever was found
+  const [lost, setLost] = useState<Lost | null>(null);
 
   const google = apiKey && isGoogleApi(server.serverUrl);
   const suggest = google && !same(header, GOOGLE_KEY_HEADER);
   const changed = !!key.trim() || (apiKey && !!header.trim() && !same(header, start));
   const finished = outcome === 'accepted' || outcome === 'cant-tell' || outcome === 'silent' || outcome === 'unchecked';
-  const close = () => onClose(saved || lost);
+  const close = () => onClose(saved || !!lost);
 
   const edit = (set: (value: string) => void) => (value: string) => {
     set(value);
@@ -68,16 +73,18 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
     if (apiKey && header.trim()) setStart(header.trim());
   }
 
-  /** The save's answer never arrived, and it may have been written all the same: the App says which. */
-  async function look(savedBefore: string | null) {
+  /** The save's answer never arrived, and it may have been written all the same, or be about to: the App says which. */
+  async function look({ before, sentAt, ended }: Lost) {
     const now = await readApp();
     if (!now) {
       setOutcome('unknown');
       return;
     }
-    if ((now.reconnectedAt ?? null) === savedBefore) {
-      setOutcome(null);
-      setError(words.saveFailed);
+    if ((now.reconnectedAt ?? null) === before) {
+      // Unchanged proves nothing while Orbit may still be checking the key
+      const settled = ended || Date.now() - sentAt >= SETTLED_MS;
+      setOutcome(settled ? null : 'unknown');
+      if (settled) setError(words.saveFailed);
       return;
     }
     keptSaved();
@@ -87,8 +94,9 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
   }
 
   async function lookAgain() {
+    if (!lost) return;
     setBusy(true);
-    await look(before);
+    await look(lost);
     setBusy(false);
   }
 
@@ -97,7 +105,10 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
     setOutcome(null);
     setError(null);
     const known = await readApp();
-    const savedBefore = (known ? known.reconnectedAt : server.reconnectedAt) ?? null;
+    const before = (known ? known.reconnectedAt : server.reconnectedAt) ?? null;
+    const sentAt = Date.now();
+    // Orbit's own error answers the request: nothing more is written after it
+    let ended = false;
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch(`/api/bots/${botId}/mcp-servers/${server.id}/key`, {
@@ -107,6 +118,7 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
       });
       const data = await response.json().catch(() => null);
       // A server error can come after the key was written, so like an answer that can't be read it says nothing
+      ended = response.status === 500 && typeof data?.error === 'string';
       if (!data || response.status >= 500 || (response.ok && typeof data.saved !== 'boolean')) throw new Error('unreadable');
       if (!response.ok) {
         setError(data.code === 'needs-https' ? words.needsHttps : (data.error ?? words.saveFailed));
@@ -124,9 +136,8 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
       } else if (data.check === 'accepted') setOutcome('accepted');
       else setOutcome(data.success ? 'cant-tell' : 'silent');
     } catch {
-      setLost(true);
-      setBefore(savedBefore);
-      await look(savedBefore);
+      setLost({ before, sentAt, ended });
+      await look({ before, sentAt, ended });
     } finally {
       setBusy(false);
     }
