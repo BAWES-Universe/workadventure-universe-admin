@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/map/route';
 import { prisma } from '@/lib/db';
-import { safeWamExists, createWamFile } from '@/lib/map-storage';
+import { checkWamExistsDirect, safeWamExists, createWamFile } from '@/lib/map-storage';
 import { validateAccessToken } from '@/lib/oidc';
 
 jest.mock('@/lib/db', () => ({
@@ -13,6 +13,8 @@ jest.mock('@/lib/oidc', () => ({
   validateAccessToken: jest.fn(async (token: string) => (token === 'oidc-token' ? { sub: 'user-1' } : null)),
 }));
 jest.mock('@/lib/map-storage', () => ({
+  ...jest.requireActual('@/lib/map-storage'),
+  checkWamExistsDirect: jest.fn(async () => true),
   safeWamExists: jest.fn(async () => true),
   createWamFile: jest.fn(),
   getWamUrl: jest.fn(() => 'https://maps.example.test/secret-universe/secret-world/secret-room/map.wam'),
@@ -92,12 +94,14 @@ describe('map details of members-only rooms', () => {
       expect(json.authenticationMandatory).toBe(true);
       SECRETS.forEach((secret) => expect(JSON.stringify(json)).not.toContain(secret));
       expect(validateAccessToken).toHaveBeenCalledWith('made-up-token');
+      expect(checkWamExistsDirect).not.toHaveBeenCalled();
       expect(safeWamExists).not.toHaveBeenCalled();
       expect(createWamFile).not.toHaveBeenCalled();
     });
 
     it('does not look up, create or write a map file for someone who has not signed in', async () => {
       await call();
+      expect(checkWamExistsDirect).not.toHaveBeenCalled();
       expect(safeWamExists).not.toHaveBeenCalled();
       expect(createWamFile).not.toHaveBeenCalled();
       expect(prisma.room.update).not.toHaveBeenCalled();

@@ -1,3 +1,4 @@
+import { clearAppCheckReferences } from '@/lib/brick-check-clear';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
@@ -491,7 +492,7 @@ export async function PATCH(
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
     }
     if (error instanceof Error && error.message === 'NotFound') {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
     if (error instanceof z.ZodError) {
       return NextResponse.json(
@@ -551,17 +552,12 @@ export async function DELETE(
       return NextResponse.json({ error: 'App not found' }, { status: 404, headers: corsHeaders(request) });
     }
 
-    if (existing.connectionId) {
-      // Taking a grant away ends every approval given for it and closes its open cards, in the same step (game #2001)
-      await prisma.$transaction(async (tx) => {
-        await endApprovalsForServers(tx, [serverId]);
-        await tx.botMcpServer.delete({ where: { id: serverId } });
-      });
-    } else {
-      await prisma.botMcpServer.delete({
-        where: { id: serverId },
-      });
-    }
+    // A direct App and a connection grant both have a server id that a check may have used.
+    await prisma.$transaction(async (tx) => {
+      await clearAppCheckReferences(tx, [{ id: serverId, botId }]);
+      if (existing.connectionId) await endApprovalsForServers(tx, [serverId]);
+      await tx.botMcpServer.delete({ where: { id: serverId } });
+    });
 
     // A card about a connection that is gone has nothing left to reconnect (game #1819)
     await syncToolSignInNotices(botId);
@@ -575,7 +571,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
     }
     if (error instanceof Error && error.message === 'NotFound') {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
     console.error('Error deleting MCP server:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders(request) });

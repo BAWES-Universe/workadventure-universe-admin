@@ -19,6 +19,10 @@ export const db = {
   passes: [] as Row[],
   /** Files listed to be removed from the bucket. */
   retired: [] as Row[],
+  /** The daily record (lib/daily-publishing): one row for each thing an owner did. */
+  publications: [] as Row[],
+  /** Profile pins of published versions. */
+  pins: [] as Row[],
   /** Make the next version insert fail, to see that its file does not stay behind. */
   failNextVersionCreate: false,
   /** Make a copy inside the bucket fail when the file it copies from has this in its key. */
@@ -42,6 +46,8 @@ export const db = {
     this.files.clear();
     this.passes.length = 0;
     this.retired.length = 0;
+    this.publications.length = 0;
+    this.pins.length = 0;
     this.failNextVersionCreate = false;
     this.failCopyOf = null;
     this.failRemove = false;
@@ -70,6 +76,11 @@ export const fakeFiles: ArtifactFiles = {
     const body = db.files.get(key);
     if (body === undefined) throw new Error(`no file ${key}`);
     return typeof body === 'string' ? body : Buffer.from(body).toString('utf8');
+  },
+  async etag(key) {
+    const body = db.files.get(key);
+    if (body === undefined) throw new Error(`no file ${key}`);
+    return typeof body === 'string' ? body : Buffer.from(body).toString('base64');
   },
   async read(key, range) {
     const body = db.files.get(key);
@@ -103,6 +114,8 @@ function matches(row: Row, where: Row): boolean {
     }
     // A moment is the same moment, as in the real database, whichever object holds it
     if (expected instanceof Date) return row[key] instanceof Date && row[key].getTime() === expected.getTime();
+    // A column the row does not carry is null, as in the database
+    if (expected === null) return row[key] === null || row[key] === undefined;
     return row[key] === expected;
   });
 }
@@ -196,6 +209,7 @@ const client: Row = {
     },
   },
   artifactVersion: {
+    count: async ({ where }: Row) => db.versions.filter((v) => matches(v, where)).length,
     findUnique: async ({ where }: Row) => {
       const key = where.artifactId_number;
       return db.versions.find((v) => v.artifactId === key.artifactId && v.number === key.number) ?? null;
@@ -223,6 +237,8 @@ const client: Row = {
       return { count: rows.length };
     },
   },
+  // The team Library's passes (lib/library-service.ts): the artifact tests make none, so an address that is no artifact pass is looked for here and not found
+  libraryPass: { findUnique: async () => null },
   artifactPass: {
     create: async ({ data }: Row) => {
       if (db.passes.some((pass) => pass.tokenHash === data.tokenHash)) throw new Error('unique violation');
@@ -255,8 +271,31 @@ const client: Row = {
       return { count: before - db.retired.length };
     },
   },
-  // Holding a row is all the service asks of a query written out by hand
-  $queryRaw: async () => [],
+  // The Library's own list of files whose write may not land: only the team Library writes it, and its tests use a real database
+  libraryPendingFile: { createMany: async () => ({ count: 0 }), findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
+  dailyPublication: {
+    findUnique: async ({ where }: Row) => db.publications.find((row) => matches(row, where.userId_requestId)) ?? null,
+    findFirst: async ({ where }: Row) => db.publications.find((row) => matches(row, where)) ?? null,
+    findMany: async ({ where }: Row) => db.publications.filter((row) => matches(row, where)),
+    create: async ({ data }: Row) => {
+      const row = { id: nextId(), ...data };
+      db.publications.push(row);
+      return row;
+    },
+  },
+  dailyPublisher: { update: async () => ({}) },
+  // What a team Library already holds of a page: the artifact tests give a team nothing
+  libraryItemVersion: { findFirst: async () => null, findMany: async () => [] },
+  dailyWorkTie: { findMany: async () => [] },
+  dailyProfilePin: {
+    deleteMany: async ({ where }: Row) => {
+      const before = db.pins.length;
+      db.pins = db.pins.filter((row) => !matches(row, where)) as typeof db.pins;
+      return { count: before - db.pins.length };
+    },
+  },
+  // Holding a row is all the service asks of a query written out by hand, except the daily record, which reads the zone back
+  $queryRaw: async (sql: TemplateStringsArray) => (String(sql?.[0]).includes('daily_publishers') ? [{ timeZone: 'UTC' }] : []),
   // The advisory lock Discover takes before it moves a listing, and "no Discover setting for this artifact": nothing to move
   // (the listing rules have their own tests against a real database: __tests__/api/discover-listing-db.test.ts)
   $executeRaw: async () => 0,
@@ -266,7 +305,10 @@ const client: Row = {
     const how = db.nextSteps.shift();
     if (how === 'down') throw new Error('the database cannot be reached');
     const copyOf = (rows: Row[]) => rows.map((row) => ({ ...row }));
-    const before = { artifacts: copyOf(db.artifacts), versions: copyOf(db.versions), passes: copyOf(db.passes), retired: copyOf(db.retired) };
+    const before = {
+      artifacts: copyOf(db.artifacts), versions: copyOf(db.versions), passes: copyOf(db.passes), retired: copyOf(db.retired),
+      publications: copyOf(db.publications), pins: copyOf(db.pins),
+    };
     try {
       const result = await fn(client);
       if (how === 'undone') throw new Error('the step ran out of time as it ended');

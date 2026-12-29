@@ -1,4 +1,5 @@
-import { artifactRoute, viewerOnlySchema } from '@/lib/artifact-http';
+import { measuredRoute } from '@/lib/artifact-analytics/routes';
+import { viewerOnlySchema } from '@/lib/artifact-http';
 import { unpublishArtifact } from '@/lib/artifact-service';
 
 export const runtime = 'nodejs';
@@ -15,4 +16,4 @@ export const runtime = 'nodejs';
  * Response: { artifact } with `published: null`. Only the owner: someone else who can open it gets 403, someone who cannot gets 404.
  * 409 not_shared: it is "Just you" or only for its chat, so there is nothing to unpublish.
  */
-export const POST = artifactRoute('POST /api/artifacts/:id/unpublish', 'game', viewerOnlySchema, (body, params) => unpublishArtifact(params.id, body.viewer));
+export const POST = measuredRoute('unpublish', 'POST /api/artifacts/:id/unpublish', 'game', viewerOnlySchema, (body, params) => unpublishArtifact(params.id, body.viewer));

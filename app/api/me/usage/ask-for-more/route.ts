@@ -1,9 +1,7 @@
 import { NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
-import { prisma } from '@/lib/db';
-import { askForMore, type AskedFor } from '@/lib/meter-requests';
-import { memberUsage } from '@/lib/meter-usage';
+import { requestExtraUsage } from '@/lib/meter-ask';
 
 export const runtime = 'nodejs';
 
@@ -37,34 +35,15 @@ export async function POST(request: NextRequest) {
     if (typeof body !== 'object' || body === null || Array.isArray(body)) return respond(request, { error: 'The body must be a JSON object' }, 400);
     const category = (body as { category?: unknown }).category;
     if (category !== undefined && category !== 'apps' && category !== 'computer') return respond(request, { error: 'category must be apps or computer' }, 400);
-    const what: AskedFor = category === 'apps' ? 'apps' : 'computer';
-    // Three answers, never two: room to ask, "not used up" (there is credit), or "cannot be read" (nothing is known, so nothing is claimed)
-    type Standing = 'ask' | 'not_used_up' | 'unreadable';
-    const standing = (usage: Awaited<ReturnType<typeof memberUsage>>): Standing => {
-      if (what === 'apps') {
-        const apps = usage.apps as ({ unavailable?: boolean; canAskForMore?: boolean } | null | undefined);
-        if (!apps) return 'not_used_up';
-        if (apps.unavailable) return 'unreadable';
-        return apps.canAskForMore === true ? 'ask' : 'not_used_up';
-      }
-      if (usage.computer?.unavailable) return 'unreadable';
-      return usage.computer?.canAskForMore === true ? 'ask' : 'not_used_up';
-    };
+    const what = category === 'apps' ? 'apps' : 'computer';
+    const result = await requestExtraUsage(user.id, what);
     const used = what === 'apps' ? 'Instant Apps credit is not used up' : 'Computer time is not used up';
     const unreadable = what === 'apps' ? 'Instant Apps credit cannot be read right now, try again in a moment' : 'Computer time cannot be read right now, try again in a moment';
-    const before = standing(await memberUsage(user.id));
-    if (before === 'unreadable') return respond(request, { error: unreadable }, 503);
-    if (before !== 'ask') return respond(request, { error: used }, 409);
-    const { request: open, created } = await askForMore(user.id, new Date(), what);
-    if (created && standing(await memberUsage(user.id)) === 'not_used_up') {
-      // Extra usage landed between the check and the insert: there is room again, so there is nothing to wait for.
-      // A part that cannot be read now proves nothing, so the ask made while it could be read stays.
-      await prisma.meterRequest.deleteMany({ where: { id: open.id, answeredAt: null } });
-      return respond(request, { error: used }, 409);
-    }
-    return respond(request, { asked: true, created, askedAt: open.createdAt.toISOString() }, created ? 201 : 200);
-  } catch (error) {
-    console.error('[Usage] Ask for more failed:', error instanceof Error ? error.message : 'unknown');
+    if (result.status === 'unreadable') return respond(request, { error: unreadable }, 503);
+    if (result.status !== 'asked') return respond(request, { error: used }, 409);
+    return respond(request, { asked: true, created: result.created, askedAt: result.askedAt }, result.created ? 201 : 200);
+  } catch {
+    console.error('[Usage] Ask for more failed');
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

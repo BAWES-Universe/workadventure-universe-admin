@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { ArtifactError } from '@/lib/artifacts';
-import { servePrivateFile } from '@/lib/artifact-service';
+import { servePassFile } from '@/lib/pass-files';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -18,18 +18,19 @@ const REFUSAL_HEADERS = {
 
 /**
  * GET /af/:pass/:version/:name
- * A file of a "Just you" artifact (game #1994): the page or drawing (`index.html`, `index.svg`) and the songs, images and
+ * A file of a "Just you" artifact (game #1994), or of a team Library copy (lib/library-service.ts): the page or drawing (`index.html`, `index.svg`) and the songs, images and
  * videos beside a page, named as the page names them. Not under /api: a page is shown in a frame of the game or of Orbit,
  * which every /api answer forbids.
  *
- * Auth: the pass in the address, made for one opening by the artifact's owner (lib/artifact-pass.ts). No sign-in is read
+ * Auth: the pass in the address, made for one opening by the artifact's owner (lib/artifact-pass.ts), or by a member of the Universe
+ * for a team copy (checked against the Universe's members on every request). No sign-in is read
  * and none is given to the page. The page is tied to the first browser that asks, by a cookie only this address reads.
  * Response: the file, locked as every artifact is. Anything else: one plain line.
  */
 export async function GET(request: NextRequest, context: { params: Promise<{ token: string; number: string; name: string }> }) {
   try {
     const { token, number, name } = await context.params;
-    const file = await servePrivateFile({
+    const file = await servePassFile({
       token,
       number,
       name,

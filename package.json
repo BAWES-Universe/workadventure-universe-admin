@@ -1,7 +1,8 @@
 {
   "name": "workadventure-universe-admin",
-  "version": "0.5.8",
+  "version": "0.5.9",
   "private": true,
+  "license": "AGPL-3.0-only",
   "scripts": {
     "dev": "next dev -p 3333",
     "build": "next build",
@@ -86,6 +87,7 @@
     "jest": "^30.2.0",
     "jest-environment-jsdom": "^30.2.0",
     "jest-environment-node": "^30.2.0",
+    "playwright": "1.63.0",
     "prisma": "^7.1.0",
     "tailwindcss": "^4",
     "ts-jest": "^29.4.6",
