@@ -26,7 +26,6 @@ jest.mock('@/lib/woka-wearable', () => ({
   wearableHere: jest.fn().mockResolvedValue({ wearable: true }),
   companionWearableHere: jest.fn().mockResolvedValue({ wearable: true }),
 }));
-jest.mock('@/lib/discord', () => ({ notifyRoomAccess: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('@/lib/avatar-catalog-validator', () => ({
   resolveTextureUrls: jest.fn().mockResolvedValue({ valid: true, textures: [] }),
   resolveCompanionTexture: jest.fn().mockResolvedValue({ valid: true, texture: null }),
@@ -39,7 +38,6 @@ import { authenticateRequest } from '@/lib/oidc';
 import { brickIsHereFor as brickIsHereForFn } from '@/lib/brick-visit';
 import { wearableHere as wearableHereFn } from '@/lib/woka-wearable';
 import { GET as roomAccess } from '@/app/api/room/access/route';
-import { notifyRoomAccess } from '@/lib/discord';
 import { tryRoomSlug } from '@/lib/try-map';
 
 const wearableHere = wearableHereFn as jest.Mock;
@@ -185,7 +183,6 @@ describe('"Walk through it first": an address with no room behind it', () => {
   it('lets in only the person it was made for, and writes nothing down', async () => {
     expect(await enter('uuid-owner', true, mine)).toBe('ok');
     expect(db.roomAccess.create).not.toHaveBeenCalled();
-    expect(notifyRoomAccess).not.toHaveBeenCalled();
     expect(await enter('uuid-root', true, mine)).toBe('ROOM_NOT_FOUND');
     expect(await enter('uuid-owner', false, mine)).toBe('ROOM_NOT_FOUND');
   });

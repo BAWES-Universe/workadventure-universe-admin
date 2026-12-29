@@ -60,6 +60,8 @@ export function BotMemoryPrivate({ botId, details, onForgotten }: { botId: strin
         body: JSON.stringify(target.kind === 'everyone' ? { everyone: true } : { memoryId: target.id }),
       });
       if (!response.ok) {
+        // Not there any more: the list is read again, so what is picked next is what the Brick holds now
+        if (response.status === 404) onForgotten();
         const body = await response.json().catch(() => null);
         throw new Error(typeof body?.error === 'string' ? body.error : 'Could not forget. Please try again.');
       }

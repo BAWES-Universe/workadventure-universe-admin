@@ -1,5 +1,5 @@
 /**
- * The room templates of a database that already has them, after 20261223120000_real_template_maps: production does not run
+ * The room templates of a database that already has them, after 20261229150000_real_template_maps: production does not run
  * the seed, so this migration is what puts the real maps in its list. The live list points its placeholders at an outside
  * test map, the seed at the empty island: both leave the list. Rooms are not touched, and a placeholder pointed at any
  * other map stays listed. Runs only with ROLES_DB_TEST=yes and a DATABASE_URL whose user may create
@@ -13,7 +13,7 @@ import { createThrowaway, deploy, dropThrowaway, manifest, stage, type Throwaway
 
 const run = process.env.ROLES_DB_TEST === 'yes' && process.env.DATABASE_URL ? describe : describe.skip;
 
-const MIGRATION = '20261223120000_real_template_maps';
+const MIGRATION = '20261229150000_real_template_maps';
 const MAPS = 'https://bawes-universe.github.io/universe-maps/';
 const LIVE_PLACEHOLDER = 'https://bozbyte.github.io/boz-test/space.tmj';
 

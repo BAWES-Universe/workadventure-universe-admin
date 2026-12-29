@@ -12,7 +12,8 @@ jest.mock('@/lib/artifact-analytics/facts', () => ({ acceptRender: jest.fn() }))
 jest.mock('@/lib/db', () => ({ prisma: { user: { findFirst: jest.fn(), findUnique: jest.fn() } } }));
 const env = { ...process.env };
 const base = 'https://orbit.example.test';
-const service = { authorization: 'made-up-game' };
+// The game says it checked the browser's choice; without that nothing is exported
+const service = { authorization: 'made-up-game', 'x-artifact-privacy': 'allowed' };
 const browser = { origin: base };
 const viewer = { person: { signedIn: true, identifier: 'friend@example.test' }, inChat: false };
 const brick = 'bot-89680e67-fc61-4acf-ac5d-cce509669bcd';
@@ -353,5 +354,8 @@ it.each([['dnt', '1'], ['sec-gpc', '1']])('sends the visitor\'s %s opt-out on to
   await send(seen.artifactId, page(seen), { ...browser, [key]: value });
   const normal = opening();
   await send(normal.artifactId, game(normal));
-  expect(captured.mock.calls.map((call) => call[3])).toEqual([true, true, false]);
+  // A game server that does not say it checked is treated as opted out
+  const older = opening();
+  await send(older.artifactId, game(older), { authorization: service.authorization });
+  expect(captured.mock.calls.map((call) => call[3])).toEqual([true, true, false, true]);
 });
