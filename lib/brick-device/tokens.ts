@@ -224,12 +224,14 @@ export async function askForOk(token: unknown, address: string | null | undefine
       const fields = { linkNumber, state: 'asking', codeDigest, wrongTries: 0, createdAt: now, expiresAt };
       await tx.brickDeviceSession.upsert({ where: { deviceId_keyDigest: { deviceId, keyDigest } }, create: { deviceId, keyDigest, ...fields }, update: fields });
     }
-    const { name } = await tx.brickDevice.findUniqueOrThrow({ where: { id: deviceId }, select: { name: true } });
-    return { ok: true as const, open: false as const, code, expiresIn: Math.max(1, Math.ceil((expiresAt.getTime() - now.getTime()) / 1000)), tell: pending ? null : { ownerId: held.ownerId, deviceId, name } };
+    const { name, letInKeyDigest } = await tx.brickDevice.findUniqueOrThrow({ where: { id: deviceId }, select: { name: true, letInKeyDigest: true } });
+    // The run that was let in before, asking again, did not restart
+    const restarted = letInKeyDigest !== keyDigest;
+    return { ok: true as const, open: false as const, code, expiresIn: Math.max(1, Math.ceil((expiresAt.getTime() - now.getTime()) / 1000)), tell: pending ? null : { ownerId: held.ownerId, deviceId, name, restarted } };
   });
   if (!done.ok || done.open) return done;
   const { tell, ...asked } = done;
-  if (tell) await tellAsking(tell.ownerId, tell.deviceId, tell.name, now);
+  if (tell) await tellAsking(tell.ownerId, tell.deviceId, tell.name, tell.restarted, now);
   return asked;
 }
 

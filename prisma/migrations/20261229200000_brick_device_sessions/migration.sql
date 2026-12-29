@@ -1,6 +1,7 @@
 -- The owner's OK after a restart: whether a link needs it, the session key a token was made with, and each run of a
 -- device that asks or has been let in. Only digests are kept. New, empty or nearly empty tables: nothing to move.
 ALTER TABLE "brick_devices" ADD COLUMN "needs_ok" BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE "brick_devices" ADD COLUMN "let_in_key_digest" VARCHAR(64);
 ALTER TABLE "brick_device_tokens" ADD COLUMN "session_key_digest" VARCHAR(64);
 
 CREATE TABLE "brick_device_sessions" (

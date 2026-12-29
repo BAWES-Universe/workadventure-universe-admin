@@ -863,18 +863,33 @@ run('the owner’s OK after a restart, in a real database', () => {
     expect(await deviceByToken(copy.entry.token)).toMatchObject({ ok: false, status: 401 });
   });
 
-  it('one session per link: a second request ends the first only when it is let in, and the owner is told (S5)', async () => {
+  it('one session per link: a second request ends the first only when it is let in, with no alarm about it (S5)', async () => {
     const me = await owner('asma');
     const { who, linked, deviceId } = await linkedRun(me);
-    const told = () => prisma.userNotice.count({ where: { userId: me.id, dedupeKey: { startsWith: 'replaced:' } } });
+    const notices = () => prisma.userNotice.count({ where: { userId: me.id, dismissedAt: null } });
     const { entry } = await restarted(who);
+    const before = await notices();
     const asked = await ask(entry.token);
     expect(await verifyDeviceToken(linked.token)).toMatchObject({ ok: true });
-    expect(await told()).toBe(0);
     await letIn(me, deviceId, asked.code);
     expect(await verifyDeviceToken(linked.token)).toMatchObject({ ok: false, status: 423 });
     expect(await verifyDeviceToken(entry.token)).toMatchObject({ ok: true });
-    expect(await told()).toBe(1);
+    // The message that asked is cleared by the answer, and nothing takes its place
+    expect(await notices()).toBe(before);
+  });
+
+  it('says it started again after a restart, and that it needs the OK when the same run asks after a day', async () => {
+    const me = await owner('rima');
+    const { who, deviceId } = await linkedRun(me);
+    const title = async () => (await pushes(me.id))[0]?.title;
+    const { run, entry } = await restarted(who);
+    await ask(entry.token);
+    expect(await title()).toBe('Pocket Brick started again');
+    expect(await letIn(me, deviceId, (await ask(entry.token)).code)).toEqual({ ok: true });
+    const nextDay = await who.runIn(run, later(25 * HOUR));
+    if (!nextDay.ok) throw new Error(nextDay.error);
+    await ask(nextDay.token, later(25 * HOUR));
+    expect(await title()).toBe('Pocket Brick needs your OK');
   });
 
   it('a device may ask only so often (S7)', async () => {

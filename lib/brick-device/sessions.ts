@@ -7,7 +7,7 @@ import { withinLimits } from './limits';
 import { OK_QUESTION } from './ok-question';
 import type { Linker } from './pairing';
 import { lockDevice } from './seats';
-import { clearAskingNotice, tellReplaced } from './told';
+import { clearAskingNotice } from './told';
 import { OPEN_LIFE_MS } from './values';
 
 /**
@@ -41,10 +41,10 @@ export async function isOpen(tx: Tx, device: { id: string; linkNumber: number },
 
 /**
  * Lets one session key in for a day and ends every other session of the device: one holder at a time. The caller holds
- * the device's lock. Answers how many sessions that were still let in have ended.
+ * the device's lock. Nothing is said of the ended one: the owner has just answered the message that asked.
  */
-export async function openSession(tx: Tx, device: { id: string; linkNumber: number }, keyDigest: string, now: Date): Promise<number> {
-  const { count } = await tx.brickDeviceSession.updateMany({
+export async function openSession(tx: Tx, device: { id: string; linkNumber: number }, keyDigest: string, now: Date): Promise<void> {
+  await tx.brickDeviceSession.updateMany({
     where: { deviceId: device.id, keyDigest: { not: keyDigest }, linkNumber: device.linkNumber, state: 'open', expiresAt: { gt: now } },
     data: { state: 'ended' },
   });
@@ -54,7 +54,7 @@ export async function openSession(tx: Tx, device: { id: string; linkNumber: numb
     create: { deviceId: device.id, keyDigest, createdAt: now, ...fields },
     update: fields,
   });
-  return count;
+  await tx.brickDevice.update({ where: { id: device.id }, data: { letInKeyDigest: keyDigest } });
 }
 
 /** What is kept of the four digits: bound to the device, so the same digits elsewhere are another digest. */
@@ -71,7 +71,7 @@ export async function letIn(who: Linker, deviceId: string, code: unknown, now: D
   const given = codeDigestOf(deviceId, code);
   const done = await prisma.$transaction(async (tx) => {
     await lockDevice(tx, deviceId);
-    const device = await tx.brickDevice.findFirst({ where: { id: deviceId, ownerId: who.id, revokedAt: null }, select: { id: true, name: true, linkNumber: true } });
+    const device = await tx.brickDevice.findFirst({ where: { id: deviceId, ownerId: who.id, revokedAt: null }, select: { id: true, linkNumber: true } });
     if (!device) return null;
     const asking = { deviceId, state: 'asking', linkNumber: device.linkNumber, expiresAt: { gt: now } };
     const match = (await tx.brickDeviceSession.findMany({ where: asking })).find((row) => !!row.codeDigest && sameText(row.codeDigest, given));
@@ -80,10 +80,10 @@ export async function letIn(who: Linker, deviceId: string, code: unknown, now: D
       await tx.brickDeviceSession.updateMany({ where: { ...asking, wrongTries: { gte: OK_QUESTION.wrongTries } }, data: { state: 'ended' } });
       return null;
     }
-    return { name: device.name, replaced: await openSession(tx, device, match.keyDigest, now) };
+    await openSession(tx, device, match.keyDigest, now);
+    return true;
   });
   if (!done) return badCode;
   await clearAskingNotice(who.id, deviceId);
-  if (done.replaced > 0) await tellReplaced(who.id, deviceId, done.name, now);
   return { ok: true };
 }

@@ -5639,6 +5639,8 @@ model BrickDevice {
   previousSecretDigest String? @map("previous_secret_digest") @db.VarChar(64)
   // This link opens only with the owner's OK on the phone, after each restart and once a day (lib/brick-device/sessions.ts)
   needsOk            Boolean   @default(false) @map("needs_ok")
+  // The session key last let in: when that same run asks again its OK ran out, when another one asks the device restarted
+  letInKeyDigest     String?   @map("let_in_key_digest") @db.VarChar(64)
   createdAt          DateTime  @default(now()) @map("created_at")
   lastSeenAt         DateTime? @map("last_seen_at")
   revokedAt          DateTime? @map("revoked_at")

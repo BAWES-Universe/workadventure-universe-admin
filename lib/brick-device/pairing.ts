@@ -191,7 +191,7 @@ export async function confirmPairing(
 
     const before = await tx.brickDevice.findUnique({ where: { publicKey: row.publicKey }, select: { id: true, ownerId: true, linkNumber: true, revokedAt: true } });
     if (before && before.revokedAt === null) return null;
-    const fields = { ownerId, name: row.deviceName ?? '', model: row.model, firmwareVersion: row.firmwareVersion, algorithm: row.algorithm, lastSeenAt: now, revokedAt: null, secretDigest: nextDigest, previousSecretDigest: null, needsOk: !!session || !isTestAccount(owner) };
+    const fields = { ownerId, name: row.deviceName ?? '', model: row.model, firmwareVersion: row.firmwareVersion, algorithm: row.algorithm, lastSeenAt: now, revokedAt: null, secretDigest: nextDigest, previousSecretDigest: null, needsOk: !!session || !isTestAccount(owner), letInKeyDigest: null };
     let deviceId: string;
     if (before && before.ownerId === ownerId) {
       await lockDevice(tx, before.id);

@@ -100,7 +100,8 @@ in working memory only, and sends it with `signin` and with the press that links
 - While it waits, `signin` and `confirm` answer `{ token, expiresAt, linkNumber, waiting: true }`, with no name and no
   Bricks. That token opens only `request`, and `device` to see where things stand.
 - `request` takes `{ token, address? }` and answers `{ open: false, code, expiresIn }`: four digits for the device's
-  screen. One push and one notice go to the owner per request. Asked again while it is pending, it gives new digits for
+  screen. One push and one notice go to the owner per request, "started again", or "needs your OK" when the same
+  run asks again. A tap on the push opens the device's page (`<play>/#my-device={id}`, which the game reads). Asked again while it is pending, it gives new digits for
   the same request. A device may ask ten times in ten minutes.
 - The owner types the digits into their signed-in phone (`POST /api/me/devices/{id}/open` `{ code }`). Five wrong tries
   end the request, and it ends by itself after ten minutes. The digits are shown only on the device.
@@ -109,7 +110,7 @@ in working memory only, and sends it with `signin` and with the press that links
   It does move the changing secret on: the real device's next sign-in then ends the link for both, and the owner is told
   by a notice and a push (not in a chat: Orbit writes none).
 - The OK is for that session key alone. It ends after 24 hours, on Disconnect, when the link number goes up (a Brick
-  taken off), or when another session of the device is let in, which the owner is told of. Sleep keeps the session key.
+  taken off), or when another session of the device is let in (no message of its own: the owner has just answered the one that asked). Sleep keeps the session key.
 - Nothing of a session is stored but digests of the session key and of the digits.
 
 ## Owner routes
