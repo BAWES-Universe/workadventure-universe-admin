@@ -24,6 +24,11 @@ it('sends the place, a code and our frames, and none of the error’s words', ()
   expect(all).not.toMatch(/sk-live|sara@example|secret:1:1/);
 });
 
+it('sends no stack at all when there is none of ours to send', () => {
+  reportFailure('api/test', 'Nothing was thrown');
+  expect(everything().sent.stack).toBe('OurFailure: api/test: Nothing was thrown (no_error_object)');
+});
+
 it('holds repeats back for ten minutes and counts them on the next one', () => {
   const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
   for (let i = 0; i < 4; i++) reportFailure('api/test', 'Again', new TypeError('x'));

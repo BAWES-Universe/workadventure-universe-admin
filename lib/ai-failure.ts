@@ -20,7 +20,7 @@ export type AiFailureReason = (typeof AI_FAILURE_REASONS)[number];
 const MODEL_NAME = /^~?[\w.\-:/@+]{1,99}$/;
 /** An address, a path, a host, an email, `user:password@host`, or the way the common providers start a key. */
 const NOT_A_MODEL =
-    /:\/\/|@[\w-]+\.[a-z]{2,}|:[^/]*@|^(?:sk|pk|rk|gh[pousr])[-_]|^AIza|^[./]|^~[./]|\.\.|^localhost\b|^\d{1,3}(?:\.\d{1,3}){3}|^[\w-]+(?:\.[\w-]+)+:\d{2,5}(?:\/|$)|^[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|io|ai|dev|app|co|cloud|local|internal|lan)(?:[/:]|$)|^(?:gsk|xai|hf|r8|pplx|nvapi)[-_]|^(?:AKIA|ASIA)[A-Z0-9]{12}|^eyJ|[a-z0-9]{24,}|^[\w-]+:\d{2,5}(?:\/|$)|^[a-z]:\/|^[^/]*\.[^/]*\/|(?:^|\/)(?:home|Users)\/|\.[a-z]{2,}$/i;
+    /:\/\/|@[\w-]+\.[a-z]{2,}|:[^/]*@|^(?:sk|pk|rk|gh[pousr])[-_]|^AIza|^[./]|^~[./]|\.\.|^localhost\b|^\d{1,3}(?:\.\d{1,3}){3}|^[\w-]+(?:\.[\w-]+)+:\d{2,5}(?:\/|$)|^[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|io|ai|dev|app|co|cloud|local|internal|lan)(?:[/:]|$)|^(?:gsk|xai|hf|r8|pplx|nvapi)[-_]|^(?:AKIA|ASIA)[A-Z0-9]{12}|^eyJ|[a-z0-9]{24,}|^[\w-]+:\d{2,5}(?:\/|$)|^[\w.-]+:\d\/|^[a-z]:\/|^[^/]*\.[^/]*\/|(?:^|\/)(?:home|Users)\/|\.[a-z]{2,}$/i;
 /**
  * The families of model the providers sell. A name must hold one, so that a key or a host no rule above knows is dropped too. A name
  * outside them is left out: the row still says why the call failed.

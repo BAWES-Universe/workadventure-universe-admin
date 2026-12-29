@@ -84,8 +84,8 @@ export function reportFailure(area: string, step: string, error?: unknown): void
     seen.set(key, { at: now, held: 0 });
     const safe = new Error(`${area}: ${step} (${code})`);
     safe.name = 'OurFailure';
-    const frames = framesOf(error);
-    if (frames.length) safe.stack = [`${safe.name}: ${safe.message}`, ...frames].join('\n');
+    // Only the accepted frames. With none, no stack: the one this line would have made names dependency files too
+    safe.stack = [`${safe.name}: ${safe.message}`, ...framesOf(error)].join('\n');
     Sentry.captureException(safe, {
       level: 'error',
       fingerprint: ['our-failure', area, step, code],
