@@ -4,8 +4,12 @@ import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { allowKeyAttempt } from '@/lib/ai-key-models';
 import { checkAndRecord } from '@/lib/ai-key-health';
+import { askRefusedModelsNow } from '@/lib/ai-key-model-marks';
 
 export const runtime = 'nodejs';
+
+/** How long "Check now" goes on asking models while the person waits. */
+const CHECK_NOW_MS = 45_000;
 
 const respond = (request: NextRequest, body: unknown, status = 200) => meRespond(request, body, status, 'POST, OPTIONS');
 
@@ -30,9 +34,16 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     });
     if (!key) return respond(request, { error: 'Key not found' }, 404);
     if (!allowKeyAttempt(user.id)) return respond(request, { error: 'Too many tries. Wait a minute and try again.' }, 429);
-    const result = await checkAndRecord(key);
+    const until = Date.now() + CHECK_NOW_MS;
+    const result = await checkAndRecord(key, { until });
+    // Every model refused before is asked again too
+    if (result.ok) await askRefusedModelsNow(key, until);
     if (!result.ok && 'busy' in result) return respond(request, { status: 'busy', message: `${result.message} ${key.name} stays as it is.` });
-    return respond(request, result.ok ? { status: 'working' } : { status: 'down', message: result.message });
+    if (!result.ok) return respond(request, { status: 'down', message: result.message });
+    // A check never revives a key that went Down while it ran, so the answer is the key's state now, not only what the check saw
+    const now = await prisma.botsAiProvider.findFirst({ where: { providerId: id, ownerId: user.id }, select: { downSince: true } });
+    if (!now) return respond(request, { error: 'Key not found' }, 404);
+    return respond(request, now.downSince ? { status: 'down', message: `${key.name} went down while it was being checked. Check it again.` } : { status: 'working' });
   } catch (error) {
     console.error('[AiKeys] Check failed:', error instanceof Error ? error.message : 'unknown');
     return respond(request, { error: 'Internal server error' }, 500);
