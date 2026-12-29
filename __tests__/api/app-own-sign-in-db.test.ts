@@ -31,7 +31,7 @@ import { GET as appPage } from '@/app/api/me/apps/directory/[key]/route';
 import { GET as catalog } from '@/app/api/me/apps/catalog/route';
 import { offerableForBrick } from '@/lib/app-offerable';
 import { availableAsks, demandReport, recordAppAsk } from '@/lib/app-demand';
-import { tellCodesEnded } from '@/lib/app-codes-ended';
+import { forgetCodesEndedBefore, tellCodesEnded } from '@/lib/app-codes-ended';
 import { sealRegisterHelp } from '@/lib/app-register-help';
 import { POST as registerHelp } from '@/app/api/me/apps/register-help/route';
 import { checkAppUse, createConnection, grantToBrick, listConnections } from '@/lib/app-connections';
@@ -102,6 +102,8 @@ run('an App with its own sign-in, in a real database', () => {
   beforeEach(async () => {
     mockApp.mockReset();
     appAnswers();
+    // Ready-made Apps are on for every test, whatever the machine running it has in its environment
+    setAdapterForTests(adapter());
     await prisma.providerApp.create({ data: { key: KEY, name: `Attio ${tag}`, nameKey: `attio ${tag}`, slugKey: `attio${tag}`, blurb: 'Sales records', connect: 'key', authSchemes: ['API_KEY'], groups: ['other'], providerOrder: 1 } });
     forgetProviderRows();
   });
@@ -196,6 +198,14 @@ run('an App with its own sign-in, in a real database', () => {
     mockApp.mockImplementation(async () => new Response('', { status: 404 }));
     expect(await check(ADDRESS)).toEqual({ status: 'none', reason: 'no_sign_in' });
     expect(await check('https://10.0.0.1/mcp')).toEqual({ status: 'none', reason: 'not_public' });
+    expect(await entry()).toBeNull();
+
+    // An address that cannot be asked just now is not said to have no sign-in
+    asBoss();
+    mockApp.mockImplementation(async () => Promise.reject(new Error('offline')));
+    const unasked = await checkAddress(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'POST', body: { address: ADDRESS } }), params({ key: KEY }));
+    expect(unasked.status).toBe(503);
+    expect(await turnOn()).toEqual({ status: 422, body: { message: 'Could not check the link. Try again.' } });
     expect(await entry()).toBeNull();
 
     asSara();
@@ -330,7 +340,12 @@ run('an App with its own sign-in, in a real database', () => {
     expect(await prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } })).toBe(1);
     asBoss();
     expect((await (await readSignIn(request(`/api/admin/apps-sign-in/${KEY}`), params({ key: KEY }))).json()).codesEnded).not.toBeNull();
-    await prisma.userNotice.deleteMany({ where: { userId: boss, kind: 'app-codes-ended' } });
+    // The clearing that comes after a save leaves what was already said about the codes just saved
+    const told = () => prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } });
+    await forgetCodesEndedBefore(KEY, newer);
+    expect(await told()).toBe(1);
+    await forgetCodesEndedBefore(KEY, { ...newer, clientId: 'newer-still' });
+    expect(await told()).toBe(0);
   });
 
   it('says nothing about codes Orbit registered itself', async () => {
@@ -379,12 +394,16 @@ run('an App with its own sign-in, in a real database', () => {
   });
 
   it('leaves a person who already connected the App on the connection they have', async () => {
-    setAdapterForTests(adapter());
+    const connectWithKey = jest.fn();
+    setAdapterForTests({ ...adapter(), connectWithKey } as unknown as ReadyMadeAdapter);
     const old = await createConnection(sara, { name: 'Attio', serverUrl: 'https://ready.example/mcp', authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: KEY, providerAccountId: `ca_${tag}`, connectKind: 'key' });
     await prisma.appConnection.update({ where: { id: old.id }, data: { providerConfirmedAt: new Date() } });
     await turnOn();
     expect((await page()).connectionId).toBe(old.id);
-    await connect().catch(() => undefined);
+    const before = await prisma.appConnection.findUniqueOrThrow({ where: { id: old.id } });
+    expect(await connect()).toEqual({ status: 200, body: expect.objectContaining({ id: old.id }) });
+    expect(connectWithKey).not.toHaveBeenCalled();
+    expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: old.id } })).toEqual(before);
     expect(await prisma.appConnection.count({ where: { ownerId: sara, catalogKey: KEY } })).toBe(0);
   });
 
@@ -463,6 +482,18 @@ run('an App with its own sign-in, in a real database', () => {
     appAnswers();
     expect((await turnOn()).status).toBe(200);
     expect(await entry()).toMatchObject({ ownSignInOn: true, authConfig: client });
+    expect(mockApp.mock.calls.map(([url]) => url).filter((url: string) => url.endsWith('/register'))).toEqual([]);
+  });
+
+  it('keeps its client when turned on again, and takes what else the address says about its sign-in now', async () => {
+    await turnOn();
+    const stored = async () => JSON.parse(decryptApiKey((await entry())!.authConfig!)) as Record<string, unknown>;
+    const registered = await stored();
+    await prisma.appCatalogEntry.update({ where: { key: KEY }, data: { authConfig: encryptApiKey(JSON.stringify({ ...registered, scopes: 'old', scopesSupported: ['old'], issuer: 'https://old.example', revocationUrl: 'https://old.example/revoke' })) } });
+    await save({ on: false });
+    mockApp.mockClear();
+    expect((await turnOn()).status).toBe(200);
+    expect(await stored()).toEqual(registered);
     expect(mockApp.mock.calls.map(([url]) => url).filter((url: string) => url.endsWith('/register'))).toEqual([]);
   });
 

@@ -112,6 +112,28 @@ describe('How an App’s accounts connect', () => {
     expect(sent('PUT')).toEqual([]);
   });
 
+  it('turns the saved link on only with where sign-ins finish, saying first when that is another site', async () => {
+    serve({ page: view({ address: works.serverUrl }) });
+    await open();
+    await screen.findByTestId('connect-checked');
+    await click('connect-straight');
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: works.serverUrl, tokenHost: 'mcp.linear.app' }]]);
+  });
+
+  it('checks the saved link before turning it on when no check answered, and waits for a second tap when sign-ins finish elsewhere', async () => {
+    let checks = 0;
+    serve({ page: view({ address: works.serverUrl }), check: { ...works, tokenHost: 'codes.elsewhere.example', tokenElsewhere: true } });
+    const answers = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'POST' && ++checks === 1 ? Promise.reject(new Error('offline')) : answers(url, init)));
+    await open();
+    await screen.findByTestId('connect-unchecked');
+    await click('connect-straight');
+    expect(await screen.findByTestId('connect-elsewhere')).toHaveTextContent('codes.elsewhere.example');
+    expect(sent('PUT')).toEqual([]);
+    await click('connect-straight');
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: works.serverUrl, tokenHost: 'codes.elsewhere.example' }]]);
+  });
+
   it('shows the link found for a typed website, and uses it only on the next tap', async () => {
     serve();
     await open();

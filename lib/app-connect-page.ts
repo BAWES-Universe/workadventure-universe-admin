@@ -104,8 +104,11 @@ function looksLikeALink(typed: string): boolean {
   }
 }
 
-/** Checks a website or MCP link for an App, without registering anything or saving anything. */
-export async function checkConnectAddress(key: string, typed: string, now: Date = new Date()): Promise<ConnectCheck | null> {
+/**
+ * Checks a website or MCP link for an App, without registering anything or saving anything. 'unavailable' when something it had to ask did
+ * not answer: then nothing is said about the address.
+ */
+export async function checkConnectAddress(key: string, typed: string, now: Date = new Date()): Promise<ConnectCheck | 'unavailable' | null> {
   const app = await resolveApp(key);
   if (!app) return null;
   let serverUrl = typed.trim();
@@ -121,17 +124,24 @@ export async function checkConnectAddress(key: string, typed: string, now: Date 
   }
   if (!createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'none' }).success) return { status: 'none', reason: 'not_public' };
 
-  let found = await signInOf(serverUrl, fetcher).catch(() => null);
+  let unreachable = false;
+  const signInAt = (address: string) =>
+    signInOf(address, fetcher, { onUnreachable: () => (unreachable = true) }).catch(() => {
+      unreachable = true;
+      return null;
+    });
+  let found = await signInAt(serverUrl);
   // A page of a website has a path too (/pricing): with no sign-in there, the site's link is looked for
   if (!found && !saved && !searched) {
     const link = await findMcpLink(serverUrl);
     if (link.status === 'found' && link.foundBy !== 'given') {
       if (link.auth === 'key') return { status: 'none', reason: 'takes_key' };
       serverUrl = link.serverUrl;
-      found = await signInOf(serverUrl, fetcher).catch(() => null);
+      unreachable = false;
+      found = await signInAt(serverUrl);
     }
   }
-  if (!found) return { status: 'none', reason: 'no_sign_in' };
+  if (!found) return unreachable ? 'unavailable' : { status: 'none', reason: 'no_sign_in' };
 
   const at = { serverUrl, tokenHost: new URL(found.tokenUrl).host, tokenElsewhere: !sameSite(found.authorizeUrl, found.tokenUrl), checkedAt: now.toISOString() };
   const kept = await prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, serverUrl, authConfig: { not: null } } });

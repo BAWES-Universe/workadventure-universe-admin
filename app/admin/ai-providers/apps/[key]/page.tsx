@@ -148,7 +148,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
       return;
     }
     const result = await runCheck(address);
-    if (!result) return setError(words.failed);
+    if (!result) return setError(words.checkFailed);
     if (result.status === 'register') return setRegister({ serverUrl: result.serverUrl, developerUrl: result.developerUrl, help: result.help });
     if (result.status !== 'works') return;
     const looked = shown(result.serverUrl) !== shown(address);
@@ -188,7 +188,14 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
   const pickStraight = () => {
     if (saving || straightPicked) return;
     if (!view.address) return addressBox.current?.focus();
-    void save({ on: true, serverUrl: view.address });
+    if (checking) return;
+    const turnOnAt = (at: { tokenHost: string }) => void save({ on: true, serverUrl: view.address, tokenHost: at.tokenHost });
+    // Turned on only with where sign-ins finish: from the check on screen, or one made now. One that finishes at another site is shown
+    // first and used by the next tap
+    if (check && check.status !== 'none' && check.serverUrl === view.address) return turnOnAt(check);
+    void runCheck(view.address).then((result) => {
+      if (result && result.status !== 'none' && !result.tokenElsewhere) turnOnAt(result);
+    });
   };
   const pickReadyMade = () => {
     if (!saving && straightPicked) void save({ on: false });
@@ -278,6 +285,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
                     <p className="text-xs text-muted-foreground" data-testid="connect-checked">
                       {checking ? words.checking : check?.status === 'works' ? words.checked(checkedWhen(check.checkedAt)) : ''}
                     </p>
+                    {!view.on && check && check.status !== 'none' && check.tokenElsewhere && <p className="text-sm text-amber-400 [overflow-wrap:anywhere]" data-testid="connect-elsewhere">{words.elsewhere(check.tokenHost)}</p>}
                     <div>
                       <button type="button" className="min-h-11 text-sm font-semibold text-primary" onClick={() => setEditing(true)} data-testid="connect-change">
                         {words.changeLink}

@@ -388,8 +388,21 @@ async function endSession(fetcher: DiscoveryFetch, url: string, session: string)
   }
 }
 
-/** The sign-in of the app at this address, or null when it says nothing about one (or names an internal address). */
-export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, options: { challenge?: string | null } = {}): Promise<FoundSignIn | null> {
+/**
+ * The sign-in of the app at this address, or null when it says nothing about one (or names an internal address). `onUnreachable` is told when
+ * something it had to ask did not answer just now, so a null is then "could not be checked", not "has none".
+ */
+export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, options: { challenge?: string | null; onUnreachable?: () => void } = {}): Promise<FoundSignIn | null> {
+  const asked: DiscoveryFetch = async (url, init) => {
+    try {
+      const response = await fetcher(url, init);
+      if (response.status >= 500 || response.status === 408 || response.status === 429) options.onUnreachable?.();
+      return response;
+    } catch (error) {
+      options.onUnreachable?.();
+      throw error;
+    }
+  };
   const parsedServerUrl = new URL(serverUrl);
   const baseUrl = `${parsedServerUrl.protocol}//${parsedServerUrl.host}`;
 
@@ -405,7 +418,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
   let wwwAuthenticateHeader: string | null = null;
 
   try {
-    const { response: mcpResponse, from } = await follow(fetcher, serverUrl, {
+    const { response: mcpResponse, from } = await follow(asked, serverUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -453,7 +466,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
     if (metadata || !header) continue;
     const metadataUrl = parseWwwAuthenticate(header);
     if (metadataUrl && isExternalUrl(metadataUrl)) {
-      metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), fetcher);
+      metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), asked);
       if (metadata) metadataSource = 'well_known';
     }
   }
@@ -461,7 +474,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
   // Step 3: Fallback — try baseUrl/.well-known/oauth-authorization-server
   if (!metadata) {
     const metadataUrl = `${baseUrl}/.well-known/oauth-authorization-server`;
-    metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), fetcher);
+    metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), asked);
     if (metadata) metadataSource = 'well_known';
   }
 

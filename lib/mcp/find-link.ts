@@ -178,10 +178,11 @@ async function authOf(url: string, answer: Answer, overall: AbortSignal): Promis
     if (!tried || (tried.status !== 401 && tried.status !== 403)) return null;
   }
   const fetcher: DiscoveryFetch = (address, init) => pinnedFetch(address, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, overall]) : limit(overall) });
-  const found = await within(findSignIn(url, fetcher, { challenge }).catch(() => null), overall, null);
+  let unreachable = false;
+  const found = await within(findSignIn(url, fetcher, { challenge, onUnreachable: () => (unreachable = true) }).catch(() => null), overall, null);
   if (found) return 'signIn';
-  // "Takes a key" is said only of a look that finished and found no sign-in
-  return overall.aborted ? null : 'key';
+  // "Takes a key" is said only of a look that finished, got every answer and found no sign-in
+  return overall.aborted || unreachable ? null : 'key';
 }
 
 /** The address typed, with https:// put in front when no scheme was typed. */

@@ -54,6 +54,26 @@ describe('the name a sign-in gives itself', () => {
   });
 });
 
+describe('a sign-in that could not be asked', () => {
+  const unreached = async (fetcher: DiscoveryFetch) => {
+    let told = false;
+    const found = await findSignIn('https://mcp.acme.com/mcp', fetcher, { onUnreachable: () => (told = true) });
+    return { found, told };
+  };
+
+  it.each([500, 503, 429, 408])('is told apart from none when the answer is %s', async (status) => {
+    expect(await unreached(async () => new Response('', { status }))).toEqual({ found: null, told: true });
+  });
+
+  it('is told apart from none when nothing answers', async () => {
+    expect(await unreached(async () => Promise.reject(new Error('offline')))).toEqual({ found: null, told: true });
+  });
+
+  it('is not said of an address that answers it has none', async () => {
+    expect(await unreached(async () => new Response('', { status: 404 }))).toEqual({ found: null, told: false });
+  });
+});
+
 describe('the page for developers a sign-in names', () => {
   const page = async (service_documentation: unknown) => (await find({ service_documentation }))?.documentationUrl;
 

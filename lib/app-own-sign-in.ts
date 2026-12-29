@@ -5,13 +5,13 @@ import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { beginConnectionSignIn, confirmIfPending, connectedState, SETUP_MOVED } from '@/lib/app-connections';
 import { connectFromCatalog } from '@/lib/app-catalog';
 import { getOAuthCallbackUrl, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
-import { registerClient, type DiscoveryFetch } from '@/lib/mcp/oauth-discovery';
+import { registerClient, type DiscoveryFetch, type FoundSignIn } from '@/lib/mcp/oauth-discovery';
 import { signInOf } from '@/lib/mcp/sign-in-of';
 import { parseOAuthConfig, setupForSignIn, type McpOAuthConfig } from '@/lib/mcp/oauth-token';
 import { startOAuth } from '@/lib/mcp/oauth-start';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
-import { forgetCodesEnded } from '@/lib/app-codes-ended';
+import { forgetCodesEndedBefore, forgetCodesEndedOf } from '@/lib/app-codes-ended';
 import { canSignInItsOwnWay, signedInOnce } from '@/lib/app-own-sign-in-read';
 import { resolveApp, resolveOnApp, type ResolvedApp } from '@/lib/provider-apps/resolve';
 
@@ -105,17 +105,20 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   if (!sameAddress && !isSecure(serverUrl) && !input.acceptInsecure) return { status: 'insecure' };
 
   let found;
+  let unreachable = false;
   try {
-    found = await signInOf(serverUrl, fetcher);
+    found = await signInOf(serverUrl, fetcher, { onUnreachable: () => (unreachable = true) });
   } catch {
     found = null;
+    unreachable = true;
   }
-  if (!found) return refused(`We couldn’t find a sign-in at this address. Check it in ${app.name}’s help pages.`);
+  if (!found) return refused(unreachable ? 'Could not check the link. Try again.' : `We couldn’t find a sign-in at this address. Check it in ${app.name}’s help pages.`);
   if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return { status: 'changed', message: 'The sign-in at this address changed since it was checked. Check it again.' };
   // The same address with nothing typed keeps the sign-in it has, so turning it off and on again registers nothing new, as long as the
   // address still signs in at the same places
   if (existing && sameAddress && !clientId && signsInAt(existing.authConfig, found)) {
-    await prisma.appCatalogEntry.update({ where: { key: input.key }, data: { ownSignInOn: true } });
+    const refreshed = withWhatItSaysNow(existing.authConfig!, found);
+    await prisma.appCatalogEntry.update({ where: { key: input.key }, data: { ownSignInOn: true, ...(refreshed ? { authConfig: refreshed } : {}) } });
     return saved();
   }
   if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
@@ -149,12 +152,14 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   if (!setup.success) return refused(`The sign-in ${app.name} described can’t be used. Check the address.`);
 
   const data = { name: app.name, serverUrl, authType: 'oauth', authConfig: encryptApiKey(authConfig), enabled: false, ownSignIn: true, ownSignInOn: true };
+  const typed = clientId ? { clientId, clientSecret: client.clientSecret, tokenUrl: found.tokenUrl } : null;
+  if (typed) await forgetCodesEndedOf(input.key, typed);
   await prisma.appCatalogEntry.upsert({
     where: { key: input.key },
     create: { ...data, key: input.key, blurb: (app.blurb || app.name).slice(0, 200) },
     update: data,
   });
-  if (clientId) await forgetCodesEnded(input.key);
+  if (typed) await forgetCodesEndedBefore(input.key, typed);
   return saved();
 }
 
@@ -167,6 +172,24 @@ function signsInAt(authConfig: string | null, found: { authorizeUrl: string; tok
   } catch {
     return false;
   }
+}
+
+/** A kept setup with what the address says about its sign-in now, the client as it was. Null when nothing differs. */
+function withWhatItSaysNow(authConfig: string, found: FoundSignIn): string | null {
+  const kept = JSON.parse(decryptApiKey(authConfig)) as McpOAuthConfig;
+  const rest: McpOAuthConfig = { ...kept };
+  delete rest.issuer;
+  delete rest.revocationUrl;
+  const now: McpOAuthConfig = {
+    ...rest,
+    ...(found.issuer ? { issuer: found.issuer } : {}),
+    scopes: (found.scopesSupported ?? []).join(' '),
+    scopesSupported: found.scopesSupported,
+    ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),
+  };
+  // As it is stored, so that a field left out and one that is empty read the same
+  const same = (a: McpOAuthConfig) => JSON.stringify(Object.entries(JSON.parse(JSON.stringify(a)) as object).sort(([x], [y]) => x.localeCompare(y)));
+  return same(now) === same(kept) ? null : encryptApiKey(JSON.stringify(now));
 }
 
 /** What makes a sign-in: the address, the client and where the person is sent. Never the tokens. */
@@ -206,28 +229,33 @@ function sameTokenAddress(a: string | null, b: string | null): boolean {
  * works is left alone, unless its person asked to sign in again (`again`). Written only over what was read: a sign-in finishing in another
  * window at the same moment keeps what it saved. A sign-in that was already under way belongs to the old setup and no longer counts.
  */
-async function takeSetupAsItIsNow(connection: AppConnection, entry: { serverUrl: string; authConfig: string | null }, again = false): Promise<AppConnection> {
+async function takeSetupAsItIsNow(connection: AppConnection, key: string, again = false): Promise<AppConnection> {
   const connected = connectedState(connection).connected;
-  if ((connected && !again) || setupOf(connection.serverUrl, connection.authConfig) === setupOf(entry.serverUrl, entry.authConfig)) return connection;
-  // Tokens are only ever carried where they came from: the same server and the same token address
-  const keep = connected && connection.serverUrl === entry.serverUrl && sameTokenAddress(connection.authConfig, entry.authConfig);
-  await prisma.appConnection.updateMany({
-    where: { id: connection.id, authConfig: connection.authConfig, signInGeneration: connection.signInGeneration },
-    data: {
-      serverUrl: entry.serverUrl,
-      authConfig: keep ? besideItsTokens(connection.authConfig!, entry.authConfig!) : signedInOnce(connection) ? asSignedInBefore(entry.authConfig!) : entry.authConfig,
-      signInGeneration: { increment: 1 },
-      signInNonce: null,
-    },
+  if (connected && !again) return connection;
+  return prisma.$transaction(async (tx) => {
+    // The App's row is held while its setup is read and written here: a save made at the same moment comes before or after, never between
+    await tx.$queryRaw`SELECT 1 FROM app_catalog_entries WHERE key = ${key} FOR SHARE`;
+    const entry = await tx.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, ownSignInOn: true } });
+    if (!entry || setupOf(connection.serverUrl, connection.authConfig) === setupOf(entry.serverUrl, entry.authConfig)) return connection;
+    // Tokens are only ever carried where they came from: the same server and the same token address
+    const keep = connected && connection.serverUrl === entry.serverUrl && sameTokenAddress(connection.authConfig, entry.authConfig);
+    await tx.appConnection.updateMany({
+      where: { id: connection.id, authConfig: connection.authConfig, signInGeneration: connection.signInGeneration },
+      data: {
+        serverUrl: entry.serverUrl,
+        authConfig: keep ? besideItsTokens(connection.authConfig!, entry.authConfig!) : signedInOnce(connection) ? asSignedInBefore(entry.authConfig!) : entry.authConfig,
+        signInGeneration: { increment: 1 },
+        signInNonce: null,
+      },
+    });
+    return tx.appConnection.findUniqueOrThrow({ where: { id: connection.id } });
   });
-  return prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } });
 }
 
 /** Before a person signs a connection in again: one made with an App's own sign-in, while that is on, takes its address and setup as they are now. */
 export async function withSetupAsItIsNow(connection: AppConnection): Promise<AppConnection> {
   if (connection.source !== 'listed' || !connection.catalogKey) return connection;
-  const entry = await prisma.appCatalogEntry.findFirst({ where: { key: connection.catalogKey, ownSignIn: true, ownSignInOn: true } });
-  return entry ? takeSetupAsItIsNow(connection, entry, true) : connection;
+  return takeSetupAsItIsNow(connection, connection.catalogKey, true);
 }
 
 /**
@@ -250,7 +278,7 @@ export async function connectOwnSignIn(
   if (!made) return null;
   const found = await prisma.appConnection.findUnique({ where: { id: made.id } });
   if (!found) return null;
-  const connection = await takeSetupAsItIsNow(found, entry);
+  const connection = await takeSetupAsItIsNow(found, key);
   if (connectedState(connection).connected) return { id: connection.id, redirectUrl: null, created: false };
   if (!connection.authConfig) return { failed: 'This App’s sign-in is not set up', status: 500 };
   const ticket = await beginConnectionSignIn(connection.id, connection.authConfig);

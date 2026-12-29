@@ -82,7 +82,10 @@ export async function PUT(request: NextRequest, { params }: Params) {
 
 const checkSchema = z.object({ address: z.string().trim().min(1).max(2000) }).strict();
 
-/** POST /api/admin/apps-sign-in/:key { address } - checks a website or MCP link for the App. Saves and registers nothing. Super admins only. */
+/**
+ * POST /api/admin/apps-sign-in/:key { address } - checks a website or MCP link for the App. Saves and registers nothing. 503 when the address
+ * could not be asked just now. Super admins only.
+ */
 export async function POST(request: NextRequest, { params }: Params) {
   if (!(await superAdmin(request))) return refusal();
   const { key } = await params;
@@ -90,6 +93,7 @@ export async function POST(request: NextRequest, { params }: Params) {
   if (!parsed.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
   try {
     const result = isAppKey(key) ? await checkConnectAddress(key, parsed.data.address) : null;
+    if (result === 'unavailable') return NextResponse.json({ error: 'Could not check the address' }, { status: 503 });
     return result ? NextResponse.json(result) : notFound();
   } catch (error) {
     return failed('check an App’s address', error);

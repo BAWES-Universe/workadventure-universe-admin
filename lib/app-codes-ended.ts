@@ -90,7 +90,12 @@ export async function codesEnded(key: string, authConfig: string | null): Promis
   return told > 0 ? { developerUrl: kept.developerUrl } : null;
 }
 
-/** New codes were saved: what was said about the old ones is over, and the next ending is told again. */
-export async function forgetCodesEnded(key: string): Promise<void> {
-  await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: { startsWith: ofApp(key) } } });
+/** Codes are being saved: what was said before about these same ones is over, so their next ending is told again. */
+export async function forgetCodesEndedOf(key: string, saved: UsedClient): Promise<void> {
+  await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: dedupeKey(key, saved) } });
+}
+
+/** New codes are saved: what was said about older ones is over. What may already have been said about the new ones stays. */
+export async function forgetCodesEndedBefore(key: string, saved: UsedClient): Promise<void> {
+  await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: { startsWith: ofApp(key), not: dedupeKey(key, saved) } } });
 }

@@ -154,6 +154,13 @@ describe('findMcpLink', () => {
     }
   });
 
+  it('does not say a link takes a key when its sign-in could not be asked just now', async () => {
+    for (const fails of [() => new Response('', { status: 503 }), () => { throw new Error('offline'); }]) {
+      mockWeb.mockImplementation(async (url) => (url.startsWith(signInAt) ? fails() : wantsSignIn()));
+      expect(await findMcpLink('https://mcp.acme.example/mcp')).toEqual({ status: 'unknown', serverUrl: 'https://mcp.acme.example/mcp', name: 'Acme' });
+    }
+  });
+
   it('ends the session its first message opened', async () => {
     mockWeb.mockImplementation(async (_url, init) =>
       init?.method === 'DELETE' ? new Response(null, { status: 204 }) : new Response('', { status: 200, headers: { 'mcp-session-id': 'knocked' } }),
