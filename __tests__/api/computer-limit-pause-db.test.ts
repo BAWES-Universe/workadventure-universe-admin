@@ -704,8 +704,9 @@ run('out of time or over a limit pauses, per-stretch charging, carrying on by it
     const stopsOf = () => fake.calls.filter((call) => call.name === 'stop').length;
     const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
     const machineOf = async (botId: string) => (await prisma.brickComputer.findUniqueOrThrow({ where: { botId }, select: { machine: true, providerRef: true, wakeEpoch: true } }));
+    // 20 s: the state comes in well under a second alone, and has taken more than 5 s on a CI runner with six database workers
     const until = async (check: () => Promise<boolean>) => {
-      for (let at = 0; at < 200; at++) {
+      for (let at = 0; at < 800; at++) {
         if (await check()) return;
         await sleep(25);
       }
@@ -932,7 +933,8 @@ run('out of time or over a limit pauses, per-stretch charging, carrying on by it
       const stops = stopsOf();
       try {
         const x = readerOf(sara, 'X', minutes(10));
-        await until(async () => (await machineOf(sara.brickId)).machine === 'waking');
+        // The first start is in its readiness before the second begins: on a busy runner the second could otherwise get there first
+        await until(async () => readies === 1 && (await machineOf(sara.brickId)).machine === 'waking');
         // The first wake is older than a start can take: the second start wakes the machine itself, with the next ticket, and is still waiting for its readiness
         await ageWake(sara.brickId);
         const y = readerOf(sara, 'Y', minutes(10));

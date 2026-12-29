@@ -29,7 +29,8 @@ import { POST as redeem } from '@/app/api/devices/turns/redeem/route';
 import { POST as live } from '@/app/api/devices/turns/live/route';
 import { POST as speak } from '@/app/api/devices/turns/speak/route';
 import { POST as spoken } from '@/app/api/devices/turns/spoken/route';
-import { scrubDeviceSecret, scrubKeyRequest } from '@/lib/sentry-private';
+import { scrubBrowserEvent } from '@/lib/sentry-browser';
+import { scrubKeyRequest } from '@/lib/sentry-private';
 
 const request = (headers: Record<string, string> = {}, body: unknown = {}) =>
   new NextRequest('http://orbit.test/api', { method: 'POST', headers, body: JSON.stringify(body) });
@@ -153,9 +154,13 @@ describe('error reports', () => {
   });
 
   it('takes the link’s secret out of any address in the browser', () => {
-    const event = scrubDeviceSecret({ request: { url: `https://orbit.test/admin/devices/link#device=${secret}` }, breadcrumbs: [{ data: { from: `/admin/login?redirect=x#device=${secret}` } }] });
+    const event = scrubBrowserEvent({
+      message: `could not open /admin/devices/link#device=${secret}`,
+      request: { url: `https://orbit.test/admin/devices/link#device=${secret}` },
+      breadcrumbs: [{ data: { from: `/admin/login?redirect=x#device=${secret}`, to: `#device=${secret}` } }],
+    });
     expect(JSON.stringify(event)).not.toContain(secret);
-    expect(JSON.stringify(event)).toContain('#device=[secret]');
+    expect(event.request.url).toBe('https://orbit.test/admin/devices/link');
   });
 });
 

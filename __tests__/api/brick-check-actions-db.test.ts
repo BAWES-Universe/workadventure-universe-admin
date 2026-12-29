@@ -1,5 +1,8 @@
 /** Run only against disposable, migrated PostgreSQL with ROLES_DB_TEST=yes. No mail or live senders. */
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { Client } from 'pg';
 import { NextRequest } from 'next/server';
 
 const mockUser: { current: { id: string } | null } = { current: null };
@@ -14,7 +17,7 @@ import { createConnection, disconnect, grantToBrick, removeGrant } from '@/lib/a
 import { forgetMyEverything } from '@/lib/bot-memory-person';
 import { createBrick } from '@/lib/brick-create';
 import { MAX_HANDED_RECORDS } from '@/lib/brick-check-records';
-import { claimDueRuns, markDelivered, finishRun, type DeliveredReport } from '@/lib/brick-items';
+import { checkRun, claimDueRuns, claimWork, markDelivered, finishRun, type DeliveredReport } from '@/lib/brick-items';
 import { prisma } from '@/lib/db';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -345,6 +348,83 @@ run('owner check items, actions and on-demand delivery history', () => {
     expect(JSON.stringify(await prisma.brickItemRun.findFirst({ where: { id: runId } }))).not.toContain('item-88');
   });
 
+  it('gives a picked reminder only to a bot server that sends it without a model, and gives up one a rolled-back server was handed', async () => {
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const { ctx, choice, itemId, runId } = await sample(owner);
+    await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', finishedAt: new Date() } });
+    const remindAt = later();
+    expect((await tap(request({ ...choice, action: 'remind', remindAt }), ctx)).status).toBe(200);
+    const after = new Date(new Date(remindAt).getTime() + 1000);
+    const reminders = (work: { runs: { itemId: string; itemReminder?: unknown }[] }) => work.runs.filter((one) => one.itemId === itemId && one.itemReminder);
+    expect(reminders(await claimWork(after, 20, undefined, undefined, OLD_SERVER))).toEqual([]);
+    expect(await prisma.brickItemRun.count({ where: { itemId, itemReminder: true } })).toBe(0);
+    expect(reminders(await claimWork(after))).toHaveLength(1);
+    // Handed out, then the server is rolled back before it sends
+    const past = new Date(after.getTime() + 60 * 60_000);
+    expect(reminders(await claimWork(past, 1000, undefined, undefined, OLD_SERVER))).toEqual([]);
+    const given = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId, itemReminder: true } });
+    expect(given.state).toBe('dropped');
+    expect(await prisma.brickCheckRecord.count({ where: { itemId, settlement: 'remind' } })).toBe(1);
+    // A server that can send it takes the same run back, so a message that did go out is never sent twice
+    // A new try of it, so the server it was taken from can no longer report
+    expect(reminders(await claimWork(new Date(past.getTime() + 1000), 1000))).toMatchObject([{ runId: given.id, attempt: 2 }]);
+  });
+
+  it('takes a given-up reminder run back only for a reminder its message would have carried, else makes a new one', async () => {
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const { ctx, choice, itemId, runId } = await sample(owner);
+    await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', finishedAt: new Date() } });
+    const remindAt = later();
+    expect((await tap(request({ ...choice, action: 'remind', remindAt }), ctx)).status).toBe(200);
+    const after = new Date(new Date(remindAt).getTime() + 60_000);
+    expect((await claimWork(after, 1000)).runs.filter((one) => one.itemId === itemId && one.itemReminder)).toHaveLength(1);
+    await claimWork(new Date(after.getTime() + 60 * 60_000), 1000, undefined, undefined, OLD_SERVER);
+    const given = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId, itemReminder: true, state: 'dropped' } });
+    // The reminder that is due now was picked for after the given-up run's own time, though before it was claimed
+    await prisma.brickCheckRecord.updateMany({ where: { itemId, settlement: 'remind' }, data: { remindAt: new Date(given.dueAt.getTime() + 1000) } });
+    const again = (await claimWork(new Date(after.getTime() + 61 * 60_000), 1000)).runs.filter((one) => one.itemId === itemId && one.itemReminder);
+    expect(again).toHaveLength(1);
+    expect(again[0].runId).not.toBe(given.id);
+    expect(await checkRun(again[0].runId, again[0].attempt, new Date(after.getTime() + 61 * 60_000))).toEqual({ ok: true });
+  });
+
+  it('never takes back a given-up reminder run from before a Forget or a disconnect', async () => {
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const { ctx, choice, itemId, runId } = await sample(owner);
+    await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', finishedAt: new Date() } });
+    const remindAt = later();
+    expect((await tap(request({ ...choice, action: 'remind', remindAt }), ctx)).status).toBe(200);
+    const after = new Date(new Date(remindAt).getTime() + 60_000);
+    expect((await claimWork(after, 1000)).runs.filter((one) => one.itemId === itemId && one.itemReminder)).toHaveLength(1);
+    await claimWork(new Date(after.getTime() + 60 * 60_000), 1000, undefined, undefined, OLD_SERVER);
+    const given = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId, itemReminder: true, state: 'dropped' } });
+    // Another source was forgotten since: this reminder is still due
+    await prisma.brickItem.update({ where: { id: itemId }, data: { recordsClearedAt: new Date(after.getTime() + 1000) } });
+    const again = (await claimWork(new Date(after.getTime() + 61 * 60_000), 1000)).runs.filter((one) => one.itemId === itemId && one.itemReminder);
+    expect(again).toHaveLength(1);
+    expect(again[0].runId).not.toBe(given.id);
+  });
+
+  it('forgetting also drops what a kept report holds back beside what it raised', async () => {
+    const held = [{ source: 'mail', ref: 'held-31', state: 'sent' }];
+    const { ctx, target, runId } = await sample(owner, { ...message, held });
+    expect((await forget(request({ ...target, userId: owner.uuid }, true), ctx)).status).toBe(200);
+    expect(JSON.stringify(await prisma.brickItemRun.findUniqueOrThrow({ where: { id: runId } }))).not.toContain('held-31');
+  });
+
+  it.each(['disconnect', 'remove'] as const)('%s also drops that App\'s held-back references and keeps another App\'s', async (action) => {
+    const app = await createConnection(owner.id, { name: 'Parcel', serverUrl: 'https://example.test', authType: 'none', source: 'link' });
+    const grant = await grantToBrick(owner.id, app.id, owner.botId);
+    const held = [{ source: grant!.id, ref: 'held-51', state: 'sent' }, { source: 'calendar', ref: 'held-52', state: 'due' }];
+    const beside = await sample(owner, { ...message, held });
+    // One whose only trace of the App is what was held back
+    const onlyHeld = await sample(owner, { ...message, raised: [message.raised![1]], held: [held[0]] });
+    expect(await (action === 'disconnect' ? disconnect(owner.id, app.id) : removeGrant(owner.id, app.id, owner.botId))).toBe(true);
+    const kept = async (id: string) => (await prisma.brickItemRun.findUniqueOrThrow({ where: { id } })).deliveredReport as DeliveredReport;
+    expect((await kept(beside.runId)).held?.map((one) => one.ref)).toEqual(['held-52']);
+    expect((await kept(onlyHeld.runId)).held).toEqual([]);
+  });
+
   it.each(['disconnect', 'remove'] as const)('%s removes the exact App and preserves another App and its reminder', async (action) => {
     const app = await createConnection(owner.id, { name: 'Parcel', serverUrl: 'https://example.test', authType: 'none', source: 'link' });
     const grant = await grantToBrick(owner.id, app.id, owner.botId);
@@ -379,5 +459,71 @@ run('owner check items, actions and on-demand delivery history', () => {
     expect(await prisma.brickCheckRecord.count({ where: { itemId } })).toBe(2);
     await forgetMyEverything(owner.botId, { userId: owner.id, refs: [owner.uuid] });
     expect(await prisma.brickCheckRecord.count({ where: { itemId } })).toBe(0);
+  });
+
+  it('keeps every choice through the documented rollback, and puts back only what nothing has changed since', async () => {
+    const doc = readFileSync(join(process.cwd(), 'docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
+    const sqlOf = (name: string) => doc.split(`<!-- ${name}:start -->`)[1].split(`<!-- ${name}:end -->`)[0].replace(/```(sql)?/g, '');
+    const { id: itemId } = await item(owner);
+    const past = new Date(Date.now() - 3_600_000);
+    const future = new Date(Date.now() + 86_400_000);
+    const make = (ref: string, data: object) =>
+      prisma.brickCheckRecord.create({ data: { itemId, ownerId: owner.id, botId: owner.botId, source: 'mail', ref, ...data } });
+    const gotIt = await make('keep-1', { settlement: 'got_it', settledAt: past, lastActionId: 'action-1', undoId: 'undo-1' });
+    const reminder = await make('keep-2', { settlement: 'remind', settledAt: past, remindAt: future, lastActionId: 'action-2' });
+    const changed = await make('skip-changed', { settlement: 'done', settledAt: past });
+    const told = await make('skip-told', { settlement: 'remind', settledAt: past, remindAt: past });
+    const chosen = await make('skip-chosen', { settlement: 'got_it', settledAt: past });
+    const { id: runId } = await prisma.brickItemRun.create({ data: { ...occurrence(itemId, past), itemReminder: true } });
+    // A reminder whose message went out but whose run was not reported yet: the earlier Orbit must not take it for a check
+    const before = new Date(past.getTime() - 60_000);
+    const sentOnly = await make('skip-sent', { settlement: 'remind', settledAt: before, remindAt: before });
+    const { id: sentRun } = await prisma.brickItemRun.create({
+      data: { ...occurrence(itemId, new Date(past.getTime() - 30_000)), itemReminder: true, deliveredEventId: '$sent', deliveredAt: past },
+    });
+
+    // Two picked for one time, and a reminder sent late that carried only one of them: the other is still to be sent
+    const picked = new Date(past.getTime() - 120_000);
+    const carried = await make('late-carried', { settlement: 'remind', settledAt: picked, remindAt: new Date(past.getTime() + 60_000) });
+    const omitted = await make('late-omitted', { settlement: 'remind', settledAt: picked, remindAt: new Date(past.getTime() + 60_000) });
+    await prisma.brickItemRun.create({
+      data: {
+        ...occurrence(itemId, picked), itemReminder: true, deliveredEventId: '$late', deliveredAt: new Date(past.getTime() + 120_000),
+        deliveredReport: { outcome: 'spoke', result: 'Reminder', raised: [{ source: 'mail', ref: 'late-carried' }] },
+      },
+    });
+
+    const client = new Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query(sqlOf('check-choices-backup'));
+      expect(await prisma.brickCheckRecord.count({ where: { itemId, OR: [{ settlement: { not: 'open' } }, { remindAt: { not: null } }, { lastActionId: { not: null } }] } })).toBe(0);
+      expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: runId } })).state).toBe('dropped');
+      expect(await prisma.brickItemRun.findUniqueOrThrow({ where: { id: sentRun } })).toMatchObject({ state: 'done', deliveredEventId: '$sent' });
+      // Run twice, the copy is not overwritten
+      await expect(client.query(sqlOf('check-choices-backup'))).rejects.toThrow(/already exists/);
+      await client.query('ROLLBACK');
+
+      // What can happen before the roll-forward: a new version, the person told after the picked time, a new choice
+      await prisma.brickCheckRecord.update({ where: { id: changed.id }, data: { version: { increment: 1 } } });
+      await prisma.brickCheckRecord.update({ where: { id: told.id }, data: { toldState: 'seen', toldAt: new Date() } });
+      await prisma.brickCheckRecord.update({ where: { id: chosen.id }, data: { settlement: 'done', lastActionId: 'action-3' } });
+      await client.query(sqlOf('check-choices-restore'));
+
+      const now = async (id: string) => prisma.brickCheckRecord.findUniqueOrThrow({ where: { id } });
+      expect(await now(gotIt.id)).toMatchObject({ settlement: 'got_it', settledAt: past, lastActionId: 'action-1', undoId: 'undo-1' });
+      expect(await now(reminder.id)).toMatchObject({ settlement: 'remind', remindAt: future, lastActionId: 'action-2' });
+      expect(await now(changed.id)).toMatchObject({ settlement: 'open' });
+      expect(await now(told.id)).toMatchObject({ settlement: 'open', remindAt: null });
+      expect(await now(chosen.id)).toMatchObject({ settlement: 'done', lastActionId: 'action-3' });
+      expect(await now(sentOnly.id)).toMatchObject({ settlement: 'open', remindAt: null });
+      // Judged by when the message went out, not the time its run was due
+      expect(await now(carried.id)).toMatchObject({ settlement: 'open', remindAt: null });
+      expect(await now(omitted.id)).toMatchObject({ settlement: 'remind', remindAt: new Date(past.getTime() + 60_000) });
+    } finally {
+      await client.query('ROLLBACK').catch(() => undefined);
+      await client.query('DROP TABLE IF EXISTS "brick_check_choices_backup_yyyymmdd"');
+      await client.end();
+    }
   });
 });
