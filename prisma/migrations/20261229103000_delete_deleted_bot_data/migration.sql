@@ -4,6 +4,7 @@
 DELETE FROM "bots_memory" AS r WHERE NOT EXISTS (SELECT 1 FROM "bots" AS b WHERE b."id" = r."bot_id");
 DELETE FROM "bots_conversations_recent" AS r WHERE NOT EXISTS (SELECT 1 FROM "bots" AS b WHERE b."id" = r."bot_id");
 DELETE FROM "bot_memory_forgets" AS r WHERE NOT EXISTS (SELECT 1 FROM "bots" AS b WHERE b."id" = r."bot_id");
+DELETE FROM "bot_memory_forgets_done" AS r WHERE NOT EXISTS (SELECT 1 FROM "bots" AS b WHERE b."id" = r."bot_id");
 DELETE FROM "bot_memory_item_forgets" AS r WHERE NOT EXISTS (SELECT 1 FROM "bots" AS b WHERE b."id" = r."bot_id");
 DELETE FROM "bots_metrics" AS r WHERE NOT EXISTS (SELECT 1 FROM "bots" AS b WHERE b."id" = r."bot_id");
 -- A test result that names no bot is not a deleted bot's: it stays

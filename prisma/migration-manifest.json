@@ -174,7 +174,7 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261227150000_bot_file_removal_lists_end",
+    "lastMigration": "20261229104000_brick_corrections",
     "count": 278,
     "migrations": [
       "20251205145742_init",
@@ -432,13 +432,8 @@
       "20261222120000_bot_rows_without_email",
       "20261222120500_bot_memory_forgets_done",
       "20261222170000_friend_request_reason",
-      "20261223100000_owner_facts",
-      "20261223200000_overnight_notes",
-      "20261223300000_brick_handovers",
       "20261224090000_bot_file_upload_proven",
       "20261224120000_brick_item_held_no_usage",
-      "20261224130000_delete_deleted_bot_data",
-      "20261224140000_brick_corrections",
       "20261224160000_artifact_work_identity",
       "20261224160050_daily_publication_work_index",
       "20261224160100_artifact_version_work_index",
@@ -454,7 +449,12 @@
       "20261227140300_nearby_shared_link_file_index",
       "20261227140400_nearby_shared_listed_file_index",
       "20261227145000_brick_run_told_event",
-      "20261227150000_bot_file_removal_lists_end"
+      "20261227150000_bot_file_removal_lists_end",
+      "20261229100000_owner_facts",
+      "20261229101000_overnight_notes",
+      "20261229102000_brick_handovers",
+      "20261229103000_delete_deleted_bot_data",
+      "20261229104000_brick_corrections"
     ]
   }
 }

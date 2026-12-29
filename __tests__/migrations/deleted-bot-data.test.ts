@@ -11,7 +11,7 @@ import { prisma } from '@/lib/db';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
-const statements = readFileSync(path.join(__dirname, '../../prisma/migrations/20261224130000_delete_deleted_bot_data/migration.sql'), 'utf8')
+const statements = readFileSync(path.join(__dirname, '../../prisma/migrations/20261229103000_delete_deleted_bot_data/migration.sql'), 'utf8')
   .split('\n')
   .filter((line) => !line.startsWith('--'))
   .join('\n')
@@ -26,6 +26,7 @@ async function everythingFor(botId: string) {
   await prisma.botsMemory.create({ data: { botId, userUuid: 'ann', memories: {} } });
   await prisma.botsConversation.create({ data: { botId, userUuid: 'ann', messages: [], startedAt: new Date(), endedAt: new Date(), messageCount: 0 } });
   await prisma.botMemoryForget.create({ data: { botId, userUuid: 'bo' } });
+  await prisma.botMemoryForgetDone.create({ data: { botId, userUuid: 'bo', doneAt: new Date(), number: 1 } });
   await prisma.botMemoryItemForget.create({ data: { botId, userUuid: 'ann', itemKey: 'a'.repeat(32), kind: 'fact' } });
   await prisma.botsMetric.create({ data: { botId, metricType: 'response_time', metricValue: 1 } });
   await prisma.botsTestResult.create({ data: { testId: randomUUID(), botId, results: {}, passed: true } });
@@ -33,7 +34,7 @@ async function everythingFor(botId: string) {
 
 async function rowsOf(botId: string): Promise<number[]> {
   const where = { botId };
-  return Promise.all([prisma.botsMemory.count({ where }), prisma.botsConversation.count({ where }), prisma.botMemoryForget.count({ where }), prisma.botMemoryItemForget.count({ where }), prisma.botsMetric.count({ where }), prisma.botsTestResult.count({ where })]);
+  return Promise.all([prisma.botsMemory.count({ where }), prisma.botsConversation.count({ where }), prisma.botMemoryForget.count({ where }), prisma.botMemoryItemForget.count({ where }), prisma.botMemoryForgetDone.count({ where }), prisma.botsMetric.count({ where }), prisma.botsTestResult.count({ where })]);
 }
 
 async function apply() {
@@ -56,6 +57,7 @@ run('removing what deleted bots left behind', () => {
     await prisma.botsConversation.deleteMany({ where });
     await prisma.botMemoryForget.deleteMany({ where });
     await prisma.botMemoryItemForget.deleteMany({ where });
+    await prisma.botMemoryForgetDone.deleteMany({ where });
     await prisma.botsMetric.deleteMany({ where });
     await prisma.botsTestResult.deleteMany({ where: { OR: [where, { testId: noBot }] } });
     await prisma.bot.deleteMany({ where: { id: { in: bots } } });
@@ -75,9 +77,9 @@ run('removing what deleted bots left behind', () => {
     await apply();
     await apply();
 
-    expect(await rowsOf(deleted)).toEqual([0, 0, 0, 0, 0, 0]);
-    expect(await rowsOf(standing)).toEqual([1, 1, 1, 1, 1, 1]);
-    expect(await rowsOf(undoable)).toEqual([1, 1, 1, 1, 1, 1]);
+    expect(await rowsOf(deleted)).toEqual([0, 0, 0, 0, 0, 0, 0]);
+    expect(await rowsOf(standing)).toEqual([1, 1, 1, 1, 1, 1, 1]);
+    expect(await rowsOf(undoable)).toEqual([1, 1, 1, 1, 1, 1, 1]);
     expect(await prisma.botsTestResult.count({ where: { testId: noBot } })).toBe(1);
   });
 });
