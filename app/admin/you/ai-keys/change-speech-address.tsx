@@ -54,7 +54,7 @@ export function ChangeSpeechAddress({ target, onClose, onSaved }: { target: Voic
       }}
       title={target ? `Change address of ${target.name}` : 'Change address'}
     >
-      <p className="text-sm text-muted-foreground">It is checked before it is saved. The key stays lent and its bots stay on it.</p>
+      <p className="text-sm text-muted-foreground">It is checked before it is saved. The key stays lent and its Bricks stay on it.</p>
       {target && (
         <div className="grid gap-1.5">
           <Label htmlFor="speech-new-address">New address</Label>

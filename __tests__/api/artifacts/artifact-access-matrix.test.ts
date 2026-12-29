@@ -8,6 +8,7 @@ import { POST as open } from '@/app/api/artifacts/[id]/open/route';
 import { POST as versions } from '@/app/api/artifacts/[id]/versions/route';
 import { POST as code } from '@/app/api/artifacts/[id]/versions/[number]/route';
 import { PUT as share } from '@/app/api/artifacts/[id]/share/route';
+import { POST as picture } from '@/app/api/artifacts/[id]/versions/[number]/picture/route';
 import { POST as publish } from '@/app/api/artifacts/[id]/publish/route';
 import { POST as unpublish } from '@/app/api/artifacts/[id]/unpublish/route';
 import { POST as restore } from '@/app/api/artifacts/[id]/restore/route';
@@ -18,6 +19,7 @@ import { GET as privateFile } from '@/app/af/[token]/[number]/[name]/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { getSessionUser } from '@/lib/auth-session';
+import { forgetPictures, PICTURE_KEY } from '@/lib/artifact-picture';
 import { openByLink, resetPruneClock } from '@/lib/artifact-service';
 import { addBot, addUser, db, legacyLink } from '../../helpers/artifacts-db';
 
@@ -397,6 +399,47 @@ describe('the artifact access matrix', () => {
   function noDraftUnlessShown(answer: Answer, seen: Seen) {
     if (seen === 1 || typeof seen === 'string') noDraft(answer);
   }
+
+  // ---- The picture on a chat card -----------------------------------------------------------------------------------------------------------
+
+  describe('the picture of a version, for its chat card: who may open it, and nobody else', () => {
+    let service: jest.SpyInstance;
+    beforeEach(() => {
+      process.env.ARTIFACT_PICTURES_URL = 'http://pictures:3000';
+      // Every picture is taken afresh, so a count of what was drawn is this test's own
+      forgetPictures();
+      for (const key of db.files.keys()) if (PICTURE_KEY.test(key)) db.files.delete(key);
+      service = jest.spyOn(global, 'fetch').mockImplementation(async () => new Response(Uint8Array.from([9])));
+    });
+    afterEach(() => {
+      delete process.env.ARTIFACT_PICTURES_URL;
+      service.mockRestore();
+    });
+
+    it.each(ASKERS)('versions 1 and 2: $label', async ({ view, sees }) => {
+      let drawn = 0;
+      for (const number of [1, 2]) {
+        const got = {} as Record<State, string>;
+        for (const state of STATES) {
+          const answer = await call(picture, { viewer: view }, { id: WORLD[state], number: String(number) });
+          got[state] = answer.status !== 200 ? (answer.body.error as string) : answer.body.picture ? 'picture' : 'no picture';
+        }
+        const expected = Object.fromEntries(
+          STATES.map((state) => {
+            const seen = sees[state];
+            if (number === 2 && seen === 1) return [state, 'version_not_found'];
+            // "Just you" has none, for its owner too: the picture would sit at an address anyone who had it could open
+            if (typeof seen === 'number') return [state, state === 'justYou' ? 'no picture' : 'picture'];
+            return [state, seen];
+          }),
+        ) as Record<State, string>;
+        expect({ number, got }).toEqual({ number, got: expected });
+        drawn += Object.values(expected).filter((one) => one === 'picture').length;
+      }
+      // Nothing is drawn for a version the asker was refused
+      expect(service).toHaveBeenCalledTimes(drawn);
+    });
+  });
 
   // ---- The page anyone with the link opens, with no account -----------------------------------------------------------------------------
 

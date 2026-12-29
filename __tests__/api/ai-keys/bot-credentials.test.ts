@@ -79,7 +79,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     provider.findFirst.mockResolvedValue(deepseek);
     const response = await ask();
     expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({ error: 'Bot not found' });
+    expect(await response.json()).toEqual({ error: 'Brick not found' });
     expect(provider.findFirst).not.toHaveBeenCalled();
     expect(provider.findUnique).not.toHaveBeenCalled();
     // Taken back with Undo, it runs again as it did
@@ -124,7 +124,16 @@ describe('GET /api/bots/:id/ai-credentials', () => {
       replyTokens: 32000, steps: 30, continuations: 2, messages: 20, readChars: 50000, waitSeconds: 60,
       artifactBytes: 2 * 1024 * 1024, artifactVersions: 0, artifactSaveSeconds: 30, artifactMediaBytes: 50 * 1024 * 1024, artifactMediaFiles: 50, guard: true,
       recentFiles: 5, findResults: 10, partChars: 8000, roomChars: 80000, fileTextChars: 2_000_000,
+      zipTotalBytes: 50 * 1024 * 1024, zipFileBytes: 5 * 1024 * 1024,
     });
+  });
+
+  it('serves the ZIP sizes a super admin saved on the Limits page, in bytes', async () => {
+    settings.findUnique.mockResolvedValue({ key: 'bot-limits', value: { files: { zipTotalMb: 200, zipFileMb: 10 } } });
+    bot.findUnique.mockResolvedValue(botOn('universe-ai'));
+    provider.findFirst.mockResolvedValue(deepseek);
+    const body = await (await ask()).json();
+    expect(body.limits).toMatchObject({ zipTotalBytes: 200 * 1024 * 1024, zipFileBytes: 10 * 1024 * 1024 });
   });
 
   it('serves Universe AI’s saved limits, lowered (never raised) by the bot’s own', async () => {
@@ -234,7 +243,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     ['not-lent', /no longer lent to this universe/],
     ['no-access', /key’s owner can no longer manage it here/],
     ['no-owner', /isn’t anyone’s/],
-  ])('when the key may no longer run the bot (%s): moves it to Universe AI, tells the universe owner once, serves Universe AI', async (reason, text) => {
+  ])('when the key may no longer run the Brick (%s): moves it to Universe AI, tells the universe owner once, serves Universe AI', async (reason, text) => {
     bot.findUnique.mockResolvedValue(botOn('key-1'));
     provider.findUnique.mockResolvedValue(ownKey);
     provider.findFirst.mockResolvedValue(deepseek);

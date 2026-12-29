@@ -12,6 +12,7 @@ import { mayReadRoomBots } from '@/lib/bot-room-access';
 import { maySeeBotPrivateParts, toPublicBotCard } from '@/lib/bot-public-card';
 import { checkConfigVision } from '@/lib/bot-vision';
 import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
+import { startMatchingAnswers } from '@/lib/bot-answer-length';
 import { corsHeaders } from '@/lib/cors';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
@@ -473,7 +474,7 @@ export async function POST(request: NextRequest) {
       const hasPermission = await canManageBots(userId, roomId);
       if (!hasPermission) {
         const response = NextResponse.json(
-          { error: 'You do not have permission to manage bots in this room' },
+          { error: 'You do not have permission to manage Bricks in this room' },
           { status: 403 }
         );
         Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -536,7 +537,7 @@ export async function POST(request: NextRequest) {
         characterTextureId: validatedData.characterTextureId ?? null,
         enabled: validatedData.enabled ?? true,
         behaviorType: validatedData.behaviorType,
-        behaviorConfig: startWithToolCallsOn(validatedData.behaviorConfig ?? {}),
+        behaviorConfig: startMatchingAnswers(startWithToolCallsOn(validatedData.behaviorConfig ?? {})),
         chatInstructions: validatedData.chatInstructions ?? null,
         movementInstructions: validatedData.movementInstructions ?? null,
         aiProviderRef: validatedData.aiProviderRef ?? null,
