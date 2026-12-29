@@ -3,7 +3,7 @@
 --
 -- The foreign keys lock `users`, `app_connections` and `bot_mcp_servers` against writes while they are added. Without a limit a long
 -- transaction there makes the deploy wait with no end while new writes queue behind it. When the lock is not got in 5 s nothing is
--- changed: `prisma migrate resolve --rolled-back 20261219110000_app_address_approvals`, then deploy again in a quieter moment.
+-- changed: `prisma migrate resolve --rolled-back 20261229110000_app_address_approvals`, then deploy again in a quieter moment.
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 

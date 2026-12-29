@@ -20,7 +20,10 @@ export function AppLimits({ grants = false, onSaved }: { grants?: boolean; onSav
     try {
       const r = await authenticatedFetch(endpoint, patch ? { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({patch}) } : { cache: 'no-store' });
       if (!r.ok) throw new Error();
-      setView(await r.json());
+      const body = await r.json();
+      // Anything that is not the limits is a failed read: the page around this card must still work
+      if (!body?.version?.active || !body.card) throw new Error();
+      setView(body);
       setCustom(!!patch);
     } catch { setMessage('Could not read App limits. Refresh to try again.'); }
   }
