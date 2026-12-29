@@ -42,6 +42,8 @@ model User {
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
+  callsAllowedFrom  FriendCallGrant[] @relation("CallRecipient")
+  callsAllowedBy    FriendCallGrant[] @relation("AllowedCaller")
   playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
   blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
   playerBlockLifts   PlayerBlockLift[]   @relation("PlayerBlockLifter")
@@ -890,6 +892,20 @@ model Friendship {
   @@index([user1Id])
   @@index([user2Id])
   @@map("friendships")
+}
+
+// The recipient separately chose Allow calls. Removing a friendship leaves that choice intact.
+model FriendCallGrant {
+  recipientId String   @map("recipient_id")
+  callerId    String   @map("caller_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  recipient User @relation("CallRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  caller    User @relation("AllowedCaller", fields: [callerId], references: [id], onDelete: Cascade)
+
+  @@id([recipientId, callerId])
+  @@index([callerId])
+  @@map("friend_call_grants")
 }
 
 // A Block kept beside the pair's one row. `kind` is `requests` for the everyday one (from a person's card or a chat: their
