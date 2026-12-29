@@ -1,5 +1,4 @@
 import type { AppConnection } from '@prisma/client';
-import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { parseOAuthConfig, isReconnectRequired, refreshBlockedReason } from '@/lib/mcp/oauth-token';
 
@@ -83,13 +82,6 @@ export const isOwnApp = (connection: Pick<AppConnection, 'source' | 'kind'> | nu
 /** A ready-made App (paid for by Universe at the provider's rate). */
 export const isReadyMade = (connection: Pick<AppConnection, 'source'> | null | undefined): boolean => connection?.source === 'ready_made';
 
-export interface OwnGrant {
-  /** The grant's id (a link App's server id, or a key App's id as GET .../key-apps gives it). */
-  serverId: string;
-  name: string;
-  serverUrl: string | null;
-}
-
 interface SeenByBotServer {
   /** `direct` for a key App: its "did not answer" is Orbit's own, from its last call, and only holds for a while (KEY_NO_ANSWER_HOLDS_MS). */
   kind?: string | null;
@@ -108,32 +100,6 @@ export const ownCopyWorks = (connected: boolean, ...seen: (SeenByBotServer | nul
   const now = Date.now();
   return connected && seen.every((one) => !one || (!one.signInLostAt && !stillNoAnswer(one, now)));
 };
-
-/** All enabled own grants, including failed ones. */
-export async function ownGrantsOf(botId: string): Promise<OwnGrant[]> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true } });
-  if (!bot?.ownerId || bot.roomId !== null || bot.deletedAt !== null) return [];
-  const rows = await prisma.botMcpServer.findMany({
-    where: { botId, enabled: true, connection: { ownerId: bot.ownerId } },
-    include: { connection: true },
-    orderBy: { createdAt: 'asc' },
-  });
-  return rows.flatMap((row) =>
-    row.connection && isOwnApp(row.connection) ? [{ serverId: row.id, name: row.connection.name || row.name, serverUrl: row.connection.serverUrl }] : [],
-  );
-}
-
-/** Enabled connections added straight on a Brick also hold their place when they fail. */
-export async function brickOwnRowsOf(botId: string): Promise<OwnGrant[]> {
-  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true, roomId: true, deletedAt: true } });
-  if (!bot?.ownerId || bot.roomId !== null || bot.deletedAt !== null) return [];
-  const rows = await prisma.botMcpServer.findMany({
-    where: { botId, enabled: true, connectionId: null },
-    select: { id: true, name: true, serverUrl: true, authType: true, authConfig: true, signInLostAt: true, noAnswerAt: true },
-    orderBy: { createdAt: 'asc' },
-  });
-  return rows.map((row) => ({ serverId: row.id, name: row.name, serverUrl: row.serverUrl }));
-}
 
 export function connectedState(connection: AppConnection): { connected: boolean; reconnectRequired: boolean } {
   // A ready-made app is connected only once the provider confirmed the sign-in (lib/app-adapter/confirm.ts), never from the tap
@@ -161,9 +127,4 @@ export function rowSignedIn(row: { authType: string; authConfig: string | null }
   } catch {
     return false;
   }
-}
-
-/** The first own grant that is the same App as this one, or null. */
-export function ownCopyOf(own: readonly OwnGrant[], other: OtherAppLike): OwnGrant | null {
-  return own.find((grant) => sameApp(grant, other)) ?? null;
 }

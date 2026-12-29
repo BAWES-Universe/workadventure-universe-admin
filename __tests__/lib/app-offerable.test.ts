@@ -19,7 +19,8 @@ const state = {
   entries: [] as { key: string; name: string; blurb: string }[],
   rows: [] as Row[],
   adapter: true,
-  readyMade: [] as { key: string; name: string; enabled: boolean }[],
+  readyMade: [] as { key: string; name: string; enabled: boolean; keyed?: boolean }[],
+  direct: false,
   github: false,
   /** What reading the asked connections again finds */
   reread: [] as Row[],
@@ -29,6 +30,15 @@ const state = {
 
 jest.mock('@/lib/db', () => ({
   prisma: {
+    appSetting: { findFirst: jest.fn(async () => null) },
+    bot: { findFirst: jest.fn(async () => ({ ownerId: state.owner, name: 'Example Brick' })) },
+    botMcpServer: { findMany: jest.fn(async () => [
+      ...(state.direct ? [{ id: 'direct', name: 'Notes', serverUrl: 'https://notes.example.test', authType: 'none', connectionId: null, connection: null, createdAt: new Date() }] : []),
+      ...(state.reread.length ? state.reread : state.rows).flatMap((one) => one.grants.map((grant) => ({
+        id: grant.id, name: one.providerToolkit ?? one.catalogKey, connectionId: one.id, createdAt: new Date(),
+        connection: { ...one, name: one.providerToolkit ?? one.catalogKey, source: one.providerToolkit ? 'ready_made' : 'listed', providerConfirmedAt: one.connected ? new Date() : null },
+      }))),
+    ]) },
     appCatalogEntry: { findMany: jest.fn(async () => state.entries) },
     appConnection: {
       findMany: jest.fn(async (args?: { where?: { id?: unknown; OR?: Record<string, unknown>[] } }) =>
@@ -56,6 +66,7 @@ beforeEach(() => {
   state.entries = [];
   state.rows = [];
   state.adapter = true;
+  state.direct = false;
   state.readyMade = [];
   state.github = false;
   state.reread = [];
@@ -64,6 +75,21 @@ beforeEach(() => {
 });
 
 describe('offerableForBrick', () => {
+  it('respects a directly added Brick route and carries an eligible keyed quick option on a listed offer', async () => {
+    state.direct = true;
+    state.entries = [{ key: 'files', name: 'Files', blurb: 'Documents' }];
+    state.readyMade = [{ key: 'notes', name: 'Notes', enabled: true }, { key: 'files-key', name: 'Files', enabled: true, keyed: true }];
+    expect(await offerableForBrick('brick', 'u')).toMatchObject([{ key: 'files', kind: 'listed', quickKey: 'files-key', keyed: true }]);
+  });
+
+  it('a selected quick connection takes precedence even when a listed name matches', async () => {
+    state.entries = [{ key: 'files', name: 'Files', blurb: 'Documents' }];
+    state.readyMade = [{ key: 'files-key', name: 'Files', enabled: true }];
+    state.rows = [row({ id: 'quick', providerToolkit: 'files-key', connected: true, grants: [{ id: 'grant' }] })];
+    state.added = [{ name: 'Files', serverUrl: 'https://files.example.test', connected: true }];
+    expect(await offerableForBrick('brick', 'u')).toMatchObject([{ key: 'files-key', kind: 'readyMade', usable: true, payerLine: expect.stringContaining('Universe pays') }]);
+  });
+
   it('is null for anyone but the Brick’s owner', async () => {
     state.owner = null;
     expect(await offerableForBrick('brick', 'someone')).toBeNull();
@@ -71,7 +97,7 @@ describe('offerableForBrick', () => {
 
   it('offers a ready-made app before it is connected, then after: signed in, then used by this Brick', async () => {
     state.readyMade = [{ key: 'gmail', name: 'Gmail', enabled: true }, { key: 'slack', name: 'Slack', enabled: false }];
-    expect(await offerableForBrick('brick', 'u')).toEqual([{ key: 'gmail', name: 'Gmail', blurb: '', kind: 'readyMade', connectionId: null, connected: false, usable: false }]);
+    expect(await offerableForBrick('brick', 'u')).toEqual([{ key: 'gmail', name: 'Gmail', blurb: '', kind: 'readyMade', keyed: false, connectionId: null, connected: false, usable: false }]);
     // Tapped Connect, sign-in not finished: it is theirs, and it does not work yet
     state.rows = [row({ providerToolkit: 'gmail' })];
     expect(await offerableForBrick('brick', 'u')).toMatchObject([{ key: 'gmail', connectionId: 'c1', connected: false, usable: false }]);
@@ -119,8 +145,8 @@ describe('offerableForBrick', () => {
     state.readyMade = [{ key: 'notion', name: 'notion', enabled: true }, { key: 'trello', name: 'Trello', enabled: true }];
     state.rows = [row({ id: 'n', catalogKey: 'notion-official', connected: true })];
     expect(await offerableForBrick('brick', 'u')).toEqual([
-      { key: 'notion-official', name: 'Notion', blurb: 'Notes and docs', kind: 'listed', connectionId: 'n', connected: true, usable: false },
-      { key: 'trello', name: 'Trello', blurb: '', kind: 'readyMade', connectionId: null, connected: false, usable: false },
+      { key: 'notion-official', name: 'Notion', blurb: 'Notes and docs', kind: 'listed', quickKey: 'notion', keyed: false, connectionId: 'n', connected: true, usable: false },
+      { key: 'trello', name: 'Trello', blurb: '', kind: 'readyMade', keyed: false, connectionId: null, connected: false, usable: false },
     ]);
   });
 

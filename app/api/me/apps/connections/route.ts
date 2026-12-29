@@ -26,7 +26,9 @@ export function POST(request: NextRequest) {
   return appsRoute(request, METHODS, 'choosing an App route', async (user, respond) => {
     const parsed = pickSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return respond({ error: 'Choose a connection shown on this Brick.' }, 400);
-    if (!await pickConnection(user.id, parsed.data)) return respond({ error: 'This choice has changed. Review the connections again.' }, 409);
+    const saved = await pickConnection(user.id, parsed.data);
+    if (parsed.data.action === 'showSwitch') return respond({ show: saved });
+    if (!saved) return respond({ error: 'This choice has changed. Review the connections again.' }, 409);
     return respond({ picked: true });
   });
 }

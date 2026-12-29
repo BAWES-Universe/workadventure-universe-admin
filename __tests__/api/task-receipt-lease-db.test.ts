@@ -513,6 +513,8 @@ run('receipts that always settle (O1)', () => {
 
   describe('case 3: a real slow run is still active', () => {
     it('a lapsed lease with a run still open never ends the receipt: it waits in checking until the run ends, and nothing is sent again', async () => {
+      // Instant runs only for a Brick with no connection chosen for that App: this one has none
+      await prisma.botMcpServer.deleteMany({ where: { botId: brick } });
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
       await setLimits();
@@ -537,6 +539,8 @@ run('receipts that always settle (O1)', () => {
     });
 
     it('Orbit’s own sign of life: a run about to go out extends the lease, whether or not the bot server renews it', async () => {
+      // Instant runs only for a Brick with no connection chosen for that App: this one has none
+      await prisma.botMcpServer.deleteMany({ where: { botId: brick } });
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
       await setLimits();

@@ -293,7 +293,8 @@ run('the list of apps to connect, in a real database', () => {
       // An app that needs no sign-in works as soon as it is connected
       expect(row(first.apps, 'weather')).toMatchObject({ connected: true, usable: false });
       expect(JSON.stringify(first)).not.toMatch(/platform|authConfig|serverUrl|example\.com/);
-      for (const app of first.apps) expect(Object.keys(app).sort()).toEqual(['blurb', 'connected', 'connectionId', 'key', 'kind', 'name', 'usable']);
+      // (quickKey and keyed say that quick connect is also there for it: a name from the same list, never a link or a sign-in)
+      for (const app of first.apps) expect(Object.keys(app).filter((field) => !['quickKey', 'keyed'].includes(field)).sort()).toEqual(['blurb', 'connected', 'connectionId', 'key', 'kind', 'name', 'usable']);
       for (const app of mine(first.apps) as unknown as { kind: string }[]) expect(app.kind).toBe('listed');
 
       // They signed in, and the Brick was let use it
