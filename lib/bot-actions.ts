@@ -307,6 +307,19 @@ async function ownerAsk(botId: string, input: CreateRequestInput): Promise<{ ask
 const TASK_KEY = /^task:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 export const taskConversationKey = (itemId: string) => `task:${itemId}`;
 
+/** The same "Open it again" card asked for twice while it waits is one card, also when two bot servers ask at once. */
+async function addReopenCard(data: Prisma.BotActionRequestUncheckedCreateInput, now: Date): Promise<{ action: ActionView; created: boolean }> {
+  return prisma.$transaction(async (tx) => {
+    await lockBotForApps(tx, data.botId);
+    const waiting = await tx.botActionRequest.findFirst({
+      where: { botId: data.botId, conversationKey: data.conversationKey, requesterKey: data.requesterKey, argumentsDigest: data.argumentsDigest, status: 'waiting', reviewExpiresAt: { gt: now } },
+      include: { attempts: true },
+    });
+    if (waiting) return { action: toView(waiting), created: false };
+    return { action: toView(await tx.botActionRequest.create({ data, include: { attempts: true } })), created: true };
+  });
+}
+
 /**
  * A card for an App's owner, in one step: the same thing asked again joins the card that waits, and only so many wait at once.
  * Someone with no account can come back as someone new, so all of them share one person's allowance.
@@ -406,13 +419,7 @@ export async function createRequest(
   if (asked) {
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
   } else if (input.conversationKey.startsWith('reopen:')) {
-    // The card asking a manager to open an App's changed actions again (lib/tool-reopen.ts): they may be away, as for a goal's card.
-    // The same card asked for twice while it waits is one card
-    const waiting = await prisma.botActionRequest.findFirst({
-      where: { botId, conversationKey: input.conversationKey, requesterKey: input.requesterKey, argumentsDigest: digest, status: 'waiting', reviewExpiresAt: { gt: now } },
-      include: { attempts: true },
-    });
-    if (waiting) return { action: toView(waiting), created: false };
+    // The card asking a manager to open an App's changed actions again (lib/tool-reopen.ts): they may be away, as for a goal's card
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
   } else if (input.conversationKey.startsWith('task:')) {
     const itemId = TASK_KEY.exec(input.conversationKey)?.[1];
@@ -467,6 +474,7 @@ export async function createRequest(
   } satisfies Prisma.BotActionRequestUncheckedCreateInput;
   try {
     if (judged) return await addOwnerCard(data, judged, now);
+    if (data.conversationKey.startsWith('reopen:')) return await addReopenCard(data, now);
     const row = await prisma.botActionRequest.create({ data, include: { attempts: true } });
     return { action: toView(row), created: true };
   } catch (error) {

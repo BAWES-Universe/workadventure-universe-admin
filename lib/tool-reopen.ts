@@ -66,6 +66,11 @@ export function changedLine(before: { description: string | null; inputNames: st
 /** The action that carries "Open it again". Never a tool of a server: only a request in a `reopen:` conversation is one. */
 export const REOPEN_TOOL = 'universe.reopen';
 export const REOPEN_KEY = 'reopen:';
+/**
+ * The most actions one card can name: the game shows 20 lines and the first says who can't use them. One tap opens only
+ * what its card names, so no card carries more; the rest stay closed and marked, for the next card.
+ */
+export const REOPEN_CARD_MAX = 19;
 
 /** One closed action as the card shows it: opening confirms exactly this version, under this heading. */
 export interface ReopenAction {
@@ -135,7 +140,7 @@ async function openerOf(botId: string, serverId: string, confirmers: readonly (s
 
 /** The card to make now about an App's closed actions, or nothing when none is owed or nobody can be asked yet. */
 export async function owedCard(botId: string, serverId: string): Promise<Reopen | undefined> {
-  const owed = await owedRows(prisma, serverId);
+  const owed = (await owedRows(prisma, serverId)).slice(0, REOPEN_CARD_MAX);
   if (owed.length === 0) return undefined;
   const opener = await openerOf(botId, serverId, owed.map((tool) => tool.reopenById));
   if (!opener) return undefined;
@@ -150,7 +155,7 @@ export async function owedCard(botId: string, serverId: string): Promise<Reopen 
 const NOT_OWED = { reopenHeading: null, reopenNote: null, reopenById: null };
 
 const reopenArguments = z.object({
-  actions: z.array(z.object({ id: z.string().min(1).max(100), fingerprint: z.string().min(1).max(128), heading: z.enum(['looksUp', 'makesNew', 'changesThings', 'deletesOrSends']) })).min(1).max(500),
+  actions: z.array(z.object({ id: z.string().min(1).max(100), fingerprint: z.string().min(1).max(128), heading: z.enum(['looksUp', 'makesNew', 'changesThings', 'deletesOrSends']) })).min(1).max(REOPEN_CARD_MAX),
 });
 
 /** The card's own request, and the actions it shows. */

@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { claim, createRequest, decide } from '@/lib/bot-actions';
 import { closeTools, confirmTools, readServerTools, setToolSetting, syncCatalog } from '@/lib/mcp-tool-policy';
-import { onlyReworded, reopenShown, reopenTools, type ToolBefore } from '@/lib/tool-reopen';
+import { onlyReworded, REOPEN_CARD_MAX, reopenShown, reopenTools, type ToolBefore } from '@/lib/tool-reopen';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID();
@@ -175,6 +175,51 @@ run('an App of a room Brick that changes an action', () => {
     await setToolSetting(botId, serverId, (await row(serverId)).id, 'rightAway');
     await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f3', does: 'k.d3' })] });
     expect((await row(serverId)).setting).toBeNull();
+  });
+
+  // One tap opens what the card names and nothing else: a card carries no more than it can name, the rest get the next one
+  it.each([18, 19, 40])('opens only what each card names, with %i actions owed', async (count) => {
+    const botId = (await prisma.bot.create({ data: { name: 'Greeter', roomId: room, createdById: person.id, behaviorConfig: {} } })).id;
+    const serverId = (await prisma.botMcpServer.create({ data: { botId, name: 'Dune Music', serverUrl: 'https://dune.example.org/mcp' } })).id;
+    const many = (more: object) => Array.from({ length: count }, (_, i) => tool({ name: `publish_song_${String(i).padStart(2, '0')}`, ...more }));
+    await syncCatalog(botId, serverId, { tools: many({}) });
+    await confirmTools(botId, serverId, person.id);
+    const changed = { tools: many({ fingerprint: 'f2', does: 'k.d2' }) };
+    const openIds = async () => (await prisma.botMcpTool.findMany({ where: { serverId, confirmedAt: { not: null } }, select: { id: true } })).map((each) => each.id).sort();
+
+    const named: string[] = [];
+    let saved = await syncCatalog(botId, serverId, changed);
+    const cards = Math.ceil(count / REOPEN_CARD_MAX);
+    for (let card = 0; card < cards; card++) {
+      const actions = saved.reopen!.actions;
+      expect(actions).toHaveLength(Math.min(REOPEN_CARD_MAX, count - named.length));
+      expect(actions.some((action) => named.includes(action.id))).toBe(false);
+      // Two bot servers at once make one card
+      const both = await Promise.all([askCard(botId, serverId, saved.policyRevision, actions), askCard(botId, serverId, saved.policyRevision, actions)]);
+      expect(both.map((each) => each.created).sort()).toEqual([false, true]);
+      const { action } = both.find((each) => each.created)!;
+      await reopenShown(botId, action.id);
+      await decide(botId, action.id, { actorKey: person.uuid, revision: action.revision, decision: 'approve' });
+      await claim(botId, action.id);
+      expect(await reopenTools(botId, action.id)).toEqual({ opened: actions.length, stayed: 0 });
+      named.push(...actions.map((each) => each.id));
+      expect(await openIds()).toEqual([...named].sort());
+      // The next read asks about the rest, though the App did not change again
+      expect((await readServerTools(botId, serverId)).reopenOwed).toBe(card < cards - 1 ? true : undefined);
+      saved = await syncCatalog(botId, serverId, changed);
+    }
+    expect(named).toHaveLength(count);
+    expect(saved.reopen).toBeUndefined();
+  });
+
+  it('refuses a request that carries more than a card can name', async () => {
+    const { botId, serverId } = await opened();
+    const actions = Array.from({ length: REOPEN_CARD_MAX + 1 }, (_, i) => ({ id: `action-${i}`, fingerprint: 'f1', heading: 'changesThings' }));
+    const { action } = await askCard(botId, serverId, 1, actions);
+    await expect(reopenShown(botId, action.id)).rejects.toMatchObject({ code: 'not_a_reopen' });
+    await decide(botId, action.id, { actorKey: person.uuid, revision: action.revision, decision: 'approve' });
+    await claim(botId, action.id);
+    await expect(reopenTools(botId, action.id)).rejects.toMatchObject({ code: 'not_a_reopen' });
   });
 
   it('keeps an App to the people who manage the Brick again, with nothing owed', async () => {
