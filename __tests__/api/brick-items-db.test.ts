@@ -1776,6 +1776,8 @@ run('goals and tasks, in a real database', () => {
       const [second] = mine(await claimWork(at(HOUR + 10 * MIN)));
       expect(second.noUsage).toBe(true);
       expect(second.waitId).not.toBe(first.waitId);
+      // The waiting notice that named a time is over, so it is never sent again
+      expect(await prisma.$queryRaw`SELECT id FROM usage_waits WHERE person_id=${gsturn.id} AND product='goals' AND ended_at IS NULL`).toEqual([]);
     });
 
     it('notices an old server cannot word never fill the page ahead of the others', async () => {

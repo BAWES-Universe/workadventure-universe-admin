@@ -57,8 +57,6 @@ beforeEach(() => {
   fetchMock.mockImplementation((url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     const ok = (data: unknown, status = 200) => Promise.resolve({ ok: true, status, json: () => Promise.resolve(data) });
-    // The App limits card has its own tests (universe-ai-limits); here it cannot read, which must not take the page with it
-    if (url === '/api/admin/app-limits') return Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({}) });
     if (url === '/api/admin/grants' && method === 'GET') return ok(overview);
     if (url === '/api/admin/grants/more' && method === 'GET') return ok({ requests: [] });
     if (url === '/api/admin/app-limits') {
