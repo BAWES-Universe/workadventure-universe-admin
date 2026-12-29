@@ -149,6 +149,10 @@ export async function findRoomWam(storage: string, token: string, addresses: Roo
   await listStoredMaps(storage, token).then(maps => reportOtherHostCopy(maps, addresses)).catch(() => undefined);
 }
 
+// Said when waiting will not help, so it does not ask the person to try again.
+const cannotChangeAddress = () => new RoomAddressError(503,
+  'This address can\u2019t be changed right now. Nothing was changed. You can still change the name.', ADDRESS_BUILT);
+
 type AddressedRoom = { id: string; universe: string; world: string; slug: string; wamUrl?: string | null };
 
 type LeftAddress = RoomWamAddress & { roomId: string };
@@ -200,8 +204,8 @@ async function surveyRooms(rooms: AddressedRoom[]): Promise<{ built?: Built; emp
       if (![room.universe, room.world, room.slug].every(validWamSegment)) {
         // Only a legacy room without a stored map can safely be left out of the survey.
         if (!room.wamUrl) return [];
-        unread = name;
-        throw new Error('Invalid room address.');
+        reportRoomStorage('A room has a saved map at an address that cannot be checked, so the address stays.', name);
+        throw cannotChangeAddress();
       }
       return roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl)
         .map(address => ({ ...address, roomId: room.id, room: name }));
@@ -222,6 +226,7 @@ async function surveyRooms(rooms: AddressedRoom[]): Promise<{ built?: Built; emp
     }
     return { built: found, empty };
   } catch (error) {
+    if (error instanceof RoomAddressError) throw error;
     console.warn('Could not check what is built under this address:', unread, error);
     // Out of time, the room being read is not the one at fault.
     throw new RoomAddressError(503, unread && Date.now() < end
@@ -243,9 +248,8 @@ async function setAside(files: LeftAddress[], kind: PlaceKind) {
   try {
     if (!await movesSaveFirst(storage!, token!)) {
       console.warn('Not moving room maps: map-storage does not save waiting edits before a move. Update it with the game.');
-      // This lasts until map-storage is updated, so it does not ask the person to try again.
-      throw new RoomAddressError(503,
-        'This address can\u2019t be changed right now. Nothing was changed. You can still change the name.', ADDRESS_BUILT);
+      // This lasts until map-storage is updated.
+      throw cannotChangeAddress();
     }
     for (const { path, url, roomId } of files) {
       if (Date.now() >= end) throw new DOMException('Leaving the address took too long', 'TimeoutError');

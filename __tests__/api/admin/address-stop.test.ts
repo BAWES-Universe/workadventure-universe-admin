@@ -112,7 +112,10 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
     ]);
     const response = await save(place, { slug: 'new' });
     expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({ error: 'Could not check the room at u/w/old/room. Please try again.' });
+    expect(await response.json()).toEqual({
+      code: 'ADDRESS_BUILT',
+      error: 'This address can\u2019t be changed right now. Nothing was changed. You can still change the name.',
+    });
     expect(fetch).not.toHaveBeenCalled();
     expect(prisma[place].update).not.toHaveBeenCalled();
     expect(prisma.room.updateMany).not.toHaveBeenCalled();
