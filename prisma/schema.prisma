@@ -1219,6 +1219,7 @@ model Bot {
   // A shared Brick: the people it is shared with besides its holder (`ownerId`), and the universes everyone of which may join.
   members        BrickMember[]
   teams          BrickTeam[]
+  teamChat       BrickTeamChat?
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
   @@index([ownerId])
@@ -1274,6 +1275,18 @@ model BrickTeam {
   @@id([botId, universeId])
   @@index([universeId])
   @@map("brick_teams")
+}
+
+// The one team chat of a Brick a team shares (lib/brick-team-room.ts). The game's bot server makes the room; who may be in
+// it is read from the people of the Brick every time, never kept here.
+model BrickTeamChat {
+  botId     String   @id @map("bot_id")
+  roomId    String   @unique @map("room_id") @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@map("brick_team_chats")
 }
 
 // The Brick every signed-in person gets (game #1995). One row per account, written the first time the Brick is made, so

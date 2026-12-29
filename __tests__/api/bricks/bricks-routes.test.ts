@@ -199,7 +199,7 @@ describe('GET /api/bricks: a person’s own Bricks', () => {
   it('lists the person’s own, and reading the list makes nothing', async () => {
     const response = await listMine(request('/api/bricks', SARA));
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ bricks: [card], deleted: [], undoDays: 7, shared: [], invites: [], ownShared: {}, former: [] });
+    expect(await response.json()).toEqual({ bricks: [card], deleted: [], undoDays: 7, shared: [], invites: [], ownShared: {}, former: [], teamChats: {} });
     expect(list).toHaveBeenCalledWith(SARA.id);
     expect(ensure).not.toHaveBeenCalled();
   });
@@ -207,7 +207,7 @@ describe('GET /api/bricks: a person’s own Bricks', () => {
   it('lists the ones that wait deleted on their own, each with the day it is gone for good, and how long a delete waits (game #1996)', async () => {
     listDeleted.mockResolvedValue([waitingCard]);
     const response = await listMine(request('/api/bricks', SARA));
-    expect(await response.json()).toEqual({ bricks: [card], deleted: [waitingCard], undoDays: 7, shared: [], invites: [], ownShared: {}, former: [] });
+    expect(await response.json()).toEqual({ bricks: [card], deleted: [waitingCard], undoDays: 7, shared: [], invites: [], ownShared: {}, former: [], teamChats: {} });
     expect(listDeleted).toHaveBeenCalledWith(SARA.id, expect.any(Date));
   });
 
@@ -222,7 +222,7 @@ describe('GET /api/bricks: a person’s own Bricks', () => {
     removeGone.mockRejectedValue(new Error('down'));
     const response = await listMine(request('/api/bricks', SARA));
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ bricks: [card], deleted: [], undoDays: 7, shared: [], invites: [], ownShared: {}, former: [] });
+    expect(await response.json()).toEqual({ bricks: [card], deleted: [], undoDays: 7, shared: [], invites: [], ownShared: {}, former: [], teamChats: {} });
     error.mockRestore();
   });
 
