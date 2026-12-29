@@ -3,9 +3,10 @@ import { DEFAULT_PUSH_SETTINGS, applyPushSettingsChange, readStoredPushSettings 
 jest.mock('@/lib/db', () => ({ prisma: {} }));
 
 describe('notification settings', () => {
-  it('starts with messages, friend requests and memberships on, a friend in your room and going live off', () => {
+  it('starts with messages, long jobs, friend requests and memberships on, a friend in your room and going live off', () => {
     expect(DEFAULT_PUSH_SETTINGS).toEqual({
       directMessages: true,
+      longJobs: true,
       friendRequests: true,
       memberships: true,
       friendInRoom: false,
