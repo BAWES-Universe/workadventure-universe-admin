@@ -63,9 +63,19 @@ export function fromGateway(request: NextRequest): boolean {
   return sameText(given.slice('Bearer '.length).trim(), expected);
 }
 
+/**
+ * Says on every answer of the device routes that this Orbit knows session keys. The gateway acts on no answer without it
+ * for a device that has one: an Orbit from before would refuse what it signs, and the device would forget its link.
+ */
+const knowsSessions = async (response: NextResponse) => answer({ ...((await response.json()) as object), sessions: true }, response.status);
+
 /** A device-side route: the gateway's credential, a small JSON body, and nothing of it in any report. */
 export async function gatewayRoute(request: NextRequest, what: string, handle: (body: Record<string, unknown>) => Promise<NextResponse>): Promise<NextResponse> {
   if (!fromGateway(request)) return refuse(notGateway);
+  return knowsSessions(await handled(request, what, handle));
+}
+
+async function handled(request: NextRequest, what: string, handle: (body: Record<string, unknown>) => Promise<NextResponse>): Promise<NextResponse> {
   try {
     const body = (await request.json().catch(() => null)) as unknown;
     if (!body || typeof body !== 'object' || Array.isArray(body)) return refuse(badRequest);

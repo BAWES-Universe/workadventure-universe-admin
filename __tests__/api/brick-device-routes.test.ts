@@ -51,6 +51,16 @@ describe('the device side', () => {
     expect(fromGateway(request({ authorization: 'Bearer admin-secret' }))).toBe(false);
   });
 
+  it('says on every answer that it knows session keys, a refusal included', async () => {
+    const ask = () => request({ authorization: 'Bearer gateway-secret' }, { token: 't' });
+    for (const [status, body] of [[200, { open: true }], [401, { error: 'Refused' }]] as const) {
+      const response = await gatewayRoute(ask(), 'x', async () => answer(body, status));
+      expect(response.status).toBe(status);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.json()).toEqual({ ...body, sessions: true });
+    }
+  });
+
   it('reports a failure without anything that was sent', async () => {
     const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const failed = await gatewayRoute(request({ authorization: 'Bearer gateway-secret' }, { token: 'bdt_very-secret' }), 'x', async () => {

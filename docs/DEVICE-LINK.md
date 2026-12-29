@@ -113,6 +113,10 @@ in working memory only, and sends it with `signin` and with the press that links
   taken off), or when another session of the device is let in (no message of its own: the owner has just answered the one that asked). Sleep keeps the session key.
 - Nothing of a session is stored but digests of the session key and of the digits.
 
+Every answer of the device routes carries `sessions: true`. The gateway acts on none without it for a device that sends a
+session key: it says `busy` and, before a sign-in or a press, does not call. So a gateway in front of an Orbit from before
+this (wrong order, or rolled back) makes no device forget its link.
+
 ## Owner routes
 
 Signed-in person, their own devices only: `GET /api/me/devices`, `PATCH|DELETE /api/me/devices/{id}`,
