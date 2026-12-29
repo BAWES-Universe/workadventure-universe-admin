@@ -196,6 +196,16 @@ run('how a watch is paced', () => {
     expect((await itemOf(id)).nextDueAt).toEqual(windowUntil);
   });
 
+  it('keeps no watch there is no room for at the price of an event the provider looks for', async () => {
+    const who = await person('tight');
+    const boss = await prisma.user.findUniqueOrThrow({ where: { uuid: `boss-${tag}` } });
+    // Room for an event the App sends, not for one the provider has to look for
+    await saveMeterSettings({ appUseCeilingMicros: 1_000_000_000, appUseMemberCeilingMicros: 4_000 }, boss.id);
+    expect(await watch(who)).toMatchObject({ status: 422, body: { code: 'no_room' } });
+    expect(await prisma.brickItem.count({ where: { ownerId: who.id } })).toBe(0);
+    expect(subscriptions.size).toBe(0);
+  });
+
   it('keeps to the person’s days: what arrives on another one waits for the next', async () => {
     const omar = await person('omar');
     const today = new Date(Date.now() + 3 * 60 * MIN).getUTCDay();

@@ -143,6 +143,13 @@ async function appsOf(ownerId: string, botId: string): Promise<WakeApp[]> {
   return rows.flat().sort((a, b) => order[a.delivery] - order[b.delivery]);
 }
 
+/** Whether the provider looks for this event itself, on a schedule of its own (which costs more for each one). */
+async function providerLooks(ownerId: string, botId: string, serverId: string, event: string): Promise<boolean> {
+  const grant = await prisma.botMcpServer.findFirst({ where: { id: serverId, botId }, include: WITH_APP });
+  const account = grant ? ownAccount(grant, ownerId) : null;
+  return !!account && !!(await eventTypes(account.toolkit)).find((type) => type.slug === event)?.polled;
+}
+
 async function ownBrick(ownerId: string, botId: string): Promise<{ name: string; enabled: boolean } | null> {
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { name: true, enabled: true, roomId: true, ownerId: true, deletedAt: true } });
   return bot && ownsBrick(bot, ownerId) ? { name: bot.name, enabled: bot.enabled } : null;
@@ -222,10 +229,12 @@ export async function createWake(ownerId: string, botId: string, input: NewWakeI
   const pace = input.pace ?? null;
   if (atOnce && !input.maxPerDay && pace === null) return { ok: false, status: 422, code: 'needs_limit', error: 'Say the most times a day it may wake your Brick' };
   if (!atOnce && pace === 0) return { ok: false, status: 400, error: 'That App can’t tell us as things come: it needs a time' };
+  // A pace is its own times: with a time as well, one of the two would be kept and not done
+  if (!atOnce && pace !== null && input.cadence !== undefined) return { ok: false, status: 400, error: 'Give a pace or a time, not both' };
   const days = keptDays(input.days);
   const search = app.searchable ? (input.search ?? null) : null;
   const looksFor = search ? (input.looksFor ?? null) : null;
-  const cadence = atOnce ? { type: 'none' as const } : pace !== null && input.cadence === undefined ? paceCadence(pace, timeZone, days, now) : readCadence(input.cadence);
+  const cadence = atOnce ? { type: 'none' as const } : pace !== null ? paceCadence(pace, timeZone, days, now) : readCadence(input.cadence);
   if (!atOnce) {
     if (!cadence || (cadence.type !== 'daily' && cadence.type !== 'every')) return { ok: false, status: 400, error: 'cadence must be daily (time and days) or every (minutes)' };
     const gap = repeatMinutes(cadence);
@@ -239,6 +248,8 @@ export async function createWake(ownerId: string, botId: string, input: NewWakeI
       return tryAgain;
     }
   }
+  // What an event costs is known before there is a subscription, so a watch with no room for one is not kept
+  const polled = atOnce && (await providerLooks(ownerId, botId, app.serverId, app.event!));
   const waitingFor = `${app.name}${app.eventName ? `: ${app.eventName}` : ''}`.slice(0, WAITING_FOR_MAX);
 
   const made = await prisma.$transaction(async (tx) => {
@@ -266,6 +277,7 @@ export async function createWake(ownerId: string, botId: string, input: NewWakeI
             serverId: app.serverId,
             appName: app.name.slice(0, 255),
             event: app.event,
+            polled,
             eventName: app.eventName?.slice(0, 255) ?? null,
             maxPerDay: atOnce && pace === null ? input.maxPerDay! : null,
             paceMinutes: pace,

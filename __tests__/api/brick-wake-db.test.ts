@@ -224,6 +224,10 @@ run('an App wakes a Brick, in a real database', () => {
       ['Team Inbox', 'scheduled', null],
       ['Photo Box', 'unavailable', null],
     ]);
+    // One checked at set times takes a pace or a time: with both, one would be kept and not done
+    const both = await watch({ ...sara, grantId: answer.apps[1].serverId }, { event: null, maxPerDay: null, pace: 1440, cadence: { type: 'every', minutes: 60 } });
+    expect(both.status).toBe(400);
+    expect(await prisma.brickItem.count({ where: { ownerId: sara.id } })).toBe(0);
     // Making something new asks first while nobody is there, whatever was chosen for chat; off stays off
     expect(answer.apps[0].may).toEqual([
       { heading: 'lookUp', setting: 'rightAway', stricter: false },
