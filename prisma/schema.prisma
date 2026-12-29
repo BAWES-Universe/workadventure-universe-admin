@@ -8,6 +8,7 @@ datasource db {
 
 // Users
 model User {
+  brickThanksGiven BrickHelp[]
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
@@ -232,6 +233,7 @@ model PushActivity {
 // for a day (expiresAt) and is gone after that. Who may open it and who may ask for changes are the two scopes below.
 // Each change is one ArtifactVersion; the file of each version sits in the artifacts bucket under its fileKey.
 model Artifact {
+  visitorHelp BrickHelp?
   id            String    @id @default(uuid())
   // The person who asked for it; null for a guest
   ownerId       String?   @map("owner_id")
@@ -1094,8 +1096,45 @@ model AppSetting {
   @@map("app_settings")
 }
 
+// The audience is a narrowing of the existing visibility of this Brick.
+model BrickPageSettings {
+  botId        String   @id @map("bot_id")
+  visibility   String   @default("visible")
+  hiddenSkills String[] @default([]) @map("hidden_skills")
+  bot          Bot      @relation(fields: [botId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@map("brick_page_settings")
+}
+
+// A help receipt is also the one place a thank you can be given, hidden or withdrawn.
+model BrickHelp {
+  id         String    @id
+  botId      String    @map("bot_id")
+  giverId    String    @map("giver_id")
+  learnerId  String?   @map("learner_id")
+  artifactId String?   @unique @map("artifact_id")
+  kind       String
+  topic      String?
+  createdAt  DateTime  @default(now()) @map("created_at")
+  thankedAt  DateTime? @map("thanked_at")
+  revokedAt  DateTime? @map("revoked_at")
+  hidden     Boolean   @default(false)
+  bot        Bot       @relation("HelpingBrick", fields: [botId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  learner    Bot?      @relation("LearningBrick", fields: [learnerId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  giver      User      @relation(fields: [giverId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  artifact   Artifact? @relation(fields: [artifactId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([botId, thankedAt])
+  @@index([giverId, createdAt])
+  @@index([learnerId])
+  @@map("brick_help")
+}
+
 // Bots
 model Bot {
+  brickPageSettings BrickPageSettings?
+  helpGiven BrickHelp[] @relation("HelpingBrick")
+  lessonsReceived BrickHelp[] @relation("LearningBrick")
   id                  String   @id @default(uuid())
   // Where the bot lives. A room bot has a room and no owner. A Brick (game #1992) has an owner and no room: it lives in
   // its owner's chats. The database holds a bot to exactly one of the two (bots_room_or_owner).
