@@ -1,4 +1,6 @@
 -- A card can also close because its App was signed in again (lib/bot-actions.ts endApprovalsForSignIn).
+SET lock_timeout = '5s';
+
 ALTER TABLE "bot_action_requests" DROP CONSTRAINT "bot_action_requests_values";
 ALTER TABLE "bot_action_requests" ADD CONSTRAINT "bot_action_requests_values" CHECK (
   "status" IN ('waiting', 'approved', 'running', 'done', 'failed', 'couldntConfirm', 'closed')
