@@ -16,7 +16,8 @@ export interface PersonRow {
 
 export interface PeopleList {
   people: PersonRow[];
-  counts: { stopped: number; extra: number };
+  /** `stopped` is who the tab lists (anyone still waiting, however long); `thisWeek` is who the heading speaks of. */
+  counts: { stopped: number; extra: number; thisWeek: number };
   /** There are more than the list shows: search by name or email. */
   more: boolean;
 }

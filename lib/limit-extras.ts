@@ -15,26 +15,32 @@ export const MOST: Record<ExtraKind, number> = { replies: 100_000, apps: 100_000
 
 type Db = Pick<Prisma.TransactionClient, 'limitExtra'>;
 
-/** What is running for this person now, added up. A read that fails gives nothing extra: the usual limit still holds. */
+/** What is running for this person now, added up, for showing it: a read that fails throws, so a page never shows none for unknown. */
+export async function readExtraFor(personId: string, what: ExtraKind, now: Date = new Date(), db: Db = prisma): Promise<number> {
+  const sum = await db.limitExtra.aggregate({ where: { personId, what, endedAt: null, startsAt: { lte: now }, endsAt: { gt: now } }, _sum: { amount: true } });
+  return Number(sum?._sum.amount ?? 0);
+}
+
+/** The same for a limit's own check: a read that fails gives nothing extra, so the usual limit still holds. */
 export async function extraFor(personId: string, what: ExtraKind, now: Date = new Date(), db: Db = prisma): Promise<number> {
+  // Inside a caller's transaction a failed statement would leave it unusable: a savepoint, rolled back to, lets their work go on
+  const raw = db !== prisma ? (db as Partial<Prisma.TransactionClient>).$executeRaw?.bind(db) : undefined;
+  if (raw) await raw`SAVEPOINT limit_extra_read`;
   try {
-    const sum = await db.limitExtra.aggregate({ where: { personId, what, endedAt: null, startsAt: { lte: now }, endsAt: { gt: now } }, _sum: { amount: true } });
-    return Number(sum?._sum.amount ?? 0);
+    const amount = await readExtraFor(personId, what, now, db);
+    if (raw) await raw`RELEASE SAVEPOINT limit_extra_read`;
+    return amount;
   } catch (error) {
+    if (raw) await raw`ROLLBACK TO SAVEPOINT limit_extra_read`.catch(() => undefined);
     console.error('[LimitExtra] Could not read:', error instanceof Error ? error.message : 'unknown');
     return 0;
   }
 }
 
-/** The same for everyone at once. A read that fails gives nobody anything extra. */
+/** `readExtraFor` for everyone at once, for a report: a read that fails throws. */
 export async function extrasByPerson(what: ExtraKind, now: Date = new Date()): Promise<Map<string, number>> {
-  try {
-    const rows = await prisma.limitExtra.groupBy({ by: ['personId'], where: { what, endedAt: null, startsAt: { lte: now }, endsAt: { gt: now } }, _sum: { amount: true } });
-    return new Map(rows.map((row) => [row.personId, Number(row._sum.amount ?? 0)]));
-  } catch (error) {
-    console.error('[LimitExtra] Could not read:', error instanceof Error ? error.message : 'unknown');
-    return new Map();
-  }
+  const rows = await prisma.limitExtra.groupBy({ by: ['personId'], where: { what, endedAt: null, startsAt: { lte: now }, endsAt: { gt: now } }, _sum: { amount: true } });
+  return new Map(rows.map((row) => [row.personId, Number(row._sum.amount ?? 0)]));
 }
 
 /** Everyone with an extra running, and the latest day theirs ends. */

@@ -94,7 +94,10 @@ async function countedUnderLock(event: MeterEventInput, price: number, now: Date
     const stopped = await stoppedBy(tx, event.personId ?? null, price, now);
     if (stopped) {
       const settings = await getMeterSettings(tx);
-      const limit = stopped === 'month' ? settings.appUseCeilingMicros : stopped === 'person' ? settings.appUseMemberCeilingMicros : null;
+      // The person's limit comes back next month when their usual amount, or an extra still running then, is more than nothing
+      const limit = stopped === 'month' ? settings.appUseCeilingMicros
+        : stopped === 'person' ? (settings.appUseMemberCeilingMicros ?? 0) + (await extraFor(event.personId as string, 'apps', monthOf(now).end, tx))
+        : null;
       return { recorded: false, conflict: false, stopped, ...(limit === 0 && { paused: true as const }) };
     }
     return recordMeterEvent(event, tx);

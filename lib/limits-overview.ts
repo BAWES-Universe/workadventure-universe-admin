@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { overview as grantsOverview } from '@/lib/grants-admin';
-import { getServerLimitsOrThrow } from '@/lib/bot-limits';
+import { REPLY_AMOUNT_SINCE_KEY, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { stopsRecordedFrom } from '@/lib/limit-stops';
 import { APP_AMOUNT_SINCE_KEY, getMeterSettingsStrict } from '@/lib/meter';
 import { envelopeIn } from '@/lib/meter-allowance';
@@ -11,6 +11,12 @@ import type { LimitsOverview, MostUsed, RanOut } from '@/lib/limits-overview-vie
 /** What the short Limits page shows: what each person gets, what everyone shares, and how last month compares with it. Reads only. */
 
 type Spent = { person: string; total: bigint };
+
+/**
+ * How long before a month recording must have begun for the month to count. Migrations run before the new code serves, and the old one
+ * goes on answering until the new one has taken over, keeping no stops.
+ */
+const ROLLOUT_MARGIN = 24 * 60 * 60 * 1000;
 
 /** How much more than half of the people used, of the limit; null when no one line holds for most of them. */
 function mostUsed(totals: number[], limit: number): MostUsed | null {
@@ -25,12 +31,14 @@ function mostUsed(totals: number[], limit: number): MostUsed | null {
 /**
  * Last month, per person. How many ran out is counted from what was recorded when a limit turned them away, never worked out from
  * what they spent: they may have had extra, and a use can be turned away before it is all used. With no record of the whole month,
- * or when the amount has changed since (`stopped` is null), there is no count. "Most used" compares spending with the amount now.
+ * or when the amount has changed since (`stopped` is null), there is no count. "Most used" compares spending with the amount now, and
+ * is about the same people as the count: one turned away having spent nothing is among them.
  */
 function lastMonth(spent: Spent[], stopped: { person: string }[] | null, limit: number | null): RanOut | undefined {
   const people = new Set([...spent.map((row) => row.person), ...(stopped ?? []).map((row) => row.person)]);
   if (people.size === 0) return undefined;
-  const most = limit === null || limit <= 0 || spent.length === 0 ? null : mostUsed(spent.map((row) => Number(row.total)), limit);
+  const used = new Map(spent.map((row) => [row.person, Number(row.total)]));
+  const most = limit === null || limit <= 0 || spent.length === 0 ? null : mostUsed([...people].map((person) => used.get(person) ?? 0), limit);
   if (stopped === null && most === null) return undefined;
   return { count: stopped === null ? null : stopped.length, of: people.size, period: 'last month', most };
 }
@@ -79,7 +87,7 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
   // Who their own limit turned away last month. Kept only from when recording began, so an earlier month has no answer. The line sits
   // under "With the amount you have now", so there is none either when that amount has become another since that month began
   const since = await stopsRecordedFrom();
-  const recorded = since !== null && since <= last.start;
+  const recorded = since !== null && since.getTime() + ROLLOUT_MARGIN <= last.start.getTime();
   const days = { from: last.start.toISOString().slice(0, 10), to: last.end.toISOString().slice(0, 10) };
   const appsStopped = recorded && (await sameAppAmountSince(last.start))
     ? await prisma.$queryRaw<{ person: string }[]>`
@@ -95,9 +103,13 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
         UNION SELECT j."person_id" FROM "computer_job_pauses" p JOIN "computer_jobs" j ON j."id" = p."job_id"
           WHERE p."why" = 'allowance' AND p."at" >= ${last.start} AND p."at" < ${last.end}`
     : null;
+  // Under "With the amount you have now" too: only those turned away since the number became what it is
+  const replySince = await prisma.appSetting.findUnique({ where: { key: REPLY_AMOUNT_SINCE_KEY } });
+  const repliesFrom = new Date(Math.max(month.start.getTime(), typeof replySince?.value === 'string' ? Date.parse(replySince.value) || 0 : 0));
   const [replies] = await prisma.$queryRaw<{ people: bigint }[]>`
     SELECT COUNT(DISTINCT "person_id")::bigint AS people FROM "limit_stops"
-    WHERE "product" = 'replies' AND "reason" = 'person' AND "person_id" <> '' AND "day" >= ${month.start.toISOString().slice(0, 10)}::date`;
+    WHERE "product" = 'replies' AND "reason" = 'person' AND "person_id" <> '' AND "day" >= ${month.start.toISOString().slice(0, 10)}::date
+      AND "last_at" >= ${repliesFrom}`;
 
   const repliesOut = Number(replies?.people ?? 0);
 

@@ -22,7 +22,7 @@ run('the short Limits page’s figures', () => {
     await prisma.bot.deleteMany({ where: { name: 'Limits overview brick' } });
     await prisma.limitStop.deleteMany();
     await prisma.meterAllowanceChange.deleteMany();
-    await prisma.appSetting.deleteMany({ where: { key: 'appUseAmountSince' } });
+    await prisma.appSetting.deleteMany({ where: { key: { in: ['appUseAmountSince', 'replyAmountSince'] } } });
     await prisma.meterEvent.deleteMany({ where: { kind: { in: ['app_use', 'speech'] } } });
     await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
   };
@@ -87,6 +87,16 @@ run('the short Limits page’s figures', () => {
     expect(await appWords()).toBe('2 of 3 people ran out last month.');
   });
 
+  it('says what most used of the same people it counts, those turned away having spent nothing included', async () => {
+    await prisma.appSetting.create({ data: { key: 'meter', value: settings(1_000) } });
+    await use('spender', 1_000, lastMonth);
+    await stoppedLastMonth('spender');
+    for (let index = 0; index < 8; index++) await stoppedLastMonth(`turned-away-${index}`);
+    expect(await appWords()).toBe('9 of 9 people ran out last month. Most used less than a third.');
+    await use('other', 100, lastMonth);
+    expect(await appWords()).toBe('9 of 10 people ran out last month. Most used less than a third.');
+  });
+
   it('gives no count when what each person gets has become another since that month began', async () => {
     await prisma.appSetting.create({ data: { key: 'meter', value: { ...settings(1_000), memberAllowanceMicros: 500 } } });
     await use('a', 100, lastMonth);
@@ -125,6 +135,25 @@ run('the short Limits page’s figures', () => {
     expect((await getLimitsOverview(now)).stats.appUses).toBeUndefined();
     await prisma.appSetting.deleteMany({ where: { key: 'limitStopsSince' } });
     expect((await getLimitsOverview(now)).stats.appUses).toBeUndefined();
+  });
+
+  it('gives no count for a month that began less than a day after recording did: the older Orbit still answered then', async () => {
+    await prisma.appSetting.create({ data: { key: 'meter', value: settings(1_000) } });
+    await use('a', 100, lastMonth);
+    await stoppedLastMonth('a');
+    await recordedFrom('2030-03-31T12:00:00Z');
+    expect((await getLimitsOverview(now)).stats.appUses?.count).toBeNull();
+    await recordedFrom('2030-03-30T23:00:00Z');
+    expect((await getLimitsOverview(now)).stats.appUses?.count).toBe(1);
+  });
+
+  it('counts for replies only those turned away since the number became what it is', async () => {
+    await recordLimitStop({ product: 'replies', personId: 'a', botId: 'brick-1', reason: 'person' }, new Date('2030-05-05T10:00:00Z'));
+    await recordLimitStop({ product: 'replies', personId: 'b', botId: 'brick-1', reason: 'person' }, now);
+    const count = async () => (await getLimitsOverview(now)).stats.aiReplies?.count;
+    expect(await count()).toBe(2);
+    await prisma.appSetting.upsert({ where: { key: 'replyAmountSince' }, create: { key: 'replyAmountSince', value: '2030-05-10T00:00:00Z' }, update: { value: '2030-05-10T00:00:00Z' } });
+    expect(await count()).toBe(1);
   });
 
   it('counts a computer job turned away before it started, paused or ended, once for each person', async () => {

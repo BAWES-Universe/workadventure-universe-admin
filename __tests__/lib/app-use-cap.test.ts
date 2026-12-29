@@ -11,6 +11,7 @@ jest.mock('@/lib/limit-extras', () => ({ extraFor: jest.fn().mockResolvedValue(0
 jest.mock('@/lib/limit-stops', () => ({ recordLimitStop: jest.fn() }));
 
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
+import { extraFor } from '@/lib/limit-extras';
 import type { MeterEventInput } from '@/lib/meter-values';
 
 const event = (over: Partial<MeterEventInput> = {}): MeterEventInput =>
@@ -39,6 +40,18 @@ describe('recordAppUseWithinCap', () => {
     expect(await recordAppUseWithinCap(event())).toMatchObject({ stopped: 'person', paused: true });
     limits(300, 1_000);
     expect(await recordAppUseWithinCap(event())).toEqual({ recorded: false, conflict: false, stopped: 'month' });
+  });
+
+  it('a person with no usual amount is paused unless an extra still runs when the month turns', async () => {
+    getMeterSettings.mockResolvedValue({ appUseCeilingMicros: 1_000_000, appUseMemberCeilingMicros: 0 });
+    const extra = jest.mocked(extraFor);
+    // Used up on an extra of 300 that ends before the month does: nothing brings it back
+    extra.mockImplementation(async (_person, _what, at) => ((at as Date) < new Date('2026-12-20') ? 300 : 0));
+    expect(await recordAppUseWithinCap(event(), new Date('2026-12-10T00:00:00Z'))).toMatchObject({ stopped: 'person', paused: true });
+    // Still running on the first of next month: it comes back then
+    extra.mockResolvedValue(300);
+    expect(await recordAppUseWithinCap(event(), new Date('2026-12-10T00:00:00Z'))).toEqual({ recorded: false, conflict: false, stopped: 'person' });
+    extra.mockResolvedValue(0);
   });
 
   it('answers busy, and never rejects, when the write of an exempt, a free or an unpaid use fails', async () => {

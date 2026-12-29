@@ -523,7 +523,13 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
     } catch (error) {
       console.error('[Instant] The credit books could not settle:', error instanceof Error ? error.message : 'unknown');
     }
-    if (confirmed === null) return run;
+    // A cost over the top price means the table is too low, whenever the person is charged for the run
+    const overTop = providerMicros !== null && providerMicros > asNumber(run.topMicros);
+    if (confirmed === null) {
+      // The books did not answer: a run still within its day rests its action now rather than after they do
+      if (overTop && !letGo) await prisma.$transaction((tx) => restForRun(runId, providerMicros, tx, ctx.now ?? new Date()));
+      return run;
+    }
     // The run is marked charged and the meter event says so in one step: when the event cannot be updated, the run stays held, and the next
     // sweep asks the books again (they answer with the same first amount) and writes both. Marked charged first, a failure here would leave the
     // event saying "not known" for good, as nothing looks at a charged run again (the sweep's repair would still find it, but the person's side
@@ -539,6 +545,8 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
       // A run freed for its age says so, as one the clean-up closed does: it is not one of today's runs (the pause)
       const aged = freed && !isLetGoForAge(marked?.detail) ? { detail: { ...(isObject(marked?.detail) ? (marked.detail as Prisma.JsonObject) : {}), old: true } } : {};
       await tx.instantRun.updateMany({ where: { id: runId, customerState: 'held' }, data: { customerState: freed ? 'released' : 'charged', customerMicros: BigInt(confirmed), ...aged } });
+      // Not for a run let go for its age: an old cost says nothing about today's prices
+      if (overTop && !freed && !isLetGoForAge(marked?.detail)) await restForRun(runId, providerMicros, tx, ctx.now ?? new Date());
       // The meter event of the run says what the person was charged only from here, at the amount the books confirmed: the one writer of the event
       await reportInstantRunIn(tx, runId, ctx.now ?? new Date(), { insertIsBestEffort: true });
     });
@@ -587,13 +595,24 @@ async function settleProvider(run: Row, tx: Prisma.TransactionClient, micros: nu
   }
   // An old cost says nothing about today's prices, so it neither rests an action nor proves one
   if (isLetGoForAge(run.detail)) return;
-  if (owed > asNumber(run.topMicros)) await restOverPrice(run, tx, owed, now);
-  else if (basis === 'measured' && run.state === 'succeeded') await clearInstantHold(tx, run);
+  if (owed > asNumber(run.topMicros)) {
+    // While the person's side of a run that worked is still open, the books may yet let it go for its age: `finishCustomer` decides then
+    if (!(run.state === 'succeeded' && run.customerState === 'held')) await restOverPrice(run, tx, owed, now);
+  } else if (basis === 'measured' && run.state === 'succeeded') await clearInstantHold(tx, run);
 }
 
 /** The action that cost too much rests; with another resting already, every action does. */
 async function restOverPrice(run: Row, tx: Prisma.TransactionClient, owed: number, now: Date): Promise<void> {
   if (await holdInstantTool(tx, run, owed, now)) await pauseInstant('price_over_top', null, tx, undefined, run.sentAt ?? run.createdAt);
+}
+
+/** Rests the action for a run the books have had their say on: once for each run, so a sweep that tries again does not count it again. */
+async function restForRun(runId: string, owed: number, tx: Prisma.TransactionClient, now: Date): Promise<void> {
+  const [row] = await tx.$queryRaw<Array<{ detail: unknown }>>`SELECT "detail" FROM "instant_runs" WHERE "id" = ${runId} FOR UPDATE`;
+  const detail = isObject(row?.detail) ? (row.detail as Prisma.JsonObject) : {};
+  if (detail.overTopPaused === true) return;
+  const run = await tx.instantRun.update({ where: { id: runId }, data: { detail: { ...detail, overTopPaused: true } } });
+  await restOverPrice(run, tx, owed, now);
 }
 
 /** A measured `micros` is Composio's charge for the tool (`instant_charge`), billed apart from the call fee; an estimate is the top price, fee included. */
@@ -728,7 +747,7 @@ export function lateRunsDueWhere(now: Date): Prisma.InstantRunWhereInput {
     state: 'failed',
     providerBasis: 'estimated',
     AND: [
-      { OR: [{ detail: { path: ['releasedUnconfirmed'], equals: true } }, { detail: { path: ['noLog'], equals: true } }, { detail: { path: ['unreadableLog'], equals: true } }] },
+      { OR: [{ detail: { path: ['releasedUnconfirmed'], equals: true } }, { detail: { path: ['releasedOld'], equals: true } }, { detail: { path: ['noLog'], equals: true } }, { detail: { path: ['unreadableLog'], equals: true } }] },
       { OR: [{ detail: { path: ['lateEvidence'], equals: Prisma.DbNull } }, { AND: [{ detail: { path: ['lateEvidence', 'status'], equals: 'success' } }, { detail: { path: ['lateEvidence', 'chargeMicros'], equals: Prisma.JsonNull } }] }] },
       { OR: bands },
     ],
@@ -741,7 +760,7 @@ export function lateRunsDueWhere(now: Date): Prisma.InstantRunWhereInput {
  * are looked for in Composio's log a while longer.
  */
 function isLetGoUnconfirmed(detail: unknown): boolean {
-  return isObject(detail) && (detail.releasedUnconfirmed === true || detail.noLog === true || detail.unreadableLog === true);
+  return isObject(detail) && (detail.releasedUnconfirmed === true || detail.releasedOld === true || detail.noLog === true || detail.unreadableLog === true);
 }
 
 /**
@@ -859,8 +878,12 @@ async function closeOld(run: Row, line: InstantLog | null, limits: InstantLimits
   const saved = await tx.instantRun.update({
     where: { id: run.id },
     data: {
-      detail: { ...(isObject(run.detail) ? (run.detail as Prisma.JsonObject) : {}), old: true, ...(unanswered && !answer ? { releasedUnconfirmed: true } : {}) },
+      // Its own name for "nobody could say what happened": an Orbit from before looks late only for the other marks, and would pause
+      // Instant over a cost this one knows is a day old
+      detail: { ...(isObject(run.detail) ? (run.detail as Prisma.JsonObject) : {}), old: true, ...(unanswered && !answer ? { releasedOld: true } : {}) },
       finishedAt: run.finishedAt ?? startedAt(run),
+      // A line found only now is kept, so what a run that worked gave can still be read back
+      ...(line && !run.providerLogId ? { providerLogId: line.id } : {}),
       ...outcome,
     },
   });

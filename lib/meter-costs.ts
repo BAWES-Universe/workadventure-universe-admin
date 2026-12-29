@@ -131,7 +131,8 @@ export interface GivenRow {
 export interface CostsReport {
   from: string;
   to: string;
-  totals: { costMicros: number; people: number; guests: number; bricks: number; computers: number };
+  /** `partEstimated` says some of `costMicros` was not the provider's own figure: priced from a list, or estimated for a stopped reply. */
+  totals: { costMicros: number; partEstimated: boolean; people: number; guests: number; bricks: number; computers: number };
   goes: GoesRow[];
   people: { rows: PersonRow[]; total: number; more: { count: number; costMicros: number } };
   bricks: { rows: BrickRow[]; total: number; more: { count: number; costMicros: number } };
@@ -201,7 +202,7 @@ function aboveUsual(allowanceOf: (month: { start: Date; end: Date }) => number |
   return totals;
 }
 
-type Group = { kind: string; instant: boolean; ours: bigint; settled: bigint; uses: bigint; measured: number; estimated: number; unpriced: number; others: number };
+type Group = { kind: string; instant: boolean; ours: bigint; guessed: bigint; settled: bigint; uses: bigint; measured: number; estimated: number; unpriced: number; others: number };
 
 /** The costs page's figures for a range of days (both ends included, UTC). */
 export async function costsReport(from: Date, to: Date, now: Date = new Date()): Promise<CostsReport> {
@@ -212,6 +213,7 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
     prisma.$queryRaw<Group[]>(Prisma.sql`
       SELECT kind, (kind = 'app_use' AND COALESCE(route, '') = ${INSTANT_ROUTE}) AS instant,
         COALESCE(SUM(cost_micros) FILTER (WHERE payer_kind = 'universe'), 0)::bigint AS ours,
+        COALESCE(SUM(cost_micros) FILTER (WHERE payer_kind = 'universe' AND basis = 'estimated'), 0)::bigint AS guessed,
         COALESCE(SUM(cost_micros) FILTER (WHERE payer_kind = 'universe' AND settled_at IS NOT NULL), 0)::bigint AS settled,
         COALESCE(SUM(quantity) FILTER (WHERE kind = 'app_use'), 0)::bigint AS uses,
         (COUNT(*) FILTER (WHERE payer_kind = 'universe' AND basis = 'measured'))::int AS measured,
@@ -282,8 +284,8 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
   const sumKinds = (kinds: string[]): Group => {
     const rows = kinds.map((kind) => byKind.get(kind)).filter((row): row is Group => !!row);
     return rows.reduce<Group>(
-      (all, row) => ({ kind: 'sum', instant: false, ours: all.ours + row.ours, settled: all.settled + row.settled, uses: all.uses + row.uses, measured: all.measured + row.measured, estimated: all.estimated + row.estimated, unpriced: all.unpriced + row.unpriced, others: all.others + row.others }),
-      { kind: 'sum', instant: false, ours: BigInt(0), settled: BigInt(0), uses: BigInt(0), measured: 0, estimated: 0, unpriced: 0, others: 0 },
+      (all, row) => ({ kind: 'sum', instant: false, ours: all.ours + row.ours, guessed: all.guessed + row.guessed, settled: all.settled + row.settled, uses: all.uses + row.uses, measured: all.measured + row.measured, estimated: all.estimated + row.estimated, unpriced: all.unpriced + row.unpriced, others: all.others + row.others }),
+      { kind: 'sum', instant: false, ours: BigInt(0), guessed: BigInt(0), settled: BigInt(0), uses: BigInt(0), measured: 0, estimated: 0, unpriced: 0, others: 0 },
     );
   };
   const row = (key: GoesRow['key'], title: string, kinds: string[]): GoesRow => {
@@ -314,11 +316,14 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
     sure: perGb === null ? 'Unknown' : 'Estimated',
   };
   // Runs let go unconfirmed in this range, said on the Instant row so a free run is never hidden
-  const releasedUnconfirmed = await prisma.instantRun.count({ where: { finishedAt: { gte: from, lt: until }, detail: { path: ['releasedUnconfirmed'], equals: true } } });
+  // Both names a run nobody could vouch for is let go under (`releasedOld`: one closed for its age)
+  const releasedUnconfirmed = await prisma.instantRun.count({ where: { finishedAt: { gte: from, lt: until }, OR: [{ detail: { path: ['releasedUnconfirmed'], equals: true } }, { detail: { path: ['releasedOld'], equals: true } }] } });
   const goes: GoesRow[] = [row('models', 'AI models', ['model_call']), row('voice', 'Voice', ['speech']), row('computers', 'Computers', ['computer_time', 'size_change']), { ...row('instant', 'Instant Apps', ['app_use:instant']), releasedUnconfirmed }, row('apps', 'Apps overhead', ['app_use']), files];
 
   // Guests of a Brick are paid for from their own table, so their cost is added to the headline as well
   const costMicros = [...byKind.values()].reduce((sum, group) => sum + toNumber(group.ours), 0) + guestRows.reduce((sum, guest) => sum + toNumber(guest.cost), 0);
+  // A guest reply's figure comes without saying how sure it is, so it is never taken for the provider's own
+  const partEstimated = [...byKind.values()].some((group) => toNumber(group.guessed) > 0) || guestRows.some((guest) => toNumber(guest.cost) > 0);
 
   // Names, Wokas and extra usage for the people and Bricks listed
   const listedPeople = peopleRows.slice(0, COSTS_LISTED);
@@ -504,7 +509,7 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
   return {
     from: isoDay(from),
     to: isoDay(to),
-    totals: { costMicros, people: headline[0]?.people ?? 0, guests: headline[0]?.guests ?? 0, bricks: headline[0]?.bricks ?? 0, computers: headline[0]?.computers ?? 0 },
+    totals: { costMicros, partEstimated, people: headline[0]?.people ?? 0, guests: headline[0]?.guests ?? 0, bricks: headline[0]?.bricks ?? 0, computers: headline[0]?.computers ?? 0 },
     goes,
     people: { rows: people, total: peopleRows.length, more: { count: Math.max(0, peopleRows.length - COSTS_LISTED), costMicros: rest(peopleRows) } },
     bricks: { rows: bricks, total: brickRows.length, more: { count: Math.max(0, brickRows.length - COSTS_LISTED), costMicros: rest(brickRows) } },

@@ -667,6 +667,34 @@ run('the bounded Instant executor, in a real database', () => {
       // That action rests until our price covers what it cost, or its wait is over
       expect(await runInstant(ask(), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'price_held' });
     });
+
+    it('a run the books let go for its age rests nothing, however high its cost; one they charge rests its action, once', async () => {
+      await setLimits();
+      const counted = async () => Object.keys(((await prisma.appSetting.findUnique({ where: { key: 'instant-held-tools' } }))?.value ?? {}) as object);
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      // The books judge the day under their own lock: the ask got there late, so they take nothing
+      f.funds.settle.mockImplementationOnce(async () => ({ ok: true as const, chargedMicros: 0 }));
+      const late = callId();
+      p.script.runs.push({ kind: 'done', successful: true, data: {}, error: null, logId: 'late', chargeMicros: TOP * 5 });
+      await runInstant(ask({ callId: late }), { adapter: p.adapter, funds: f.funds });
+      expect(await runOf(await runIdOf(late))).toMatchObject({ customerState: 'released', detail: { old: true } });
+      expect(await counted()).toEqual([]);
+      expect(await getInstantPause()).toMatchObject({ paused: false });
+
+      // Books that do not answer: the cost is over while the run is fresh, so its action rests now, and a later look does not count it again
+      f.state.settleOk = false;
+      const unsaid = callId();
+      p.script.runs.push({ kind: 'done', successful: true, data: {}, error: null, logId: 'unsaid', chargeMicros: TOP * 5 });
+      await runInstant(ask({ callId: unsaid }), { adapter: p.adapter, funds: f.funds });
+      const rowId = await runIdOf(unsaid);
+      await expectResting();
+      await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
+      f.state.settleOk = true;
+      await reconcileRun(rowId, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + MIN) });
+      expect(await runOf(rowId)).toMatchObject({ customerState: 'charged', detail: { overTopPaused: true } });
+      expect(await counted()).toEqual([]);
+    });
   });
 
   describe('a failure never costs the person, and our provider charge stays on our books (test 5)', () => {

@@ -17,7 +17,7 @@ import { endOf } from '@/app/admin/people/give-extra';
 import { endDayWords } from '@/app/admin/people/words';
 
 const at = new Date().toISOString();
-const list = { people: [{ id: 'lina', name: 'Lina H', woka: [], stop: { kind: 'replies', at }, askedAt: at, extraUntil: null }], counts: { stopped: 1, extra: 0 }, more: false };
+const list = { people: [{ id: 'lina', name: 'Lina H', woka: [], stop: { kind: 'replies', at }, askedAt: at, extraUntil: null }], counts: { stopped: 1, extra: 0, thisWeek: 1 }, more: false };
 const person = { id: 'lina', name: 'Lina H', woka: [], joined: '2026-10-03T00:00:00.000Z', bricks: 2, stop: { kind: 'replies', at }, askedAt: at, askId: 'ask-1', used: { replies: 1, computer: 0.42, files: null, apps: 0.09 }, given: [], windowHours: 5 };
 
 const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
@@ -81,6 +81,25 @@ describe('People page', () => {
     await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url === '/api/admin/people/omar').length).toBeGreaterThan(1));
     expect(fetchMock.mock.calls.filter(([url]) => url === '/api/admin/people/lina').length).toBe(before);
     expect(screen.getByTestId('people-panel').textContent).toContain('Omar K');
+  });
+
+  it('a gift that finishes after its form was left does not close the form opened since', async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    fetchMock.mockImplementation((url: string) => {
+      if (url === '/api/admin/people/lina/extra') return new Promise((resolve) => { answer = resolve; });
+      return ok(url.startsWith('/api/admin/people?') ? list : url === '/api/admin/people/lina' ? person : {});
+    });
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+    fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '20' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+    fireEvent.click(screen.getByRole('button', { name: 'People' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Give extra' }));
+    fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '7' } });
+    const reads = fetchMock.mock.calls.length;
+    answer({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(reads));
+    expect((screen.getByPlaceholderText('Type an amount') as HTMLInputElement).value).toBe('7');
   });
 
   it('"Say no" answers the ask', async () => {
