@@ -71,11 +71,11 @@ export const PRO_PLAN_FEE_MICROS = 29_000_000;
 export const PRO_PLAN_CREDIT_MICROS = 29_000_000;
 
 /** Toolkit slugs the rate card names, by tier. An app not named anywhere is "all other managed apps". */
-const LISTED_GROUP = [
+export const LISTED_GROUP: readonly string[] = [
   'gmail', 'googlecalendar', 'googlesuper', 'microsoft_teams', 'microsoftteams', 'googledrive', 'hubspot', 'slack', 'googlesheets',
   'jira', 'trello', 'discordbot', 'tiktok_ads', 'tiktokads', 'confluence', 'stack_exchange', 'stackexchange',
 ];
-const PREMIUM_GROUP = [
+export const PREMIUM_GROUP: readonly string[] = [
   'salesforce', 'youtube', 'reddit', 'googleads', 'google_ads', 'quickbooks', 'linkedin', 'zoho_books', 'zohobooks', 'gong', 'zoho_inventory',
   'zohoinventory', 'googlephotos', 'google_photos', 'zoho_invoice', 'zohoinvoice', 'moneybird', 'blackbaud',
 ];

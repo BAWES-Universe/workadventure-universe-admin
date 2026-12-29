@@ -1,3 +1,4 @@
+import { DRIFT_EVERY_MS } from '@/lib/app-price-terms';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import { checkPendingAppReceipts, repairAppResolutions } from '@/lib/app-use-accounting';
@@ -19,7 +20,6 @@ import { instantListedPrices, usdToMicros } from '@/lib/instant/values';
  */
 
 const BATCH = 50;
-const DRIFT_EVERY_MS = 6 * 60 * 60 * 1000;
 let lastDriftAt = 0;
 
 export interface DriftReport {
