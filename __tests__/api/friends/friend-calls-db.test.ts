@@ -101,6 +101,8 @@ run('private call permission on the existing friends service', () => {
     expect((await checkFriendCall(a, b.uuid)).allowed).toBe(true);
     await post(b, { action: 'set', callFrom: 'nobody' });
     expect(await checkFriendCall(a, b.uuid)).toEqual(denied);
+    expect((await (await post(a, { action: 'check', targetUuid: b.uuid, running: true })).json()).allowed).toBe(true);
+    expect((await (await post(a, { action: 'check', targetUuid: b.uuid, running: 'true' })).json()).allowed).toBe(false);
     await post(b, { action: 'set', callFrom: 'friends' });
     expect((await checkFriendCall(a, b.uuid)).allowed).toBe(true);
     const stop = { action: 'stop', targetUuid: a.uuid };

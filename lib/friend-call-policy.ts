@@ -15,12 +15,13 @@ export function callBlocked(pair: Pick<CallPair, 'status' | 'playerBlock'>): boo
 
 /**
  * The actor's own grant is theirs to see and remove. Give no reason for a refusal.
- * Nobody suspends, but never silently deletes, the recipient's explicit grants.
+ * Nobody suspends, but never silently deletes, the recipient's explicit grants. It closes the door to new
+ * calls only: a call already running goes on while nothing else (a block, the friendship or the grant) ends it.
  */
-export function decideFriendCall(pair: CallPair | null) {
+export function decideFriendCall(pair: CallPair | null, running = false) {
   if (!pair || callBlocked(pair)) return { allowed: false, allowedByMe: false } as const;
   const isFriend = pair.status === 'accepted';
-  if (pair.callFrom === 'friends' && (isFriend || pair.grantedByTarget)) {
+  if ((running || pair.callFrom === 'friends') && (isFriend || pair.grantedByTarget)) {
     return { allowed: true, allowedByMe: pair.grantedByMe, isFriend } as const;
   }
   return { allowed: false, allowedByMe: pair.grantedByMe } as const;

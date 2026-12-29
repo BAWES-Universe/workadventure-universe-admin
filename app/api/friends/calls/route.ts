@@ -18,6 +18,7 @@ export const POST = friendsRoute('/api/friends/calls', async (request: NextReque
   if (action !== 'check' && action !== 'allow' && action !== 'stop') throw new FriendsError('unknown_action', 400);
   const target = stringField(body.targetUuid);
   if (!target) throw new FriendsError('targetUuid is required', 400);
-  if (action === 'check') return checkFriendCall(me, target);
+  // Only the game service reaches this route, so only it says a call is already running.
+  if (action === 'check') return checkFriendCall(me, target, body.running === true);
   return changeGrant(me, target, action);
 });

@@ -37,7 +37,7 @@ async function standing(db: Db, me: string, other: string) {
 }
 
 /** Read one committed picture of both players, their grants, the recipient's choice and any block. */
-export async function checkFriendCall(me: Account, target: string) {
+export async function checkFriendCall(me: Account, target: string, running = false) {
   return prisma.$transaction(async (db) => {
     const other = await peer(db, me, target);
     if (!other) return decideFriendCall(null);
@@ -52,7 +52,7 @@ export async function checkFriendCall(me: Account, target: string) {
       callFrom: await audience(db, other.id),
       grantedByTarget: grants.some((grant) => grant.recipientId === other.id),
       grantedByMe: grants.some((grant) => grant.recipientId === me.id),
-    });
+    }, running);
     if (!decision.allowed) return decision;
     // A chat address can contain part of an email. Only return an address the caller supplied or one
     // already shared by the friends list. Do not send a missed call to an ambiguous destination.

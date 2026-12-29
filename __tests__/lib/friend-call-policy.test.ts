@@ -32,6 +32,15 @@ describe('Who can call you', () => {
     expect(decideFriendCall({ ...pair, callFrom: 'nobody', grantedByTarget: true, status: 'accepted' })).toEqual(denied);
   });
 
+  it('lets a running call go on under Nobody, but not past a block or a lost friendship', () => {
+    const closed = { ...pair, callFrom: 'nobody' as const };
+    expect(decideFriendCall({ ...closed, status: 'accepted' }, true).allowed).toBe(true);
+    expect(decideFriendCall({ ...closed, grantedByTarget: true }, true).allowed).toBe(true);
+    expect(decideFriendCall(closed, true)).toEqual(denied);
+    expect(decideFriendCall({ ...closed, status: 'blocked' }, true)).toEqual(denied);
+    expect(decideFriendCall({ ...closed, status: 'accepted', playerBlock: true }, true)).toEqual(denied);
+  });
+
   it('never distinguishes an unknown person, a stranger or either form of block', () => {
     const both = { ...pair, grantedByMe: true, grantedByTarget: true };
     expect(decideFriendCall(null)).toEqual(denied);
