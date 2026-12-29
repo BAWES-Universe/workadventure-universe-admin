@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
+    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), count: jest.fn() },
     $queryRaw: jest.fn(async () => [{ id: 'w' }]),
     $executeRaw: jest.fn(),
     $transaction: (run: (db: unknown) => Promise<unknown>) => run(prisma),
@@ -90,6 +90,9 @@ it.each(['../other', 'a/b', 'a?b', 'a#b', '%2e%2e'])('rejects an ambiguous room 
 });
 
 it('refuses to adopt an occupied address on a slug change', async () => {
+  // Nobody has opened this room, so only the address asked for has a file.
+  jest.mocked(fetch).mockImplementation(async (url) =>
+    elsewhere(url) || String(url).includes('/u/w/r/') ? notThere() : Response.json({ mapUrl }));
   (prisma.room.findUnique as jest.Mock).mockResolvedValueOnce(room).mockResolvedValueOnce(null);
   expect((await save({ slug: 'vacated' })).status).toBe(409);
   expect(fetch).toHaveBeenCalledWith(canonical.replace('/r/', '/vacated/'), expect.objectContaining({ method: 'HEAD' }));
@@ -112,8 +115,9 @@ it('never returns an obsolete address if the room identity guard fails', async (
   jest.mocked(fetch).mockResolvedValueOnce(Response.json({ maps: {} })).mockResolvedValueOnce(new Response(null, { headers: { 'x-powered-by': 'Express' }, status: 404 }));
   (prisma.room.update as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('Gone'), { code: 'P2025' }));
   const result = await openRoom();
-  expect(result.status).toBe(409);
-  expect((await result.json()).wamUrl).toBeUndefined();
+  const data = await result.json();
+  expect(data.code).toBe('ROOM_CHANGED');
+  expect(data.wamUrl).toBeUndefined();
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 
