@@ -374,7 +374,7 @@ export function CategoriesTab() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete category</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete "{deleteCategory?.name}"? This action cannot be undone.
+              Are you sure you want to delete &quot;{deleteCategory?.name}&quot;? This action cannot be undone.
               {deleteCategory && deleteCategory._count.templates > 0 && (
                 <span className="block mt-2 text-destructive">
                   This category has {deleteCategory._count.templates} template(s) and cannot be deleted.

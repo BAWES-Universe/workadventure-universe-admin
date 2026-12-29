@@ -15,6 +15,7 @@ import { lendAccess } from '@/lib/ai-key-lend';
 import { prisma } from '@/lib/db';
 import { effectiveBotVoice } from '@/lib/bot-voice';
 import { POST as reportKeyCall } from '@/app/api/voice/providers/[id]/health/route';
+import { REFUSED_IN_A_ROW_TO_DOWN } from '@/lib/ai-key-health';
 import { GET as getCredentials } from '@/app/api/voice/providers/[id]/credentials/route';
 import { matches, applyData } from '../../helpers/voice-provider-rows';
 
@@ -92,6 +93,8 @@ const provider = (changes: Row = {}): Row => ({
   speech: false,
   enabled: true,
   apiKeyEncrypted: 'iv:tag:data',
+  endpoint: null,
+  region: null,
   models: [{ id: 'nova', kind: 'recognition' }],
   ...changes,
 });
@@ -102,6 +105,8 @@ const voice = (changes: Row = {}): Row => ({
   speech: true,
   enabled: true,
   apiKeyEncrypted: 'iv:tag:data',
+  endpoint: null,
+  region: null,
   models: [{ id: 'v4', kind: 'speech' }],
   ...changes,
 });
@@ -309,7 +314,7 @@ describe('turning voice on and off', () => {
     universe.allowVoiceBots = false;
     const refused = await call(putVoice, 'PUT', { enabled: true });
     expect(refused.status).toBe(409);
-    expect((await refused.json()).error).toBe('This universe doesn\'t allow voice bots');
+    expect((await refused.json()).error).toBe('This universe doesn\'t allow voice Bricks');
     bot.voiceEnabled = true;
     expect((await call(putVoice, 'PUT', { enabled: false })).status).toBe(200);
     expect(bot.voiceEnabled).toBe(false);
@@ -404,9 +409,9 @@ describe('a bot that speaks on a key its maker lent', () => {
   it.each([
     ['isn\'t lent to this universe', () => { lends = []; }],
     ['was lent to another universe', () => { lends = [{ providerId: 'mouth', universeId: 'uni-2', models: null }]; }],
-    ['belongs to someone who didn\'t make the bot', () => { providers = [provider(), key({ ownerId: 'u-other' })]; }],
-    ['belongs to a bot with no maker', () => { bot.createdById = null; }],
-    ['is lent by a maker who can no longer manage bots there', () => { (lendAccess as jest.Mock).mockResolvedValue(null); }],
+    ['belongs to someone who didn\'t make the Brick', () => { providers = [provider(), key({ ownerId: 'u-other' })]; }],
+    ['belongs to a Brick with no maker', () => { bot.createdById = null; }],
+    ['is lent by a maker who can no longer manage Bricks there', () => { (lendAccess as jest.Mock).mockResolvedValue(null); }],
     ['is lent without the model the profile names', () => { lends = [lend(['speech:other'])]; }],
   ])('refuses to publish with a key that %s', async (_name, arrange) => {
     lentVoice();
@@ -503,8 +508,12 @@ describe('a bot whose key stopped working', () => {
   afterEach(() => jest.useRealTimers());
 
   it('replies in text, with since when and why, and keeps voice turned on', async () => {
+    // The company still takes the key: a 402 marks it Down only after several in a row
+    jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
+    // A saved key always names its company
+    providers[1].adapter = 'elevenlabs';
     expect(await active()).toMatchObject({ speaks: true, down: null });
-    await report('mouth', { part: 'speech', ok: false, status: 402 });
+    for (let n = 0; n < REFUSED_IN_A_ROW_TO_DOWN; n++) await report('mouth', { part: 'speech', ok: false, status: 402 });
     expect(await active()).toMatchObject({ speaks: false, reason: 'key-down', profile: null, down: { since: NOW.toISOString(), reason: 'credit' } });
     expect(bot.voiceEnabled).toBe(true);
     expect(bot.voiceRevision).toBe(1);

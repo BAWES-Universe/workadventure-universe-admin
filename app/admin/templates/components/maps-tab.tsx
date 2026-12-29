@@ -513,7 +513,7 @@ export function MapsTab() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete map</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete "{deleteMap?.name}"? This action cannot be undone.
+              Are you sure you want to delete &quot;{deleteMap?.name}&quot;? This action cannot be undone.
               {deleteMap && deleteMap._count.rooms > 0 && (
                 <span className="block mt-2 text-destructive">
                   This map has {deleteMap._count.rooms} room(s) and cannot be deleted.

@@ -492,7 +492,7 @@ export async function PATCH(
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
     }
     if (error instanceof Error && error.message === 'NotFound') {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
     if (error instanceof z.ZodError) {
       return NextResponse.json(
@@ -571,7 +571,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
     }
     if (error instanceof Error && error.message === 'NotFound') {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
     console.error('Error deleting MCP server:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders(request) });

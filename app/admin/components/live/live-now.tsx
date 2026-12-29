@@ -200,7 +200,7 @@ function Note() {
 
 /** "1 bot", "21 bots", kept on one line. */
 export function botsText(bots: number): string {
-  return `${bots}\u00a0${bots === 1 ? 'bot' : 'bots'}`;
+  return `${bots}\u00a0${bots === 1 ? 'Brick' : 'Bricks'}`;
 }
 
 /** "A, B, C and D"; past four rooms, the first three and how many more. */
@@ -322,7 +322,7 @@ export function LiveNowView({ view, layout }: { view: LiveView; layout: Layout }
         action={layout === 'all' ? null : { href: '/admin/live#people', label: 'See all' }}
       />
       {people.length === 0 ? (
-        <p className={styles.empty}>Only guests and bots here right now.</p>
+        <p className={styles.empty}>Only guests and Bricks here right now.</p>
       ) : (
         <ul className={styles.people} id={layout === 'all' ? 'people' : undefined}>
           {people.slice(0, peopleLimit).map((person) => (
