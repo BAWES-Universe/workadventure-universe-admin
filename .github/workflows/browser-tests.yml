@@ -1,0 +1,38 @@
+name: Browser tests
+
+# Tests that need a real browser (they are skipped unless BROWSER_TEST=yes).
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop]
+
+# A pull request's new commit cancels its older run, so runners are not spent on commits nobody is
+# waiting for. A push to develop has a group to itself and always finishes.
+concurrency:
+  group: browser-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  browser-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: postgresql://unused:unused@localhost:5432/unused
+      BROWSER_TEST: 'yes'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          cache: 'npm'
+      - run: npm ci --ignore-scripts
+      - run: npx prisma generate --schema=prisma/schema.prisma
+      - run: npx playwright install --with-deps chromium firefox webkit
+      - run: npx jest __tests__/browser
+      # A browser has to say when it stopped a page, or its reader gets an empty frame: Firefox, and Safari's engine
+      - run: BROWSER_ENGINE=firefox npx jest __tests__/browser/stopped-page
+      - run: BROWSER_ENGINE=webkit npx jest __tests__/browser/stopped-page

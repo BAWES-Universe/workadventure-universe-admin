@@ -2,8 +2,7 @@
  * The address of a private artifact's file holds its pass (game #1994). Nothing about a request for one is traced, and
  * an error that happens while serving one is reported without the pass.
  */
-import {
-  scrubKeyRequest, isPrivateFileTrace, scrubPrivateAddress, tracesSamplerAt, withoutPass } from '@/lib/sentry-private';
+import { isPrivateFileTrace, scrubKeyRequest, scrubPrivateAddress, tracesSamplerAt, withoutPass } from '@/lib/sentry-private';
 
 const PASS = 'q3J8mZ0kV1xY2wT4uS6rP8oN0lK2jH4gF6dS8aQ0zX1';
 const ORIGIN = 'https://orbit.example.test';
@@ -99,5 +98,25 @@ describe('signing in again before linking a device', () => {
   it('sends an error without the sign-in service’s answer in the address', () => {
     const event = { request: { url: 'https://orbit.example.test/api/me/devices/confirm/callback?code=abc&state=def', query_string: 'code=abc&state=def' } };
     expect(JSON.stringify(scrubKeyRequest(event))).not.toContain('abc');
+  });
+});
+
+describe('a Brick’s look at its computer (file names and searched words are in the body)', () => {
+  const url = 'https://orbit.example.test/api/bots/abc/computer-look';
+
+  it('is never traced', () => {
+    const inheritOrSampleWith = jest.fn(() => 1);
+    for (const context of [{ name: 'POST /api/bots/[id]/computer-look' }, { normalizedRequest: { url } }, { attributes: { 'http.target': '/api/bots/abc/computer-look' } }]) {
+      expect(tracesSamplerAt(1)({ ...context, inheritOrSampleWith })).toBe(0);
+    }
+    expect(inheritOrSampleWith).not.toHaveBeenCalled();
+  });
+
+  it('an error about it, and a breadcrumb of a call to it, carry no body', () => {
+    const event = scrubKeyRequest({
+      request: { url, data: '{"query":"my password"}', query_string: 'x', headers: {}, cookies: {} },
+      breadcrumbs: [{ data: { url, request_body: '{"path":"taxes.pdf"}' } }],
+    });
+    expect(JSON.stringify(event)).not.toMatch(/password|taxes/);
   });
 });

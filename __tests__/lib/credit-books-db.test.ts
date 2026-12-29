@@ -11,7 +11,7 @@ type Report = { kind: string; error?: string; checks: { name: string; ok: boolea
 let report: Report;
 
 beforeAll(() => {
-  const run = spawnSync(path.join(process.cwd(), 'node_modules/.bin/tsx'), [path.join(__dirname, '../helpers/run-credit-books.ts')], { encoding: 'utf8', timeout: 540_000, maxBuffer: 64 * 1024 * 1024 });
+  const run = spawnSync(path.join(process.cwd(), 'node_modules/.bin/tsx'), [path.join(__dirname, '../helpers/run-credit-books.ts')], { env: process.env, encoding: 'utf8', timeout: 540_000, maxBuffer: 64 * 1024 * 1024 });
   const last = (run.stdout ?? '').trim().split('\n').pop() ?? '';
   // A scenario process that did not start, timed out or exited badly is a failure with its own words, never a report to be parsed
   if (run.error || run.status !== 0) {
