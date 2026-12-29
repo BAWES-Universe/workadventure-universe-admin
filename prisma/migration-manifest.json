@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261227140400_nearby_shared_listed_file_index",
-    "count": 274,
+    "lastMigration": "20261227150000_bot_file_removal_lists_end",
+    "count": 277,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -443,6 +443,7 @@
       "20261225120000_brick_counting",
       "20261225180000_brick_waited",
       "20261225210000_computer_job_ended_by_update",
+      "20261225220000_artifact_card_pictures",
       "20261226160000_held_friend_request_reason",
       "20261226160100_held_friend_request_ignored",
       "20261226200000_player_block_order",
@@ -450,7 +451,9 @@
       "20261227140100_bot_files_file_id_index",
       "20261227140200_bot_files_url_file_index",
       "20261227140300_nearby_shared_link_file_index",
-      "20261227140400_nearby_shared_listed_file_index"
+      "20261227140400_nearby_shared_listed_file_index",
+      "20261227145000_brick_run_told_event",
+      "20261227150000_bot_file_removal_lists_end"
     ]
   }
 }

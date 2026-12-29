@@ -1501,6 +1501,10 @@ model BrickItemRun {
   // How the run was to be reported, kept with the delivery (what a goal that reached its outcome said, its progress, whether it waits): a
   // run handed out again after a restart reports that, not a plain "said". Null for a reminder and for a run from before this.
   deliveredReport  Json?     @map("delivered_report")
+  /// The chat event of the message that told the person about this failed run (the `told` call). Null for a run nobody was told about.
+  toldEventId      String?   @map("told_event_id") @db.VarChar(255)
+  /// What the run's message was, in a few words, for its row in "Everything Brick did".
+  headline         String?   @db.VarChar(120)
   /// Set when that message left news for the next one, to the report's own outcome. Kept beside the report, which an older Orbit reads strictly.
   deliveredMore    String?   @map("delivered_more") @db.VarChar(10)
   /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.
@@ -2481,7 +2485,7 @@ model BotsAiUsage {
   reasoningTokens  Int?    @map("reasoning_tokens")
   // Millionths of a dollar. Empty when the price is unknown (costBasis 'unknown'); 0 is a real zero (an own computer).
   costMicros       Int?    @map("cost_micros")
-  // priced (from the price list), provider (the provider said what it cost), override (a super admin's own rate), own_computer, unknown
+  // priced (from the price list), provider (the provider said what it cost), override (a super admin's own rate), own_computer, unknown, estimated (a stopped call, priced from what had been said and written)
   costBasis        String? @map("cost_basis") @db.VarChar(20)
   // Where the prices came from (models.dev, openrouter, ...) and which version of that list, so a cost can be checked by hand later
   priceSource      String? @map("price_source") @db.VarChar(60)
@@ -3366,6 +3370,8 @@ model BotFileRemoval {
   // Listed by itself (a Forget, days up, a refused add) rather than asked for: it also waits while a list of what was
   // shared nearby names it
   waitsForLists Boolean @default(false) @map("waits_for_lists")
+  // Until when a list can hold it, set for the files of a deleted room bot; empty is for as long as a list names it
+  listsHoldUntil DateTime? @map("lists_hold_until")
   // First handed to the bot server: from then on nothing may come to name the stored file
   handedAt      DateTime? @map("handed_at")
   // Confirmed gone: the row stays, so nothing comes to name the stored file again
