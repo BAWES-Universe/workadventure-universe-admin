@@ -158,6 +158,12 @@ async function answerAsksFromPools(tx: Tx, person: PersonFacts, now: Date): Prom
   }
 }
 
+/** The same for people whose asks were just opened again: one a shared amount meets (its own rules say which) is answered. */
+export async function answerFromSharedCredit(tx: Tx, personIds: string[], now: Date): Promise<void> {
+  if (personIds.length === 0 || !(await tx.creditLot.findFirst({ where: { subjectKey: { startsWith: 'pool:' }, covers: { has: 'instant_apps' } }, select: { id: true } }))) return;
+  for (const person of (await peopleFacts(tx, personIds)).values()) await answerAsksFromPools(tx, person, now);
+}
+
 type Issued = { lot: IssuedLot; skipped?: undefined } | { lot?: undefined; skipped: SkipReason | null };
 
 /**
