@@ -1,4 +1,6 @@
 -- A wait that goes on past the time it named is said once more, and after that only its card changes
+SET lock_timeout = '5s';
+
 ALTER TABLE "brick_items"
   ADD COLUMN "held_times" INTEGER NOT NULL DEFAULT 0,
   ADD COLUMN "held_told_until" TIMESTAMP(3),
@@ -8,6 +10,8 @@ ALTER TABLE "brick_items"
   ADD COLUMN "held_go_on_ref" TEXT,
   -- The tap that last said "Go on", so that the same tap asked again is answered and starts nothing more
   ADD COLUMN "held_go_on_key" VARCHAR(64);
+
+RESET lock_timeout;
 
 -- A wait already said before these columns was said once: it is said once more when the time it named has passed
 UPDATE "brick_items"

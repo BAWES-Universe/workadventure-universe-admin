@@ -58,6 +58,8 @@ export interface GoalUsage {
   replies: { perWindow: number; exception: boolean; extra: boolean; windowHours: number };
   runsToday: { used: number; max: number };
   waiting: WaitingItem[];
+  /** How many more wait past the ones in `waiting`. */
+  moreWaiting: number;
   /** Bricks on the person's own key: nothing they do is counted here. */
   ownKeyBricks: { id: string; name: string }[];
   /** The newest runs, up to what a page shows. */
@@ -131,7 +133,6 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   const forWord: WaitingItem[] = [];
   const forUsage: WaitingItem[] = [];
   for (const item of held) {
-    if (forWord.length + forUsage.length >= LISTED && (forWord.length >= LISTED || item.heldSince === null)) continue;
     const row = { itemId: item.id, brickId: item.botId, brickName: item.bot.name, kind: item.kind, words: item.words };
     if (!(await onUniverse(item.bot))) {
       // It was held on Universe AI and its Brick has since moved to an account of theirs: until "Go on" nothing hands it out
@@ -147,7 +148,8 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     forUsage.push({ ...row, reason, eligibleAt: standing.noUsage ? null : eligible?.toISOString() ?? null });
   }
   // What needs their word comes first: it is the one thing here that only they can move
-  const waiting = [...forWord, ...forUsage].slice(0, LISTED);
+  const everyWait = [...forWord, ...forUsage];
+  const waiting = everyWait.slice(0, LISTED);
 
   // A Brick whose own key is down and set to use Universe AI is counted here like any other
   const onOwnKey: { id: string; name: string }[] = [];
@@ -166,6 +168,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     replies: { perWindow: perWindow * (extra?.multiplier ?? 1), exception: perWindow !== limits.signedIn, extra: extra !== null && (extra.noLimit || (extra.multiplier ?? 1) > 1), windowHours: limits.windowHours },
     runsToday: { used: today, max: brickLimits.runsPerDay },
     waiting,
+    moreWaiting: everyWait.length - waiting.length,
     ownKeyBricks: onOwnKey,
     runs: listed.runs,
     moreRuns: { runs: listed.allRuns - listed.runs.length, steps: listed.allSteps - listed.runs.reduce((sum, run) => sum + run.steps, 0) },

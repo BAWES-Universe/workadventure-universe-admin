@@ -192,6 +192,17 @@ run('goals and tasks on the Usage page', () => {
     expect((await goalUsage(tara.id)).split).toEqual(before);
   });
 
+  it('says how many more wait than the list holds', async () => {
+    const vera = await person('vera');
+    await openWindow(vera);
+    await replies(vera, total);
+    await prisma.brickItem.createMany({
+      data: Array.from({ length: 52 }, () => ({ ownerId: vera.id, botId: vera.brickId, kind: 'watch' as const, words: 'Check my inbox', cadence: { type: 'every', minutes: 60 }, timeZone: 'Asia/Kuwait', nextDueAt: new Date(), heldSince: new Date() })),
+    });
+    const now = await goalUsage(vera.id);
+    expect([now.waiting.length, now.moreWaiting]).toEqual([50, 2]);
+  });
+
   it('lists what needs the person’s word before what only waits for usage', async () => {
     const yara = await person('yara');
     await openWindow(yara);
