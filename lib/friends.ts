@@ -3,7 +3,7 @@ import { prisma } from './db';
 import { effectiveRules, parseHouseRules, placesAt, reach, strictest } from './house-rules';
 import { fetchPresenceSnapshot } from './live-presence';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
-import { forgetMet, lockAccounts, lockPair, metWith } from './people-met';
+import { lockAccounts, metWith } from './people-met';
 import { parsePlayUri } from './utils';
 import { wokaTexturesForMany } from './woka-avatar';
 import { visibleStamps } from './passport';
@@ -586,10 +586,8 @@ export async function applyFriendAction(
       notices.length = 0;
       const { user1Id, user2Id } = orderedPair(me.id, target.id);
       await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`friends:${user1Id}:${user2Id}`}, 0))`;
-      // A Block also ends "you've met": it takes turns with a bubble being recorded, and holds both accounts before it
-      // touches a row, so it never deadlocks with an account deletion
+      // A Block holds both accounts before it touches a row, so it never deadlocks with an account deletion
       if (blocking) {
-        await lockPair(db, me.id, target.id);
         if ((await lockAccounts(db, [me.id, target.id])).size < 2) throw new FriendsError('player_not_found', 404);
       }
       return runAction(db, me, target, action, reason, keptOut, notices, choice);
@@ -880,8 +878,6 @@ async function runAction(
       await db.friendship.deleteMany({ where: { ...pair, status: 'accepted' } });
       return 'none';
     case 'block':
-      // A Block of any kind ends "you've met", in the same change: both happen or neither does
-      await forgetMet(me.id, target.id, db);
       if (current === 'blocked_by_me') return current;
       await db.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
       // The pair's one row is theirs when they blocked first: yours is kept beside it
@@ -907,7 +903,6 @@ async function runAction(
       return 'none';
     case 'block_requests':
       await chooseEveryday(db, me, target, true, choice.chosenAt, choice);
-      await forgetMet(me.id, target.id, db);
       // Waiting requests end: theirs stays on their screen only, yours is taken back
       await hold(db, target.id, me.id);
       await db.friendship.deleteMany({ where: { ...pair, status: { in: OPEN_REQUEST } } });

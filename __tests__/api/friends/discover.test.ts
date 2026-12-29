@@ -9,11 +9,15 @@ import { MET_KEEP_DAYS } from '@/lib/people-met';
 import { startPeopleMetSweep, stopPeopleMetSweep } from '@/lib/people-met-sweep';
 import { newFriendCode } from '@/lib/friends-discover';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
+import { findAccount } from '@/lib/friends';
+import { lookUpPeople } from '@/lib/brick-people';
 import { addUser, db } from '../../helpers/friends-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/friends-db').fakePrisma }));
 jest.mock('@/lib/push-messages', () => ({ notifyFriendRequest: jest.fn(), notifyFriendAccepted: jest.fn() }));
 jest.mock('@/lib/woka-avatar', () => ({ wokaTexturesForMany: jest.fn() }));
+// What a passport shows is its own rule: here it shows nothing
+jest.mock('@/lib/passport', () => ({ visibleStamps: jest.fn(async () => []) }));
 
 const BASE = 'http://localhost:3333/api/friends';
 const TOKEN = 'test-admin-token';
@@ -124,22 +128,17 @@ describe('/api/friends met, link and message-first', () => {
     expect(db.met).toEqual([expect.objectContaining({ user1Id: 'a', user2Id: 'c' })]);
   });
 
-  it('a block deletes the meeting and stops new ones, either way', async () => {
+  it('a People list Block deletes no meeting, and lists neither to the other', async () => {
     await meet('a', ['b']);
     await action('b', 'a', 'block');
-    expect(db.met).toHaveLength(0);
-    expect((await meet('a', ['b'])).body).toEqual({ kept: 0 });
-    expect((await meet('b', ['a'])).body).toEqual({ kept: 0 });
+    expect(db.met).toHaveLength(1);
+    expect((await meet('a', ['b'], LIBRARY)).body).toEqual({ kept: 1 });
+    expect(db.met).toEqual([expect.objectContaining({ playUri: LIBRARY })]);
     expect((await addScreen('a')).people).toEqual([]);
-  });
-
-  it('blocking again, from either side, deletes a meeting that was left behind', async () => {
-    await action('b', 'a', 'block');
-    for (const [from, to] of [['b', 'a'], ['a', 'b']]) {
-      db.met.push({ user1Id: 'a', user2Id: 'b', playUri: HALL, metAt: new Date() });
-      await action(from, to, 'block');
-      expect(db.met).toHaveLength(0);
-    }
+    expect((await addScreen('b')).people).toEqual([]);
+    await action('b', 'a', 'unblock');
+    expect((await addScreen('a')).people).toHaveLength(1);
+    expect((await addScreen('b')).people).toHaveLength(1);
   });
 
   it('having met counts for "People I\'ve met or share a world with", and shows on the request', async () => {
@@ -152,24 +151,79 @@ describe('/api/friends met, link and message-first', () => {
     expect(JSON.stringify(incoming)).not.toContain(':chat');
   });
 
-  it('the everyday Block deletes the meeting and stops new ones, until it is lifted', async () => {
+  it('the everyday Block keeps recording the meeting, and leaves it off the list of whoever made it only', async () => {
     await meet('a', ['b']);
     await everyday('b', 'a', 'block_requests');
-    expect(db.met).toHaveLength(0);
-    expect((await meet('a', ['b'])).body).toEqual({ kept: 0 });
-    expect((await meet('b', ['a'])).body).toEqual({ kept: 0 });
+    expect(db.met).toHaveLength(1);
+    expect((await meet('b', ['a'], LIBRARY)).body).toEqual({ kept: 1 });
+    expect((await addScreen('a')).people).toEqual([expect.objectContaining({ uuid: 'uuid-b', room: 'Library' })]);
+    expect((await addScreen('b')).people).toEqual([]);
     await everyday('b', 'a', 'unblock_requests');
-    expect((await meet('a', ['b'])).body).toEqual({ kept: 1 });
+    expect((await addScreen('b')).people).toEqual([expect.objectContaining({ uuid: 'uuid-a', room: 'Library' })]);
   });
 
-  it('never lists someone across a Block whose meeting is still there', async () => {
-    // As an Orbit from before meetings were kept would leave it during a deploy
-    for (const kind of ['requests', 'person']) {
+  /**
+   * Everything Alice is shown about Bilal, who takes requests from people he has met or shares a world with: before and
+   * after she asks him, with Bilal's Block of her or with none. Times are left out, they differ from run to run.
+   */
+  async function aliceSees(block: 'block_requests' | 'block' | null, metFirst: boolean) {
+    db.reset();
+    addUser('a', 'Alice');
+    addUser('b', 'Bilal');
+    db.rooms.push({ universe: 'bawes', universeName: 'Bawes', world: 'hub', worldName: 'Hub', slug: 'hall', name: 'Main Hall' });
+    db.rooms.push({ universe: 'bawes', universeName: 'Bawes', world: 'hub', worldName: 'Hub', slug: 'library', name: 'Library' });
+    await post(putSettings, '/settings', { userUuid: 'uuid-b', settings: { friendRequestsFrom: 'shared_world' } }, auth, 'PUT');
+    const code = (await addScreen('b')).linkCode;
+    if (metFirst) await meet('a', ['b']);
+    if (block === 'block') await action('b', 'a', 'block');
+    if (block === 'block_requests') await everyday('b', 'a', 'block_requests');
+    const bubble = (await meet('a', ['b'], LIBRARY)).body;
+
+    const screens = async () => {
+      const { readAt, ...friends } = (await get(list, '', { userUuid: 'uuid-a' })).body;
+      expect(readAt).toEqual(expect.any(Number));
+      const card = (await get(openLink, '/link', { code, userUuid: 'uuid-a' })).body;
+      const met = (await addScreen('a')).people;
+      const brick = await lookUpPeople((await findAccount('uuid-a'))!, 'Bilal');
+      return JSON.parse(JSON.stringify({ friends, card, met, brick }).replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, 'time'));
+    };
+    const before = await screens();
+    const asked = await action('a', 'b', 'request');
+    const after = await screens();
+    return { bubble, before, asked, after };
+  }
+
+  it.each([true, false])('shows someone under an everyday Block just what they would see without it (met before: %s)', async (metFirst) => {
+    const without = await aliceSees(null, metFirst);
+    // Without the Block all of it is there, so the comparison below compares something
+    expect(without.before.met).toEqual([expect.objectContaining({ uuid: 'uuid-b', room: 'Library', relationship: 'none' })]);
+    expect(without.before.brick.people).toEqual([expect.objectContaining({ canAsk: true })]);
+    expect(without.asked).toEqual({ status: 200, body: { relationship: 'request_sent' } });
+    expect(await aliceSees('block_requests', metFirst)).toEqual(without);
+  });
+
+  it.each([true, false])('answers someone under a People list Block as without it, and lists neither to the other (met before: %s)', async (metFirst) => {
+    const without = await aliceSees(null, metFirst);
+    const blocked = await aliceSees('block', metFirst);
+    expect(blocked.bubble).toEqual(without.bubble);
+    expect(blocked.asked).toEqual(without.asked);
+    for (const when of ['before', 'after'] as const) {
+      expect(blocked[when].card).toEqual(without[when].card);
+      expect(blocked[when].friends).toEqual(without[when].friends);
+      // As search leaves such a pair out, so do the people met and a Brick
+      expect(blocked[when].met).toEqual([]);
+      expect(blocked[when].brick.people).toEqual([]);
+    }
+  });
+
+  it('leaves off a list what each Block hides there', async () => {
+    // Stored as they are, without the steps a Block takes
+    for (const [kind, seenByBlocked] of [['requests', 1], ['person', 0]] as const) {
       db.playerBlocks.length = 0;
       db.met.length = 0;
       db.playerBlocks.push({ blockerId: 'b', blockedId: 'a', kind, createdAt: new Date() } as (typeof db.playerBlocks)[number]);
       db.met.push({ user1Id: 'a', user2Id: 'b', playUri: HALL, metAt: new Date() });
-      expect((await addScreen('a')).people).toEqual([]);
+      expect((await addScreen('a')).people).toHaveLength(seenByBlocked);
       expect((await addScreen('b')).people).toEqual([]);
     }
   });
@@ -213,10 +267,17 @@ describe('/api/friends met, link and message-first', () => {
     expect((await get(openLink, '/link', { code: '../x' })).body.found).toBe(false);
   });
 
-  it('a friend link reads as missing across a block', async () => {
+  it('a friend link reads as missing to whoever made a People list Block, and as before to the other', async () => {
     const code = (await addScreen('a')).linkCode;
+    const theirs = (await addScreen('b')).linkCode;
     await action('a', 'b', 'block');
-    expect((await get(openLink, '/link', { code, userUuid: 'uuid-b' })).body).toEqual(expect.objectContaining({ found: false, name: null }));
+    expect((await get(openLink, '/link', { code, userUuid: 'uuid-b' })).body).toEqual(
+      expect.objectContaining({ found: true, name: 'Alice', relationship: 'none' }),
+    );
+    expect((await get(openLink, '/link', { code: theirs, userUuid: 'uuid-a' })).body).toEqual(expect.objectContaining({ found: false, name: null }));
+    // Also when the other blocks back
+    await action('b', 'a', 'block');
+    expect((await get(openLink, '/link', { code: theirs, userUuid: 'uuid-a' })).body.found).toBe(false);
   });
 
   it('gives a chat ID for "Message first" only to the person asked, while the request waits', async () => {

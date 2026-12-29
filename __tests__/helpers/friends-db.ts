@@ -245,6 +245,7 @@ export const fakePrisma = {
     }),
   },
   visitCard: {
+    findMany: jest.fn(async ({ where }: { where: Where }) => db.visitCards.filter((card) => matches(card, where))),
     findUnique: jest.fn(async ({ where }: { where: { userId: string } }) =>
       db.visitCards.find((card) => card.userId === where.userId) ?? null),
   },

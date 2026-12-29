@@ -2,8 +2,8 @@
  * @jest-environment node
  */
 /**
- * "People you've met" against a real database: a block and a bubble recorded at the same moment never leave the meeting
- * behind, the block and the deletion happen together, and old meetings are swept. Runs only with ROLES_DB_TEST=yes and a
+ * "People you've met" against a real database: a Block keeps the meeting and takes turns with account deletion, and old
+ * meetings are swept. Runs only with ROLES_DB_TEST=yes and a
  * DATABASE_URL to a migrated throwaway database:
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/people-met-db.test.ts
@@ -11,8 +11,9 @@
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { applyFriendAction, findAccount } from '@/lib/friends';
-import { recordMet } from '@/lib/friends-discover';
-import { MET_KEEP_DAYS, forgetOldMet, lockPair } from '@/lib/people-met';
+import { listMet, recordMet } from '@/lib/friends-discover';
+import { MET_KEEP_DAYS, forgetOldMet } from '@/lib/people-met';
+import { PEOPLE_PREFERENCE_KEYS } from '@/lib/people-settings';
 
 jest.mock('@/lib/push-messages', () => ({ notifyFriendRequest: jest.fn(), notifyFriendAccepted: jest.fn() }));
 
@@ -52,70 +53,45 @@ run('people met against a real database', () => {
     await prisma.$disconnect();
   });
 
-  it('a bubble recorded while a block is being made waits for it, and keeps nothing', async () => {
-    let recording: Promise<number> | undefined;
-    let settled = false;
-    await prisma.$transaction(async (tx) => {
-      await lockPair(tx, ids.a, ids.b);
-      await tx.friendship.create({ data: { ...pair(), status: 'blocked', requestedById: ids.b } });
-      recording = recordMet(uuids.a, [uuids.b], HALL).finally(() => {
-        settled = true;
-      });
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      expect(settled).toBe(false);
-    });
-    await expect(recording).resolves.toBe(0);
-    expect(await meetings()).toBe(0);
-  });
-
-  it('never leaves a meeting behind a block, whichever comes first', async () => {
+  it.each(['block', 'block_requests'] as const)('a Block and a bubble at the same moment both go through, and the meeting is kept (%s)', async (action) => {
     for (let round = 0; round < 10; round++) {
       await prisma.friendship.deleteMany({ where: pair() });
-      await Promise.all([
-        recordMet(uuids.a, [uuids.b], HALL),
-        account('b').then(async (b) => applyFriendAction(b, await account('a'), 'block')),
-      ]);
-      expect(await meetings()).toBe(0);
-    }
-  });
-
-  it('never leaves a meeting behind the everyday Block, whichever comes first', async () => {
-    for (let round = 0; round < 10; round++) {
       await prisma.playerBlock.deleteMany({ where: blocksBetween() });
-      await Promise.all([
+      await prisma.personMet.deleteMany({ where: pair() });
+      const [kept] = await Promise.all([
         recordMet(uuids.a, [uuids.b], HALL),
-        account('b').then(async (b) => applyFriendAction(b, await account('a'), 'block_requests')),
+        account('b').then(async (b) => applyFriendAction(b, await account('a'), action)),
       ]);
-      expect(await meetings()).toBe(0);
+      expect(kept).toBe(1);
+      expect(await meetings()).toBe(1);
     }
-    // Nor is one recorded while it stands, from either side
-    await expect(recordMet(uuids.a, [uuids.b], HALL)).resolves.toBe(0);
-    await expect(recordMet(uuids.b, [uuids.a], HALL)).resolves.toBe(0);
-    await applyFriendAction(await account('b'), await account('a'), 'unblock_requests', null, { seen: new Date(Date.now() + 1000) });
-    await expect(recordMet(uuids.a, [uuids.b], HALL)).resolves.toBe(1);
   });
 
-  it('does not save a block whose meeting could not be deleted', async () => {
-    await recordMet(uuids.a, [uuids.b], HALL);
-    // The delete fails for this pair only.
-    await prisma.$executeRawUnsafe(`CREATE FUNCTION met_no_delete_${tag}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''no''; END'`);
-    await prisma.$executeRawUnsafe(`CREATE TRIGGER met_no_delete BEFORE DELETE ON "people_met" FOR EACH ROW WHEN (OLD."user1_id" = '${pair().user1Id}') EXECUTE FUNCTION met_no_delete_${tag}()`);
+  it.each(['block', 'block_requests'] as const)('keeps what the request rule needs across a Block (%s)', async (action) => {
+    await prisma.userPreference.create({ data: { userId: ids.b, key: PEOPLE_PREFERENCE_KEYS.friendRequestsFrom, value: 'shared_world' } });
     try {
-      await expect(applyFriendAction(await account('a'), await account('b'), 'block')).rejects.toThrow();
-      expect(await prisma.friendship.count({ where: pair() })).toBe(0);
+      // Met before the Block, and again while it stands
+      await recordMet(uuids.a, [uuids.b], HALL);
+      await applyFriendAction(await account('b'), await account('a'), action);
+      expect(await meetings()).toBe(1);
+      await expect(recordMet(uuids.a, [uuids.b], `${HALL}-2`)).resolves.toBe(1);
+      expect(await prisma.personMet.findMany({ where: pair() })).toEqual([expect.objectContaining({ playUri: `${HALL}-2` })]);
+      await expect(applyFriendAction(await account('a'), await account('b'), 'request')).resolves.toBe('request_sent');
+      expect((await listMet(await account('b'))).map((person) => person.uuid)).toEqual([]);
+      expect((await listMet(await account('a'))).map((person) => person.uuid)).toEqual(action === 'block' ? [] : [uuids.b]);
     } finally {
-      await prisma.$executeRawUnsafe('DROP TRIGGER met_no_delete ON "people_met"');
-      await prisma.$executeRawUnsafe(`DROP FUNCTION met_no_delete_${tag}()`);
+      await prisma.userPreference.deleteMany({ where: { userId: ids.b } });
+      await prisma.heldFriendRequest.deleteMany({ where: { fromId: ids.a } });
     }
-    await expect(applyFriendAction(await account('a'), await account('b'), 'block')).resolves.toBe('blocked_by_me');
-    expect(await meetings()).toBe(0);
   });
 
   /** Starts `work` while the pair is held, changes the rows from another connection, then lets go. */
   async function whileHeld<T>(work: () => Promise<T>, change: () => Promise<unknown>): Promise<T> {
     let running: Promise<T> | undefined;
     await prisma.$transaction(async (tx) => {
-      await lockPair(tx, ids.a, ids.b);
+      // The turn every change to the pair takes (lib/friends.ts)
+      const { user1Id, user2Id } = pair();
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`friends:${user1Id}:${user2Id}`}, 0))`;
       running = work();
       running.catch(() => undefined);
       await new Promise((resolve) => setTimeout(resolve, 300));

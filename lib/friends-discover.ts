@@ -13,7 +13,7 @@ import {
   type Relationship,
   type WokaLayers,
 } from './friends';
-import { blockedEitherWay, metCutoff, saveMet } from './people-met';
+import { hiddenFromMet, metCutoff, saveMet } from './people-met';
 import { wokaTexturesForMany } from './woka-avatar';
 
 /** Ways to find someone you know: the people you've met, your friend link, and writing to someone who asked you. */
@@ -35,8 +35,8 @@ function roomLink(playUri: string): string | null {
 }
 
 /**
- * `userUuid` joined a bubble with `otherUuids` in the room `playUri`. Kept for signed-in players only, and never for
- * a pair where one blocked the other. Returns how many pairs were kept.
+ * `userUuid` joined a bubble with `otherUuids` in the room `playUri`. Kept for signed-in players only. Returns how
+ * many pairs were kept.
  */
 export async function recordMet(userUuid: string, otherUuids: string[], playUri: string): Promise<number> {
   const link = roomLink(playUri);
@@ -74,8 +74,7 @@ export async function listMet(me: Account): Promise<MetPerson[]> {
     select: { user1Id: true, user2Id: true, status: true, requestedById: true },
   });
   const rowFor = new Map(friendships.map((row) => [row.user1Id === me.id ? row.user2Id : row.user1Id, row]));
-  // A Block deletes the meeting; one stored by an Orbit that did not know of meetings still hides it
-  const blocked = await blockedEitherWay(me.id);
+  const hidden = await hiddenFromMet(me.id);
   const held = await prisma.heldFriendRequest.findMany({ where: { fromId: me.id }, select: { toId: true } });
   const heldFor = new Set(held.map((one) => one.toId));
   // A held request reads as sent, as it does everywhere else
@@ -87,7 +86,7 @@ export async function listMet(me: Account): Promise<MetPerson[]> {
     .map((row) => ({ ...row, otherId: row.user1Id === me.id ? row.user2Id : row.user1Id }))
     .filter((row) => {
       const relationship = shownFor(row.otherId);
-      return !blocked.has(row.otherId) && (relationship === 'none' || relationship === 'request_sent' || relationship === 'request_received');
+      return !hidden.has(row.otherId) && (relationship === 'none' || relationship === 'request_sent' || relationship === 'request_received');
     });
   const users = await prisma.user.findMany({
     where: { id: { in: met.map((row) => row.otherId) }, isGuest: false },
@@ -159,9 +158,10 @@ export interface FriendLinkCard {
 const NOT_FOUND: FriendLinkCard = { found: false, uuid: '', name: null, characterTextures: [], visitCardUrl: '', relationship: 'none' };
 
 /**
- * The card behind a friend link: what their player card in the game shows, never their email or chat ID. A People
- * list Block either way reads as no such link. The everyday Block changes nothing here: the blocked person is never
- * told, so a request of theirs that is held reads as sent. `viewerUuid` is empty for a guest.
+ * The card behind a friend link: what their player card in the game shows, never their email or chat ID. It reads as
+ * no such link to a viewer who has the owner under their own People list Block. A Block by the owner changes nothing
+ * here: the blocked person is never told, and a request of theirs that is held reads as sent. `viewerUuid` is empty
+ * for a guest.
  */
 export async function openFriendLink(code: string, viewerUuid: string | null): Promise<FriendLinkCard> {
   if (!FRIEND_CODE_PATTERN.test(code)) return NOT_FOUND;
@@ -176,9 +176,8 @@ export async function openFriendLink(code: string, viewerUuid: string | null): P
   let relationship: FriendLinkCard['relationship'] = 'none';
   if (viewer && viewer.id === owner.id) relationship = 'self';
   else if (viewer) {
-    const standing = await relationshipBetween(viewer, owner);
-    if (standing === 'blocked_by_me' || standing === 'blocked_by_them') return NOT_FOUND;
     relationship = await shownRelationship(viewer, owner);
+    if (relationship === 'blocked_by_me') return NOT_FOUND;
   }
   const visitCard = await prisma.visitCard.findUnique({ where: { userId: owner.id }, select: { userId: true } });
   const baseUrl = process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BASE_URL || process.env.BASE_URL || '';
