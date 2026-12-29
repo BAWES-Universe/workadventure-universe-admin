@@ -45,6 +45,8 @@ const tag = randomUUID().slice(0, 8);
 const finishWithAnswer = (jobId: string, at: number, answer: string, epoch?: number) => finishJobUnder(jobId, null, 'done', minutes(at), null, null, null, null, epoch, answer);
 const NOW = new Date('2026-11-15T12:00:00Z');
 const minutes = (n: number) => new Date(NOW.getTime() + n * 60_000);
+/** The read of a job by the check that started it. */
+const readAs = async (jobId: string, at: Date) => checkResultOf(jobId, (await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).runId, at);
 const people: string[] = [];
 let made = 0;
 const env = process.env.COMPUTER_PROVIDER;
@@ -236,12 +238,16 @@ run('goals and the computer', () => {
     const first = (await claimed(itemId, minutes(61)))!;
     const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(61));
     const jobId = started.ok ? started.job.id : '';
-    expect((await checkResultOf(jobId, minutes(62))).run).toEqual({ over: false, endedBy: null, answer: null });
+    expect((await readAs(jobId, minutes(62))).run).toEqual({ over: false, endedBy: null, answer: null });
     // A worker that does not own the job ends nothing and leaves no answer
     expect(await finishWithAnswer(jobId, 63, 'Someone else’s words', 7)).toMatchObject({ stale: true });
     expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).runAnswer).toBeNull();
     await finishWithAnswer(jobId, 63, 'KWD 96 on Pegasus. [[done]]');
-    expect((await checkResultOf(jobId, minutes(63))).run).toMatchObject({ over: true, answer: 'KWD 96 on Pegasus.' });
+    // Only for the run that started it
+    expect(await checkResultOf(jobId, 'another-run', minutes(63))).toEqual({});
+    expect(await checkResultOf(jobId, null, minutes(63))).toEqual({});
+    expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).checkReadAt).toBeNull();
+    expect((await readAs(jobId, minutes(63))).run).toMatchObject({ over: true, answer: 'KWD 96 on Pegasus.' });
     // A job asked for in chat keeps no answer for anyone
     const asked = await startJob({ botId: sara.brickId, personId: sara.id, title: 'For me' }, minutes(64));
     const askedId = asked.ok ? asked.job.id : '';
@@ -339,7 +345,7 @@ run('goals and the computer', () => {
   async function readAnswer(name: string) {
     const made = await checkJob(name);
     await finishWithAnswer(made.jobId, 63, 'KWD 96 on Pegasus.');
-    expect((await checkResultOf(made.jobId, minutes(64))).run?.answer).toBe('KWD 96 on Pegasus.');
+    expect((await readAs(made.jobId, minutes(64))).run?.answer).toBe('KWD 96 on Pegasus.');
     return made;
   }
   const reportOf = async (jobId: string, at: number) => (await reportsToTell(200, minutes(at))).find((one) => one.jobId === jobId);
@@ -420,7 +426,7 @@ run('goals and the computer', () => {
     // The server stopped: the lease is over and nothing has taken the run yet
     expect(await reportOf(jobId, 72)).toBeUndefined();
     expect((await claimDueRuns(minutes(75), 200)).find((one) => one.runId === runId)?.attempt).toBe(2);
-    expect((await checkResultOf(jobId, minutes(76))).run?.answer).toBe('KWD 96 on Pegasus.');
+    expect((await readAs(jobId, minutes(76))).run?.answer).toBe('KWD 96 on Pegasus.');
     expect((await markDelivered(runId, `$${tag}-restart`, minutes(77))).ok).toBe(true);
     expect(await reportOf(jobId, 78)).toBeUndefined();
     expect(await toldAt(jobId)).toEqual(minutes(78));
@@ -429,12 +435,12 @@ run('goals and the computer', () => {
   it('gives a check no answer once the job’s own report was told, or has stopped waiting for the check', async () => {
     const first = await readAnswer('told');
     await keepReportTold(first.jobId, 'done', null, { delivered: true }, minutes(65));
-    expect((await checkResultOf(first.jobId, minutes(66))).run).toMatchObject({ over: true, answer: null });
+    expect((await readAs(first.jobId, minutes(66))).run).toMatchObject({ over: true, answer: null });
     // A run nobody takes up again never holds the report for ever
     const second = await readAnswer('abandoned');
     const days = 4 * 24 * 60;
     expect(await reportOf(second.jobId, days)).toMatchObject({ kind: 'done', answer: 'KWD 96 on Pegasus.' });
-    expect((await checkResultOf(second.jobId, minutes(days))).run).toMatchObject({ over: true, answer: null });
+    expect((await readAs(second.jobId, minutes(days))).run).toMatchObject({ over: true, answer: null });
   });
 
   it('queues a goal’s job for a month that chat used up, rather than saying goals used their share', async () => {
@@ -446,6 +452,18 @@ run('goals and the computer', () => {
     await used(sara, chat.id, 1_000_000);
     const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Prices', runId: first.runId }, minutes(62));
     expect(started.ok && started.job).toMatchObject({ status: 'queued', queuedFor: 'allowance' });
+  });
+
+  it('adds no room after the yes is taken back while the computer was being looked at', async () => {
+    const { itemId, jobId } = await checkJob('withdrawn');
+    const taken = async () => {
+      await prisma.brickItem.update({ where: { id: itemId }, data: { computer: false } });
+      return true;
+    };
+    const looks = [jest.spyOn(FakeComputerProvider.prototype, 'awake').mockImplementation(taken)];
+    if ('awakeOnce' in FakeComputerProvider.prototype) looks.push(jest.spyOn(FakeComputerProvider.prototype as never, 'awakeOnce' as never).mockImplementation(taken as never) as never);
+    expect(await renewJob(jobId, minutes(62))).toMatchObject({ ok: false, reason: 'rule', words: GOAL_STOP_WORDS.not_agreed });
+    looks.forEach((look) => look.mockRestore());
   });
 
   it.each(['pause', 'delete'] as const)('stops a check’s running job after %s, and says it was the goal', async (action) => {

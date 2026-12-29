@@ -71,16 +71,22 @@ function stillWanted(run: Run, item: Item): boolean {
   return item.state === 'done' && item.revision === run.revision + 1 && run.finishedAt !== null && item.doneAt?.getTime() === run.finishedAt.getTime();
 }
 
+/** Whether the owner's yes for the goal or task stands and it is still the one this run was claimed for. */
+export async function runStillAllowed(runId: string, db: Pick<Prisma.TransactionClient, 'brickItemRun'> = prisma): Promise<'ok' | 'not_agreed' | 'goal_stopped'> {
+  const run = await db.brickItemRun.findUnique({
+    where: { id: runId },
+    select: { revision: true, manual: true, finishedAt: true, item: { select: { computer: true, state: true, pausedBy: true, revision: true, doneAt: true } } },
+  });
+  if (!run?.item.computer) return 'not_agreed';
+  return stillWanted(run, run.item) ? 'ok' : 'goal_stopped';
+}
+
 /**
  * May this run have a computer job: `not_agreed` without the owner's yes for its goal, `goal_stopped` once the goal or task was paused,
  * changed or ended, `goals_time` when the share is used up.
  */
 export async function runMayUseComputer(runId: string, personId: string, now: Date = new Date()): Promise<'ok' | GoalStop> {
-  const run = await prisma.brickItemRun.findUnique({
-    where: { id: runId },
-    select: { revision: true, manual: true, finishedAt: true, item: { select: { computer: true, state: true, pausedBy: true, revision: true, doneAt: true } } },
-  });
-  if (!run?.item.computer) return 'not_agreed';
-  if (!stillWanted(run, run.item)) return 'goal_stopped';
+  const allowed = await runStillAllowed(runId);
+  if (allowed !== 'ok') return allowed;
   return (await goalsHaveComputerTime(personId, now)) ? 'ok' : 'goals_time';
 }

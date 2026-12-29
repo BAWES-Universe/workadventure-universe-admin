@@ -61,7 +61,7 @@ async function jobOf(botId: string, jobId: string) {
 }
 
 /**
- * GET /api/bots/:id/computer-jobs/:jobId - the job as it stands (with `check=1`, the check's own read of a job it started, also `run`: how it ended and what it answered), with the details the person asked Brick to fill in that are still
+ * GET /api/bots/:id/computer-jobs/:jobId - the job as it stands (with `check=1` and `run` (the run that started it), the check's own read of that job, also `run`: how it ended and what it answered), with the details the person asked Brick to fill in that are still
  * to be done (what and where), and `notes`: what the person told the job since it started that the agent has not been given yet ([{ seq, text }], in
  * order). Auth: service token only.
  */
@@ -72,7 +72,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const job = await jobOf(id, jobId);
   // `job.notes`: what the person told the job since it started, still to give the agent, in order ([{ seq, text }]); after giving them, say `notes-sent` with the highest seq
   if (!job) return NextResponse.json({ error: 'Job not found' }, { status: 404 });
-  return NextResponse.json({ job: { ...job, notes: await pendingNotes(jobId) }, ...(request.nextUrl.searchParams.get('check') === '1' ? await checkResultOf(jobId) : {}) });
+  return NextResponse.json({ job: { ...job, notes: await pendingNotes(jobId) }, ...(request.nextUrl.searchParams.get('check') === '1' ? await checkResultOf(jobId, request.nextUrl.searchParams.get('run')) : {}) });
 }
 
 /**

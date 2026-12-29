@@ -8,7 +8,7 @@ import type { MeterEventInput } from '@/lib/meter-values';
 import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { drawComputerCredit } from '@/lib/computer-credit';
 import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
-import { runMayUseComputer } from '@/lib/computer-goal-share';
+import { runMayUseComputer, runStillAllowed } from '@/lib/computer-goal-share';
 import { monthOf } from '@/lib/meter-values';
 import { checkSpend } from '@/lib/spend-rules';
 import { priceChanges, pinnedMicrosPerMinute } from '@/lib/spend-rules-values';
@@ -2732,6 +2732,11 @@ export async function renewJob(
       // The finalizer owns the ending once an intent is kept or a cutoff is decided: no room is added, nothing is written
       if ((await hasFinishIntent(tx, jobId)) || (await hasPoolCutoff(tx, jobId))) return { kind: 'ending' as const };
       if (job.status === 'queued') return { kind: 'ok' as const, epoch: job.ownerEpoch };
+      // A goal or task's yes is read again here: it may have been taken back while the computer was looked at, and no more room is added after that
+      if (first.runId && job.control === 'brick') {
+        const still = await runStillAllowed(first.runId, tx);
+        if (still !== 'ok') return { kind: 'withdrawn' as const, why: still, epoch: job.ownerEpoch, generation: job.controlGeneration };
+      }
       const key = (await tx.computerJob.findUnique({ where: { id: jobId }, select: { reservationKey: true } }))?.reservationKey;
       if (!key) return { kind: 'over' as const };
       const room = await renewRoomIn(tx, { key, moreMicros }, now);
@@ -2764,6 +2769,14 @@ export async function renewJob(
   }
   if (decided.kind === 'superseded') return SUPERSEDED;
   if (decided.kind === 'ending') return { ok: false, reason: 'ending' };
+  if (decided.kind === 'withdrawn') {
+    const words = GOAL_STOP_WORDS[decided.why];
+    const report: EndReport = {};
+    await endJob(jobId, 'stopped', 'rule', now, true, undefined, true, null, false, { owner: { epoch: decided.epoch }, brick: true, generation: decided.generation, refusal: {}, note: words }, report);
+    // The person took the computer just then: their job runs on, and the next renewal is judged as theirs
+    if (report.notBrick || (report.stale && !report.superseded)) return { ok: true, renewInSeconds: 30 };
+    return refusedAnswer(report, { ok: false, reason: 'rule', words } as const);
+  }
   if (decided.kind === 'ok') {
     // Each renewal holds more room, so the runner is told how often to ask: well inside the time the room is held, never so often it over-holds
     return { ok: true, renewInSeconds: first.status === 'queued' ? 60 : Math.max(30, Math.min(Math.floor(settings.renewMinutes * 60 * 0.4), TOKEN_RENEW_EVERY_SECONDS)) };

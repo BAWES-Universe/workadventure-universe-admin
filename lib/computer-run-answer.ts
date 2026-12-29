@@ -34,9 +34,10 @@ export function runAnswerText(answer: string): string | null {
  * waited as long as it can and is on offer: that report says it. A job that made files for the chat sends its own message with the answer
  * in it, so the check is not given it; one that did not finish or gave no answer sends its own message too.
  */
-export async function checkResultOf(jobId: string, now: Date = new Date()): Promise<{ run?: { over: boolean; endedBy: string | null; answer: string | null } }> {
+export async function checkResultOf(jobId: string, readingRunId: string | null, now: Date = new Date()): Promise<{ run?: { over: boolean; endedBy: string | null; answer: string | null } }> {
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { runId: true, status: true, endedBy: true, endNote: true, runAnswer: true, endClosedAt: true, endedAt: true, endToldAt: true } });
-  if (!job?.runId) return {};
+  // Only for the run that started it: what it reads here counts as told to the person
+  if (!job?.runId || job.runId !== readingRunId) return {};
   // Over once everything its end does is finished, the hand-over of what it made included
   const over = OVER.includes(job.status) && job.endClosedAt !== null;
   // Given only once the job is over and finished well: until then its files are not known, and nothing notes that the check read it
