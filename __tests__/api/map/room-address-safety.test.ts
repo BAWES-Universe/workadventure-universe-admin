@@ -11,6 +11,7 @@ import { validateAccessToken } from '@/lib/oidc';
 jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(async () => []), update: jest.fn(), updateMany: jest.fn(), delete: jest.fn(), count: jest.fn(async () => 0) },
+    roomValueMove: { createMany: jest.fn(), findMany: jest.fn(async () => []), deleteMany: jest.fn() },
     roomFileMove: { create: jest.fn(), delete: jest.fn(), deleteMany: jest.fn(), findMany: jest.fn() },
     roomTemplateMap: { findUnique: jest.fn() },
     roomForward: { findUnique: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },

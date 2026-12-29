@@ -112,6 +112,64 @@ export async function hasUnfinishedMove(db: PrismaClient, universe: string): Pro
   return pending.some(({ from, to }) => [from, to].some(folder => folder.split('/')[1] === universe));
 }
 
+type Address = { universe: string; world: string; slug: string };
+
+/**
+ * The game keeps saved values under a room's path and its world's name. Written down in the rename's transaction, so
+ * it is there exactly when the rename went through.
+ */
+export async function noteValueMoves(
+  tx: Prisma.TransactionClient, rooms: Address[], renamed: (room: Address) => Address
+) {
+  const path = ({ universe, world, slug }: Address) => `/@/${universe}/${world}/${slug}`;
+  const group = ({ universe, world }: Address) => `${universe}/${world}`;
+  const batch = crypto.randomUUID();
+  const moves = rooms.map(room => ({ batch, kind: 'room', from: path(room), to: path(renamed(room)) }));
+  const groups = new Map(rooms.map(room => [group(room), group(renamed(room))]));
+  for (const [from, to] of groups) if (from !== to) moves.push({ batch, kind: 'group', from, to });
+  if (moves.length) await tx.roomValueMove.createMany({ data: moves });
+}
+
+/**
+ * Tells the game about renamed rooms: it files their saved values under the new names, and anyone still in a room
+ * under its old one is asked to reload, which takes them to the new one. What the game does not take stays written
+ * down, in order, for the next call. It never throws.
+ */
+export async function sendValueMoves(db: PrismaClient, play: string | undefined): Promise<void> {
+  const token = process.env.ADMIN_API_TOKEN;
+  if (!play || !token) return;
+  try {
+    const origin = new URL(play).origin;
+    const post = async (path: string, body: object) => {
+      const response = await fetch(`${origin}${path}`, {
+        method: 'POST',
+        cache: 'no-store',
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+        headers: { Authorization: token, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(`The game refused ${path} (HTTP ${response.status})`);
+    };
+    const rows = await db.roomValueMove.findMany({ orderBy: [{ createdAt: 'asc' }, { batch: 'asc' }] });
+    // One rename at a time and in the order made: a room renamed twice must be followed both times.
+    for (const batch of new Set(rows.map(row => row.batch))) {
+      const of = (kind: string) =>
+        rows.filter(row => row.batch === batch && row.kind === kind).map(({ from, to }) => ({ from, to }));
+      const rooms = of('room');
+      await post('/room/moved', { rooms, groups: of('group') });
+      for (let next = 0; next < rooms.length; next += 8) {
+        // A reload that cannot be asked for costs nothing that is saved.
+        await Promise.allSettled(rooms.slice(next, next + 8)
+          .map(({ from }) => post('/room/refresh', { roomId: new URL(from, origin).href })));
+      }
+      await db.roomValueMove.deleteMany({ where: { batch } });
+    }
+  } catch (error) {
+    console.warn('The game has not yet moved the saved values of a renamed room:', error);
+  }
+}
+
 const EVERY_MS = 60_000;
 const SLOT = Symbol.for('universe.room-move.sweep');
 const slot = globalThis as unknown as Record<symbol, ReturnType<typeof setInterval> | undefined>;

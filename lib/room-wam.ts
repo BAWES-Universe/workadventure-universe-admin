@@ -7,7 +7,8 @@ import {
 import { ADDRESS_BUILT, type PlaceKind } from './built-address';
 import { claimAddress, leaveForwards } from './room-forward';
 import {
-  finishRoomFileMoves, hasUnfinishedMove, moveSavedFolders, renamedFolders, retargetMapUrls, type Folder,
+  finishRoomFileMoves, hasUnfinishedMove, moveSavedFolders, noteValueMoves, renamedFolders, retargetMapUrls,
+  sendValueMoves, type Folder,
 } from './room-move';
 import { staleMessage } from './stale-save';
 
@@ -248,7 +249,10 @@ export async function keepBuiltAddress(
   const saved = await foldersToMove(place, addressed);
   // Undone with the rest if anything below refuses the save.
   const part = place.kind === 'room' ? 'slug' : place.kind;
-  await leaveForwards(tx, addressed, room => ({ ...room, [part]: place.next }));
+  const renamed = <T>(room: T) => ({ ...room, [part]: place.next });
+  await leaveForwards(tx, addressed, renamed);
+  // With no game address there is nobody to tell.
+  if (configuredPlayUrl()) await noteValueMoves(tx, addressed, renamed);
   return async () => {
     // A room's new address is checked where it is reserved.
     if (place.kind !== 'room') {
@@ -278,6 +282,7 @@ export async function changingAddress<T>(db: PrismaClient, universe: string, cha
     return await change();
   } finally {
     await finishRoomFileMoves(db);
+    await sendValueMoves(db, configuredPlayUrl());
   }
 }
 

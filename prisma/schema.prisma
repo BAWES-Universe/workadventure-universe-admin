@@ -5640,3 +5640,15 @@ model RoomFileMove {
 
   @@map("room_file_moves")
 }
+
+// The new names of renamed rooms and worlds, until the game has filed its saved values under them.
+model RoomValueMove {
+  id        String   @id @default(uuid())
+  batch     String
+  kind      String
+  from      String
+  to        String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("room_value_moves")
+}

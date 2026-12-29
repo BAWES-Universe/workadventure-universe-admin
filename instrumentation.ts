@@ -54,11 +54,16 @@ export async function register() {
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
-    // A rename that a restart cut off has its map files moved back, or its record cleared, by this timer.
+    // A rename that a restart cut off has its map files moved back, or its record cleared, by this timer. It also tells
+    // the game again about a rename it could not take.
     try {
-      const { startRoomMoveSweep, finishRoomFileMoves } = await import("./lib/room-move");
+      const { startRoomMoveSweep, finishRoomFileMoves, sendValueMoves } = await import("./lib/room-move");
+      const { configuredPlayUrl } = await import("./lib/room-wam");
       const { prisma } = await import("./lib/db");
-      startRoomMoveSweep(() => finishRoomFileMoves(prisma));
+      startRoomMoveSweep(async () => {
+        await finishRoomFileMoves(prisma);
+        await sendValueMoves(prisma, configuredPlayUrl());
+      });
     } catch (error) {
       console.error("[Room moves] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }

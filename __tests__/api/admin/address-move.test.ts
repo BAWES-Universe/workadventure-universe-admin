@@ -9,6 +9,7 @@ jest.mock('@/lib/db', () => ({
     universe: { findUnique: jest.fn(), update: jest.fn() },
     world: { findUnique: jest.fn(), update: jest.fn() },
     room: { findMany: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+    roomValueMove: { createMany: jest.fn(), findMany: jest.fn(async () => []), deleteMany: jest.fn() },
     roomFileMove: { create: jest.fn(), delete: jest.fn(), deleteMany: jest.fn(), findMany: jest.fn() },
     roomForward: { findUnique: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },
     $queryRaw: jest.fn(),
