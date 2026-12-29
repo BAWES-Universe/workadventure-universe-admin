@@ -8,6 +8,7 @@ import { assertApprovedAddress, verifyIssuerReply, HOLD } from '@/lib/mcp/addres
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
+import { postToTokenEndpoint } from '@/lib/mcp/token-request';
 
 export const runtime = 'nodejs';
 
@@ -404,15 +405,9 @@ async function exchangeCodeForTokens(
       body.set('resource', resource);
     }
 
-    const response = await addressFetch(tokenEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Accept': 'application/json',
-      },
-      body: body.toString(),
+    const response = await postToTokenEndpoint(tokenEndpoint, body, {
       signal: AbortSignal.timeout(15000),
-    });
+    }, addressFetch);
 
     if (response.status !== 200) return null;
     const data = await response.json();

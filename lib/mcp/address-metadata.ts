@@ -29,6 +29,9 @@ export type AddressDetails = {
   manual: string[];
   // Detect changes to the published details even where the owner chose a different endpoint.
   metadataId: string | null;
+  /** The ways the App lists to send a client's secret, and whether it lists renewal: what registration asks for. */
+  tokenMethods?: string[];
+  renews?: boolean;
 };
 
 type Json = Record<string, unknown>;
@@ -72,8 +75,15 @@ export async function addressFetch(address: string, options: Parameters<typeof p
   return response;
 }
 
-async function publicJson(response: Response): Promise<Json> {
-  if (!response.body) throw changed();
+/** The answer as a JSON object. An `optional` page that is anything else, such as the site's own web page, is not there. */
+async function publicJson(response: Response): Promise<Json>;
+async function publicJson(response: Response, optional: boolean): Promise<Json | null>;
+async function publicJson(response: Response, optional = false): Promise<Json | null> {
+  const missing = () => {
+    if (optional) return null;
+    throw changed();
+  };
+  if (!response.body) return missing();
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let length = 0;
@@ -85,9 +95,13 @@ async function publicJson(response: Response): Promise<Json> {
       if (length > MAX_ERROR_BODY_BYTES) throw new AddressProblem('The sign-in details were too large to check. ' + HOLD);
       chunks.push(next.value);
     }
-    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    if (!record(parsed)) throw changed();
-    return parsed;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      return missing();
+    }
+    return record(parsed) ? parsed : missing();
   } finally {
     await reader.cancel().catch(() => undefined);
   }
@@ -95,12 +109,13 @@ async function publicJson(response: Response): Promise<Json> {
 
 async function metadata(address: string, signal: AbortSignal, optional = false): Promise<Json | null> {
   const response = await addressFetch(address, { signal, headers: { Accept: 'application/json' } });
-  if (optional && response.status === 404) {
+  // A well-known page that may not be there: many sites answer 401, 403 or 405 for one instead of 404
+  if (optional && response.status >= 400 && response.status < 500) {
     await response.body?.cancel();
     return null;
   }
   if (response.status !== 200) throw new AddressProblem('The App did not return its sign-in details. ' + HOLD);
-  return publicJson(response);
+  return publicJson(response, optional);
 }
 
 const normalized = (resource: string) => resource.replace(/\/$/, '');
@@ -117,14 +132,20 @@ async function discover(resource: string, signal: AbortSignal): Promise<Json | n
   const challenge = probe.headers.get('www-authenticate') ?? '';
   await probe.body?.cancel();
   if (![200, 401, 403, 404, 405].includes(probe.status)) throw new AddressProblem('The App did not answer the connection check. ' + HOLD);
-  const advertised = [...challenge.matchAll(/\bresource_metadata\s*=\s*"([^"]+)"/ig)];
+  // Quoted or not: some Apps leave the quotes off
+  const advertised = [...challenge.matchAll(/(?:^|[\s,])resource_metadata\s*=\s*(?:"([^"]+)"|([^\s,"]+))/ig)];
   if (/\bresource_metadata\b/i.test(challenge) && advertised.length !== 1) throw changed();
   const root = site.origin + '/.well-known/oauth-protected-resource';
   const atPath = root + (site.pathname === '/' ? '' : site.pathname);
   const description = advertised.length
-    ? await metadata(advertised[0][1], signal)
+    ? await metadata(advertised[0][1] ?? advertised[0][2], signal)
     : (await metadata(atPath, signal, true)) ?? (atPath !== root ? await metadata(root, signal, true) : null);
-  if (!description) return null;
+  if (!description) {
+    // No page about the resource: an App that is its own sign-in publishes the details at its own origin. A page that
+    // names anyone else as the issuer is not used, and the owner can still enter the addresses
+    const own = await metadata(site.origin + '/.well-known/oauth-authorization-server', signal, true);
+    return own && typeof own.issuer === 'string' && normalized(own.issuer) === site.origin ? checkedIssuerReply(own) : null;
+  }
   if (typeof description.resource !== 'string' || normalized(description.resource) !== normalized(resource)) {
     throw new AddressProblem('The App named a different resource. ' + HOLD);
   }
@@ -138,8 +159,20 @@ async function discover(resource: string, signal: AbortSignal): Promise<Json | n
     ?? await metadata(base.origin + '/.well-known/openid-configuration' + suffix, signal, true)
     ?? (suffix ? await metadata(normalized(issuer) + '/.well-known/openid-configuration', signal, true) : null);
   if (!details || details.issuer !== issuer) throw new AddressProblem('The sign-in issuer did not match exactly. ' + HOLD);
+  return checkedIssuerReply(details);
+}
+
+function checkedIssuerReply(details: Json): Json {
   if ('authorization_response_iss_parameter_supported' in details && typeof details.authorization_response_iss_parameter_supported !== 'boolean') throw changed();
   return details;
+}
+
+const listed = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+
+/** How the secret will be sent. An App that lists nothing means client_secret_basic (RFC 7591 2). */
+function tokenMethod(supported: string[]): string {
+  if (!supported.length) return 'client_secret_basic';
+  return ['none', 'client_secret_post', 'client_secret_basic'].find((method) => supported.includes(method)) ?? supported[0];
 }
 
 export function plainAddress(resource: string): AddressDetails {
@@ -181,6 +214,8 @@ export async function checkAddress(resource: string, oauth: boolean, typed: Manu
     resource, issuer: details ? String(details.issuer) : null, ...chosen, scopes, requireIss, manual,
     offersRead: supported.includes('read') && !manual.length,
     metadataId: details ? fingerprint([details.issuer, found, requireIss, supported.slice().sort()]) : null,
+    tokenMethods: listed(details?.token_endpoint_auth_methods_supported),
+    renews: listed(details?.grant_types_supported).includes('refresh_token'),
   };
 }
 
@@ -198,7 +233,11 @@ export async function registerClient(details: AddressDetails, callback: string, 
     signal, method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({
       client_name: 'Universe', redirect_uris: [callback], response_types: ['code'],
-      grant_types: ['authorization_code', 'refresh_token'], token_endpoint_auth_method: 'none',
+      // Renewal is asked for when the App lists it: an App that holds a client to what it registered gives no refresh
+      // token otherwise, and the person has to sign in again when the first token ends
+      grant_types: details.renews ? ['authorization_code', 'refresh_token'] : ['authorization_code'],
+      // Always said, "none" too: left out, it means client_secret_basic
+      token_endpoint_auth_method: tokenMethod(details.tokenMethods ?? []),
     }),
   });
   if (![200, 201].includes(response.status)) throw new AddressProblem('The App could not register this connection. ' + HOLD);

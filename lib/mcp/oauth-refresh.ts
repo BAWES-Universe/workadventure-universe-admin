@@ -36,6 +36,7 @@ import {
 } from '@/lib/mcp/oauth-token';
 import { assertApprovedAddress, AddressProblem, HOLD } from './address-consent';
 import { addressFetch } from './address-metadata';
+import { postToTokenEndpoint } from './token-request';
 import { MCP_REQUEST_TIMEOUT_MS } from './request-timeout';
 
 export type RefreshStatus = 'fresh' | 'refreshed' | 'reconnect_required' | 'unavailable';
@@ -449,15 +450,9 @@ async function performRefresh(
 
   let response: Response;
   try {
-    response = await addressFetch(config.tokenUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: body.toString(),
+    response = await postToTokenEndpoint(config.tokenUrl, body, {
       signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
-    });
+    }, addressFetch);
   } catch (error) {
     // Network failure or timeout: transient. The next poll may succeed.
     return {

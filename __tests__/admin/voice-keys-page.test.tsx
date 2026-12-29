@@ -57,6 +57,7 @@ const claude = {
   kindLabel: 'Claude',
   model: null,
   modelCount: 10,
+  modelsFine: 10,
   address: null,
   last4: '4f2a',
   month: { replies: 412, tokens: 900_000 },
@@ -408,7 +409,7 @@ describe('the You card', () => {
     answer({ text: [claude], voice: [voiceKey] });
     render(<AiKeysCard />);
     const status = await screen.findByTestId('ai-keys-card-status');
-    expect(status.textContent).toBe('All working');
+    expect(status.textContent).toBe('10 models');
     expect(screen.getByRole('heading', { level: 2 }).textContent).toContain('2');
     expect(screen.getByText('598 replies on your keys this month')).toBeTruthy();
     expect(within(screen.getAllByTestId('ai-keys-card-key')[1]).getByText('Lent to Sandbox Universe · 1 Brick')).toBeTruthy();

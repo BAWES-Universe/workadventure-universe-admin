@@ -188,7 +188,8 @@ run('GPT seventh note (round 8): Orbit side of A, C and D2, in a real database',
     it('variant: A’s registration itself is delayed past B’s job (A began first): A is answered with B’s job and makes none', async () => {
       const sara = await owner('a1-late-insert');
       const KEY_A = key();
-      const KEY_B = key();
+      // The same issue time (two starts of one message): a key even a millisecond newer makes A the earlier ask arriving late, answered `earlier` before it registers
+      const KEY_B = `${KEY_A.split('-')[0]}-${randomUUID().replace(/-/g, '')}`;
       const beganA = new Date();
       await new Promise((resolve) => setTimeout(resolve, 5));
       const b = await post(sara, KEY_B, 'Please do the visa form');

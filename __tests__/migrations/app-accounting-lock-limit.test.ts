@@ -10,12 +10,12 @@ import { join } from 'path';
  * No database needed.
  */
 const read = (name: string) => readFileSync(join(process.cwd(), 'prisma/migrations', name, 'migration.sql'), 'utf8');
-const RECEIPTS = '20261218180000_app_use_receipts';
-const WITHDRAWALS = '20261218181000_app_use_withdrawals';
-const CORRECTIONS = '20261218182000_instant_meter_corrections';
-const COLLISIONS = '20261218183000_app_use_collisions';
-const APPROVALS = '20261219110000_app_address_approvals';
-const WAITS = '20261219143000_usage_waits';
+const RECEIPTS = '20261229100000_app_use_receipts';
+const WITHDRAWALS = '20261229101000_app_use_withdrawals';
+const CORRECTIONS = '20261229102000_instant_meter_corrections';
+const COLLISIONS = '20261229103000_app_use_collisions';
+const APPROVALS = '20261229110000_app_address_approvals';
+const WAITS = '20261229143000_usage_waits';
 
 /** The statements of a migration in order, with comments removed. */
 function statementsOf(text: string): string[] {

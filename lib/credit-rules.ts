@@ -585,8 +585,8 @@ export async function saveExceptionIn(tx: Tx, input: GrantInput & { programId?: 
 }
 
 /** A gift: a one-time extra, to people you pick or a universe's members (or everyone), each or shared, one dollar amount for what it covers. */
-export async function createGift(input: GrantInput, issuer: Issuer, now: Date = new Date()): Promise<ProgramView> {
-  return save('gift', input, issuer, now);
+export async function createGift(input: GrantInput, issuer: Issuer, now: Date = new Date(), after?: (tx: Tx) => Promise<void>): Promise<ProgramView> {
+  return save('gift', input, issuer, now, after);
 }
 
 /** Let the caller save a gift and issue its lots in one transaction. */

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from './db';
-import { TIME_ZONE_KEY, isTimeZone, nextDue, readCadence, type Cadence } from './brick-item-time';
+import { TIME_ZONE_KEY, firstDue, hasHours, isTimeZone, nextDue, readCadence, withinHours, type Cadence } from './brick-item-time';
 import type { HeldNotice, ItemKind } from './brick-items';
 import { monthOf } from './meter-values';
 import type { ExtraProduct } from './extra-gifts';
@@ -72,7 +72,7 @@ async function recordWait(tx:Tx,personId:string,botId:string,product:ExtraProduc
       OR EXCLUDED.need_micros<usage_waits.need_micros`;
 }
 
-export async function endUsageWait(tx:Tx,personId:string|string[],product:ExtraProduct,reason:'asked'|'gift'|'reset',at:Date) {
+export async function endUsageWait(tx:Tx,personId:string|string[],product:ExtraProduct,reason:'asked'|'gift'|'reset'|'removed',at:Date) {
   // Asking acknowledges the prompt. Keep counting any missed runs for the
   // single recovery summary even if the owner asks before the grant arrives.
   if (reason==='asked') {
@@ -115,6 +115,17 @@ async function recipient(personId:string,botId:string|null) {
   return {brickId:bot.id,userId:bot.owner.uuid,matrixUserId:bot.owner.matrixChatId};
 }
 
+// A check that keeps to hours is not spoken about outside them. A wait with anything else in it is told at once
+const quiet = (entries: Entry[], now: Date) => entries.length > 0 &&
+  entries.every(({cadence,zone}) => !!cadence && hasHours(cadence) && !withinHours(cadence,zone,now));
+
+/** One check that keeps to hours carries on inside them, and that is the time it is told. */
+function carriesOn(entries: Entry[], back: Date) {
+  const {cadence,zone} = entries.length === 1 ? entries[0] : {} as Partial<Entry>;
+  if (!cadence || !zone || !hasHours(cadence) || withinHours(cadence,zone,back)) return back;
+  return firstDue(cadence,zone,back) ?? back;
+}
+
 // A stable wait ID also gives the Matrix transaction its retry key. Held and
 // back-to-normal are distinct deliveries. Leases reuse the scheduler retry.
 export async function collectUsageNotices(now:Date,limit:number,retry:number,kinds?:readonly ItemKind[]):Promise<HeldNotice[]> {
@@ -123,14 +134,20 @@ export async function collectUsageNotices(now:Date,limit:number,retry:number,kin
   const rows = await prisma.$transaction(async tx=>{
     await tx.$executeRaw`UPDATE usage_waits SET ended_at=resumes_at, ended_by='reset'
       WHERE resumes_at<=${now} AND ended_at IS NULL`;
+    const owed = Prisma.sql`((ended_at IS NULL AND told_at IS NULL AND (offered_at IS NULL OR offered_at<=${cutoff}))
+          OR (product='goals' AND ended_at IS NOT NULL AND ended_by IN ('reset','gift') AND offered_at IS NOT NULL
+            AND back_told_at IS NULL AND (back_offered_at IS NULL OR back_offered_at<=${cutoff})))
+          ${scope}`;
+    // Those kept back for their hours are left out before the page is cut, so they never keep a later one from being told
+    const waiting = await tx.$queryRaw<{id:string; occurrences:Record<string,Entry>}[]>(Prisma.sql`
+      SELECT id, occurrences FROM usage_waits WHERE ${owed} ORDER BY COALESCE(ended_at,started_at),id`);
+    const ids = waiting.filter(row => !quiet(Object.values(row.occurrences),now)).slice(0,limit).map(row => row.id);
+    if (!ids.length) return [];
     return tx.$queryRaw<Wait[]>(Prisma.sql`
       WITH due AS (
         SELECT id FROM usage_waits
-        WHERE ((ended_at IS NULL AND told_at IS NULL AND (offered_at IS NULL OR offered_at<=${cutoff}))
-          OR (product='goals' AND ended_at IS NOT NULL AND ended_by IN ('reset','gift') AND offered_at IS NOT NULL
-            AND back_told_at IS NULL AND (back_offered_at IS NULL OR back_offered_at<=${cutoff})))
-          ${scope}
-        ORDER BY COALESCE(ended_at,started_at),id LIMIT ${limit} FOR UPDATE SKIP LOCKED
+        WHERE id IN (${Prisma.join(ids)}) AND ${owed}
+        FOR UPDATE SKIP LOCKED
       )
       UPDATE usage_waits w SET offered_at=CASE WHEN ended_at IS NULL THEN ${now} ELSE offered_at END,
         back_offered_at=CASE WHEN ended_at IS NOT NULL THEN ${now} ELSE back_offered_at END
@@ -143,7 +160,7 @@ export async function collectUsageNotices(now:Date,limit:number,retry:number,kin
     const entries = Object.values(row.occurrences);
     const type = row.ended_at ? 'back' : 'held';
     notices.push({...target,itemId:row.item_id,kind:row.kind,words:routineTitle(entries),timeZone:row.zone,
-      resumesAt:row.resumes_at.toISOString(),waitId:type+'.'+row.id,type,product:row.product,
+      resumesAt:carriesOn(entries,row.resumes_at).toISOString(),waitId:type+'.'+row.id,type,product:row.product,
       ...(row.shared && type === 'held' ? {shared:true} : {}),
       ...(row.ended_at ? {skipped:skippedRuns(entries,row.ended_at)} : {})});
   }

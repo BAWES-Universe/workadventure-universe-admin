@@ -218,3 +218,47 @@ it('lists old addresses and unbound OAuth before rollout without contacting Apps
   ]);
   expect(publicRequest).not.toHaveBeenCalled();
 });
+
+const signal = () => new AbortController().signal;
+const ownOrigin = 'https://app.example.com';
+const ownDetails = { issuer: ownOrigin, authorization_endpoint: ownOrigin + '/authorize', token_endpoint: ownOrigin + '/token', registration_endpoint: ownOrigin + '/clients' };
+
+it.each([404, 401, 403, 405])('uses the sign-in page at the App’s own origin when it has no resource page (%s)', async status => {
+  publicRequest.mockImplementation((url: string) => url === ownOrigin + '/.well-known/oauth-authorization-server'
+    ? reply(ownDetails) : new Response(null, { status: url === resource ? 401 : status }));
+  expect(await checkAddress(resource, true, {}, signal())).toMatchObject({
+    issuer: ownOrigin, authorizeUrl: ownDetails.authorization_endpoint, tokenUrl: ownDetails.token_endpoint, manual: [],
+  });
+});
+
+it('does not use an origin page that names another issuer', async () => {
+  publicRequest.mockImplementation((url: string) => url === ownOrigin + '/.well-known/oauth-authorization-server'
+    ? reply({ ...ownDetails, issuer }) : new Response(null, { status: url === resource ? 401 : 404 }));
+  await expect(checkAddress(resource, true, {}, signal())).rejects.toThrow(/Enter the sign-in and token addresses/);
+});
+
+it('still stops when a well-known page fails on the App’s side', async () => {
+  publicRequest.mockImplementation((url: string) => new Response(null, { status: url === resource ? 401 : 500 }));
+  await expect(checkAddress(resource, true, {}, signal())).rejects.toThrow(/did not return/);
+});
+
+it('reads a resource page named without quotes', async () => {
+  const named = 'https://app.example.com/metadata';
+  publicRequest.mockImplementation((url: string) => {
+    if (url === resource) return new Response(null, { status: 401, headers: { 'www-authenticate': `Bearer resource_metadata=${named}, error="invalid_token"` } });
+    if (url === named) return reply({ resource, authorization_servers: [issuer] });
+    return publicInfo(url);
+  });
+  expect(await checkAddress(resource, true, {}, signal())).toMatchObject({ issuer });
+});
+
+
+it('takes a site’s own web page for a well-known path as no page, but not for the page the App named', async () => {
+  const web = () => new Response('<!doctype html><title>Home</title>', { status: 200 });
+  publicRequest.mockImplementation((url: string) => url === resource ? new Response(null, { status: 401 }) : web());
+  const typed = { authorizeUrl: authorization.authorization_endpoint, tokenUrl: authorization.token_endpoint };
+  expect(await checkAddress(resource, true, typed, signal())).toMatchObject({ issuer: null, manual: ['authorizeUrl', 'tokenUrl'] });
+  publicRequest.mockImplementation((url: string) => url === resource
+    ? new Response(null, { status: 401, headers: { 'www-authenticate': `Bearer resource_metadata="${ownOrigin}/metadata"` } }) : web());
+  await expect(checkAddress(resource, true, typed, signal())).rejects.toThrow(/details have changed/);
+});
