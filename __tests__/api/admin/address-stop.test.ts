@@ -9,6 +9,7 @@ jest.mock('@/lib/db', () => ({
     universe: { findUnique: jest.fn(), update: jest.fn() },
     world: { findUnique: jest.fn(), update: jest.fn() },
     room: { findMany: jest.fn(), updateMany: jest.fn() },
+    roomForward: { findUnique: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },
     $queryRaw: jest.fn(),
     $transaction: jest.fn(),
   },
@@ -69,6 +70,7 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
       error: `Rooms in this ${place} already have areas or objects, so its address can't change. You can still change its name.`,
     });
     expect(prisma[place].update).not.toHaveBeenCalled();
+    expect(prisma.roomForward.createMany).not.toHaveBeenCalled();
     expect((await save(place, { name: 'New name' })).status).toBe(200);
   });
 
@@ -79,6 +81,9 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
       where: { id: `${place[0]}1`, slug: place[0] },
     }));
     expect(Object.keys(files)).toEqual([expect.stringMatching(/\/office\/map\.wam\.left-/)]);
+    // Each room's old address now leads to it.
+    expect(prisma.roomForward.createMany).toHaveBeenCalledWith({ data: ['empty', 'office'].map(slug =>
+      expect.objectContaining({ universeSlug: 'u', worldSlug: 'w', roomSlug: slug })) });
     expect(prisma.room.updateMany).toHaveBeenCalledWith({
       where: { wamUrl: { in: ['https://storage.example.test/play.example.test/u/w/office/map.wam'] } },
       data: { wamUrl: null },

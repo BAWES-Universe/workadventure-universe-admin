@@ -5,6 +5,7 @@ import {
   moveWam, patchWamMapUrl, readLiveWam, readSetAside, readStoredWam, setAsidePath, validWamSegment, wamBelongsTo,
 } from './map-storage';
 import { ADDRESS_BUILT, addressBuiltMessage, type Built, type PlaceKind } from './built-address';
+import { claimAddress, leaveForwards } from './room-forward';
 import { staleMessage } from './stale-save';
 
 // A switch or another discovery may have selected a different file while this read was in flight.
@@ -286,6 +287,9 @@ export async function keepBuiltAddress(
   const addressed = await rooms();
   const { built, empty } = await surveyRooms(addressed);
   if (built) throw new RoomAddressError(409, addressBuiltMessage(place.kind, built), ADDRESS_BUILT);
+  // Undone with the rest if anything below refuses the save.
+  const part = place.kind === 'room' ? 'slug' : place.kind;
+  await leaveForwards(tx, addressed, room => ({ ...room, [part]: place.next }));
   return async () => {
     // A room's new address is checked where it is reserved.
     if (place.kind !== 'room') {
@@ -406,7 +410,11 @@ export async function reserveRoomAddress<T extends { worldId: string; mapUrl?: s
   if (![universe, world, room].every(validWamSegment)) throw new RoomAddressError(400, 'Invalid room address.');
   const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
   const play = configuredPlayUrl();
-  if (!storage || !token || !play) return save(db);
+  if (!storage || !token || !play) {
+    const saved = await save(db);
+    await claimAddress(db, universe, world, room);
+    return saved;
+  }
   try {
     return await db.$transaction(async tx => {
       const saved = await save(tx);
@@ -429,6 +437,7 @@ export async function reserveRoomAddress<T extends { worldId: string; mapUrl?: s
         for (const path of returningTo) await patchWamMapUrl(storage, path, saved.mapUrl, token, deadline);
       }
       await leave?.();
+      await claimAddress(tx, universe, world, room);
       return saved;
     }, { timeout: moving ? 90_000 : 12_000 });
   } catch (error) {

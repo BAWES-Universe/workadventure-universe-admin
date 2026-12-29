@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { parsePlayUri } from '@/lib/utils';
+import { forwardedRoom } from '@/lib/room-forward';
 import { getSystemUserId, hiddenSystemOwnerId } from '@/lib/system-user';
 
 // GET /api/admin/rooms/from-play-uri?playUri=<full_play_url>
@@ -48,6 +49,18 @@ export async function GET(request: NextRequest) {
         { error: 'Invalid playUri format' },
         { status: 400 },
       );
+    }
+
+    // A link from before a rename leads to the room where it is now.
+    const there = await prisma.room.findFirst({
+      where: { slug: roomSlug, world: { slug: worldSlug, universe: { slug: universeSlug } } },
+      select: { id: true },
+    });
+    const moved = there ? null : await forwardedRoom(universeSlug, worldSlug, roomSlug);
+    if (moved) {
+      universeSlug = moved.world.universe.slug;
+      worldSlug = moved.world.slug;
+      roomSlug = moved.slug;
     }
 
     // Find world by universe/world slugs

@@ -6,6 +6,7 @@ import { prisma } from '@/lib/db';
 import { bindWam, confirmWam, createWamFile, validWamSegment, WamAddressChanged, WamCreationRejected } from '@/lib/map-storage';
 import { configuredPlayUrl, discoveryBinding, findRoomWam, reportRoomStorage, roomWamAddresses } from '@/lib/room-wam';
 import type { MapDetailsData, ErrorApiData, RoomRedirect } from '@/types/workadventure';
+import { forwardedRoom } from '@/lib/room-forward';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Redis and Prisma
 export const runtime = 'nodejs';
@@ -182,6 +183,22 @@ export async function GET(request: NextRequest) {
           },
         },
       });
+      
+      // A room that changed its address keeps its old links. Somebody who has not signed in is told where a
+      // members-only room went only after signing in.
+      if (!roomData) {
+        const moved = await forwardedRoom(universeSlug, worldSlug, roomSlug);
+        if (moved) {
+          const open = moved.isPublic && moved.world.isPublic && moved.world.universe.isPublic;
+          if (!open && !(authToken && (await validateAccessToken(authToken)))) {
+            return NextResponse.json(getSignInBootstrap(request));
+          }
+          // Only the path changes: the door or starting point in the link still counts.
+          const onward = new URL(playUri);
+          onward.pathname = `/@/${moved.world.universe.slug}/${moved.world.slug}/${moved.slug}`;
+          return NextResponse.json({ redirectUrl: onward.toString() } satisfies RoomRedirect);
+        }
+      }
       
       // Step 3: If room not found or no mapUrl, return base start map
       if (!roomData || !roomData.mapUrl) {

@@ -12,6 +12,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn(), delete: jest.fn(), count: jest.fn(async () => 0) },
     roomTemplateMap: { findUnique: jest.fn() },
+    roomForward: { findUnique: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },
     $queryRaw: jest.fn(async () => [{ id: 'world' }]),
     $executeRaw: jest.fn(),
     $transaction: (run: (db: unknown) => Promise<unknown>) => run(prisma),

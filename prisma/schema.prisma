@@ -577,6 +577,7 @@ model Room {
   updatedAt   DateTime @updatedAt @map("updated_at")
 
   // Relations
+  forwards   RoomForward[]
   world      World      @relation(fields: [worldId], references: [id], onDelete: Cascade)
   templateMap RoomTemplateMap? @relation(fields: [templateMapId], references: [id], onDelete: SetNull)
   favorites  Favorite[]
@@ -589,6 +590,20 @@ model Room {
 
   @@unique([worldId, slug]) // Slug unique within world
   @@map("rooms")
+}
+
+/// An address a room has left. Old links, doors and bookmarks are sent on to where the room is now.
+model RoomForward {
+  universeSlug String   @map("universe_slug")
+  worldSlug    String   @map("world_slug")
+  roomSlug     String   @map("room_slug")
+  roomId       String   @map("room_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+  room         Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@id([universeSlug, worldSlug, roomSlug])
+  @@index([roomId])
+  @@map("room_forwards")
 }
 
 // Room Access Analytics
