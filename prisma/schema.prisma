@@ -5637,6 +5637,8 @@ model BrickDevice {
   // The changing secret next to the key: digests of the current one and the one before. No secret is kept
   secretDigest       String    @map("secret_digest") @db.VarChar(64)
   previousSecretDigest String? @map("previous_secret_digest") @db.VarChar(64)
+  // This link opens only with the owner's OK on the phone, after each restart and once a day (lib/brick-device/sessions.ts)
+  needsOk            Boolean   @default(false) @map("needs_ok")
   createdAt          DateTime  @default(now()) @map("created_at")
   lastSeenAt         DateTime? @map("last_seen_at")
   revokedAt          DateTime? @map("revoked_at")
@@ -5645,6 +5647,7 @@ model BrickDevice {
   seats  BrickDeviceSeat[]
   tokens BrickDeviceToken[]
   events BrickDeviceEvent[]
+  sessions BrickDeviceSession[]
 
   @@index([ownerId])
   @@map("brick_devices")
@@ -5702,6 +5705,8 @@ model BrickDeviceToken {
   expiresAt  DateTime  @map("expires_at")
   revokedAt  DateTime? @map("revoked_at")
   createdAt  DateTime  @default(now()) @map("created_at")
+  // The session key this token's sign-in proved, when it carried one
+  sessionKeyDigest String? @map("session_key_digest") @db.VarChar(64)
 
   device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
 
@@ -5710,6 +5715,29 @@ model BrickDeviceToken {
 }
 
 // A short log per device: linked, disconnected, by whom, when.
+// One run of a device, known by the key it made when it started: asking for the owner's OK, or let in until a restart,
+// a disconnect, a new link number or a day has passed. Only digests are kept.
+model BrickDeviceSession {
+  id         String   @id @default(uuid())
+  deviceId   String   @map("device_id")
+  keyDigest  String   @map("key_digest") @db.VarChar(64)
+  linkNumber Int      @map("link_number")
+  // asking | open | ended
+  state      String   @db.VarChar(8)
+  // The four digits on the device while it asks
+  codeDigest String?  @map("code_digest") @db.VarChar(64)
+  wrongTries Int      @default(0) @map("wrong_tries")
+  createdAt  DateTime @default(now()) @map("created_at")
+  // The request's end while asking, the session's end once open
+  expiresAt  DateTime @map("expires_at")
+
+  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceId, keyDigest])
+  @@index([expiresAt])
+  @@map("brick_device_sessions")
+}
+
 model BrickDeviceEvent {
   id       String   @id @default(uuid())
   deviceId String   @map("device_id")

@@ -1,13 +1,14 @@
 import type { BrickDevicePairing, Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { PLAY_URL } from '@/lib/play-origin';
-import { mayLinkDevice } from './allowed';
+import { isTestAccount, mayLinkDevice } from './allowed';
 import { ALGORITHM, digestOf, isDigest, randomDigits, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
 import { badCode, badRequest, deviceRefused, notAllowed, staleChallenge, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
-import { holdOwnBricks, lockDevice, seatsOf, type SeatView } from './seats';
+import { holdOwnBricks, lockDevice, seatsOf } from './seats';
+import { openSession, readSessionKey } from './sessions';
 import { tellLinked } from './told';
-import { mintToken, takeChallenge } from './tokens';
+import { mintToken, takeChallenge, type Entry } from './tokens';
 import { FIRMWARE_MAX, MAX_WRONG_TRIES, MODEL_MAX, PAIRING_LIFE_MS, POLL_SECONDS } from './values';
 
 /**
@@ -142,12 +143,12 @@ export async function pairingState(deviceCode: unknown, now: Date = new Date()):
 
 export type Confirmed =
   | { ok: true; linked: false }
-  | { ok: true; linked: true; token: string; expiresAt: Date; linkNumber: number; name: string; seats: SeatView[] }
+  | ({ ok: true; linked: true } & Entry)
   | Refusal;
 
 /** The press on the device: Link or No. Signed, and Link makes the device, its seats, its first key and the log line in one go. */
 export async function confirmPairing(
-  input: { deviceCode: unknown; answer: unknown; approval: unknown; nextDigest?: unknown; signature: unknown },
+  input: { deviceCode: unknown; answer: unknown; approval: unknown; nextDigest?: unknown; signature: unknown; sessionKey?: unknown; sessionSignature?: unknown },
   now: Date = new Date(),
 ): Promise<Confirmed> {
   const pairing = await byDeviceCode(input.deviceCode);
@@ -159,7 +160,12 @@ export async function confirmPairing(
   // Link carries the digest of the device's first secret; No carries none
   const nextDigest = answer === 'link' && isDigest(input.nextDigest) ? input.nextDigest : '';
   if (answer === 'link' ? !nextDigest : (input.nextDigest ?? '') !== '') return badRequest;
-  if (!read || !signedBy(read.key, 'confirm', [input.deviceCode as string, answer, approval, nextDigest], input.signature)) return deviceRefused;
+  if (!read) return deviceRefused;
+  // With a session key (sessions.ts) both keys sign, and this press is the owner's first OK for it
+  const session = answer === 'link' ? readSessionKey(read.text, input.deviceCode as string, input.sessionKey, input.sessionSignature) : null;
+  if (session === false) return deviceRefused;
+  const signedValues = [input.deviceCode as string, answer, approval, nextDigest, ...(session ? [session.text] : [])];
+  if (!signedBy(read.key, 'confirm', signedValues, input.signature)) return deviceRefused;
 
   if (answer === 'refuse') {
     const { count } = await prisma.brickDevicePairing.updateMany({ where: { id: pairing.id, state: { in: ['open', 'claimed', 'approved'] } }, data: { state: 'refused' } });
@@ -183,7 +189,7 @@ export async function confirmPairing(
 
     const before = await tx.brickDevice.findUnique({ where: { publicKey: row.publicKey }, select: { id: true, ownerId: true, linkNumber: true, revokedAt: true } });
     if (before && before.revokedAt === null) return null;
-    const fields = { ownerId, name: row.deviceName ?? '', model: row.model, firmwareVersion: row.firmwareVersion, algorithm: row.algorithm, lastSeenAt: now, revokedAt: null, secretDigest: nextDigest, previousSecretDigest: null };
+    const fields = { ownerId, name: row.deviceName ?? '', model: row.model, firmwareVersion: row.firmwareVersion, algorithm: row.algorithm, lastSeenAt: now, revokedAt: null, secretDigest: nextDigest, previousSecretDigest: null, needsOk: !!session || !isTestAccount(owner) };
     let deviceId: string;
     if (before && before.ownerId === ownerId) {
       await lockDevice(tx, before.id);
@@ -197,13 +203,16 @@ export async function confirmPairing(
     }
     await tx.brickDeviceSeat.createMany({ data: row.botIds.map((botId, place) => ({ id: randomSecret(), deviceId, botId, place, addedAt: now })) });
     await tx.brickDeviceEvent.create({ data: { deviceId, kind: 'linked', byUserId: ownerId, at: now } });
-    const minted = await mintToken(tx, deviceId, now);
+    const minted = await mintToken(tx, deviceId, now, session?.digest);
+    // The owner has just typed the digits from this screen, so the session that pressed is let in
+    if (session) await openSession(tx, { id: deviceId, linkNumber: minted.linkNumber }, session.digest, now);
     await tx.brickDevicePairing.update({ where: { id: row.id }, data: { state: 'linked', deviceId } });
-    return { ownerId, deviceId, name: fields.name, ...minted, seats: await seatsOf(tx, deviceId, ownerId) };
+    const shown = fields.needsOk && !session ? { waiting: true as const } : { name: fields.name, seats: await seatsOf(tx, deviceId, ownerId) };
+    return { ownerId, deviceId, deviceName: fields.name, entry: { ...minted, ...shown } };
   });
   if (!done) return deviceRefused;
-  await tellLinked(done.ownerId, done.deviceId, done.name, done.linkNumber);
-  return { ok: true, linked: true, token: done.token, expiresAt: done.expiresAt, linkNumber: done.linkNumber, name: done.name, seats: done.seats };
+  await tellLinked(done.ownerId, done.deviceId, done.deviceName, done.entry.linkNumber);
+  return { ok: true, linked: true, ...done.entry };
 }
 
 const bySecret = (secret: unknown) =>

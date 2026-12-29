@@ -13,6 +13,8 @@ export const POLL_SECONDS = 5;
 export const CHALLENGE_LIFE_MS = 2 * MINUTE;
 /** A device's key to the gateway: one hour (the example lifetime of RFC 6749). It can always sign in again. */
 export const TOKEN_LIFE_MS = 60 * MINUTE;
+/** How long the owner's OK lasts, unless a restart, a disconnect or a new link number ends it first. */
+export const OPEN_LIFE_MS = 24 * 60 * MINUTE;
 /**
  * How old a sign-in may be and still approve a new link. NIST SP 800-63B-4: at AAL2, sign in again at least every
  * 24 hours. Read from the sign-in service's own `auth_time`, never from when Orbit's session was made.
@@ -38,6 +40,8 @@ export const LIMITS = {
   ownerAddress: 60,
   /** One device key starting links. */
   start: 10,
+  /** One device asking for its owner's OK: as many as it may start links. */
+  ask: 10,
   /** One device key asking for a challenge or signing in. */
   deviceKey: 60,
   /** One address of devices. */

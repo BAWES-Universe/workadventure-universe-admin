@@ -18,6 +18,8 @@ export interface DeviceView {
   onNow: boolean;
   /** The Bricks on it, in order. */
   botIds: string[];
+  /** It started again and asks for its owner's OK. */
+  asking: boolean;
 }
 
 export interface DeviceList {
@@ -34,7 +36,10 @@ export async function listDevices(user: { id: string; email: string | null }, no
     prisma.brickDevice.findMany({
       where: { ownerId: user.id, revokedAt: null },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      include: { seats: { where: { bot: { ownerId: user.id, roomId: null, deletedAt: null } }, orderBy: [{ place: 'asc' }, { addedAt: 'asc' }], select: { botId: true } } },
+      include: {
+        seats: { where: { bot: { ownerId: user.id, roomId: null, deletedAt: null } }, orderBy: [{ place: 'asc' }, { addedAt: 'asc' }], select: { botId: true } },
+        sessions: { where: { state: 'asking', expiresAt: { gt: now } }, select: { linkNumber: true } },
+      },
     }),
     prisma.bot.findMany({
       where: { ownerId: user.id, roomId: null, deletedAt: null },
@@ -51,6 +56,7 @@ export async function listDevices(user: { id: string; email: string | null }, no
       lastSeenAt: device.lastSeenAt,
       onNow: !!device.lastSeenAt && now.getTime() - device.lastSeenAt.getTime() < ON_NOW_MS,
       botIds: device.seats.map((seat) => seat.botId),
+      asking: device.sessions.some((session) => session.linkNumber === device.linkNumber),
     })),
     bricks: bricks.map(({ characterTextureId, ...brick }) => ({ ...brick, look: characterTextureId })),
     canLink: mayLinkDevice(user),
@@ -101,6 +107,7 @@ export async function disconnectDevice(userId: string, deviceId: string, now: Da
 export async function tidyDeviceRows(now: Date = new Date()): Promise<void> {
   await prisma.brickDevicePairing.deleteMany({ where: { expiresAt: { lte: now } } });
   await prisma.brickDeviceChallenge.deleteMany({ where: { expiresAt: { lte: now } } });
+  await prisma.brickDeviceSession.deleteMany({ where: { expiresAt: { lte: now } } });
   await prisma.brickDeviceLimit.deleteMany({ where: { windowStart: { lte: new Date(now.getTime() - LIMIT_WINDOW_MS) } } });
   await keepLastSeenToTheDay(now);
 }

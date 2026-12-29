@@ -4,7 +4,7 @@ export const TOO_MANY = 'Too many tries. Wait a few minutes.';
 /** The one answer a device gets when its link is over or was never there. A device forgets its link on it. */
 export const DEVICE_REFUSED = 'Refused';
 
-export type Refusal = { ok: false; status: number; error: string; code?: 'sign_in_again' | 'not_allowed' | 'bad_code' | 'too_many' };
+export type Refusal = { ok: false; status: number; error: string; code?: 'sign_in_again' | 'not_allowed' | 'bad_code' | 'too_many' | 'waiting' };
 
 export const badCode: Refusal = { ok: false, status: 404, error: BAD_CODE, code: 'bad_code' };
 export const tooMany: Refusal = { ok: false, status: 429, error: TOO_MANY, code: 'too_many' };
@@ -21,3 +21,5 @@ export const staleChallenge: Refusal = { ok: false, status: 409, error: 'Challen
 /** Firmware older than the device's lowest allowed one: the link stays, the device needs an update. */
 export const oldFirmware: Refusal = { ok: false, status: 426, error: 'Update needed' };
 export const noDevice: Refusal = { ok: false, status: 404, error: 'Device not found' };
+/** The link is good and this run of the device has no OK from its owner. Not `deviceRefused`: nothing is forgotten. */
+export const notOpen: Refusal = { ok: false, status: 423, error: 'Waiting for the owner', code: 'waiting' };

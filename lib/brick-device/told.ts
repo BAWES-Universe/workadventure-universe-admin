@@ -33,6 +33,31 @@ export async function tellCopied(ownerId: string, deviceId: string, name: string
   await sendPush(ownerId, 'directMessages', { title: 'A device was disconnected', body, tag: `brick-device:${deviceId}` });
 }
 
+/** A device asks for its owner's OK. One message for each request. */
+export async function tellAsking(ownerId: string, deviceId: string, name: string, askedAt: Date): Promise<void> {
+  await clearAskingNotice(ownerId, deviceId);
+  const title = `${name} started again`;
+  const body = 'Tap to let it use your Bricks.';
+  try {
+    await addNotice({ userId: ownerId, kind: DEVICE_NOTICE, dedupeKey: `asking:${deviceId}:${askedAt.getTime()}`, title, body, badge: null, href: devicePath(deviceId) });
+  } catch (error) {
+    console.error('[Devices] Could not write the notice:', error instanceof Error ? error.message : 'unknown');
+  }
+  await sendPush(ownerId, 'directMessages', { title, body, tag: `brick-device:${deviceId}` });
+}
+
+/** An OK given while another run of the device was still let in: that one has ended. */
+export async function tellReplaced(ownerId: string, deviceId: string, name: string, at: Date): Promise<void> {
+  await clear(ownerId, `replaced:${deviceId}:`);
+  try {
+    await addNotice({ userId: ownerId, kind: DEVICE_NOTICE, dedupeKey: `replaced:${deviceId}:${at.getTime()}`, title: `${name} was let in again`, body: 'The earlier session ended.', badge: null, href: devicePath(deviceId) });
+  } catch (error) {
+    console.error('[Devices] Could not write the notice:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+export const clearAskingNotice = (ownerId: string, deviceId: string): Promise<void> => clear(ownerId, `asking:${deviceId}:`);
+
 async function clear(ownerId: string, prefix: string): Promise<void> {
   try {
     await clearNotices(ownerId, DEVICE_NOTICE, prefix);

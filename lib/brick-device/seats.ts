@@ -47,6 +47,7 @@ export async function endDevice(tx: Db, deviceId: string, byUserId: string, kind
   await tx.brickDeviceSeat.deleteMany({ where: { deviceId } });
   const { linkNumber } = await tx.brickDevice.update({ where: { id: deviceId }, data: { revokedAt: now, linkNumber: { increment: 1 } }, select: { linkNumber: true } });
   await tx.brickDeviceToken.updateMany({ where: { deviceId, revokedAt: null }, data: { revokedAt: now } });
+  await tx.brickDeviceSession.deleteMany({ where: { deviceId } });
   await tx.brickDeviceEvent.create({ data: { deviceId, kind, byUserId, at: now } });
   return linkNumber;
 }

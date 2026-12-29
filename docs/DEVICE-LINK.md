@@ -4,9 +4,10 @@ A small device (first: a board with a round screen) is linked to a person once, 
 Bricks live on it. The flow is a device authorization grant ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) with a
 key pair made on the device.
 
-**Only accounts named in `BRICK_DEVICE_TEST_ACCOUNTS` may link a device, and the setting is empty by default.** No real
-account may link one until the device's key storage is proven on the board (part 7 of the device link contract). The
-setting is removed with that step.
+**Only accounts on one of two lists may link a device, and both are empty by default.** `BRICK_DEVICE_TEST_ACCOUNTS`
+holds made-up accounts. `BRICK_DEVICE_ACCOUNTS` holds real accounts on their owner's own boards, whose links open only
+with the owner's OK on the phone (below). No real account goes on it until that is proven on a board (part 7 of the
+device link contract). Both lists are removed with that step.
 
 ## The link
 
@@ -34,7 +35,7 @@ Orbit's sign-in client.**
 
 ## Device routes
 
-`POST /api/devices/gateway/{challenge,start,state,confirm,signin,device}`, called by the device gateway only, with
+`POST /api/devices/gateway/{challenge,start,state,confirm,signin,device,request}`, called by the device gateway only, with
 `Authorization: Bearer <BRICK_DEVICE_GATEWAY_TOKEN>`. That token opens these routes and nothing else. Every body is JSON;
 `address` is the device's network address as the gateway saw it, for rate limits.
 
@@ -47,7 +48,8 @@ with `\n`:
 | `confirm` | `universe-device:v1`, `confirm`, deviceCode, answer (`link`/`refuse`), approval, nextDigest             |
 | `signin`  | `universe-device:v1`, `signin`, challenge, publicKey, firmwareVersion, digest of `secret`, nextDigest   |
 
-`device` takes `{ token }` and answers `{ name, linkNumber, seats }`: what a connected device shows now.
+`device` takes `{ token }` and answers `{ name, linkNumber, seats }`: what a connected device shows now, or
+`{ waiting: true, asking, linkNumber }` while the link waits for its owner's OK.
 
 `approval` comes from `state` and stands for what the screen shows. A token lasts an hour and carries the device's link
 number; it stops working when that number goes up (disconnect, a new link, a Brick leaving the device or its owner).
@@ -62,6 +64,7 @@ unknown or the signature is wrong. Everything else leaves the link as it was:
 | `426`  | The firmware is older than this device's lowest allowed version: the device needs an update      |
 | `400`  | A malformed body or value, or a next digest equal to the secret's own                            |
 | `403`  | The gateway's own token is wrong or missing                                                      |
+| `423`  | The link waits for its owner's OK: nothing is forgotten                                          |
 | `429`  | Too many tries                                                                                   |
 
 ## The changing secret
@@ -81,10 +84,33 @@ use of a copy is not stopped.
 A device whose `confirm` answer got lost asks `state`, sees `linked`, and signs in with its key and that secret. After
 the ten minutes `state` says `ended`; signing in still works if it was linked.
 
+## The owner's OK after a restart
+
+What a board stores opens nothing by itself. At each start it makes a second P-256 key pair, the session key, keeps it
+in working memory only, and sends it with `signin` and with the press that links (`sessionKey`, `sessionSignature`).
+
+| Signature          | Key     | Lines signed                                                               |
+| ------------------ | ------- | -------------------------------------------------------------------------- |
+| `signature`        | stored  | the lines in the table above, with `sessionKey` added as the last line     |
+| `sessionSignature` | session | `universe-device:v1`, `session`, challenge or deviceCode, publicKey, sessionKey |
+
+- A link **needs the OK** once it has signed in with a session key, and always when its owner is not a test account.
+- While it waits, `signin` and `confirm` answer `{ token, expiresAt, linkNumber, waiting: true }`, with no name and no
+  Bricks. That token opens only `request`, and `device` to see where things stand.
+- `request` takes `{ token, address? }` and answers `{ open: false, code, expiresIn }`: four digits for the device's
+  screen. One push and one notice go to the owner per request. Asked again while it is pending, it gives new digits for
+  the same request. A device may ask ten times in ten minutes.
+- The owner types the digits into their signed-in phone (`POST /api/me/devices/{id}/open` `{ code }`). Five wrong tries
+  end the request, and it ends by itself after ten minutes. The digits are shown only on the device.
+- The press that links counts as the first OK.
+- The OK is for that session key alone. It ends after 24 hours, on Disconnect, when the link number goes up (a Brick
+  taken off), or when another session of the device is let in, which the owner is told of. Sleep keeps the session key.
+- Nothing of a session is stored but digests of the session key and of the digits.
+
 ## Owner routes
 
 Signed-in person, their own devices only: `GET /api/me/devices`, `PATCH|DELETE /api/me/devices/{id}`,
-`POST /api/me/devices/pairing/{open,digits,approve,status,cancel}`, `POST /api/me/devices/confirm` and `confirm/finish`,
+`POST /api/me/devices/{id}/open`, `POST /api/me/devices/pairing/{open,digits,approve,status,cancel}`, `POST /api/me/devices/confirm` and `confirm/finish`,
 `GET /api/me/devices/confirm/callback`. Screens: You → Your devices, and
 `/admin/devices/link`.
 

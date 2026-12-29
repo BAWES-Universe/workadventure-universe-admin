@@ -14,8 +14,8 @@ export const isDeviceSecret = (value: unknown): value is string => typeof value 
 /** A long random secret, safe in a link. */
 export const randomSecret = (): string => randomBytes(32).toString('base64url');
 
-/** Six digits, every one of a million equally likely. */
-export const randomDigits = (): string => String(randomInt(0, 1_000_000)).padStart(6, '0');
+/** Six digits (or as many as asked), every number of that length equally likely. */
+export const randomDigits = (length = 6): string => String(randomInt(0, 10 ** length)).padStart(length, '0');
 
 /** Same text, compared in constant time. */
 export function sameText(a: string, b: string): boolean {
@@ -41,12 +41,12 @@ export function readPublicKey(given: unknown): { key: KeyObject; text: string } 
  * What a device signs: a fixed first line, what the signature is for, then each value on its own line. A value with a
  * line break in it is refused, so two different requests can never read as the same text.
  */
-export function signedText(purpose: 'start' | 'confirm' | 'signin', values: string[]): string {
+export function signedText(purpose: 'start' | 'confirm' | 'signin' | 'session', values: string[]): string {
   return ['universe-device:v1', purpose, ...values].join('\n');
 }
 
 /** Whether `signature` (DER, base64url) is this key's signature of exactly these values. */
-export function signedBy(key: KeyObject, purpose: 'start' | 'confirm' | 'signin', values: string[], signature: unknown): boolean {
+export function signedBy(key: KeyObject, purpose: 'start' | 'confirm' | 'signin' | 'session', values: string[], signature: unknown): boolean {
   if (typeof signature !== 'string' || signature.length > 200 || values.some((value) => /[\r\n]/.test(value))) return false;
   try {
     return verify('sha256', Buffer.from(signedText(purpose, values)), key, Buffer.from(signature, 'base64url'));

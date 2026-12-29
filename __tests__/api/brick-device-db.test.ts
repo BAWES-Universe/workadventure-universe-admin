@@ -14,8 +14,9 @@ jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () 
 import { prisma } from '@/lib/db';
 import { signedText, digestOf } from '@/lib/brick-device/crypto';
 import { approvePairing, cancelPairing, confirmPairing, nameOnDevice, openPairing, pairingState, pairingStatus, sendDigits, startPairing, type Started } from '@/lib/brick-device/pairing';
-import { deviceByToken, issueChallenge, resolveSeat, signIn, verifyDeviceToken } from '@/lib/brick-device/tokens';
-import { changeDevice, disconnectDevice, listDevices } from '@/lib/brick-device/devices';
+import { askForOk, deviceByToken, issueChallenge, resolveSeat, signIn, verifyDeviceToken } from '@/lib/brick-device/tokens';
+import { changeDevice, disconnectDevice, listDevices, tidyDeviceRows } from '@/lib/brick-device/devices';
+import { letIn } from '@/lib/brick-device/sessions';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -36,12 +37,21 @@ async function person(name: string, listed = true) {
 const brick = async (ownerId: string, name = 'Pip') =>
   (await prisma.bot.create({ data: { name: `${name}-${randomUUID().slice(0, 6)}`, ownerId, characterTextureId: 'brick-orange' } })).id;
 
+/** One run of a device: the key pair it makes when it starts and keeps only while it runs. */
+function started() {
+  const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const sessionKey = pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64url');
+  const proof = (about: string, publicKey: string) => sign('sha256', Buffer.from(signedText('session', [about, publicKey, sessionKey])), pair.privateKey).toString('base64url');
+  return { sessionKey, proof };
+}
+type Run = ReturnType<typeof started>;
+
 /** A device as the gateway speaks for it. */
 function device() {
   const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const publicKey = pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64url');
   keys.push(publicKey);
-  const signed = (purpose: 'start' | 'confirm' | 'signin', values: string[]) => sign('sha256', Buffer.from(signedText(purpose, values)), pair.privateKey).toString('base64url');
+  const signed = (purpose: 'start' | 'confirm' | 'signin' | 'session', values: string[]) => sign('sha256', Buffer.from(signedText(purpose, values)), pair.privateKey).toString('base64url');
   const challenge = async (now?: Date) => {
     const answer = await issueChallenge(publicKey, null, now);
     if (!answer.ok) throw new Error(answer.error);
@@ -52,14 +62,33 @@ function device() {
   let secret = newSecret();
   let pending: string | null = null;
   /** A sign-in over a given challenge, well signed. */
-  const sendWith = (nonce: string, held: string, nextSecret: string, version = '0.6.0', now?: Date) => {
+  const sendWith = (nonce: string, held: string, nextSecret: string, version = '0.6.0', now?: Date, run?: Run) => {
     const nextDigest = digestOf(nextSecret);
-    return signIn({ publicKey, challenge: nonce, firmwareVersion: version, secret: held, nextDigest, signature: signed('signin', [nonce, publicKey, version, digestOf(held), nextDigest]) }, now);
+    const signature = signed('signin', [nonce, publicKey, version, digestOf(held), nextDigest, ...(run ? [run.sessionKey] : [])]);
+    const session = run ? { sessionKey: run.sessionKey, sessionSignature: run.proof(nonce, publicKey) } : {};
+    return signIn({ publicKey, challenge: nonce, firmwareVersion: version, secret: held, nextDigest, signature, ...session }, now);
   };
   /** One sign-in as sent, with no bookkeeping: what a copy of the storage, or a lost answer, amounts to. */
   const send = async (held: string, nextSecret: string, version = '0.6.0', now?: Date) => sendWith(await challenge(now), held, nextSecret, version, now);
   return {
     sendWith,
+    signed,
+    challenge,
+    /** A sign-in by one run of the device, its secret kept as the board keeps it. */
+    async runIn(run: Run, now?: Date) {
+      pending ??= newSecret();
+      const answer = await sendWith(await challenge(now), secret, pending, '0.9.22', now, run);
+      if (answer.ok) [secret, pending] = [pending, null];
+      return answer;
+    },
+    /** The press that links, by a run of the device. */
+    async pressIn(run: Run, deviceCode: string) {
+      const state = await pairingState(deviceCode);
+      const approval = state.state === 'confirm' ? state.approval : '';
+      const nextDigest = digestOf(secret);
+      const signature = signed('confirm', [deviceCode, 'link', approval, nextDigest, run.sessionKey]);
+      return confirmPairing({ deviceCode, answer: 'link', approval, nextDigest, signature, sessionKey: run.sessionKey, sessionSignature: run.proof(deviceCode, publicKey) });
+    },
     startWith: (nonce: string) =>
       startPairing({ publicKey, algorithm: 'ES256', model: 'Test Brick', firmwareVersion: '0.6.0', challenge: nonce, signature: signed('start', [nonce, publicKey, 'Test Brick', '0.6.0']) }),
     publicKey,
@@ -152,7 +181,7 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     expect(await pairingState(started.deviceCode)).toEqual({ state: 'linked' });
     expect(await who.signIn()).toMatchObject({ ok: true, name: 'Desk' });
     expect((await listDevices(owner)).devices[0]).toMatchObject({ name: 'Desk', onNow: true, botIds: [second, first] });
-    expect(await resolveSeat(linked.token, linked.seats[0].seat)).toMatchObject({ ok: true, botId: second });
+    expect(await resolveSeat(linked.token, linked.seats![0].seat)).toMatchObject({ ok: true, botId: second });
     expect(await prisma.brickDeviceToken.count({ where: { digest: digestOf(linked.token) } })).toBe(1);
     expect(await prisma.userNotice.count({ where: { userId: owner.id, kind: 'brick-device' } })).toBe(1);
   });
@@ -346,7 +375,7 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       const work = [
         ...Array.from({ length: 4 }, () => deviceByToken(linked.token)),
         who.signIn(),
-        ...Array.from({ length: 4 }, () => resolveSeat(linked.token, linked.seats[0].seat)),
+        ...Array.from({ length: 4 }, () => resolveSeat(linked.token, linked.seats![0].seat)),
         disconnectDevice(owner.id, deviceId),
       ];
       // Every one is answered: a deadlock would reject
@@ -361,7 +390,7 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     const { who, linked, deviceId } = await link(owner, [first]);
     expect(await changeDevice(owner.id, deviceId, { botIds: [first, second] })).toEqual({ ok: true });
     expect(await linkNumber(deviceId)).toBe(1);
-    expect(await resolveSeat(linked.token, linked.seats[0].seat)).toMatchObject({ ok: true, botId: first });
+    expect(await resolveSeat(linked.token, linked.seats![0].seat)).toMatchObject({ ok: true, botId: first });
 
     expect(await changeDevice(owner.id, deviceId, { botIds: [second] })).toEqual({ ok: true });
     expect(await linkNumber(deviceId)).toBe(2);
@@ -370,15 +399,15 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     expect(again).toMatchObject({ ok: true, linkNumber: 2 });
     if (!again.ok) return;
     // A seat taken off a moment ago
-    expect(await resolveSeat(again.token, linked.seats[0].seat)).toMatchObject({ ok: false });
-    expect(await resolveSeat(again.token, again.seats[0].seat)).toMatchObject({ ok: true, botId: second });
+    expect(await resolveSeat(again.token, linked.seats![0].seat)).toMatchObject({ ok: false });
+    expect(await resolveSeat(again.token, again.seats![0].seat)).toMatchObject({ ok: true, botId: second });
   });
 
   it('a seat of another device gets nothing', async () => {
     const [one, two] = [await person('zain'), await person('aziz')];
     const a = await link(one, [await brick(one.id)]);
     const b = await link(two, [await brick(two.id)]);
-    expect(await resolveSeat(a.linked.token, b.linked.seats[0].seat)).toMatchObject({ ok: false });
+    expect(await resolveSeat(a.linked.token, b.linked.seats![0].seat)).toMatchObject({ ok: false });
   });
 
   it('a deleted Brick leaves the device at once, and Undo does not bring its seat back', async () => {
@@ -391,7 +420,7 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     await undoBrickDelete(first, owner.id);
     expect((await listDevices(owner)).devices[0].botIds).toEqual([second]);
     const again = await who.signIn();
-    expect(again.ok && again.seats.length).toBe(1);
+    expect(again.ok && again.seats!.length).toBe(1);
   });
 
   it('with its last Brick handed over the device stays linked and empty', async () => {
@@ -400,7 +429,7 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     const { who, linked, deviceId } = await link(owner, [own]);
     await prisma.bot.update({ where: { id: own }, data: { ownerId: taker.id } });
     expect(await linkNumber(deviceId)).toBe(2);
-    expect(await resolveSeat(linked.token, linked.seats[0].seat)).toMatchObject({ ok: false });
+    expect(await resolveSeat(linked.token, linked.seats![0].seat)).toMatchObject({ ok: false });
     expect(await who.signIn()).toMatchObject({ ok: true, seats: [] });
     expect((await listDevices(taker)).devices).toEqual([]);
   });
@@ -411,7 +440,7 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     const { who, linked, deviceId } = await link(owner, [own]);
     expect(await disconnectDevice(owner.id, deviceId)).toEqual({ ok: true });
     expect(await verifyDeviceToken(linked.token)).toMatchObject({ ok: false });
-    expect(await resolveSeat(linked.token, linked.seats[0].seat)).toMatchObject({ ok: false });
+    expect(await resolveSeat(linked.token, linked.seats![0].seat)).toMatchObject({ ok: false });
     expect(await who.signIn()).toMatchObject({ ok: false, status: 401 });
     expect((await listDevices(owner)).devices).toEqual([]);
     expect(await prisma.userNotice.count({ where: { userId: owner.id, kind: 'brick-device', dismissedAt: null } })).toBe(0);
@@ -574,7 +603,7 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     await changeDevice(owner.id, deviceId, { botIds: [second] });
     expect(await deviceByToken(linked.token)).toMatchObject({ ok: false, status: 401 });
     const again = await who.signIn();
-    expect(again).toMatchObject({ ok: true, seats: [linked.seats[1]] });
+    expect(again).toMatchObject({ ok: true, seats: [linked.seats![1]] });
   });
 
   it('deleting the account takes its devices with it', async () => {
@@ -631,3 +660,236 @@ run('linking a device to a person’s Bricks, in a real database', () => {
   });
 });
 
+
+run('the owner’s OK after a restart, in a real database', () => {
+  const before = { test: process.env.BRICK_DEVICE_TEST_ACCOUNTS, real: process.env.BRICK_DEVICE_ACCOUNTS };
+  const HOUR = 60 * 60_000;
+  const later = (ms: number) => new Date(Date.now() + ms);
+  const other = (code: string) => String((Number(code) + 1) % 10_000).padStart(4, '0');
+
+  afterAll(async () => {
+    await prisma.brickDevicePairing.deleteMany({ where: { publicKey: { in: keys } } });
+    await prisma.brickDeviceChallenge.deleteMany({ where: { publicKey: { in: keys } } });
+    await prisma.userNotice.deleteMany({ where: { userId: { in: people } } });
+    await prisma.user.deleteMany({ where: { id: { in: people } } });
+    process.env.BRICK_DEVICE_TEST_ACCOUNTS = before.test;
+    process.env.BRICK_DEVICE_ACCOUNTS = before.real;
+    await prisma.$disconnect();
+  });
+
+  /** A real account on the owner's list. */
+  async function owner(name: string) {
+    const made = await person(name, false);
+    process.env.BRICK_DEVICE_ACCOUNTS = `${process.env.BRICK_DEVICE_ACCOUNTS ?? ''},${made.email}`;
+    return made;
+  }
+
+  /** Linked by a run of the device that carried a session key, so let in by the press. */
+  async function linkedRun(person: Person) {
+    const who = device();
+    const first = started();
+    const begun = await who.start();
+    await approve(person, begun, [await brick(person.id)]);
+    const linked = await who.pressIn(first, begun.deviceCode);
+    if (!linked.ok || !linked.linked) throw new Error('not linked');
+    const { id: deviceId } = await prisma.brickDevice.findUniqueOrThrow({ where: { publicKey: who.publicKey } });
+    return { who, first, linked, deviceId };
+  }
+
+  /** The same device after a restart: a new session key, waiting. */
+  async function restarted(who: ReturnType<typeof device>, now?: Date) {
+    const run = started();
+    const entry = await who.runIn(run, now);
+    if (!entry.ok) throw new Error(entry.error);
+    return { run, entry };
+  }
+
+  const ask = async (token: string, now?: Date) => {
+    const asked = await askForOk(token, null, now);
+    if (!asked.ok || asked.open) throw new Error('nothing asked');
+    return asked;
+  };
+  const pushes = (userId: string) => prisma.userNotice.findMany({ where: { userId, dedupeKey: { startsWith: 'asking:' }, dismissedAt: null } });
+
+  it('the press that links lets that run in; after a restart it waits, and nothing of the owner’s is sent (S1)', async () => {
+    const me = await owner('noor');
+    const { who, linked } = await linkedRun(me);
+    expect(linked).toMatchObject({ name: 'Pocket Brick' });
+    expect(linked.waiting).toBeUndefined();
+    const { entry } = await restarted(who);
+    expect(entry).toMatchObject({ ok: true, waiting: true });
+    expect(Object.keys(entry).sort()).toEqual(['expiresAt', 'linkNumber', 'ok', 'token', 'waiting']);
+    const now = await deviceByToken(entry.token);
+    expect(now).toEqual({ ok: true, waiting: true, asking: false, linkNumber: 1 });
+    expect(await verifyDeviceToken(entry.token)).toMatchObject({ ok: false, status: 423, code: 'waiting' });
+    expect(await resolveSeat(entry.token, linked.seats![0].seat)).toMatchObject({ ok: false, status: 423 });
+    // Nobody is told anything until the device asks
+    expect(await pushes(me.id)).toHaveLength(0);
+  });
+
+  it('the four digits typed by the owner let that run in, and one message is sent for one request (S3, S7)', async () => {
+    const me = await owner('omar');
+    const { who, deviceId } = await linkedRun(me);
+    const { entry } = await restarted(who);
+    const asked = await ask(entry.token);
+    expect(asked.code).toMatch(/^\d{4}$/);
+    expect(asked.expiresIn).toBe(600);
+    expect((await listDevices(me)).devices[0].asking).toBe(true);
+    expect(await deviceByToken(entry.token)).toMatchObject({ waiting: true, asking: true });
+    // Asked again: new digits for the same request, no second message, no longer life
+    const again = await ask(entry.token, later(60_000));
+    expect(again.expiresIn).toBeLessThanOrEqual(540);
+    expect(await pushes(me.id)).toHaveLength(1);
+    // Only digests are kept
+    expect(JSON.stringify(await prisma.brickDeviceSession.findMany({ where: { deviceId } }))).not.toContain(`"${again.code}"`);
+
+    expect(await letIn(me, deviceId, again.code)).toEqual({ ok: true });
+    expect(await deviceByToken(entry.token)).toMatchObject({ ok: true, name: 'Pocket Brick' });
+    expect(await verifyDeviceToken(entry.token)).toMatchObject({ ok: true, deviceId });
+    expect(await pushes(me.id)).toHaveLength(0);
+  });
+
+  it('wrong digits let nothing in, and five of them end the request (S3)', async () => {
+    const me = await owner('rana');
+    const { who, deviceId } = await linkedRun(me);
+    const { entry } = await restarted(who);
+    const asked = await ask(entry.token);
+    for (let i = 0; i < 5; i++) expect(await letIn(me, deviceId, other(asked.code))).toMatchObject({ ok: false, code: 'bad_code' });
+    expect(await letIn(me, deviceId, asked.code)).toMatchObject({ ok: false, code: 'bad_code' });
+    expect(await deviceByToken(entry.token)).toMatchObject({ waiting: true, asking: false });
+  });
+
+  it('a request ends after ten minutes, and nobody else can answer it (S3)', async () => {
+    const [me, someone] = [await owner('sami'), await owner('tala')];
+    const { who, deviceId } = await linkedRun(me);
+    const { entry } = await restarted(who);
+    const asked = await ask(entry.token);
+    expect(await letIn(someone, deviceId, asked.code)).toMatchObject({ ok: false, code: 'bad_code' });
+    expect(await letIn(me, deviceId, asked.code, later(11 * 60_000))).toMatchObject({ ok: false, code: 'bad_code' });
+    expect(await deviceByToken(entry.token)).toMatchObject({ waiting: true });
+  });
+
+  it('the OK is for the run that asked: a copy with the stored key and its own session key gets nothing (S2)', async () => {
+    const me = await owner('walid');
+    const { who, deviceId } = await linkedRun(me);
+    const { run, entry } = await restarted(who);
+    const asked = await ask(entry.token);
+    await letIn(me, deviceId, asked.code);
+    // Signing in again after sleep keeps the same session key, and stays let in
+    const slept = await who.runIn(run, later(2 * HOUR));
+    expect(slept).toMatchObject({ ok: true, name: 'Pocket Brick' });
+    // The session key is proven, not only named
+    const forged = started();
+    const nonce = await who.challenge();
+    const nextDigest = digestOf(who.newSecret());
+    const signature = who.signed('signin', [nonce, who.publicKey, '0.9.22', digestOf(who.secret), nextDigest, run.sessionKey]);
+    const unproven = { publicKey: who.publicKey, challenge: nonce, firmwareVersion: '0.9.22', secret: who.secret, nextDigest, signature, sessionKey: run.sessionKey, sessionSignature: forged.proof(nonce, who.publicKey) };
+    expect(await signIn(unproven)).toMatchObject({ ok: false, status: 401 });
+    // Another session key, or none, waits
+    expect(await who.runIn(forged)).toMatchObject({ ok: true, waiting: true });
+    const none = await who.signIn();
+    expect(none).toMatchObject({ ok: true, waiting: true });
+    if (!none.ok) return;
+    expect(await askForOk(none.token, null)).toMatchObject({ ok: false, status: 423 });
+  });
+
+  it('the stored key cannot stand in for the session key', async () => {
+    const me = await owner('yara');
+    const { who } = await linkedRun(me);
+    const nonce = await who.challenge();
+    const nextDigest = digestOf(who.newSecret());
+    const values = [nonce, who.publicKey, '0.9.22', digestOf(who.secret), nextDigest, who.publicKey];
+    const input = { publicKey: who.publicKey, challenge: nonce, firmwareVersion: '0.9.22', secret: who.secret, nextDigest, signature: who.signed('signin', values), sessionKey: who.publicKey };
+    expect(await signIn({ ...input, sessionSignature: who.signed('session', [nonce, who.publicKey, who.publicKey]) })).toMatchObject({ ok: false, status: 401 });
+    // Half of the pair is none
+    expect(await signIn(input)).toMatchObject({ ok: false, status: 401 });
+  });
+
+  it('the OK ends after a day, on a disconnect and when a Brick is taken off (S4)', async () => {
+    const me = await owner('zain');
+    const { who, first, linked, deviceId } = await linkedRun(me);
+    // A token made while it was let in stops with the OK, not with its own hour
+    const inTime = await who.runIn(first, later(23 * HOUR + 30 * 60_000));
+    expect(inTime).toMatchObject({ ok: true, name: 'Pocket Brick' });
+    if (!inTime.ok) return;
+    expect(await verifyDeviceToken(inTime.token, later(23 * HOUR + 40 * 60_000))).toMatchObject({ ok: true });
+    expect(await verifyDeviceToken(inTime.token, later(24 * HOUR + 60_000))).toMatchObject({ ok: false, status: 423 });
+    expect(await who.runIn(first, later(25 * HOUR))).toMatchObject({ ok: true, waiting: true });
+    expect(linked.seats).toHaveLength(1);
+
+    const second = await brick(me.id, 'Dot');
+    const bots = (await listDevices(me)).devices[0].botIds;
+    await changeDevice(me.id, deviceId, { botIds: [...bots, second] });
+    const { run, entry } = await restarted(who);
+    await letIn(me, deviceId, (await ask(entry.token)).code);
+    await changeDevice(me.id, deviceId, { botIds: [second] });
+    expect(await who.runIn(run)).toMatchObject({ ok: true, waiting: true });
+    await disconnectDevice(me.id, deviceId);
+    expect(await prisma.brickDeviceSession.count({ where: { deviceId } })).toBe(0);
+    expect(await who.runIn(run)).toMatchObject({ ok: false, status: 401 });
+  });
+
+  it('one session per link: a second request ends the first only when it is let in, and the owner is told (S5)', async () => {
+    const me = await owner('asma');
+    const { who, linked, deviceId } = await linkedRun(me);
+    const told = () => prisma.userNotice.count({ where: { userId: me.id, dedupeKey: { startsWith: 'replaced:' } } });
+    const { entry } = await restarted(who);
+    const asked = await ask(entry.token);
+    expect(await verifyDeviceToken(linked.token)).toMatchObject({ ok: true });
+    expect(await told()).toBe(0);
+    await letIn(me, deviceId, asked.code);
+    expect(await verifyDeviceToken(linked.token)).toMatchObject({ ok: false, status: 423 });
+    expect(await verifyDeviceToken(entry.token)).toMatchObject({ ok: true });
+    expect(await told()).toBe(1);
+  });
+
+  it('a device may ask only so often (S7)', async () => {
+    const me = await owner('basma');
+    const { who } = await linkedRun(me);
+    const { entry } = await restarted(who);
+    for (let i = 0; i < 10; i++) await ask(entry.token);
+    expect(await askForOk(entry.token, null)).toMatchObject({ ok: false, status: 429 });
+  });
+
+  it('a real account’s link needs the OK even from a device that carries no session key (S9)', async () => {
+    const me = await owner('dalal');
+    const who = device();
+    const begun = await who.start();
+    await approve(me, begun, [await brick(me.id)]);
+    const linked = await who.press(begun.deviceCode);
+    expect(linked).toMatchObject({ ok: true, linked: true, waiting: true });
+    if (!linked.ok || !linked.linked) return;
+    expect(linked.seats).toBeUndefined();
+    expect(linked.name).toBeUndefined();
+    // Whatever the record says, an account off the test list needs it
+    await prisma.brickDevice.update({ where: { publicKey: who.publicKey }, data: { needsOk: false } });
+    expect(await who.signIn()).toMatchObject({ ok: true, waiting: true });
+  });
+
+  it('a test account’s device without a session key works as before; once it carries one it needs the OK (S9)', async () => {
+    const me = await person('farid');
+    const { who } = await link(me, [await brick(me.id)]);
+    expect(await who.signIn()).toMatchObject({ ok: true, name: 'Pocket Brick' });
+    expect(await who.runIn(started())).toMatchObject({ ok: true, waiting: true });
+    expect(await who.signIn()).toMatchObject({ ok: true, waiting: true });
+  });
+
+  it('an account on neither list can neither link nor let a device in (S9)', async () => {
+    const me = await owner('hind');
+    const { who, deviceId } = await linkedRun(me);
+    const { entry } = await restarted(who);
+    const asked = await ask(entry.token);
+    const listed = process.env.BRICK_DEVICE_ACCOUNTS;
+    process.env.BRICK_DEVICE_ACCOUNTS = '';
+    expect(await letIn(me, deviceId, asked.code)).toMatchObject({ ok: false, code: 'not_allowed' });
+    expect(await askForOk(entry.token, null)).toMatchObject({ ok: false, status: 423 });
+    process.env.BRICK_DEVICE_ACCOUNTS = listed;
+  });
+
+  it('old sessions are cleared by the sweep', async () => {
+    const me = await owner('jana');
+    const { deviceId } = await linkedRun(me);
+    await tidyDeviceRows(later(25 * HOUR));
+    expect(await prisma.brickDeviceSession.count({ where: { deviceId } })).toBe(0);
+  });
+});
