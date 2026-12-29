@@ -145,23 +145,13 @@ describe('testMcpConnection', () => {
     }
   });
 
-  it('keeps the sign-in on a redirect within the same origin, and sends it nowhere else', async () => {
+  it.each(['/mcp/', 'https://elsewhere.example.net/mcp'])('stops at the approved address on a redirect to %s', async location => {
     const withKeys = { ...base, headers: { 'X-API-Key': 'key-1', 'CF-Access-Client-Id': 'id-1', 'CF-Access-Client-Secret': 'secret-1' } };
-
-    const same = pretend((one) => {
-      if (one.url === 'https://app.example.com/mcp') return new Response(null, { status: 307, headers: { location: '/mcp/' } });
-      return one.message.method === 'initialize' ? json({ jsonrpc: '2.0', id: 'init', result: {} }) : one.message.method !== 'tools/list' ? new Response(null, { status: 202 }) : json({ jsonrpc: '2.0', id: '1', result: { tools: [{ name: 'a' }] } });
-    });
-    await testMcpConnection(withKeys);
-    const afterSame = same.find((one) => one.url === 'https://app.example.com/mcp/');
-    expect(afterSame?.headers['X-API-Key']).toBe('key-1');
-    expect(afterSame?.headers['CF-Access-Client-Secret']).toBe('secret-1');
-
-    const other = pretend((one) => (one.url.startsWith('https://app.example.com') ? new Response(null, { status: 307, headers: { location: 'https://elsewhere.example.net/mcp' } }) : new Response('no', { status: 401 })));
-    await testMcpConnection(withKeys);
-    const away = other.find((one) => one.url === 'https://elsewhere.example.net/mcp');
-    expect(away).toBeDefined();
-    expect(Object.keys(away!.headers).map((key) => key.toLowerCase()).sort()).toEqual(['accept', 'content-type']);
+    const sent = pretend(() => new Response(null, { status: 307, headers: { location } }));
+    const result = await testMcpConnection(withKeys);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('redirect');
+    expect(sent.map(one => one.url)).toEqual(['https://app.example.com/mcp']);
   });
 
   const listing = (tools: unknown[] = [{ name: 'a' }], over: Partial<{ init: Response; seen: (one: Sent) => void }> = {}) =>
@@ -172,18 +162,7 @@ describe('testMcpConnection', () => {
       return new Response(null, { status: 202 });
     });
 
-  describe('a redirect, then the answer', () => {
-    const html = (status: number) => new Response('<!doctype html><html><body>Not here</body></html>', { status, headers: { 'content-type': 'text/html' } });
-
-    it('says a website when the address a redirect led to is a page with nothing there, and leaves another failure as it is', async () => {
-      pretend((one) => (one.url === 'https://app.example.com/mcp' ? new Response(null, { status: 307, headers: { location: '/mcp/' } }) : html(404)));
-      expect(await testMcpConnection(base)).toMatchObject({ success: false, error: NOT_AN_MCP_SERVER.website });
-      pretend((one) => (one.url === 'https://app.example.com/mcp' ? new Response(null, { status: 307, headers: { location: '/mcp/' } }) : html(401)));
-      const refused = await testMcpConnection(base);
-      expect(refused.success).toBe(false);
-      expect(refused.error).not.toBe(NOT_AN_MCP_SERVER.website);
-    });
-
+  describe('a redirect requires a new check', () => {
     it('words a redirect it cannot follow as any other failure of reaching the app, never as a made-up answer of 502', async () => {
       pretend((one) => (one.url === 'https://app.example.com/mcp' ? new Response(null, { status: 307, headers: { location: 'http://127.0.0.1/mcp' } }) : new Response('ok')));
       const result = await testMcpConnection(base);
@@ -254,29 +233,25 @@ describe('testMcpConnection', () => {
       jest.dontMock('@/lib/encryption');
     });
 
-    it('sends fixed protocol headers, not custom ones, to another origin on a redirect', async () => {
+    it('sends no protocol headers or custom ones to another origin on a redirect', async () => {
       const custom = { ...base, headers: { Accept: 'text/plain; secret=1', 'Content-Type': 'text/plain; secret=2' } };
       const other = pretend((one) => (one.url.startsWith('https://app.example.com') ? new Response(null, { status: 307, headers: { location: 'https://elsewhere.example.net/mcp' } }) : new Response('no', { status: 401 })));
       await testMcpConnection(custom);
       const away = other.find((one) => one.url === 'https://elsewhere.example.net/mcp');
-      expect(away?.headers).toEqual({ 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' });
+      expect(away).toBeUndefined();
     });
 
-    it('sends the session id only to the origin that issued it, and the negotiated version everywhere', async () => {
+    it('keeps the session id on the exact endpoint when the list request redirects', async () => {
       const sent = pretend((one) => {
-        if (one.url === 'https://app.example.com/mcp') return new Response(null, { status: 307, headers: { location: 'https://issuer.example.net/mcp' } });
         if (one.message.method === 'initialize') return json({ jsonrpc: '2.0', id: 'init', result: { protocolVersion: '2025-06-18' } }, { 'mcp-session-id': 'sess-9' });
-        if (one.message.method === 'tools/list') return json({ jsonrpc: '2.0', id: '1', result: { tools: [{ name: 'a' }] } });
+        if (one.message.method === 'tools/list') return new Response(null, { status: 307, headers: { location: 'https://issuer.example.net/mcp' } });
         return new Response(null, { status: 202 });
       });
-      await testMcpConnection(base);
-      const original = sent.filter((one) => one.url === 'https://app.example.com/mcp');
-      expect(original.length).toBeGreaterThan(1);
-      for (const one of original.slice(1)) expect(one.headers['Mcp-Session-Id']).toBeUndefined();
-      const issuer = sent.filter((one) => one.url === 'https://issuer.example.net/mcp' && one.message.method === 'tools/list');
-      expect(issuer[0].headers['Mcp-Session-Id']).toBe('sess-9');
-      expect(issuer[0].headers['MCP-Protocol-Version']).toBe('2025-06-18');
-      expect(original[1].headers['MCP-Protocol-Version']).toBe('2025-06-18');
+      expect((await testMcpConnection(base)).success).toBe(false);
+      expect(sent.every(one => one.url === 'https://app.example.com/mcp')).toBe(true);
+      const request = sent.find(one => one.message.method === 'tools/list')!;
+      expect(request.headers['Mcp-Session-Id']).toBe('sess-9');
+      expect(request.headers['MCP-Protocol-Version']).toBe('2025-06-18');
     });
 
     it('answers a CR-only event without waiting for another chunk', async () => {
@@ -345,25 +320,15 @@ describe('testMcpConnection', () => {
       jest.doMock('@/lib/encryption', () => ({ decryptApiKey: () => 'tok-close-123' }));
       const { testMcpConnection: run } = await import('@/lib/mcp/test-connection');
       const answer = (one: Sent) => {
-        if (one.url === 'https://app.example.com/mcp') return new Response(null, { status: 307, headers: { location: 'https://app.example.com/mcp/' } });
         if (one.message.method === 'initialize') return json({ jsonrpc: '2.0', id: 'init', result: { protocolVersion: '2025-06-18' } }, { 'mcp-session-id': 'sess-same' });
         if (one.message.method === 'tools/list') return json({ jsonrpc: '2.0', id: '1', result: { tools: [{ name: 'a' }] } });
         return new Response(null, { status: 202 });
       };
-      // /mcp redirects to /mcp/: the session lives at /mcp/, and is closed there with the sign-in (same origin)
-      let sent = pretend(answer);
+      const sent = pretend(answer);
       await run(keyed);
-      let closing = sent.find((one) => one.message.method === 'DELETE')!;
-      expect(closing.url).toBe('https://app.example.com/mcp/');
+      const closing = sent.find((one) => one.message.method === 'DELETE')!;
+      expect(closing.url).toBe('https://app.example.com/mcp');
       expect(closing.headers).toMatchObject({ Authorization: 'Bearer tok-close-123', 'Mcp-Session-Id': 'sess-same', 'MCP-Protocol-Version': '2025-06-18' });
-      // The session is issued by another origin: it is closed there, with its session id and the version, and none of what was configured
-      sent = pretend((one) => (one.url === 'https://app.example.com/mcp' ? new Response(null, { status: 307, headers: { location: 'https://issuer.example.net/mcp' } }) : answer(one)));
-      await run({ ...keyed, headers: { 'X-Tenant': 'tenant-1' } });
-      closing = sent.find((one) => one.message.method === 'DELETE')!;
-      expect(closing.url).toBe('https://issuer.example.net/mcp');
-      expect(closing.headers['Mcp-Session-Id']).toBe('sess-same');
-      expect(closing.headers['Authorization']).toBeUndefined();
-      expect(closing.headers['X-Tenant']).toBeUndefined();
       jest.dontMock('@/lib/encryption');
     });
 

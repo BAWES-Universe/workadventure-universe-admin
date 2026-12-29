@@ -16,6 +16,8 @@ export interface McpOAuthConfig {
   clientId?: string | null;
   clientSecret?: string | null;
   scopes?: string | null;
+  /** Scope returned with this exact token, separately from the requested scopes. */
+  grantedScopes?: string | null;
   authorizeUrl?: string | null;
   tokenUrl?: string | null;
   accessToken?: string | null;
@@ -141,6 +143,7 @@ export function applyRefreshResult(
   const next: McpOAuthConfig = {
     ...config,
     accessToken: token.access_token,
+    grantedScopes: typeof token.scope === 'string' ? token.scope : null,
     refreshToken: token.refresh_token || config.refreshToken,
     // A response with no duration records no expiry, rather than inheriting the old one.
     // This only runs once `needsRefresh` said yes, so the previous expiry is already past
@@ -170,6 +173,7 @@ export function markReconnectRequired(
     ...config,
     reconnectRequired: { at: new Date(nowMs).toISOString(), reason },
   };
+  delete next.grantedScopes;
   delete next.accessToken;
   delete next.refreshToken;
   delete next.expiresAt;

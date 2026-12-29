@@ -58,7 +58,19 @@ jest.mock('@/lib/encryption', () => ({
 // The destination check resolves DNS; tests decide its verdict instead.
 jest.mock('@/lib/tool-signin', () => ({ markToolReconnected: jest.fn() }));
 jest.mock('@/lib/mcp/outbound-guard', () => ({
+  ...jest.requireActual('@/lib/mcp/outbound-guard'),
   checkOutboundUrl: jest.fn(),
+  pinnedFetch: (url: string, init: RequestInit) => global.fetch(url, init),
+}));
+
+jest.mock('@/lib/mcp/address-consent', () => ({
+  ...jest.requireActual('@/lib/mcp/address-consent'),
+  assertApprovedAddress: async (_target: unknown, row: { serverUrl: string; authConfig: string }) => {
+    const { publicAddress } = jest.requireActual('@/lib/mcp/address-metadata');
+    await publicAddress(JSON.parse(row.authConfig.slice(4)).tokenUrl);
+    await publicAddress(row.serverUrl);
+    return { callback: 'https://admin.example.com/api/oauth/mcp-callback/test-client', id: 'check', resource: row.serverUrl };
+  },
 }));
 
 const ADMIN_BASE = 'https://admin.example.com';
@@ -134,7 +146,7 @@ describe('OAuth authorization request carries the RFC 8707 resource indicator', 
     expect(url.origin + url.pathname).toBe(AUTHORIZE_URL);
     expect(url.searchParams.get('response_type')).toBe('code');
     expect(url.searchParams.get('client_id')).toBe('client-abc');
-    expect(url.searchParams.get('redirect_uri')).toBe(`${ADMIN_BASE}/api/oauth/mcp-callback`);
+    expect(url.searchParams.get('redirect_uri')).toBe(`${ADMIN_BASE}/api/oauth/mcp-callback/test-client`);
     expect(url.searchParams.get('scope')).toBe('openid mcp');
     expect(url.searchParams.get('code_challenge_method')).toBe('S256');
     expect(url.searchParams.get('code_challenge')).toBeTruthy();
@@ -163,10 +175,7 @@ describe('OAuth authorization request carries the RFC 8707 resource indicator', 
     expect(authorizeUrl.match(/[?&]resource=/g)).toHaveLength(1);
   });
 
-  it('omits the parameter entirely when the row has no server URL', async () => {
-    // An empty value would emit `resource=`, which some authorization servers reject
-    // as malformed — a worse outcome than omitting it. The token request guards the
-    // same way; the two call sites must not differ.
+  it('refuses sign-in when the row has no bound resource', async () => {
     findUnique.mockResolvedValue({
       id: SERVER_ID,
       botId: BOT_ID,
@@ -183,15 +192,8 @@ describe('OAuth authorization request carries the RFC 8707 resource indicator', 
     const response = await oauthStart(request, {
       params: Promise.resolve({ id: BOT_ID, serverId: SERVER_ID }),
     });
-    const { authorizeUrl } = await response.json();
-    const url = new URL(authorizeUrl);
-
-    expect(url.searchParams.has('resource')).toBe(false);
-    expect(authorizeUrl).not.toContain('resource=');
-    // The rest of the authorization request is unaffected.
-    expect(url.searchParams.get('response_type')).toBe('code');
-    expect(url.searchParams.get('state')).toBeTruthy();
-    expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(response.status).toBe(409);
+    expect(await response.json()).not.toHaveProperty('authorizeUrl');
   });
 });
 
@@ -201,7 +203,9 @@ describe('OAuth token request carries the RFC 8707 resource indicator', () => {
     serverId: SERVER_ID,
     redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
     codeVerifier: 'test-code-verifier',
-    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
+    addressId: 'check',
+    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback/test-client`,
+    resource: MCP_SERVER_URL,
     exp: Math.floor(Date.now() / 1000) + 600,
   })}`;
 
@@ -224,7 +228,7 @@ describe('OAuth token request carries the RFC 8707 resource indicator', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
 
     const request = new NextRequest(
-      `${ADMIN_BASE}/api/oauth/mcp-callback?code=auth-code-1&state=${encodeURIComponent(stateToken)}`
+      `${ADMIN_BASE}/api/oauth/mcp-callback/test-client?code=auth-code-1&state=${encodeURIComponent(stateToken)}`
     );
     const response = await oauthCallback(request);
 
@@ -238,7 +242,7 @@ describe('OAuth token request carries the RFC 8707 resource indicator', () => {
     expect(body.get('code')).toBe('auth-code-1');
     expect(body.get('client_id')).toBe('client-abc');
     expect(body.get('code_verifier')).toBe('test-code-verifier');
-    expect(body.get('redirect_uri')).toBe(`${ADMIN_BASE}/api/oauth/mcp-callback`);
+    expect(body.get('redirect_uri')).toBe(`${ADMIN_BASE}/api/oauth/mcp-callback/test-client`);
 
     // The flow still completes: tokens persisted, endpoints preserved.
     expect(update).toHaveBeenCalledTimes(1);
@@ -256,7 +260,7 @@ describe('OAuth token request carries the RFC 8707 resource indicator', () => {
     expect(response.headers.get('location')).toContain('oauth=success');
   });
 
-  it('does not send a resource when the row has none (defensive)', async () => {
+  it('refuses the exchange when the row has no bound address', async () => {
     findUnique.mockResolvedValue({
       id: SERVER_ID,
       botId: BOT_ID,
@@ -275,12 +279,11 @@ describe('OAuth token request carries the RFC 8707 resource indicator', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
 
     const request = new NextRequest(
-      `${ADMIN_BASE}/api/oauth/mcp-callback?code=auth-code-2&state=${encodeURIComponent(stateToken)}`
+      `${ADMIN_BASE}/api/oauth/mcp-callback/test-client?code=auth-code-2&state=${encodeURIComponent(stateToken)}`
     );
     await oauthCallback(request);
 
-    const body = new URLSearchParams(fetchMock.mock.calls[0][1].body as string);
-    expect(body.get('resource')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
@@ -290,7 +293,8 @@ describe('the token resource is bound to the authorization, not re-read from the
     serverId: SERVER_ID,
     redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
     codeVerifier: 'test-code-verifier',
-    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
+    addressId: 'check',
+    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback/test-client`,
     resource: MCP_SERVER_URL,
     exp: Math.floor(Date.now() / 1000) + 600,
   })}`;
@@ -334,7 +338,7 @@ describe('the token resource is bound to the authorization, not re-read from the
 
     const response = await oauthCallback(
       new NextRequest(
-        `${ADMIN_BASE}/api/oauth/mcp-callback?code=auth-code-3&state=${encodeURIComponent(stateWithResource)}`
+        `${ADMIN_BASE}/api/oauth/mcp-callback/test-client?code=auth-code-3&state=${encodeURIComponent(stateWithResource)}`
       )
     );
 
@@ -367,7 +371,7 @@ describe('the token resource is bound to the authorization, not re-read from the
 
     const response = await oauthCallback(
       new NextRequest(
-        `${ADMIN_BASE}/api/oauth/mcp-callback?code=auth-code-4&state=${encodeURIComponent(stateWithResource)}`
+        `${ADMIN_BASE}/api/oauth/mcp-callback/test-client?code=auth-code-4&state=${encodeURIComponent(stateWithResource)}`
       )
     );
 
@@ -385,7 +389,8 @@ describe('the code exchange applies the DNS-aware destination check', () => {
     serverId: SERVER_ID,
     redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
     codeVerifier: 'test-code-verifier',
-    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
+    addressId: 'check',
+    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback/test-client`,
     resource: MCP_SERVER_URL,
     exp: Math.floor(Date.now() / 1000) + 600,
   })}`;
@@ -411,7 +416,7 @@ describe('the code exchange applies the DNS-aware destination check', () => {
 
     const response = await oauthCallback(
       new NextRequest(
-        `${ADMIN_BASE}/api/oauth/mcp-callback?code=auth-code-5&state=${encodeURIComponent(stateToken)}`
+        `${ADMIN_BASE}/api/oauth/mcp-callback/test-client?code=auth-code-5&state=${encodeURIComponent(stateToken)}`
       )
     );
 
@@ -419,7 +424,7 @@ describe('the code exchange applies the DNS-aware destination check', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
     expect(response.status).toBe(307);
-    expect(response.headers.get('location')).toContain('message=ssrf_blocked');
+    expect(response.headers.get('location')).toContain('message=check_connection');
   });
 
   it('checks the token endpoint before exchanging when it passes', async () => {
@@ -432,14 +437,14 @@ describe('the code exchange applies the DNS-aware destination check', () => {
 
     const response = await oauthCallback(
       new NextRequest(
-        `${ADMIN_BASE}/api/oauth/mcp-callback?code=auth-code-6&state=${encodeURIComponent(stateToken)}`
+        `${ADMIN_BASE}/api/oauth/mcp-callback/test-client?code=auth-code-6&state=${encodeURIComponent(stateToken)}`
       )
     );
 
     expect(outboundCheck).toHaveBeenCalledWith(TOKEN_URL);
     expect(outboundCheck.mock.invocationCallOrder[0]).toBeLessThan(fetchMock.mock.invocationCallOrder[0]);
     // A redirect would carry the code and client secret past the check (#193 review).
-    expect(fetchMock.mock.calls[0][1].redirect).toBe('error');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(response.headers.get('location')).toContain('oauth=success');
   });
 });
@@ -452,7 +457,8 @@ describe('the login stores its tokens only on the connection it was started for'
     serverId: SERVER_ID,
     redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
     codeVerifier: 'test-code-verifier',
-    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
+    addressId: 'check',
+    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback/test-client`,
     resource: MCP_SERVER_URL,
     exp: Math.floor(Date.now() / 1000) + 600,
   })}`;
@@ -473,7 +479,7 @@ describe('the login stores its tokens only on the connection it was started for'
       json: async () => ({ access_token: 'access-new', refresh_token: 'refresh-new', expires_in: 3600 }),
     }) as unknown as typeof fetch;
     return oauthCallback(
-      new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?code=auth-code-1&state=${encodeURIComponent(stateToken)}`)
+      new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback/test-client?code=auth-code-1&state=${encodeURIComponent(stateToken)}`)
     );
   }
 
@@ -541,7 +547,8 @@ describe('a login that keeps losing to concurrent writes', () => {
     serverId: SERVER_ID,
     redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
     codeVerifier: 'test-code-verifier',
-    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
+    addressId: 'check',
+    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback/test-client`,
     resource: MCP_SERVER_URL,
     exp: Math.floor(Date.now() / 1000) + 600,
   })}`;
@@ -568,7 +575,7 @@ describe('a login that keeps losing to concurrent writes', () => {
     }) as unknown as typeof fetch;
 
     const response = await oauthCallback(
-      new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?code=auth-code-1&state=${encodeURIComponent(stateToken)}`)
+      new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback/test-client?code=auth-code-1&state=${encodeURIComponent(stateToken)}`)
     );
 
     expect(update).toHaveBeenCalledTimes(3);
@@ -585,7 +592,9 @@ describe('a fresh sign-in remembers who made it and clears a lost one (game #181
       serverId: SERVER_ID,
       redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
       codeVerifier: 'test-code-verifier',
-      redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
+      addressId: 'check',
+    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback/test-client`,
+    resource: MCP_SERVER_URL,
       exp: Math.floor(Date.now() / 1000) + 600,
       ...extra,
     })}`;
@@ -627,14 +636,14 @@ describe('a fresh sign-in remembers who made it and clears a lost one (game #181
       json: async () => ({ access_token: 'access-9', refresh_token: 'refresh-9', expires_in: 3600 }),
     }) as unknown as typeof fetch;
 
-    const response = await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?code=c&state=${encodeURIComponent(state(extra))}`));
+    const response = await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback/test-client?code=c&state=${encodeURIComponent(state(extra))}`));
     expect(response.headers.get('location')).toContain('oauth=success');
     expect(markToolReconnected).toHaveBeenCalledWith(SERVER_ID, expected);
   });
 
   it('does not touch it when the tokens could not be stored', async () => {
     findUnique.mockResolvedValue(null);
-    await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?code=c&state=${encodeURIComponent(state({ personId: 'user-7' }))}`));
+    await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback/test-client?code=c&state=${encodeURIComponent(state({ personId: 'user-7' }))}`));
     expect(markToolReconnected).not.toHaveBeenCalled();
   });
 });

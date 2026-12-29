@@ -1,3 +1,6 @@
+/** How the POST is sent: a caller that holds the App to the addresses its owner approved sends it its own way. */
+type Request = (address: string, options: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal; redirect?: RequestRedirect }) => Promise<Response>;
+
 /**
  * One POST to an app's token endpoint. The client's secret goes in the form body first, as most apps take it. Some take it
  * only in a Basic header (RFC 6749 2.3.1), which is also what a client is registered as when the app lists no method
@@ -10,10 +13,11 @@
 export async function postToTokenEndpoint(
   url: string,
   form: URLSearchParams,
-  init: Pick<RequestInit, 'signal' | 'redirect'>,
+  init: { signal?: AbortSignal; redirect?: RequestRedirect },
+  request: Request = (address, options) => fetch(address, options),
 ): Promise<Response> {
   const send = (headers: Record<string, string>, body: URLSearchParams) =>
-    fetch(url, {
+    request(url, {
       ...init,
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json', ...headers },

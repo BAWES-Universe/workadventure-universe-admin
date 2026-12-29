@@ -12,6 +12,9 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => moc
 jest.mock('@/lib/mcp/outbound-guard', () => ({
   ...jest.requireActual('@/lib/mcp/outbound-guard'),
   checkOutboundUrl: jest.fn(async () => ({ allowed: true })),
+  // The App publishes no sign-in details (404). A request a test is watching goes to the fetch it put in place; nothing else leaves the test
+  pinnedFetch: jest.fn(async (url: string, options?: RequestInit) =>
+    !url.includes('/.well-known/') && jest.isMockFunction(global.fetch) ? global.fetch(url, options) : new Response(null, { status: 404 })),
 }));
 
 import { prisma } from '@/lib/db';
@@ -35,6 +38,8 @@ import { POST as checkUse } from '@/app/api/bots/[id]/mcp-servers/[serverId]/use
 import { GET as listServers, POST as addServer } from '@/app/api/bots/[id]/mcp-servers/route';
 import { GET as botSignInStart } from '@/app/api/bots/[id]/mcp-servers/[serverId]/oauth/start/route';
 import { GET as signInStart } from '@/app/api/me/apps/[connectionId]/sign-in/route';
+
+import { approveAgain, connectBotServer } from '../helpers/address-approval';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -266,12 +271,15 @@ run('lending an app to a universe and a universe’s own apps, in a real databas
       expect(seen).toMatchObject({ name: 'Tavily', serverUrl: '', headers: null });
       expect(JSON.stringify(seen)).not.toMatch(/lender-only|tvly-secret/);
       expect(JSON.stringify(seen)).not.toContain(LINK);
-      // The lender sees their own app's way in, as before
+      // The lender sees their own app's address. What is sent with it is never read back, by anyone
       as(sara);
-      expect((await read()).find((row: { id: string }) => row.id === serverId)).toMatchObject({ serverUrl: LINK, headers: { 'x-tenant': 'lender-only' } });
-      // The bot server is handed it, because it is the one that calls it
+      expect((await read()).find((row: { id: string }) => row.id === serverId)).toMatchObject({ serverUrl: LINK, headers: null });
+      // The bot server calls it through Orbit, so it is handed neither the address nor anything sent with it
       mockUser.current = null;
-      expect((await read(ADMIN_TOKEN)).find((row: { id: string }) => row.id === serverId)).toMatchObject({ serverUrl: LINK, headers: { 'x-tenant': 'lender-only' } });
+      const forServer = (await read(ADMIN_TOKEN)).find((row: { id: string }) => row.id === serverId);
+      expect(forServer).toMatchObject({ serverUrl: `urn:orbit:app:${serverId}` });
+      expect(JSON.stringify(forServer)).not.toMatch(/lender-only|tvly-secret/);
+      expect(JSON.stringify(forServer)).not.toContain(LINK);
     });
 
     it('shows the bot’s page what was lent, and the person’s own page lists the bot with its uses', async () => {
@@ -343,16 +351,13 @@ run('lending an app to a universe and a universe’s own apps, in a real databas
       const { app } = await lentAndLet();
       const roomId = (await prisma.bot.findUniqueOrThrow({ where: { id: guide }, select: { roomId: true } })).roomId;
       const crowded = await prisma.bot.create({ data: { roomId, name: 'Crowded', createdById: sara, behaviorConfig: {} } });
-      const byHand = async (name: string) => {
-        as(sara);
-        return addServer(request(`/api/bots/${crowded.id}/mcp-servers`, { method: 'POST', body: { name, serverUrl: `https://hand.example.com/${name}`, authType: 'none' } }), params({ id: crowded.id }));
-      };
+      const byHand = (name: string) => connectBotServer(sara, crowded.id, name, `https://hand.example.com/${name}`);
       try {
         // Nothing saved: five, as before
         expect(await maxAppsPerBot()).toBe(5);
         // The super admin sets two: the second is the last
         await saveServerLimits({ bricks: { appsPerBot: 2 } }, sara);
-        expect((await byHand('first')).status).toBe(201);
+        await byHand('first');
         // The lent app is the second: let in, and asked again it is the same grant, never a refusal
         const second = await letGuide(sara, app.id, crowded.id);
         expect(second.status).toBe(201);
@@ -362,11 +367,9 @@ run('lending an app to a universe and a universe’s own apps, in a real databas
         const other = await keyApp(sara, { name: 'Other' });
         as(sara);
         expect((await lendTo(other.id, { universeId: universeA })).status).toBe(201);
-        const handRefused = await byHand('third');
+        await expect(byHand('third')).rejects.toThrow('Maximum of 2 apps per Brick reached');
         const lentRefused = await letGuide(sara, other.id, crowded.id);
-        expect(handRefused.status).toBe(422);
         expect(lentRefused.status).toBe(422);
-        expect((await json(handRefused)).error).toBe('Maximum of 2 apps per Brick reached');
         expect((await json(lentRefused)).error).toBe('Maximum of 2 apps per Brick reached');
         expect(await prisma.botMcpServer.count({ where: { botId: crowded.id } })).toBe(2);
         // Raised again, the same two now fit
@@ -816,8 +819,13 @@ run('lending an app to a universe and a universe’s own apps, in a real databas
 
     it('says who can reconnect when its sign-in ended, and a manager starts the sign-in', async () => {
       const id = (await json(await addTeam(omar, universeA, { authType: 'oauth', authConfig: JSON.stringify({ clientId: 'c', authorizeUrl: 'https://auth.example.com/authorize', tokenUrl: 'https://auth.example.com/token' }) }))).id as string;
-      await prisma.appConnection.update({ where: { id }, data: { signInLostAt: new Date() } });
+      // Added without a check, so signing in asks for one first
       as(omar);
+      const unchecked = await signInStart(request(`/api/me/apps/${id}/sign-in`), params({ connectionId: id }));
+      expect(unchecked.status).toBe(409);
+      expect((await json(unchecked)).check).toBe(`/apps/check#connectionId=${id}`);
+      await approveAgain(omar, id);
+      await prisma.appConnection.update({ where: { id }, data: { signInLostAt: new Date() } });
       const view = (await json(await teamGet(request(`/api/me/team-apps/${id}`), params({ connectionId: id })))).app;
       expect(view).toMatchObject({ reconnectRequired: true, youManage: true });
       expect(view.managers.map((person: { name: string }) => person.name).sort()).toEqual(['Omar', 'Sara']);
@@ -828,6 +836,7 @@ run('lending an app to a universe and a universe’s own apps, in a real databas
 
     it('lets only a manager of the app itself start its sign-in from a bot, never a person who only manages the bot', async () => {
       const id = (await json(await addTeam(sara, universeA, { authType: 'oauth', authConfig: JSON.stringify({ clientId: 'c', authorizeUrl: 'https://auth.example.com/authorize', tokenUrl: 'https://auth.example.com/token' }) }))).id as string;
+      await approveAgain(sara, id);
       const serverId = (await json(await letGuide(sara, id))).serverId as string;
       await prisma.appConnection.update({ where: { id }, data: { signInNonce: 'in-progress' } });
       const start = () => botSignInStart(request(`/api/bots/${guide}/mcp-servers/${serverId}/oauth/start`), params({ id: guide, serverId }));

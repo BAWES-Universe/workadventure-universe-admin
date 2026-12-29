@@ -1,3 +1,4 @@
+import { policyFor } from '@/lib/mcp/orbit-link';
 import { NextRequest, NextResponse } from 'next/server';
 import { authorizeToolsRequest, json, toolsFailure } from '@/lib/mcp-tool-api';
 import { catalogSchema, readServerTools, syncCatalog } from '@/lib/mcp-tool-policy';
@@ -25,7 +26,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const { id, serverId } = await params;
     const auth = await authorizeToolsRequest(request, id, { adminToken: 'read' }, 'read');
     if (auth.response) return auth.response;
-    return json(request, await readServerTools(id, serverId, { appActions: request.nextUrl.searchParams.get('actions') === '1' }));
+    const snapshot = await readServerTools(id, serverId, { appActions: request.nextUrl.searchParams.get('actions') === '1' });
+    return json(request, auth.person ? snapshot : { ...snapshot, ...await policyFor(id, serverId) });
   } catch (error) {
     return toolsFailure(request, error, 'reading the tools');
   }
@@ -52,7 +54,8 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
     const parsed = catalogSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);
-    return json(request, await syncCatalog(id, serverId, parsed.data));
+    const snapshot = await syncCatalog(id, serverId, parsed.data);
+    return json(request, { ...snapshot, ...await policyFor(id, serverId) });
   } catch (error) {
     return toolsFailure(request, error, 'saving the tools');
   }

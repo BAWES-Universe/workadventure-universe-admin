@@ -82,6 +82,15 @@ export function NoticesAlert() {
       const response = await authenticatedFetch(
         `/api/bots/${encodeURIComponent(botId)}/mcp-servers/${encodeURIComponent(server.id)}/oauth/start?redirectUrl=${encodeURIComponent(redirectUrl)}`,
       );
+      // An App whose address has to be checked again before signing in: the check screen does both
+      if (response.status === 409) {
+        const { check } = (await response.json().catch(() => ({}))) as { check?: string };
+        if (check?.startsWith('/apps/check')) {
+          popup.close();
+          window.location.assign(check);
+          return;
+        }
+      }
       if (!response.ok) throw new Error('start failed');
       const { authorizeUrl } = (await response.json()) as { authorizeUrl?: string };
       if (!authorizeUrl) throw new Error('no sign-in address');

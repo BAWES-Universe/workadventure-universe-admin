@@ -15,6 +15,9 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => moc
 jest.mock('@/lib/mcp/outbound-guard', () => ({
   ...jest.requireActual('@/lib/mcp/outbound-guard'),
   checkOutboundUrl: jest.fn(async () => ({ allowed: true })),
+  // The App publishes no sign-in details (404). A token request is answered by the fetch a test put in place; nothing else leaves the test
+  pinnedFetch: jest.fn(async (url: string, options?: RequestInit) =>
+    url === 'https://auth.example.com/oauth2/token' && jest.isMockFunction(global.fetch) ? global.fetch(url, options) : new Response(null, { status: 404 })),
 }));
 
 import { prisma } from '@/lib/db';
@@ -35,6 +38,7 @@ import {
   WITH_CONNECTION,
 } from '@/lib/app-connections';
 import { ensureFreshOAuthConfig, LEASE_MS } from '@/lib/mcp/oauth-refresh';
+import { approveAgain, connectLink, connectedBefore } from '../helpers/address-approval';
 import { reportKeyWorked, reportToolSignIn, syncToolSignInNotices } from '@/lib/tool-signin';
 import { GET as listApps, POST as addApp } from '@/app/api/me/apps/route';
 import { DELETE as disconnectApp } from '@/app/api/me/apps/[connectionId]/route';
@@ -45,6 +49,9 @@ import { GET as listServers } from '@/app/api/bots/[id]/mcp-servers/route';
 import { PATCH as patchServer, DELETE as deleteServer } from '@/app/api/bots/[id]/mcp-servers/[serverId]/route';
 import { POST as checkUse } from '@/app/api/bots/[id]/mcp-servers/[serverId]/use/route';
 import { GET as signInReturn } from '@/app/api/oauth/mcp-callback/route';
+
+/** Where the App sends the person back: the return address this connection was approved with, carried by the sign-in itself. */
+const returnPath = (state: string) => new URL(JSON.parse(decryptApiKey(state)).redirectUri as string).pathname;
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -76,8 +83,12 @@ const request = (path: string, init: { method?: string; body?: unknown; token?: 
   });
 const params = <T extends Record<string, string>>(value: T) => ({ params: Promise.resolve(value) });
 
-const newOAuthApp = (ownerId: string, config: Record<string, unknown> = {}) =>
-  createConnection(ownerId, { name: 'Calendar', serverUrl: LINK, authType: 'oauth', authConfig: oauthConfig(config), source: 'link' });
+/** A connection made before addresses were approved: it renews as it did. A test that signs in approves it first (approveAgain). */
+const newOAuthApp = async (ownerId: string, config: Record<string, unknown> = {}) => {
+  const connection = await createConnection(ownerId, { name: 'Calendar', serverUrl: LINK, authType: 'oauth', authConfig: oauthConfig(config), source: 'link' });
+  await connectedBefore(connection.id);
+  return connection;
+};
 
 /** An approval the person said yes to for an app, and a card for it that still waits, both named by the Brick's row. */
 async function approvalsFor(botId: string, serverId: string) {
@@ -233,16 +244,24 @@ run('apps a person connects once, in a real database', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
 
     mockUser.current = null;
-    const read = async (botId: string) =>
-      (await listServers(request(`/api/bots/${botId}/mcp-servers`, { token: ADMIN_TOKEN }), params({ id: botId }))).json();
-    const [fromA, fromB] = await Promise.all([read(saraBrick), read(saraStudio)]);
+    // Orbit holds the sign-in: each Brick's call renews it through Orbit, as POST .../link does
+    const renew = async (serverId: string) => {
+      const stored = (await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!;
+      return ensureFreshOAuthConfig({ serverId, connectionId: connection.id, authConfig: stored, serverUrl: LINK });
+    };
+    const [fromA, fromB] = await Promise.all([renew(a!.id), renew(b!.id)]);
     // The token endpoint was asked ONCE for the two Bricks (a rotating refresh token is spent by the first use)
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const token = (rows: { authConfig: string }[]) => JSON.parse(decryptApiKey(rows[0].authConfig));
-    expect(token(fromA)).toMatchObject({ accessToken: 'new', refreshToken: 'refresh-2' });
-    expect(token(fromB)).toMatchObject({ accessToken: 'new', refreshToken: 'refresh-2' });
-    expect(fromA[0]).toMatchObject({ id: a!.id, connectionId: connection.id, serverUrl: LINK, name: 'Calendar' });
-    expect(fromB[0]).toMatchObject({ id: b!.id, connectionId: connection.id });
+    expect(fromA.config).toMatchObject({ accessToken: 'new', refreshToken: 'refresh-2' });
+    expect(fromB.config).toMatchObject({ accessToken: 'new', refreshToken: 'refresh-2' });
+    // and the bot server is told where to send each call, never handed the token or the App's address
+    const read = async (botId: string) =>
+      (await listServers(request(`/api/bots/${botId}/mcp-servers`, { token: ADMIN_TOKEN }), params({ id: botId }))).json();
+    for (const [botId, grant] of [[saraBrick, a!.id], [saraStudio, b!.id]] as const) {
+      const rows = await read(botId);
+      expect(rows[0]).toMatchObject({ id: grant, connectionId: connection.id, serverUrl: 'urn:orbit:app:' + grant, orbitLink: true, name: 'Calendar' });
+      expect(JSON.stringify(rows)).not.toMatch(/refresh-2|client-abc|mcp\.example\.com/);
+    }
     // the stored config is the connection's: one row changed, and no grant row holds a token
     expect(JSON.parse(decryptApiKey((await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!))).toMatchObject({ accessToken: 'new' });
     expect(await prisma.botMcpServer.count({ where: { connectionId: connection.id, authConfig: { not: null } } })).toBe(0);
@@ -255,7 +274,7 @@ run('apps a person connects once, in a real database', () => {
     // Another server holds the lease and stores a fresh token a moment later
     await prisma.appConnection.update({ where: { id: connection.id }, data: { refreshLeaseUntil: new Date(Date.now() + LEASE_MS) } });
     const before = (await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!;
-    const waiting = ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: before });
+    const waiting = ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: before, serverUrl: LINK });
     setTimeout(async () => {
       await prisma.appConnection.update({
         where: { id: connection.id },
@@ -273,7 +292,7 @@ run('apps a person connects once, in a real database', () => {
     global.fetch = jest.fn() as unknown as typeof fetch;
     await prisma.appConnection.update({ where: { id: connection.id }, data: { refreshLeaseUntil: new Date(Date.now() + LEASE_MS) } });
     const before = (await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!;
-    const waiting = ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: before });
+    const waiting = ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: before, serverUrl: LINK });
     // The one that held the lease stored a token that is already out of date, with nothing to renew it with
     setTimeout(async () => {
       await prisma.appConnection.update({ where: { id: connection.id }, data: { authConfig: encryptApiKey(oauthConfig({ accessToken: 'stale', expiresAt: nowSeconds() - 600 })), refreshLeaseUntil: null } });
@@ -291,7 +310,7 @@ run('apps a person connects once, in a real database', () => {
     }) as unknown as typeof fetch;
     await prisma.appConnection.update({ where: { id: connection.id }, data: { refreshLeaseUntil: new Date(Date.now() + LEASE_MS) } });
     const before = (await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!;
-    const waiting = ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: before });
+    const waiting = ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: before, serverUrl: LINK });
     // The other request stored a token that already needs renewing again, and let go of the lease
     setTimeout(async () => {
       await prisma.appConnection.update({ where: { id: connection.id }, data: { authConfig: encryptApiKey(oauthConfig({ accessToken: 'b', refreshToken: 'refresh-2', expiresAt: nowSeconds() - 60 })), refreshLeaseUntil: null } });
@@ -313,7 +332,7 @@ run('apps a person connects once, in a real database', () => {
       // The read after the lease is taken fails
       return (calls >= 1 ? Promise.reject(new Error('db blip')) : real(args)) as never;
     }) as never);
-    const outcome = await ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: stored });
+    const outcome = await ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: stored, serverUrl: LINK });
     spy.mockRestore();
     expect(outcome.status).toBe('unavailable');
     expect(fetchMock).not.toHaveBeenCalled();
@@ -324,7 +343,7 @@ run('apps a person connects once, in a real database', () => {
     await prisma.appConnection.update({ where: { id: connection.id }, data: { refreshLeaseUntil: new Date(Date.now() - 1000) } });
     global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'new', expires_in: 3600, refresh_token: 'r2' }), { status: 200 })) as unknown as typeof fetch;
     const stored = (await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!;
-    const outcome = await ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: stored });
+    const outcome = await ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: stored, serverUrl: LINK });
     expect(outcome.status).toBe('refreshed');
     expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).refreshLeaseUntil).toBeNull();
   });
@@ -338,7 +357,7 @@ run('apps a person connects once, in a real database', () => {
       return new Response(JSON.stringify({ access_token: 'new', expires_in: 3600, refresh_token: 'r2' }), { status: 200 });
     }) as unknown as typeof fetch;
     const stored = (await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!;
-    const outcome = await ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: stored });
+    const outcome = await ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: stored, serverUrl: LINK });
     expect(outcome.status).toBe('refreshed');
     expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).refreshLeaseUntil?.getTime()).toBe(other.getTime());
   });
@@ -505,13 +524,35 @@ run('apps a person connects once, in a real database', () => {
     const bad = await addApp(request('/api/me/apps', { method: 'POST', body: { name: 'x', serverUrl: 'http://127.0.0.1/mcp' } }));
     expect(bad.status).toBe(400);
     const none = await addApp(request('/api/me/apps', { method: 'POST', body: { name: 'Tavily', serverUrl: 'https://tavily.example.com/mcp', authType: 'bearer', authConfig: 'tvly-key' } }));
-    expect(none.status).toBe(201);
+    // adding one goes to the check screen first, and saves nothing until the person approves it there
+    expect(none.status).toBe(409);
+    expect(await none.json()).toMatchObject({ check: '/apps/check' });
+    expect(await listConnections(sara)).toEqual([]);
+    await connectLink(sara, 'Tavily', 'https://tavily.example.com/mcp', 'tvly-key');
     const [view] = await listConnections(sara);
     expect(view).toMatchObject({ name: 'Tavily', source: 'link', connected: true, bricks: [] });
     expect(await prisma.botMcpServer.count({ where: { botId: { in: [saraBrick, saraStudio] } } })).toBe(0);
   });
 
   /* ------------------------- signing in, and back ------------------------- */
+
+  it('keeps a connection made before this release renewing, and asks for the check only when the person signs in again', async () => {
+    const connection = await newOAuthApp(sara, { accessToken: 'old', refreshToken: 'refresh-1', expiresAt: nowSeconds() - 60 });
+    global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'new', expires_in: 3600 }), { status: 200 })) as unknown as typeof fetch;
+    const stored = (await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!;
+    expect((await ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: stored, serverUrl: LINK })).status).toBe('refreshed');
+    mockUser.current = { id: sara };
+    const refused = await signInStart(request(`/api/me/apps/${connection.id}/sign-in?redirectUrl=${encodeURIComponent('http://localhost/admin')}`), params({ connectionId: connection.id }));
+    expect(refused.status).toBe(409);
+    expect((await refused.json()).check).toBe('/apps/check#connectionId=' + encodeURIComponent(connection.id));
+    // Another address is a new App: the old approval does not carry over, and no token is sent anywhere
+    await prisma.appConnection.update({ where: { id: connection.id }, data: { serverUrl: 'https://elsewhere.example.com/mcp', authConfig: encryptApiKey(oauthConfig({ accessToken: 'new', refreshToken: 'refresh-1', expiresAt: nowSeconds() - 60 })) } });
+    const moved = (await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!;
+    const fetchMock = jest.fn();
+    global.fetch = fetchMock as unknown as typeof fetch;
+    expect((await ensureFreshOAuthConfig({ serverId: 'unused', connectionId: connection.id, authConfig: moved, serverUrl: 'https://elsewhere.example.com/mcp' })).status).toBe('unavailable');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 
   it('takes the sign-in ticket exactly once, and refuses a return from a sign-in a newer one replaced', async () => {
     const connection = await newOAuthApp(sara);
@@ -525,6 +566,7 @@ run('apps a person connects once, in a real database', () => {
 
   it('signs in through the app’s own page once for every Brick, and refuses a replayed or stale return', async () => {
     const connection = await newOAuthApp(sara);
+    await approveAgain(sara, connection.id);
     await grantToBrick(sara, connection.id, saraBrick);
     await grantToBrick(sara, connection.id, saraStudio);
     mockUser.current = { id: sara };
@@ -535,7 +577,7 @@ run('apps a person connects once, in a real database', () => {
     const state = address.searchParams.get('state')!;
     global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'signed-in', refresh_token: 'r', expires_in: 3600 }), { status: 200 })) as unknown as typeof fetch;
 
-    const back = (s: string) => signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(s)}`));
+    const back = (s: string) => signInReturn(request(`${returnPath(s)}?code=abc&state=${encodeURIComponent(s)}`));
     const ok = await back(state);
     expect(ok.headers.get('location')).toContain('oauth=success');
     expect(JSON.parse(decryptApiKey((await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!))).toMatchObject({ accessToken: 'signed-in' });
@@ -555,6 +597,7 @@ run('apps a person connects once, in a real database', () => {
 
   it('two sign-ins begun at the same moment leave a ticket and a number that belong to one of them, so exactly one can finish', async () => {
     const connection = await newOAuthApp(sara);
+    await approveAgain(sara, connection.id);
     mockUser.current = { id: sara };
     const start = async () => new URL((await (await signInStart(request(`/api/me/apps/${connection.id}/sign-in?redirectUrl=${encodeURIComponent('http://localhost/admin')}`), params({ connectionId: connection.id }))).json()).authorizeUrl).searchParams.get('state')!;
     // The first one's write that moves the number up is slow, so the second begins and writes in the middle of it
@@ -574,7 +617,7 @@ run('apps a person connects once, in a real database', () => {
       spy.mockRestore();
     }
     global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'signed-in', refresh_token: 'r', expires_in: 3600 }), { status: 200 })) as unknown as typeof fetch;
-    const back = (s: string) => signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(s)}`));
+    const back = (s: string) => signInReturn(request(`${returnPath(s)}?code=abc&state=${encodeURIComponent(s)}`));
     const answers = [];
     for (const state of states) answers.push((await back(state)).headers.get('location') ?? '');
     expect(answers.filter((location) => location.includes('oauth=success'))).toHaveLength(1);
@@ -582,9 +625,10 @@ run('apps a person connects once, in a real database', () => {
 
   it('an older sign-in still being exchanged when a newer one begins and finishes never writes its tokens over the newer one', async () => {
     const connection = await newOAuthApp(sara);
+    await approveAgain(sara, connection.id);
     mockUser.current = { id: sara };
     const start = async () => new URL((await (await signInStart(request(`/api/me/apps/${connection.id}/sign-in?redirectUrl=${encodeURIComponent('http://localhost/admin')}`), params({ connectionId: connection.id }))).json()).authorizeUrl).searchParams.get('state')!;
-    const back = (s: string) => signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(s)}`));
+    const back = (s: string) => signInReturn(request(`${returnPath(s)}?code=abc&state=${encodeURIComponent(s)}`));
     const tokens = (access: string) => new Response(JSON.stringify({ access_token: access, refresh_token: `r-${access}`, expires_in: 3600 }), { status: 200 });
     // The first sign-in's token request is slow: it waits until the test lets it go
     let release: () => void = () => undefined;
@@ -613,6 +657,7 @@ run('apps a person connects once, in a real database', () => {
 
   it('refuses a return that carries someone else’s sign-in for a person’s connection', async () => {
     const connection = await newOAuthApp(sara);
+    await approveAgain(sara, connection.id);
     mockUser.current = { id: omar };
     // omar cannot even start it
     const refused = await signInStart(request(`/api/me/apps/${connection.id}/sign-in`), params({ connectionId: connection.id }));
@@ -896,6 +941,7 @@ run('apps a person connects once, in a real database', () => {
 
   it('the app’s own sign-in return clears the connection’s lost sign-in and the cards of every Brick that uses it', async () => {
     const connection = await newOAuthApp(sara);
+    await approveAgain(sara, connection.id);
     const a = (await grantToBrick(sara, connection.id, saraBrick))!;
     await grantToBrick(sara, connection.id, saraStudio);
     expect(await reportToolSignIn(saraBrick, a.id, { state: 'expired', status: 401 })).toEqual({ changed: true });
@@ -904,7 +950,7 @@ run('apps a person connects once, in a real database', () => {
     const started = await (await signInStart(request(`/api/me/apps/${connection.id}/sign-in?redirectUrl=${encodeURIComponent('http://localhost/admin')}`), params({ connectionId: connection.id }))).json();
     const state = new URL(started.authorizeUrl).searchParams.get('state')!;
     global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'signed-in', refresh_token: 'r', expires_in: 3600 }), { status: 200 })) as unknown as typeof fetch;
-    const back = await signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(state)}`));
+    const back = await signInReturn(request(`${returnPath(state)}?code=abc&state=${encodeURIComponent(state)}`));
     expect(back.headers.get('location')).toContain('oauth=success');
     expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).toMatchObject({ signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: null, connectedById: sara });
     expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).reconnectedAt).not.toBeNull();

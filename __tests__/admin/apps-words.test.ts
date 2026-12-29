@@ -15,7 +15,7 @@ function visibleWords(source: string) {
 }
 
 describe('one name: Apps (#2001, I1)', () => {
-  const pages = ['app/admin/bots/[id]/mcp-servers/page.tsx', 'app/admin/bots/mcp-servers/page.tsx'];
+  const pages = ['app/admin/bots/[id]/mcp-servers/page.tsx', 'app/admin/bots/mcp-servers/page.tsx', 'app/apps/check/page.tsx'];
 
   it.each(pages)('%s never says MCP server, tool server or connector to a person', (page) => {
     const words = visibleWords(read(page));
@@ -25,7 +25,7 @@ describe('one name: Apps (#2001, I1)', () => {
   });
 
   it('says MCP in one place only, the hint under "Add your own app"', () => {
-    const words = visibleWords(read(pages[0])) + visibleWords(read(pages[1]));
+    const words = pages.map((page) => visibleWords(read(page))).join('');
     const marks = words.match(/\bMCP\b/g) ?? [];
     expect(marks).toHaveLength(1);
     expect(words).toContain('Paste its MCP link, like Firecrawl');

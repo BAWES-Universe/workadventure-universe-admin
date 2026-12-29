@@ -2,11 +2,7 @@ import { NextRequest } from 'next/server';
 import { PATCH } from '@/app/api/bots/[id]/mcp-servers/[serverId]/route';
 import { prisma } from '@/lib/db';
 
-/**
- * Saving an OAuth connection's settings merges the edit onto the stored config, tokens
- * included. A token refresh can store a new pair between that read and the write; an
- * unguarded write would put the old, possibly already spent, pair back (#193 review).
- */
+// Replacing an OAuth configuration requires a fresh, versioned approval. A PATCH must never merge or write tokens.
 
 jest.mock('@/lib/db', () => ({
   prisma: {
@@ -42,7 +38,6 @@ const BOT_ID = 'bot-1';
 const SERVER_ID = 'server-1';
 
 const enc = (config: Record<string, unknown>) => `enc:${JSON.stringify(config)}`;
-const dec = (encrypted: string) => JSON.parse(encrypted.replace(/^enc:/, ''));
 
 const endpoints = {
   clientId: 'client-abc',
@@ -95,69 +90,17 @@ beforeEach(() => {
   (prisma.user.findUnique as jest.Mock).mockResolvedValue({ email: 'owner@example.com' });
 });
 
-describe('saving an OAuth connection guards against a concurrent token refresh', () => {
-  it('writes only if the stored config is still the one the edit was merged onto', async () => {
-    findUnique
-      .mockResolvedValueOnce(serverRow(storedBefore)) // the route's initial read
-      .mockResolvedValueOnce(serverRow('ignored')); // the record returned after the write
-    updateMany.mockResolvedValueOnce({ count: 1 });
-
-    const response = await save({ ...endpoints, scopes: 'mcp mcp:write' });
-
-    expect(response.status).toBe(200);
-    expect(update).not.toHaveBeenCalled();
-    expect(updateMany).toHaveBeenCalledTimes(1);
-    expect(updateMany.mock.calls[0][0].where).toEqual({ id: SERVER_ID, authConfig: storedBefore });
-    const written = dec(updateMany.mock.calls[0][0].data.authConfig);
-    expect(written.scopes).toBe('mcp mcp:write');
-    expect(written.accessToken).toBe('access-old');
-  });
-
-  it('keeps the pair a refresh stored while the save was in flight', async () => {
-    findUnique
-      .mockResolvedValueOnce(serverRow(storedBefore)) // initial read, before the refresh
-      .mockResolvedValueOnce({ authType: 'oauth', authConfig: storedAfterRefresh }) // re-read after losing
-      .mockResolvedValueOnce(serverRow('ignored'));
-    updateMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 });
-
-    const response = await save({ ...endpoints, scopes: 'mcp mcp:write' });
-
-    expect(response.status).toBe(200);
-    expect(updateMany).toHaveBeenCalledTimes(2);
-    // The second attempt is merged onto, and guarded on, what the refresh stored.
-    expect(updateMany.mock.calls[1][0].where).toEqual({ id: SERVER_ID, authConfig: storedAfterRefresh });
-    const written = dec(updateMany.mock.calls[1][0].data.authConfig);
-    expect(written.scopes).toBe('mcp mcp:write');
-    expect(written.accessToken).toBe('access-new');
-    expect(written.refreshToken).toBe('refresh-new');
-  });
-
-  it('still clears the tokens when the save switches provider, even after a concurrent refresh', async () => {
-    findUnique
-      .mockResolvedValueOnce(serverRow(storedBefore))
-      .mockResolvedValueOnce({ authType: 'oauth', authConfig: storedAfterRefresh })
-      .mockResolvedValueOnce(serverRow('ignored'));
-    updateMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 });
-
-    const response = await save({ ...endpoints, tokenUrl: 'https://other-auth.example.com/token' });
-
-    expect(response.status).toBe(200);
-    const written = dec(updateMany.mock.calls[1][0].data.authConfig);
-    expect(written.tokenUrl).toBe('https://other-auth.example.com/token');
-    expect(written.accessToken).toBeNull();
-    expect(written.refreshToken).toBeNull();
-  });
-
-  it('reports a conflict rather than writing blind when the config keeps changing', async () => {
-    findUnique
-      .mockResolvedValueOnce(serverRow(storedBefore))
-      .mockResolvedValue({ authType: 'oauth', authConfig: storedAfterRefresh });
-    updateMany.mockResolvedValue({ count: 0 });
-
-    const response = await save({ ...endpoints, scopes: 'mcp mcp:write' });
-
+describe('saving settings cannot overwrite a concurrent token refresh', () => {
+  it.each([
+    ['a scope change', { ...endpoints, scopes: 'mcp mcp:write' }],
+    ['a provider switch', { ...endpoints, tokenUrl: 'https://other.example/token' }],
+    ['an old token pair', JSON.parse(storedBefore.slice(4))],
+  ])('sends %s to Check instead of overwriting refreshed credentials', async (_name, incoming) => {
+    findUnique.mockResolvedValueOnce(serverRow(storedBefore)).mockResolvedValue(serverRow(storedAfterRefresh));
+    const response = await save(incoming);
     expect(response.status).toBe(409);
-    expect(updateMany).toHaveBeenCalledTimes(3);
+    expect((await response.json()).check).toBe('/apps/check#botId=bot-1&serverId=server-1');
     expect(update).not.toHaveBeenCalled();
+    expect(updateMany).not.toHaveBeenCalled();
   });
 });

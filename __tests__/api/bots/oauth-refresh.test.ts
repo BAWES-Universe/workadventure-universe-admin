@@ -31,7 +31,21 @@ jest.mock('@/lib/encryption', () => ({
 
 // The destination check resolves DNS; tests decide its verdict instead.
 jest.mock('@/lib/mcp/outbound-guard', () => ({
+  ...jest.requireActual('@/lib/mcp/outbound-guard'),
   checkOutboundUrl: jest.fn(),
+  pinnedFetch: (url: string, init: RequestInit) => global.fetch(url, init),
+}));
+
+// Issuer and metadata checks are covered in address-consent. Simulate a previously approved resource here.
+jest.mock('@/lib/mcp/address-consent', () => ({
+  ...jest.requireActual('@/lib/mcp/address-consent'),
+  assertApprovedAddress: async (_target: unknown, row: { serverUrl: string; authConfig: string }) => {
+    const { checkOutboundUrl } = jest.requireMock('@/lib/mcp/outbound-guard');
+    const { AddressProblem } = jest.requireActual('@/lib/mcp/address-metadata');
+    if (!row.serverUrl || !(await checkOutboundUrl(JSON.parse(row.authConfig.slice(4)).tokenUrl)).allowed) {
+      throw new AddressProblem('not an allowed destination');
+    }
+  },
 }));
 
 const NOW = new Date('2026-09-22T12:00:00Z').getTime();
@@ -89,7 +103,7 @@ describe('ensureFreshOAuthConfig', () => {
     global.fetch = jest.fn() as unknown as typeof fetch;
     const authConfig = enc({ ...expiredConfig, expiresAt: nowSeconds + 3600 });
 
-    const outcome = await ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig, nowMs: NOW });
+    const outcome = await ensureFreshOAuthConfig({ serverId: SERVER_ID, serverUrl: SERVER_URL, authConfig, nowMs: NOW });
 
     expect(outcome.status).toBe('fresh');
     expect(outcome.config?.accessToken).toBe('expired-access');
@@ -107,9 +121,8 @@ describe('ensureFreshOAuthConfig', () => {
     const authConfig = enc(expiredConfig);
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig,
-      serverUrl: SERVER_URL,
       nowMs: NOW,
     });
 
@@ -142,7 +155,7 @@ describe('ensureFreshOAuthConfig', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -159,7 +172,7 @@ describe('ensureFreshOAuthConfig', () => {
     // The whole point: the next poll must not try again, and must not touch the network.
     const markedConfig = updateMany.mock.calls[0][0].data.authConfig as string;
     const second = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: markedConfig,
       nowMs: NOW,
     });
@@ -176,7 +189,7 @@ describe('ensureFreshOAuthConfig', () => {
     global.fetch = jest.fn().mockResolvedValue(tokenResponse({}, 401)) as unknown as typeof fetch;
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -196,7 +209,7 @@ describe('ensureFreshOAuthConfig', () => {
     ) as unknown as typeof fetch;
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -211,7 +224,7 @@ describe('ensureFreshOAuthConfig', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -226,17 +239,18 @@ describe('ensureFreshOAuthConfig', () => {
 
   it('refuses to follow a redirect from the token endpoint, and keeps the tokens', async () => {
     // A 307/308 would re-send the refresh token and client secret to a destination the
-    // outbound check never saw (#193 review). fetch rejects the redirect instead.
-    const fetchMock = jest.fn().mockRejectedValue(new TypeError('fetch failed: unexpected redirect'));
+    // outbound check never saw (#193 review). The pinned transport returns the redirect for explicit rejection.
+    const fetchMock = jest.fn().mockResolvedValue(new Response(null, { status: 307, headers: { location: 'https://other.example.com' } }));
     global.fetch = fetchMock as unknown as typeof fetch;
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
 
-    expect(fetchMock.mock.calls[0][1].redirect).toBe('error');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(outcome.reason).toContain('redirect');
     expect(outcome.status).toBe('unavailable');
     expect(updateMany).not.toHaveBeenCalled();
   });
@@ -248,7 +262,7 @@ describe('ensureFreshOAuthConfig', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -263,14 +277,14 @@ describe('ensureFreshOAuthConfig', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
     const authConfig = enc(expiredConfig);
 
-    const outcome = await ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig, nowMs: NOW });
+    const outcome = await ensureFreshOAuthConfig({ serverId: SERVER_ID, serverUrl: SERVER_URL, authConfig, nowMs: NOW });
 
     expect(outcome.status).toBe('unavailable');
     expect(outcome.reason).toContain('invalid_request');
     // Not condemned: no write, so the next attempt still tries.
     expect(updateMany).not.toHaveBeenCalled();
 
-    await ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig, nowMs: NOW });
+    await ensureFreshOAuthConfig({ serverId: SERVER_ID, serverUrl: SERVER_URL, authConfig, nowMs: NOW });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -278,7 +292,7 @@ describe('ensureFreshOAuthConfig', () => {
     global.fetch = jest.fn().mockResolvedValue(tokenResponse({}, 503)) as unknown as typeof fetch;
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -291,7 +305,7 @@ describe('ensureFreshOAuthConfig', () => {
     global.fetch = jest.fn().mockRejectedValue(new Error('ECONNREFUSED')) as unknown as typeof fetch;
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -307,8 +321,8 @@ describe('ensureFreshOAuthConfig', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
     const authConfig = enc(expiredConfig);
 
-    const first = ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig, serverUrl: SERVER_URL, nowMs: NOW });
-    const second = ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig, serverUrl: SERVER_URL, nowMs: NOW });
+    const first = ensureFreshOAuthConfig({ serverId: SERVER_ID, serverUrl: SERVER_URL, authConfig, nowMs: NOW });
+    const second = ensureFreshOAuthConfig({ serverId: SERVER_ID, serverUrl: SERVER_URL, authConfig, nowMs: NOW });
 
     gate.resolve(tokenResponse({ access_token: 'access-2', refresh_token: 'refresh-2', expires_in: 3600 }));
     const [a, b] = await Promise.all([first, second]);
@@ -337,7 +351,7 @@ describe('ensureFreshOAuthConfig', () => {
     });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -355,7 +369,7 @@ describe('ensureFreshOAuthConfig', () => {
     const noRefresh = { ...expiredConfig, refreshToken: undefined };
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(noRefresh),
       nowMs: NOW,
     });
@@ -378,7 +392,7 @@ describe('ensureFreshOAuthConfig', () => {
     };
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(neverAuthorized),
       nowMs: NOW,
     });
@@ -394,12 +408,12 @@ describe('ensureFreshOAuthConfig', () => {
     global.fetch = jest.fn() as unknown as typeof fetch;
     const stale = { ...expiredConfig, refreshToken: undefined };
 
-    const first = await ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig: enc(stale), nowMs: NOW });
+    const first = await ensureFreshOAuthConfig({ serverId: SERVER_ID, serverUrl: SERVER_URL, authConfig: enc(stale), nowMs: NOW });
     expect(first.status).toBe('reconnect_required');
     const marked = updateMany.mock.calls[0][0].data.authConfig as string;
 
     updateMany.mockClear();
-    const second = await ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig: marked, nowMs: NOW });
+    const second = await ensureFreshOAuthConfig({ serverId: SERVER_ID, serverUrl: SERVER_URL, authConfig: marked, nowMs: NOW });
     expect(second.status).toBe('reconnect_required');
     expect(updateMany).not.toHaveBeenCalled();
   });
@@ -407,10 +421,10 @@ describe('ensureFreshOAuthConfig', () => {
   it('reports a missing or unreadable configuration without throwing', async () => {
     global.fetch = jest.fn() as unknown as typeof fetch;
 
-    const missing = await ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig: null, nowMs: NOW });
+    const missing = await ensureFreshOAuthConfig({ serverId: SERVER_ID, serverUrl: SERVER_URL, authConfig: null, nowMs: NOW });
     expect(missing.status).toBe('unavailable');
 
-    const corrupt = await ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig: 'not-json', nowMs: NOW });
+    const corrupt = await ensureFreshOAuthConfig({ serverId: SERVER_ID, serverUrl: SERVER_URL, authConfig: 'not-json', nowMs: NOW });
     expect(corrupt.status).toBe('unavailable');
     expect(corrupt.reason).toContain('could not be read');
   });
@@ -434,7 +448,7 @@ describe('a terminal verdict and the credentials it hands back agree', () => {
     const noRefresh = { ...expiredConfig, refreshToken: undefined };
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(noRefresh),
       nowMs: NOW,
     });
@@ -466,7 +480,7 @@ describe('a terminal verdict and the credentials it hands back agree', () => {
     });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(noRefresh),
       nowMs: NOW,
     });
@@ -486,7 +500,7 @@ describe('a terminal verdict and the credentials it hands back agree', () => {
     });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(noRefresh),
       nowMs: NOW,
     });
@@ -506,7 +520,7 @@ describe('a terminal verdict and the credentials it hands back agree', () => {
     updateMany.mockRejectedValue(new Error('database unavailable'));
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(noRefresh),
       nowMs: NOW,
     });
@@ -535,7 +549,7 @@ describe('skew must not be conflated with expiry', () => {
     };
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(aliveButNotRefreshable),
       nowMs: NOW,
     });
@@ -556,7 +570,7 @@ describe('skew must not be conflated with expiry', () => {
     };
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(deadAndNotRefreshable),
       nowMs: NOW,
     });
@@ -593,7 +607,7 @@ describe('a successful exchange outranks a concurrent terminal verdict', () => {
     findUnique.mockResolvedValue({ authConfig: deadMarker });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -616,7 +630,7 @@ describe('a successful exchange outranks a concurrent terminal verdict', () => {
     findUnique.mockResolvedValue({ authConfig: enc(markReconnectRequired(expiredConfig, 'rejected', NOW)) });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -649,7 +663,7 @@ describe('a successful exchange outranks a concurrent terminal verdict', () => {
       .mockResolvedValue({ authConfig: freshPair }); // a third writer lands a live pair
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -672,7 +686,7 @@ describe('a successful exchange outranks a concurrent terminal verdict', () => {
     findUnique.mockResolvedValue({ authConfig: null });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -691,7 +705,7 @@ describe('a successful exchange outranks a concurrent terminal verdict', () => {
     updateMany.mockResolvedValue({ count: 1 });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -710,7 +724,7 @@ describe('a successful exchange outranks a concurrent terminal verdict', () => {
     updateMany.mockResolvedValue({ count: 1 });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -727,7 +741,7 @@ describe('a successful exchange outranks a concurrent terminal verdict', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -744,7 +758,7 @@ describe('a successful exchange outranks a concurrent terminal verdict', () => {
       .mockResolvedValue(tokenResponse({ error: 'invalid_token' }, 400)) as unknown as typeof fetch;
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -775,7 +789,7 @@ describe('a settings save that lands during a refresh is not reverted', () => {
     findUnique.mockResolvedValue({ authConfig: edited });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -804,7 +818,7 @@ describe('a settings save that lands during a refresh is not reverted', () => {
     findUnique.mockResolvedValue({ authConfig: edited });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(nearExpiry),
       nowMs: NOW,
     });
@@ -828,7 +842,7 @@ describe('a settings save that lands during a refresh is not reverted', () => {
     findUnique.mockResolvedValue({ authConfig: enc(markReconnectRequired(expiredConfig, 'rejected', NOW)) });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -858,7 +872,7 @@ describe('a settings save that lands during a refresh is not reverted', () => {
     findUnique.mockResolvedValue({ authConfig: repointed });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });
@@ -881,7 +895,7 @@ describe('a settings save that lands during a refresh is not reverted', () => {
     findUnique.mockResolvedValue({ authConfig: reclient });
 
     const outcome = await ensureFreshOAuthConfig({
-      serverId: SERVER_ID,
+      serverId: SERVER_ID, serverUrl: SERVER_URL,
       authConfig: enc(expiredConfig),
       nowMs: NOW,
     });

@@ -228,9 +228,7 @@ describe('MCP connection test: failure detail is captured, not discarded', () =>
     expect((persisted.statusText as string).length).toBeLessThanOrEqual(301);
   });
 
-  it('sanitises the statusText stored when a redirect carries no Location header', async () => {
-    // Second write site for the same field, and the one that never reaches
-    // describeFailure: it has to sanitise its own copy.
+  it('keeps nothing the App sent with a redirect, which is stopped for a new approval', async () => {
     global.fetch = jest.fn().mockResolvedValue(
       new Response(null, {
         status: 302,
@@ -241,14 +239,9 @@ describe('MCP connection test: failure detail is captured, not discarded', () =>
     const body = await (await postTest()).json();
 
     expect(body.success).toBe(false);
-    expect(body.error).toContain('missing Location header');
-    expect(body.statusText).not.toContain('super-secret-value');
-    expect((body.statusText as string).length).toBeLessThanOrEqual(301);
-    expect(body.statusText.endsWith('…')).toBe(true);
-
-    const persisted = storedResult();
-    expect(persisted.statusText).not.toContain('super-secret-value');
-    expect(JSON.stringify(persisted)).not.toContain('super-secret-value');
+    expect(body.error).toContain('requested a redirect');
+    expect(JSON.stringify(body)).not.toContain('super-secret-value');
+    expect(JSON.stringify(storedResult())).not.toContain('super-secret-value');
   });
 
   it('records success without failure detail', async () => {

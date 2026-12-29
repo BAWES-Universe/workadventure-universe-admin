@@ -1,4 +1,6 @@
 import { ensureKeyAppTools } from '@/lib/app-direct/policy';
+import { readAddressApproval } from '@/lib/mcp/address-consent';
+import { usesOrbit } from '@/lib/mcp/orbit-link';
 import { ensureAppActionTools, hasDuplicateActions, holdsAppActions, lockGrant } from '@/lib/app-actions/grant';
 import { keepMovedTool, settleOwnAppTools, universeSortsTools } from '@/lib/app-own-tools';
 import { z } from 'zod';
@@ -198,7 +200,8 @@ const SERVER_SELECT = {
   toolsCut: true,
   toolsSeen: true,
   appActionsVersion: true,
-  connection: { select: { source: true, providerToolkit: true } },
+  connectionId: true,
+  connection: { select: { source: true, providerToolkit: true, kind: true } },
 } as const;
 
 type ServerRow = Prisma.BotMcpServerGetPayload<{ select: typeof SERVER_SELECT }>;
@@ -315,6 +318,31 @@ export interface CatalogResult extends ServerToolsJson {
  * missing from it may still be there) only a tool nobody confirmed or moved is removed, and the decided ones stay. Its suggestion is only a suggestion and never lets it run. It also saves whether the
  * list is cut; a bot server that does not say leaves it "not cut".
  */
+/**
+ * The App's own label is new and stricter than the heading the tool sits under (it now says it deletes or sends, where the tool was
+ * confirmed as looking up). A label the tool already carried when a person decided is not new: what they chose over it stands.
+ */
+function relabelled(before: { heading: string | null; suggestedHeading: string | null; suggestionSource: string | null }, now: { suggestedHeading: Heading | null; suggestionSource: string | null }): boolean {
+  if (now.suggestionSource !== 'server' || !now.suggestedHeading) return false;
+  if (before.suggestionSource === 'server' && before.suggestedHeading === now.suggestedHeading) return false;
+  const sits = (before.heading ?? before.suggestedHeading) as Heading | null;
+  return !!sits && HEADINGS.indexOf(now.suggestedHeading) > HEADINGS.indexOf(sits);
+}
+
+/**
+ * Orbit now connects to an added App itself, and the bot server fingerprints it without its address, account or headers: every
+ * fingerprint of an App that was already connected changes once though nothing about the App did. True for the first list saved that
+ * way for such an App, when a tool with the same name, title and description keeps what was decided about it (but see `relabelled`).
+ * Call it only for a list where no known tool kept its fingerprint: a bot server that still connects itself must not use this up.
+ */
+async function firstListThroughOrbit(tx: Prisma.TransactionClient, server: ServerRow): Promise<boolean> {
+  if (!usesOrbit(server as unknown as Parameters<typeof usesOrbit>[0])) return false;
+  const first = await tx.appSetting.createMany({ data: [{ key: 'apps.relayed.' + server.id, value: { at: new Date().toISOString() } }], skipDuplicates: true });
+  if (!first.count) return false;
+  // Only an App connected before this release has this mark (the address checks' migration wrote it)
+  return !!(await readAddressApproval(server.connectionId ? { connectionId: server.connectionId } : { serverId: server.id }))?.legacy;
+}
+
 export async function syncCatalog(botId: string, serverId: string, body: z.infer<typeof catalogSchema>): Promise<CatalogResult> {
   return prisma.$transaction(async (tx) => {
     // Held first: a grant brought over to App actions at the same moment is either wholly before this list or wholly after it (Universe
@@ -326,12 +354,15 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
     if (kindOf(server) === 'appActions') return { ...(await describe(tx, serverId)), added: [], changed: [], removed: [] };
     const existing = await tx.botMcpTool.findMany({
       where: { serverId },
-      select: { id: true, name: true, fingerprint: true, confirmedAt: true, confirmedById: true, heading: true, personHeading: true, movedById: true, suggestedHeading: true, suggestionSource: true },
+      select: { id: true, name: true, title: true, description: true, fingerprint: true, confirmedAt: true, confirmedById: true, heading: true, personHeading: true, movedById: true, suggestedHeading: true, suggestionSource: true },
     });
     const byName = new Map(existing.map((tool) => [tool.name, tool]));
     // On the person's own App a tool Universe confirmed (no person) keeps following the bot server's suggestion, so it is sorted again when a
     // suggestion comes later (lib/app-own-tools.ts); one a person confirmed or moved keeps what they decided
     const universeSorts = await universeSortsTools(serverId, tx);
+    // Read through Orbit, no tool keeps the fingerprint it had: a list that keeps one was read the old way, or is an ordinary change
+    const refingerprintedAll = body.tools.every((tool) => byName.get(tool.name)?.fingerprint !== tool.fingerprint);
+    const carried = refingerprintedAll && (await firstListThroughOrbit(tx, server));
     const added: string[] = [];
     const changed: string[] = [];
     // Any tool whose fingerprint is different, confirmed or not: a list a person opened before it changed is out of date
@@ -344,10 +375,11 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
       };
       const suggestion = { suggestedHeading: tool.suggestedHeading ?? null, suggestionSource: tool.suggestionSource ?? null };
       const before = byName.get(tool.name);
+      const same = !!before && (before.fingerprint === tool.fingerprint || (carried && before.title === shown.title && before.description === shown.description && !relabelled(before, suggestion)));
       if (!before) {
         await tx.botMcpTool.create({ data: { serverId, name: tool.name, fingerprint: tool.fingerprint, ...shown, ...suggestion } });
         added.push(tool.name);
-      } else if (before.fingerprint !== tool.fingerprint && universeSorts && !server.legacyText && (before.movedById || before.confirmedById) && before.heading) {
+      } else if (!same && universeSorts && !server.legacyText && (before.movedById || before.confirmedById) && before.heading) {
         // On a person's own App a tool they moved or confirmed sits, once it changed, under the stricter of their own heading and the rule
         // for the new version, confirmed by Universe (lib/app-own-tools.ts). Their own heading is kept apart, so what they decided is never
         // lost (a tool they only confirmed, from before Universe sorted own Apps, is kept as their choice the same way)
@@ -357,7 +389,7 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
           data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, personHeading, movedById: before.movedById ?? before.confirmedById, heading: keepMovedTool(tool.name, personHeading, suggestion.suggestedHeading as Heading | null, settingsOf(server)), confirmedById: null, confirmedAt: new Date() },
         });
         reworded = true;
-      } else if (before.fingerprint !== tool.fingerprint) {
+      } else if (!same) {
         await tx.botMcpTool.update({
           where: { id: before.id },
           data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, heading: null, personHeading: null, movedById: null, confirmedById: null, confirmedAt: null },
@@ -365,6 +397,13 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
         reworded = true;
         if (before.confirmedAt || before.heading) changed.push(tool.name);
       } else {
+        // Carried over: the new fingerprint is kept, and a list opened before it is out of date
+        const refingerprinted = before.fingerprint !== tool.fingerprint;
+        if (refingerprinted) {
+          reworded = true;
+          // A job shared with other people is tied to the fingerprint it was picked with: it follows the same tool
+          await tx.appShareJob.updateMany({ where: { share: { serverId }, toolName: tool.name, fingerprint: before.fingerprint }, data: { fingerprint: tool.fingerprint } });
+        }
         // Same tool: its words may be shown a little differently, but nothing a person decided moves. A suggestion only
         // follows the server while nobody has confirmed the tool; when it is what Confirm would use (no heading chosen), a
         // page that showed the old one is out of date
@@ -375,7 +414,7 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
         // nobody): its heading is worked out again from their own heading when this write settles (lib/app-own-tools.ts keepMovedTool)
         const keptForPerson = universeSorts && !!before.movedById && !before.confirmedById && !!before.confirmedAt;
         const follows = !before.confirmedAt || keptForPerson || (universeSorts && !before.confirmedById && !before.movedById);
-        await tx.botMcpTool.update({ where: { id: before.id }, data: follows ? { ...shown, ...suggestion } : shown });
+        await tx.botMcpTool.update({ where: { id: before.id }, data: { ...(follows ? { ...shown, ...suggestion } : shown), ...(refingerprinted ? { fingerprint: tool.fingerprint } : {}) } });
       }
     }
 

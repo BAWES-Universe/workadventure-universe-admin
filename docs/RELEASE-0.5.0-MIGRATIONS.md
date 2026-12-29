@@ -121,6 +121,8 @@ main().catch((error) => {
 
 After the first new reservation or correction, older binaries are unsafe against live data. They ignore provider exposure and member releases and can authorize a duplicate dispatch. Keep both services on compatible builds and roll forward for code repairs. Use an isolated offline copy for older diagnostic binaries. Keep them off live reports, meter reads, settlement writers and job queues even while App traffic is drained. They read original Instant costs without later corrections. Retain all four migrations and the complete history. Before resuming, restore compatible versions, check pending receipts and shared job dispositions, and repeat the three checks above. Never replay an uncertain execution.
 
+**Connecting an App by address (`20261229110000_app_address_approvals`).** It adds a table with keys to `users`, `app_connections` and `bot_mcp_servers`, in one transaction with `SET LOCAL lock_timeout = '5s'`; on a timeout run `prisma migrate resolve --rolled-back 20261229110000_app_address_approvals` and deploy again in a quieter moment. Before the release run `scripts/release/apps-held-by-address-checks.sql` (read only) and tell the owners it lists. After the last old Orbit container has stopped, run `scripts/release/apps-mark-connected-during-rollout.sql` once. Orbit now connects to added Apps itself, so every tool fingerprint of an App already connected changes once: on the first list read this way, a tool with the same name, title and description keeps what was decided about it, unless the App now labels it as riskier than the heading it sits under. A change to only its inputs or outputs, or to a label that is not riskier, is not seen then, and that covers everything since the App’s last list before the release (weeks, for a quiet Brick). An earlier "yes" given in a chat may be asked for once more.
+
 ## Superseded: `20261119135000_app_key_holds` (NOT shipped)
 
 The standalone #1013 branch (commit `13cec427`) added a table `app_key_holds`: one row per try on a key form, expiring by itself. The release does not use it.
@@ -639,6 +641,7 @@ the statements it sends keep working against the new columns, which are all null
 275. `20261229101000_app_use_withdrawals`
 276. `20261229102000_instant_meter_corrections`
 277. `20261229103000_app_use_collisions`
+278. `20261229110000_app_address_approvals`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.

@@ -18,6 +18,7 @@ import * as policy from '@/lib/mcp-tool-policy';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+jest.mock('@/lib/mcp/orbit-link', () => ({ policyFor: async () => ({ orbitLink:true, authRevision:'synthetic', lookOnly:'universe', readTools:[] }) }));
 jest.mock('@/lib/db', () => ({ prisma: { bot: { findUnique: jest.fn() } } }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/bot-permissions', () => ({ canManageBotMcpServers: jest.fn() }));
@@ -118,7 +119,9 @@ describe('who may reach the tool settings', () => {
 
   it('lets the bot server read with its admin token, but not move, confirm or change settings', async () => {
     session.mockResolvedValue(null);
-    expect((await call(GET_TOOLS as Handler, 'GET', undefined, 'admin-secret')).status).toBe(200);
+    const read = await call(GET_TOOLS as Handler, 'GET', undefined, 'admin-secret');
+    expect(read.status).toBe(200);
+    expect(await read.json()).toMatchObject({ orbitLink:true, authRevision:'synthetic', lookOnly:'universe', readTools:[] });
     expect((await call(GET_SETTINGS as Handler, 'GET', undefined, 'admin-secret')).status).toBe(200);
     for (const [, handler, method, body] of everything.filter(([name]) => !name.startsWith('read'))) {
       expect((await call(handler, method, body, 'admin-secret')).status).toBe(401);

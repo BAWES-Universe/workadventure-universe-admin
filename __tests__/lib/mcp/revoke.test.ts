@@ -2,7 +2,7 @@ import { revokeAtApp } from '@/lib/mcp/revoke';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: (value: string) => value.replace(/^enc:/, '') }));
-jest.mock('@/lib/mcp/outbound-guard', () => ({ checkOutboundUrl: jest.fn(async () => ({ allowed: true })) }));
+jest.mock('@/lib/mcp/outbound-guard', () => ({ pinnedFetch: (url: string, init: RequestInit) => global.fetch(url, init), checkOutboundUrl: jest.fn(async () => ({ allowed: true })) }));
 
 const config = (extra: Record<string, unknown> = {}) =>
   `enc:${JSON.stringify({ clientId: 'c', clientSecret: 's', accessToken: 'access', refreshToken: 'refresh', revocationUrl: 'https://auth.example.com/revoke', ...extra })}`;
@@ -21,7 +21,14 @@ describe('taking a sign-in back at the app (best effort)', () => {
     expect(address).toBe('https://auth.example.com/revoke');
     const body = new URLSearchParams(init.body as string);
     expect(Object.fromEntries(body)).toEqual({ token: 'refresh', token_type_hint: 'refresh_token', client_id: 'c', client_secret: 's' });
-    expect(init.redirect).toBe('error');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('never follows a redirect to a different disconnect address', async () => {
+    const fetchMock = jest.fn(async () => new Response(null, { status: 307, headers: { location: 'https://other.example' } }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    expect(await revokeAtApp({ authType: 'oauth', authConfig: config() })).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('tries the client in a Basic header when the app refuses the form, once, with the secret in only one of them', async () => {
@@ -35,7 +42,6 @@ describe('taking a sign-in back at the app (best effort)', () => {
     expect(second[0]).toBe('https://auth.example.com/revoke');
     expect((second[1].headers as Record<string, string>).Authorization).toBe(`Basic ${Buffer.from('c%3A1:s%20p').toString('base64')}`);
     expect(Object.fromEntries(new URLSearchParams(second[1].body as string))).toEqual({ token: 'refresh', token_type_hint: 'refresh_token' });
-    expect(second[1].redirect).toBe('error');
   });
 
   it('does not try again when the app accepted the form, or refused for another reason, or there is no secret to send', async () => {
