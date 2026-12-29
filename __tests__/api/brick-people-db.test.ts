@@ -982,6 +982,28 @@ run('a Brick a team shares, in a real database', () => {
       }
     });
 
+    it('never serves a teammate a model their provider refused, and says which key version a report is about', async () => {
+      const botId = await newBrick(`Marked model ${tag}`);
+      const theirs = `key-omar-marked-${tag}`;
+      try {
+        await prisma.botsAiProvider.create({ data: { providerId: theirs, name: 'Omar key', type: 'openai', enabled: true, ownerId: omar.id, model: 'omar-model' } });
+        await join(botId, omar, 'uses');
+        expect((await change(botId, omar, { brickId: botId, myKey: { keyId: theirs } })).body.failed).toEqual([]);
+        const asked = async () => {
+          const answer = await credentialsForBot(botId, { asker: omar.uuid });
+          return answer.status === 200 ? answer.body : null;
+        };
+        expect(await asked()).toMatchObject({ source: 'own-key', providerId: theirs, model: 'omar-model', keyVersion: expect.any(String) });
+        // Marked a moment ago, so it is not asked again during this test; with no other model the key can't answer
+        await prisma.botsAiProvider.update({ where: { providerId: theirs }, data: { settings: { refusedModels: { 'omar-model': new Date().toISOString() } } } });
+        expect(await asked()).not.toMatchObject({ providerId: theirs });
+        await prisma.botsAiProvider.update({ where: { providerId: theirs }, data: { ifDown: 'stop' } });
+        expect(await asked()).toMatchObject({ source: 'resting', keyOwnerId: omar.id });
+      } finally {
+        await prisma.botsAiProvider.deleteMany({ where: { providerId: theirs } });
+      }
+    });
+
     it('tells a runner who is in it and who can be added, and someone who uses it no instructions', async () => {
       const botId = await newBrick();
       await prisma.bot.update({ where: { id: botId }, data: { chatInstructions: 'Secret sauce' } });

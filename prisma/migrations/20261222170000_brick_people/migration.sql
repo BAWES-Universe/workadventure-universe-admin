@@ -1,5 +1,7 @@
 -- A Brick a team shares, step 1: the people a Brick is shared with (two parts) and the universes everyone of which may join.
 -- Two new tables, and one new empty column on bots. Nothing existing changes.
+-- The tables it locks are in use: give up after 5 seconds rather than queue everything else behind a long transaction.
+SET lock_timeout = '5s';
 
 -- AlterTable
 ALTER TABLE "bots" ADD COLUMN "shared_at" TIMESTAMP(3);
@@ -61,3 +63,5 @@ ALTER TABLE "brick_teams" ADD CONSTRAINT "brick_teams_added_by_id_fkey" FOREIGN 
 -- The two parts and the five states, held by the database too.
 ALTER TABLE "brick_members" ADD CONSTRAINT "brick_members_part" CHECK ("part" IN ('runs', 'uses'));
 ALTER TABLE "brick_members" ADD CONSTRAINT "brick_members_state" CHECK ("state" IN ('invited', 'joined', 'declined', 'left', 'removed'));
+
+RESET lock_timeout;

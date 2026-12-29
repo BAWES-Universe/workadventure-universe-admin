@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
+import { noModelWorks } from '@/lib/ai-key-model-list';
 
 /**
  * Someone a Brick is shared with may answer their own chats with it on an AI key of theirs (Khalid 23 Dec, first
@@ -40,3 +41,6 @@ export async function memberKeyChoice(botId: string, userId: string): Promise<Me
 
 /** Whether a Brick's AI setting is one a teammate's own key can stand in for: Universe AI, or a person's key. A Brick set to a provider of its own stays on it. */
 export const takesMyKey = (ref: string | null): boolean => !ref || ref === UNIVERSE_AI_REF || ref.startsWith('key-');
+
+/** Whether a teammate's chosen key can answer them now: not down, and with a model its provider has not refused. */
+export const answersNow = (key: { downSince: Date | null; model: string | null; settings: unknown }): boolean => !key.downSince && !noModelWorks({ aiModel: null }, key, null);

@@ -7,7 +7,7 @@ import { resolveUsagePerson } from '@/lib/usage-person';
 import { runningExtra } from '@/lib/meter-grants';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { activeMember } from '@/lib/brick-members';
-import { takesMyKey } from '@/lib/brick-own-key';
+import { takesMyKey, answersNow } from '@/lib/brick-own-key';
 
 /**
  * Reply limits (game #1159), decided by Khalid 19 Oct and 26 Oct 2026:
@@ -23,9 +23,10 @@ import { takesMyKey } from '@/lib/brick-own-key';
  */
 export const BOT_LIMIT_WINDOW_HOURS = 24;
 
-/** Whether any Brick answers this person on a key of their own now: one they hold, or their choice on a shared one. A key that is down answers none. */
+/** Whether any Brick answers this person on a key of their own now: one they hold, or their choice on a shared one. A key that is down, or has no model left to answer with, answers none. */
 async function answeredOnOwnKey(userId: string): Promise<boolean> {
-  const mine = await prisma.botsAiProvider.findMany({ where: { ownerId: userId, downSince: null }, select: { providerId: true } });
+  const keys = await prisma.botsAiProvider.findMany({ where: { ownerId: userId, downSince: null }, select: { providerId: true, downSince: true, model: true, settings: true } });
+  const mine = keys.filter(answersNow);
   if (mine.length === 0) return false;
   const ids = mine.map((key) => key.providerId);
   if (await prisma.bot.findFirst({ where: { ownerId: userId, deletedAt: null, aiProviderRef: { in: ids } }, select: { id: true } })) return true;

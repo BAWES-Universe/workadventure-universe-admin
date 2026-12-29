@@ -138,7 +138,7 @@ describe('POST /api/bots/:id/ai-health', () => {
   it('counts a failed reply against the key the bot runs on, with the bot\'s id so a missing model moves only that bot (#575)', async () => {
     const response = await post({ ok: false });
     expect(response.status).toBe(204);
-    expect(recordReply).toHaveBeenCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined, undefined);
+    expect(recordReply).toHaveBeenCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined, undefined, {});
   });
 
   it('drops a report for a key the bot has since left: it counts for nothing, and never for the key it is on now', async () => {
@@ -163,15 +163,26 @@ describe('POST /api/bots/:id/ai-health', () => {
 
   it('a model with no key named places nothing: it counts for the key\'s health only, never as the model of the key the Brick is on now', async () => {
     await post({ ok: false, model: 'm-1', assignment: 4 });
-    expect(recordReply).toHaveBeenCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined, undefined);
+    expect(recordReply).toHaveBeenCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined, undefined, {});
   });
 
   it('passes the number of the Brick\'s choice the reply went out on, only with the key and model it names', async () => {
     await post({ ok: false, providerId: 'key-1', model: 'm-1', assignment: 4 });
-    expect(recordReply).toHaveBeenLastCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', 'm-1', 4);
+    expect(recordReply).toHaveBeenLastCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', 'm-1', 4, {});
     // A number alone (no model to place) is not passed
     await post({ ok: true, providerId: 'key-1', assignment: 5 });
-    expect(recordReply).toHaveBeenLastCalledWith('key-1', { ok: true }, 'b1', undefined, undefined);
+    expect(recordReply).toHaveBeenLastCalledWith('key-1', { ok: true }, 'b1', undefined, undefined, {});
+  });
+
+  it('passes the model a reply was sent on even when it was served to a visitor, only with the key it names', async () => {
+    await post({ ok: false, providerId: 'key-1', sentModel: 'm-9' });
+    expect(recordReply).toHaveBeenLastCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined, undefined, { sentModel: 'm-9' });
+    await post({ ok: false, sentModel: 'm-9' });
+    expect(recordReply).toHaveBeenLastCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined, undefined, {});
+    await post({ ok: false, providerId: 'key-1', keyVersion: 'v1' });
+    expect(recordReply).toHaveBeenLastCalledWith('key-1', { ok: false, rejected: false, status: undefined }, 'b1', undefined, undefined, { keyVersion: 'v1' });
+    expect((await post({ ok: false, providerId: 'key-1', keyVersion: 3 })).status).toBe(400);
+    for (const sentModel of [7, '', 'm'.repeat(256)]) expect((await post({ ok: false, providerId: 'key-1', sentModel })).status).toBe(400);
   });
 
   it('refuses a number that is not a whole number', async () => {
@@ -184,7 +195,7 @@ describe('POST /api/bots/:id/ai-health', () => {
   it('passes a rejection and a good reply through', async () => {
     await post({ ok: false, rejected: true });
     await post({ ok: true });
-    expect((recordReply as jest.Mock).mock.calls).toEqual([['key-1', { ok: false, rejected: true, status: undefined }, 'b1', undefined, undefined], ['key-1', { ok: true }, 'b1', undefined, undefined]]);
+    expect((recordReply as jest.Mock).mock.calls).toEqual([['key-1', { ok: false, rejected: true, status: undefined }, 'b1', undefined, undefined, {}], ['key-1', { ok: true }, 'b1', undefined, undefined, {}]]);
   });
 
   it('passes the provider’s HTTP status along when it is a real one, and drops anything else', async () => {
@@ -241,6 +252,18 @@ describe('POST /api/me/ai-keys/:id/check (Check now)', () => {
     db.botsAiProvider.findFirst.mockResolvedValue(ownKey);
     (checkAndRecord as jest.Mock).mockResolvedValue({ ok: true });
     expect(await (await run()).json()).toEqual({ status: 'working' });
+  });
+
+  it('says down when the key went down while a passing check ran', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValueOnce(ownKey).mockResolvedValueOnce(down());
+    (checkAndRecord as jest.Mock).mockResolvedValue({ ok: true });
+    expect(await (await run()).json()).toEqual({ status: 'down', message: 'My LM Studio went down while it was being checked. Check it again.' });
+  });
+
+  it('says not found when the key was removed while a passing check ran', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValueOnce(ownKey).mockResolvedValueOnce(null);
+    (checkAndRecord as jest.Mock).mockResolvedValue({ ok: true });
+    expect((await run()).status).toBe(404);
   });
 
   it('says down, with the reason in plain words, when it fails', async () => {

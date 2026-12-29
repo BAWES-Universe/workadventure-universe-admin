@@ -1,4 +1,4 @@
-import { Prisma } from '@prisma/client';
+import { Prisma, type BotsAiProvider } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { providerPayload } from '@/lib/ai-provider-payload';
 import { checkKeyForBot, checkKeyForOthers, type KeyForBot } from '@/lib/ai-key-pay';
@@ -10,10 +10,12 @@ import { chosenKey, type MemberKey } from '@/lib/brick-own-key';
 import { addNotice } from '@/lib/notices';
 import { UNIVERSE_AI_MISSING, UNIVERSE_AI_REF, resolveUniverseAiProvider, OWN_KEY_PREFIX } from '@/lib/universe-ai';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
-import { RESTING_LINE, recheckIfDue } from '@/lib/ai-key-health';
+import { RESTING_LINE, checkAndRecord, recheckIfDue, waitForCheck } from '@/lib/ai-key-health';
 import { autoVision, keyVisionModels, readVisionPick, usableVisionKey, type VisionPick } from '@/lib/bot-vision';
 import { resolveVisionSupport } from '@/lib/vision-models';
-import { lendModels, modelFactsOf, modelSupportsVision, servedModel } from '@/lib/ai-key-model-list';
+import { lendModels, modelFactsOf, modelSupportsVision, noModelWorks, servedModel, wantedModel, modelSees, lostSight } from '@/lib/ai-key-model-list';
+import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
+import { keyVersionOf } from '@/lib/ai-key-refusals';
 import { getServerLimits, keyReplyLimits, servedLimits, type ServedLimits } from '@/lib/bot-limits';
 
 /**
@@ -61,6 +63,8 @@ type ServedProvider = ReturnType<typeof providerPayload> & {
   limits?: ServedLimits;
   /** Own key only: the number of the bot's choice of key and model this answer is for (`bots.ai_assignment_rev`); a report of the reply names it back. */
   assignment?: number;
+  /** Own key only: which address and secret of the key this answer is for; a report of the reply names it back. */
+  keyVersion?: string;
 } & Partial<OwnKeyFacts>;
 
 export type BotAiCredentials =
@@ -209,7 +213,7 @@ export async function visionPlan(bot: BotForCredentials, main: ServedProvider, o
   // A bot on its own model still has the key's check model to look at images when that one sees (#575)
   const key =
     own && !picked && !mainSees
-      ? ((await prisma.botsAiProvider.findUnique({ where: { providerId: main.providerId }, select: { model: true, supportsVision: true, settings: true } })) ?? main)
+      ? ((await prisma.botsAiProvider.findUnique({ where: { providerId: main.providerId }, select: { model: true, supportsVision: true, settings: true, ifDown: true } })) ?? main)
       : main;
   const choice: VisionPick | null =
     picked ??
@@ -227,6 +231,8 @@ export async function visionPlan(bot: BotForCredentials, main: ServedProvider, o
         })
       : null);
   if (!choice || (!picked && choice.choice === 'this')) return undefined;
+  // "Stop replying": no picture goes to Universe AI because a model on the key that would have looked at it stopped answering
+  if (!picked && choice.choice === 'universe-ai' && 'ifDown' in key && key.ifDown === 'stop' && (lostSight(key.settings) || looksWithNoMarks(bot, key, lend))) return { choice: 'this', problem: 'key' };
   if (choice.choice !== 'another') return choice;
   const usable = await usableVisionKey(choice, { id: bot.id, createdById: bot.createdById, roomId: bot.roomId, ownerId: bot.ownerId, deletedAt: bot.deletedAt }, { recheck: true, mainKeyOwnerId: own ? main.keyOwnerId ?? null : null, ...(others?.ownKey ? { memberId: others.ownKey.ownerId } : {}) });
   if (!usable.ok) return { choice: 'this', problem: 'key' };
@@ -241,6 +247,14 @@ export async function visionPlan(bot: BotForCredentials, main: ServedProvider, o
       keyAddressTyped: isTypedEndpoint(info, usable.key.endpoint),
     },
   };
+}
+
+/** Whether, were no model of the key marked, its pictures would be looked at on it: by the model the bot wants, or another that sees. */
+function looksWithNoMarks(bot: { aiModel: string | null }, key: { model: string | null; supportsVision: boolean | null; settings: unknown }, lend: string[] | null): boolean {
+  const unmarked = { ...key, settings: { ...((key.settings as Record<string, unknown> | null) ?? {}), refusedModels: {} } };
+  const wanted = wantedModel(bot, unmarked, lend);
+  if (wanted && modelSees(unmarked, wanted)) return true;
+  return keyVisionModels(unmarked).some((model) => !lend || lend.includes(model));
 }
 
 /** The models a key's lend to this universe allows (null: all of them). */
@@ -260,23 +274,44 @@ async function memberKeyCredentials({ keyId, ownerId }: MemberKey): Promise<BotA
   const provider = await prisma.botsAiProvider.findUnique({ where: { providerId: keyId } });
   if (!provider || provider.ownerId !== ownerId) return standIn(keyId);
   const health = await recheckIfDue(provider);
-  if (health.downSince) {
-    return health.ifDown === 'stop' ? { status: 200, body: { source: 'resting', keyOwnerId: ownerId, restingLine: RESTING_LINE } } : standIn(keyId);
-  }
+  const resting: BotAiCredentials = { status: 200, body: { source: 'resting', keyOwnerId: ownerId, restingLine: RESTING_LINE } };
+  if (health.downSince) return health.ifDown === 'stop' ? resting : standIn(keyId);
   // A recheck that just brought the key back may have moved it to a new check model (#575)
-  const key = health === provider ? provider : ((await prisma.botsAiProvider.findUnique({ where: { providerId: keyId } })) ?? provider);
+  const readAgain = async () => (await prisma.botsAiProvider.findUnique({ where: { providerId: keyId } })) ?? provider;
+  let key = health === provider ? provider : await readAgain();
+  // Their key answers with its own model, never the one the holder picked for the Brick. A model its provider refused is
+  // asked again now and then and is not served meanwhile, as for any Brick on a key; with none left, the key counts as down
+  const own = { aiModel: null };
+  const asking = askRefusedModelsIfDue(key, new Date(), () => checkAndRecord(key, { replaceOnly: true }));
+  if (key.ifDown === 'stop' && noModelWorks(own, key, null)) {
+    await waitForCheck(asking);
+    key = await readAgain();
+  } else void asking;
+  if (noModelWorks(own, key, null)) return key.ifDown === 'stop' ? resting : standIn(keyId);
   const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
   return {
     status: 200,
     body: {
-      ...providerPayload(key),
+      ...servedOn(key, servedModel(own, key, null) ?? key.model),
       source: 'own-key',
+      // A report of how a reply went names it back, so one from before the key was edited is dropped
+      keyVersion: keyVersionOf(key),
       keyOwnerId: ownerId,
       keyKind: info?.kind ?? null,
       keyGroup: info?.group ?? null,
       keyAddressTyped: isTypedEndpoint(info, key.endpoint),
     },
   };
+}
+
+/** A key as it is served for the model picked from it: that model's sight and settings, not the check model's. */
+function servedOn(key: BotsAiProvider, model: string | null) {
+  return providerPayload({
+    ...key,
+    model,
+    supportsVision: model ? modelSupportsVision(key, model) : key.supportsVision,
+    settings: model && model !== key.model ? settingsForModel(key, model) : key.settings,
+  });
 }
 
 async function mainCredentials(bot: BotForCredentials, others: Others | null = null): Promise<BotAiCredentials> {
@@ -320,31 +355,43 @@ async function mainCredentials(bot: BotForCredentials, others: Others | null = n
     // check model bumped it, and a report naming the older number would be dropped)
     let key = provider;
     let chosen: { aiModel: string | null; aiAssignmentRev: number } = bot;
-    if (health !== provider) {
+    const readAgain = async () => {
       const [again, now] = await prisma.$transaction(
         [prisma.botsAiProvider.findUnique({ where: { providerId: ref } }), prisma.bot.findUnique({ where: { id: bot.id }, select: { aiProviderRef: true, aiModel: true, aiAssignmentRev: true } })],
         { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
       );
-      key = again ?? provider;
+      key = again ?? key;
       // Only while the bot is still on this key: moved meanwhile, the number it was loaded with stays, and its report is dropped as old
       if (now && now.aiProviderRef === ref) chosen = now;
-    }
+    };
+    if (health !== provider) await readAgain();
     const info = kindInfo((key.settings as { kind?: unknown } | null)?.kind);
     // The bot's own model on this key; the bot server reads `model` and `supportsVision`, so it needs nothing new
     // For other people the lend to this universe decides which of the key's models may run (#575), as for any bot
-    const model = servedModel(chosen, key, lent?.ok ? lent.lendModels : verdict.lendModels) ?? key.model;
+    const mayUse = lent?.ok ? lent.lendModels : verdict.lendModels;
+    // Models their provider refused are asked again now and then; the Brick is served another meanwhile and does not wait
+    const asking = askRefusedModelsIfDue(key, new Date(), () => checkAndRecord(key, { replaceOnly: true }));
+    // With "Stop replying" and nothing left to serve, the reply waits for that ask, as it does for a Down key: a model that is
+    // back answers the first person who writes
+    if (key.ifDown === 'stop' && noModelWorks(chosen, key, mayUse)) {
+      await waitForCheck(asking);
+      await readAgain();
+    } else void asking;
+    // Every model this Brick may use here is refused: the key can't answer it, so the owner's choice for a Down key applies
+    if (noModelWorks(chosen, key, mayUse)) {
+      if (key.ifDown === 'stop') return { status: 200, body: { source: 'resting', keyOwnerId: provider.ownerId, restingLine: RESTING_LINE } };
+      const answer = await universeAi();
+      return answer.status === 200 && answer.body.source === 'universe-ai' ? { status: 200, body: { ...answer.body, standingInFor: ref } } : answer;
+    }
+    const model = servedModel(chosen, key, mayUse) ?? key.model;
     return {
       status: 200,
       body: {
-        ...providerPayload({
-          ...key,
-          model,
-          supportsVision: model ? modelSupportsVision(key, model) : key.supportsVision,
-          settings: model && model !== key.model ? settingsForModel(key, model) : key.settings,
-        }),
+        ...servedOn(key, model),
         source: 'own-key',
         // The number of the bot's choice of key and model this answer is for: a report of how the reply went names it back (POST /api/bots/:id/ai-health)
         assignment: chosen.aiAssignmentRev,
+        keyVersion: keyVersionOf(key),
         keyOwnerId: provider.ownerId,
         keyKind: info?.kind ?? null,
         keyGroup: info?.group ?? null,
