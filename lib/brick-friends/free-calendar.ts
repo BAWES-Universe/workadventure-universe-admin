@@ -1,126 +1,214 @@
-import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
-import { isTimeZone, TIME_ZONE_KEY } from '@/lib/brick-item-time';
+import { z } from 'zod';
+import { prisma } from '@/lib/db';
+import { getAdapter } from '@/lib/app-adapter';
+import { runReadyMade } from '@/lib/app-adapter/ready-made';
+import { actionJudgeFor } from '@/lib/app-actions/grant';
+import { checkAppUse } from '@/lib/app-connections';
+import { isTimeZone, localParts, TIME_ZONE_KEY, zonedToUtc } from '@/lib/brick-item-time';
 
-type Slot = { start: string; end: string };
-type Calendar = Slot & { free: Slot[]; busy: Slot[]; timeZone: string };
-type Db = Prisma.TransactionClient;
-
-// RFC 5545 §§3.6.4 and 3.8.2.6. Only explicitly published UTC free periods are
-// positive evidence. A gap, a partial export or a list of events is never free.
-// https://www.rfc-editor.org/rfc/rfc5545#section-3.6.4
-function utc(text: string) {
-  if (!/^\d{8}T\d{6}Z$/.test(text)) return null;
-  const date = new Date(text.replace(/^(....)(..)(..)T(..)(..)(..)Z$/, '$1-$2-$3T$4:$5:$6Z'));
-  if (!Number.isFinite(date.getTime())) return null;
-  return date.toISOString().replace(/[-:]/g, '').replace('.000', '') === text ? date.toISOString() : null;
-}
-
-export function readFreeBusy(text: string, now: Date, timeZone: string): Calendar | null {
-  const lines = text.trim().replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
-  const from = lines.indexOf('BEGIN:VFREEBUSY');
-  const to = lines.indexOf('END:VFREEBUSY');
-  if (lines[0] !== 'BEGIN:VCALENDAR' || lines.at(-1) !== 'END:VCALENDAR' ||
-      !lines.includes('VERSION:2.0') || !lines.includes('METHOD:PUBLISH') ||
-      from < 1 || to <= from || lines.filter(s => /^(BEGIN|END):/.test(s)).length !== 4) return null;
-  let start: string | null = null;
-  let end: string | null = null;
-  const free: Slot[] = [];
-  const busy: Slot[] = [];
-  for (const line of lines.slice(from + 1, to)) {
-    if (/^(UID|DTSTAMP|ORGANIZER|CONTACT|URL|COMMENT)[:;]/.test(line)) continue;
-    if (line.startsWith('DTSTART:') && !start) {
-      start = utc(line.slice('DTSTART:'.length));
-      if (!start) return null;
-    } else if (line.startsWith('DTEND:') && !end) {
-      end = utc(line.slice('DTEND:'.length));
-      if (!end) return null;
-    } else {
-      const match = /^FREEBUSY(?:;FBTYPE=(FREE|BUSY|BUSY-UNAVAILABLE|BUSY-TENTATIVE))?:(.+)$/.exec(line);
-      if (!match) return null;
-      for (const item of match[2].split(',')) {
-        const parts = item.split('/');
-        const a = utc(parts[0]), b = utc(parts[1]);
-        if (parts.length !== 2 || !a || !b || a >= b) return null;
-        (match[1] === 'FREE' ? free : busy).push({ start: a, end: b });
-      }
-    }
-  }
-  if (!start || !end || start >= end || end <= now.toISOString() || !free.length) return null;
-  // No old or already-started slot, no reported slot outside the publish window.
-  const upcoming = free.filter(x => x.start >= start && x.start > now.toISOString() && x.end <= end);
-  return upcoming.length ? { start, end, free: upcoming, busy, timeZone } : null;
-}
+// Only Google Calendar: its free/busy query answers with busy intervals and nothing else (no titles,
+// places or guests). https://developers.google.com/workspace/calendar/api/v3/reference/freebusy/query
+export const CALENDAR_TOOLKIT = 'googlecalendar';
+export const BUSY_TOOL = 'GOOGLECALENDAR_FREE_BUSY_QUERY';
 
 /**
- * A free/busy calendar already published to this Brick by its owner in their DM.
- * The .txt spelling also works with the existing plain text reader. No App is called.
- * No arbitrary attachment search, no URL retrieval, no model extraction. If a new
- * snapshot is incomplete, fail closed instead of reverting to an older schedule.
+ * The answering Brick's own connected Google Calendar, or null. Only the connection its person already
+ * gave this Brick counts: never another Brick's, a lent one or a universe's. Whether it may be used
+ * right now is decided again at the moment of reading.
  */
-export async function publishedCalendar(tx: Db, brickId: string, now = new Date()) {
-  const brick = await tx.bot.findFirst({
+export async function calendarGrant(db: Prisma.TransactionClient, brickId: string) {
+  if (!getAdapter()) return null;
+  const brick = await db.bot.findFirst({
     where: { id: brickId, roomId: null, enabled: true, deletedAt: null, goneAt: null },
     select: { ownerId: true },
   });
   if (!brick?.ownerId) return null;
-  const file = await tx.botFile.findFirst({
-    where: { botId: brickId, ownerId: brick.ownerId, source: 'person', chatKind: 'dm',
-      name: { in: ['availability.ifb', 'availability.ifb.txt'] } },
-    orderBy: { number: 'desc' },
-    select: { id: true, textState: true, uploadProven: true, expiresAt: true, textChars: true },
+  return db.botMcpServer.findFirst({
+    where: {
+      botId: brickId,
+      enabled: true,
+      connection: {
+        ownerId: brick.ownerId,
+        source: 'ready_made',
+        providerToolkit: CALENDAR_TOOLKIT,
+        providerAccountId: { not: null },
+        providerConfirmedAt: { not: null },
+      },
+    },
+    select: { id: true, connectionId: true, connection: { select: { ownerId: true } } },
   });
-  if (!file?.uploadProven || file.textState !== 'kept' || (file.expiresAt && file.expiresAt <= now)) return null;
-  const exists = await tx.$queryRaw<{id:string}[]>`SELECT id FROM bot_files WHERE id = ${file.id} FOR SHARE`;
-  if (!exists.length) return null;
-  const parts = await tx.botFilePart.findMany({ where: { botFileId: file.id }, orderBy: { number: 'asc' }, select: { text: true, start: true } });
-  let text = '';
-  for (const part of parts) {
-    if (part.start !== text.length) return null;
-    text += part.text;
+}
+
+export async function hasFreeCalendar(tx: Prisma.TransactionClient, brickId: string): Promise<boolean> {
+  return !!(await calendarGrant(tx, brickId));
+}
+
+/** What the answering Brick read the question to be asking about. The times themselves never come from a model. */
+export const period = z.strictObject({
+  from: z.iso.date(), to: z.iso.date(),
+  part: z.enum(['day', 'morning', 'afternoon', 'evening']),
+  only: z.boolean(),
+});
+export type Period = z.infer<typeof period>;
+type Span = { start: number; end: number };
+
+// The day starts at 9:00, as a new Cal.com schedule does: https://cal.com/help/availabilities/set-up-your-availability
+// Afternoon from 12:00 and evening from 18:00 are CLDR's English day periods:
+// https://unicode.org/cldr/charts/latest/supplemental/day_periods.html
+const HOURS = { day: [9, 24], morning: [9, 12], afternoon: [12, 18], evening: [18, 24] } as const;
+// A shorter gap than Google Calendar's default event is not offered as free time:
+// https://knowledge.workspace.google.com/admin/calendar/set-the-default-duration-for-events-in-your-organization
+const MIN_FREE = 60 * 60_000;
+const QUARTER = 15 * 60_000;
+const MINUTE = 60_000;
+/** At most a week of days in one answer. */
+const MAX_DAYS = 7;
+const DAY = 24 * 60 * 60_000;
+
+/** The asked days and hours, in the answering person's time zone. Null when the period is unclear or past. */
+export function windows(asked: Period, zone: string, now: Date): Span[] | null {
+  const first = Date.parse(asked.from + 'T00:00:00Z');
+  const last = Date.parse(asked.to + 'T00:00:00Z');
+  const days = Math.round((last - first) / DAY) + 1;
+  if (!Number.isFinite(days) || days < 1 || days > MAX_DAYS) return null;
+  const earliest = Math.ceil(now.getTime() / QUARTER) * QUARTER;
+  const [from, to] = HOURS[asked.part];
+  const found: Span[] = [];
+  for (let day = first; day <= last; day += DAY) {
+    const at = (hour: number) => {
+      const date = new Date(day + (hour === 24 ? DAY : 0));
+      return zonedToUtc(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), hour % 24, 0, zone);
+    };
+    const start = Math.max(at(from), earliest), end = at(to);
+    if (end - start >= MIN_FREE) found.push({ start, end });
   }
-  if (text.length !== file.textChars) return null;
-  const zone = await tx.userPreference.findUnique({ where: { userId_key: { userId: brick.ownerId, key: TIME_ZONE_KEY } }, select: { value: true } });
-  const data = readFreeBusy(text, now, isTimeZone(zone?.value) ? zone.value : 'UTC');
-  if (!data) return null;
-  const seal = createHash('sha256').update(JSON.stringify([file.id, data])).digest('hex');
-  return { data, seal };
+  return found.length ? found : null;
 }
 
-export async function hasFreeCalendar(tx: Db, brickId: string) {
-  return (await publishedCalendar(tx, brickId)) !== null;
+const busySchema = z.array(z.object({ start: z.string(), end: z.string() }));
+const record = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+
+/** The busy intervals of Google's free/busy answer, or null for an error or a shape that is not it. */
+export function busyOf(data: unknown): Span[] | null {
+  const top = record(data);
+  const calendars = record(top?.calendars ?? record(top?.response_data)?.calendars);
+  const primary = record(calendars?.primary);
+  if (!primary || (Array.isArray(primary.errors) && primary.errors.length)) return null;
+  const list = busySchema.safeParse(primary.busy);
+  if (!list.success) return null;
+  const spans = list.data.map(slot => ({ start: Date.parse(slot.start), end: Date.parse(slot.end) }));
+  return spans.every(slot => slot.start < slot.end) ? spans : null;
 }
 
-// Exact allowlist on both servers. In particular, an extra sentence or a mixed
-// question can never turn "Always" into permission to send other information.
-export function asksForTimes(question: string, owner: string | null) {
-  const text = question.trim().toLowerCase();
-  const name = owner?.trim().toLowerCase();
-  const starts = ['when are you free'];
-  const ar = ['متى تكون متفرغ', 'متى تكونين متفرغة'];
-  if (name) {
-    starts.push(`when is ${name} free`);
-    ar.push(`متى تكون ${name} متفرغة`, `متى يكون ${name} متفرغ`);
+/**
+ * Asks the Brick's calendar for busy times only. It counts and is refused like that Brick's own calendar
+ * step: an App that is off, paused, held to "Asks first" or stopped gives nothing.
+ */
+async function readBusy(botId: string, start: number, end: number, callId: string): Promise<Span[] | null> {
+  try {
+    const grant = await calendarGrant(prisma, botId);
+    if (!grant?.connectionId || !grant.connection?.ownerId) return null;
+    const verdict = await checkAppUse(botId, grant.id, { forOwner: true, callId });
+    if (!verdict?.allowed || !verdict.readyMade) return null;
+    const judge = await actionJudgeFor(botId, grant.connectionId);
+    if (judge && judge.judge(BUSY_TOOL).setting !== 'rightAway') return null;
+    const outcome = await runReadyMade({
+      botId, connectionId: grant.connectionId, ownerId: grant.connection.ownerId, tool: BUSY_TOOL, callId,
+      arguments: { timeMin: new Date(start).toISOString(), timeMax: new Date(end).toISOString(), items: [{ id: 'primary' }] },
+    });
+    return outcome.status === 'done' && outcome.ok ? busyOf(outcome.data) : null;
+  } catch (error) {
+    console.error('[BrickFriends] Could not read busy times:', error instanceof Error ? error.message : 'unknown');
+    return null;
   }
-  return starts.some(x => text.startsWith(x) && /^(?: for dinner)?(?: this week)?\?$/.test(text.slice(x.length)))
-    || ar.some(x => text.startsWith(x) && /^(?: للعشاء)?(?: هذا الأسبوع)?؟$/.test(text.slice(x.length)));
 }
 
-// Reconstruct the permitted text on the authority that commits the answer.
-// Even a worker's proposed text cannot be used for an automatic Send.
-export function calendarWords(data: Calendar, arabic: boolean, until: Date) {
-  const format = new Intl.DateTimeFormat(arabic ? 'ar-EG' : 'en-GB', {
-    weekday: 'long', day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit',
-    hour12: true, timeZone: data.timeZone, timeZoneName: 'short',
+/** Each asked window less its busy times. */
+export function freeIn(asked: Span[], busy: Span[]): { window: Span; free: Span[] }[] {
+  const taken = [...busy].sort((a, b) => a.start - b.start);
+  return asked.map(window => {
+    const free: Span[] = [];
+    let from = window.start;
+    const add = (to: number) => {
+      const slot = { start: Math.ceil(from / MINUTE) * MINUTE, end: Math.floor(to / MINUTE) * MINUTE };
+      if (slot.end - slot.start >= MIN_FREE) free.push(slot);
+    };
+    for (const slot of taken) {
+      if (slot.end <= from || slot.start >= window.end) continue;
+      if (slot.start > from) add(slot.start);
+      from = Math.max(from, slot.end);
+    }
+    if (from < window.end) add(window.end);
+    return { window, free };
   });
-  const lines = new Set<string>();
-  for (const slot of data.free) {
-    if (slot.end > until.toISOString()) continue;
-    if (data.busy.some(x => x.start < slot.end && x.end > slot.start)) continue;
-    const minute = 60 * 1000;
-    const start = Math.ceil(Date.parse(slot.start) / minute) * minute;
-    const end = Math.floor(Date.parse(slot.end) / minute) * minute;
-    if (start < end) lines.add(`${format.format(start)} – ${format.format(end)}`);
-  }
-  return lines.size ? [arabic ? 'أوقات الفراغ' : 'Free times', ...lines].join('\n') : null;
+}
+
+export async function zoneOf(db: Prisma.TransactionClient, userId: string) {
+  const saved = await db.userPreference.findUnique({ where: { userId_key: { userId, key: TIME_ZONE_KEY } }, select: { value: true } });
+  return isTimeZone(saved?.value) ? saved.value : null;
+}
+
+/** "Dana is free Thursday 31 December from 8:00 PM." One line for each day with free time; built from the times alone. */
+export function timesWords(input: {
+  name: string; days: { window: Span; free: Span[] }[]; zone: string; askerZone: string | null; arabic: boolean;
+}): string | null {
+  const { name, zone, askerZone, arabic } = input;
+  const locale = arabic ? 'ar-EG' : 'en-US';
+  const part = (at: number, options: Intl.DateTimeFormatOptions) =>
+    new Intl.DateTimeFormat(locale, { timeZone: zone, ...options }).format(at).replace(/\u202f|\u00a0/g, ' ');
+  const clock = (at: number) => part(at, { hour: 'numeric', minute: '2-digit', hour12: true });
+  const offset = (at: number, timeZone: string) =>
+    new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'shortOffset' }).formatToParts(at).find(x => x.type === 'timeZoneName')!.value;
+  const lines = input.days.flatMap(({ free }) => {
+    if (!free.length) return [];
+    const at = free[0].start;
+    const day = `${part(at, { weekday: 'long' })} ${part(at, { day: 'numeric' })} ${part(at, { month: 'long' })}`;
+    const ranges = free.map(slot => {
+      // Free until midnight reads as "from", with no end.
+      const end = localParts(slot.end, zone);
+      const open = end.hour === 0 && end.minute === 0;
+      if (arabic) return `من ${clock(slot.start)}` + (open ? '' : ` إلى ${clock(slot.end)}`);
+      return `from ${clock(slot.start)}` + (open ? '' : ` to ${clock(slot.end)}`);
+    });
+    const differs = !askerZone || offset(at, askerZone) !== offset(at, zone);
+    const where = differs ? ` (${offset(at, zone)})` : '';
+    return [arabic
+      ? `وقت فراغ ${name}: ${day} ${ranges.join(' و')}${where}.`
+      : `${name} is free ${day} ${ranges.join(' and ')}${where}.`];
+  });
+  return lines.length ? lines.join('\n') : null;
+}
+
+export type FreeTimes = { words: string; seal: string };
+type Sealed = { asked: Period; free: [number, number][] };
+
+/** The free times for one question, read from the Brick's calendar now. Null means no times: the person is asked. */
+export async function freeTimes(input: {
+  botId: string; name: string; zone: string; askerZone: string | null; arabic: boolean; asked: Period; callId: string; now?: Date;
+}): Promise<FreeTimes | null> {
+  const spans = windows(input.asked, input.zone, input.now ?? new Date());
+  if (!spans) return null;
+  const busy = await readBusy(input.botId, spans[0].start, spans[spans.length - 1].end, input.callId);
+  if (!busy) return null;
+  const days = freeIn(spans, busy);
+  const words = timesWords({ ...input, days });
+  const free = days.flatMap(day => day.free.map(slot => [slot.start, slot.end] as [number, number]));
+  return words ? { words, seal: JSON.stringify({ asked: input.asked, free } satisfies Sealed) } : null;
+}
+
+export function readSeal(seal: string): Sealed {
+  return JSON.parse(seal) as Sealed;
+}
+
+/** Whether every time that was shown, and has not passed, is still free in what was just read. */
+export function stillFree(shown: string, fresh: FreeTimes, now = new Date()) {
+  const later = readSeal(fresh.seal).free;
+  const earliest = Math.ceil(now.getTime() / QUARTER) * QUARTER;
+  return readSeal(shown).free.every(([start, end]) => {
+    if (end <= now.getTime()) return false;
+    const from = Math.max(start, Math.min(earliest, end - MIN_FREE));
+    return later.some(([a, b]) => a <= from && b >= end);
+  });
 }

@@ -5,6 +5,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { applyFriendAction, orderedPair } from '@/lib/friends';
 import { changeConnection, FRIEND_WAIT_MS, listConnections } from '@/lib/brick-friends/connections';
+import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { GET, POST } from '@/app/api/brick-friends/route';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -168,6 +169,24 @@ run('friends’ Bricks', () => {
     await expect(changeConnection(b.id, { action: 'share', id, share: 'free' })).rejects.toMatchObject({ code: 'calendar_unavailable' });
     await changeConnection(b.id, { action: 'share', id, share: 'ask' });
     expect((await listConnections(b.id)).connections[0].share).toBe('ask');
+  });
+
+  it('offers automatic free times only when that Brick has its owner’s Google Calendar connected', async () => {
+    setAdapterForTests({} as ReadyMadeAdapter);
+    try {
+      const { b, id } = await connected();
+      const calendar = await prisma.appConnection.create({ data: { ownerId: b.id, name: 'Google Calendar',
+        serverUrl: 'https://example.test/link', source: 'ready_made', providerToolkit: 'googlecalendar',
+        providerAccountId: 'account', providerConfirmedAt: new Date() } });
+      await expect(changeConnection(b.id, { action: 'share', id, share: 'free' })).rejects.toMatchObject({ code: 'calendar_unavailable' });
+      await prisma.botMcpServer.create({ data: { botId: b.brick, connectionId: calendar.id, name: 'Google Calendar',
+        serverUrl: 'https://example.test/link' } });
+      expect((await listConnections(b.id)).connections[0].calendar).toBe(true);
+      await changeConnection(b.id, { action: 'share', id, share: 'free' });
+      expect((await listConnections(b.id)).connections[0].share).toBe('free');
+    } finally {
+      setAdapterForTests(undefined);
+    }
   });
 
   it('keeps both records and the friendship after End, with fresh consent on reconnect', async () => {

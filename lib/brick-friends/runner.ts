@@ -5,7 +5,9 @@ import { prisma } from '@/lib/db';
 import { cleanReason, FriendsError } from '@/lib/friends';
 import { assertFriends, FRIEND_WAIT_MS, lockPair, validBrick } from './connections';
 import { closed, lockAsk, preview, side, statusOf, verifyBricks, type Tx } from './asks';
-import { asksForTimes, calendarWords, publishedCalendar } from './free-calendar';
+import { freeTimes, period, zoneOf, type FreeTimes } from './free-calendar';
+import { mentionsTime, privateTopic } from './private';
+import { listMyMemory, rememberingOf } from '@/lib/bot-memory-person';
 
 const id = z.string().min(1);
 export const operation = z.discriminatedUnion('action', [
@@ -14,11 +16,22 @@ export const operation = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('claim') }),
   z.strictObject({ action: z.literal('finish'), id, lease: id, eventId: id }),
   z.strictObject({ action: z.literal('prepare'), id, lease: id, words: z.string().nullable(),
-    topic: z.enum(['private', 'availability', 'general']), privateCategory: z.enum(['address', 'money', 'health', 'other']).optional() }),
+    topic: z.enum(['private', 'availability', 'general']), privateCategory: z.enum(['address', 'money', 'health', 'other']).optional(),
+    times: period.optional() }),
 ]);
 type Operation = z.infer<typeof operation>;
 type Notice = BrickFriendNotice;
 const lang = (question: string) => /\p{Script=Arabic}/u.test(question) ? 'ar' : 'en';
+
+const spoken = (name: string) => name.normalize('NFKC').trim().toLowerCase().split(/\s+/);
+
+/** The friends a name fits: those with exactly that name, else those whose name holds all of its words. */
+export function named<T extends { name: string | null }>(friends: T[], name: string): T[] {
+  const asked = spoken(name);
+  const exact = friends.filter(f => f.name && spoken(f.name).join(' ') === asked.join(' '));
+  if (exact.length) return exact;
+  return friends.filter(f => f.name && asked.every(word => spoken(f.name!).includes(word)));
+}
 
 // A service call can put a suggestion in the owner's own chat. There is no service
 // operation for creating an ask, accepting an invitation, editing or approving words.
@@ -28,14 +41,16 @@ async function offer(tx: Tx, input: Extract<Operation, { action: 'offer' }>) {
   if (cleanReason(question) !== question || /[\ud800-\udfff]/u.test(question)) return none;
   const me = await tx.user.findFirst({ where: { uuid: ownerUuid, matrixChatId: matrixUserId, isGuest: false }, select: { id: true } });
   if (!me) return none;
-  const people = await tx.user.findMany({
-    where: { isGuest: false, name: { equals: input.friendName, mode: 'insensitive' }, OR: [
+  const friends = await tx.user.findMany({
+    where: { isGuest: false, OR: [
       { friendships1: { some: { user2Id: me.id, status: 'accepted' } } },
       { friendships2: { some: { user1Id: me.id, status: 'accepted' } } },
     ] },
     select: { id: true, name: true, defaultBrick: { select: { botId: true } } },
   });
-  if (people.length !== 1) return none;
+  const people = named(friends, input.friendName);
+  // Never a guess: with none, or more than one, the Brick says so or asks which.
+  if (people.length !== 1) return people.length ? { ...none, matches: people.map(p => p.name).slice(0, 5) } : none;
   const friend = people[0];
   const pair = await lockPair(tx, me.id, friend.id);
   await assertFriends(tx, me.id, friend.id);
@@ -103,9 +118,26 @@ async function payload(tx: Tx, n: Notice, now: Date) {
     return { ...common, roomId: await originalRoom(tx, c, owner, key, to.botId) };
   }
   if (ask.quiet || share === 'never' || !ask.openKey) return null;
-  const calendar = asksForTimes(ask.question, to.ownerName ?? null) ? await publishedCalendar(tx, to.botId, now) : null;
-  const availability = calendar ? { ...calendar.data, free: calendar.data.free.filter(x => x.end <= ask.expiresAt.toISOString()) } : undefined;
-  return { ...common, question: ask.question, availability };
+  const asker = await tx.user.findUnique({ where: { id: ask.askerId }, select: { uuid: true } });
+  const zone = await zoneOf(tx, owner);
+  // The day in the answering person's zone, so "Thursday" and "this week" mean theirs.
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: zone ?? 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+  const weekday = new Intl.DateTimeFormat('en-US', { timeZone: zone ?? 'UTC', weekday: 'long' }).format(now);
+  return { ...common, question: ask.question, askerUuid: asker?.uuid, today: `${weekday} ${today}`, ownerId: owner };
+}
+
+/**
+ * What the Brick already knows from its own person, for a draft that person reads before it goes. Anything
+ * about an address, money or health is left out, so it never reaches the draft.
+ */
+async function known(botId: string, ownerId: string) {
+  const who = await rememberingOf(ownerId);
+  if (!who) return [];
+  const { items } = await listMyMemory(botId, who);
+  return items
+    .map(item => (item.label ? `${item.label.replace(/_/g, ' ')}: ${item.value}` : `${item.kind}: ${item.value}`).slice(0, 200))
+    .filter(line => !privateTopic(line))
+    .slice(0, 50);
 }
 
 // GitHub requeues an unclaimed job after 60 seconds.
@@ -141,7 +173,37 @@ async function leased(tx: Tx, id: string, lease: string) {
   return row ?? closed();
 }
 
-async function prepare(tx: Tx, command: Extract<Operation, { action: 'prepare' }>) {
+type Prepare = Extract<Operation, { action: 'prepare' }>;
+
+/**
+ * Free times for a question about time, read from the answering Brick's calendar. The calendar is another
+ * company's server, so this runs before the transaction, never while rows are locked.
+ */
+async function timesFor(command: Prepare): Promise<FreeTimes | null> {
+  if (command.topic !== 'availability' || !command.times) return null;
+  const notice = await prisma.brickFriendNotice.findFirst({
+    where: { id: command.id, lease: command.lease, leaseUntil: { gt: new Date() }, doneAt: null, kind: 'draft' },
+    include: { ask: { include: { connection: true } } },
+  });
+  const ask = notice?.ask;
+  // Already written, stopped, not to be answered or private: nothing is read and nothing is counted.
+  if (!ask?.openKey || ask.digest || ask.quiet || ask.stoppedAt || ask.expiresAt <= new Date() || privateTopic(ask.question)) return null;
+  const owner = side(ask.connection, ask.askerId).them;
+  const who = side(ask.connection, owner);
+  if (!who.mine || who.share === 'never') return null;
+  const [person, zone, askerZone] = await Promise.all([
+    prisma.user.findUnique({ where: { id: owner }, select: { name: true } }),
+    zoneOf(prisma, owner),
+    zoneOf(prisma, ask.askerId),
+  ]);
+  if (!person?.name || !zone) return null;
+  return freeTimes({
+    botId: who.mine, name: person.name, zone, askerZone, arabic: lang(ask.question) === 'ar',
+    asked: command.times, callId: `friend-times:${ask.id}:${ask.revision}`,
+  });
+}
+
+async function prepare(tx: Tx, command: Prepare, times: FreeTimes | null) {
   const { id, lease } = command;
   const start = await tx.brickFriendNotice.findFirst({ where: { id, lease, kind: 'draft' }, include: { ask: true } });
   if (!start?.ask) closed();
@@ -157,33 +219,38 @@ async function prepare(tx: Tx, command: Extract<Operation, { action: 'prepare' }
   await verifyBricks(tx, c, row);
   // A retry after a lost Matrix acknowledgement must not overwrite a person's edit.
   if (row.digest) return { post: true };
-  const { name } = await tx.user.findUniqueOrThrow({ where: { id: owner }, select: { name: true } });
-  const availability = asksForTimes(row.question, name);
-  const calendar = availability && who.mine ? await publishedCalendar(tx, who.mine) : null;
-  const times = calendar ? calendarWords(calendar.data, lang(row.question) === 'ar', row.expiresAt) : null;
-  const general = /^(can we talk\?|هل يمكننا التحدث؟)$/i.test(row.question) && command.topic === 'general';
-  // No arbitrary worker text in an availability draft, even before personal approval.
-  const draft = availability ? times : general ? command.words : null;
-  const topic = availability ? 'availability' : general ? 'general' : 'private';
-  const category = topic === 'private' ? command.privateCategory ?? 'other' : null;
-  const automatic = !!times && who.share === 'free';
+  const words = command.words?.trim() || null;
+  // The check here and the Brick's own answer: either one is enough to make it private.
+  const category = privateTopic(row.question)
+    ?? (command.topic === 'private' ? command.privateCategory ?? 'other'
+      : command.topic === 'general' && words ? privateTopic(words) : null);
+  const topic = category ? 'private' : command.topic;
+  // Words a model wrote are only ever a draft. A free-times answer is only the one built here from the calendar.
+  const draft = topic === 'availability' ? times?.words ?? null
+    : topic === 'general' && words && words.length <= MAX_DRAFT ? words : null;
+  const sealed = topic === 'availability' ? times : null;
+  const automatic = !!sealed && who.share === 'free' && command.times?.only === true && mentionsTime(row.question);
   const now = new Date();
   if (now >= row.expiresAt) return finish();
   await tx.brickFriendAsk.update({
     where: { id: row.id },
     data: { ...preview(row.id, row.revision + 1, draft), topic, category,
-      calendarSeal: times ? calendar?.seal : null,
-      ...(automatic ? { answer: times, sentAt: now, automatic, openKey: null } : {}) },
+      calendarSeal: sealed?.seal ?? null,
+      ...(automatic ? { answer: draft, sentAt: now, automatic, openKey: null } : {}) },
   });
   return automatic ? finish() : { post: true };
 }
 
+// A short note, not a letter: one chat message a person reads in full before sending.
+const MAX_DRAFT = 1000;
+
 export async function run(command: Operation) {
-  return prisma.$transaction(async tx => {
+  const times = command.action === 'prepare' ? await timesFor(command) : null;
+  const result = await prisma.$transaction(async tx => {
     switch (command.action) {
       case 'offer': return offer(tx, command);
       case 'claim': return claim(tx);
-      case 'prepare': return prepare(tx, command);
+      case 'prepare': return prepare(tx, command, times);
       case 'finish': {
         const { id, lease, eventId } = command;
         const previous = await tx.brickFriendNotice.findFirst({ where: { id, lease, eventId } });
@@ -195,4 +262,10 @@ export async function run(command: Operation) {
       }
     }
   });
+  const job = result && 'job' in result ? result.job : null;
+  if (job && 'ownerId' in job) {
+    const { ownerId, ...details } = job;
+    return { job: { ...details, known: await known(details.botId, ownerId).catch(() => []) } };
+  }
+  return result;
 }

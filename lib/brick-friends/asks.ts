@@ -1,10 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { BrickConnection, BrickFriendAsk, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { cleanReason, FriendsError } from '@/lib/friends';
 import { assertFriends, lockedConnection, validBrick, FRIEND_WAIT_MS } from './connections';
-import { publishedCalendar } from './free-calendar';
+import { freeTimes, hasFreeCalendar, readSeal, stillFree, zoneOf, type FreeTimes } from './free-calendar';
 
 export type Tx = Prisma.TransactionClient;
 export function unavailable(): never { throw new FriendsError('unavailable', 404); }
@@ -84,8 +84,33 @@ export async function lockAsk(tx: Tx, me: string, id: string) {
   return { c, row };
 }
 
+/**
+ * Times that came from a calendar are read again at Send, before any row is locked: an event may have
+ * arrived since the person saw them.
+ */
+async function recheck(me: string, command: Extract<Action, { action: 'send' }>) {
+  const row = await prisma.brickFriendAsk.findFirst({
+    where: { id: command.id, sentAt: null, openKey: { not: null }, digest: command.digest, calendarSeal: { not: null } },
+    include: { connection: true },
+  });
+  if (!row?.calendarSeal || row.askerId === me || (me !== row.connection.user1Id && me !== row.connection.user2Id)) return null;
+  const { mine } = side(row.connection, me);
+  const [person, zone, askerZone] = await Promise.all([
+    prisma.user.findUnique({ where: { id: me }, select: { name: true } }),
+    zoneOf(prisma, me),
+    zoneOf(prisma, row.askerId),
+  ]);
+  const fresh = mine && person?.name && zone ? await freeTimes({
+    botId: mine, name: person.name, zone, askerZone, arabic: /\p{Script=Arabic}/u.test(row.question),
+    asked: readSeal(row.calendarSeal).asked, callId: `friend-times-send:${row.id}:${randomUUID()}`,
+  }) : null;
+  return { seal: row.calendarSeal, fresh, same: !!fresh && stillFree(row.calendarSeal, fresh) };
+}
+
 export async function changeAsk(me: string, command: Action) {
-  return prisma.$transaction(async tx => {
+  const checked: { seal: string; fresh: FreeTimes | null; same: boolean } | null =
+    command.action === 'send' ? await recheck(me, command) : null;
+  const result = await prisma.$transaction(async tx => {
     if (command.action === 'ask') return open(tx, me, command);
     const { id } = command;
     if (command.action === 'dismiss') {
@@ -120,16 +145,27 @@ export async function changeAsk(me: string, command: Action) {
     }
     if (command.action !== 'send' || row.draft === null || row.draft !== command.words ||
         preview(id, row.revision, row.draft).digest !== command.digest) closed();
+    if (row.calendarSeal) {
+      if (checked?.seal !== row.calendarSeal) closed();
+      if (!checked.same) {
+        // The old times can't go. Show what is free now, for the person to read and send again.
+        await write({ ...preview(id, row.revision + 1, checked.fresh?.words ?? null), calendarSeal: checked.fresh?.seal ?? null });
+        return timesChanged;
+      }
+    }
     if (command.remember) {
-      if (row.topic !== 'availability' || !row.calendarSeal || !who.mine ||
-          (await publishedCalendar(tx, who.mine))?.seal !== row.calendarSeal) closed();
+      if (row.topic !== 'availability' || !row.calendarSeal || !who.mine || !(await hasFreeCalendar(tx, who.mine))) closed();
       await tx.brickConnection.update({ where: { id: c.id }, data: c.user1Id === me ? { share1: 'free' } : { share2: 'free' } });
     }
     const sentAt = new Date();
     if (sentAt >= row.expiresAt) closed();
     return write({ answer: row.draft, sentAt, openKey: null, remembered: !!command.remember });
   });
+  if ('timesChanged' in result) throw new FriendsError('times_changed', 409);
+  return result;
 }
+
+const timesChanged = { timesChanged: true } as const;
 
 // Friendship and both kinds of Block are read in the same snapshot as the record.
 // An End keeps history, but does not entitle an ex-friend to keep polling.
@@ -174,7 +210,7 @@ export async function listAsks(me: string) {
         asks.push({ ...shared, answer, sentAt: sentAt.toISOString(), automatic });
       } else if (!asker && !row.quiet && row.digest && status === 'waiting' && !row.connection.endedAt) {
         const who = side(row.connection, me);
-        const canRemember = !!row.calendarSeal && !!who.mine && (await publishedCalendar(tx, who.mine, now))?.seal === row.calendarSeal;
+        const canRemember = !!row.calendarSeal && !!who.mine && (await hasFreeCalendar(tx, who.mine));
         asks.push({ ...shared, preview: { words: row.draft, topic: row.topic, digest: row.digest, canRemember,
           ...(row.category ? { privateCategory: row.category } : {}) } });
       } else {
