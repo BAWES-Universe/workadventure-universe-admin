@@ -3,7 +3,7 @@ import { startRoomPath } from './system-user';
 
 // The spot on the Quiet Observatory the door stands on: open floor beside where people arrive, not in their way.
 const PLACE_MAP_FOLDER = '/research-observatory/';
-const DOOR_AT = { x: 920, y: 672, width: 79, height: 32 };
+const DOOR_AT = { x: 917, y: 672, width: 55, height: 32 };
 
 /** What a place's first map file starts with: the door to Headquarters, where the map is still the one it fits. */
 export function placeAreas(mapUrl: string): unknown[] {
@@ -21,7 +21,7 @@ export function placeAreas(mapUrl: string): unknown[] {
           type: 'exit',
           url: `/${headquarters}`,
           areaName: '',
-          door: { style: 'butterfly', size: 'm', label: 'Headquarters' },
+          door: { style: 'butterfly', size: 's', label: 'Headquarters' },
         },
       ],
     },
