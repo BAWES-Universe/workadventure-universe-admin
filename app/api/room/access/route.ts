@@ -39,6 +39,10 @@ export async function GET(request: NextRequest) {
     const name = searchParams.get('name') || searchParams.get('username');
     // Sent once, right after someone signs in, when the game checked it is the guest id their device used before.
     const previousGuestUuid = searchParams.get('previousGuestUuid');
+    // The game asks twice for one entry: on page load (/me) and again on join. Only the join is a visit, so the game
+    // sends recordVisit=0 on the first ask and no visit is made for it (game #1233). Anything else,
+    // including an older game that never sends it, records as before.
+    const recordVisit = searchParams.get('recordVisit') !== '0';
     
     // Extract characterTextureIds - handle both characterTextureIds and characterTextureIds[]
     // WorkAdventure may send as characterTextureIds[]=value1&characterTextureIds[]=value2
@@ -575,7 +579,7 @@ export async function GET(request: NextRequest) {
       const actualIsGuestForAnalytics = !account || (account.isGuest && membershipTags.length === 0);
       
       // Bots join rooms through this same check. Their joins are reconnects, not visits, so they aren't recorded.
-      if (!isBotIdentifier(finalUuid)) {
+      if (recordVisit && !isBotIdentifier(finalUuid)) {
         await prisma.roomAccess.create({
           data: {
             userUuid: visitorUuid,

@@ -1,7 +1,9 @@
+import { resolveVisionSupport } from '@/lib/vision-models';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { probeModels, type ModelFacts, type ModelFactsById } from '@/lib/ai-key-models';
+import { cleanModelId, probeModels, type ModelFacts, type ModelFactsById } from '@/lib/ai-key-models';
 
 /**
  * Which models a person's key can run, and which of them a bot may use (#575). One key gives a bot any of its provider's
@@ -48,7 +50,7 @@ export function forgetKeyModels(providerId: string): void {
  */
 export async function keyModels(key: KeyForModels, options: { fresh?: boolean; now?: number } = {}): Promise<KeyModelList> {
   const list = await sharedModels(key, options);
-  if (list.ok && list.listed) key.settings = { ...(isRecord(key.settings) ? key.settings : {}), modelFacts: slimFacts(list.facts), modelCount: list.models.length };
+  if (list.ok && list.listed) key.settings = { ...(isRecord(key.settings) ? key.settings : {}), modelFacts: slimFacts(list.facts), modelCount: list.models.length, modelIds: [...list.models].sort() };
   return list;
 }
 
@@ -67,7 +69,7 @@ async function sharedModels(key: KeyForModels, options: { fresh?: boolean; now?:
       // A failed ask never hides a list still in its time: pages keep showing that one
       const held = cache.get(id);
       if (list.ok || !held?.list.ok) cache.set(id, { at, list });
-      if (list.ok && list.listed) await rememberFacts(key, list.facts, list.models.length);
+      if (list.ok && list.listed) await rememberFacts(key, list.facts, list.models);
       return list;
     })
     .finally(() => asking.delete(id));
@@ -119,22 +121,28 @@ function sameJson(a: unknown, b: unknown): boolean {
 }
 
 /**
- * Saves what the provider says about each model on the key, and how many models it has (shown on the key card), only when
- * that changed. A failed save only costs a later guess.
+ * Saves what the provider says about each model on the key, which models it has and how many (shown on the key card), only
+ * when that changed. A failed save only costs a later guess.
  */
-async function rememberFacts(key: KeyForModels, facts: ModelFactsById, modelCount: number): Promise<void> {
+async function rememberFacts(key: KeyForModels, facts: ModelFactsById, models: string[]): Promise<void> {
   const slim = slimFacts(facts);
+  // In one order, so a provider that lists them in another each time writes nothing
+  const modelIds = [...models].sort();
+  const modelCount = modelIds.length;
   const saved = isRecord(key.settings) ? key.settings : {};
-  if (sameJson(saved.modelFacts ?? {}, slim) && saved.modelCount === modelCount) return;
+  if (sameJson(saved.modelFacts ?? {}, slim) && saved.modelCount === modelCount && sameJson(saved.modelIds, modelIds)) return;
   try {
     // Read again just before writing, so a change made meanwhile (a new address, a new check model) is never undone. A list
     // asked of an address the key has since left says nothing about it, so it is not kept. A new check model saved between
     // the read and the write brings its own settings, which this never writes over: the facts are kept on a later list.
     const row = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true, endpoint: true, model: true } });
     if (!row || row.endpoint !== key.endpoint) return;
-    const settings = { ...(isRecord(row.settings) ? row.settings : {}), modelFacts: slim, modelCount };
-    await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: row.model }, data: { settings } });
-    key.settings = settings;
+    const settings = { ...(isRecord(row.settings) ? row.settings : {}), modelFacts: slim, modelCount, modelIds };
+    // Written only over the settings just read: a model marked meanwhile is never lost
+    const unchanged = { equals: (row.settings ?? Prisma.DbNull) as Prisma.InputJsonValue };
+    const written = await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: row.model, settings: unchanged }, data: { settings } });
+    // Something else was saved in between (a model marked, say): the caller goes by what the row says now
+    key.settings = written.count > 0 ? settings : ((await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } }))?.settings ?? key.settings);
   } catch (error) {
     console.error('[AiKeys] Could not keep the model facts:', error instanceof Error ? error.message : 'unknown');
   }
@@ -146,6 +154,18 @@ export function modelFactsOf(key: { settings: unknown; model: string | null; sup
   const listed = isRecord(settings.modelFacts) && isRecord(settings.modelFacts[model]) ? (settings.modelFacts[model] as Record<string, unknown>) : null;
   const known = kindInfo(settings.kind)?.knownFacts?.[model];
   return cleanFacts(listed ?? known ?? (model === key.model && isRecord(settings.caps) ? settings.caps : null));
+}
+
+/**
+ * An automatic step (a check model replaced, a Brick moved off a model that is gone) took a model that saw pictures out of use on this
+ * key. The owner did not choose that, so it never widens where their pictures go: with "Stop replying" none goes to Universe AI by
+ * default (lib/bot-ai-credentials.ts). Picking another model for the key, or another address, ends it.
+ */
+export const lostSight = (settings: unknown): boolean => (settings as { lostSight?: unknown } | null)?.lostSight === true;
+
+/** Whether this model of the key looks at pictures itself. */
+export function modelSees(key: { settings: unknown; model: string | null; supportsVision: boolean | null }, model: string): boolean {
+  return resolveVisionSupport(model, modelSupportsVision(key, model));
 }
 
 /** Whether a bot on this model sees images: the provider's word (null when it said nothing, left to the bot server's guess). */
@@ -189,9 +209,76 @@ export function firstForBots(models: string[], key: { settings?: unknown; model:
   return models.find((model) => modelFactsOf({ settings: key.settings, model: key.model }, model).tools !== false) ?? models[0];
 }
 
-/** The model a bot on this key replies with: its own pick, else the key's check model, kept to what the lend allows. */
-export function servedModel(bot: { aiModel: string | null }, key: { model: string | null; settings?: unknown }, lend: string[] | null): string | null {
+/**
+ * The models of a key its provider refused when asked for that very model, each with when it was last asked. Health is kept for
+ * each model: one here is served to nobody and offered to no borrower until it answers itself.
+ */
+export function refusedModels(settings: unknown): Record<string, string> {
+  const raw = isRecord(settings) ? settings.refusedModels : null;
+  if (!isRecord(raw)) return {};
+  return Object.fromEntries(Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+}
+
+export function isRefusedModel(settings: unknown, model: string): boolean {
+  const marks = refusedModels(settings);
+  if (Object.hasOwn(marks, model)) return true;
+  // A Brick can hold the provider's long name of a model ("models/…"); marks are kept under the one the provider is asked with
+  const kind = kindInfo((settings as { kind?: unknown } | null)?.kind)?.kind;
+  return !!kind && Object.hasOwn(marks, cleanModelId(model, kind));
+}
+
+type ServedKey = { model: string | null; settings?: unknown };
+
+/** The model this bot's lend and pick lead to, with no regard to which models work. */
+export function wantedModel(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): string | null {
   const model = bot.aiModel ?? key.model;
   if (!lend || (model && lend.includes(model))) return model;
   return firstForBots(lend, key);
+}
+
+/** The model that answered when another was marked (lib/ai-key-model-marks.ts), or null. */
+export function standInOf(settings: unknown): string | null {
+  const saved = (settings as { standIn?: unknown } | null)?.standIn;
+  return typeof saved === 'string' && saved ? saved : null;
+}
+
+/** The model a bot can be served: the one it wants, else another it may use that works. Null when none is left. */
+function workingModel(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): string | null {
+  const wanted = wantedModel(bot, key, lend);
+  if (wanted && !isRefusedModel(key.settings, wanted)) return wanted;
+  // With no lend the others are ones that have answered: the check model, and while that is marked, the one that answered in its place
+  // (`standIn`, saved by the check that marked it). A listed model may never have been asked
+  const own = key.model && !isRefusedModel(key.settings, key.model) ? key.model : standInOf(key.settings);
+  const others = (lend ?? [own]).filter(
+    (model): model is string => !!model && !isRefusedModel(key.settings, model) && canCallTools(modelFactsOf({ settings: key.settings, model: key.model }, model)),
+  );
+  return others.length > 0 ? firstForBots(others, key) : null;
+}
+
+/** The model a bot on this key replies with: its own pick, else the key's check model, kept to what the lend allows and what works. */
+export function servedModel(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): string | null {
+  return workingModel(bot, key, lend) ?? wantedModel(bot, key, lend);
+}
+
+/** Every model this bot may use has been refused: the key can't serve it, whatever its other models do. */
+export function noModelWorks(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): boolean {
+  return wantedModel(bot, key, lend) !== null && workingModel(bot, key, lend) === null;
+}
+
+/**
+ * How many of the models the provider last listed for this key have nothing marked against them; null when no list was ever
+ * read. A marked model that is no longer on the list takes nothing off the count.
+ */
+export function listedFine(settings: unknown): number | null {
+  const saved = isRecord(settings) ? settings : {};
+  const marks = refusedModels(settings);
+  if (Array.isArray(saved.modelIds)) return saved.modelIds.filter((model) => typeof model === 'string' && !Object.hasOwn(marks, model)).length;
+  // A list read before its names were kept: every mark is taken off its count until it is read again
+  return typeof saved.modelCount === 'number' && saved.modelCount > 0 ? Math.max(0, saved.modelCount - Object.keys(marks).length) : null;
+}
+
+/** The models of a key whose provider shares no list: its own, and the ones the Bricks on it picked. */
+export function knownModels(key: { model: string | null; settings?: unknown }, picked: (string | null)[]): string[] {
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  return [...new Set([key.model, ...picked].flatMap((model) => (model ? [kind ? cleanModelId(model, kind) : model] : [])))];
 }

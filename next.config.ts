@@ -121,6 +121,8 @@ const nextConfig: NextConfig = {
 export default withSentryConfig(nextConfig, {
   org: "bawes-co",
   project: "universe-admin",
+  // The release's own version (issue #89); unset elsewhere, where the plugin picks one
+  release: { name: process.env.RELEASE_VERSION || undefined },
   authToken: process.env.SENTRY_AUTH_TOKEN_ADMIN || process.env.SENTRY_AUTH_TOKEN,
   telemetry: false,
   widenClientFileUpload: true,

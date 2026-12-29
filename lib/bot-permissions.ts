@@ -1,3 +1,4 @@
+import type { Prisma, PrismaClient } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { has } from '@/lib/permissions';
 import { ADMIN_KEY, permissionsForWorld, worldAccessFor } from '@/lib/roles';
@@ -14,8 +15,8 @@ import { isLockedOut } from '@/lib/room-entry';
  *    works in that world (the same number the game gets, see permissionsForWorld). A person with no universe
  *    membership is read from their world tags, so an admin or editor there keeps what the tags gave them.
  */
-export async function canManageBots(userId: string, roomId: string): Promise<boolean> {
-  const room = await prisma.room.findUnique({
+export async function canManageBots(userId: string, roomId: string, db: Db = prisma): Promise<boolean> {
+  const room = await db.room.findUnique({
     where: { id: roomId },
     select: { world: { select: { id: true, universeId: true, universe: { select: { ownerId: true } } } } },
   });
@@ -23,7 +24,7 @@ export async function canManageBots(userId: string, roomId: string): Promise<boo
 
   if (room.world.universe.ownerId === userId) return true;
 
-  const member = await prisma.worldMember.findFirst({
+  const member = await db.worldMember.findFirst({
     where: { worldId: room.world.id, userId },
     select: { tags: true },
   });
@@ -32,10 +33,13 @@ export async function canManageBots(userId: string, roomId: string): Promise<boo
     worldId: room.world.id,
     universeId: room.world.universeId,
     worldTags: member?.tags ?? [],
-  });
+  }, db);
   return has(permissions, 'MANAGE_BOTS');
 }
 
+
+/** Where the answer is read from: a transaction, when it has to be read with that transaction's locks held. */
+type Db = PrismaClient | Prisma.TransactionClient;
 
 export interface ManagedBot {
   id: string;
@@ -83,9 +87,9 @@ export async function preloadBotRules(memo: ManageMemo, botIds: string[]): Promi
  * people who never joined), so a Yes on Manage this bot only counts while they are a member: a world membership row
  * (written some other way, read as before) or a universe membership.
  */
-async function stillInUniverse(userId: string, universeId: string, inAWorld: boolean): Promise<boolean> {
+async function stillInUniverse(userId: string, universeId: string, inAWorld: boolean, db: Db): Promise<boolean> {
   if (inAWorld) return true;
-  const membership = await prisma.universeMember.findUnique({
+  const membership = await db.universeMember.findUnique({
     where: { universeId_userId: { universeId, userId } },
     select: { id: true },
   });
@@ -106,19 +110,20 @@ export async function canManageThisBot(
   userId: string,
   userEmail: string | null,
   bot: ManagedBot,
-  options: { creatorPasses: boolean; memo?: ManageMemo },
+  options: { creatorPasses: boolean; memo?: ManageMemo; db?: Db },
 ): Promise<boolean> {
   const roomId = bot.roomId;
   if (roomId === null) return ownsBrick(bot, userId);
   if (isSuperAdmin(userEmail)) return true;
-  const { memo } = options;
+
+  const { memo, db = prisma } = options;
   // A room open to chosen roles keeps out the people who run its Bricks too, when they are not on its list
-  if (await once(memo, `${userId}:locked:${roomId}`, () => isLockedOut(userId, roomId))) return false;
+  if (await once(memo, `${userId}:locked:${roomId}`, () => isLockedOut(userId, roomId, db))) return false;
   if (options.creatorPasses && bot.createdById === userId) return true;
 
-  const roomManages = () => once(memo, `${userId}:manage:${roomId}`, () => canManageBots(userId, roomId));
+  const roomManages = () => once(memo, `${userId}:manage:${roomId}`, () => canManageBots(userId, roomId, db));
   const rules = await once(memo, `rules:${bot.id}`, () =>
-    prisma.botAccessRule.findMany({
+    db.botAccessRule.findMany({
       where: { botId: bot.id },
       select: { roleId: true, userId: true, allow: true, deny: true },
     }),
@@ -127,18 +132,18 @@ export async function canManageThisBot(
 
   // Who they are in this room is the same for every bot in it; only the bot's own rules below differ
   const standing = await once(memo, `${userId}:standing:${roomId}`, async () => {
-    const room = await prisma.room.findUnique({
+    const room = await db.room.findUnique({
       where: { id: roomId },
       select: { world: { select: { id: true, universeId: true, universe: { select: { ownerId: true } } } } },
     });
     if (!room) return null;
     if (room.world.universe.ownerId === userId) return { owner: true as const };
-    const member = await prisma.worldMember.findFirst({
+    const member = await db.worldMember.findFirst({
       where: { worldId: room.world.id, userId },
       select: { tags: true },
     });
     const worldTags = member?.tags ?? [];
-    const access = await worldAccessFor({ userId, worldId: room.world.id, universeId: room.world.universeId, worldTags });
+    const access = await worldAccessFor({ userId, worldId: room.world.id, universeId: room.world.universeId, worldTags }, db);
     return { owner: false as const, room, member, worldTags, ...access };
   });
   if (!standing) return roomManages();
@@ -154,7 +159,7 @@ export async function canManageThisBot(
     rules.find((rule) => rule.userId === userId) ?? null,
     rules.filter((rule) => rule.roleId && roleIds.has(rule.roleId)),
   );
-  if (verdict === 'yes') return stillInUniverse(userId, room.world.universeId, member !== null);
+  if (verdict === 'yes') return stillInUniverse(userId, room.world.universeId, member !== null, db);
   if (verdict === 'no') return false;
   return roomManages();
 }

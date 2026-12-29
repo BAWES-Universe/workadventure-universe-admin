@@ -21,7 +21,7 @@ jest.mock('@/lib/db', () => ({
 }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/oidc', () => ({ validateAccessToken: jest.fn() }));
-jest.mock('@/lib/bot-privacy', () => ({ deleteWithHiddenBotData: (_where: unknown, run: () => unknown) => run() }));
+jest.mock('@/lib/bot-privacy', () => ({ deleteWithBotData: (_what: unknown, run: (db: unknown) => unknown) => run(jest.requireMock('@/lib/db').prisma) }));
 jest.mock('@/lib/access-scope', () => ({}));
 // Who may go into a private room is its own file's subject; here they may, unless a test says not
 jest.mock('@/lib/room-entry', () => ({ unseenRoomsOfAccount: jest.fn(async () => new Set()) }));
