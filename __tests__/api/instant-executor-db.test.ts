@@ -657,6 +657,32 @@ run('the bounded Instant executor, in a real database', () => {
       expect(Number((await runOf(await runIdOf(over))).providerMicros)).toBe(TOP + 1);
       expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
     });
+
+    it('a run the books let go for its age does not stop Instant, however high its cost; one they charge does, once', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      // The books judge the day under their own lock: the ask got there late, so they take nothing
+      f.funds.settle.mockImplementationOnce(async () => ({ ok: true as const, chargedMicros: 0 }));
+      const late = callId();
+      p.script.runs.push({ kind: 'done', successful: true, data: {}, error: null, logId: 'late', chargeMicros: TOP * 5 });
+      await runInstant(ask({ callId: late }), { adapter: p.adapter, funds: f.funds });
+      expect(await runOf(await runIdOf(late))).toMatchObject({ customerState: 'released', detail: { old: true } });
+      expect(await getInstantPause()).toMatchObject({ paused: false });
+
+      // Books that do not answer: the cost is over while the run is fresh, so Instant stops now, and a later look does not stop it again
+      f.state.settleOk = false;
+      const unsaid = callId();
+      p.script.runs.push({ kind: 'done', successful: true, data: {}, error: null, logId: 'unsaid', chargeMicros: TOP * 5 });
+      await runInstant(ask({ callId: unsaid }), { adapter: p.adapter, funds: f.funds });
+      const rowId = await runIdOf(unsaid);
+      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
+      await resumeInstant(sara);
+      f.state.settleOk = true;
+      await reconcileRun(rowId, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + MIN) });
+      expect(await runOf(rowId)).toMatchObject({ customerState: 'charged', detail: { overTopPaused: true } });
+      expect(await getInstantPause()).toMatchObject({ paused: false });
+    });
   });
 
   describe('a failure never costs the person, and our provider charge stays on our books (test 5)', () => {
@@ -3897,6 +3923,27 @@ run('the bounded Instant executor, in a real database', () => {
       await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: later });
       expect(await runOf(row.id)).toMatchObject({ providerState: 'settled', providerBasis: posts ? 'measured' : 'estimated', customerState: 'released', customerMicros: BigInt(0) });
       // Its cost was over the top price, but an old run never pauses Instant
+      expect((await getInstantPause()).paused).toBe(false);
+    });
+
+    it('a run that turns a day old while its log is being read is let go before its cost can pause Instant', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 23 * 60 * MIN);
+      await age(row.id, at);
+      const line = { ...p.line(row.providerUserId, 'success', Number(row.topMicros) * 2), atMs: at.getTime() };
+      // Half a second short of a day when the look begins, and the log takes a second to answer
+      p.instant.findLogs.mockImplementation((async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        return [line];
+      }) as never);
+      await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: new Date(at.getTime() + 24 * 60 * MIN - 500) });
+      expect(p.instant.findLogs).toHaveBeenCalled();
+      expect(await runOf(row.id)).toMatchObject({ customerState: 'released', customerMicros: BigInt(0), detail: { old: true } });
       expect((await getInstantPause()).paused).toBe(false);
     });
 

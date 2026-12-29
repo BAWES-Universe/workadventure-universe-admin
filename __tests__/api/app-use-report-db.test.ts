@@ -139,6 +139,15 @@ run('App limits on the Limits page', () => {
     expect(report.people).toEqual([]);
   });
 
+  it('shows a person’s own limit with the extra they were given', async () => {
+    await prisma.limitExtra.create({ data: { grantKey: randomUUID(), personId: anna, what: 'apps', amount: BigInt(2_000), startsAt: new Date('2030-03-01T00:00:00Z'), endsAt: new Date('2030-04-01T00:00:00Z'), givenById: ben } });
+    await send(use(anna, 3_000));
+    await send(use(ben, 500));
+    const report = await getAppUseReport(now);
+    expect(report.people.map((person) => [person.name, person.usedMicros, person.limitMicros, person.atLimit])).toEqual([['Anna', 3_000, 4_000, false], ['Ben', 500, 2_000, false]]);
+    await prisma.limitExtra.deleteMany();
+  });
+
   it('raising a limit lets the next step through at once', async () => {
     await send(use(anna, 2_000));
     expect((await send(use(anna, 500))).stopped).toBe('person');

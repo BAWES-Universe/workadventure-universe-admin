@@ -1,13 +1,94 @@
 # Orbit 0.5.x: the migrations the current release line ships
 
-`prisma/migration-manifest.json` is the exact list of migration directories that deploy with the current release line: 0.5.0 and every migration added for the releases after it (the file keeps its 0.5.0 name; the newest migrations, for 0.5.7, are at the end of the list). This page explains it. The list below is written from
+`prisma/migration-manifest.json` is the exact list of migration directories that deploy with the current release line: 0.5.0 and every migration added for the releases after it (the file keeps its 0.5.0 name; the newest migrations, for 0.5.9, are at the end of the list). This page explains it. The list below is written from
 the directory by `node scripts/migration-manifest.mjs --write`, and `__tests__/migrations/release-manifest.test.ts` fails when the directory, the manifest
 or this list drift apart, so what a reviewer reads is what `prisma migrate deploy` runs.
 
-- **Production today (v0.3.44):** 77 migrations (`baseline` in the manifest).
-- **The current release line (0.5.0 through 0.5.7) ships:** the baseline plus every migration after it, in the list at the end of this page (the list is the inventory for whichever release is being cut; production's own list is its recorded migrations). Prisma applies the ones a database has not run, in name order.
+- **The oldest database this list is tested from:** v0.3.44, 77 migrations (`baseline` in the manifest).
+- **Before 0.5.9:** `main` carries 242 migrations, the last `20261216150000_computer_files_save_began_at`, so a production database that is level with `main` applies every name after that one in the list at the end of this page (`shipping.count` in the manifest is how many it has once it is done). Check before deploying: `SELECT count(DISTINCT migration_name), max(migration_name) FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;`. If it does not answer 242 and that name, find out which release the database is on before going on. Prisma applies the ones a database has not run, in name order; production's own list is its recorded migrations.
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
+
+## Cutover for 0.5.9: in this order
+
+Read the whole list before the first step. The details are further down under each migration's name.
+
+**Before the day, or before step 1**
+
+- `UPLOADER_URL` and the two bucket addresses are set on the new Orbit, after the host check (see "Before this Orbit deploys, set `UPLOADER_URL`").
+- `BOT_SERVICE_TOKEN` stays the same on Orbit and on the bot servers through the whole deploy: what a stopping bot server could not save is sealed with a key made from it, and another token cannot open it.
+- Pick a quiet time. `20261224090000_bot_file_upload_proven` holds `bot_files` locked, reads too, until it has marked the old rows (`SELECT count(*) FROM bot_files;` says how many it reads), and `20261222120000_bot_rows_without_email` holds back writes of Brick memory, Forgets and files while it moves them.
+- Write down the answer of the email count under `20261222120000_bot_rows_without_email`.
+- The live bot server's container is given 40 s to stop (at least 30; Docker's default is 10), or a new bot server is killed before it has saved.
+- The new game's map storage saves open rooms as it stops: give its container at least 90 s. `back` and `map-storage` need the same `SECRET_KEY`, and `back` needs `PUBLIC_MAP_STORAGE_URL`.
+- The game is closed from step 2 until step 8. Say so to the people who use it.
+- Save the check under step 3 as `cutover-check.ts` on the game's host.
+
+**The deploy**
+
+1. Stop every bot server while the old Orbit still serves, so what it saves on the way out arrives, and check that each one has stopped. Do not start an old bot server again at any point after this.
+2. Stop the game's `play` and `back` containers and check that they have stopped. **Leave `map-storage` running.** This closes the game, so no new room edit can start. Until the new game is up, upload no map and change no room's map or address.
+3. Wait one minute, then prove that the latest room edits are stored. The live map storage saves a room up to 15 s after an edit, does not save when it stops and does not retry a save that failed, so waiting alone proves nothing. Run:
+
+   ```sh
+   docker exec -i <map-storage container> sh -c 'cat > /tmp/cutover-check.ts' < cutover-check.ts
+   docker exec -w /usr/src/map-storage <map-storage container> npx tsx /tmp/cutover-check.ts save
+   ```
+
+   It asks the running server for every room, writes what the server holds over a stored file that differs, reads the file back and compares. **Go on only when it ends `N rooms checked, 0 not proven saved` and N is not 0.** The one exception is an installation that has never held a room file: it ends `0 rooms checked`, and you go on only after looking in the bucket or on the disk yourself and finding no `.wam` file. If there are any, the check is looking in the wrong place. A `NOT SAVED` line means that room is not proven: fix the disk or bucket and run it again. Do not stop, restart or redeploy this map storage before it passes: an edit that is not stored exists only in its memory. If it cannot pass today, leave it running and postpone the release.
+4. Stop the old `map-storage`. With it down, the new Orbit cannot change a map, so nothing lands on the old server.
+5. Check that no transaction has been open for long: `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND now() - xact_start > interval '5 seconds' ORDER BY 2 DESC;` answers no row. Four migrations that lock tables in use set no lock timeout and would wait for one without end while everything else queues behind them: `20261222120500_bot_memory_forgets_done` (Forgets), `20261222170000_friend_request_reason` (friendships), `20261224170000_player_blocks` and `20261226200000_player_block_order` (both `users`, so sign-in and profile writes). The index builds wait for open transactions too.
+6. Deploy Orbit. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving.
+7. Check that every migration in the list is recorded as finished (the query above answers the manifest's `shipping.count`) and that no old Orbit instance is still running. Until then, do not use a Brick's Forget.
+8. Deploy the new game right away: that starts the new bot servers.
+9. Editing is back once the new game is up. Open a room that was edited shortly before step 2 and check that the edit is there, then tell people.
+
+`cutover-check.ts`, for step 3:
+
+```ts
+import { isDeepStrictEqual } from "node:util";
+import { fileSystem } from "/usr/src/map-storage/src/fileSystem";
+import { USE_DOMAIN_NAME_IN_PATH } from "/usr/src/map-storage/src/Enum/EnvironmentVariable";
+
+async function main() {
+    const save = process.argv.includes("save");
+    const rooms = await fileSystem.listFiles("", ".wam");
+    let bad = 0;
+    for (const key of rooms) {
+        try {
+            const cut = USE_DOMAIN_NAME_IN_PATH ? key.indexOf("/") : -1;
+            const headers: Record<string, string> = cut > 0 ? { "x-forwarded-host": key.slice(0, cut) } : {};
+            // What the server holds: its own copy for a room edited since it started, else the stored file.
+            const path = key.slice(cut + 1).replace(/#/g, "%23").replace(/\?/g, "%3F");
+            const answer = await fetch(`http://localhost:3000/${path}`, { headers });
+            if (!answer.ok) throw new Error(`the server answered ${answer.status}`);
+            const held = await answer.text();
+            if (save && !same(await fileSystem.readFileAsString(key).catch(() => ""), held)) {
+                await fileSystem.writeStringAsFile(key, held);
+            }
+            if (!same(await fileSystem.readFileAsString(key), held)) throw new Error("storage differs");
+        } catch (error) {
+            bad++;
+            console.log("NOT SAVED", key, String(error));
+        }
+    }
+    console.log(`${rooms.length} rooms checked, ${bad} not proven saved`);
+    process.exit(bad === 0 && rooms.length > 0 ? 0 : 1);
+}
+
+function same(stored: string, held: string): boolean {
+    try {
+        return isDeepStrictEqual(JSON.parse(stored), JSON.parse(held));
+    } catch {
+        return false;
+    }
+}
+
+main().catch((error) => {
+    console.log("CHECK FAILED", error);
+    process.exit(1);
+});
+```
 
 ## Superseded: `20261119135000_app_key_holds` (NOT shipped)
 
@@ -16,7 +97,7 @@ Tries on a key form are counted by the form's reserved epoch (`20261119100000_ap
 review O1), and a try that lapses counts as used. So the migration directory is **not** in the shipping tree, no Prisma model reads the table, and no code
 writes it.
 
-If an environment ever applied the standalone migration (a developer database or a staging copy; production did not, it is on v0.3.44):
+If an environment ever applied the standalone migration (a developer database or a staging copy; production did not):
 
 1. Look first: `select migration_name, finished_at from _prisma_migrations where migration_name = '20261119135000_app_key_holds';`
 2. Deploy as usual. `prisma migrate deploy` ignores a recorded migration that is no longer in the directory and applies what is missing. This is tested
@@ -27,7 +108,7 @@ If an environment ever applied the standalone migration (a developer database or
 
 ## Migrations that change or delete rows
 
-Production (v0.3.44) has none of the tables the first group touches, so on production they run against empty tables. They matter for a database that
+A v0.3.44 database has none of the tables the first group touches, so there they run against empty tables. They matter for a database that
 already ran part of the 0.5.0 work (development, staging): there they run against real rows, and the upgrade test seeds exactly those rows.
 
 | Migration | What it does to rows already there |
@@ -91,9 +172,53 @@ ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = now
 
 `20261217113000_check_records_remind_index` (252) builds `brick_check_records_remind_at_item_id_idx` `CONCURRENTLY`, alone in its file, so no write waits while the existing records are read (246 used to build it while it held its locks; it was moved out before production ran 246). It has no lock limit: it waits for transactions that are already open, and blocks nothing while it waits. **If it is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: run `DROP INDEX CONCURRENTLY IF EXISTS "brick_check_records_remind_at_item_id_idx";`, then `prisma migrate resolve --rolled-back 20261217113000_check_records_remind_index` and deploy again. To check: `SELECT indisvalid FROM pg_index WHERE indexrelid = 'brick_check_records_remind_at_item_id_idx'::regclass;` answers true.
 
-**Work identity (257 to 259).** 257 only adds columns (`artifact_versions.work_id` and `shown_before`, `daily_publications.work_id`, `personal_waits` and `team_waits`, `library_item_versions.work_id`) and one empty table with its index (`daily_work_ties`): no rewrite, no backfill and no index on an existing table, so the tables are held for a moment. It waits at most 2 s for them, lets everyone behind it through and tries again, 30 times; if they stayed busy it fails having changed nothing: run `prisma migrate resolve --rolled-back 20261224160000_artifact_work_identity` and deploy again. 258 and 259 each build one index `CONCURRENTLY`, alone in its file. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "daily_publications_user_id_work_id_idx";` or `"artifact_versions_work_id_idx"`), resolve the migration as rolled back and deploy again. To check: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text LIKE '%work_id_idx';` answers true twice. There is no backfill step: the running Orbit fills these columns a person at a time, before anything asks whether their work is new and before a page is deleted (`lib/daily-publishing/reconcile.ts`), so rows an older Orbit writes during the rollout are filled the same way. One gap, only while both versions run: if the older Orbit deletes a page, or ends a link that shows every change, since the new one last looked at that person, what was seen there is not kept and a copy of it can count as new, and a restore or copy that still needed that page to be compared never is. A restore or copy counts as earlier work only when its file is the same as the one its summary names.
+**Work identity (260 to 262).** 260 only adds columns (`artifact_versions.work_id` and `shown_before`, `daily_publications.work_id`, `personal_waits` and `team_waits`, `library_item_versions.work_id`) and one empty table with its index (`daily_work_ties`): no rewrite, no backfill and no index on an existing table, so the tables are held for a moment. It waits at most 2 s for them, lets everyone behind it through and tries again, 30 times; if they stayed busy it fails having changed nothing: run `prisma migrate resolve --rolled-back 20261224160000_artifact_work_identity` and deploy again. 261 and 262 each build one index `CONCURRENTLY`, alone in its file. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "daily_publications_user_id_work_id_idx";` or `"artifact_versions_work_id_idx"`), resolve the migration as rolled back and deploy again. To check: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text LIKE '%work_id_idx';` answers true twice. There is no backfill step: the running Orbit fills these columns a person at a time, before anything asks whether their work is new and before a page is deleted (`lib/daily-publishing/reconcile.ts`), so rows an older Orbit writes during the rollout are filled the same way. One gap, only while both versions run: if the older Orbit deletes a page, or ends a link that shows every change, since the new one last looked at that person, what was seen there is not kept and a copy of it can count as new, and a restore or copy that still needed that page to be compared never is. A restore or copy counts as earlier work only when its file is the same as the one its summary names.
 
 A database that applied the earlier 246 (dev and local ones) keeps working: `migrate deploy` does not run an applied file again, and 252 finds the index there. `migrate dev` on such a local database offers a reset because the file changed; this avoids it: `UPDATE "_prisma_migrations" SET "checksum" = 'ac621af6b735a2d1015e13c37207f74b0e59a68766da63b3a8674d2c4917a801' WHERE "migration_name" = '20261217080000_check_item_actions';`
+
+**The limit migrations (`20261222150000_limit_stops`, `20261222151000_limit_extras`)** set a 5 s lock limit: the first adds a trigger on `app_settings`, the second a foreign key to `users`, and each locks writers of that table out while it is made. If one gives up, nothing of it was applied: run `prisma migrate resolve --rolled-back <migration name>` and deploy again in a quieter moment.
+
+**Migration 258** (`20261224090000_bot_file_upload_proven`) adds one column with a constant default to `bot_files` (no table rewrite; the ACCESS EXCLUSIVE lock it takes, under the same 5 s lock timeout, is held until the whole file is done, so reads and writes of `bot_files` wait), then sets it for the rows of files people sent in a nearby chat that have a stored file (a bucket and an id; a row that only keeps a link gets no mark); recover as above. It also creates the table `bot_file_removal_queue` (no existing table is touched by that part), with when each removal was first handed to the bot server and when it confirmed it: from the handout on, no new reference to that stored file is taken, also after it is confirmed: that row stays, holding a bucket, a random file id and a Brick id, and nothing about a person. **Running beside an older Orbit, or after a rollback:** an older Orbit hands the bot server every row of `bot_file_removals` at once, so no file removal that may have to wait is written there. This Orbit writes all of its removals to the new table, which an older Orbit does not read, and still hands out and finishes what is left in the old one. While only an older Orbit is running, the removals in the new table wait; they go on after rolling forward. An older Orbit does not set the new column, so a file sent nearby through it while both run is kept when its sender deletes it.
+
+**Start the bot servers only once no older Orbit is running.** Stop them before this Orbit deploys. An older Orbit does not look at the new table, so while it still takes requests it can add a file row or a nearby-list entry for a file this Orbit has handed out, and that entry then opens nothing. While no bot server asks, nothing is handed out; Bricks are away for that time. The same holds after a rollback for a file already removed: an older Orbit can still take an entry for it, which opens nothing. It answers as for any other, so Nearby Shared tells the person it was saved; rolling forward does not bring the file back.
+
+**Before going back to an older Orbit, hand the waiting removals over.** Otherwise they sit in the new table until this Orbit is back, and the files stay stored that long. Stop the bot servers, run this once, then switch Orbit. It moves only what nothing names now; what still waits for a row or a list stays and goes after rolling forward. A moved file that is handed out again later is answered as already gone. Here any link that ends in a file's name holds it, also one on another host: SQL cannot tell every way of writing a host, so the few that this holds wait until this Orbit is back.
+<!-- hand-removals-back:start -->
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0));
+WITH "named" AS (
+  SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL
+  UNION ALL SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') FROM "bot_files" WHERE "url" IS NOT NULL
+), "listed" AS (
+  SELECT regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
+  UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL
+), "moved" AS (
+  UPDATE "bot_file_removal_queue" r SET "handed_at" = COALESCE(r."handed_at", now() AT TIME ZONE 'UTC')
+  WHERE r."removed_at" IS NULL
+    AND NOT EXISTS (SELECT 1 FROM "named" n WHERE n."id" = r."file_id")
+    AND NOT EXISTS (SELECT 1 FROM "listed" l WHERE r."waits_for_lists" AND l."id" = r."file_id")
+  RETURNING r."id", r."bot_id", r."bucket", r."file_id", r."created_at"
+)
+INSERT INTO "bot_file_removals" ("id", "bot_id", "bucket", "file_id", "created_at")
+SELECT * FROM "moved" ON CONFLICT DO NOTHING;
+COMMIT;
+```
+<!-- hand-removals-back:end -->
+
+**Before this Orbit deploys, set `UPLOADER_URL` on it** (the uploader's own public address), and `S3_CDN_USER_REFS_PUBLIC_URL` / `S3_CDN_BOT_GENS_PUBLIC_URL` where the uploader's buckets are public, each exactly as the uploader has it. A file kept only as a link is listed for removal only when its link starts with one of these addresses; while none is set, deleting such a file leaves the copy in the uploader and nothing lists it later. The same addresses say which links hold a file from being removed: once `UPLOADER_URL` is set, a link on none of their hosts holds nothing, so set every one the uploader has at the same time. While `UPLOADER_URL` is not set, or one of the three does not read as an address, every link holds.
+
+Check the hosts first with this read (it shows no file and no person). Every host in the answer that is, or was, the uploader's or one of its buckets' has to be one of the three; if one is not, for example an address the uploader had before, leave `UPLOADER_URL` unset and ask first:
+```sql
+SELECT lower(substring("link" FROM '^[a-zA-Z]+:[/\\]*(?:[^/\\?#]*@)?([^/\\?#]+)')) AS "host", count(*) FROM (
+  SELECT "url" AS "link" FROM "bot_files" WHERE "url" IS NOT NULL
+  UNION ALL SELECT "link" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
+) AS "kept"
+WHERE split_part(split_part("link", '#', 1), '?', 1) ~* '[/\\][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-z0-9]{1,16})?$'
+GROUP BY 1 ORDER BY 2 DESC;
+```
+
+**Migration 264, `20261224200000_key_refusal_runs`** adds three columns to `bots_ai_providers` and ten to `voice_providers`, each with a constant default or nullable, so no row is rewritten. Both statements take an ACCESS EXCLUSIVE lock under the same 5 s lock timeout, and the file runs as one transaction, so the lock on `bots_ai_providers` is held until the one on `voice_providers` is done too. If either cannot be taken in 5 s, run `prisma migrate resolve --rolled-back 20261224200000_key_refusal_runs` and deploy again. An Orbit from before it ignores the columns, so a call that works on it does not end a run of refusals this one counted. Once the last old container has stopped, after a rolling deploy as after a rollback and roll-forward, run `UPDATE bots_ai_providers SET refused_in_a_row = 0, check_claim = NULL; UPDATE voice_providers SET refused_recognition = 0, refused_speech = 0, check_claim = NULL;` once. A voice key that is Down for both its jobs reads to an older Orbit as the whole key Down (`down_part` is null; only `down_each_since`, which it does not read, tells them apart), so it holds the key back and needs nothing before a rollback.
 
 **What covers a copy made while its parent is being deleted (old and new Orbit side by side).** A copy that an older Orbit inserts without a `copy_ancestors` list is refused by the `BEFORE INSERT` trigger `artifacts_copy_needs_source` when its source page is gone (error 23503) and, when the source still exists, locks the source `FOR SHARE`, so a delete of the source waits for it or is waited for. The `AFTER DELETE` trigger `artifacts_keep_copy_ancestors` then repairs the list of every heir that is present. A hold on a page's work follows the copy through that list; when a copy in the middle of a chain has no Discover item of its own, deleting it still passes every hold that reaches it on under its own id (so a copy that is committed later, naming it as its parent, still meets the hold). Limit that remains: a copy that an older Orbit commits **after** its parent AND the whole chain above it is gone (the insert is refused by the first trigger) never exists, so nothing is left to hold; a copy committed before the delete is found by the delete. Nothing else is open.
 
@@ -109,7 +234,7 @@ A database that applied the earlier 246 (dev and local ones) keeps working: `mig
 
 `20261217100000_brick_usage_requests` (248) adds two nullable columns with no default and no index: `bots.side_by_side_told_at` and `meter_requests.asked_by_brick_id`. Both are metadata-only changes in Postgres 16 (no table rewrite, no row touched), and it sets a 5 s lock limit around them. An Orbit from before it never names the columns: its inserts leave them null and Prisma selects columns explicitly, so old and new Orbit can run together during a deploy; the routes that use them exist only on the new Orbit, so the game's usage card needs this Orbit deployed first. **If the deploy fails on the lock limit** (a long transaction on `bots` or `meter_requests`), run `prisma migrate resolve --rolled-back 20261217100000_brick_usage_requests` and deploy again in a quieter moment. To roll back the code, remove the callers first, then revert the routes under `/api/bricks/[id]/usage/`; keep the additive columns and the migration history.
 
-`20261224120000_brick_item_held_no_usage` (256) adds `brick_items.held_no_usage` (`NOT NULL` with a constant default), `brick_item_runs.delivered_more` and `brick_item_runs.universe_attempt` (both nullable), so PostgreSQL rewrites nothing and holds its ACCESS EXCLUSIVE lock on each table only until the migration commits. It sets `lock_timeout = '5s'`: when a long transaction holds the table, the deploy stops before the columns exist; run `prisma migrate resolve --rolled-back 20261224120000_brick_item_held_no_usage`, then deploy again. An older Orbit neither reads nor writes any of the three. An Orbit built from `develop` before this change still reads every saved delivery report, and one with news left is saved as `waiting`, so that Orbit keeps the watch on instead of marking it Done. Orbit 0.5.8's format knows neither `held` nor `complete`, so before rolling back to it let runs in flight finish (one sent but not yet reported would be reported as plain "said"). A gift that an earlier Orbit ended does not offer **End it now** again; if its request should be open, wait until the new Orbit is serving everywhere and then send `PATCH /api/admin/grants/gifts/:id { "action": "end" }` once.
+`20261224120000_brick_item_held_no_usage` (259) adds `brick_items.held_no_usage` (`NOT NULL` with a constant default), `brick_item_runs.delivered_more` and `brick_item_runs.universe_attempt` (both nullable), so PostgreSQL rewrites nothing and holds its ACCESS EXCLUSIVE lock on each table only until the migration commits. It sets `lock_timeout = '5s'`: when a long transaction holds the table, the deploy stops before the columns exist; run `prisma migrate resolve --rolled-back 20261224120000_brick_item_held_no_usage`, then deploy again. An older Orbit neither reads nor writes any of the three. An Orbit built from `develop` before this change still reads every saved delivery report, and one with news left is saved as `waiting`, so that Orbit keeps the watch on instead of marking it Done. Orbit 0.5.8's format knows neither `held` nor `complete`, so before rolling back to it let runs in flight finish (one sent but not yet reported would be reported as plain "said"). A gift that an earlier Orbit ended does not offer **End it now** again; if its request should be open, wait until the new Orbit is serving everywhere and then send `PATCH /api/admin/grants/gifts/:id { "action": "end" }` once.
 
 **Goals and checks: roll the game back before Orbit.** The game of this release reports two fields an earlier Orbit refuses (`more`, `askAgain`) and asks with `paidBy`, which it ignores. Under an earlier Orbit every goal that finds its outcome is refused: nothing is said and the run is tried again, using AI each time. A watch whose message did not fit is sent and then marked "did not finish in time". So roll forward Orbit first and then the game, and roll back the game first and then Orbit. A game rolled back while runs are in flight needs nothing: Orbit keeps what each delivery said is left.
 
@@ -168,6 +293,8 @@ Two things to know once it is live: disconnecting one App marks every check that
 
 `20261222151000_limit_extras` creates one new table that nothing points at (`limit_extras`: extra on AI replies, App uses or voice given to one person until a day, and, when it is ended early, when and by whom). No existing row changes. An Orbit from before it never reads or writes it and gives the person their usual limit, so old and new can run together; roll back the code and keep the table (what was given is then not applied until this code is back).
 
+**Deleting a room bot (migration `20261227150000_bot_file_removal_lists_end`).** Deleting a room bot, or a room, world or universe with bots, now lists the files people sent those bots in direct chats, in the same queue and under the same rules as everything above. The one difference: a list of what was shared nearby holds such a file for 30 days at most. The migration adds that one empty column, `lists_hold_until`, under a 5 s lock limit. An Orbit from before it ignores the column, so beside it or after a rollback to it such a file waits for as long as a list names it. If the deploy fails on the lock limit, run `prisma migrate resolve --rolled-back 20261227150000_bot_file_removal_lists_end` and deploy again.
+
 ## One owner for each obligation (old and new versions side by side)
 
 While 0.5.0 rolls out, the old version and the new one run together on one database. An obligation (money that must be given back, a receipt that must
@@ -207,6 +334,18 @@ the statements it sends keep working against the new columns, which are all null
 - `POST /api/meter/events` accepts any event id from the bot server, including one that begins `instant:` (the family Orbit writes for Instant runs). The game does
   not send one as far as the code that was read shows (the game repository was not searched beyond its default branch); reserving the prefix at that route would make
   the single writer a rule rather than a habit.
+- **Instant Apps: the day-old rule is this version's only.** This version never charges a run whose person's side is still open a day after it started. An older Orbit has no
+  such rule: while one still serves (during a rolling deploy, or after a rollback) its sweep can charge such a run, including one this version has marked old and the
+  credit books have not yet confirmed. Let the rollout finish before relying on the rule. **Before rolling back**, read
+  `SELECT id FROM instant_runs WHERE customer_state = 'held' AND detail->>'old' = 'true';` and, if it returns rows, call this version's `/api/instant/sweep` until it returns none.
+  A run this version closed as old without an answer from the provider (`detail->>'releasedOld'`) is looked up again only by this version: an older Orbit leaves our
+  own cost on it as the estimate (nothing the person paid changes), so that a day-old price never pauses Instant there.
+- **"Ran out last month" counts from migration 276.** The Limits page says how many people a limit turned away only for a month wholly after that migration wrote
+  `limitStopsSince`, and only when it did so a day or more before the month began, so the hand-over from the old Orbit is never inside a counted month. An older
+  Orbit records no App or voice stops, and notes no change of the App amount or the replies each person gets, so after a rollback and a new upgrade, once the
+  older Orbit and its requests have stopped, set `limitStopsSince` **and** `replyAmountSince` to the time of the new upgrade. The replies line counts from the
+  second one alone:
+  `INSERT INTO app_settings (key, value, updated_at) SELECT k, to_jsonb(to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), now() FROM unnest(ARRAY['limitStopsSince','replyAmountSince']) AS k ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();`
 
 ## The list
 
@@ -468,21 +607,61 @@ the statements it sends keep working against the new columns, which are all null
 255. `20261222150000_limit_stops`
 256. `20261222151000_limit_extras`
 257. `20261222170000_friend_request_reason`
-258. `20261224120000_brick_item_held_no_usage`
-259. `20261224160000_artifact_work_identity`
-260. `20261224160050_daily_publication_work_index`
-261. `20261224160100_artifact_version_work_index`
-262. `20261224170000_player_blocks`
-263. `20261226160000_held_friend_request_reason`
-264. `20261226160100_held_friend_request_ignored`
-265. `20261226200000_player_block_order`
+258. `20261224090000_bot_file_upload_proven`
+259. `20261224120000_brick_item_held_no_usage`
+260. `20261224160000_artifact_work_identity`
+261. `20261224160050_daily_publication_work_index`
+262. `20261224160100_artifact_version_work_index`
+263. `20261224170000_player_blocks`
+264. `20261224200000_key_refusal_runs`
+265. `20261225220000_artifact_card_pictures`
+266. `20261226160000_held_friend_request_reason`
+267. `20261226160100_held_friend_request_ignored`
+268. `20261226200000_player_block_order`
+269. `20261227140000_bot_file_removal_turns`
+270. `20261227140100_bot_files_file_id_index`
+271. `20261227140200_bot_files_url_file_index`
+272. `20261227140300_nearby_shared_link_file_index`
+273. `20261227140400_nearby_shared_listed_file_index`
+274. `20261227145000_brick_run_told_event`
+275. `20261227150000_bot_file_removal_lists_end`
+276. `20261227150000_limit_stops_since`
 <!-- migrations:end -->
 
-**Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. A restored database backup needs the numbers moved above any a bot server has heard, before Orbit is up again. (1) Stop every bot server before the restore and start none until step 3 is done: what a running one has heard goes with it, except what it leaves beside its copies in Redis. (2) Read the highest number left there, with the bot server's Redis address, password and database (`REDIS_DB_NUMBER`, 1 unless set); no output means none: `redis-cli -n 1 HVALS bots:memory:held | grep -o '"heard":[0-9]*' | cut -d: -f2 | sort -n | tail -1`. (3) On the restored database, with that number in place of the `0`: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), 0, floor(extract(epoch FROM now()))::bigint - 1700000000));`. The clock alone is not enough: after a second restore of one backup, numbers given since the first can be above it. A restart of the bot servers does not clear what is in Redis.
+**Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.
+
+**Restoring a database backup.** A backup brings back what was forgotten, deleted or taken away after it was taken (Brick memory, chats, files, Bricks, accounts, access), and it does not hold the record that it was. Bot servers also keep what Orbit had not taken when they stopped, and send it later.
+
+1. Stop every bot server, then every Orbit instance and anything else that writes to the database, and check that each one has stopped. Start nothing again before step 7.
+2. Keep the database being replaced: restore into a new database, never over it, and do not drop it. If it answers, read the last Forget number given, now that nothing writes to it: `SELECT last_value FROM "bot_memory_forgets_number_seq";`. Write it down outside both databases, with the date and which database it was read from. This is the **verified number**. If the query does not answer, or that database is gone, there is no verified number: never guess one, take an older note of it or work it out from the clock.
+3. Restore the backup into the new database and check that it was taken from migration 254 on: `SELECT count(*) FROM _prisma_migrations WHERE migration_name = '20261222120500_bot_memory_forgets_done' AND finished_at IS NOT NULL AND rolled_back_at IS NULL;` must answer `1`. **A backup that answers anything else, or has no such table, is not covered by this procedure:** run no migration on it, keep everything stopped and go to the owner.
+4. With a verified number, run on the restored database, with that number in place of `<verified number>`: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), <verified number>));`. The next Forget is then numbered above it.
+5. **Stop here. Do not point Orbit or a bot server at the restored database until the owner of the production data has cleared it.** A number that could be read is not clearance: it restores no Forget and no deletion. Clearing it takes evidence from outside the restored database that nothing forgotten, deleted or taken away since the backup comes back, or the owner's own decision on how to deal with what would. The Forget tables of the database being replaced are only part of that evidence: a reported Forget is noted there for 8 days at most (a Brick purge, or deleting a room bot or its room, world or universe, removes its notes at once), and not every deletion or access change is recorded at all, so an empty table proves nothing. The bot servers' Redis also holds direct messages they had taken in and not yet answered; those under 24 hours old are answered, and can be remembered, when a bot server starts, so the clearance covers them too. Without the evidence or the decision, everything stays stopped.
+6. Once the restored database is cleared, and before any bot server starts, set aside the memory the bot servers kept, with or without a verified number. In the bot servers' Redis (their `REDIS_HOST`, `REDIS_PORT` and `REDIS_PASSWORD`, database `REDIS_DB_NUMBER`, which is 1 when unset): `redis-cli -h <host> -p <port> -n <db> RENAME bots:memory:held bots:memory:held:set-aside-<date>`. When Redis has a password, never type it into a command (the shell keeps its history): first run `read -rs REDISCLI_AUTH && export REDISCLI_AUTH` (in bash; type the password, which is not shown, and press Enter), then the `redis-cli` commands, and `unset REDISCLI_AUTH` after the last one. `OK` means it is set aside; `ERR no such key` means nothing was kept. Then `EXISTS bots:memory:held`, run the same way, must answer `0`. If Redis cannot be reached, do not start any bot server. **Never rename it back while the restored database is in use:** it expires by itself within 7 days. The cost is the chat memory Orbit had not yet taken.
+7. Then start Orbit, then the bot servers. A restart of a bot server does not clear what it left in Redis, so a later restore goes through all of these steps again.
+
+**The removal queue's turns and the four file-link indexes.** `20261227140000_bot_file_removal_turns` adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. `20261227140100_bot_files_file_id_index`, `20261227140200_bot_files_url_file_index`, `20261227140300_nearby_shared_link_file_index` and `20261227140400_nearby_shared_listed_file_index` each build one index `CONCURRENTLY`, alone in its file, so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration's name>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
+
+`20261227145000_brick_run_told_event` adds two nullable columns to `brick_item_runs` (`told_event_id`, `headline`; no rewrite, no row changes) under a 5 s lock timeout. An older Orbit leaves them empty. On a timeout run `prisma migrate resolve --rolled-back 20261227145000_brick_run_told_event` and deploy again.
 
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
 
-The release before looks Brick memory, Forgets and files up by email, so once this migration has run it no longer finds them and may write them again under the email. Deploy Orbit first and the game right after, and do not restart the old bot server in between: a bot server that restarts before the game deploy cannot bring back what it remembered about people who have no account and are known by email, and what it saves about them next takes the place of what was there. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving. After the deploy, check that no old Orbit instance is still running. Until then, do not use a Brick's Forget.
+The release before looks Brick memory, Forgets and files up by email, so once this migration has run it no longer finds them and may write them again under the email. Stop the old bot servers before Orbit deploys, then deploy Orbit and the game right after, and do not start an old bot server again: one that runs after this migration cannot bring back what it remembered about people who have no account and are known by email, and what it saves about them next takes the place of what was there. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving. After the deploy, check that no old Orbit instance is still running. Until then, do not use a Brick's Forget.
+
+**Did it commit?** The file is one transaction, so it moved everything or nothing, but a deploy killed just as it committed can leave Prisma recording it as failed. Before deploying, with the bot servers stopped, write down the answer of this count of rows still kept under an email (a whole Forget that is waiting keeps its email on purpose and is not counted):
+<!-- email-count:start -->
+```sql
+SELECT count(*) FROM (
+  SELECT "user_uuid" AS "id" FROM "bots_conversations_recent"
+  UNION ALL SELECT "user_uuid" FROM "bots_memory"
+  UNION ALL SELECT "user_uuid" FROM "bot_memory_item_forgets"
+  UNION ALL SELECT "person_ref" FROM "bot_files"
+  UNION ALL SELECT unnest("seen_by") FROM "bot_files"
+) AS "kept"
+WHERE "id" ~ '^[^@[:space:]]+@[^@[:space:]]+$' AND "id" !~ U&'[\00A0\1680\2000-\200A\2028\2029\202F\205F\3000\FEFF]';
+```
+<!-- email-count:end -->
+If Prisma records `20261222120000_bot_rows_without_email` as failed, run the count again before anything else. **0 where it was more:** it committed, so run `prisma migrate resolve --applied 20261222120000_bot_rows_without_email` and deploy again. **The same as before:** it did not, so run `prisma migrate resolve --rolled-back 20261222120000_bot_rows_without_email` and deploy again. If it was 0 before, use `--rolled-back`: there is nothing for a second run to move. Any other answer: stop and look before resolving either way.
 
 ### A local database that applied an earlier head of `20261210160000_computer_job_inputs`
 

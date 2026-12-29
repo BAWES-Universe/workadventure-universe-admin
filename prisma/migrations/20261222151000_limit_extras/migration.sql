@@ -2,6 +2,9 @@
 -- (more money in the month) or voice (more seconds in the month). It ends by itself. Money for computers and Instant Apps stays
 -- a gift in the credit books. A new table that nothing points at: an Orbit from before it never reads or writes it, and gives
 -- the person their usual limit.
+-- The foreign key locks writers of users out while it is made: give up after 5 s rather than queue sign-ins behind a slow one
+SET lock_timeout = '5s';
+
 CREATE TABLE "limit_extras" (
     "grant_key" VARCHAR(255) NOT NULL,
     "person_id" TEXT NOT NULL,
@@ -20,3 +23,5 @@ CREATE TABLE "limit_extras" (
 );
 
 CREATE INDEX "limit_extras_person_id_ends_at_idx" ON "limit_extras"("person_id", "ends_at");
+
+RESET lock_timeout;

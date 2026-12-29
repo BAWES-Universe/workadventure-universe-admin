@@ -20,6 +20,16 @@ import { useToast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 import { useReplacePage } from "@/app/admin/orbit-frame-context";
 import { LoadError, LoadingRows, PageHeader } from "../components/ds";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { WokaAvatar } from "../components/profile-card";
 import { ExceptionSheet } from "../ai-providers/grants/grants-sheets";
 import { sendJson } from "../ai-providers/grants/grants-parts";
@@ -33,7 +43,7 @@ import {
   type PersonRow,
 } from "@/lib/people-overview-view";
 import { GiveExtra } from "./give-extra";
-import { askedWords, dayWords, momentWords } from "./words";
+import { askedWords, dayWords, endDayWords, momentWords } from "./words";
 
 const card = "rounded-[18px] border bg-card";
 
@@ -112,7 +122,7 @@ function Row({
             <>
               {person.stop && <span>{momentWords(person.stop.at)}</span>}
               {person.extraUntil && (
-                <span>Has extra until {dayWords(person.extraUntil)}</span>
+                <span>Has extra until {endDayWords(person.extraUntil)}</span>
               )}
             </>
           )}
@@ -142,6 +152,8 @@ function Panel({
   const [saying, setSaying] = useState(false);
   const [showGiven, setShowGiven] = useState(false);
   const [ending, setEnding] = useState(false);
+  // The extra that "End it now" was tapped on: asked about once before anything is taken back
+  const [endAsked, setEndAsked] = useState<PersonDetail["given"][number] | null>(null);
   const [exception, setException] = useState<{
     editing: ExceptionView | null;
   } | null>(null);
@@ -289,10 +301,10 @@ function Panel({
               <li key={extra.endKey ?? index} className="flex items-center justify-between gap-3">
                 <span>
                   {extra.words}
-                  {extra.until && `, until ${dayWords(extra.until)}`}
+                  {extra.until && `, until ${endDayWords(extra.until)}`}
                 </span>
                 {extra.endKey && (
-                  <Button variant="outline" className="h-9 shrink-0 px-3" disabled={ending} onClick={() => endExtra(extra.endKey as string)}>
+                  <Button variant="outline" className="h-9 shrink-0 px-3" disabled={ending} onClick={() => setEndAsked(extra)}>
                     End it now
                   </Button>
                 )}
@@ -309,6 +321,23 @@ function Panel({
           />
         </Link>
       </div>
+      <AlertDialog open={endAsked !== null} onOpenChange={(next) => !next && setEndAsked(null)}>
+        <AlertDialogContent className="w-[calc(100%-2rem)] rounded-[22px]">
+          <AlertDialogHeader className="text-start">
+            <AlertDialogTitle>End {first}’s extra now?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {first} keeps what is already used. The rest of the {endAsked?.words} goes away today
+              {endAsked?.until ? ` instead of ${endDayWords(endAsked.until)}` : ""}.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="flex-row gap-3 sm:space-x-0">
+            <AlertDialogCancel className="mt-0 h-11 flex-1 rounded-full">Keep it</AlertDialogCancel>
+            <AlertDialogAction className="h-11 flex-1 rounded-full" onClick={() => endExtra(endAsked?.endKey as string)}>
+              End it now
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <ExceptionSheet
         open={exception !== null}
         editing={exception?.editing ?? null}
@@ -331,7 +360,13 @@ export default function PeoplePage() {
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [person, setPerson] = useState<PersonDetail | null>(null);
+  const [personFailed, setPersonFailed] = useState(false);
   const [giving, setGiving] = useState(false);
+  // Which "Give extra" form is on screen, counted: a gift that finishes after its form was left must not close the one opened since
+  const [form, setForm] = useState(0);
+  const formNow = useRef(0);
+  // Who is open now, for an answer or a finished action that began while someone else was
+  const openNow = useRef<string | null>(null);
   // Only the answer to the newest search is shown
   const asked = useRef(0);
   const askedPerson = useRef(0);
@@ -362,23 +397,32 @@ export default function PeoplePage() {
 
   const readPerson = useCallback(async (id: string) => {
     const turn = ++askedPerson.current;
+    setPersonFailed(false);
     const result = await sendJson(
       `/api/admin/people/${encodeURIComponent(id)}`,
       "GET",
     );
-    if (turn === askedPerson.current)
-      setPerson(result.ok ? (result.data as unknown as PersonDetail) : null);
+    if (turn !== askedPerson.current || id !== openNow.current) return;
+    setPersonFailed(!result.ok);
+    setPerson(result.ok ? (result.data as unknown as PersonDetail) : null);
   }, []);
 
   function show(id: string) {
+    openNow.current = id;
     setOpen(id);
     setPerson(null);
     readPerson(id);
   }
 
+  // The list as it is filtered now: an action sent before the search or tab changed must not put the old list back
+  const listNow = useRef(readList);
+  useEffect(() => {
+    listNow.current = readList;
+  }, [readList]);
+
   const changed = () => {
-    readList().then(showList);
-    if (open) readPerson(open);
+    listNow.current().then(showList);
+    if (openNow.current) readPerson(openNow.current);
   };
 
   if (giving && person) {
@@ -396,10 +440,11 @@ export default function PeoplePage() {
           People
         </Button>
         <GiveExtra
+          key={form}
           person={person}
           kind={giveKindOf(person.stop?.kind ?? null)}
           onGiven={() => {
-            setGiving(false);
+            if (formNow.current === form) setGiving(false);
             changed();
           }}
         />
@@ -407,7 +452,7 @@ export default function PeoplePage() {
     );
   }
 
-  const stopped = list?.counts.stopped ?? 0;
+  const stopped = list?.counts.thisWeek ?? 0;
   return (
     <div className="grid gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -507,7 +552,10 @@ export default function PeoplePage() {
               <Button
                 variant="ghost"
                 className="h-11 justify-self-start px-3 lg:hidden"
-                onClick={() => setOpen(null)}
+                onClick={() => {
+                  openNow.current = null;
+                  setOpen(null);
+                }}
               >
                 <ChevronLeft
                   className="me-1 h-4 w-4 rtl:rotate-180"
@@ -519,9 +567,15 @@ export default function PeoplePage() {
                 <Panel
                   key={person.id}
                   person={person}
-                  onGive={() => setGiving(true)}
+                  onGive={() => {
+                    formNow.current += 1;
+                    setForm(formNow.current);
+                    setGiving(true);
+                  }}
                   onChanged={changed}
                 />
+              ) : personFailed ? (
+                <LoadError label="this person" retry={() => readPerson(open)} />
               ) : (
                 <LoadingRows label="Loading" rows={2} />
               )}

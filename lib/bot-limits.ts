@@ -25,6 +25,8 @@ const SETTING_KEY = 'bot-limits';
  * value above with only the Brick limits it knows, and would drop it.
  */
 const CHECK_STEPS_KEY = 'bot-limits.check-rounds';
+/** When the replies a signed-in person gets last became another number: who ran out is only said under the number saved now. */
+export const REPLY_AMOUNT_SINCE_KEY = 'replyAmountSince';
 
 /** The saved value, with the check's steps put back when an older Orbit's save left them out. */
 async function withCheckSteps(db: Pick<Prisma.TransactionClient, 'appSetting'>, value: unknown): Promise<unknown> {
@@ -72,6 +74,8 @@ export class LimitsRefused extends Error {}
  */
 export async function saveServerLimits(change: ServerChange, userId: string): Promise<ServerLimits> {
   return prisma.$transaction(async (tx) => {
+    // One save at a time: each writes the whole value back, so two read together would lose one's change
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${SETTING_KEY}))`;
     const row = await tx.appSetting.findUnique({ where: { key: SETTING_KEY } });
     const now = readServerLimits(await withCheckSteps(tx, row?.value));
     // Universe AI's: only what a super admin changed is kept, as on a key, so one never set follows the recommended
@@ -96,6 +100,10 @@ export async function saveServerLimits(change: ServerChange, userId: string): Pr
       create: { key: SETTING_KEY, value, updatedById: userId },
       update: { value, updatedById: userId },
     });
+    if (now.fairUsage.signedIn !== next.fairUsage.signedIn) {
+      const at = new Date().toISOString();
+      await tx.appSetting.upsert({ where: { key: REPLY_AMOUNT_SINCE_KEY }, create: { key: REPLY_AMOUNT_SINCE_KEY, value: at, updatedById: userId }, update: { value: at, updatedById: userId } });
+    }
     if (change.bricks?.checkRounds !== undefined) {
       const steps = next.bricks.checkRounds;
       await tx.appSetting.upsert({ where: { key: CHECK_STEPS_KEY }, create: { key: CHECK_STEPS_KEY, value: steps, updatedById: userId }, update: { value: steps, updatedById: userId } });
@@ -187,6 +195,10 @@ export interface ServedLimits {
   roomChars: number;
   /** Characters of a document's text kept to find and read again (Orbit clips to it; the bot server reads this much). */
   fileTextChars: number;
+  /** The most a ZIP may unpack to, all its files together. */
+  zipTotalBytes: number;
+  /** The most one file inside a ZIP may be, unpacked. */
+  zipFileBytes: number;
 }
 
 export function servedLimits(reply: ReplyLimits, server: ServerLimits, bot: { maxReplyTokens?: number | null; maxSteps?: number | null }): ServedLimits {
@@ -209,6 +221,8 @@ export function servedLimits(reply: ReplyLimits, server: ServerLimits, bot: { ma
     partChars: Math.min(own.part, own.read),
     roomChars: own.room,
     fileTextChars: server.files.text,
+    zipTotalBytes: server.files.zipTotalMb * 1024 * 1024,
+    zipFileBytes: server.files.zipFileMb * 1024 * 1024,
   };
 }
 

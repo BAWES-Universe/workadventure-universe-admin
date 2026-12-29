@@ -157,21 +157,22 @@ export async function holdCredit(input: HoldInput, now: Date = new Date()): Prom
     if (parent?.category === 'computers' && input.category !== 'computers') return { ok: false, reason: 'wrong_class' };
   }
 
+  const startedAt = Date.now();
   const settings = await getMeterSettings();
   const issued = await ensureIssued(input.personId, now);
   // The pools a person can draw on can change between reading them and holding their locks (a person is added to or leaves a pool); when the
   // lots counted under the locks include a pool that was not locked, nothing is taken and the whole thing is tried again with the full set
   for (let attempt = 0; attempt < 4; attempt++) {
-    const held = await holdOnce(input, now, settings, issued);
+    const held = await holdOnce(input, now, () => new Date(now.getTime() + (Date.now() - startedAt)), settings, issued);
     if (held !== 'again') return held;
   }
   throw new Error('Could not hold credit: the shared pools kept changing');
 }
 
-async function holdOnce(input: HoldInput, now: Date, settings: MeterSettings, issued: IssueResult): Promise<Held | 'again'> {
+async function holdOnce(input: HoldInput, now: Date, clock: () => Date, settings: MeterSettings, issued: IssueResult): Promise<Held | 'again'> {
   return prisma.$transaction(async (tx): Promise<Held | 'again'> => {
     // The execution's own lock too: two asks for one execution under different keys (even for different people) meet here, not at the unique index
-    const locked = [lockOfPerson(input.personId), lockOfHoldKey(input.holdKey), ...(input.effectKey ? [lockOfEffect(input.effectKey)] : []), ...(await poolNames(tx, input.personId, input.category, now, input.onlyAccountId, input.lotFilter))];
+    const locked = [lockOfPerson(input.personId), lockOfHoldKey(input.holdKey), ...(input.effectKey ? [lockOfEffect(input.effectKey)] : []), ...(await poolNames(tx, input.personId, input.category, clock(), input.onlyAccountId, input.lotFilter))];
     await lockAll(tx, locked);
     const again = await loadHold(tx, input.holdKey);
     if (again) return alreadyHeld(again, input, now);
@@ -184,7 +185,8 @@ async function holdOnce(input: HoldInput, now: Date, settings: MeterSettings, is
       const stopped = await input.guard(tx);
       if (stopped) return stopped;
     }
-    const lots = (await usableLots(tx, input.personId, input.category, now, { onlyAccountId: input.onlyAccountId })).filter((lot) => !input.lotFilter || input.lotFilter(lot.lot));
+    // Which lots still pay is judged by the time now that the locks are held: a lot ended while this waited for them pays nothing
+    const lots = (await usableLots(tx, input.personId, input.category, clock(), { onlyAccountId: input.onlyAccountId })).filter((lot) => !input.lotFilter || input.lotFilter(lot.lot));
     const lockedSet = new Set(locked);
     const unlocked = lots.some((lot) => lot.lot.subjectKey.startsWith('pool:') && !lockedSet.has(lockOfPool(lot.lot.programId ?? lot.lot.subjectKey)));
     if (unlocked) return 'again';
@@ -461,12 +463,17 @@ export async function refundHold(input: { holdKey: string; refundKey: string; am
 export async function endLot(input: { lotId: string; personId: string; note: string }, now: Date = new Date()): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     await lockAll(tx, [lockOfPerson(input.personId)]);
-    const lot = await tx.creditLot.findFirst({ where: { id: input.lotId, personId: input.personId, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }, select: { startsAt: true } });
-    if (!lot) return false;
-    // A lot ends after it starts, also when it is ended in the moment it was made
-    await tx.creditLot.update({ where: { id: input.lotId }, data: { expiresAt: new Date(Math.max(now.getTime(), lot.startsAt.getTime() + 1)), note: input.note } });
-    return true;
+    return endLotIn(tx, input, now);
   });
+}
+
+/** `endLot` inside the caller's transaction, which already holds the person's spending lock. */
+export async function endLotIn(tx: Tx, input: { lotId: string; personId: string; note: string }, now: Date): Promise<boolean> {
+  const lot = await tx.creditLot.findFirst({ where: { id: input.lotId, personId: input.personId, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }, select: { startsAt: true } });
+  if (!lot) return false;
+  // A lot ends after it starts, also when it is ended in the moment it was made
+  await tx.creditLot.update({ where: { id: input.lotId }, data: { expiresAt: new Date(Math.max(now.getTime(), lot.startsAt.getTime() + 1)), note: input.note } });
+  return true;
 }
 
 /** Holds whose time ran out without being settled or released: what they spent is not known, so they keep counting until a reconciler closes them. */

@@ -1,7 +1,8 @@
 import { prisma } from '@/lib/db';
 import { createGiftFor, endGift, issuerFor } from '@/lib/grants-admin';
 import { ensureIssued, type SkipReason } from '@/lib/credit-issue';
-import { endLot } from '@/lib/credit-spend';
+import { endLotIn } from '@/lib/credit-spend';
+import { lockOfPerson } from '@/lib/credit-store';
 import { EXTRA_KINDS, ExtraAlreadyRunning, MOST, endExtra, giveExtra, type ExtraKind } from '@/lib/limit-extras';
 import { answerRequests } from '@/lib/meter-requests';
 import { microsOfDollars } from '@/lib/grants-view';
@@ -12,6 +13,12 @@ import { GIVE_KINDS, LOT_KEY, type GiveKind } from '@/lib/people-overview-view';
  * until the day; computer time and Instant Apps take money, as a gift in the credit books. Either way it ends by itself, costs the
  * person nothing, and answers what they asked for.
  */
+
+/**
+ * Money given here is put in their name at once or not at all. Should Orbit stop between saving the gift and doing that (or while ending
+ * it), the saved gift may only be put in a name this long, so it never turns up later as something nobody was told was given.
+ */
+const ARRIVES_WITHIN = 5 * 60 * 1000;
 
 /** The furthest ahead an extra may end: one year, as gifts and extra usage already do. */
 const MAX_AHEAD = 366 * 24 * 60 * 60 * 1000;
@@ -30,6 +37,16 @@ export interface GiveInput {
 }
 
 const whole = (text: string) => (/^\d{1,9}$/.test(text.trim()) ? Number(text.trim()) : null);
+
+/**
+ * A gift made from this person's page that reaches them alone, in every version of it. A matching key alone does not say so: the gifts
+ * call takes any key and several people.
+ */
+export const aloneFor = (personId: string) => ({
+  kind: 'gift' as const,
+  requestKey: { startsWith: `${personId}:` },
+  rules: { every: { recipientType: 'people', recipients: { every: { userId: personId } } } },
+});
 
 /** The typed amount in the unit it is stored in, or null when it is not one that can be given. */
 export function storedAmount(what: GiveKind, text: string): number | null {
@@ -76,6 +93,8 @@ async function giveMoney(input: GiveInput, gift: { key: string; amount: number; 
   const scope = input.what === 'computer' ? 'computers' : 'apps';
   const covers = scope === 'computers' ? 'computers' : 'instant_apps';
   const issuer = issuerFor(admin, true);
+  // From the real time too: the credit is put in their name by the real clock
+  const arrivesBy = new Date(Math.min(Math.max(now.getTime(), Date.now()) + ARRIVES_WITHIN, gift.endsAt.getTime()));
   const program = await createGiftFor(
     { what: 'gift', audience: { kind: 'people', userIds: [input.personId] }, scope, amountMicros: gift.amount, shared: false, endsAt: gift.endsAt.toISOString(), settlement: 'gift', note: null, grantKey: gift.key },
     issuer,
@@ -88,12 +107,15 @@ async function giveMoney(input: GiveInput, gift: { key: string; amount: number; 
           // Given from here and in their name already, or saved by someone a moment ago and on its way there
           const given = await tx.creditLot.findFirst({ where: { personId: input.personId, source: 'gift', amountMicros: BigInt(gift.amount), expiresAt: gift.endsAt, covers: { has: covers } }, select: { id: true } });
           const saved = await tx.grantProgram.findFirst({
-            where: { kind: 'gift', status: 'active', requestKey: { startsWith: `${input.personId}:`, not: gift.key }, rules: { some: { state: 'current', amount: BigInt(gift.amount), lotExpiresAt: gift.endsAt, covers: { has: covers } } } },
+            where: { kind: 'gift', status: 'active', requestKey: { startsWith: `${input.personId}:`, not: gift.key }, rules: { some: { state: 'current', amount: BigInt(gift.amount), lotExpiresAt: gift.endsAt, covers: { has: covers }, claimEndsAt: { gt: new Date() } } } },
             select: { id: true },
           });
           if (given || saved) throw new ExtraAlreadyRunning();
         },
+    { claimEndsAt: arrivesBy, answerLater: true },
   );
+  // The same key sent with another day is not the same gift: the first one stands, and the admin is told
+  if (program.lotExpiresAt?.getTime() !== gift.endsAt.getTime()) throw new GiveRefused('That was already given with a different day. Nothing changed.');
   const inTheirName = async () => !!(await prisma.creditLot.findFirst({ where: { programId: program.programId, personId: input.personId }, select: { id: true } }));
   let reason: SkipReason | undefined;
   try {
@@ -108,7 +130,10 @@ async function giveMoney(input: GiveInput, gift: { key: string; amount: number; 
     await endGift(program.programId, issuer, now);
     if (!(await inTheirName())) throw new GiveRefused(notGiven(reason));
   }
-  await answerRequests(input.personId, gift.key, new Date(), now, input.what === 'computer' ? 'computer' : 'apps');
+  // What was asked before the gift was made is answered. The same form sent again answers no more than the first did: nothing new is given
+  const made = await prisma.grantProgram.findUnique({ where: { id: program.programId }, select: { createdAt: true } });
+  // Said under the gift's own name for Instant Apps, so ending a gift that paid them nothing asks again
+  await answerRequests(input.personId, input.what === 'computer' ? gift.key : `gift:${gift.key}`, new Date(), made?.createdAt ?? now, input.what === 'computer' ? 'computer' : 'apps');
 }
 
 /**
@@ -119,9 +144,16 @@ export async function endPersonExtra(personId: string, key: string, admin: { id:
   if (!key.startsWith(LOT_KEY)) return endExtra(personId, key, admin.id, now);
   const lot = await prisma.creditLot.findFirst({ where: { id: key.slice(LOT_KEY.length), personId, source: 'gift' }, select: { id: true, programId: true } });
   if (!lot?.programId) return false;
-  // Only a gift made from this page, which is theirs alone: a gift to several people is ended where it was made
-  const program = await prisma.grantProgram.findFirst({ where: { id: lot.programId, requestKey: { startsWith: `${personId}:` } }, select: { id: true } });
+  // Only a gift that is theirs alone: a gift to several people is ended where it was made
+  const program = await prisma.grantProgram.findFirst({ where: { id: lot.programId, ...aloneFor(personId) }, select: { id: true } });
   if (!program) return false;
-  await endGift(program.id, issuerFor(admin, true), now);
-  return endLot({ lotId: lot.id, personId, note: `Ended from the People page by ${admin.id}` }, now);
+  // The gift and what is left of it end in one commit: it is never shown as ended while it can still be spent
+  let ended = false;
+  await endGift(program.id, issuerFor(admin, true), now, {
+    locks: [lockOfPerson(personId)],
+    run: async (tx) => {
+      ended = await endLotIn(tx, { lotId: lot.id, personId, note: `Ended from the People page by ${admin.id}` }, now);
+    },
+  });
+  return ended;
 }

@@ -4,13 +4,14 @@ import { personUsage } from '@/lib/meter-person';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { getCodeJobLimits } from '@/lib/workbench/state';
 import { getMeterSettingsStrict } from '@/lib/meter';
-import { openRequests } from '@/lib/meter-requests';
+import { everyoneWaiting } from '@/lib/meter-requests';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
-import { extraFor, peopleWithExtras, type ExtraKind } from '@/lib/limit-extras';
+import { peopleWithExtras, readExtraFor, type ExtraKind } from '@/lib/limit-extras';
 import { usd } from '@/lib/grants-view';
 import { monthOf } from '@/lib/meter-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
+import { aloneFor } from '@/lib/people-extra';
 import { LOT_KEY, type PeopleList, type PeopleTab, type PersonDetail, type PersonRow, type StopKind } from '@/lib/people-overview-view';
 
 /**
@@ -33,15 +34,20 @@ const KIND_OF_PRODUCT: Record<string, StopKind> = { replies: 'replies', computer
 /** The newest stop of each person, over the last week. */
 async function recentStops(now: Date): Promise<Map<string, Stop>> {
   const since = new Date(now.getTime() - STOPPED_DAYS * DAY);
-  const [records, jobs] = await Promise.all([
+  const [records, jobs, pauses] = await Promise.all([
     prisma.$queryRaw<{ person_id: string; product: string; reason: string; at: Date }[]>(Prisma.sql`
       SELECT "person_id", "product", "reason", MAX("last_at") AS at FROM "limit_stops"
       WHERE "person_id" <> '' AND "last_at" >= ${since} GROUP BY "person_id", "product", "reason"`),
     prisma.computerJob.findMany({ where: { endedBy: 'allowance', endedAt: { gte: since } }, select: { personId: true, endedAt: true } }),
+    // A running job that reaches the person's allowance is paused, not ended
+    prisma.$queryRaw<{ person_id: string; at: Date }[]>(Prisma.sql`
+      SELECT j."person_id", MAX(p."at") AS at FROM "computer_job_pauses" p JOIN "computer_jobs" j ON j."id" = p."job_id"
+      WHERE p."why" = 'allowance' AND p."at" >= ${since} GROUP BY j."person_id"`),
   ]);
   const stops: Stop[] = [
     ...records.map((row) => ({ personId: row.person_id, at: row.at, kind: row.product === 'apps' && row.reason !== 'person' ? ('apps_shared' as const) : (KIND_OF_PRODUCT[row.product] ?? 'apps') })),
     ...jobs.map((job) => ({ personId: job.personId, at: job.endedAt as Date, kind: 'computer' as const })),
+    ...pauses.map((pause) => ({ personId: pause.person_id, at: pause.at, kind: 'computer' as const })),
   ];
   const newest = new Map<string, Stop>();
   for (const stop of stops) {
@@ -55,19 +61,26 @@ async function recentStops(now: Date): Promise<Map<string, Stop>> {
 async function withExtra(now: Date): Promise<Map<string, Date>> {
   const [grants, lots, counted, gifts] = await Promise.all([
     prisma.meterGrant.findMany({ where: { startsAt: { lte: now }, endsAt: { gt: now }, cancelledAt: null }, select: { personId: true, endsAt: true } }),
-    prisma.creditLot.findMany({ where: { source: 'gift', personId: { not: null }, startsAt: { lte: now }, expiresAt: { gt: now } }, select: { personId: true, expiresAt: true } }),
+    prisma.creditLot.findMany({ where: { source: 'gift', personId: { not: null }, startsAt: { lte: now }, expiresAt: { gt: now } }, select: { id: true, personId: true, amountMicros: true, expiresAt: true } }),
     peopleWithExtras(now),
     // A gift of money to picked people that isn't in their name yet (they haven't used anything since) is theirs all the same
-    prisma.grantRule.findMany({ where: { state: 'current', recipientType: 'people', claimStartsAt: { lte: now }, lotExpiresAt: { gt: now }, program: { kind: 'gift', status: 'active' } }, select: { lotExpiresAt: true, recipients: { select: { userId: true } } } }),
+    prisma.grantRule.findMany({ where: { state: 'current', recipientType: 'people', claimStartsAt: { lte: now }, lotExpiresAt: { gt: now }, OR: [{ claimEndsAt: null }, { claimEndsAt: { gt: now } }], program: { kind: 'gift', status: 'active' } }, select: { programId: true, lotExpiresAt: true, recipients: { select: { userId: true } } } }),
   ]);
+  // Gift money all spent is no longer extra, and a gift already in someone's name is judged by what is left of it there
+  const [spent, arrived] = await Promise.all([
+    lots.length ? prisma.creditAllocation.groupBy({ by: ['lotId'], where: { lotId: { in: lots.map((lot) => lot.id) }, state: 'settled' }, _sum: { settledMicros: true } }) : [],
+    gifts.length ? prisma.creditLot.findMany({ where: { programId: { in: gifts.map((gift) => gift.programId) }, personId: { not: null } }, select: { programId: true, personId: true } }) : [],
+  ]);
+  const used = new Map(spent.map((row) => [row.lotId, row._sum.settledMicros ?? BigInt(0)]));
+  const inName = new Set(arrived.map((lot) => `${lot.programId}:${lot.personId}`));
   const until = new Map<string, Date>();
   const add = (personId: string, end: Date) => {
     const held = until.get(personId);
     if (!held || held < end) until.set(personId, end);
   };
   for (const grant of [...grants, ...counted]) add(grant.personId, grant.endsAt);
-  for (const lot of lots) add(lot.personId as string, lot.expiresAt as Date);
-  for (const gift of gifts) for (const recipient of gift.recipients) add(recipient.userId, gift.lotExpiresAt as Date);
+  for (const lot of lots) if ((used.get(lot.id) ?? BigInt(0)) < lot.amountMicros) add(lot.personId as string, lot.expiresAt as Date);
+  for (const gift of gifts) for (const recipient of gift.recipients) if (!inName.has(`${gift.programId}:${recipient.userId}`)) add(recipient.userId, gift.lotExpiresAt as Date);
   return until;
 }
 
@@ -78,17 +91,16 @@ function askedStop(what: string, askedAt: Date, newest: Stop | undefined): { kin
 }
 
 export async function listPeople(tab: PeopleTab, search: string, now: Date = new Date()): Promise<PeopleList> {
-  const [stops, extra, asks] = await Promise.all([recentStops(now), withExtra(now), openRequests()]);
+  const [stops, extra, asks] = await Promise.all([recentStops(now), withExtra(now), everyoneWaiting()]);
   // Someone still waiting for an answer is listed however old the stop that made them ask. A person with two asks shows the older one
-  const waiting = new Map<string, { at: Date; what: string }>();
-  for (const ask of asks) if (!waiting.has(ask.personId)) waiting.set(ask.personId, { at: ask.createdAt, what: ask.what });
+  const waiting = new Map(asks.map((ask) => [ask.personId, { at: ask.createdAt, what: ask.what }]));
   const stopped = new Set<string>([...stops.keys(), ...waiting.keys()]);
 
   const term = search.trim().slice(0, 100);
   const matches: Prisma.UserWhereInput = term ? { OR: [{ name: { contains: term, mode: 'insensitive' } }, { email: { contains: term, mode: 'insensitive' } }] } : {};
   const ids = tab === 'stopped' ? [...stopped] : tab === 'extra' ? [...extra.keys()] : null;
   const where: Prisma.UserWhereInput = { isGuest: false, ...matches, ...(ids ? { id: { in: ids } } : {}) };
-  const users = await prisma.user.findMany({ where, select: { id: true, name: true, email: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...(ids ? {} : { take: PAGE }) });
+  const users = await prisma.user.findMany({ where, select: { id: true, name: true, email: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }], ...(ids ? {} : { take: PAGE + 1 }) });
   // Waiting people first, whoever has waited longest at the top, so more than one page of them never hides the oldest; then the newest
   // stop. The whole list is in order of name otherwise
   const rank = (id: string) => (waiting.has(id) ? 0 : 1);
@@ -109,15 +121,19 @@ export async function listPeople(tab: PeopleTab, search: string, now: Date = new
       extraUntil: extra.get(user.id)?.toISOString() ?? null,
     };
   });
-  const [stoppedCount, extraCount] = await Promise.all([
+  // The heading speaks of this week; someone who has waited longer is listed and counted on the tab, not there
+  const since = now.getTime() - STOPPED_DAYS * DAY;
+  const thisWeek = [...stopped].filter((id) => stops.has(id) || (waiting.get(id)?.at.getTime() ?? 0) >= since);
+  const [stoppedCount, extraCount, weekCount] = await Promise.all([
     prisma.user.count({ where: { isGuest: false, id: { in: [...stopped] } } }),
     prisma.user.count({ where: { isGuest: false, id: { in: [...extra.keys()] } } }),
+    prisma.user.count({ where: { isGuest: false, id: { in: thisWeek } } }),
   ]);
-  return { people, counts: { stopped: stoppedCount, extra: extraCount }, more: users.length > shown.length || (!ids && shown.length === PAGE) };
+  return { people, counts: { stopped: stoppedCount, extra: extraCount, thisWeek: weekCount }, more: users.length > shown.length };
 }
 
-/** A part of a limit used, 0 to 1; null when there is no limit to measure against. */
-const share = (used: number, limit: number | null | undefined) => (limit === null || limit === undefined || limit <= 0 ? null : Math.min(1, used / limit));
+/** A part of a limit used, 0 to 1; null when there is no limit to measure against. An allowance of 0 is all used: they have none. */
+const share = (used: number, limit: number | null | undefined) => (limit === null || limit === undefined || limit < 0 ? null : limit === 0 ? 1 : Math.min(1, used / limit));
 
 /** Every extra a person was ever given, newest end first: extra usage, extras on a counted limit and gifts of money. */
 async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['given']> {
@@ -126,7 +142,7 @@ async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['g
     prisma.limitExtra.findMany({ where: { personId }, select: { grantKey: true, what: true, amount: true, endsAt: true, endedAt: true } }),
     prisma.creditLot.findMany({ where: { personId, source: 'gift' }, select: { id: true, programId: true, amountMicros: true, covers: true, expiresAt: true } }),
     // The gifts made from this page, which can be ended here
-    prisma.grantProgram.findMany({ where: { kind: 'gift', requestKey: { startsWith: `${personId}:` } }, select: { id: true } }),
+    prisma.grantProgram.findMany({ where: aloneFor(personId), select: { id: true } }),
   ]);
   const fromHere = new Set(mine.map((program) => program.id));
   const rows: { words: string; until: Date | null; endKey?: string }[] = [
@@ -175,7 +191,7 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
   const [window] = await prisma.$queryRaw<{ started_at: Date }[]>(Prisma.sql`SELECT "started_at" FROM "reply_windows" WHERE "key" = ${key}`);
   const open = window && window.started_at.getTime() + limits.windowHours * 60 * 60 * 1000 > now.getTime();
   const replies = open ? await prisma.botsAiUsage.count({ where: { talkedPersonId: id, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: window.started_at } } }) : 0;
-  const [moreReplies, moreApps] = await Promise.all([extraFor(id, 'replies', now), extraFor(id, 'apps', now)]);
+  const [moreReplies, moreApps] = await Promise.all([readExtraFor(id, 'replies', now), readExtraFor(id, 'apps', now)]);
   const perWindow = (await repliesPerWindowFor(id, limits.signedIn, now)) * (extra?.multiplier ?? 1) + moreReplies;
 
   const stop = ask ? askedStop(ask.what, ask.createdAt, stops.get(id)) : stops.get(id);
@@ -190,7 +206,10 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
     askId: ask?.id ?? null,
     used: {
       replies: extra?.noLimit ? null : share(replies, perWindow),
-      computer: usage.noLimit ? null : share(usage.computerMonthMicros, usage.allowanceMicros ?? settings.memberAllowanceMicros),
+      // From what is left, where it is known: spending drawn on an extra that has since ended used none of the usual allowance
+      computer: usage.noLimit ? null
+        : usage.leftMicros !== null && usage.allowanceMicros !== null ? share(Math.max(0, usage.allowanceMicros - usage.leftMicros), usage.allowanceMicros)
+        : share(usage.computerMonthMicros, usage.allowanceMicros ?? settings.memberAllowanceMicros),
       files: share(kept._sum.sizeBytes ?? 0, code.maxKeptBytesPerPerson),
       apps: share(Number(apps[0]?.total ?? 0), settings.appUseMemberCeilingMicros === null ? null : settings.appUseMemberCeilingMicros + moreApps),
     },

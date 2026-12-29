@@ -16,14 +16,26 @@ export interface SharedLimit {
   used: number;
 }
 
-/** How many ran out of what each person gets, and how much most people used. */
+/** How much most people used of what each gets. */
+export type MostUsed = 'under_a_third' | 'under_half' | 'over_half' | 'all';
+
+const MOST_WORDS: Record<MostUsed, string> = {
+  under_a_third: 'Most used less than a third.',
+  under_half: 'Most used less than half.',
+  over_half: 'Most used more than half.',
+  all: 'Most used all of it.',
+};
+
+/**
+ * How what each person gets compares with use. `count` is of people a limit turned away, as recorded. With `of`, it is out of the
+ * people who used any or were turned away; `count` is null for a month that is not wholly on record, and only `most` is said.
+ */
 export interface RanOut {
-  ranOut: number;
-  /** People who used any of it; null when only those turned away are known. */
+  count: number | null;
   of: number | null;
   period: 'last month' | 'this month';
-  /** The middle person's share of the limit, 0 to 1; null when not known. */
-  middleShare: number | null;
+  /** How much most of those who used any used of the amount saved now; null when no one line holds or it is not known. */
+  most: MostUsed | null;
 }
 
 export interface LimitsOverview {
@@ -64,11 +76,9 @@ export function bytesWords(bytes: number | null): string {
   return `${+(bytes / 1024 ** 2).toFixed(1)} MB`;
 }
 
-/** "2 of 140 people ran out last month." and, when known, how much most used. */
+/** "2 of 140 people ran out last month." and how much most used; "1 person ran out this month."; or only how much most used. */
 export function ranOutWords(stat: RanOut): string {
-  const people = stat.of === null ? `${stat.ranOut.toLocaleString('en')} ${stat.ranOut === 1 ? 'person' : 'people'}` : `${stat.ranOut.toLocaleString('en')} of ${stat.of.toLocaleString('en')} people`;
-  const first = `${people} ran out ${stat.period}.`;
-  if (stat.middleShare === null) return first;
-  const most = stat.middleShare < 1 / 3 ? 'Most used less than a third.' : stat.middleShare < 1 / 2 ? 'Most used less than half.' : stat.middleShare < 1 ? 'Most used more than half.' : 'Most used all of it.';
-  return `${first} ${most}`;
+  const who = (count: number) => (stat.of === null ? `${count.toLocaleString('en')} ${count === 1 ? 'person' : 'people'}` : `${count.toLocaleString('en')} of ${stat.of.toLocaleString('en')} people`);
+  const first = stat.count === null ? null : `${who(stat.count)} ran out ${stat.period}.`;
+  return [first, stat.most === null ? null : MOST_WORDS[stat.most]].filter(Boolean).join(' ');
 }
