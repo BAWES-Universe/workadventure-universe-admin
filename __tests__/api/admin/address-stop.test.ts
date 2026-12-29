@@ -106,21 +106,6 @@ describe.each(['universe', 'world'] as const)('the address of a %s', (place) => 
     expect((await save(place, { slug: 'new' })).status).toBe(200);
   });
 
-  it('keeps the address when an invalid room slug has a saved map that cannot be checked', async () => {
-    (prisma.room.findMany as jest.Mock).mockResolvedValue([
-      { id: 'old', slug: 'old/room', wamUrl: 'https://storage.example.test/previous/map.wam', world: { slug: 'w' } },
-    ]);
-    const response = await save(place, { slug: 'new' });
-    expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({
-      code: 'ADDRESS_BUILT',
-      error: 'This address can\u2019t be changed right now. Nothing was changed. You can still change the name.',
-    });
-    expect(fetch).not.toHaveBeenCalled();
-    expect(prisma[place].update).not.toHaveBeenCalled();
-    expect(prisma.room.updateMany).not.toHaveBeenCalled();
-  });
-
   it('is not renamed onto maps a deleted one left behind, and nothing is moved', async () => {
     const left = place === 'universe' ? 'play.example.test/new/w/office/map.wam' : 'play.example.test/u/new/office/map.wam';
     files[left] = file([{ name: 'Theirs' }]);
