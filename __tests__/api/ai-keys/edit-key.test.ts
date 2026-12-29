@@ -10,6 +10,7 @@ import { POST as listModels } from '@/app/api/me/ai-keys/[id]/models/route';
 import { editSavedKey, listModelsForSavedKey } from '@/lib/ai-key-edit';
 import { probeChat, probeModels, allowKeyAttempt } from '@/lib/ai-key-models';
 import { markWorking } from '@/lib/ai-key-health';
+import { clearNotices } from '@/lib/notices';
 
 jest.mock('@/lib/db', () => {
   const prisma: Record<string, unknown> = { botsAiProvider: { findFirst: jest.fn(), findUnique: jest.fn(), updateMany: jest.fn() }, bot: { updateMany: jest.fn(), findMany: jest.fn() }, $executeRaw: jest.fn(), aiKeyLend: { findMany: jest.fn() }, $queryRaw: jest.fn() };
@@ -18,7 +19,10 @@ jest.mock('@/lib/db', () => {
 });
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn((value: string) => value.replace('enc:', '')) }));
+// Kept in the key's row by writes of its own, tested against a real database (key-refusals-db.test.ts)
+jest.mock('@/lib/ai-key-answered', () => ({ noteAnswered: jest.fn() }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn() }));
+jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
 jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), markWorking: jest.fn() }));
 jest.mock('@/lib/ai-key-models', () => ({
   ...jest.requireActual('@/lib/ai-key-models'),
@@ -53,6 +57,24 @@ beforeEach(() => {
   (probeChat as jest.Mock).mockResolvedValue({ ok: true });
 });
 
+describe('a marked model that gives no reply when it is picked', () => {
+  const marked = { ...lmStudio, settings: { kind: 'lmstudio', refusedModels: { 'llama-3.1-8b': '2026-12-25T00:00:00Z' }, failedOn: { 'llama-3.1-8b': 5 } } };
+
+  it('stays marked, with the model the key had standing in for it, and its notice stays', async () => {
+    db.botsAiProvider.findFirst.mockReset().mockResolvedValue(marked);
+    db.botsAiProvider.findUnique.mockResolvedValue(null);
+    (probeChat as jest.Mock)
+      .mockResolvedValueOnce({ ok: false, reason: 'request', message: 'no' })
+      .mockResolvedValueOnce({ ok: false, reason: 'request', message: 'no' })
+      .mockResolvedValue({ ok: false, reason: 'credit', message: 'no credit' });
+    expect(await editSavedKey('maker', 'key-1', { model: 'llama-3.1-8b' })).toMatchObject({ ok: true, model: 'llama-3.1-8b' });
+    const { data } = db.botsAiProvider.updateMany.mock.calls[0][0];
+    expect(data.tested).toBe(false);
+    expect(data.settings).toMatchObject({ refusedModels: { 'llama-3.1-8b': '2026-12-25T00:00:00Z' }, failedOn: { 'llama-3.1-8b': 5 }, standIn: 'qwen3-8b' });
+    expect(clearNotices).not.toHaveBeenCalled();
+  });
+});
+
 describe('a key whose provider has no model list (#456)', () => {
   const groq = { ...openai, providerId: 'key-3', name: 'My Groq', settings: { kind: 'groq' }, model: 'old-model' };
   const noList = { ok: false, noList: true, reason: 'other', message: 'Groq doesn’t share a list of its models. Type the model name.' };
@@ -69,7 +91,8 @@ describe('a key whose provider has no model list (#456)', () => {
   it('saves a typed model after one tiny reply, leaving the saved model facts alone', async () => {
     expect(await editSavedKey('maker', 'key-3', { model: 'new-model' })).toMatchObject({ ok: true, model: 'new-model' });
     expect(probeChat).toHaveBeenCalledWith(expect.objectContaining({ model: 'new-model' }));
-    expect(db.botsAiProvider.updateMany.mock.calls[0][0].data).not.toHaveProperty('settings');
+    // What was remembered of single models goes with the edit; the saved model facts stay
+    expect(db.botsAiProvider.updateMany.mock.calls[0][0].data.settings).toEqual({ kind: 'groq' });
   });
 
   it('does not save a typed model the provider refuses, even with a 400', async () => {
@@ -91,9 +114,17 @@ describe('editSavedKey', () => {
     expect(call.data).toMatchObject({ endpoint: 'https://new.trycloudflare.com', model: 'qwen3-8b', tested: true });
     // Lends are other rows keyed on the provider; the edit only ever updates the one provider row
     // The model is on the list, so what the provider says about it is refreshed too; nothing else changes
-    expect(Object.keys(call.data).sort()).toEqual(['endpoint', 'healthCheckedAt', 'model', 'settings', 'supportsVision', 'tested', 'testedAt']);
+    expect(Object.keys(call.data).sort()).toEqual(['checkClaim', 'endpoint', 'healthCheckedAt', 'model', 'refusedInARow', 'settings', 'supportsVision', 'tested', 'testedAt']);
     // The bots stay as they are; only their choice gets a new number, so a late reply about the old address counts for nothing
     expect(db.bot.updateMany.mock.calls).toEqual([[{ where: { aiProviderRef: 'key-1' }, data: { aiAssignmentRev: { increment: 1 } } }]]);
+  });
+
+  it('starts an edited key over: what was marked or counted was about the old address or secret', async () => {
+    db.botsAiProvider.findFirst.mockResolvedValue({ ...lmStudio, settings: { kind: 'lmstudio', refusedModels: { a: '2026-12-25T00:00:00Z' }, tripped: { a: 2 }, failedOn: { a: 5 } } });
+    await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com/v1' });
+    const { settings, refusedInARow } = db.botsAiProvider.updateMany.mock.calls[0][0].data;
+    for (const kept of ['refusedModels', 'tripped', 'failedOn']) expect(settings).not.toHaveProperty(kept);
+    expect(refusedInARow).toBe(0);
   });
 
   it('changes the model, checks it is on the list, and asks the saved key for a reply from it', async () => {
@@ -164,7 +195,7 @@ describe('editSavedKey', () => {
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
     await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' });
     const data = db.botsAiProvider.updateMany.mock.calls[0][0].data;
-    expect(data.settings).toEqual({ kind: 'openai', modelFacts: {}, modelCount: 2 });
+    expect(data.settings).toEqual({ kind: 'openai', modelFacts: {}, modelCount: 2, modelIds: ['gpt-4.1', 'gpt-4o-mini'] });
     expect(data.supportsVision).toBeNull();
   });
 
@@ -173,7 +204,7 @@ describe('editSavedKey', () => {
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['other-model'], facts: {} });
     await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com' });
     const data = db.botsAiProvider.updateMany.mock.calls[0][0].data;
-    expect(data.settings).toEqual({ kind: 'lmstudio', caps: { tools: true }, modelFacts: {}, modelCount: 1 });
+    expect(data.settings).toEqual({ kind: 'lmstudio', caps: { tools: true }, modelFacts: {}, modelCount: 1, modelIds: ['other-model'] });
     expect(data.supportsVision).toBeUndefined();
   });
 
@@ -223,7 +254,7 @@ describe('editSavedKey', () => {
     // Inside the transaction: this key's own row only (the one already locked), so two edits on two keys never wait on each other
     expect(raw).toHaveBeenCalledTimes(1);
     expect(raw.mock.calls[0][0].join('?')).toContain('"refused_bricks" - ?::text[] WHERE "provider_id" = ?');
-    expect(raw.mock.calls[0].slice(1)).toEqual([['brick-a', 'brick-b'], 'key-2', ['brick-a', 'brick-b']]);
+    expect(raw.mock.calls[0].slice(1)).toEqual([['brick-a', 'brick-b', 'run:brick-a', 'run:brick-b'], 'key-2', ['brick-a', 'brick-b']]);
     // Nothing is swept on the other keys afterwards: a Brick's run is only ever on the key it runs on, and a late sweep could take out a refusal its new key recorded
     expect(raw.mock.calls.some((call) => call[0].join('?').includes('"provider_id" <> ?'))).toBe(false);
   });
@@ -502,7 +533,7 @@ describe('POST /api/me/ai-keys/:id/models', () => {
     db.botsAiProvider.findUnique.mockResolvedValue({ settings: { kind: 'openai' }, endpoint: older.endpoint });
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4.1', 'gpt-5-mini'], facts: {} });
     await models('key-9', {});
-    expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-9', ownerId: { not: null }, endpoint: older.endpoint }, data: { settings: { kind: 'openai', modelFacts: {}, modelCount: 2 } } });
+    expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-9', ownerId: { not: null }, endpoint: older.endpoint, settings: { equals: expect.anything() } }, data: { settings: { kind: 'openai', modelFacts: {}, modelCount: 2, modelIds: ['gpt-4.1', 'gpt-5-mini'] } } });
   });
 
   it('lists only the models that can call tools, at the saved address and a new one (#706)', async () => {

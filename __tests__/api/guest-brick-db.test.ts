@@ -197,6 +197,24 @@ run('the Brick for guests, in a real database', () => {
     expect(await prisma.user.count()).toBe(before);
   });
 
+  it('names, and counts in, only what a guest could walk into, whatever address it is given', async () => {
+    const made = await universe('shut');
+    const where = async () => {
+      const served = await guestBrickFor(made.roomUrl);
+      return { key: served.place.universeKey, told: served.brick.chatInstructions.split('This place:\n')[1] ?? '' };
+    };
+    const world = await prisma.world.findFirstOrThrow({ where: { universeId: made.id } });
+
+    await prisma.room.updateMany({ where: { worldId: world.id }, data: { isPublic: false } });
+    expect(await where()).toEqual({ key: made.id, told: 'Universe: Universe shut (A place to meet)\nWorld: HQ' });
+    await prisma.room.updateMany({ where: { worldId: world.id }, data: { isPublic: true } });
+    await prisma.world.update({ where: { id: world.id }, data: { isPublic: false } });
+    expect(await where()).toEqual({ key: made.id, told: 'Universe: Universe shut (A place to meet)' });
+    await prisma.world.update({ where: { id: world.id }, data: { isPublic: true } });
+    await prisma.universe.update({ where: { id: made.id }, data: { isPublic: false } });
+    expect(await where()).toEqual({ key: 'outside', told: '' });
+  });
+
   describe('when the guest signs in', () => {
     it('hands the chat to the account once, makes the one Brick the account would have had, and makes no second', async () => {
       const a = await universe('signin');

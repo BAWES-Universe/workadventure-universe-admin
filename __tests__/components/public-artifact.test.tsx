@@ -41,7 +41,8 @@ describe('the public artifact page', () => {
     expect(html).toContain('By Scout');
     // No version numbers in a header (Publish round 2): people have no clue what they mean
     expect(html).not.toContain('Version 2');
-    expect(html).toContain('src="https://artifacts.example/a/v2.html"');
+    // The address sits in the holder page the frame draws
+    expect(html).toContain('src=&quot;https://artifacts.example/a/v2.html&quot;');
   });
 
   it('draws a document from its text in a frame with no origin of its own, opening links in a new tab', () => {
@@ -66,6 +67,24 @@ describe('the public artifact page', () => {
     expect(HEIGHT_SCRIPT).toContain('artifactHeight');
     expect(HEIGHT_SCRIPT).toContain('artifactPrintHeights');
     expect(HEIGHT_SCRIPT).not.toMatch(/cookie|storage|fetch|XMLHttp|location/);
+  });
+
+  it('draws a picture from another website, as the document wrote it', () => {
+    const doc = markdownDocument('![Chart](https://pictures.example/c.png)');
+    expect(doc).toContain('img-src https: data:;');
+    expect(doc).toContain('<img src="https://pictures.example/c.png" alt="Chart">');
+  });
+
+  it('holds the frame of a page in a holder page on Orbit, and frames it directly on the shared page', () => {
+    const held = renderToStaticMarkup(<ArtifactBox view={app} />);
+    expect(held).toContain('srcDoc="');
+    expect(held).toContain('frame-src');
+    // The holder alone keeps Orbit's origin; the artifact's frame inside it does not
+    expect(held).toContain('sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-same-origin"');
+    expect(held).toContain('sandbox=&quot;allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox&quot;');
+    const shared = renderToStaticMarkup(<PublicArtifact view={app} universeUrl={UNIVERSE} />);
+    expect(shared).not.toContain('srcDoc=');
+    expect(shared).not.toContain('allow-same-origin');
   });
 
   it('shows a tag written in a document as text, so a document can never send its frame to another address', () => {
