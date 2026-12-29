@@ -18,7 +18,9 @@ export function isPrivateFileTrace(context: { name?: string; attributes?: Record
 // Searches, private collections, profiles and reports arrive in request bodies.
 // Never take a trace of those requests or keep their data in fetch breadcrumbs.
 const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(?:cases|collections))(?:[/?#]|$)/;
-const isDiscoverRequest = (value: unknown) => typeof value === 'string' && DISCOVER_ROUTE.test(value);
+// A Brick's look at its computer (file names, searched words) is a request body too
+const LOOK_ROUTE = /\/api\/bots\/[^/?#]+\/computer-look(?:[/?#]|$)/;
+const isDiscoverRequest = (value: unknown) => typeof value === 'string' && (DISCOVER_ROUTE.test(value) || LOOK_ROUTE.test(value));
 
 /** Linking a device: digits, secrets, tokens and keys travel only in these requests' bodies and headers. */
 const DEVICE_ROUTE = /\/api\/(?:me\/devices|devices\/gateway)(?:[/?#]|$)/;
