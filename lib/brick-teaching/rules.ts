@@ -45,7 +45,9 @@ export const fromTurn = z.strictObject({
 const id = z.string().uuid();
 // The input contract already used by the Skills editor on #1250.
 // https://github.com/BAWES-Universe/workadventure-universe-admin/pull/1250
-const steps = z.string().max(4000);
+// Also the most a saved skill may hold to be taught: the checks below slow down sharply on very long text.
+export const MAX_STEPS = 4000;
+const steps = z.string().max(MAX_STEPS);
 export const actionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('inbox') }),
   z.strictObject({ action: z.literal('ask'), id, question: z.string() }),
@@ -147,16 +149,25 @@ export function original(skill: {
   if (!md.ok) return null;
   const head = `# ${skill.title}\n\n`;
   const body = md.value.body.trim();
-  return body.startsWith(head) ? body.slice(head.length) || null : null;
+  const text = body.startsWith(head) ? body.slice(head.length) : '';
+  return text && text.length <= MAX_STEPS ? text : null;
 }
 
-// Only real private data is refused: phone, bank, card and account numbers, money amounts, links, emails and street
-// addresses. Hidden characters are refused too, so nothing travels out of sight. Every other step can be taught.
+// Only real private data is refused: phone, bank, card and account numbers, money amounts, links, emails, street
+// addresses, and a password or a door, room or access code written out. Hidden characters are refused too, so nothing travels out of sight. Every other step can be taught.
 const amount = String.raw`(?:\d(?:[\d,.]*\d)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|واحد|اثنين|ثلاثة|أربعة|خمسة|ستة|سبعة|ثمانية|تسعة|عشرة|عشرين|خمسين|مئة|مائة|مية|ألف|نصف|ربع)`;
 // "Two pounds of flour" is a weight, not money.
 const currency = String.raw`(?:usd|kwd|kd|k\.d\.?|eur|gbp|aed|sar|qar|bhd|omr|egp|jod|fils|dollars?|dinars?|riyals?|dirhams?|euros?|cents?|pounds?(?!\s+of\b)|دينار(?:ا|اً)?|دنانير|ريال(?:ات)?|درهم|دراهم|دولار(?:ات)?|يورو|فلس|جنيه(?:ات)?|د\.ك)`;
 const notMoney = String.raw`(?![\d,.]*\s*(?:%|percent|days?\b|hours?\b|minutes?\b|weeks?\b|months?\b|times\b))`;
 const digits = String.raw`\d(?:[ -]?\d){3,}`;
+// A secret: the word for it followed by its value. "Choose a strong password" and "enter the code" name no value.
+const secret = String.raw`\b(?:password|passcode|pass code|pin (?:code|number)|(?:my|your|our|the|his|her|their) pin|(?:door|room|gate|access|entry|lock|alarm|safe|security|verification|unlock|wi-?fi) (?:code|pin|password))`;
+const secretFor = String.raw`(?:\s+(?:for|to|of)\s+(?:the\s+)?\p{L}+(?:\s+\p{L}+)?)??`;
+// Words that follow "is" without giving the secret away.
+const notSecret = String.raw`(?!(?:a|an|the|not|in|on|at|under|inside|required|needed|wrong|correct|incorrect|right|case|expired|sent|shown|printed|written|changed|different|unique|strong|weak|long|short|valid|invalid|private|secret|hidden|usually|always|never|kept|stored|given|ready|set|same|your|their|what|saved|safe)\b)`;
+// A value with no "is" or colon before it has a digit in it: "room code 4821".
+const bare = String.raw`(?=[^\s]{3,})[^\s\d]*\d[^\s]*(?!\s*(?:times|digits|characters|letters)\b)`;
+const arabicSecret = String.raw`(?<![\p{L}])(?:و|ب|ل)?(?:كلمة\s+(?:ال)?(?:مرور|سر)|(?:ال)?رقم\s+(?:ال)?سري|(?:رمز|كود|رقم)\s+(?:ال)?(?:دخول|مرور|تحقق|باب|غرفة|قفل|سري|أمان))(?![\p{L}])`;
 const privateData: RegExp[] = [
   // Links and emails.
   /\b(?:https?|ftp|mailto|tel):\S+/giu,
@@ -171,6 +182,10 @@ const privateData: RegExp[] = [
   new RegExp(String.raw`(?:\b(?:iban|swift|bic|acct|a\/c|account|card|routing|sort code)\b|حساب|بطاقة|ايبان|آيبان)(?:\s*(?:(?:number|num|no|code)\b\.?|رقم|البنكي|المصرفي))*\s*(?:is\s+)?[:=#-]?\s*${digits}`, 'giu'),
   /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,}(?: ?[A-Z0-9]{1,3})?\b/gu,
   /\b(?:SWIFT|swift|BIC)(?:\s+code)?\s*[:=#-]?\s*[A-Z]{6}[A-Z0-9]{2,5}\b/gu,
+  // Passwords and codes.
+  new RegExp(String.raw`${secret}${secretFor}(?:\s*[:=]\s*\S+|\s+(?:is|was)\s*[:=]?\s*${notSecret}\S+|\s+[#-]?\s*${bare})`, 'giu'),
+  new RegExp(String.raw`\bPIN\b${secretFor}(?:\s*[:=]\s*\S+|\s+(?:is|was)\s+${notSecret}\S+|\s+#?\s*\d{3,})`, 'gu'),
+  new RegExp(String.raw`${arabicSecret}(?:\s*[:=]\s*\S+|\s+(?:هو|هي)\s*[:=]?\s*(?!(?:مطلوب|خاطئ|صحيح|مختلف|قوي|سري|في|على)(?![\p{L}]))\S+|\s+(?:\S*\d\S*|[A-Za-z][A-Za-z0-9!@#$%^&*._-]{2,}))`, 'gu'),
   // Money.
   /\p{Sc}\s*\d(?:[\d,.]*\d)?|\d(?:[\d,.]*\d)?\s*\p{Sc}/gu,
   new RegExp(String.raw`(?<![\p{L}\p{N}])${amount}[\s-]*(?:و|ب|ل)?(?:ال)?${currency}(?![\p{L}\p{M}])`, 'giu'),

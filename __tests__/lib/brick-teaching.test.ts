@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { skillMd } from '@/lib/brick-skills/format';
-import { actionSchema, askAbout, fromTurn, incoming, marks, match, original, hardMarks, cautions, plainQuestion, publicName, repeats, skillName } from '@/lib/brick-teaching/rules';
+import { actionSchema, askAbout, fromTurn, incoming, marks, match, original, hardMarks, cautions, plainQuestion, publicName, repeats, skillName, MAX_STEPS } from '@/lib/brick-teaching/rules';
 
 describe('what can travel between two Bricks', () => {
   const turn = { botId: 'learner', userUuid: 'person', requestId: 'event', topic: 'price-menu', language: 'en', origin: 'owner_dm' };
@@ -56,6 +56,26 @@ describe('what can travel between two Bricks', () => {
     assert.equal(original({ ...taught, origin: 'elsewhere' }), null);
     assert.equal(original({ ...taught, programs: 1 }), null);
     assert.equal(original({ ...taught, files: [...taught.files, { path: 'extra.txt', text }] }), null);
+  });
+
+  it('refuses a password or a code written out, and not the step that asks for one', () => {
+    for (const planted of ['my password is hunter2', 'The password is sunshine', 'Password: Sunshine', 'room code 4821',
+      'The door code for the office is 4821', 'Type PIN 0000', 'The access code was 99-21', 'verification code: 553201',
+      'كلمة المرور هي hunter2', 'رمز الباب ٤٨٢١', 'الرقم السري: ١٢٣٤', 'كلمة السر hunter2']) {
+      assert.ok(hardMarks(planted).length, planted);
+    }
+    for (const step of ['Enter the code', 'Enter your password and click Save', 'Choose a strong password',
+      'The password is case sensitive', 'Enter the verification code from the message', 'Pin the 4 corners',
+      'Pin 2 pieces together', 'Note the error code 404', 'أدخل كلمة المرور', 'اختر كلمة مرور قوية', 'أدخل رمز التحقق']) {
+      assert.deepEqual(hardMarks(step), [], step);
+    }
+  });
+
+  it('does not offer a saved skill longer than the teaching editor takes', () => {
+    const skill = (text: string) => ({ status: 'added', source: 'taught', on: true, origin: null, programs: 0, title: 'Fold',
+      files: [{ path: 'SKILL.md', text: `---\nname: fold\ndescription: Fold\n---\n\n# Fold\n\n${text}` }] });
+    assert.equal(original(skill('a'.repeat(MAX_STEPS)))?.length, MAX_STEPS);
+    assert.equal(original(skill('a'.repeat(MAX_STEPS + 1))), null);
   });
 
   it('refuses only real private data', () => {
