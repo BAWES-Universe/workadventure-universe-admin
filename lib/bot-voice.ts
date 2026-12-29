@@ -9,7 +9,7 @@ import { fixedVoiceModel, modelDoes, talksLive, voicesTiedToModels } from '@/lib
 import { lendModelId, readLendModels } from '@/lib/voice-keys';
 import { isOwnSpeechAdapter } from '@/lib/voice-own-server';
 import { offMatchFor, type OffMatch } from '@/lib/voice-off-matches';
-import { claimVoiceKeyTry, healthOf, tryIsDue } from '@/lib/voice-key-health';
+import { claimVoiceKeyTry, downFor, healthOf, tryIsDue } from '@/lib/voice-key-health';
 import { startOfMonth } from '@/lib/ai-keys';
 import { getVoiceLimits, servedVoiceLimits } from '@/lib/voice-limits';
 import { isBrick } from '@/lib/brick';
@@ -505,8 +505,7 @@ export const voiceReasonLine = (reason: Exclude<VoiceOffReason, 'key-down'>) => 
 function readingAllOnlyOnOwnKey(profile: VoiceProfile, providers: Map<string, VoiceProvider>): VoiceProfile {
   if (!profile.aloud) return profile;
   const speaker = providers.get(profile.speech.providerId);
-  const down = Boolean(speaker?.downSince) && speaker?.downPart !== 'recognition';
-  return speaker?.ownerId && !down ? profile : { ...profile, aloud: undefined };
+  return speaker?.ownerId && !downFor(speaker, 'speech') ? profile : { ...profile, aloud: undefined };
 }
 
 /**
@@ -574,7 +573,7 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
     const usedFor = (id: string) => (['recognition', 'speech'] as const).filter((part) => profile[part].providerId === id);
     const down = ids
       .map((id) => providers.get(id))
-      .filter((row): row is VoiceProvider => Boolean(row && row.ownerId !== null && row.downSince && (!row.downPart || usedFor(row.id).includes(row.downPart as 'recognition' | 'speech'))));
+      .filter((row): row is VoiceProvider => Boolean(row && row.ownerId !== null && usedFor(row.id).some((part) => downFor(row, part))));
     if (down.length > 0) {
       // Each Down key gets one try per wait. Nothing is claimed unless every Down key can be tried, so a key whose wait
       // is not over does not use up the wait of the other

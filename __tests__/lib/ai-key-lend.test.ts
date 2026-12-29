@@ -12,6 +12,8 @@ jest.mock('@/lib/db', () => ({
     universeMember: { findMany: jest.fn() },
     bot: { findMany: jest.fn(), updateMany: jest.fn() },
     botsAiProvider: { findUnique: jest.fn() },
+    aiKeyLend: { findUnique: jest.fn() },
+    $executeRaw: jest.fn(async () => 1),
     $transaction: jest.fn(),
   },
 }));
@@ -25,6 +27,7 @@ const db = prisma as unknown as {
   universeMember: Record<'findMany', jest.Mock>;
   bot: Record<'findMany' | 'updateMany', jest.Mock>;
   botsAiProvider: Record<'findUnique', jest.Mock>;
+  aiKeyLend: Record<'findUnique', jest.Mock>;
   $transaction: jest.Mock;
 };
 const permissions = permissionsForWorld as jest.Mock;
@@ -37,7 +40,7 @@ beforeEach(() => {
   db.universeMember.findMany.mockResolvedValue([]);
   db.universe.findMany.mockResolvedValue([]);
   db.bot.updateMany.mockResolvedValue({ count: 1 });
-  db.$transaction.mockImplementation((operations: Promise<unknown>[]) => Promise.all(operations));
+  db.$transaction.mockImplementation((work: (tx: unknown) => Promise<unknown>) => work(db));
 });
 
 describe('lendAccess', () => {
@@ -101,6 +104,37 @@ describe('moveBotsOffKey', () => {
     expect(notice.mock.calls[1][0].dedupeKey).toMatch(/^moved:key-1:sandbox:many:/);
     expect(notice.mock.calls[1][0]).toMatchObject({ userId: 'owner-sandbox', title: '2 Bricks moved to Universe AI' });
     expect(notice.mock.calls[1][0].body).toBe('Mishari revoked their AI key. The 2 Bricks now reply on Universe AI.');
+  });
+
+  it('moves nothing for a model that is gone once the owner chose Stop replying, read with the key’s row held', async () => {
+    db.bot.findMany.mockResolvedValue([bot('b1', 'Sam', bawes)]);
+    db.botsAiProvider.findUnique.mockResolvedValue({ ifDown: 'stop' });
+    const checked = { providerId: 'key-1', endpoint: null, apiKeyEncrypted: 'enc' };
+    expect(await moveBotsOffKey('key-1', { universeId: 'bawes', actor, why: 'models-gone', checked, lend: null })).toEqual({ count: 0, universes: [] });
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
+    expect(notice).not.toHaveBeenCalled();
+    // Revoking the key is the owner's own removal of it: that still moves them
+    expect((await moveBotsOffKey('key-1', { actor, why: 'revoked' })).count).toBe(1);
+  });
+
+  it('moves nothing for a model found gone at an address the key has since left', async () => {
+    db.bot.findMany.mockResolvedValue([bot('b1', 'Sam', bawes)]);
+    const checked = { providerId: 'key-1', endpoint: 'https://old.example.test', apiKeyEncrypted: 'enc' };
+    db.botsAiProvider.findUnique.mockResolvedValue({ ifDown: 'universe-ai', ...checked, endpoint: 'https://new.example.test' });
+    expect(await moveBotsOffKey('key-1', { universeId: 'bawes', actor, why: 'models-gone', checked, lend: null })).toEqual({ count: 0, universes: [] });
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
+    // The same address as when it was asked: they move
+    db.botsAiProvider.findUnique.mockResolvedValue({ ifDown: 'universe-ai', ...checked });
+    expect((await moveBotsOffKey('key-1', { universeId: 'bawes', actor, why: 'models-gone', checked, lend: null })).count).toBe(1);
+  });
+
+  it('moves nothing for a model that is gone when the lend changed since the provider was asked', async () => {
+    db.bot.findMany.mockResolvedValue([bot('b1', 'Sam', bawes)]);
+    const checked = { providerId: 'key-1', endpoint: null, apiKeyEncrypted: 'enc' };
+    db.botsAiProvider.findUnique.mockResolvedValue({ ifDown: 'universe-ai', ...checked });
+    db.aiKeyLend.findUnique.mockResolvedValue({ models: ['gone', 'added-since'] });
+    expect(await moveBotsOffKey('key-1', { universeId: 'bawes', actor, why: 'models-gone', checked, lend: ['gone'] })).toEqual({ count: 0, universes: [] });
+    expect(db.bot.updateMany).not.toHaveBeenCalled();
   });
 
   it('pulling from one universe touches only that universe’s bots, and says where it was pulled from', async () => {

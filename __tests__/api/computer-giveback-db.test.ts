@@ -2374,7 +2374,8 @@ run('a computer job that failed on our side, and the bound on giving it back', (
         expect(without[0]).toMatchObject({ state: 'given', basis: 'goodwill', turns: [1] });
         expect(without[1]).toMatchObject({ state: 'refused', basis: 'person_caused' });
         expect(without[2]).toMatchObject({ state: 'given', basis: 'universe_fault' });
-      });
+        // Many jobs end here, and each machine rest holds for a moment so that no look can be running on another server
+      }, 30_000);
 
       it('the late look and the late sweep ignore an arrival row: it never re-judges a refusal, never resolves a pending decision and never moves money; a late fault row still does', async () => {
         await limitsAre({ ...LAUNCH, goodwillPerPersonPerMonth: 20 });

@@ -14,6 +14,7 @@ import { lendAccess } from '@/lib/ai-key-lend';
 import { prisma } from '@/lib/db';
 import { matches } from '../../helpers/voice-provider-rows';
 
+import { hearsNotesWith } from '@/lib/voice-note-hearing';
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/ai-key-lend', () => ({ lendAccess: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: {} }));
@@ -222,7 +223,7 @@ describe('a bot whose maker lent their own listening key', () => {
       route: 'owner-key',
       reason: null,
       payer: 'owner',
-      provider: { id: 'key-soniox', adapter: 'soniox', name: 'My Soniox', endpoint: null, region: null, apiKeyEncrypted: 'iv:tag:own' },
+      provider: { id: 'key-soniox', adapter: 'soniox', name: 'My Soniox', endpoint: null, region: null, apiKeyEncrypted: 'iv:tag:own', keyVersion: expect.any(String) },
       model: 'stt-rt-v3',
       language: null,
     });
@@ -248,6 +249,22 @@ describe('a bot whose maker lent their own listening key', () => {
   ])('never uses a key that %s: Universe AI hears instead', async (_name, arrange) => {
     arrange();
     expect(await heard()).toMatchObject({ route: 'universe-ai', reason: 'own-key-unusable', payer: 'universe-ai', provider: { id: 'ua-soniox', apiKeyEncrypted: 'iv:tag:ua' } });
+  });
+
+  it.each([
+    ['is off', () => Object.assign(providers[2], { enabled: false })],
+    ['no longer lists the model', () => Object.assign(providers[2], { models: [{ id: 'stt-rt-v9', kind: 'recognition' }] })],
+    ['is lent without the model', () => (lends = [{ providerId: 'key-soniox', universeId: 'uni-1', models: ['recognition:other'] }])],
+    ['does not listen', () => Object.assign(providers[2], { recognition: false })],
+  ])('does not count a note as heard on a key that %s', async (_name, arrange) => {
+    await expect(hearsNotesWith('bot-1', 'key-soniox')).resolves.toBe(true);
+    arrange();
+    await expect(hearsNotesWith('bot-1', 'key-soniox')).resolves.toBe(false);
+  });
+
+  it('counts notes as heard with the Brick\'s Voice switch off, and on a key that is Down', async () => {
+    Object.assign(providers[2], { downSince: new Date(), downPart: 'recognition' });
+    await expect(hearsNotesWith('bot-1', 'key-soniox')).resolves.toBe(true);
   });
 
   it('uses a key that is Down only for speaking', async () => {
