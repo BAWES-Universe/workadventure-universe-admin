@@ -2178,10 +2178,12 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   // Sign-ins that were thrown away while the machine could not delete them are deleted first. While a delete is still due, nothing is put back and no paused job's browser is
   // brought back (the load and the restore below each look for themselves)
   await deleteDueSignIns(job.botId);
+  // Sign-ins the owner said to forget may still be live in the running browser: a new job waits in line until the machine has deleted them
+  const forgetting = job.pauses === 0 && job.route !== 'browser' && (await prisma.brickComputer.count({ where: { botId: job.botId, signInsDeleteDue: 'all' } })) > 0;
   // The sign-ins the owner made with "Open browser" are in the browser before any job of theirs is listed for a runner (their own session loads them itself, in `openBrowser`). Never beside a job already on the
   // machine: the browser is one, and the kept copy would be written over the cookies that job has renewed since
-  if (job.pauses === 0 && job.route !== 'browser' && !(await othersOnMachine(job, now)) && !(await loadOwnerSignIns(job.botId, job.personId))) console.error('[Computer] The owner’s kept sign-ins were not put into the browser for a job');
-  if (job.pauses === 0 && !(await markReady(job.id, key, elapsed()))) {
+  if (job.pauses === 0 && job.route !== 'browser' && !forgetting && !(await othersOnMachine(job, now)) && !(await loadOwnerSignIns(job.botId, job.personId))) console.error('[Computer] The owner’s kept sign-ins were not put into the browser for a job');
+  if (job.pauses === 0 && (forgetting || !(await markReady(job.id, key, elapsed())))) {
     // The ready write did not land (CodeRabbit on #1025, I9): a fresh job is workable only once it has, so this one is never `running` without a stretch started (its time would never be booked). Looked at again:
     // still this try's, with nothing written (the write failed): back in line with nothing held, on the same path as a pack-away that took the machine, and the machine is put to rest if nothing holds it
     const back = await prisma.computerJob.updateMany({

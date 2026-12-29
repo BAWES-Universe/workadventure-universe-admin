@@ -592,6 +592,20 @@ run('“Open browser”, in a real database', () => {
     expect((await computerOf(sara.brickId)).signInsDeleteDue).toBeNull();
   });
 
+  it('starts no new job while the computer has not deleted what the person said to forget', async () => {
+    const sara = await signedIn('sara');
+    deleteFails = true;
+    await forgetSignIns(sara.brickId, sara.id);
+    await until(async () => (await computerOf(sara.brickId)).machine === 'resting' || (await computerOf(sara.brickId)).machine === 'working');
+    const started = await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' });
+    expect(started.ok && started.job).toMatchObject({ status: 'queued' });
+    expect((await computerOf(sara.brickId)).signInsDeleteDue).toBe('all');
+    deleteFails = false;
+    await sweepComputers(new Date(NOW.getTime() + 10 * 60_000));
+    expect((await computerOf(sara.brickId)).signInsDeleteDue).toBeNull();
+    expect((await prisma.computerJob.findUniqueOrThrow({ where: { id: started.ok ? started.job.id : '' } })).status).toBe('running');
+  }, 30_000);
+
   it('throws away the older copy when a save does not reach the machine, or is refused by it', async () => {
     for (const how of ['refused', 'asleep']) {
       const sara = await signedIn(how);
