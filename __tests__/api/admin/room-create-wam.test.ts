@@ -10,6 +10,7 @@ jest.mock('@/lib/db', () => ({
     $transaction: (save: (tx: unknown) => Promise<unknown>) => save(prisma),
     world: { findUnique: jest.fn(async () => ({ slug: 'hq', universe: { slug: 'acme' } })) },
     room: { findUnique: jest.fn(async () => null), create: jest.fn(async () => ({ id: 'new' })) },
+    roomForward: { deleteMany: jest.fn() },
   },
 }));
 
