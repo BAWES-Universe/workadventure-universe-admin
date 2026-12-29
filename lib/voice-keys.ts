@@ -396,7 +396,7 @@ export async function createVoiceKey(ownerId: string, input: z.infer<typeof crea
 }
 
 /** A key or address changed: its record of failures starts clean, so it is tried at once, not after the old one's wait. */
-const CLEAN_HEALTH = { downSince: null, downReason: null, downPart: null, failedRecognition: 0, failedSpeech: 0, healthCheckedAt: null };
+const CLEAN_HEALTH = { downSince: null, downReason: null, downPart: null, failedRecognition: 0, failedSpeech: 0, refusedRecognition: 0, refusedSpeech: 0, checkClaim: null, healthCheckedAt: null };
 
 /**
  * Where an own speech server now answers (a cloudflared tunnel gets a new address when it restarts). Nothing is saved until the

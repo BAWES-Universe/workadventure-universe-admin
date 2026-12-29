@@ -16,6 +16,7 @@ import { artifactHash, personHash } from '@/lib/artifact-analytics/identity';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { measuredRoute } from '@/lib/artifact-analytics/routes';
 import { publishSchema, shareSchema, viewerOnlySchema } from '@/lib/artifact-http';
+import { recordFact } from '@/lib/artifact-analytics/facts';
 import { addBot, addUser, db } from '../../helpers/artifacts-db';
 
 jest.mock('next/server', () => ({ ...jest.requireActual('next/server'), after: jest.fn() }));
@@ -72,7 +73,7 @@ async function call(route: typeof make | typeof promote, body: object, id = '', 
   const request = new NextRequest('https://orbit.example.test/api/artifacts', {
     method: route === share ? 'PUT' : 'POST',
     body: JSON.stringify(body),
-    headers: { authorization: 'Bearer example-token', 'content-type': 'application/json', ...(intent && { 'x-artifact-intent': intent }), ...extra },
+    headers: { authorization: 'Bearer example-token', 'content-type': 'application/json', 'x-artifact-privacy': 'allowed', ...(intent && { 'x-artifact-intent': intent }), ...extra },
   });
   const response = await route(request, { params: Promise.resolve({ id }) });
   const result = await response.json();
@@ -267,6 +268,25 @@ it.each([['dnt', '1'], ['sec-gpc', '1']])('sends nothing for a request that carr
   expect(network).toHaveBeenCalledTimes(1);
 });
 
+it('exports nothing for a server call that does not say it checked the browser\'s choice, and keeps Orbit\'s own facts', async () => {
+  const unchecked = { 'x-artifact-privacy': '' };
+  const run = async (route: Parameters<typeof call>[0], body: object, id = '', status = 200) => call(route, body, id, 'window', status, unchecked);
+  const { artifact: { id } } = await run(make, input);
+  await run(read, bot, id);
+  await run(change, { ...bot, content: '<h1>Updated</h1>' }, id);
+  await run(open, { viewer: { ...viewer, person: other } }, id);
+  await run(share, { viewer, openScope: 'public' }, id);
+  await run(publish, { viewer, version: 1 }, id);
+  await run(copy, { viewer: { person: other, inChat: false } }, id);
+  await run(unpublish, { viewer }, id);
+  await run(restore, { viewer, number: 1 }, id);
+  await run(open, { viewer: { person: other, inChat: false } }, id, 404);
+  (recordFact as jest.Mock).mockClear();
+  await flush();
+  expect(network).not.toHaveBeenCalled();
+  expect((recordFact as jest.Mock).mock.calls.length).toBeGreaterThan(0);
+});
+
 // What a request records is what it wrote, even when the App is read again after another request changed it.
 describe('describes the transition this request committed, not the reloaded App', () => {
   const shown = (published: number | null, openScope = 'link') => ({
@@ -275,7 +295,7 @@ describe('describes the transition this request committed, not the reloaded App'
   const fire = async (route: ReturnType<typeof measuredRoute>, body: object) => {
     const response = await route(new NextRequest('https://orbit.example.test/api/artifacts/racing-app/x', {
       method: 'POST', body: JSON.stringify(body),
-      headers: { authorization: 'Bearer example-token', 'content-type': 'application/json' },
+      headers: { authorization: 'Bearer example-token', 'content-type': 'application/json', 'x-artifact-privacy': 'allowed' },
     }), { params: Promise.resolve({ id: 'racing-app' }) });
     expect(response.status).toBe(200);
     await flush();
