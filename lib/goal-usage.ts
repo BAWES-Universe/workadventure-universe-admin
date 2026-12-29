@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, type GoalsHold } from '@/lib/brick-items';
+import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, ownAccountOf, type GoalsHold } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
@@ -21,8 +21,11 @@ export interface WaitingItem {
   kind: string;
   /** The person's own words for the task, shown to them only when they ask to see it. */
   words: string;
-  reason: GoalsHold | 'daily_runs';
+  /** `needs_go_on`: the Brick is on an AI account of theirs they have not said go on for, so it waits for their word, at no set time. */
+  reason: GoalsHold | 'daily_runs' | 'needs_go_on';
   eligibleAt: string | null;
+  /** With `needs_go_on`: that account's name, and what "Go on" sends back. */
+  goOn?: { account: string; key: string };
 }
 
 export interface GoalRun {
@@ -103,7 +106,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
         bot: { ...liveBrick, enabled: true },
         OR: [{ heldSince: { not: null } }, { nextDueAt: { lte: now } }],
       },
-      select: { id: true, botId: true, kind: true, words: true, heldSince: true, nextDueAt: true, bot: { select: { name: true, aiProviderRef: true, ownerId: true, aiModel: true } } },
+      select: { id: true, botId: true, kind: true, words: true, heldSince: true, heldGoOnRef: true, nextDueAt: true, bot: { select: { name: true, aiProviderRef: true, ownerId: true, aiModel: true } } },
       orderBy: { nextDueAt: 'asc' },
     }),
     runningExtra(personId, now),
@@ -118,17 +121,33 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   };
   const dailyFull = today >= brickLimits.runsPerDay;
   const freeDay = dailyFull ? await dayRunFreeAt(personId, now, brickLimits.runsPerDay) : null;
-  const waiting: WaitingItem[] = [];
+  // Who waits for the owner's word is asked once for each provider and model too, by the same rule as the list of a Brick's tasks
+  const accounts = new Map<string, Awaited<ReturnType<typeof ownAccountOf>>>();
+  const accountOf = async (bot: { aiProviderRef: string | null; ownerId: string | null; aiModel: string | null }) => {
+    const key = `${bot.aiProviderRef ?? ''}\n${bot.aiModel ?? ''}`;
+    if (!accounts.has(key)) accounts.set(key, await ownAccountOf(bot));
+    return accounts.get(key) as Awaited<ReturnType<typeof ownAccountOf>>;
+  };
+  const forWord: WaitingItem[] = [];
+  const forUsage: WaitingItem[] = [];
   for (const item of held) {
-    if (waiting.length === LISTED) break;
-    if (!(await onUniverse(item.bot))) continue;
+    if (forWord.length + forUsage.length >= LISTED && (forWord.length >= LISTED || item.heldSince === null)) continue;
+    const row = { itemId: item.id, brickId: item.botId, brickName: item.bot.name, kind: item.kind, words: item.words };
+    if (!(await onUniverse(item.bot))) {
+      // It was held on Universe AI and its Brick has since moved to an account of theirs: until "Go on" nothing hands it out
+      const own = item.heldSince ? await accountOf(item.bot) : null;
+      if (own && item.heldGoOnRef !== own.key) forWord.push({ ...row, reason: 'needs_go_on', eligibleAt: null, goOn: own });
+      continue;
+    }
     // The window or the share comes first, as it does when a run is handed out. A held item with room again is about to run: not waiting
     const reason = standing.hold ?? (dailyFull ? 'daily_runs' : null);
     if (!reason) continue;
     // With both used up, the later of the two is when it can run
     const eligible = reason === 'daily_runs' ? freeDay : freeDay && standing.resumesAt && freeDay > standing.resumesAt ? freeDay : standing.resumesAt;
-    waiting.push({ itemId: item.id, brickId: item.botId, brickName: item.bot.name, kind: item.kind, words: item.words, reason, eligibleAt: standing.noUsage ? null : eligible?.toISOString() ?? null });
+    forUsage.push({ ...row, reason, eligibleAt: standing.noUsage ? null : eligible?.toISOString() ?? null });
   }
+  // What needs their word comes first: it is the one thing here that only they can move
+  const waiting = [...forWord, ...forUsage].slice(0, LISTED);
 
   // A Brick whose own key is down and set to use Universe AI is counted here like any other
   const onOwnKey: { id: string; name: string }[] = [];

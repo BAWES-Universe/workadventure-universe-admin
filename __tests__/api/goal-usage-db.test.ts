@@ -60,7 +60,7 @@ run('goals and tasks on the Usage page', () => {
   afterAll(async () => {
     const bots = await prisma.bot.findMany({ where: { ownerId: { in: people } }, select: { id: true } });
     await prisma.botsAiUsage.deleteMany({ where: { botId: { in: bots.map((bot) => bot.id) } } });
-    await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [provider, `own-${tag}`, `dana-${tag}`, `pinned-${tag}`] } } });
+    await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: [provider, `own-${tag}`, `dana-${tag}`, `pinned-${tag}`, `first-${tag}`, `second-${tag}`, `yara-${tag}`] } } });
     await prisma.replyWindow.deleteMany({ where: { key: { in: people.map((id) => `ua:person:${id}`) } } });
     await prisma.user.deleteMany({ where: { id: { in: people } } });
     await prisma.$disconnect();
@@ -149,10 +149,60 @@ run('goals and tasks on the Usage page', () => {
     await openWindow(noor);
     await prisma.botsAiProvider.create({ data: { providerId: `own-${tag}`, name: `Own ${tag}`, type: 'openai', enabled: true, model: 'own-model', ownerId: noor.id } });
     await prisma.bot.update({ where: { id: noor.brickId }, data: { aiProviderRef: `own-${tag}` } });
-    await item(noor, { heldSince: new Date() });
+    // Nothing of theirs was held before the Brick moved, so nothing waits
+    await item(noor, { nextDueAt: new Date(Date.now() - 60_000) });
     await replies(noor, total, { keyOwnerId: noor.id });
     const now = await goalUsage(noor.id);
     expect(now).toMatchObject({ state: 'ok', waiting: [], split: { chat: 0, tasks: 0, inFlight: 0 }, ownKeyBricks: [{ id: noor.brickId, name: noor.brickName }] });
+  });
+
+  it('keeps a held task in the list while it waits for the person’s word on an account of theirs', async () => {
+    const tara = await person('tara');
+    await openWindow(tara);
+    await replies(tara, total);
+    const held = await item(tara, { heldSince: new Date() });
+    const account = (id: string, name: string) =>
+      prisma.botsAiProvider.create({ data: { providerId: id, name, type: 'openai', enabled: true, model: 'own-model', ownerId: tara.id } });
+    await account(`first-${tag}`, `First ${tag}`);
+    await account(`second-${tag}`, `Second ${tag}`);
+    const move = (ref: string) => prisma.bot.update({ where: { id: tara.brickId }, data: { aiProviderRef: ref } });
+    const row = async () => (await goalUsage(tara.id)).waiting;
+
+    // Before the switch it waits for Universe AI usage
+    expect(await row()).toEqual([expect.objectContaining({ itemId: held.id, reason: 'window_full' })]);
+    expect((await row())[0]).not.toHaveProperty('goOn');
+
+    // After it, it waits for their word, at no time it would run by itself
+    await move(`first-${tag}`);
+    expect(await row()).toEqual([
+      { itemId: held.id, brickId: tara.brickId, brickName: tara.brickName, kind: 'watch', words: 'Check my inbox', reason: 'needs_go_on', eligibleAt: null, goOn: { account: `First ${tag}`, key: `first-${tag}` } },
+    ]);
+
+    // A second account is named in its place, and a word for the first one no longer counts
+    await move(`second-${tag}`);
+    expect((await row())[0].goOn).toEqual({ account: `Second ${tag}`, key: `second-${tag}` });
+    const goOn = (onKey: string) => changeItem(tara.brickId, held.id, { action: 'run', userId: tara.uuid, key: randomUUID(), onKey });
+    expect(await goOn(`first-${tag}`)).toMatchObject({ ok: false, code: 'account_changed' });
+    expect(await row()).toHaveLength(1);
+
+    // After Go on it is no longer listed, and nothing done on their account counts as Universe AI use
+    const before = (await goalUsage(tara.id)).split;
+    expect(await goOn(`second-${tag}`)).toMatchObject({ ok: true });
+    expect(await row()).toEqual([]);
+    expect((await goalUsage(tara.id)).split).toEqual(before);
+  });
+
+  it('lists what needs the person’s word before what only waits for usage', async () => {
+    const yara = await person('yara');
+    await openWindow(yara);
+    await replies(yara, total);
+    const other = await createBrick({ ownerId: yara.id, name: `yara's other Brick` });
+    await prisma.bot.update({ where: { id: other.id }, data: { aiProviderRef: UNIVERSE_AI_REF } });
+    const waits = await item(yara, { heldSince: new Date(), nextDueAt: new Date(Date.now() - 2 * 60_000) });
+    const mine = await item(yara, { botId: other.id, heldSince: new Date() });
+    await prisma.botsAiProvider.create({ data: { providerId: `yara-${tag}`, name: `Yara ${tag}`, type: 'openai', enabled: true, model: 'own-model', ownerId: yara.id } });
+    await prisma.bot.update({ where: { id: other.id }, data: { aiProviderRef: `yara-${tag}` } });
+    expect((await goalUsage(yara.id)).waiting.map((one) => [one.itemId, one.reason])).toEqual([[mine.id, 'needs_go_on'], [waits.id, 'window_full']]);
   });
 
   it('goes on with what waits when the person says so and the Brick can run it, as the one run that was put off', async () => {
