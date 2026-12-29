@@ -1,5 +1,5 @@
 /**
- * Credit to be billed is outside the free-credit budget (Khalid, 27 Dec 2026), against a real database:
+ * Credit to be billed is outside the free-credit budget, against a real database:
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/billed-budget-db.test.ts
  */
 import { randomUUID } from 'node:crypto';
