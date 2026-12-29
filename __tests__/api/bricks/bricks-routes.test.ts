@@ -505,12 +505,32 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       });
     });
 
+    it('saves how long it answers, keeping the rest of the config, and refuses any other value', async () => {
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { behaviorConfig: { answerLength: 'full' } } }), params());
+      expect(response.status).toBe(200);
+      expect(db.bot.update).toHaveBeenLastCalledWith({
+        where: { id: BRICK_ID },
+        data: { behaviorConfig: { ...brick.behaviorConfig, answerLength: 'full' }, updatedById: SARA.id },
+      });
+      const refused = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { behaviorConfig: { answerLength: 'tiny' } } }), params());
+      expect(refused.status).toBe(400);
+    });
+
     it('turns Show app use off or on (the Apps screen), keeping the rest of the config as it stands', async () => {
       const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { behaviorConfig: { showToolCalls: false } } }), params());
       expect(response.status).toBe(200);
       expect(db.bot.update).toHaveBeenLastCalledWith({
         where: { id: BRICK_ID },
         data: { behaviorConfig: { ...brick.behaviorConfig, showToolCalls: false }, updatedById: SARA.id },
+      });
+    });
+
+    it.each(['match', 'short', 'full'])('saves the answer length "%s", keeping the rest of the config as it stands', async (answerLength) => {
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { behaviorConfig: { answerLength } } }), params());
+      expect(response.status).toBe(200);
+      expect(db.bot.update).toHaveBeenLastCalledWith({
+        where: { id: BRICK_ID },
+        data: { behaviorConfig: { ...brick.behaviorConfig, answerLength }, updatedById: SARA.id },
       });
     });
 
@@ -725,6 +745,8 @@ describe('PATCH /api/bricks/:id: what a Brick’s owner can change', () => {
     ['a voice', { voiceEnabled: true }],
     ['a behavior key that is not Behavior’s', { behaviorConfig: { apps: { chosen: 'x' } } }],
     ['Show app use that is not a true or false', { behaviorConfig: { showToolCalls: 'yes' } }],
+    ['an answer length there is no choice for', { behaviorConfig: { answerLength: 'long' } }],
+    ['subjects for answers, which are only asked for in chat', { behaviorConfig: { answerTopics: [] } }],
     ['a tool timeout', { toolTimeoutSeconds: 5 }],
   ])('refuses a save that names %s, and writes nothing', async (_what, extra) => {
     const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { name: 'Helper', ...extra } }), params());

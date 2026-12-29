@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
-const sql = readFileSync(path.join(__dirname, '../../prisma/migrations/20261223100000_artifact_name_on_link/migration.sql'), 'utf8')
+const sql = readFileSync(path.join(__dirname, '../../prisma/migrations/20261229150000_artifact_name_on_link/migration.sql'), 'utf8')
   .split('\n')
   .filter((line) => !line.startsWith('--'))
   .join('\n');
