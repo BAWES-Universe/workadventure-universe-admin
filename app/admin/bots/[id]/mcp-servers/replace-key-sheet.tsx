@@ -11,7 +11,8 @@ import { DEFAULT_KEY_HEADER, GOOGLE_KEY_HEADER, isGoogleApi } from '@/lib/mcp/ke
 import type { McpServer } from './app-card';
 import type { AppCardWords } from './app-card-words';
 
-type Outcome = 'refused' | 'accepted' | 'cant-tell' | 'silent' | null;
+/** `unchecked`: saved, with no result of a check to show. `unknown`: neither the save's answer nor the App could be read. */
+type Outcome = 'refused' | 'accepted' | 'cant-tell' | 'silent' | 'unchecked' | 'unknown' | null;
 
 const same = (a: string, b: string) => a.trim().toLowerCase() === b.toLowerCase();
 
@@ -32,11 +33,16 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
   const [error, setError] = useState<string | null>(null);
   const [typedKeyRefused, setTypedKeyRefused] = useState(false);
   const [saved, setSaved] = useState(false);
+  // An answer was lost: the card behind is read again on closing, whatever was found
+  const [lost, setLost] = useState(false);
+  // When the key was last saved, as read just before the save whose answer was lost
+  const [before, setBefore] = useState<string | null>(null);
 
   const google = apiKey && isGoogleApi(server.serverUrl);
   const suggest = google && !same(header, GOOGLE_KEY_HEADER);
   const changed = !!key.trim() || (apiKey && !!header.trim() && !same(header, start));
-  const finished = outcome === 'accepted' || outcome === 'cant-tell' || outcome === 'silent';
+  const finished = outcome === 'accepted' || outcome === 'cant-tell' || outcome === 'silent' || outcome === 'unchecked';
+  const close = () => onClose(saved || lost);
 
   const edit = (set: (value: string) => void) => (value: string) => {
     set(value);
@@ -44,10 +50,54 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
     setError(null);
   };
 
+  /** This App as Orbit has it now, or null when that can't be read. Asks Orbit only, never the App. */
+  async function readApp(): Promise<McpServer | null> {
+    try {
+      const { authenticatedFetch } = await import('@/lib/client-auth');
+      const response = await authenticatedFetch(`/api/bots/${botId}/mcp-servers`);
+      if (!response.ok) return null;
+      const list = (await response.json()) as McpServer[];
+      return list.find((one) => one.id === server.id) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function keptSaved() {
+    setSaved(true);
+    if (apiKey && header.trim()) setStart(header.trim());
+  }
+
+  /** The save's answer never arrived, and it may have been written all the same: the App says which. */
+  async function look(savedBefore: string | null) {
+    const now = await readApp();
+    if (!now) {
+      setOutcome('unknown');
+      return;
+    }
+    if ((now.reconnectedAt ?? null) === savedBefore) {
+      setOutcome(null);
+      setError(words.saveFailed);
+      return;
+    }
+    keptSaved();
+    // Only a check made since that save is about this key
+    const result = Date.parse(now.lastTestedAt ?? '') >= Date.parse(now.reconnectedAt ?? '') ? now.lastTestResult : null;
+    setOutcome(!result ? 'unchecked' : result.check === 'accepted' ? 'accepted' : result.success ? 'cant-tell' : 'silent');
+  }
+
+  async function lookAgain() {
+    setBusy(true);
+    await look(before);
+    setBusy(false);
+  }
+
   async function save() {
     setBusy(true);
     setOutcome(null);
     setError(null);
+    const known = await readApp();
+    const savedBefore = (known ? known.reconnectedAt : server.reconnectedAt) ?? null;
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch(`/api/bots/${botId}/mcp-servers/${server.id}/key`, {
@@ -56,14 +106,13 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
         body: JSON.stringify({ ...(key.trim() ? { key: key.trim() } : {}), ...(apiKey ? { header: header.trim() } : {}) }),
       });
       const data = await response.json().catch(() => null);
-      if (!response.ok || !data) {
-        setError(data?.code === 'needs-https' ? words.needsHttps : (data?.error ?? words.saveFailed));
+      // A server error can come after the key was written, so like an answer that can't be read it says nothing
+      if (!data || response.status >= 500 || (response.ok && typeof data.saved !== 'boolean')) throw new Error('unreadable');
+      if (!response.ok) {
+        setError(data.code === 'needs-https' ? words.needsHttps : (data.error ?? words.saveFailed));
         return;
       }
-      if (data.saved) {
-        setSaved(true);
-        if (apiKey && header.trim()) setStart(header.trim());
-      }
+      if (data.saved) keptSaved();
       // Not saved, though not refused: the app answered with an error, so nothing is known about the key
       if (!data.saved && data.check !== 'refused') {
         setError(key.trim() ? `${words.saveFailed} ${words.oldKeyKept}` : words.saveFailed);
@@ -75,18 +124,20 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
       } else if (data.check === 'accepted') setOutcome('accepted');
       else setOutcome(data.success ? 'cant-tell' : 'silent');
     } catch {
-      setError(words.saveFailed);
+      setLost(true);
+      setBefore(savedBefore);
+      await look(savedBefore);
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <Dialog open onOpenChange={(open) => !open && !busy && onClose(saved)}>
+    <Dialog open onOpenChange={(open) => !open && !busy && close()}>
       <DialogContent dir={arabic ? 'rtl' : undefined} lang={arabic ? 'ar' : undefined} className="content-start gap-0 sm:max-w-[430px]">
         <div className="flex items-center justify-between gap-3">
           <DialogTitle className="text-xl">{words.replaceKey}</DialogTitle>
-          <button type="button" aria-label={words.close} onClick={() => onClose(saved)} disabled={busy} className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-muted hover:bg-muted/70">
+          <button type="button" aria-label={words.close} onClick={close} disabled={busy} className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-muted hover:bg-muted/70">
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
@@ -98,7 +149,7 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
           className="grid min-w-0"
           onSubmit={(event) => {
             event.preventDefault();
-            if (changed && !busy && !finished) void save();
+            if (changed && !busy && !finished && outcome !== 'unknown') void save();
           }}
         >
           <Label htmlFor="replace-key" className="mb-2 mt-5 text-[15px] font-semibold">
@@ -155,14 +206,19 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
               </div>
             </div>
           )}
-          {(outcome === 'cant-tell' || outcome === 'silent') && (
+          {(outcome === 'cant-tell' || outcome === 'silent' || outcome === 'unchecked') && (
             <div role="status" className="mt-5 flex gap-3 rounded-2xl border border-amber-500/45 bg-amber-500/10 p-4">
               <CircleAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-300" aria-hidden="true" />
               <div>
                 <p className="text-[15px] font-semibold">{words.uncheckedTitle}</p>
-                <p className="mt-1 text-sm leading-snug">{outcome === 'silent' ? words.uncheckedSilent(server.name) : words.cantTell(server.name)}</p>
+                <p className="mt-1 text-sm leading-snug">{outcome === 'silent' ? words.uncheckedSilent(server.name) : outcome === 'unchecked' ? words.savedNotChecked : words.cantTell(server.name)}</p>
               </div>
             </div>
+          )}
+          {outcome === 'unknown' && (
+            <p role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">
+              {words.cantTellSaved}
+            </p>
           )}
           {error && (
             <p role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">
@@ -173,6 +229,11 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
           {finished ? (
             <Button type="button" className="mt-5 h-[52px] text-base" onClick={() => onClose(true)}>
               {words.done}
+            </Button>
+          ) : outcome === 'unknown' ? (
+            <Button type="button" className="mt-5 h-[52px] text-base" onClick={() => void lookAgain()} disabled={busy}>
+              {busy && <Loader2 className="animate-spin" aria-hidden="true" />}
+              {words.lookAgain}
             </Button>
           ) : (
             <Button type="submit" className="mt-5 h-[52px] text-base" disabled={!changed || busy}>

@@ -16,6 +16,21 @@ const STITCH: McpServer = {
   createdAt: '', updatedAt: '',
 };
 const noop = () => {};
+/** What the sheet reads: the key address answers from `saves` in turn, the list from `reads` (the last one stays). */
+function answers(saves: unknown[], reads: (Partial<McpServer> | null)[] = [{}]) {
+  fetcher.mockImplementation(async (url: string) => {
+    if (url.endsWith('/key')) {
+      const next = saves.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    }
+    const now = reads.length > 1 ? reads.shift() : reads[0];
+    if (!now) throw new Error('offline');
+    return { ok: true, status: 200, json: async () => [{ ...STITCH, ...now }] };
+  });
+}
+const said = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body });
+const sent = () => fetcher.mock.calls.filter(([url]) => String(url).endsWith('/key'));
 const card = (server: McpServer, arabic = false, onReplaceKey = noop) =>
   render(<AppCard server={server} words={arabic ? ar : en} arabic={arabic} testing={false} testBroke={false} signingIn={false} onTest={noop} onToggle={noop} onDelete={noop} onReplaceKey={onReplaceKey} onSignIn={noop} />);
 
@@ -77,7 +92,7 @@ it('reads right to left in Arabic', () => {
 });
 
 it('checks a new key before saving, says refused, then accepted after the header is changed', async () => {
-  fetcher.mockResolvedValueOnce({ ok: true, json: async () => ({ saved: false, check: 'refused', success: false }) });
+  answers([said({ saved: false, check: 'refused', success: false }), said({ saved: true, check: 'accepted', success: true })]);
   const closed = jest.fn();
   render(<ReplaceKeySheet botId="b1" server={STITCH} words={en} arabic={false} onClose={closed} />);
   const save = screen.getByRole('button', { name: 'Save and check' });
@@ -85,9 +100,8 @@ it('checks a new key before saving, says refused, then accepted after the header
   fireEvent.change(screen.getByLabelText('New key'), { target: { value: 'secret' } });
   fireEvent.click(save);
   expect(await screen.findByRole('alert')).toHaveTextContent('Stitch didn’t accept it. Change the header name above, then check again. The key you had is still saved.');
-  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ key: 'secret', header: 'X-API-Key' });
+  expect(JSON.parse(sent()[0][1].body)).toEqual({ key: 'secret', header: 'X-API-Key' });
 
-  fetcher.mockResolvedValueOnce({ ok: true, json: async () => ({ saved: true, check: 'accepted', success: true }) });
   fireEvent.click(screen.getByRole('button', { name: 'Use it' }));
   expect(screen.getByLabelText('Header name')).toHaveValue('X-Goog-Api-Key');
   fireEvent.click(screen.getByRole('button', { name: 'Save and check' }));
@@ -97,7 +111,7 @@ it('checks a new key before saving, says refused, then accepted after the header
 });
 
 it('says it could not save, not that the key was refused, when the app answered with an error', async () => {
-  fetcher.mockResolvedValueOnce({ ok: true, json: async () => ({ saved: false, success: false, error: 'Initialize error: something broke' }) });
+  answers([said({ saved: false, success: false, error: 'Initialize error: something broke' })]);
   render(<ReplaceKeySheet botId="b1" server={STITCH} words={en} arabic={false} onClose={jest.fn()} />);
   fireEvent.change(screen.getByLabelText('New key'), { target: { value: 'secret' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save and check' }));
@@ -164,9 +178,63 @@ it('offers no new sign-in when what was refused is a header sent in its place', 
 });
 
 it('says a typed key was rejected and the old one is kept', async () => {
-  fetcher.mockResolvedValueOnce({ ok: true, json: async () => ({ saved: false, check: 'refused', success: false }) });
+  answers([said({ saved: false, check: 'refused', success: false })]);
   render(<ReplaceKeySheet botId="b1" server={{ ...STITCH, serverUrl: 'https://tools.quaybakery.example/mcp' }} words={en} arabic={false} onClose={jest.fn()} />);
   fireEvent.change(screen.getByLabelText('New key'), { target: { value: 'secret' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save and check' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('Stitch rejected the new key. Your previous key is still saved.');
+});
+
+describe('when the answer to a save never arrives', () => {
+  const BEFORE = '2026-12-20T10:00:00.000Z';
+  const SAVED = '2026-12-29T10:00:00.000Z';
+  const open = (closed = jest.fn()) => {
+    render(<ReplaceKeySheet botId="b1" server={{ ...STITCH, reconnectedAt: BEFORE }} words={en} arabic={false} onClose={closed} />);
+    fireEvent.change(screen.getByLabelText('New key'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save and check' }));
+    return closed;
+  };
+  const checked = (check: 'accepted' | 'unchecked') => ({ reconnectedAt: SAVED, lastTestedAt: SAVED, lastTestResult: { success: true, toolCount: 2, toolNames: [], check } });
+
+  it.each([
+    ['the connection dropped', new Error('network')],
+    ['the server failed after writing', said({ error: 'Internal server error' }, 500)],
+    ['a gateway answered instead', { ok: false, status: 504, json: async () => Promise.reject(new Error('not JSON')) }],
+  ])('reads the App and shows it saved, with one save and no second check (%s)', async (_, answer) => {
+    answers([answer], [{ reconnectedAt: BEFORE }, checked('accepted')]);
+    const closed = open();
+    expect(await screen.findByRole('status')).toHaveTextContent('Your Brick can use Stitch now.');
+    expect(sent()).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    expect(closed).toHaveBeenCalledWith(true);
+  });
+
+  it.each([
+    ['nothing was checked since', { reconnectedAt: SAVED, lastTestedAt: BEFORE, lastTestResult: checked('accepted').lastTestResult }, en.savedNotChecked],
+    ['the check could not tell', checked('unchecked'), en.cantTell('Stitch')],
+  ])('never says it works when it was not checked (%s)', async (_, now, line) => {
+    answers([new Error('network')], [{ reconnectedAt: BEFORE }, now]);
+    open();
+    expect(await screen.findByRole('status')).toHaveTextContent(line);
+    expect(screen.getByRole('status')).not.toHaveTextContent(/accepted|can use/);
+  });
+
+  it('says it could not save when the request never arrived, and can be tried again', async () => {
+    answers([new Error('network')], [{ reconnectedAt: BEFORE }]);
+    const closed = open();
+    expect(await screen.findByRole('alert')).toHaveTextContent(en.saveFailed);
+    expect(screen.getByRole('button', { name: 'Save and check' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: en.close }));
+    expect(closed).toHaveBeenCalledWith(true);
+  });
+
+  it('says it cannot tell when the App cannot be read either, and looks again without saving again', async () => {
+    answers([new Error('network')], [null, null, checked('accepted')]);
+    open();
+    expect(await screen.findByRole('alert')).toHaveTextContent(en.cantTellSaved);
+    expect(screen.queryByRole('button', { name: 'Save and check' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: en.lookAgain }));
+    expect(await screen.findByRole('status')).toHaveTextContent('Your Brick can use Stitch now.');
+    expect(sent()).toHaveLength(1);
+  });
 });

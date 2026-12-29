@@ -85,6 +85,9 @@ export const en = {
   uncheckedTitle: 'Saved, not checked',
   uncheckedSilent: (app: string) => `Key saved. ${app} didn’t respond, so we couldn’t check it.`,
   saveFailed: 'Couldn’t save it. Try again.',
+  savedNotChecked: 'Key saved. It hasn’t been checked yet.',
+  cantTellSaved: 'Couldn’t tell whether the key was saved.',
+  lookAgain: 'Look again',
   needsHttps: 'This App’s address doesn’t start with https://, so a key can’t be sent to it.',
 };
 
@@ -169,5 +172,8 @@ export const ar: AppCardWords = {
   uncheckedTitle: 'حُفظ دون فحص',
   uncheckedSilent: (app) => `حُفظ المفتاح. لم يستجب تطبيق ${app}، لذا تعذّر التحقّق منه.`,
   saveFailed: 'تعذّر الحفظ. حاول مرة أخرى.',
+  savedNotChecked: 'حُفظ المفتاح. لم يُفحص بعد.',
+  cantTellSaved: 'تعذّر معرفة ما إذا حُفظ المفتاح.',
+  lookAgain: 'تحقّق مرة أخرى',
   needsHttps: 'عنوان هذا التطبيق لا يبدأ بـ https://، لذا لا يمكن إرسال مفتاح إليه.',
 };
