@@ -23,6 +23,8 @@ import { Prisma } from '@prisma/client';
 import { recheckIfDue } from '@/lib/ai-key-health';
 import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
 import { PAID_BY_UNIVERSE_SQL, paidByUniverse, changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, markAsked, readItem, runReportSchema, wakeWaitingItems, type NewItemInput } from '@/lib/brick-items';
+import { extraLotPrefix } from '@/lib/extra-room';
+import { skippedRuns } from '@/lib/usage-waits';
 import { recordGrant } from '@/lib/meter-grants';
 import { checkReplyAllowance, windowStart } from '@/lib/reply-limits';
 
@@ -1341,13 +1343,17 @@ run('goals and tasks, in a real database', () => {
     it('a notice kept back outside its hours never keeps another from being sent again', async () => {
       // Only this test's waits, so the batch of one below is decided by them alone
       await prisma.brickItem.deleteMany({ where: { ownerId: { in: people } } });
+      await prisma.$executeRaw`DELETE FROM usage_waits`;
+      // "Used up" is told once per person, so the two are two people's
       const rima = await person('gsrima-hours');
+      const omar = await person('gsomar-hours');
       const night = await set(rima, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:05' } });
-      const plain = await set(rima, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      const plain = await set(omar, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       await usage(rima, 9, 'task');
+      await usage(omar, 9, 'task');
       await claimWork(at(HOUR + 2 * MIN));
       // The one with hours has waited longest
-      await prisma.brickItem.update({ where: { id: plain.id }, data: { heldSince: at(HOUR + 3 * MIN) } });
+      await prisma.$executeRaw`UPDATE usage_waits SET started_at=${at(0)} WHERE person_id=${rima.id}`;
       expect((await claimWork(at(HOUR + 13 * MIN), 1, 1)).held.map((one) => one.itemId)).toEqual([plain.id]);
       expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: night.id } })).heldSince).not.toBeNull();
     });
@@ -1613,6 +1619,35 @@ run('goals and tasks, in a real database', () => {
       await prisma.botsAiProvider.create({ data: { providerId: keyId, name: 'Mine', type: 'openai', enabled: true, ownerId: who.id, ...data } });
       await prisma.bot.update({ where: { id: who.brickId }, data: { aiProviderRef: keyId } });
     }
+
+    it('counts the runs a check with hours missed, not the nights it never runs in', () => {
+      const cadence = { type: 'every' as const, minutes: 60, from: '09:00', to: '17:00' };
+      expect(skippedRuns([{ due: '2026-11-12T10:00:00Z', kind: 'watch', cadence, zone: 'UTC' }], new Date('2026-11-13T10:00:00Z'))).toBe(9);
+      expect(skippedRuns([{ due: '2026-11-12T10:00:00Z', kind: 'watch', cadence: { type: 'every', minutes: 60 }, zone: 'UTC' }], new Date('2026-11-13T10:00:00Z'))).toBe(24);
+    });
+
+    it('someone with no number who was given goals usage is let through', async () => {
+      const gsgift = await person('gsgift-none');
+      await ownNumber(gsgift, null);
+      const watch = await set(gsgift, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await prisma.appSetting.create({ data: { key: extraLotPrefix(gsgift.id, 'goals', at(0)) + randomUUID(), updatedById: gsgift.id, value: { at: at(0).toISOString(), expiresAt: at(5 * DAY).toISOString(), amount: 9 } } });
+      expect((await goalsRoom(gsgift.id, at(HOUR))).ok).toBe(true);
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id)).toHaveLength(1);
+    });
+
+    it('usage back outside a check’s hours ends the waiting notice then, and it is said back inside them', async () => {
+      const gsback = await person('gsback-hours');
+      const watch = await set(gsback, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:05' } });
+      await usage(gsback, 9, 'task');
+      const mine = (work: { held: { itemId: string; type?: string }[] }) => work.held.filter((one) => one.itemId === watch.id);
+      expect(mine(await claimWork(at(HOUR + 2 * MIN), 1000))).toMatchObject([{ type: 'held' }]);
+      await recordGrant({ personId: gsback.id, settlement: 'gift', startsAt: at(0), endsAt: at(40 * HOUR), givenById: gsback.id, grantKey: `gsback-${randomUUID()}`, noLimit: true });
+      // 10:30, after its hours: the wait is over, and nothing is said until morning
+      expect(mine(await claimWork(at(HOUR + 30 * MIN), 1000))).toEqual([]);
+      const waits = await prisma.$queryRaw<{ ended_by: string | null }[]>`SELECT ended_by FROM usage_waits WHERE person_id=${gsback.id} AND product='goals'`;
+      expect(waits).toEqual([{ ended_by: 'reset' }]);
+      expect(mine(await claimWork(at(23 * HOUR + MIN), 1000))).toMatchObject([{ type: 'back' }]);
+    });
 
     it('a wait picked up late, outside the check’s hours, is the same wait and is not said again', async () => {
       const lina = await person('gslina-late');

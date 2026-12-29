@@ -30,7 +30,8 @@ export function skippedRuns(entries: Entry[], end: Date) {
     const {cadence,zone} = entry;
     let due: Date | null = new Date(entry.due);
     if (due >= end) return total;
-    if (cadence?.type === 'every') {
+    // Round the clock, the runs are evenly spaced. A check that keeps to hours is stepped through: its nights are not runs
+    if (cadence?.type === 'every' && !hasHours(cadence)) {
       const next = nextDue(cadence,zone,due,due);
       return total + (next ? Math.ceil((end.getTime()-due.getTime())/(next.getTime()-due.getTime())) : 1);
     }

@@ -858,7 +858,9 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
   if (extra?.noLimit) return { ok: true };
   const total = (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1);
   // A person with none has none with or without a window running (`resumesAt` is only when it is looked at again)
-  if (total <= 0) return { ok: false, resumesAt: new Date(now.getTime() + windowHours * 60 * MINUTE), noUsage: true };
+  // A goals gift a super admin gave is usage too: someone with no number of their own has what they were given
+  const gift = await extraRoom(db, ownerId, 'goals', now);
+  if (total <= 0 && gift <= 0) return { ok: false, resumesAt: new Date(now.getTime() + windowHours * 60 * MINUTE), noUsage: true };
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });
   const ends = window ? new Date(window.startedAt.getTime() + windowHours * 60 * MINUTE) : null;
   // No window, or one that has ended, has nothing counted in it
@@ -882,7 +884,6 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
   const used = Number(rows[0]?.counted ?? 0) + inFlight;
   const byTasks = Number(rows[0]?.counted_tasks ?? 0) - Number(rows[0]?.own_tasks ?? 0) + inFlight;
   const share = Math.max(1, Math.floor((total * goalsShare) / 100));
-  const gift = await extraRoom(db, ownerId, 'goals', now);
   return used >= total + gift || byTasks >= share + gift ? { ok: false, resumesAt: ends } : { ok: true };
 }
 
@@ -1141,6 +1142,12 @@ export async function wakeWaitingItems(ownerId: string, now: Date = new Date()):
   } catch (error) {
     console.error('[BrickItems] Could not wake waiting items:', error instanceof Error ? error.message : 'unknown');
   }
+}
+
+/** Usage is back: the person's waiting notice is over once none of their other items still waits for it. */
+async function endWaitIfLast(tx: Tx, ownerId: string, now: Date) {
+  const another = await tx.brickItem.findFirst({ where: { ownerId, state: 'on', heldSince: { not: null }, heldNoUsage: false }, select: { id: true } });
+  if (!another) await endUsageWait(tx, ownerId, 'goals', 'reset', now);
 }
 
 /**
@@ -1440,14 +1447,23 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           const next = item.regularDueAt && item.regularDueAt.getTime() > now.getTime() ? item.regularDueAt : nextDue(windowed, item.timeZone, item.regularDueAt ?? dueAt, now);
           // A wait already under way goes on while its reason still holds: cleared here, the owner would be told of it a second time
           let waits = false;
+          let none = false;
+          let back = true;
           if (item.heldSince !== null) {
             const bot = await tx.bot.findUniqueOrThrow({ where: { id: item.botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } });
             if (await paidByUniverse(tx, bot)) {
               const room = await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id);
               waits = !room.ok && !!room.noUsage === item.heldNoUsage;
+              none = !room.ok && !!room.noUsage;
+              back = room.ok;
             }
           }
           await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...NOT_SNOOZED, ...(waits ? {} : NOT_HELD) } });
+          // Usage that is back at night ends the person's waiting notice then, not at the time it first named
+          if (item.heldSince !== null && !waits) {
+            if (none) await endUsageWait(tx,item.ownerId,'goals','removed',now);
+            else if (back) await endWaitIfLast(tx,item.ownerId,now);
+          }
           return null;
         }
 
@@ -1492,8 +1508,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // There is room: the wait is over, whether or not this check goes on to run (the runs a day below can still hold it back)
         if (item.heldSince !== null) {
           await tx.brickItem.update({ where: { id }, data: NOT_HELD });
-          const another = await tx.brickItem.findFirst({where:{ownerId:item.ownerId,state:'on',heldSince:{not:null},heldNoUsage:false},select:{id:true}});
-          if (!another) await endUsageWait(tx,item.ownerId,'goals','reset',now);
+          await endWaitIfLast(tx,item.ownerId,now);
         }
 
         // Runs a day: what Universe AI runs for watches, schedules and goals together, per person. A reminder is fixed text with no AI and never uses
