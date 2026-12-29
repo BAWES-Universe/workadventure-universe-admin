@@ -1,3 +1,4 @@
+import { makeYourPlace } from '@/lib/your-place';
 import { prisma } from './db';
 import { validateAccessToken } from './oidc';
 import { sessionStore } from './session-store';
@@ -46,6 +47,7 @@ export async function exchangeOidcAccessToken(accessToken: string): Promise<Sess
     }
   }
 
+  const signingUp = !user || user.isGuest;
   if (user) {
     user = await prisma.user.update({
       where: { id: user.id },
@@ -56,6 +58,8 @@ export async function exchangeOidcAccessToken(accessToken: string): Promise<Sess
       data: { uuid: subject, email, name: suggestedName, isGuest: false },
     });
   }
+
+  if (signingUp) await makeYourPlace(user);
 
   const created = await sessionStore.createSession({
     userId: user.id,

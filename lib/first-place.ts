@@ -20,7 +20,7 @@ const WORLD_SELECT = {
 export type OwnWorld = Prisma.WorldGetPayload<{ select: typeof WORLD_SELECT }>;
 
 /** A first name to call a place by. Never from an email address: names of places are seen by others. */
-function calledBy(name: string | null | undefined): string | null {
+export function calledBy(name: string | null | undefined): string | null {
   const first = name?.trim().split(/\s+/)[0] ?? '';
   return first && !first.includes('@') ? first.slice(0, 40) : null;
 }
@@ -39,6 +39,8 @@ async function freeUniverseSlug(tx: Prisma.TransactionClient, name: string | nul
 export async function ownWorld(
   user: { id: string; name?: string | null },
   db: PrismaClient = prisma,
+  // Only a world in a universe they own: a place of their own never goes into somebody else's.
+  { ownedOnly = false }: { ownedOnly?: boolean } = {},
 ): Promise<OwnWorld> {
   return db.$transaction(
     async (tx) => {
@@ -46,7 +48,10 @@ export async function ownWorld(
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`first-place:${user.id}`}, 0))`;
       const world = await tx.world.findFirst({
         where: {
-          OR: [{ universe: { ownerId: user.id } }, { members: { some: { userId: user.id, tags: { has: 'admin' } } } }],
+          OR: [
+            { universe: { ownerId: user.id } },
+            ...(ownedOnly ? [] : [{ members: { some: { userId: user.id, tags: { has: 'admin' } } } }]),
+          ],
         },
         orderBy: { createdAt: 'asc' },
         select: WORLD_SELECT,

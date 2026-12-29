@@ -1,0 +1,29 @@
+/** The door to Headquarters in somebody's place. Loaded only when such a room gets its first map file. */
+import { startRoomPath } from './system-user';
+
+// The spot on the Quiet Observatory the door stands on: open floor beside where people arrive, not in their way.
+const PLACE_MAP_FOLDER = '/research-observatory/';
+const DOOR_AT = { x: 920, y: 672, width: 79, height: 32 };
+
+/** What a place's first map file starts with: the door to Headquarters, where the map is still the one it fits. */
+export function placeAreas(mapUrl: string): unknown[] {
+  const headquarters = startRoomPath();
+  if (!headquarters || !mapUrl.includes(PLACE_MAP_FOLDER)) return [];
+  return [
+    {
+      id: crypto.randomUUID(),
+      name: 'Door to Headquarters',
+      ...DOOR_AT,
+      visible: true,
+      properties: [
+        {
+          id: crypto.randomUUID(),
+          type: 'exit',
+          url: `/${headquarters}`,
+          areaName: '',
+          door: { style: 'butterfly', size: 'm', label: 'Headquarters' },
+        },
+      ],
+    },
+  ];
+}

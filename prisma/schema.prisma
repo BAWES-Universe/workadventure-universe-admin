@@ -572,6 +572,8 @@ model Room {
   wamUrl      String?  @map("wam_url") // WAM file URL in map-storage (created via PUT)
   templateMapId String? @map("template_map_id") // Reference to template map if created from template
   authenticationMandatory Boolean @default(false) @map("authentication_mandatory")
+  // The private place somebody was given when they signed up: its first map file gets a door to Headquarters.
+  isPlace     Boolean  @default(false) @map("is_place")
   isPublic    Boolean  @default(true) @map("is_public")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")

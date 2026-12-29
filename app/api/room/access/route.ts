@@ -1,3 +1,4 @@
+import { makeYourPlace, PLACE_OWNER_TAG } from '@/lib/your-place';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { requireAuth, getClientIp } from '@/lib/auth';
@@ -136,6 +137,7 @@ export async function GET(request: NextRequest) {
               isGuest: false,
             },
           });
+          if (!isBotIdentifier(finalUuid)) await makeYourPlace(user);
           // Update userName and userEmail from created user record (prefer user record)
           if (user) {
             userName = user.name || userName;
@@ -170,10 +172,13 @@ export async function GET(request: NextRequest) {
           }
           
           if (Object.keys(updateData).length > 0) {
+            const wasGuest = user.isGuest;
             user = await prisma.user.update({
               where: { id: user.id },
               data: updateData,
             });
+            // A guest who signs up is a new account too.
+            if (wasGuest && !isBotIdentifier(finalUuid)) await makeYourPlace(user);
           }
           // Update userName and userEmail from user record (prefer user record)
           if (user) {
@@ -278,7 +283,7 @@ export async function GET(request: NextRequest) {
         return NextResponse.json(error, { status: 404 });
       }
       
-      let roomData: { id: string; isPublic: boolean } | null = await prisma.room.findFirst({
+      let roomData: { id: string; isPublic: boolean; isPlace?: boolean } | null = await prisma.room.findFirst({
         where: {
           slug: room,
           worldId: worldData.id,
@@ -651,7 +656,11 @@ export async function GET(request: NextRequest) {
         // Only for somebody signed in whose token we verified: an identifier somebody only presents (a guest's, or an
         // account's they never proved) gets no id (#408).
         ...(verifiedUserId ? { userId: verifiedUserId } : {}),
-        tags: verifiedTags,
+        // The game shows the "this is your place" card to the person it was made for, and to nobody else.
+        tags:
+          roomData.isPlace && verifiedUserId && worldData.universe.ownerId === verifiedUserId
+            ? [...verifiedTags, PLACE_OWNER_TAG]
+            : verifiedTags,
         visitCardUrl: visitCardUrl,
         isCharacterTexturesValid: isTexturesValid,
         characterTextures: finalTextures,
