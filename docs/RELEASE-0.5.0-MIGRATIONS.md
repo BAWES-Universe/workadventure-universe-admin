@@ -69,8 +69,8 @@ async function main() {
 
     // The name the server keeps a room under, worked out from its address the way the server does it.
     const keyOf = (wamUrl: string) => {
-        // Orbit can hold an old address with no host in it: read it against the public address.
-        const url = new URL(wamUrl, publicUrl);
+        // Orbit can hold an old address with no host in it: read it against the public address, taken as a folder.
+        const url = new URL(wamUrl, publicUrl.replace(/\/?$/, "/"));
         return mapPathUsingDomainWithPrefix(url.pathname, url.hostname);
     };
     const rows = await lines("/tmp/orbit-rooms.tsv");
