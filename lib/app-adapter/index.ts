@@ -1,3 +1,4 @@
+import { reportProviderLimit } from '@/lib/app-route-events';
 import { createComposioAdapter } from '@/lib/app-adapter/composio';
 import { authConfigFor } from '@/lib/app-adapter/settings';
 import { AdapterError, type ReadyMadeAdapter } from '@/lib/app-adapter/types';
@@ -19,7 +20,11 @@ export function getAdapter(): ReadyMadeAdapter | null {
   if (override !== undefined) return override;
   const apiKey = process.env.COMPOSIO_API_KEY?.trim();
   if (!apiKey) return null;
-  return createComposioAdapter({ apiKey, authConfigFor });
+  return createComposioAdapter({
+    apiKey, authConfigFor,
+    // Do not replace an accepted call's evidence if the alert could not be saved.
+    onAccountLimit: () => reportProviderLimit().catch(() => console.error('[Apps] Could not save the provider limit alert.')),
+  });
 }
 
 export const adapterIsOn = (): boolean => getAdapter() !== null;

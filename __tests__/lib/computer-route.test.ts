@@ -3,11 +3,14 @@ import { RATE_MICROS, ZDR_ADD_ON_MICROS } from '@/lib/composio-rates';
 import { keptDiskMonthMicros } from '@/lib/agent37/rates';
 import { prisma } from '@/lib/db';
 import { routeForRun } from '@/lib/app-routes';
+import { selectionForBrick } from '@/lib/app-selection';
 
 jest.mock('@/lib/db', () => ({
-  prisma: { botMcpServer: { findMany: jest.fn() }, appSetting: { findUnique: jest.fn() }, $queryRaw: jest.fn() },
+  prisma: { botMcpServer: { findFirst: jest.fn() }, appSetting: { findUnique: jest.fn() }, $queryRaw: jest.fn() },
 }));
 jest.mock('@/lib/app-routes', () => ({ routeForRun: jest.fn() }));
+// Which connection a Brick uses has its own tests; here the one quick connection is the selected one
+jest.mock('@/lib/app-selection', () => ({ selectionForBrick: jest.fn() }));
 
 describe('the App spending check before starting a Computer job', () => {
   const plan = () => routeJob({ botId: 'bot', personId: 'owner', hasMachine: true, awakeMicrosPerMinute: 110, plan: { app: 'Notion', steps: 2.5 } });
@@ -20,10 +23,13 @@ describe('the App spending check before starting a Computer job', () => {
     }));
   }
   function connect(connectKind: 'setup' | 'key') {
-    (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([{
+    (selectionForBrick as jest.Mock).mockResolvedValue({
+      routes: [{ serverId: 'grant', name: 'Notion', key: 'notion', quick: true, selected: true, failure: null, members: ['grant'] }],
+    });
+    (prisma.botMcpServer.findFirst as jest.Mock).mockResolvedValue({
       name: 'Notion',
       connection: { source: 'ready_made', name: 'Notion', providerToolkit: 'notion', providerConfirmedAt: new Date(), connectKind },
-    }]);
+    });
   }
   beforeEach(() => {
     jest.clearAllMocks();

@@ -185,9 +185,9 @@ describe('offerableForBrick', () => {
       state.readyMade = [{ key: 'exa', name: 'Exa', enabled: true }, { key: 'tavily', name: 'Tavily', enabled: true }, { key: 'gmail', name: 'Gmail', enabled: true }];
       state.added = [{ name: 'My search', serverUrl: 'https://mcp.exa.ai/mcp', connected: true }, { name: 'Tavily', serverUrl: 'https://example.org/sse', connected: true }];
       expect((await offerableForBrick('brick', 'u'))!.map((app) => app.key)).toEqual(['gmail']);
-      // A ready-made copy they already connected is still shown as it is
+      // A connected alternative needs an explicit choice too
       state.rows = [row({ providerToolkit: 'exa', connected: true, source: 'ready_made', providerConfirmedAt: new Date() })];
-      expect((await offerableForBrick('brick', 'u'))!.map((app) => app.key)).toEqual(['exa', 'gmail']);
+      expect((await offerableForBrick('brick', 'u'))!.map((app) => app.key)).toEqual(['gmail']);
     });
 
     it('never suggests a listed App they only have by their own link or key, and still shows one they connected from the list', async () => {
@@ -205,15 +205,15 @@ describe('offerableForBrick', () => {
       expect((await offerableForBrick('brick', 'u'))!.map((app) => app.key)).toEqual(['exa-search']);
     });
 
-    it('still suggests the App when their own copy does not work (signed out, or the key stopped working)', async () => {
+    it('holds alternatives for an explicit choice when the own copy fails (signed out, or the key stopped working)', async () => {
       state.readyMade = [{ key: 'exa', name: 'Exa', enabled: true }];
       state.added = [{ name: 'Exa', serverUrl: 'https://mcp.exa.ai/mcp', connected: false }];
-      expect((await offerableForBrick('brick', 'u'))!.map((app) => app.key)).toEqual(['exa']);
+      expect((await offerableForBrick('brick', 'u'))!.map((app) => app.key)).toEqual([]);
       // A link App with a key counts as connected whatever its key does: what the bot server saw (a refused key, no answer) tells a broken one
       state.added = [{ name: 'Exa', serverUrl: 'https://mcp.exa.ai/mcp', connected: true, signInLostAt: new Date() }];
-      expect((await offerableForBrick('brick', 'u'))!.map((app) => app.key)).toEqual(['exa']);
+      expect((await offerableForBrick('brick', 'u'))!.map((app) => app.key)).toEqual([]);
       state.added = [{ name: 'Exa', serverUrl: 'https://mcp.exa.ai/mcp', connected: true, noAnswerAt: new Date() }];
-      expect((await offerableForBrick('brick', 'u'))!.map((app) => app.key)).toEqual(['exa']);
+      expect((await offerableForBrick('brick', 'u'))!.map((app) => app.key)).toEqual([]);
     });
 
     it('still suggests other Apps: a word every address has, or a short one, names nothing', async () => {

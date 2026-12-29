@@ -3,6 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { providerPause, resumeProvider } from '@/lib/app-route-events';
 import { windDownWords } from '@/lib/capability-pause-words';
 import { CAPABILITIES, getCapabilityPauses, pauseCapability, pauseReasonWords, resumeCapability, type Capability } from '@/lib/capability-pause';
 import { liftWindDown, windDownStatus } from '@/lib/computer';
@@ -48,7 +49,7 @@ async function answer() {
       ...(key === 'computers' ? { jobsLeft: wind.jobsLeft, machinesLeft: wind.machinesLeft } : {}),
     };
   });
-  return { capabilities };
+  return { capabilities, providerLimit: await providerPause() };
 }
 
 export async function GET(request: NextRequest) {
@@ -66,7 +67,13 @@ export async function POST(request: NextRequest) {
   try {
     const by = await superAdmin(request);
     if (!by) return NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
-    const parsed = bodySchema.safeParse(await request.json().catch(() => null));
+    const body: unknown = await request.json().catch(() => null);
+    const checked = z.object({ checkedProviderLimit: z.string() }).strict().safeParse(body);
+    if (checked.success) {
+      if (!(await resumeProvider(by.id, checked.data.checkedProviderLimit))) return NextResponse.json({ error: 'This pause has changed. Check it again.' }, { status: 409 });
+      return NextResponse.json(await answer(), noStore);
+    }
+    const parsed = bodySchema.safeParse(body);
     if (!parsed.success) return NextResponse.json({ error: 'Say which one ("instant", "apps" or "computers") and "pause" or "resume"' }, { status: 400 });
     const { capability, action } = parsed.data;
     if (action === 'pause') {

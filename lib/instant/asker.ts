@@ -1,8 +1,7 @@
 import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { brickOwnRowsOf, isOwnApp, ownCopyWorks, ownGrantsOf, sameApp } from '@/lib/app-same';
-import { connectedState } from '@/lib/app-connections';
+import { brickOwnRowsOf, isOwnApp, ownGrantsOf, sameApp } from '@/lib/app-same';
 import { INSTANT_APPS } from '@/lib/instant/values';
 
 /**
@@ -31,21 +30,15 @@ export function researchCoveredBy(own: readonly { name: string; serverUrl: strin
   return covered;
 }
 
-/**
- * The research Apps this Brick's owner has their OWN copy of, switched on for this Brick and working, by the one rule of lib/app-same.ts:
- * ownGrantsOf (their link, a listed App or their key; never a ready-made one, which Universe pays for too) and brickOwnRowsOf (an App added
- * straight on the Brick). Their own copy always wins: the Universe-paid version of that App is then neither offered to this Brick nor run, so
- * the Brick uses the owner's own account, which Universe never meters or limits. One that cannot work right now (not connected, a refused
- * sign-in or key, a server that did not answer) does not count, so the Brick is never left with no way to search.
- */
+/** An enabled own connection, including a failed one, prevents automatic use of Instant Apps. */
 export async function brickOwnResearch(botId: string): Promise<Set<string>> {
-  const [grants, rows] = await Promise.all([ownGrantsOf(botId, (own) => connectedState(own).connected), brickOwnRowsOf(botId)]);
+  const [grants, rows] = await Promise.all([ownGrantsOf(botId), brickOwnRowsOf(botId)]);
   return researchCoveredBy([...grants, ...rows]);
 }
 
 /**
  * The research Apps on for this Brick: every App of the table, on for every Brick's owner by default with nothing to connect and no switch,
- * except one the Brick has the owner's own working copy of (then theirs is used instead). Who may run it (only the owner, on their own Brick,
+ * except one the Brick has the owner's own copy of (then theirs is used instead). Who may run it (only the owner, on their own Brick,
  * in its own chat) is checked by the caller.
  */
 export async function brickApps(botId: string): Promise<Set<string>> {
@@ -54,13 +47,13 @@ export async function brickApps(botId: string): Promise<Set<string>> {
 }
 
 /**
- * The research Apps a person has their own working copy of (any own App of theirs, whichever Bricks use it), for the Apps page: an App they
+ * The research Apps a person has their own copy of (any own App of theirs, whichever Bricks use it), for the Apps page: an App they
  * connected themselves is listed there under Connected, so the Universe-paid version of it is not listed beside it. The same rule as above.
  */
 export async function personOwnResearch(personId: string): Promise<Set<string>> {
   const connections = await prisma.appConnection.findMany({ where: { ownerId: personId } });
   return researchCoveredBy(
-    connections.filter((connection) => isOwnApp(connection) && ownCopyWorks(connectedState(connection).connected, connection)).map((connection) => ({ name: connection.name, serverUrl: connection.serverUrl })),
+    connections.filter((connection) => isOwnApp(connection)).map((connection) => ({ name: connection.name, serverUrl: connection.serverUrl })),
   );
 }
 

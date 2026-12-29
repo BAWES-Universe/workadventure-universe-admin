@@ -158,20 +158,20 @@ run('choosing the way by expected cost, in a real database', () => {
       expect(await startJob(plan, NOW)).toMatchObject({ ok: true });
     });
 
-    it('never takes an own copy the bot server saw fail (a refused key, or no answer) over a working ready-made one', async () => {
+    it('never substitutes quick connect when the selected App fails', async () => {
       const person = await sara();
       await connect(person.id, person.brickId, { name: 'Exa', toolkit: 'exa' });
       await connectOwn(person.id, person.brickId, 'My search', 'https://mcp.exa.ai/mcp');
       const plan = { botId: person.brickId, personId: person.id, title: 'Look it up', plan: { app: 'Exa', steps: 3 } };
       expect(await startJob(plan, NOW)).toEqual({ ok: false, reason: 'cheaper_route', app: 'My search' });
-      // Its key refused: the ready-made one is the way again
+      // A refusal must not make the paid connection eligible
       await prisma.appConnection.updateMany({ where: { ownerId: person.id, source: 'link' }, data: { signInLostAt: NOW, signInLostStatus: 401 } });
-      expect(await startJob(plan, NOW)).toEqual({ ok: false, reason: 'cheaper_route', app: 'Exa' });
+      expect(await connectedApp(person.brickId, 'Exa')).toBeNull();
       // Mended, then its server stops answering on this Brick: the same
       await prisma.appConnection.updateMany({ where: { ownerId: person.id, source: 'link' }, data: { signInLostAt: null, signInLostStatus: null } });
       expect(await startJob(plan, NOW)).toEqual({ ok: false, reason: 'cheaper_route', app: 'My search' });
       await prisma.botMcpServer.updateMany({ where: { botId: person.brickId, connection: { source: 'link' } }, data: { noAnswerAt: NOW } });
-      expect(await startJob(plan, NOW)).toEqual({ ok: false, reason: 'cheaper_route', app: 'Exa' });
+      expect(await connectedApp(person.brickId, 'Exa')).toBeNull();
   });
   });
 

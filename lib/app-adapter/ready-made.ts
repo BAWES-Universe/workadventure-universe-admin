@@ -19,6 +19,7 @@ import { linkEvidence, useEvidence as directEvidence, linkJson } from '@/lib/app
 import { answerCodeJobCall, boundAppAnswer, isCodeJobTool, sandboxRefusal, withCodeJobTools } from '@/lib/workbench/link';
 import { touchesSandbox } from '@/lib/workbench/values';
 import { getGitHubApp } from '@/lib/github/app';
+import { providerPause, PROVIDER_PAUSE } from '@/lib/app-route-events';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { routeForRun, type RunRoute } from '@/lib/app-routes';
 import type { OwnAppVersion } from '@/lib/app-routes/own-versions';
@@ -57,7 +58,7 @@ export async function listReadyMadeForPerson(ownerId: string): Promise<{ key: st
  */
 export async function connectReadyMade(ownerId: string, key: string, returnUrl: string): Promise<{ id: string; redirectUrl: string | null; created: boolean } | { needsSetup: true } | null> {
   const adapter = getAdapter();
-  if (!adapter) return null;
+  if (!adapter || await providerPause()) return null;
   const app = await resolveOnApp(key);
   if (!app) return null;
   // Once Universe's own GitHub App is made, no NEW ready-made GitHub connection is started (game #2041); an older one is still
@@ -169,6 +170,7 @@ const FIELDS_MAX = 10;
 export async function connectReadyMadeWithKey(ownerId: string, key: string, fields: unknown): Promise<KeyConnectOutcome> {
   const adapter = getAdapter();
   if (!adapter?.connectWithKey) return { status: 'gone' };
+  if (await providerPause()) return { status: 'unavailable' };
   const app = await resolveOnApp(key);
   if (!app) return { status: 'gone' };
   if (app.connect !== 'key') return { status: 'wrong_kind' };
@@ -391,6 +393,15 @@ const LINK_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/
  * their own signed-in connection and Brick only. A `tools/call` is a use: it needs a call id and is written to the meter first, once
  * for each call id (this is also how the provider's code sandbox runs, as an action of the link). Nothing else is passed on.
  */
+async function blockedByAccount(input: { botId: string; callId: string | null }) {
+  if (!(await providerPause())) return null;
+  // A previously admitted call is never reported as safe to send again.
+  if (input.callId && await prisma.meterEvent.findUnique({ where: { eventId: `app:${input.botId}:${input.callId}` }, select: { id: true } })) {
+    return { status: 'already_asked' } as const;
+  }
+  return { status: 'paused' } as const;
+}
+
 export async function linkReadyMade(input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null }): Promise<ReadyMadeLinkOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
@@ -401,6 +412,13 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: 'ready_made' } });
   if (!connection || !connection.providerToolkit) return { status: 'gone' };
   if (!(await appIsOn(connection.providerToolkit))) return { status: 'off' };
+  const toolkit = connection.providerToolkit;
+  const route = await routeForRun(toolkit);
+  if (route.provider === 'universe' && !route.own) return { status: 'unavailable' };
+  if (route.provider === 'composio') {
+    const held = await blockedByAccount(input);
+    if (held) return held;
+  }
   // A connection that names no account, whose whole call is one of the link's two look-ups (they reach no account, see LINK_LOOKUPS): answered
   // even while it does not read connected (a refusal below cleared that once its App came to need a sign-in), so a Brick can still find the
   // App's actions. Everything else on it, a run of any action included, still needs it connected, and is refused below as before.
@@ -412,9 +430,6 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   // action that is Off never runs and is never shown. Opening a session needs none of it.
   const judge = method === 'tools/call' || method === 'tools/list' ? await actionJudgeFor(input.botId, input.connectionId) : null;
   // One route for the whole message, read once (see runReadyMade); our own version answers the link itself, never a mix of the two
-  const toolkit = connection.providerToolkit;
-  const route = await routeForRun(toolkit);
-  if (route.provider === 'universe' && !route.own) return { status: 'unavailable' };
   let written: Awaited<ReturnType<typeof meterUse>> | null = null;
   let callParams: { name: string; arguments: Record<string, unknown> } | null = null;
   if (method === 'tools/call') {
@@ -604,6 +619,13 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: 'ready_made' } });
   if (!connection || !connection.providerToolkit) return { status: 'gone' };
   if (!(await appIsOn(connection.providerToolkit))) return { status: 'off' };
+  const toolkit = connection.providerToolkit;
+  const route = await routeForRun(toolkit);
+  if (route.provider === 'universe' && !route.own) return { status: 'unavailable' };
+  if (route.provider === 'composio') {
+    const held = await blockedByAccount(input);
+    if (held) return held;
+  }
   // Not signed in at the provider yet: nothing to use, and nothing is counted
   if (!(await confirmReadyMade(connection))) return { status: 'unavailable' };
   const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true } });
@@ -619,9 +641,6 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
 
   // The route is read once, here, and this run keeps it to the end (a move made meanwhile applies to the next run). Our own version
   // that is not there or not ready is a refusal, never a quiet run on Composio, which could bill a second time.
-  const toolkit = connection.providerToolkit;
-  const route = await routeForRun(toolkit);
-  if (route.provider === 'universe' && !route.own) return { status: 'unavailable' };
 
   // An App that needs no sign-in runs with no account named, so the provider would answer any tool from the person's own accounts there (a
   // Gmail tool through it would read their mail): only an action of this App runs, and one its list does not hold yet waits for the list
@@ -700,6 +719,7 @@ export async function testReadyMade(connection: { id: string; source: string; se
   const adapter = getAdapter();
   const failed = (error: string, status: number | null = null): ReadyMadeTestResult => ({ success: false, toolCount: 0, toolNames: [], error, status });
   if (!adapter) return failed('This app is not available right now.');
+  if (await providerPause()) return failed(PROVIDER_PAUSE);
   if (!connection.providerToolkit || !(await appIsOn(connection.providerToolkit))) return failed('This app is not available right now.');
   if (!(await confirmReadyMade(connection))) return failed('Reconnect required: the sign-in for this app is not finished.');
   try {

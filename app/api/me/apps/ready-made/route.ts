@@ -3,6 +3,7 @@ import { NOT_FOUND } from '@/lib/app-connections';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { resolveAppNow } from '@/lib/provider-apps/resolve';
 import { connectKindOf, connectReadyMade, connectReadyMadeWithKey, listReadyMadeForPerson } from '@/lib/app-adapter/ready-made';
+import { providerPause, PROVIDER_PAUSE } from '@/lib/app-route-events';
 import { safeReturnUrl } from '@/lib/app-adapter/return-url';
 import { appsRoute, preflight } from '@/lib/me-apps-route';
 
@@ -41,6 +42,8 @@ export async function POST(request: NextRequest) {
   return appsRoute(request, METHODS, 'connecting a ready-made app', async (user, respond) => {
     const body = (await request.json().catch(() => null)) as { key?: unknown; returnUrl?: unknown; fields?: unknown } | null;
     if (!body || typeof body.key !== 'string' || !body.key) return respond({ error: 'Invalid input data' }, 400);
+    const paused = () => respond({ error: 'paused', message: PROVIDER_PAUSE, choices: '/apps/connections' }, 503);
+    if (await providerPause()) return paused();
     const kind = await connectKindOf(body.key);
     if (!kind) return respond({ error: NOT_FOUND }, 404);
     if (kind === 'setup') return respond({ error: 'needs_setup', message: 'This App needs a one-time setup first. You can ask for it.' }, 409);
@@ -52,9 +55,10 @@ export async function POST(request: NextRequest) {
         case 'invalid':
           return respond({ error: 'invalid_fields', message: 'Fill in everything this App asks for.', fields: outcome.fields }, 400);
         case 'refused':
-          return respond({ error: 'key_refused', message: 'The App did not accept that. Check it and try again.' }, 422);
+          return respond({ error: 'key_refused', message: 'The App refused this key. The step is on hold.', choices: '/apps/connections' }, 422);
         case 'unavailable':
-          return respond({ error: 'unavailable', message: 'Could not reach the App right now. Try again in a moment.' }, 503);
+          if (await providerPause()) return paused();
+          return respond({ error: 'unavailable', message: 'The App did not answer. The step is on hold.', choices: '/apps/connections' }, 503);
         case 'wrong_kind': {
           // It stopped being a key App after the check above: said by what it is now, read from the database (it still exists), never "not found"
           const now = await resolveAppNow(body.key);
@@ -66,7 +70,11 @@ export async function POST(request: NextRequest) {
           return respond({ error: NOT_FOUND }, 404);
       }
     }
-    const made = await connectReadyMade(user.id, body.key, safeReturnUrl(request, body.returnUrl));
+    const made = await connectReadyMade(user.id, body.key, safeReturnUrl(request, body.returnUrl)).catch(async (error) => {
+      if (await providerPause()) return null;
+      throw error;
+    });
+    if (!made && await providerPause()) return paused();
     if (!made) return respond({ error: NOT_FOUND }, 404);
     // It came to need a one-time setup after the check above: answered as one that needs it then
     if ('needsSetup' in made) return respond({ error: 'needs_setup', message: 'This App needs a one-time setup first. You can ask for it.' }, 409);

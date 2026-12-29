@@ -2,11 +2,10 @@ import { prisma } from '@/lib/db';
 import { RATE_MICROS, tierOf, ZDR_ADD_ON_MICROS } from '@/lib/composio-rates';
 import { readComposioBilling } from '@/lib/composio-billing';
 import { routeForRun } from '@/lib/app-routes';
-import { connectedState } from '@/lib/app-connections';
+import { selectionForBrick } from '@/lib/app-selection';
 import { appUseHasRoom } from '@/lib/app-use-cap';
 import { capExemptConnection, pricedOwn, resolveApp } from '@/lib/provider-apps/resolve';
 import { connectKindFor } from '@/lib/provider-apps/connect-kind';
-import { isOwnApp, isReadyMade, ownCopyWorks, sameApp } from '@/lib/app-same';
 import { BRICK_SHAPE, awakeMicrosPerMinute as publishedAwakeMicrosPerMinute, keptDiskMonthMicros } from '@/lib/agent37/rates';
 
 /**
@@ -100,25 +99,15 @@ interface ConnectedApp {
 export async function connectedApp(botId: string, name: string): Promise<ConnectedApp | null> {
   const wanted = plain(name);
   if (!wanted) return null;
-  const found = await prisma.botMcpServer.findMany({ where: { botId, enabled: true, NOT: { connectionId: null } }, include: { connection: true }, orderBy: { createdAt: 'asc' } });
-  // Two Apps of the same name (the person's own Exa and the ready-made one): the person's own is weighed first (lib/app-same.ts), at what it costs
-  // Universe (nothing), never the ready-made one's price
-  // An App that is not ready-made and that the bot server saw fail (ownCopyWorks: a refused sign-in or key, or no answer) is no way at all, whatever
-  // its name: it is never weighed, so a broken copy never takes the place of a working way, and with no working way the job takes the computer
-  const works = (grant: (typeof found)[number]) => !!grant.connection && ownCopyWorks(connectedState(grant.connection).connected, grant.connection, grant);
-  const grants = [...found.filter((grant) => !isReadyMade(grant.connection) && works(grant)), ...found.filter((grant) => isReadyMade(grant.connection))];
-  for (const grant of grants) {
+  const state = await selectionForBrick(botId);
+  const named = state?.routes.find((one) => [one.name, one.key ?? ''].map(plain).includes(wanted));
+  // The one named, when it is in use; otherwise the one the owner chose in its place
+  const selected = named && (named.selected ? named : state?.routes.find((one) => one.selected && named.members.includes(one.serverId)));
+  if (!selected || selected.failure) return null;
+  if (!selected.quick) return { name: selected.name, stepMicros: 0 };
+  const grant = await prisma.botMcpServer.findFirst({ where: { id: selected.serverId, botId, enabled: true }, include: { connection: true } });
+  if (grant?.connection) {
     const connection = grant.connection;
-    if (!connection) continue;
-    const names = [grant.name, connection.name, connection.providerToolkit ?? ''].map(plain);
-    if (!names.includes(wanted)) continue;
-    // The ready-made one was named but the person has their own copy of it here under another name ("Exa Search" by its link): theirs is the
-    // way, also when the ready-made one is signed out (only the own copy has to work)
-    if (isReadyMade(connection)) {
-      const ownCopy = grants.find((other) => !isReadyMade(other.connection) && isOwnApp(other.connection) && other.connection && sameApp({ name: other.connection.name || other.name, serverUrl: other.connection.serverUrl }, { key: connection.providerToolkit, name: connection.name }));
-      if (ownCopy) return { name: ownCopy.name, stepMicros: 0 };
-    }
-    if (!connectedState(connection).connected) continue;
     // Only a ready-made app is paid for by us at the provider's rate; any other connected app costs us no call (its step is still a model turn)
     if (connection.source !== 'ready_made' || !connection.providerToolkit) return { name: grant.name, stepMicros: connection.source === 'ready_made' ? null : 0 };
     // Priced by how the App signs in (a key App or a super admin's own setup is the own-sign-in rate), read from the cached list by its key

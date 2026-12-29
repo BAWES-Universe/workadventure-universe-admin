@@ -54,6 +54,8 @@ export interface ComposioOptions {
   apiKey: string;
   /** An auth config id a super admin chose for an app; null for none, which means the provider's managed one. */
   authConfigFor: (toolkit: string) => Promise<string | null>;
+  /** Account-level refusal from a provider endpoint, never a tool result or file host. */
+  onAccountLimit?: () => Promise<void>;
   fetchImpl?: Fetch;
   baseUrl?: string;
   /** For tests: how a wait is made. */
@@ -188,6 +190,7 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
   async function send(url: string, init: () => RequestInit, retryRateLimit = true): Promise<Response> {
     for (let attempt = 0; ; attempt += 1) {
       const response = await doFetch(url, init());
+      if (response.status === 402) await options.onAccountLimit?.();
       if (!retryRateLimit || response.status !== 429 || attempt >= RETRIES) return response;
       const asked = Number(response.headers?.get?.('retry-after'));
       await sleep(Math.min(MAX_WAIT_MS, Number.isFinite(asked) && asked > 0 ? asked * 1000 : 1_000 * (attempt + 1)));
@@ -745,6 +748,7 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         signal: AbortSignal.timeout(30_000),
         redirect: 'error',
       });
+      if (response.status === 402) await options.onAccountLimit?.();
       const json: unknown = await response.json().catch(() => null);
       const providerCallId = isObject(json) ? receiptId(json.log_id) : null;
       if (!response.ok && !providerCallId) throw new AdapterError('provider', `Provider answered ${response.status}`, response.status);

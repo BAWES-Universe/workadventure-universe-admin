@@ -20,6 +20,7 @@ export async function OPTIONS(request: NextRequest) {
  * A check without a tool name reserves no meter line. A universe or lent app still needs a callId for the daily count.
  * A lent app also needs its heading. Missing required fields give incomplete.
  * Response: { allowed } and, when not, { reason: gone | off | not_owner | ... }, never anything about what the app holds.
+ * With `canAsk`, an owner who has two ways into one App and has not picked gets reason `choose` and `choose`, the card to show.
  * 404 when this Brick has no such app: the use is refused too.
  *
  * Someone else asking a Brick for a job its owner shared (game #2006) sends `tool` and `argumentNames` (the names of the inputs, never
@@ -39,6 +40,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       allowed: verdict.allowed,
       ...(verdict.allowed ? {} : { reason: verdict.reason }),
       viaConnection: verdict.viaConnection,
+      ...(verdict.hold ? { hold: verdict.hold } : {}),
+      ...(verdict.choose ? { choose: verdict.choose } : {}),
       ...(verdict.allowed && verdict.readyMade ? { readyMade: true } : {}),
       ...(verdict.allowed && verdict.ownUse ? { ownUse: true } : {}),
       ...(verdict.allowed && verdict.paidBy ? { paidBy: verdict.paidBy } : {}),

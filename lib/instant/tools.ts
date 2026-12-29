@@ -1,3 +1,4 @@
+import { providerPause } from '@/lib/app-route-events';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import { appKeyOf, brickOwnResearch, personOwnResearch } from '@/lib/instant/asker';
@@ -166,7 +167,7 @@ async function instantToolsWhere(wanted: (toolkit: string) => boolean): Promise<
   if (!instantFundsAreWired()) return { ready: false, reason: 'no_credit', tools: [] };
   const limits = await getInstantLimits();
   if (missingInstantLimits(limits).length > 0) return { ready: false, reason: 'not_set', tools: [] };
-  if ((await getInstantPause()).paused) return { ready: false, reason: 'paused', tools: [] };
+  if ((await getInstantPause()).paused || await providerPause()) return { ready: false, reason: 'paused', tools: [] };
   const tools: OfferedTool[] = [];
   for (const row of instantCatalog()) {
     const app = instantAppOf(row.toolkit);

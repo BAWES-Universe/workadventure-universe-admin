@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
+import { selectionForBrick } from '@/lib/app-selection';
 import { checkAppUse, type AppUseVerdict } from '@/lib/app-connections';
 import { ownFees, personPayer } from '@/lib/app-fees';
 import { recordAppOutcome } from '@/lib/app-use-accounting';
@@ -139,9 +140,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     answer = await guardedRequest({ ...built, timeoutMs: limits.keyCallSeconds * 1000, maxBytes: limits.keyAnswerKb * 1024 }, deps);
   } catch (error) {
     await finish(input, 'unreachable', null);
-    // A service that did not answer is written on the App (cleared by the next good call, reportKeyWorked): a down own copy then no longer counts
-    // as working for a while (lib/app-same.ts ownCopyWorks, KEY_NO_ANSWER_HOLDS_MS), so the ready-made copy of the same App is the Brick's way
-    // meanwhile, never neither; after that while the own copy is tried again
+    // Keep the selected route on hold until the same service recovers or the owner chooses another.
     if (serviceDidNotAnswer(error)) await reportKeyNoAnswer(connection.id, startedAt);
     if (error instanceof GuardError) return { status: 'unavailable' };
     throw error;
@@ -226,6 +225,7 @@ export async function keyAppsOf(botId: string): Promise<KeyAppView[]> {
     orderBy: { createdAt: 'asc' },
   });
   const views: KeyAppView[] = [];
+  const selection = rows.length ? await selectionForBrick(botId) : null;
   for (const row of rows) {
     const connection = row.connection;
     if (!connection?.definition) continue;
@@ -239,15 +239,16 @@ export async function keyAppsOf(botId: string): Promise<KeyAppView[]> {
       continue;
     }
     const hash = connection.definitionHash as string;
+    const grant = selection?.routes.find((one) => one.serverId === row.id);
     views.push({
       serverId: row.id,
       connectionId: connection.id,
       name: connection.name,
       short: parsed.data.short,
       definitionHash: connection.definitionHash as string,
-      enabled: row.enabled,
+      enabled: row.enabled && (!selection || !!grant?.selected),
       payments: !!parsed.data.payment,
-      working: !connection.signInLostAt,
+      working: !connection.signInLostAt && !grant?.failure,
       settings: { looksUp: row.lookUpSetting, makesNew: row.makeSetting, changesThings: row.changeSetting, deletesOrSends: row.deleteSendSetting },
       operations: operationViews(parsed.data).map((operation) => ({ ...operation, tool: toolNameOf(parsed.data, operation.id, connection.id), fingerprint: fingerprintOf(hash, operation.id) })),
     });
