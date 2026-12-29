@@ -21,7 +21,7 @@ import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/compute
 import { cancelJob, pauseJob, resumeJob } from '@/lib/computer-job-controls';
 import { machineDoesSignIns } from '../helpers/working-signins';
 import { jobsNow } from '@/lib/computer-jobs-now';
-import { browserPage, claimJob, computerView, forgetSignIns, giveComputer, handBack, hidePhonePage, openBrowser, recoverControl, runnableJobs, showPhonePage, startJob, stopJobFor, sweepBrowserSessions, sweepComputers, takeOver } from '@/lib/computer';
+import { browserPage, claimJob, computerTimeInBooks, computerView, forgetSignIns, giveComputer, handBack, hidePhonePage, openBrowser, recoverControl, runnableJobs, showPhonePage, startJob, stopJobFor, sweepBrowserSessions, sweepComputers, takeOver } from '@/lib/computer';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -226,6 +226,43 @@ run('“Open browser”, in a real database', () => {
     await settled(sara.brickId);
     expect(asked).toContain('phone-off');
     expect((await computerOf(sara.brickId)).phonePageOn).toBe(false);
+  });
+
+  it('keeps the mark of a phone page asked for while an earlier switch-off was on its way', async () => {
+    const sara = await person('sara');
+    await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' });
+    expect((await takeOver(sara.brickId, sara.id)).ok).toBe(true);
+    await showPhonePage(sara.brickId, sara.id, { width: 390, height: 760 });
+    const before = during;
+    during = async (command) => {
+      if (!/^ACTION="off"$/m.test(command) || !command.includes('phone-layout.py')) return;
+      during = before;
+      expect(await showPhonePage(sara.brickId, sara.id, { width: 390, height: 760 })).toMatchObject({ width: 390 });
+    };
+    expect(await hidePhonePage(sara.brickId, sara.id)).toBe('failed');
+    expect((await computerOf(sara.brickId)).phonePageOn).toBe(true);
+    expect(await hidePhonePage(sara.brickId, sara.id)).toBe('off');
+    expect((await computerOf(sara.brickId)).phonePageOn).toBe(false);
+  });
+
+  it('switches the phone page off when a held job is stopped, and sends nothing when only the books are closed', async () => {
+    const sara = await person('sara');
+    await startJob({ botId: sara.brickId, personId: sara.id, title: 'Visa form' });
+    expect((await takeOver(sara.brickId, sara.id)).ok).toBe(true);
+    await showPhonePage(sara.brickId, sara.id, { width: 390, height: 760 });
+    asked = [];
+    await stopJobFor(sara.brickId, sara.id);
+    await settled(sara.brickId);
+    expect(asked).toContain('phone-off');
+    expect((await computerOf(sara.brickId)).phonePageOn).toBe(false);
+
+    const omar = await person('omar');
+    await startJob({ botId: omar.brickId, personId: omar.id, title: 'Visa form' });
+    expect((await takeOver(omar.brickId, omar.id)).ok).toBe(true);
+    await showPhonePage(omar.brickId, omar.id, { width: 390, height: 760 });
+    asked = [];
+    await computerTimeInBooks(omar.brickId);
+    expect(asked.filter((one) => one.startsWith('phone'))).toEqual([]);
   });
 
   it('keeps a hand back pending while the computer layout cannot be put back, and finishes it once it can', async () => {

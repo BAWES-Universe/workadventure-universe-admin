@@ -3461,9 +3461,6 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     const session = await prisma.computerJob.findFirst({ where: { id: jobId, route: 'browser', status: { in: ['running', 'waiting'] }, NOT: { browserUsedAt: null } }, select: { botId: true, personId: true } });
     if (session) await keepOwnerSignIns(session.botId, session.personId).catch((error) => console.error('[Computer] Could not keep an owner’s sign-ins:', error instanceof Error ? error.message : 'unknown'));
   }
-  // Stop, the month running out and an idle close end a held job without a hand back: the phone page goes with it
-  const inHand = await prisma.computerJob.findFirst({ where: { id: jobId, status: 'waiting', control: 'person' }, select: { botId: true } });
-  if (inHand) await endPhonePage(inHand.botId).catch((error) => console.error('[Computer] Could not put the computer layout back:', error instanceof Error ? error.message : 'unknown'));
   // The job can change under this (a person's answer moves it between running and waiting): the end is tried again on what it is now, and
   // only a job that is over, or no longer the one the caller meant, is let go
   let job: NonNullable<Awaited<ReturnType<typeof prisma.computerJob.findUnique>>> | null = null;
@@ -3700,6 +3697,9 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   const held = job.status === 'running' || job.status === 'waiting';
   // Who had the computer as the job ended, asked before anything here waits or gives it back
   const atEnd = outside && held ? await prisma.brickComputer.findUnique({ where: { botId: job.botId }, select: { controlState: true, controlEpoch: true } }).catch(() => null) : null;
+  // Stop, the month running out and an idle close end a held job without a hand back: the phone page goes with it. Only once the ending is written (one refused because the person took over changes nothing of
+  // theirs), not while they hold the computer for another job, and not when only the books are being closed (`outside` false)
+  if (outside && held && (await prisma.computerJob.count({ where: { botId: job.botId, status: 'waiting', control: 'person' } })) === 0) await endPhonePage(job.botId).catch((error) => console.error('[Computer] Could not put the computer layout back:', error instanceof Error ? error.message : 'unknown'));
   // A copy of the owner's sign-ins their session could not replace is deleted now: after the person's answer, before the browser is cleared or the next job starts
   if (outside && job.route === 'browser') await deleteDueSignIns(job.botId).catch((error) => console.error('[Computer] Could not delete sign-ins that were thrown away:', error instanceof Error ? error.message : 'unknown'));
   // The job's computer holds no key from here on: a call it makes after this is refused

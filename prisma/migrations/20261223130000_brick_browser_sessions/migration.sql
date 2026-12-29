@@ -5,3 +5,4 @@ ALTER TABLE "brick_computers" ADD COLUMN "signins_kept_for" TEXT;
 ALTER TABLE "brick_computers" ADD COLUMN "signins_forgotten_at" TIMESTAMP(3);
 ALTER TABLE "brick_computers" ADD COLUMN "signins_delete_due" VARCHAR(8);
 ALTER TABLE "brick_computers" ADD COLUMN "phone_page_on" BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE "brick_computers" ADD COLUMN "phone_page_seq" INTEGER NOT NULL DEFAULT 0;

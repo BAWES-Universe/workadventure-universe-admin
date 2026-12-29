@@ -96,6 +96,8 @@ class Handler(BaseHTTPRequestHandler):
             if os.path.exists(os.path.join(folder, "keepwindow")):
                 return self.say({"id": said["id"], "error": {"code": -32000, "message": "no"}})
             state["window"] = params["bounds"]["windowState"]
+        elif method == "Page.navigate" and os.path.exists(os.path.join(folder, "refusenav")):
+            return self.say({"id": said["id"], "error": {"code": -32000, "message": "no"}})
         elif method == "Page.getFrameTree":
             result = {"frameTree": {"frame": {"id": "F1"}}}
         elif method == "Page.createIsolatedWorld":
@@ -300,6 +302,9 @@ test('go: the address opens in the page on screen, whatever it holds, and only w
   expect(go()).toBe(true);
   expect(sent().find((one) => one.method === 'Page.navigate')).toMatchObject({ params: { url: address }, session: 'for-T1' });
   expect(existsSync(join(folder, 'planted'))).toBe(false);
+  // A browser that refuses the address is not reported as having opened it
+  writeFileSync(join(folder, 'refusenav'), '');
+  expect(go()).toBe(false);
 });
 
 test('off: a second copy left by two requests at once leaves too', () => {

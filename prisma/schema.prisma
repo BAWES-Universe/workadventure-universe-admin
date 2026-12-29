@@ -4018,6 +4018,7 @@ model BrickComputer {
   signInsDeleteDue String? @map("signins_delete_due") @db.VarChar(8)
   /// The browser was asked to show a phone page for its owner (lib/computer-phone): set before the command, cleared once it is off again.
   phonePageOn   Boolean   @default(false) @map("phone_page_on")
+  phonePageSeq  Int       @default(0) @map("phone_page_seq")
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
 

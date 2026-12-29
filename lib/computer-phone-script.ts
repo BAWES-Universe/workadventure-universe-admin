@@ -242,8 +242,13 @@ if mode == "go":
     session = conn.send("Target.attachToTarget", {"targetId": page["id"], "flatten": True})["sessionId"]
     asked = conn.post("Page.navigate", {"url": base64.b64decode(sys.argv[4]).decode("utf-8")}, session)
     try:
-        while conn.receive().get("id") != asked:
-            pass
+        while True:
+            said = conn.receive()
+            if said.get("id") == asked:
+                # The browser refused it: nothing was opened
+                if "error" in said:
+                    sys.exit(1)
+                break
     except socket.timeout:
         # A slow site: the browser has the address and goes on loading it
         pass
