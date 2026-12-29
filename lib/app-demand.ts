@@ -337,19 +337,25 @@ export async function recordAppAsk(input: { name: unknown; personKey: string }, 
 const slugOf = (key: string) => key.replace(/[^a-z0-9]+/g, '');
 
 /**
+ * Of the entries that are on, the ones a person can use now. An entry that is an App's own sign-in (its row stays off in the list) is used
+ * through that App: only while the provider is on and the App was not turned off.
+ */
+const usableEntries = <T extends { key: string; enabled: boolean }>(entries: T[], on: boolean, off: ReadonlySet<string>): T[] => entries.filter((entry) => entry.enabled || (on && !off.has(entry.key)));
+
+/**
  * The names (as ask keys) and keys (without marks) of the Apps a person can use now, for the demand page: an App of the provider's list that is
  * on, a ready-made App a super admin added by hand, and an entry of the super admin's list that is on. Only while the provider is: with it off
  * it cannot be used, so asking for one still counts.
  */
 export async function availableAsks(ready: { name: string; key: string; enabled: boolean }[]): Promise<{ keys: string[]; slugs: string[] }> {
   const [entries, listed, overrides] = await Promise.all([
-    prisma.appCatalogEntry.findMany({ where: { OR: [{ enabled: true }, { ownSignInOn: true }] }, select: { key: true, name: true } }),
+    prisma.appCatalogEntry.findMany({ where: { OR: [{ enabled: true }, { ownSignInOn: true }] }, select: { key: true, name: true, enabled: true } }),
     // The provider's list counts only while the provider is on (with it off nothing of it can be used)
     adapterIsOn() ? prisma.providerApp.findMany({ select: { key: true, nameKey: true, slugKey: true } }) : Promise.resolve([]),
     readOverrides(),
   ]);
   const off = new Set([...overrides].filter(([, override]) => override.enabled === false).map(([key]) => key));
-  const there = [...ready.filter((app) => app.enabled), ...entries];
+  const there = [...ready.filter((app) => app.enabled), ...usableEntries(entries, adapterIsOn(), off)];
   return {
     keys: [...listed.filter((app) => !off.has(app.key)).map((app) => app.nameKey), ...there.map((app) => askKey(app.name))],
     slugs: [...listed.filter((app) => !off.has(app.key)).map((app) => app.slugKey), ...there.map((app) => slugOf(app.key))],
@@ -359,15 +365,15 @@ export async function availableAsks(ready: { name: string; key: string; enabled:
 /** Whether an App of that name or key is already on a list a person can use: one indexed look at the cached list, never the whole of it. */
 async function appExists(key: string): Promise<boolean> {
   const on = adapterIsOn();
-  const [overrides, entries] = await Promise.all([readOverrides(), prisma.appCatalogEntry.findMany({ where: { OR: [{ enabled: true }, { ownSignInOn: true }] }, select: { key: true, name: true } })]);
+  const [overrides, entries] = await Promise.all([readOverrides(), prisma.appCatalogEntry.findMany({ where: { OR: [{ enabled: true }, { ownSignInOn: true }] }, select: { key: true, name: true, enabled: true } })]);
+  const off = new Set([...overrides].filter(([, override]) => override.enabled === false).map(([appKey]) => appKey));
   const slug = slugOf(key);
   // The provider's list and what a super admin added by hand count only while the provider is on (with it off they cannot be used)
   if (on) {
-    const off = [...overrides].filter(([, override]) => override.enabled === false).map(([appKey]) => appKey);
-    const listed = await prisma.providerApp.findFirst({ where: { OR: [{ nameKey: key }, ...(slug ? [{ slugKey: slug }] : [])], key: { notIn: off } }, select: { key: true } });
+    const listed = await prisma.providerApp.findFirst({ where: { OR: [{ nameKey: key }, ...(slug ? [{ slugKey: slug }] : [])], key: { notIn: [...off] } }, select: { key: true } });
     if (listed) return true;
   }
   // An App a super admin added by hand, and the entries of their own list
-  const byHand = [...(on ? (await readReadyMadeApps()).filter((app) => app.enabled) : []), ...entries];
+  const byHand = [...(on ? (await readReadyMadeApps()).filter((app) => app.enabled) : []), ...usableEntries(entries, on, off)];
   return byHand.some((app) => askKey(app.name) === key || slugOf(app.key) === slug);
 }

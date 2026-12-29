@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
@@ -11,7 +12,10 @@ import { superAdminEmails } from '@/lib/super-admin';
  */
 
 const KIND = 'app-codes-ended';
-const dedupeKey = (key: string) => `app-codes:${key}`;
+const ofApp = (key: string) => `app-codes:${key}:`;
+/** One notice for each client of an App: what is cleared about codes that were replaced is never what was said about the new ones. */
+const dedupeKey = (key: string, client: UsedClient) =>
+  `${ofApp(key)}${createHash('sha256').update(JSON.stringify([client.clientId, client.clientSecret ?? '', client.tokenUrl])).digest('hex').slice(0, 16)}`;
 
 interface ByHand {
   key: string;
@@ -64,7 +68,7 @@ export async function tellCodesEnded(used: UsedClient): Promise<void> {
       await addNotice({
         userId: admin.id,
         kind: KIND,
-        dedupeKey: dedupeKey(app.key),
+        dedupeKey: dedupeKey(app.key, used),
         title: `${app.name} stopped accepting Universe’s codes`,
         body: `People can’t sign in to ${app.name} until new codes are added. Open its page to add them.`,
         href: `/admin/ai-providers/apps/${encodeURIComponent(app.key)}`,
@@ -72,7 +76,7 @@ export async function tellCodesEnded(used: UsedClient): Promise<void> {
     }
     // New codes may have been saved while this was being written, after they cleared what was said: then it is about codes that are gone.
     // Looked at after the write, so whichever of the two came last removes it
-    if (!(await appOfClient(used))) await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: dedupeKey(app.key) } });
+    if (!(await appOfClient(used))) await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: dedupeKey(app.key, used) } });
   } catch (error) {
     console.error('[Apps sign-in] Could not tell that an App’s codes ended:', error instanceof Error ? error.message : 'unknown');
   }
@@ -82,11 +86,11 @@ export async function tellCodesEnded(used: UsedClient): Promise<void> {
 export async function codesEnded(key: string, authConfig: string | null): Promise<{ developerUrl: string | null } | null> {
   const kept = byHand(authConfig);
   if (!kept) return null;
-  const told = await prisma.userNotice.count({ where: { kind: KIND, dedupeKey: dedupeKey(key) } });
+  const told = await prisma.userNotice.count({ where: { kind: KIND, dedupeKey: dedupeKey(key, kept) } });
   return told > 0 ? { developerUrl: kept.developerUrl } : null;
 }
 
 /** New codes were saved: what was said about the old ones is over, and the next ending is told again. */
 export async function forgetCodesEnded(key: string): Promise<void> {
-  await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: dedupeKey(key) } });
+  await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: { startsWith: ofApp(key) } } });
 }

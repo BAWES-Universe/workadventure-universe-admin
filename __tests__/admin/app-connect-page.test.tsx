@@ -209,6 +209,19 @@ describe('How an App’s accounts connect', () => {
     await waitFor(() => expect(screen.queryByTestId('connect-register')).not.toBeInTheDocument());
   });
 
+  it('saves Composio when it is kept while the App’s own sign-in is on and a new link wants registering', async () => {
+    serve({
+      page: view({ on: true, address: 'https://mcp.linear.app/mcp' }),
+      check: { ...works, status: 'register', serverUrl: 'https://mcp.pearlcrm.example/mcp', tokenHost: 'auth.pearlcrm.example', developerUrl: null, help: 'sealed-token' },
+    });
+    await open();
+    await click('connect-change');
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'https://mcp.pearlcrm.example/mcp' } });
+    await click('connect-use');
+    await click('connect-keep-composio');
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: false }]]);
+  });
+
   it('opens the steps when saving finds the App registers nobody, though its check said it would', async () => {
     serve({ put: () => ({ status: 422, body: { code: 'register', developerUrl: null, help: 'from-the-save', message: 'Linear wants Universe to register first.' } }) });
     await open();

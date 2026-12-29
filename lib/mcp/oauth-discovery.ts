@@ -321,31 +321,47 @@ function serverPages(server: string): string[] {
   }
 }
 
-/** Whether the issuer's own page (RFC 8414, or OpenID's) says it is that issuer and takes codes at this token address. */
-export async function namesTokenAddress(issuer: string, tokenUrl: string, fetcher: DiscoveryFetch): Promise<boolean> {
+/**
+ * What the issuer's own page (RFC 8414, or OpenID's) says about this token address: it takes codes there ('same'), somewhere else
+ * ('other'), there is no such page ('none'), or it could not be asked just now ('unreachable').
+ */
+export async function issuerTokenAddress(issuer: string, tokenUrl: string, fetcher: DiscoveryFetch): Promise<'same' | 'other' | 'none' | 'unreachable'> {
   const bare = (address: string) => address.replace(/\/+$/, '');
   let pages: string[];
   try {
     const { origin, pathname } = new URL(issuer);
     pages = [`${origin}/.well-known/oauth-authorization-server${bare(pathname)}`, `${bare(issuer)}/.well-known/openid-configuration`];
   } catch {
-    return false;
+    return 'none';
   }
+  let unreachable = false;
   for (const page of pages) {
     if (!isExternalUrl(page)) continue;
+    let response: Response;
     try {
-      const { response } = await follow(fetcher, page, { signal: AbortSignal.timeout(5000) });
-      if (!response.ok) {
-        drop(response);
-        continue;
-      }
-      const said = (await readJson(response)) as { issuer?: unknown; token_endpoint?: unknown };
-      if (typeof said.issuer === 'string' && bare(said.issuer) === bare(issuer)) return said.token_endpoint === tokenUrl;
+      ({ response } = await follow(fetcher, page, { signal: AbortSignal.timeout(5000) }));
     } catch {
-      // Try the other page
+      unreachable = true;
+      continue;
+    }
+    if (!response.ok) {
+      drop(response);
+      if (response.status >= 500 || response.status === 408 || response.status === 429) unreachable = true;
+      continue;
+    }
+    try {
+      const said = (await readJson(response)) as { issuer?: unknown; token_endpoint?: unknown };
+      if (typeof said.issuer === 'string' && bare(said.issuer) === bare(issuer)) return said.token_endpoint === tokenUrl ? 'same' : 'other';
+    } catch {
+      // Not a page of this kind: try the other one
     }
   }
-  return false;
+  return unreachable ? 'unreachable' : 'none';
+}
+
+/** Whether the issuer's own page says it is that issuer and takes codes at this token address. */
+export async function namesTokenAddress(issuer: string, tokenUrl: string, fetcher: DiscoveryFetch): Promise<boolean> {
+  return (await issuerTokenAddress(issuer, tokenUrl, fetcher)) === 'same';
 }
 
 /** Longer than any page for developers has; past it an address is more message than address. */
@@ -363,6 +379,15 @@ function webPage(value: unknown): string | null {
   }
 }
 
+/** A server that keeps sessions is told this one is over. Never fails, and does not wait long. */
+async function endSession(fetcher: DiscoveryFetch, url: string, session: string): Promise<void> {
+  try {
+    drop(await fetcher(url, { method: 'DELETE', headers: { 'mcp-session-id': session }, signal: AbortSignal.timeout(3000) }));
+  } catch {
+    // It runs out by itself
+  }
+}
+
 /** The sign-in of the app at this address, or null when it says nothing about one (or names an internal address). */
 export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, options: { challenge?: string | null } = {}): Promise<FoundSignIn | null> {
   const parsedServerUrl = new URL(serverUrl);
@@ -375,8 +400,9 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
 
   // Step 1: Connect to the MCP server with a JSON-RPC initialize request.
   // If the server returns 401, the body or headers may contain OAuth metadata.
-  // A challenge the caller got from a later request (a server that answers the first message to anyone) stands when this one has none
-  let wwwAuthenticateHeader: string | null = options.challenge ?? null;
+  // A challenge the caller got from a later request (a server that answers the first message to anyone) is read first: what this message
+  // is answered with can say less
+  let wwwAuthenticateHeader: string | null = null;
 
   try {
     const { response: mcpResponse, from } = await follow(fetcher, serverUrl, {
@@ -400,7 +426,8 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
     });
 
     // Save WWW-Authenticate header regardless of how we got here
-    wwwAuthenticateHeader = mcpResponse.headers.get('WWW-Authenticate') ?? wwwAuthenticateHeader;
+    wwwAuthenticateHeader = mcpResponse.headers.get('WWW-Authenticate');
+    const session = mcpResponse.headers.get('Mcp-Session-Id');
 
     if (mcpResponse.status === 401) {
       // Try to parse the 401 body for OAuth metadata
@@ -415,14 +442,16 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
         // Body wasn't JSON — check headers
       }
     } else drop(mcpResponse);
+    if (session) await endSession(fetcher, from, session);
   } catch {
     // Server not reachable — try well-known fallback
   }
 
   // Step 2: If the 401 body had no OAuth metadata, check WWW-Authenticate header.
   // Parse both realm and resource_metadata (RFC 9728) formats.
-  if (!metadata && wwwAuthenticateHeader) {
-    const metadataUrl = parseWwwAuthenticate(wwwAuthenticateHeader);
+  for (const header of [options.challenge, wwwAuthenticateHeader]) {
+    if (metadata || !header) continue;
+    const metadataUrl = parseWwwAuthenticate(header);
     if (metadataUrl && isExternalUrl(metadataUrl)) {
       metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), fetcher);
       if (metadata) metadataSource = 'well_known';
@@ -460,8 +489,9 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
   }
 
   // The issuer is kept only when it is of the site the metadata is published on or of the token address, or when its own page names the
-  // same token address: the return is checked against it. Without one, a return that names an issuer must be of the token address's site.
-  const claimed = typeof metadata.issuer === 'string' && metadata.issuer.startsWith('https://') ? metadata.issuer : null;
+  // same token address: the return is checked against it (app/api/oauth/mcp-callback says what is taken when none is kept).
+  // A templated one ("{tenantid}") names no one in particular, so no return could equal it
+  const claimed = typeof metadata.issuer === 'string' && metadata.issuer.startsWith('https://') && !metadata.issuer.includes('{') ? metadata.issuer : null;
   const issuer =
     claimed && (sameSite(claimed, metadata.publishedAt ?? serverUrl) || sameSite(claimed, tokenUrl) || (await namesTokenAddress(claimed, tokenUrl, fetcher)))
       ? claimed

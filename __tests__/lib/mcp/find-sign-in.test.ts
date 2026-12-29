@@ -195,3 +195,38 @@ describe('the same site', () => {
     expect(sameSite(a, b)).toBe(same);
   });
 });
+
+describe('a sign-in named by a later refusal', () => {
+  const metadata = { authorization_endpoint: 'https://acme.com/authorize', token_endpoint: 'https://acme.com/token' };
+  const challenge = 'Bearer resource_metadata="https://acme.com/resource"';
+
+  it('is still read when the first message is answered with a challenge that names nothing', async () => {
+    const found = await findSignIn(
+      'https://mcp.acme.com/mcp',
+      async (url, init) => {
+        if (init?.method === 'POST') return new Response('', { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } });
+        if (url === 'https://acme.com/resource') return json({ authorization_servers: ['https://acme.com'] });
+        return url === 'https://acme.com/.well-known/oauth-authorization-server' ? json(metadata) : new Response('', { status: 404 });
+      },
+      { challenge },
+    );
+    expect(found?.tokenUrl).toBe('https://acme.com/token');
+  });
+});
+
+describe('a server that keeps sessions', () => {
+  it.each([
+    ['answers', async () => new Response(null, { status: 204 })],
+    ['does not answer', async () => Promise.reject(new Error('gone'))],
+  ])('is told the look is over, at the address that answered, and the look goes on when it %s', async (_what, ended) => {
+    const told: Array<[string, unknown]> = [];
+    const found = await findSignIn('https://acme.com/mcp', async (url, init) => {
+      if (init?.method === 'DELETE') return told.push([url, init.headers]), ended();
+      if (url === 'https://acme.com/mcp') return new Response('', { status: 308, headers: { location: 'https://mcp.acme.com/mcp' } });
+      if (init?.method === 'POST') return new Response('{}', { status: 200, headers: { 'Mcp-Session-Id': 'looked' } });
+      return url === 'https://acme.com/.well-known/oauth-authorization-server' ? json({ authorization_endpoint: 'https://acme.com/authorize', token_endpoint: 'https://acme.com/token' }) : new Response('', { status: 404 });
+    });
+    expect(told).toEqual([['https://mcp.acme.com/mcp', { 'mcp-session-id': 'looked' }]]);
+    expect(found?.tokenUrl).toBe('https://acme.com/token');
+  });
+});

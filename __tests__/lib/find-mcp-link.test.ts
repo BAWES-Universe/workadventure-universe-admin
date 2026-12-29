@@ -139,6 +139,21 @@ describe('findMcpLink', () => {
     expect(await findMcpLink('https://half.acme.example/mcp')).toEqual({ status: 'unknown', serverUrl: 'https://half.acme.example/mcp', name: 'Acme' });
   });
 
+  it('does not say a link takes a key when the time ran out while its sign-in was being read', async () => {
+    // The search's time limits, a hundred times shorter
+    const shorter = jest.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const control = new AbortController();
+      setTimeout(() => control.abort(), ms / 100).unref();
+      return control.signal;
+    });
+    try {
+      mockWeb.mockImplementation(async (url) => (url === `${signInAt}/resource` ? new Promise<Response>(() => undefined) : wantsSignIn()));
+      expect(await findMcpLink('https://mcp.acme.example/mcp')).toEqual({ status: 'unknown', serverUrl: 'https://mcp.acme.example/mcp', name: 'Acme' });
+    } finally {
+      shorter.mockRestore();
+    }
+  });
+
   it('ends the session its first message opened', async () => {
     mockWeb.mockImplementation(async (_url, init) =>
       init?.method === 'DELETE' ? new Response(null, { status: 204 }) : new Response('', { status: 200, headers: { 'mcp-session-id': 'knocked' } }),

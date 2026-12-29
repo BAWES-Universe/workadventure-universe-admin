@@ -224,8 +224,9 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
           onSave={(clientId, clientSecret, acceptInsecure) => registerAt && void save({ on: true, serverUrl: register.serverUrl, clientId, clientSecret: clientSecret || undefined, tokenHost: registerAt.tokenHost, acceptInsecure })}
           onKeep={() => {
             setError(null);
-            // With codes that stopped working, going back to Composio is a choice to save, not only a screen to leave
-            if (register.ended) void save({ on: false });
+            // While the App's own sign-in is on (its codes stopped working, or its link is being changed), going back to Composio is a
+            // choice to save, not only a screen to leave
+            if (view.on) void save({ on: false });
             else setRegister(null);
           }}
         />

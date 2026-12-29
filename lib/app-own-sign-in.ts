@@ -12,7 +12,7 @@ import { startOAuth } from '@/lib/mcp/oauth-start';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
 import { forgetCodesEnded } from '@/lib/app-codes-ended';
-import { canSignInItsOwnWay } from '@/lib/app-own-sign-in-read';
+import { canSignInItsOwnWay, signedInOnce } from '@/lib/app-own-sign-in-read';
 import { resolveApp, resolveOnApp, type ResolvedApp } from '@/lib/provider-apps/resolve';
 
 /**
@@ -104,12 +104,6 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   // Asked once for each new address: one already saved was chosen before
   if (!sameAddress && !isSecure(serverUrl) && !input.acceptInsecure) return { status: 'insecure' };
 
-  // The same address with nothing typed keeps the sign-in it has, so turning it off and on again registers nothing new
-  if (existing && sameAddress && !clientId && existing.authConfig) {
-    await prisma.appCatalogEntry.update({ where: { key: input.key }, data: { ownSignInOn: true } });
-    return saved();
-  }
-
   let found;
   try {
     found = await signInOf(serverUrl, fetcher);
@@ -118,6 +112,12 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   }
   if (!found) return refused(`We couldn’t find a sign-in at this address. Check it in ${app.name}’s help pages.`);
   if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return { status: 'changed', message: 'The sign-in at this address changed since it was checked. Check it again.' };
+  // The same address with nothing typed keeps the sign-in it has, so turning it off and on again registers nothing new, as long as the
+  // address still signs in at the same places
+  if (existing && sameAddress && !clientId && signsInAt(existing.authConfig, found)) {
+    await prisma.appCatalogEntry.update({ where: { key: input.key }, data: { ownSignInOn: true } });
+    return saved();
+  }
   if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
 
   let client: { clientId: string; clientSecret: string | null; authMethod: string } | null = clientId
@@ -158,12 +158,23 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   return saved();
 }
 
+/** Whether a kept setup still sends people, and their codes, where the address says now. */
+function signsInAt(authConfig: string | null, found: { authorizeUrl: string; tokenUrl: string }): boolean {
+  if (!authConfig) return false;
+  try {
+    const config = parseOAuthConfig(decryptApiKey(authConfig));
+    return config?.authorizeUrl === found.authorizeUrl && config?.tokenUrl === found.tokenUrl;
+  } catch {
+    return false;
+  }
+}
+
 /** What makes a sign-in: the address, the client and where the person is sent. Never the tokens. */
 function setupOf(serverUrl: string, authConfig: string | null): string | null {
   if (!authConfig) return null;
   try {
     const config = setupForSignIn(JSON.parse(decryptApiKey(authConfig)) as McpOAuthConfig);
-    return JSON.stringify([serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes]);
+    return JSON.stringify([serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes, config.issuer ?? null, config.revocationUrl ?? null]);
   } catch {
     return null;
   }
@@ -178,6 +189,9 @@ function besideItsTokens(current: string, next: string): string {
   const old = JSON.parse(decryptApiKey(current)) as McpOAuthConfig;
   return encryptApiKey(JSON.stringify({ ...old, next: JSON.parse(decryptApiKey(next)) as McpOAuthConfig }));
 }
+
+/** The App's setup for a connection that was signed in once: nothing of the old sign-in comes with it, only that there was one. */
+const asSignedInBefore = (setup: string): string => encryptApiKey(JSON.stringify({ ...(JSON.parse(decryptApiKey(setup)) as McpOAuthConfig), signedInBefore: true }));
 
 function sameTokenAddress(a: string | null, b: string | null): boolean {
   try {
@@ -201,7 +215,7 @@ async function takeSetupAsItIsNow(connection: AppConnection, entry: { serverUrl:
     where: { id: connection.id, authConfig: connection.authConfig, signInGeneration: connection.signInGeneration },
     data: {
       serverUrl: entry.serverUrl,
-      authConfig: keep ? besideItsTokens(connection.authConfig!, entry.authConfig!) : entry.authConfig,
+      authConfig: keep ? besideItsTokens(connection.authConfig!, entry.authConfig!) : signedInOnce(connection) ? asSignedInBefore(entry.authConfig!) : entry.authConfig,
       signInGeneration: { increment: 1 },
       signInNonce: null,
     },
