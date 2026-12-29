@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { authenticatedFetch } from '@/lib/client-auth';
 import type { DeviceList } from '@/lib/brick-device/devices';
-import { DEFAULT_DEVICE_NAME, NAME_MAX, SPEECH_CONSENT } from '@/lib/brick-device/values';
+import { ACT_CONSENT, DEFAULT_DEVICE_NAME, LINK_WARNING, NAME_MAX } from '@/lib/brick-device/values';
 import { timeAgo } from '@/lib/time-ago';
 import { LoadingRows } from '../../components/ds';
 import { useOrbitFrame } from '../../orbit-frame-context';
@@ -232,7 +232,7 @@ export default function LinkDevicePage() {
     if (busy || picked.length === 0) return;
     setBusy(true);
     setError(null);
-    const answer = await post('approve', { secret: secret.current, botIds: picked, name: name.trim(), speech: SPEECH_CONSENT });
+    const answer = await post('approve', { secret: secret.current, botIds: picked, name: name.trim(), speech: ACT_CONSENT });
     // Turned down because the link is over: its record, when there is one, says how it ended
     const last = !answer.ok && answer.code === 'bad_code' ? await post('status', { secret: secret.current }) : null;
     setBusy(false);
@@ -357,7 +357,7 @@ export default function LinkDevicePage() {
             <div className={styles.warning}>
               <ShieldAlert size={20} aria-hidden="true" />
               <span>
-                <strong>Only link it if it’s in your hand.</strong> Whoever holds it can talk to these Bricks. It uses your allowance or your own keys, and what’s said shows in your chat. It can’t use Apps, change your Bricks or buy anything.
+                <strong>{LINK_WARNING.lead}</strong> {LINK_WARNING.rest}
               </span>
             </div>
           </>
