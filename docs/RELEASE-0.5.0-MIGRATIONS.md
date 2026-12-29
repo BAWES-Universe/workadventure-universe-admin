@@ -28,22 +28,15 @@ Read the whole list before the first step. The details are further down under ea
 
 1. Stop every bot server while the old Orbit still serves, so what it saves on the way out arrives, and check that each one has stopped. Do not start an old bot server again at any point after this.
 2. Stop the game's `play` and `back` containers and check that they have stopped. **Leave `map-storage` running.** This closes the game, so no new room edit can start. Until the new game is up, upload no map and change no room's map or address.
-3. Wait one minute, then prove that the latest room edits are stored. The live map storage saves a room up to 15 s after an edit, does not save when it stops and does not retry a save that failed, so waiting alone proves nothing. The stored files are not a full list of rooms either: the server can still hold a room whose file is gone. So first take two lists that do not come from storage. Orbit's rooms, from Orbit's database (`psql` does not take a `?schema=` ending on the URL):
+3. Wait one minute, then prove that the latest room edits are stored. The live map storage saves a room up to 15 s after an edit, does not save when it stops and does not retry a save that failed, so waiting alone proves nothing. The stored files are not a full list of rooms either: the server can still hold a room whose file is gone. So the check also takes Orbit's rooms from Orbit's database, and the rooms edited since the map storage started from its log. Run this as one block (the `&&` stops at the first command that fails, so the check never reads an old or half-written list; `psql` does not take a `?schema=` ending on the URL):
 
    ```sh
-   psql "<Orbit's database URL>" -c "COPY (SELECT u.slug || '/' || w.slug || '/' || r.slug, r.wam_url FROM rooms r JOIN worlds w ON w.id = r.world_id JOIN universes u ON u.id = w.universe_id ORDER BY 1) TO STDOUT" > orbit-rooms.tsv
-   ```
-
-   And the rooms edited since the map storage started, from its log:
-
-   ```sh
-   docker logs <map-storage container> 2>&1 | sed -n 's/^.*\] saving map //p' | sort -u > edited-rooms.txt
-   ```
-
-   Then run:
-
-   ```sh
-   for file in cutover-check.ts orbit-rooms.tsv edited-rooms.txt; do docker exec -i <map-storage container> sh -c "cat > /tmp/$file" < "$file"; done
+   psql "<Orbit's database URL>" -c "COPY (SELECT u.slug || '/' || w.slug || '/' || r.slug, r.wam_url FROM rooms r JOIN worlds w ON w.id = r.world_id JOIN universes u ON u.id = w.universe_id ORDER BY 1) TO STDOUT" > orbit-rooms.tsv &&
+   docker logs <map-storage container> > map-storage.log 2>&1 &&
+   sed -n 's/^.*\] saving map //p' map-storage.log > edited-rooms.txt &&
+   docker exec -i <map-storage container> sh -c 'cat > /tmp/orbit-rooms.tsv' < orbit-rooms.tsv &&
+   docker exec -i <map-storage container> sh -c 'cat > /tmp/edited-rooms.txt' < edited-rooms.txt &&
+   docker exec -i <map-storage container> sh -c 'cat > /tmp/cutover-check.ts' < cutover-check.ts &&
    docker exec -w /usr/src/map-storage <map-storage container> npx tsx /tmp/cutover-check.ts save <PUBLIC_MAP_STORAGE_URL> <game host> [more game hosts]
    ```
 
@@ -51,7 +44,7 @@ Read the whole list before the first step. The details are further down under ea
 
    **Look at every `RESTORED` line, from every run.** The old server can still hold a room that was deleted or renamed on purpose, and the check writes its file back. Note those, and delete their files again after step 4, when the old map storage is stopped.
 
-   **Do not go on if Orbit's list could not be read, or if you cannot name every host the game is opened at**: the check then cannot cover every room. The log only adds rooms to the list (one renamed since the server started, say), as far back as Docker has kept it. Do not stop, restart or redeploy this map storage before the check passes: an edit that is not stored exists only in its memory. If it cannot pass today, leave it running and postpone the release.
+   **Do not go on if the block stops before the check ran, or if you cannot name every host the game is opened at**: the check then cannot cover every room. The log only adds rooms to the list (one renamed since the server started, say), as far back as Docker has kept it. Do not stop, restart or redeploy this map storage before the check passes: an edit that is not stored exists only in its memory. If it cannot pass today, leave it running and postpone the release.
 4. Stop the old `map-storage`. With it down, the new Orbit cannot change a map, so nothing lands on the old server.
 5. Check that no transaction has been open for long: `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND now() - xact_start > interval '5 seconds' ORDER BY 2 DESC;` answers no row. Four migrations that lock tables in use set no lock timeout and would wait for one without end while everything else queues behind them: `20261222120500_bot_memory_forgets_done` (Forgets), `20261222170000_friend_request_reason` (friendships), `20261224170000_player_blocks` and `20261226200000_player_block_order` (both `users`, so sign-in and profile writes). The index builds wait for open transactions too.
 6. Deploy Orbit. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving.
@@ -76,11 +69,11 @@ async function main() {
 
     // The name the server keeps a room under, worked out from its address the way the server does it.
     const keyOf = (wamUrl: string) => {
-        const url = new URL(wamUrl);
+        // Orbit can hold an old address with no host in it: read it against the public address.
+        const url = new URL(wamUrl, publicUrl);
         return mapPathUsingDomainWithPrefix(url.pathname, url.hostname);
     };
     const rows = await lines("/tmp/orbit-rooms.tsv");
-    if (rows.length === 0) throw new Error("Orbit's room list is empty");
     const listed = new Set<string>();
     for (const row of rows) {
         const [room, wamUrl] = row.split("\t");
@@ -101,7 +94,7 @@ async function main() {
             // What the server holds: its own copy for a room edited since it started, else the stored file.
             const path = key.slice(cut + 1).replace(/#/g, "%23").replace(/\?/g, "%3F");
             const answer = await fetch(`http://localhost:3000/${path}`, { headers });
-            // No file and nothing held: there is no room here to lose.
+            // The old server answers from its own copy first, file or no file, so 404 means it holds nothing here.
             if (answer.status === 404 && !stored.has(key)) continue;
             checked++;
             if (listed.has(key)) found++;
