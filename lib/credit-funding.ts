@@ -120,8 +120,8 @@ export function budgetOf(account: Pick<FundingAccountView, 'kind' | 'budgetMicro
 }
 
 /**
- * What an account issued in the calendar month (UTC) of `now`, against its free-credit budget. Credit to be billed is outside that budget
- *: it is never refused by it and takes none of its room.
+ * What an account issued in the calendar month (UTC) of `now`, against its free-credit budget. Credit to be billed is outside that budget:
+ * it is never refused by it and takes none of its room.
  */
 export async function issuedInMonth(db: Pick<Db, 'creditLot'>, accountId: string, now: Date): Promise<number> {
   const sum = await db.creditLot.aggregate({ where: { fundingAccountId: accountId, settlement: { not: 'to_bill' }, issuedAt: { gte: monthStart(now), lt: monthEnd(now) } }, _sum: { amountMicros: true } });
