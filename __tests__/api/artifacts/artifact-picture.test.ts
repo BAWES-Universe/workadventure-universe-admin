@@ -311,6 +311,23 @@ describe('the picture of a page', () => {
     expect(service).toHaveBeenCalledTimes(1);
   });
 
+  it('a try that fails takes nothing away from a page another server pictured meanwhile', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const fileKey = lonePage('two-servers');
+    const card = pictureKeyFor(fileKey);
+    const theirs = Uint8Array.of(1, 2, 3);
+    const remove = jest.spyOn(fakeFiles, 'remove');
+    // The other server stores its picture while this one's write fails
+    jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async () => {
+      db.files.set(card, theirs);
+      throw new Error('the answer was lost');
+    });
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(false);
+    await new Promise((done) => setTimeout(done, 10));
+    expect(db.files.get(card)).toEqual(theirs);
+    expect(remove).not.toHaveBeenCalled();
+  });
+
   it('keeps a finished picture when only saying so fails, and says so at the next ask', async () => {
     const fileKey = lonePage('unsaid');
     const unlist = jest.spyOn(fakePrisma.libraryPendingFile, 'deleteMany');
@@ -339,14 +356,20 @@ describe('the picture of a page', () => {
     jest.useRealTimers();
   });
 
-  it('does not keep a picture it cannot account for', async () => {
+  it('shows no picture it cannot account for, and settles it once the database answers again', async () => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const listed = jest.spyOn(fakePrisma.libraryPendingFile, 'createMany');
+    const unlisted = jest.spyOn(fakePrisma.libraryPendingFile, 'deleteMany');
     jest.spyOn(fakePrisma.artifactVersion, 'count').mockRejectedValueOnce(new Error('the database went away'));
     const id = await makePage();
     expect((await ask(id)).body.picture).toBeNull();
-    expect(pictures()).toEqual([]);
     expect(listed.mock.calls[0][0]).toEqual(expect.objectContaining({ data: [expect.objectContaining({ key: expect.stringMatching(PICTURE) })] }));
+    // Its page is still there, so it is kept: its row on the list of files to remove goes
+    await new Promise((done) => setTimeout(done, 10));
+    expect(pictures()).toHaveLength(1);
+    expect(unlisted).toHaveBeenCalledTimes(2);
+    expect((await ask(id)).body.picture).not.toBeNull();
+    expect(service).toHaveBeenCalledTimes(1);
   });
 
   it('is not kept when the service answers with more than a picture could be', async () => {
