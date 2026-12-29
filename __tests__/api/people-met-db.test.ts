@@ -27,6 +27,9 @@ const pair = () => {
   return { user1Id, user2Id };
 };
 const meetings = () => prisma.personMet.count({ where: pair() });
+const blocksBetween = () => ({ blockerId: { in: [ids.a, ids.b] }, blockedId: { in: [ids.a, ids.b] } });
+/** The People list Block kept beside the pair's row: the second person's, when both blocked. */
+const besideRow = async () => (await prisma.playerBlock.findMany({ where: blocksBetween() })).map((row) => [row.blockerId, row.kind]);
 const account = async (who: string) => (await findAccount(uuids[who]))!;
 
 run('people met against a real database', () => {
@@ -39,6 +42,8 @@ run('people met against a real database', () => {
 
   beforeEach(async () => {
     await prisma.friendship.deleteMany({ where: pair() });
+    await prisma.playerBlock.deleteMany({ where: blocksBetween() });
+    await prisma.playerBlockLift.deleteMany({ where: blocksBetween() });
     await prisma.personMet.deleteMany({ where: pair() });
   });
 
@@ -72,6 +77,22 @@ run('people met against a real database', () => {
       ]);
       expect(await meetings()).toBe(0);
     }
+  });
+
+  it('never leaves a meeting behind the everyday Block, whichever comes first', async () => {
+    for (let round = 0; round < 10; round++) {
+      await prisma.playerBlock.deleteMany({ where: blocksBetween() });
+      await Promise.all([
+        recordMet(uuids.a, [uuids.b], HALL),
+        account('b').then(async (b) => applyFriendAction(b, await account('a'), 'block_requests')),
+      ]);
+      expect(await meetings()).toBe(0);
+    }
+    // Nor is one recorded while it stands, from either side
+    await expect(recordMet(uuids.a, [uuids.b], HALL)).resolves.toBe(0);
+    await expect(recordMet(uuids.b, [uuids.a], HALL)).resolves.toBe(0);
+    await applyFriendAction(await account('b'), await account('a'), 'unblock_requests', null, { seen: new Date(Date.now() + 1000) });
+    await expect(recordMet(uuids.a, [uuids.b], HALL)).resolves.toBe(1);
   });
 
   it('does not save a block whose meeting could not be deleted', async () => {
@@ -111,20 +132,24 @@ run('people met against a real database', () => {
     expect(await prisma.friendship.findMany({ where: pair() })).toEqual([expect.objectContaining({ status: 'blocked', requestedById: ids.a })]);
   });
 
-  it('leaves a block the other person made while this one waited', async () => {
+  it('leaves a block the other person made while this one waited, and keeps this one beside it', async () => {
     await befriend();
     const theirs = () => prisma.friendship.updateMany({ where: pair(), data: { status: 'blocked', requestedById: ids.b } });
-    await expect(whileHeld(() => blockAs('a', 'b'), theirs)).resolves.toBe('blocked_by_them');
+    await expect(whileHeld(() => blockAs('a', 'b'), theirs)).resolves.toBe('blocked_by_me');
     expect(await prisma.friendship.findMany({ where: pair() })).toEqual([expect.objectContaining({ status: 'blocked', requestedById: ids.b })]);
+    expect(await besideRow()).toEqual([[ids.a, 'person']]);
   });
 
   it('never fails when both block at once, or one blocks as the other cancels or unfriends', async () => {
     for (let round = 0; round < 10; round++) {
       await prisma.friendship.deleteMany({ where: pair() });
-      const both = await Promise.all([blockAs('a', 'b'), blockAs('b', 'a')]);
-      expect([...both].sort()).toEqual(['blocked_by_me', 'blocked_by_them']);
-      const winner = both[0] === 'blocked_by_me' ? ids.a : ids.b;
-      expect(await prisma.friendship.findMany({ where: pair() })).toEqual([expect.objectContaining({ status: 'blocked', requestedById: winner })]);
+      await prisma.playerBlock.deleteMany({ where: blocksBetween() });
+      // Each is told their own stands: the first in the pair's row, the second beside it
+      expect(await Promise.all([blockAs('a', 'b'), blockAs('b', 'a')])).toEqual(['blocked_by_me', 'blocked_by_me']);
+      const rows = await prisma.friendship.findMany({ where: pair() });
+      expect(rows).toEqual([expect.objectContaining({ status: 'blocked' })]);
+      expect(await besideRow()).toEqual([[rows[0].requestedById === ids.a ? ids.b : ids.a, 'person']]);
+      await prisma.playerBlock.deleteMany({ where: blocksBetween() });
 
       for (const [status, action] of [['pending', 'cancel'], ['accepted', 'remove']] as const) {
         await prisma.friendship.deleteMany({ where: pair() });
@@ -135,8 +160,8 @@ run('people met against a real database', () => {
     }
   });
 
-  it.each(['a bubble', 'a block'])('%s recorded while an account is being deleted waits, and neither fails', async (what) => {
-    const uuid = `met-gone-${what.slice(2)}-${tag}`;
+  it.each(['a bubble', 'a block', 'an everyday Block'])('%s recorded while an account is being deleted waits, and neither fails', async (what) => {
+    const uuid = `met-gone-${what.split(' ').pop()}-${what.split(' ').length}-${tag}`;
     const gone = await prisma.user.create({ data: { uuid, email: `${uuid}@example.test`, name: 'gone' } });
     const goneAccount = (await findAccount(uuid))!;
     const me = await account('a');
@@ -147,7 +172,8 @@ run('people met against a real database', () => {
     await prisma.$transaction(async (tx) => {
       // What a deletion does first; its meetings and friendships go after.
       await tx.$queryRaw`SELECT 1 FROM "users" WHERE "id" = ${gone.id} FOR UPDATE`;
-      running = (what === 'a bubble' ? recordMet(uuids.a, [uuid, uuids.b], HALL) : applyFriendAction(me, goneAccount, 'block')).finally(() => {
+      const action = what === 'a block' ? 'block' : 'block_requests';
+      running = (what === 'a bubble' ? recordMet(uuids.a, [uuid, uuids.b], HALL) : applyFriendAction(me, goneAccount, action)).finally(() => {
         settled = true;
       });
       running.catch(() => undefined);

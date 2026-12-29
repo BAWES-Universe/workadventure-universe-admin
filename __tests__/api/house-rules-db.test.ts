@@ -14,7 +14,9 @@ import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { ensureBuiltInRoles } from '@/lib/roles';
 import { joinUniverse } from '@/lib/universe-members';
-import { applyFriendAction, findAccount, placeNames, searchPeople } from '@/lib/friends';
+import { lookUpPeople } from '@/lib/brick-people';
+import { applyFriendAction, findAccount, placeNames, savePeopleSettings, searchPeople } from '@/lib/friends';
+import { recordMet } from '@/lib/friends-discover';
 import { houseRulesHere, ringReach } from '@/lib/house-rules-here';
 import { savedHouseRules, type PlaceLevel } from '@/lib/house-rules';
 import { buildLiveView, resetPresenceCache } from '@/lib/live-presence';
@@ -89,6 +91,9 @@ run('house rules against a real database', () => {
     await prisma.world.update({ where: { id: worldId }, data: { houseRules: { rings: null } } });
     await prisma.room.updateMany({ where: { worldId }, data: { houseRules: { rings: null } } });
     await prisma.friendship.deleteMany({ where: { OR: [{ user1Id: { in: Object.values(ids) } }, { user2Id: { in: Object.values(ids) } }] } });
+    await prisma.playerBlock.deleteMany({ where: { blockerId: { in: Object.values(ids) } } });
+    await prisma.playerBlockLift.deleteMany({ where: { blockerId: { in: Object.values(ids) } } });
+    await prisma.heldFriendRequest.deleteMany({ where: { fromId: { in: Object.values(ids) } } });
   });
 
   afterAll(async () => {
@@ -209,6 +214,46 @@ run('house rules against a real database', () => {
     await expect(applyFriendAction(member, friend, 'request')).resolves.toBe('request_sent');
     inRooms({ friend: 'lobby' });
     await expect(applyFriendAction(outsider, friend, 'request')).resolves.toBe('request_sent');
+  });
+
+  it('holds a held request to the rules too, and tells a blocked sender nothing else', async () => {
+    const outsider = (await findAccount(uuids.outsider))!;
+    const friend = (await findAccount(uuids.friend))!;
+    await applyFriendAction(friend, outsider, 'block_requests');
+    await call(patchRoom, 'owner', libraryId, { friendRequests: 'members' });
+    inRooms({ friend: 'library' });
+    // Blocked or not, the same answer
+    await expect(applyFriendAction(outsider, friend, 'request')).rejects.toMatchObject({ code: 'not_accepting_requests' });
+    inRooms({});
+    await expect(applyFriendAction(outsider, friend, 'request')).resolves.toBe('request_sent');
+    await applyFriendAction(friend, outsider, 'unblock_requests', null, { seen: new Date(Date.now() + 1000) });
+    // Lifted while they are in the quiet place: it stays held
+    inRooms({ friend: 'library' });
+    await expect(applyFriendAction(outsider, friend, 'request')).resolves.toBe('request_sent');
+    expect(await prisma.friendship.count({ where: { OR: [{ user1Id: outsider.id }, { user2Id: outsider.id }] } })).toBe(0);
+    inRooms({});
+    await expect(applyFriendAction(outsider, friend, 'request')).resolves.toBe('request_sent');
+    expect(await prisma.friendship.count({ where: { requestedById: outsider.id, status: 'pending' } })).toBe(1);
+  });
+
+  it('tells a Brick not to offer asking where the rules would refuse, and to offer it for someone met', async () => {
+    const me = (await findAccount(uuids.outsider))!;
+    const friend = (await findAccount(uuids.friend))!;
+    const canAsk = async () => (await lookUpPeople(me, `hr${tag} friend`)).people.map((person) => person.canAsk);
+    await call(patchRoom, 'owner', libraryId, { friendRequests: 'members' });
+    inRooms({ friend: 'library' });
+    expect(await canAsk()).toEqual([false]);
+    inRooms({ friend: 'lobby' });
+    expect(await canAsk()).toEqual([true]);
+    await savePeopleSettings(friend.id, { friendRequestsFrom: 'shared_world' });
+    try {
+      expect(await canAsk()).toEqual([false]);
+      await recordMet(uuids.outsider, [uuids.friend], link('lobby'));
+      expect(await canAsk()).toEqual([true]);
+    } finally {
+      await savePeopleSettings(friend.id, { friendRequestsFrom: 'anyone' });
+      await prisma.personMet.deleteMany({ where: { OR: [{ user1Id: me.id }, { user2Id: me.id }] } });
+    }
   });
 
   it('keeps people inside a place that turns it off out of the name search', async () => {

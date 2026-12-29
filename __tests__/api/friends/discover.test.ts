@@ -39,6 +39,10 @@ const meet = (who: string, others: string[], playUri = HALL) =>
   post(recordMet, '/met', { userUuid: `uuid-${who}`, otherUuids: others.map((id) => `uuid-${id}`), playUri });
 const action = (from: string, to: string, kind: string) =>
   post(act, '/action', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}`, action: kind });
+/** The everyday Block and its lifting, as one browser says them: each with its count, so the lift is taken. */
+let choices = 0;
+const everyday = (from: string, to: string, kind: 'block_requests' | 'unblock_requests') =>
+  post(act, '/action', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}`, action: kind, device: 'tab', seq: ++choices });
 const addScreen = async (id: string) => (await get(metList, '/met', { userUuid: `uuid-${id}` })).body;
 const write = (from: string, to: string) =>
   post(messageFirst, '/message-first', { userUuid: `uuid-${from}`, targetUuid: `uuid-${to}` });
@@ -146,6 +150,46 @@ describe('/api/friends met, link and message-first', () => {
     const incoming = (await get(list, '', { userUuid: 'uuid-b' })).body.incoming;
     expect(incoming).toEqual([expect.objectContaining({ uuid: 'uuid-a', met: { room: 'Main Hall', at: expect.any(String) } })]);
     expect(JSON.stringify(incoming)).not.toContain(':chat');
+  });
+
+  it('the everyday Block deletes the meeting and stops new ones, until it is lifted', async () => {
+    await meet('a', ['b']);
+    await everyday('b', 'a', 'block_requests');
+    expect(db.met).toHaveLength(0);
+    expect((await meet('a', ['b'])).body).toEqual({ kept: 0 });
+    expect((await meet('b', ['a'])).body).toEqual({ kept: 0 });
+    await everyday('b', 'a', 'unblock_requests');
+    expect((await meet('a', ['b'])).body).toEqual({ kept: 1 });
+  });
+
+  it('never lists someone across a Block whose meeting is still there', async () => {
+    // As an Orbit from before meetings were kept would leave it during a deploy
+    for (const kind of ['requests', 'person']) {
+      db.playerBlocks.length = 0;
+      db.met.length = 0;
+      db.playerBlocks.push({ blockerId: 'b', blockedId: 'a', kind, createdAt: new Date() } as (typeof db.playerBlocks)[number]);
+      db.met.push({ user1Id: 'a', user2Id: 'b', playUri: HALL, metAt: new Date() });
+      expect((await addScreen('a')).people).toEqual([]);
+      expect((await addScreen('b')).people).toEqual([]);
+    }
+  });
+
+  it('a request held by an everyday Block reads as sent on the friend link and the people met', async () => {
+    const code = (await addScreen('b')).linkCode;
+    await everyday('b', 'a', 'block_requests');
+    expect((await action('a', 'b', 'request')).body).toEqual({ relationship: 'request_sent' });
+    expect((await get(openLink, '/link', { code, userUuid: 'uuid-a' })).body).toEqual(expect.objectContaining({ found: true, relationship: 'request_sent' }));
+    // Lifted, and met again: still sent, as search says
+    await everyday('b', 'a', 'unblock_requests');
+    await meet('a', ['b']);
+    expect((await addScreen('a')).people).toEqual([expect.objectContaining({ uuid: 'uuid-b', relationship: 'request_sent' })]);
+  });
+
+  it('gives no chat ID of someone under your everyday Block', async () => {
+    await action('a', 'b', 'request');
+    // The row an older Orbit could still write under a Block that stands
+    db.playerBlocks.push({ blockerId: 'b', blockedId: 'a', kind: 'requests', createdAt: new Date() } as (typeof db.playerBlocks)[number]);
+    expect((await write('b', 'a')).body).toEqual({ error: 'no_request' });
   });
 
   it('gives each player one friend link code that holds no id or email', async () => {

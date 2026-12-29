@@ -6,7 +6,8 @@ import { prisma } from './db';
  *
  * What is kept, and only this: one row per pair of signed-in players with the room of their latest bubble and when.
  * No messages, positions, durations or earlier meetings. Rows are deleted after MET_KEEP_DAYS days, when either
- * account is deleted, and when either of the two blocks the other. Guests are never recorded.
+ * account is deleted, and when either of the two blocks the other (the People list Block or the everyday one).
+ * Guests are never recorded.
  */
 export const MET_KEEP_DAYS = 90;
 
@@ -38,6 +39,23 @@ export async function lockAccounts(tx: Prisma.TransactionClient, ids: string[]):
   return new Set(rows.map((row) => row.id));
 }
 
+/** Everyone `meId` has blocked or is blocked by: the pair's own row, or a Block kept beside it (`PlayerBlock`). */
+export async function blockedEitherWay(meId: string, within: Prisma.TransactionClient = prisma): Promise<Set<string>> {
+  // One after the other: both may be on a transaction's one connection
+  const rows = await within.friendship.findMany({
+    where: { status: 'blocked', OR: [{ user1Id: meId }, { user2Id: meId }] },
+    select: { user1Id: true, user2Id: true },
+  });
+  const beside = await within.playerBlock.findMany({
+    where: { OR: [{ blockerId: meId }, { blockedId: meId }] },
+    select: { blockerId: true, blockedId: true },
+  });
+  return new Set([
+    ...rows.map((row) => (row.user1Id === meId ? row.user2Id : row.user1Id)),
+    ...beside.map((row) => (row.blockerId === meId ? row.blockedId : row.blockerId)),
+  ]);
+}
+
 /** Keeps the latest bubble of `meId` with each of `otherIds`, never across a block. Returns how many pairs were kept. */
 export async function saveMet(meId: string, otherIds: string[], playUri: string): Promise<number> {
   if (otherIds.length === 0) return 0;
@@ -50,11 +68,7 @@ export async function saveMet(meId: string, otherIds: string[], playUri: string)
     const accounts = await lockAccounts(tx, [meId, ...ordered]);
     if (!accounts.has(meId)) return 0;
     // Read once the pairs are held: a block made a moment ago is seen here.
-    const blocked = await tx.friendship.findMany({
-      where: { status: 'blocked', OR: [{ user1Id: meId }, { user2Id: meId }] },
-      select: { user1Id: true, user2Id: true },
-    });
-    const blockedIds = new Set(blocked.map((row) => (row.user1Id === meId ? row.user2Id : row.user1Id)));
+    const blockedIds = await blockedEitherWay(meId, tx);
     const kept = ordered.filter((id) => accounts.has(id) && !blockedIds.has(id));
     for (const otherId of kept) {
       const pair = pairOf(meId, otherId);
@@ -75,10 +89,14 @@ export async function forgetOldMet(now: number = Date.now()): Promise<number> {
 }
 
 /** For each of `otherIds` that `meId` has met and is still kept: where and when. */
-export async function metWith(meId: string, otherIds: string[]): Promise<Map<string, { playUri: string; metAt: Date }>> {
+export async function metWith(
+  meId: string,
+  otherIds: string[],
+  within: Prisma.TransactionClient = prisma,
+): Promise<Map<string, { playUri: string; metAt: Date }>> {
   const result = new Map<string, { playUri: string; metAt: Date }>();
   if (otherIds.length === 0) return result;
-  const rows = await prisma.personMet.findMany({
+  const rows = await within.personMet.findMany({
     where: {
       metAt: { gte: metCutoff() },
       OR: [{ user1Id: meId, user2Id: { in: otherIds } }, { user2Id: meId, user1Id: { in: otherIds } }],

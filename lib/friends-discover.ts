@@ -8,11 +8,12 @@ import {
   placeNames,
   relationshipBetween,
   relationshipFor,
+  shownRelationship,
   type Account,
   type Relationship,
   type WokaLayers,
 } from './friends';
-import { metCutoff, saveMet } from './people-met';
+import { blockedEitherWay, metCutoff, saveMet } from './people-met';
 import { wokaTexturesForMany } from './woka-avatar';
 
 /** Ways to find someone you know: the people you've met, your friend link, and writing to someone who asked you. */
@@ -73,11 +74,20 @@ export async function listMet(me: Account): Promise<MetPerson[]> {
     select: { user1Id: true, user2Id: true, status: true, requestedById: true },
   });
   const rowFor = new Map(friendships.map((row) => [row.user1Id === me.id ? row.user2Id : row.user1Id, row]));
+  // A Block deletes the meeting; one stored by an Orbit that did not know of meetings still hides it
+  const blocked = await blockedEitherWay(me.id);
+  const held = await prisma.heldFriendRequest.findMany({ where: { fromId: me.id }, select: { toId: true } });
+  const heldFor = new Set(held.map((one) => one.toId));
+  // A held request reads as sent, as it does everywhere else
+  const shownFor = (otherId: string): Relationship => {
+    const standing = relationshipFor(me.id, rowFor.get(otherId));
+    return standing !== 'friends' && heldFor.has(otherId) ? 'request_sent' : standing;
+  };
   const met = rows
     .map((row) => ({ ...row, otherId: row.user1Id === me.id ? row.user2Id : row.user1Id }))
     .filter((row) => {
-      const relationship = relationshipFor(me.id, rowFor.get(row.otherId));
-      return relationship === 'none' || relationship === 'request_sent' || relationship === 'request_received';
+      const relationship = shownFor(row.otherId);
+      return !blocked.has(row.otherId) && (relationship === 'none' || relationship === 'request_sent' || relationship === 'request_received');
     });
   const users = await prisma.user.findMany({
     where: { id: { in: met.map((row) => row.otherId) }, isGuest: false },
@@ -96,7 +106,7 @@ export async function listMet(me: Account): Promise<MetPerson[]> {
       characterTextures: wokas.get(user.id) ?? [],
       room: places[row.playUri]?.room ?? '',
       metAt: row.metAt.toISOString(),
-      relationship: relationshipFor(me.id, rowFor.get(row.otherId)),
+      relationship: shownFor(row.otherId),
     };
   });
 }
@@ -149,8 +159,9 @@ export interface FriendLinkCard {
 const NOT_FOUND: FriendLinkCard = { found: false, uuid: '', name: null, characterTextures: [], visitCardUrl: '', relationship: 'none' };
 
 /**
- * The card behind a friend link: what their player card in the game shows, never their email or chat ID. A block
- * either way reads as no such link. `viewerUuid` is empty for a guest.
+ * The card behind a friend link: what their player card in the game shows, never their email or chat ID. A People
+ * list Block either way reads as no such link. The everyday Block changes nothing here: the blocked person is never
+ * told, so a request of theirs that is held reads as sent. `viewerUuid` is empty for a guest.
  */
 export async function openFriendLink(code: string, viewerUuid: string | null): Promise<FriendLinkCard> {
   if (!FRIEND_CODE_PATTERN.test(code)) return NOT_FOUND;
@@ -163,9 +174,11 @@ export async function openFriendLink(code: string, viewerUuid: string | null): P
   if (!owner || owner.isGuest) return NOT_FOUND;
   const viewer = viewerUuid ? await findAccount(viewerUuid) : null;
   let relationship: FriendLinkCard['relationship'] = 'none';
-  if (viewer) {
-    relationship = viewer.id === owner.id ? 'self' : await relationshipBetween(viewer, owner);
-    if (relationship === 'blocked_by_me' || relationship === 'blocked_by_them') return NOT_FOUND;
+  if (viewer && viewer.id === owner.id) relationship = 'self';
+  else if (viewer) {
+    const standing = await relationshipBetween(viewer, owner);
+    if (standing === 'blocked_by_me' || standing === 'blocked_by_them') return NOT_FOUND;
+    relationship = await shownRelationship(viewer, owner);
   }
   const visitCard = await prisma.visitCard.findUnique({ where: { userId: owner.id }, select: { userId: true } });
   const baseUrl = process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BASE_URL || process.env.BASE_URL || '';
@@ -186,7 +199,9 @@ export async function openFriendLink(code: string, viewerUuid: string | null): P
  * write to them.
  */
 export async function messageFirstChatId(me: Account, requester: Account): Promise<string> {
-  if ((await relationshipBetween(me, requester)) !== 'request_received') throw new FriendsError('no_request', 409);
+  // A request from someone under your Block is not listed, also where an older Orbit put it in the pair's row
+  const blocked = await prisma.playerBlock.findFirst({ where: { blockerId: me.id, blockedId: requester.id }, select: { kind: true } });
+  if (blocked || (await relationshipBetween(me, requester)) !== 'request_received') throw new FriendsError('no_request', 409);
   if (!requester.matrixChatId) throw new FriendsError('no_chat', 409);
   return requester.matrixChatId;
 }
