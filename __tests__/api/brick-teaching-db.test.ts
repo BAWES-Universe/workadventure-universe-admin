@@ -221,7 +221,7 @@ run('two owners in Orbit, migrated with page and skills', () => {
     await prisma.brickSkill.update({ where: { id: draft.id }, data: { lease } });
     assert.ok(await takeVerdict(draft.id, lease, true, ''));
     const [cardAfter] = await cards(false);
-    assert.ok(cardAfter && 'steps' in cardAfter && cardAfter.steps === steps && 'title' in cardAfter && cardAfter.title === 'Fold a paper crane');
+    assert.ok(cardAfter && 'steps' in cardAfter && cardAfter.steps === steps && 'title' in cardAfter && cardAfter.title === 'A new skill' && 'publicName' in cardAfter && cardAfter.publicName === 'Fold a paper crane');
     const [receipt] = await prisma.$queryRaw<{ topic: string; title: string | null }[]>`SELECT * FROM brick_help WHERE id = ${row.id}`;
     assert.equal(receipt.topic, 'custom');
     assert.equal(receipt.title, 'Fold a paper crane');

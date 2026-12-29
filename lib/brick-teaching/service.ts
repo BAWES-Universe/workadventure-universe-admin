@@ -197,7 +197,7 @@ async function progress(db: Db, row: Request, learner: Brick, now: Date) {
   if (!receipt) return null;
   return {
     id, kind: 'learned', teacher: teacher.name, teacherId: teacher.id, person: teacher.person,
-    title: sent.publicName ?? label(row.topic, language(row)), steps, helpId: id, thanked: receipt.thanked,
+    title: label(row.topic, language(row)), ...(sent.publicName ? { publicName: sent.publicName } : {}), steps, helpId: id, thanked: receipt.thanked,
   };
 }
 
@@ -229,7 +229,7 @@ async function inbox(db: Db, owner: Brick, now: Date) {
     const totals = await credit(db, owner, id);
     if (totals.credited) cards.push({
       id: invite.id, kind: 'credited', person: learner.person, learner: learner.name,
-      title: invite.publicName ?? label(topic, language(invite.request)),
+      title: label(topic, language(invite.request)), ...(invite.publicName ? { publicName: invite.publicName } : {}),
       brickThanks: totals.brick, personThanks: totals.person,
     });
   }
