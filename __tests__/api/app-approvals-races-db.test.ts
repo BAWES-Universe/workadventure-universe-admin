@@ -14,7 +14,8 @@ jest.mock('@/lib/provider-apps/detail', () => ({ providerDetail: jest.fn(async (
 jest.mock('@/lib/app-direct/catalog', () => jest.requireActual('../helpers/example-gateway').catalogWithExample());
 
 import { prisma } from '@/lib/db';
-import { claim, createRequest, decide, endAllApprovals, endApprovalsForSignIn, endedSinceAllowed, findGrant, finishAttempt, readRequest, revokeGrants, supersedeWaiting, sweep } from '@/lib/bot-actions';
+import { claim, createRequest, decide, endAllApprovals, endApprovalsForSignIn, endedSinceAllowed, findGrant, finishAttempt, readRequest, revokeGrants, supersedeWaiting, sweep, taskConversationKey } from '@/lib/bot-actions';
+import { changeItem, createItem, finishRun } from '@/lib/brick-items';
 import { deleteWithBotData } from '@/lib/bot-privacy';
 import { checkAppUse, grantToBrick, removeGrant } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
@@ -87,7 +88,7 @@ async function heldUp(done: Promise<unknown>, waiting = 1): Promise<void> {
 }
 
 /** Every insert into `table` waits until `open()`: the write that makes it stays open, holding what it holds. */
-async function gate(table: 'bot_action_requests' | 'bot_action_grants' | 'bot_action_decisions' | 'app_connections', when = 'true', event: 'INSERT' | 'UPDATE' = 'INSERT') {
+async function gate(table: 'bot_action_requests' | 'bot_action_grants' | 'bot_action_decisions' | 'bot_action_attempts' | 'brick_items' | 'brick_item_runs' | 'app_connections', when = 'true', event: 'INSERT' | 'UPDATE' = 'INSERT') {
   await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION test_gate() RETURNS trigger AS $$ BEGIN IF ${when} THEN PERFORM pg_advisory_xact_lock(${GATE}); END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
   await prisma.$executeRawUnsafe(`CREATE TRIGGER test_gate_on BEFORE ${event} ON "${table}" FOR EACH ROW EXECUTE FUNCTION test_gate()`);
   const shut = deferred();
@@ -167,6 +168,9 @@ run('approvals around the moment they end', () => {
     await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_gate_on ON "bot_action_grants"');
     await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_gate_on ON "bot_action_decisions"');
     await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_gate_on ON "app_connections"');
+    await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_gate_on ON "bot_action_attempts"');
+    await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_gate_on ON "brick_items"');
+    await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_gate_on ON "brick_item_runs"');
     await prisma.botActionGrant.deleteMany({ where: { botId: brick } });
     await prisma.botActionRequest.deleteMany({ where: { botId: brick } });
     await prisma.botMcpServer.deleteMany({ where: { botId: brick } });
@@ -268,6 +272,108 @@ run('approvals around the moment they end', () => {
     });
   });
 
+  describe('a step that holds rows the delete of the bot comes to later: both go through, neither is broken off as a deadlock', () => {
+    // The step is held part of the way (holding rows), the delete gets as far as it can, then the step goes on to the rows the delete reached first
+    const forGood = () => deleteWithBotData({ id: brick }, (tx) => tx.bot.delete({ where: { id: brick } }));
+    // The owner's own delete only marks the Brick: the same order of rows, a weaker hold on the Brick's
+    const byOwner = () => deleteBrick(brick, sara);
+    const race = async (held: Parameters<typeof gate>, prepare: () => Promise<() => Promise<unknown>>, remove: () => Promise<unknown> = forGood) => {
+      const before = brick;
+      brick = (await createBrick({ ownerId: sara, name: `Deleted ${(asked += 1)}` })).id;
+      try {
+        const step = await prepare();
+        const stop = await gate(...held);
+        const stepping = step();
+        await heldUp(stepping);
+        const deleting = remove();
+        await heldUp(deleting, 2);
+        // Past Postgres's deadlock_timeout, as above: a cycle closed from here on breaks off the step, not the delete (which would run again)
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        await stop.open();
+        const results = await Promise.allSettled([stepping, deleting]);
+        expect(results.map((result) => (result.status === 'rejected' ? String(result.reason) : 'ok'))).toEqual(['ok', 'ok']);
+        expect(await prisma.bot.count({ where: { id: brick, deletedAt: null } })).toBe(0);
+      } finally {
+        await prisma.botActionGrant.deleteMany({ where: { botId: brick } });
+        await prisma.botActionRequest.deleteMany({ where: { botId: brick } });
+        brick = before;
+      }
+    };
+
+    it('the sweep of a run whose claim ran out', async () => {
+      await race(['bot_action_attempts', 'true', 'UPDATE'], async () => {
+        await claimedCard('computer');
+        return () => sweep(brick, new Date(Date.now() + 60 * 60_000));
+      });
+    });
+
+    // Two cards, the one with the later id saved first (and first by its proposal key): the delete comes to them in the other order than by id
+    const twoCards = async () => {
+      const n = (asked += 1);
+      for (const [id, key] of [[`z-${tag}-${n}`, `1-${n}`], [`a-${tag}-${n}`, `2-${n}`]]) {
+        await prisma.botActionRequest.create({
+          data: { id, botId: brick, proposalKey: key, requesterKey: `sara-${tag}`, conversationKey: 'dm:!room', toolName: 'create_note', heading: 'changesThings', toolFingerprint: 'fp-1', policyRevision: 1, arguments: encryptApiKey('{}'), argumentsDigest: 'd', reviewExpiresAt: new Date(Date.now() + 10 * 60_000) },
+        });
+      }
+    };
+
+    it('a replacement instruction', async () => {
+      await race(['bot_action_decisions'], async () => {
+        await twoCards();
+        return () => supersedeWaiting(brick, { requesterKey: `sara-${tag}`, conversationKey: 'dm:!room' });
+      });
+    });
+
+    it('the asker leaving', async () => {
+      await race(['bot_action_decisions'], async () => {
+        await twoCards();
+        return () => revokeGrants(brick, { requesterKey: `sara-${tag}`, reason: 'left' });
+      });
+    });
+
+    // A goal or task with a card: the step holds it and then ends the card, while the delete comes to the cards before the goals and tasks
+    const item = async (extra: Record<string, unknown>) => {
+      const made = await createItem(brick, { userId: `sara-${tag}`, kind: 'goal', words: 'Get my visa', outcome: 'Visa issued', cadence: { type: 'every', minutes: 60 }, timeZone: 'Asia/Kuwait', ...extra });
+      if (!made.ok) throw new Error(made.error);
+      return made.item;
+    };
+    const taskCard = (itemId: string) => createRequest(brick, { ...card('computer'), conversationKey: taskConversationKey(itemId) });
+
+    it.each([
+      ['done', 'deleted for good', 'done', forGood],
+      ['delete', 'deleted for good', 'deleted', forGood],
+      ['done', 'deleted by its owner', 'done', byOwner],
+      ['delete', 'deleted by its owner', 'deleted', byOwner],
+    ] as const)('a goal whose check has a card: %s, while the Brick is %s', async (action, _how, state, remove) => {
+      const change = async () => {
+        const goal = await item({});
+        const check = await item({ kind: 'watch', outcome: undefined, condition: 'it is ready', parentId: goal.id });
+        await taskCard(check.id);
+        return async () => {
+          expect(await changeItem(brick, goal.id, { userId: `sara-${tag}`, action })).toMatchObject({ ok: true, item: { state } });
+        };
+      };
+      // The owner's delete pauses what is "on": only the check being changed is held back, so that delete gets to it
+      await race(['brick_items', `NEW.state = '${state}'`, 'UPDATE'], change, remove);
+    });
+
+    it.each([
+      ['deleted for good', forGood],
+      ['deleted by its owner', byOwner],
+    ])('a run that ends its watch, while the Brick is %s', async (_how, remove) => {
+      const report = async () => {
+        const watch = await item({ kind: 'watch', outcome: undefined, condition: 'it is ready' });
+        await taskCard(watch.id);
+        const now = new Date();
+        const started = await prisma.brickItemRun.create({ data: { itemId: watch.id, dueAt: now, revision: watch.revision, leaseUntil: new Date(now.getTime() + 60_000) } });
+        return async () => {
+          expect(await finishRun(started.id, { state: 'done', attempt: 1, outcome: 'spoke', result: 'It is ready' })).toMatchObject({ ok: true, item: { state: 'done' } });
+        };
+      };
+      await race(['brick_item_runs', 'true', 'UPDATE'], report, remove);
+    });
+  });
+
   describe('whatever closes several cards takes them in the order of their ids, so two closers never wait for each other', () => {
     const past = () => new Date(Date.now() - 60_000);
     const soon = () => new Date(Date.now() + 10 * 60_000);
@@ -340,6 +446,17 @@ run('approvals around the moment they end', () => {
       let counts: unknown;
       expect(await race([first, second], async () => (counts = await sweep(brick)))).toEqual(['closed', 'closed']);
       expect(counts).toEqual({ expired: [first, second].filter((kind) => kind === 'lapsed').length, stale: [first, second].filter((kind) => kind === 'unstarted').length, unconfirmed: 0 });
+    });
+
+    it('an end of approvals marking two runs that already started', async () => {
+      const end = () =>
+        prisma.$transaction(async (tx) => {
+          // An order of the database's own choosing is what is at stake: here it is made to read the rows as they were saved, the later id first
+          for (const scan of ['indexscan', 'indexonlyscan', 'bitmapscan']) await tx.$executeRawUnsafe(`SET LOCAL enable_${scan} = off`);
+          return endAllApprovals(tx, brick);
+        });
+      expect(await race(['running', 'running'], end, 'bot_action_attempts')).toEqual(['running', 'running']);
+      expect((await prisma.botActionAttempt.findMany({ where: { request: { botId: brick } } })).map((attempt) => attempt.outcomeClass)).toEqual(['revoked', 'revoked']);
     });
 
     it('the sweep: two runs whose claim ran out', async () => {

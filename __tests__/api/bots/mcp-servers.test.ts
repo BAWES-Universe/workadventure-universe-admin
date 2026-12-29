@@ -53,7 +53,7 @@ jest.mock('@/lib/db', () => {
         // A new key or address ends what was approved for the app (tested on a real database in app-approvals-races-db)
         botActionRequest: { findMany: jest.fn(async () => []) },
         botActionGrant: { updateMany: jest.fn(async () => ({ count: 0 })) },
-        botActionAttempt: { updateMany: jest.fn(async () => ({ count: 0 })) },
+        botActionAttempt: { findMany: jest.fn(async () => []), updateMany: jest.fn(async () => ({ count: 0 })) },
       })),
       bot: mockBot,
       user: mockUser,

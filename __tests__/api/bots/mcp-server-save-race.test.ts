@@ -17,7 +17,7 @@ jest.mock('@/lib/db', () => ({
         $queryRaw: jest.fn(async () => []),
         botActionRequest: { findMany: jest.fn(async () => []) },
         botActionGrant: { updateMany: jest.fn(async () => ({ count: 0 })) },
-        botActionAttempt: { updateMany: jest.fn(async () => ({ count: 0 })) },
+        botActionAttempt: { findMany: jest.fn(async () => []), updateMany: jest.fn(async () => ({ count: 0 })) },
       }),
     ),
     botMcpServer: {

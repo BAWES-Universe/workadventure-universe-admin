@@ -187,7 +187,8 @@ async function load(db: Db, botId: string, id: string): Promise<RequestRow> {
  *
  * Before the App's row comes the bot's own (FOR KEY SHARE, what the foreign key of a new card or approval asks for). A delete of the bot takes
  * that row FOR UPDATE and only then reaches its cards and Apps (lib/bot-privacy.ts): asked for after the App's row or a card, the two would
- * wait for each other. An end of approvals writes no new row that names the bot, so it never asks for it.
+ * wait for each other. So whatever takes several of a bot's cards, attempts or approvals one after another (the sweep, a replacement, "ask
+ * again") takes it first too, though it writes no new row that names the bot: the delete takes them in an order of its own.
  */
 
 async function holdApp(db: Db, botId: string, connectionRef: string | null): Promise<void> {
@@ -503,6 +504,7 @@ export async function supersedeWaiting(
 ): Promise<{ closed: string[] }> {
   const reason = input.reason ?? 'superseded';
   return prisma.$transaction(async (tx) => {
+    await holdApp(tx, botId, null);
     const rows = await tx.botActionRequest.findMany({
       where: { botId, requesterKey: input.requesterKey, conversationKey: input.conversationKey, status: { in: ['waiting', 'approved'] } },
       orderBy: CARD_ORDER,
@@ -726,6 +728,7 @@ export async function reconcile(
  */
 export async function sweep(botId: string, now: Date = new Date()): Promise<{ expired: number; stale: number; unconfirmed: number }> {
   return prisma.$transaction(async (tx) => {
+    await holdApp(tx, botId, null);
     const counts = { expired: 0, stale: 0, unconfirmed: 0 };
 
     // Both kinds in one pass: waiting ones and then approved ones would be two orders, not one
@@ -859,6 +862,7 @@ export async function revokeGrants(
 ): Promise<{ revoked: number }> {
   const where = { botId, requesterKey: input.requesterKey, ...(input.conversationKey ? { conversationKey: input.conversationKey } : {}) };
   return prisma.$transaction(async (tx) => {
+    await holdApp(tx, botId, null);
     await holdToEnd(tx, Prisma.sql`"bot_id" = ${botId}`);
     if (input.reason === 'left' || input.reason === 'signed_out') await closeOpenCards(tx, where, 'revoked', 'revoke', now, input.requesterKey);
     const done = await tx.botActionGrant.updateMany({ where: { ...where, revokedAt: null }, data: { revokedAt: now, revokedReason: input.reason } });
@@ -893,7 +897,9 @@ async function endWhat(
 ): Promise<{ grants: number; requests: number }> {
   const requests = await closeOpenCards(db, where, closedReason, 'revoke', now);
   const grants = await db.botActionGrant.updateMany({ where: { ...where, revokedAt: null }, data: { revokedAt: now, revokedReason: grantReason } });
-  await db.botActionAttempt.updateMany({ where: { state: 'claimed', request: { ...where, status: 'running' } }, data: { outcomeClass: closedReason } });
+  // One at a time, in the cards' order, as the sweep takes them: in an order of the database's own the two could wait for each other
+  const running = await db.botActionAttempt.findMany({ where: { state: 'claimed', request: { ...where, status: 'running' } }, select: { id: true }, orderBy: { requestId: 'asc' } });
+  for (const { id } of running) await db.botActionAttempt.updateMany({ where: { id, state: 'claimed' }, data: { outcomeClass: closedReason } });
   return { grants: grants.count, requests };
 }
 
