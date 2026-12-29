@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { kindInfo, type AiKeyKind } from '@/lib/ai-key-kinds';
 import { isIfDown, readRefusedBricks, REFUSED_REPLIES_TO_SHOW, type DownReason } from '@/lib/ai-key-health';
 import type { ModelFacts } from '@/lib/ai-key-models';
-import { cleanFacts, isRefusedModel, lendModels, modelFactsOf, noModelWorks, refusedModels, servedModel } from '@/lib/ai-key-model-list';
+import { cleanFacts, isRefusedModel, knownModels, lendModels, listedFine, modelFactsOf, noModelWorks, refusedModels, servedModel, wantedModel } from '@/lib/ai-key-model-list';
 import { readReplyLimits, type ReplyLimits } from '@/lib/bot-limit-values';
 
 export type { AiKeyKind };
@@ -24,6 +24,8 @@ export interface AiKeySummary {
   model: string | null;
   /** How many models the provider listed when last asked; null when it doesn't list them, or hasn't been asked since #575. */
   modelCount: number | null;
+  /** Its models with nothing marked against them, idle ones too. */
+  modelsFine: number;
   /** What the provider said about the model when the key was added or its model changed; empty when it said nothing. */
   caps: ModelFacts;
   /** The host of an own-computer key's address, e.g. "lm.example.com"; null for a hosted key. */
@@ -55,6 +57,8 @@ export interface AiKeySummary {
   bricks: { id: string; name: string; model: string | null }[];
   /** Models its provider refuses on this key: offered to nobody and served to no Brick until each answers again. */
   notWorking: string[];
+  /** The one model every Brick set to a Not working model replies with meanwhile; null when they differ, one of them has none, or no Brick is set to one. */
+  repliesWith: string | null;
   /** What its bots do while it is down. */
   ifDown: 'universe-ai' | 'stop';
   /** The reply limits of bots on this key (#666), the recommended value for any its owner never changed. */
@@ -82,6 +86,17 @@ export function startOfMonth(now = new Date()): Date {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 }
 
+/** `bricks`: each Brick on the key with what it may use where it replies (`lend`, null for all of the key's models). */
+function oneStandIn(key: { model: string | null; settings: unknown }, bricks: { aiModel: string | null; lend: string[] | null }[]): string | null {
+  const served = bricks
+    .filter(({ aiModel, lend }) => {
+      const wanted = wantedModel({ aiModel }, key, lend);
+      return wanted !== null && isRefusedModel(key.settings, wanted);
+    })
+    .map(({ aiModel, lend }) => (noModelWorks({ aiModel }, key, lend) ? null : servedModel({ aiModel }, key, lend)));
+  return new Set(served).size === 1 ? served[0] : null;
+}
+
 /** The caller's own keys, oldest first, each with what it spent this month. */
 export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
   // The keys (with each Brick's run of refused replies) and the owner's Bricks (with the model each is on) are read in ONE repeatable-read snapshot: a
@@ -103,12 +118,19 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
   );
   if (rows.length === 0) return [];
+  // A failed reply is not one of the replies, but the tokens its finished calls used were still spent on the key
   const usage = await prisma.botsAiUsage.groupBy({
-    by: ['providerId'],
-    where: { providerId: { in: rows.map((row) => row.providerId) }, error: false, timestamp: { gte: startOfMonth() } },
+    by: ['providerId', 'error'],
+    where: { providerId: { in: rows.map((row) => row.providerId) }, timestamp: { gte: startOfMonth() } },
     _sum: { apiCalls: true, tokensUsed: true },
   });
-  const spent = new Map(usage.map((entry) => [entry.providerId, entry._sum]));
+  const spent = new Map<string, { apiCalls: number; tokensUsed: number }>();
+  for (const entry of usage) {
+    const sum = spent.get(entry.providerId) ?? { apiCalls: 0, tokensUsed: 0 };
+    if (!entry.error) sum.apiCalls += Number(entry._sum.apiCalls ?? 0);
+    sum.tokensUsed += Number(entry._sum.tokensUsed ?? 0);
+    spent.set(entry.providerId, sum);
+  }
 
   // Where each key is lent, and which bots run on it there (a bot is on a key when its ref is the key's id)
   const ids = rows.map((row) => row.providerId);
@@ -121,7 +143,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     prisma.bot.findMany({
       where: { aiProviderRef: { in: ids } },
       orderBy: { name: 'asc' },
-      select: { id: true, name: true, aiProviderRef: true, aiModel: true, room: { select: { world: { select: { universeId: true } } } } },
+      select: { id: true, name: true, aiProviderRef: true, aiModel: true, deletedAt: true, room: { select: { world: { select: { universeId: true } } } } },
     }),
     prisma.botsAiUsage.groupBy({
       by: ['providerId', 'botId'],
@@ -143,6 +165,15 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     const refusedBricks = refused.map((brick) => ({ id: brick.id, name: brick.name, model: brick.model }));
     const info = kindInfo(settings.kind);
     const sum = spent.get(row.providerId);
+    // Where Bricks reply on this key: the owner's own (on all its models, and for other people on what each lend allows) and each lent universe's
+    const lentHere = lends.filter((lend) => lend.providerId === row.providerId);
+    const own = bricks.filter((brick) => brick.aiProviderRef === row.providerId);
+    const replying = [
+      ...own.flatMap((brick) => [null, ...lentHere.map((lend) => lendModels(lend.models))].map((lend) => ({ aiModel: brick.aiModel, lend }))),
+      ...lentHere.flatMap((lend) =>
+        bots.filter((bot) => bot.aiProviderRef === row.providerId && bot.room?.world.universeId === lend.universe.id).map((bot) => ({ aiModel: bot.aiModel, lend: lendModels(lend.models) })),
+      ),
+    ];
     return {
       id: row.providerId,
       name: row.name,
@@ -150,12 +181,14 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       kindLabel: info?.label ?? 'AI',
       model: row.model,
       modelCount: typeof settings.modelCount === 'number' && settings.modelCount > 0 ? settings.modelCount : null,
+      modelsFine:
+        listedFine(row.settings) ??
+        knownModels(row, [...own, ...bots.filter((bot) => bot.aiProviderRef === row.providerId && !bot.deletedAt)].map((brick) => brick.aiModel)).filter((model) => !isRefusedModel(row.settings, model)).length,
       caps: capsOf(row.settings),
       address: info?.group === 'own-computer' ? hostOf(row.endpoint) : null,
       last4: row.apiKeyLast4,
       month: { replies: Number(sum?.apiCalls ?? 0), tokens: Number(sum?.tokensUsed ?? 0) },
-      lentTo: lends
-        .filter((lend) => lend.providerId === row.providerId)
+      lentTo: lentHere
         .map((lend) => {
           const models = lendModels(lend.models);
           return {
@@ -179,6 +212,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
       refusedReplies: refused.length > 0 ? Math.max(...refused.map((brick) => brick.count)) : 0,
       bricks: refusedBricks,
       notWorking: Object.keys(refusedModels(row.settings)).sort(),
+      repliesWith: oneStandIn(row, replying),
       ifDown: isIfDown(row.ifDown) ? row.ifDown : 'universe-ai',
       limits: readReplyLimits(row.replyLimits),
       createdAt: row.createdAt.toISOString(),

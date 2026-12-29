@@ -199,6 +199,8 @@ export const changeSchema = z
     title: text(500).nullish(),
     // Names of media the new version leaves out (#1510); new media come as form parts
     dropMedia: z.array(text(200)).nullish(),
+    // The change lands only where nobody but the asker sees it (asked after a Brick read its computer)
+    onlyTheirOwn: z.boolean().nullish(),
   })
   .strict();
 
