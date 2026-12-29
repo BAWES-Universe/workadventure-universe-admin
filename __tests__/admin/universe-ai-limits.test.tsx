@@ -10,7 +10,7 @@ jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[])
 const mockAddToast = jest.fn();
 jest.mock('@/components/ui/toast', () => ({ useToast: () => ({ addToast: mockAddToast }) }));
 
-import { UniverseAiLimits, readInstantLimits } from '@/app/admin/components/limits';
+import { UniverseAiLimits, readInstantLimits, shown, universeAiMonthLimit } from '@/app/admin/components/limits';
 import { SERVER_LIMITS_RECOMMENDED } from '@/lib/bot-limit-values';
 import { VOICE_LIMITS_RECOMMENDED } from '@/lib/voice-limit-values';
 
@@ -374,5 +374,19 @@ describe('Universe AI limits', () => {
     answer();
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('Replies on Universe AI')).toBeTruthy();
+  });
+});
+
+describe('Universe AI’s monthly total for everyone', () => {
+  it('says there is no limit until one is typed, suggests no amount, and saves it or empties it', () => {
+    const none = universeAiMonthLimit(null, { spentMicros: 3_000_000, unpriced: 2 });
+    expect(shown(none)).toBe('No limit yet');
+    expect(none.options).toEqual([]);
+    expect(none.recommended).toBe(-1);
+    expect(none.status).toBeUndefined();
+    const set = universeAiMonthLimit(40_000_000, { spentMicros: 3_500_000, unpriced: 1 });
+    expect(shown(set)).toBe('$40');
+    expect(set.status).toBe('$3.50 of $40.00 this month. 1 call with no known price is not in this.');
+    expect(universeAiMonthLimit(40_000_000, { spentMicros: 0, unpriced: 0 }).status).toBe('$0.00 of $40.00 this month.');
   });
 });

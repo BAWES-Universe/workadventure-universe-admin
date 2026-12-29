@@ -349,7 +349,7 @@ run('owner check items, actions and on-demand delivery history', () => {
   });
 
   it('gives a picked reminder only to a bot server that sends it without a model, and gives up one a rolled-back server was handed', async () => {
-    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false, slowNotice: false };
     const { ctx, choice, itemId, runId } = await sample(owner);
     await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', finishedAt: new Date() } });
     const remindAt = later();
@@ -371,7 +371,7 @@ run('owner check items, actions and on-demand delivery history', () => {
   });
 
   it('takes a given-up reminder run back only for a reminder its message would have carried, else makes a new one', async () => {
-    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false, slowNotice: false };
     const { ctx, choice, itemId, runId } = await sample(owner);
     await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', finishedAt: new Date() } });
     const remindAt = later();
@@ -389,7 +389,7 @@ run('owner check items, actions and on-demand delivery history', () => {
   });
 
   it('never takes back a given-up reminder run from before a Forget or a disconnect', async () => {
-    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false, slowNotice: false };
     const { ctx, choice, itemId, runId } = await sample(owner);
     await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', finishedAt: new Date() } });
     const remindAt = later();

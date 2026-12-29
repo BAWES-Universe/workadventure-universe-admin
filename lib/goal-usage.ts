@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, ownAccountOf, type GoalsHold } from '@/lib/brick-items';
+import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, NORMAL_LOOK, ownAccountOf, type GoalsHold } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
@@ -76,7 +76,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   // The figures and the lines of the runs are read from ONE snapshot, so they add up: a step written while this reads is in both or in neither
   const { standing, since, split, listed } = await prisma.$transaction(
     async (tx) => {
-      const standing = await goalsStanding(personId, now, tx, { signedIn: limits.signedIn, windowHours: limits.windowHours, goalsShare: brickLimits.goalsShare });
+      const standing = await goalsStanding(personId, now, tx, { signedIn: limits.signedIn, windowHours: limits.windowHours, goalsShare: brickLimits.goalsShare }, false, '', NORMAL_LOOK);
       // With no personal limit nothing is held, and the runs are still theirs to see: those of the running window, or of the last window's length
       let since = standing.windowStart;
       let split = { chat: standing.chat, tasks: standing.tasks, inFlight: standing.inFlight };
@@ -120,6 +120,8 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     return payer.get(key) as boolean;
   };
   const dailyFull = today >= brickLimits.runsPerDay;
+  // Behind runs that are going on nothing is held, so nothing is said to be used up
+  const full = standing.busy ? null : standing.hold;
   const freeDay = dailyFull ? await dayRunFreeAt(personId, now, brickLimits.runsPerDay) : null;
   // Who waits for the owner's word is asked once for each provider and model too, by the same rule as the list of a Brick's tasks
   const accounts = new Map<string, Awaited<ReturnType<typeof ownAccountOf>>>();
@@ -140,7 +142,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
       continue;
     }
     // The window or the share comes first, as it does when a run is handed out. A held item with room again is about to run: not waiting
-    const reason = standing.hold ?? (dailyFull ? 'daily_runs' : null);
+    const reason = full ?? (dailyFull ? 'daily_runs' : null);
     if (!reason) continue;
     // With both used up, the later of the two is when it can run
     const eligible = reason === 'daily_runs' ? freeDay : freeDay && standing.resumesAt && freeDay > standing.resumesAt ? freeDay : standing.resumesAt;
@@ -155,7 +157,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
 
   const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
   return {
-    state: standing.noLimit ? 'no_limit' : standing.hold ?? 'ok',
+    state: standing.noLimit ? 'no_limit' : full ?? 'ok',
     total: standing.total,
     percent: standing.percent,
     share: standing.share,
