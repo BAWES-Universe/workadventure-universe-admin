@@ -2149,17 +2149,6 @@ run('the team Library (real database)', () => {
       expect((await call(createShelfRoute, { universeId: universes.a, person: personOf('owner'), name: `Route ${tag}` })).status).toBe(200);
     });
 
-    test('add and update record the zone the game sends, so the day is the person’s own', async () => {
-      const source = await makeArtifact('maker', { versions: 2 });
-      const person = personOf('maker');
-      const added = await call(addRoute, { universeId: universes.a, person, artifactId: source.id, version: 1, timeZone: 'Pacific/Kiritimati' });
-      expect(added.status).toBe(200);
-      const itemId = (added.body.item as { id: string }).id;
-      expect((await call(updateRoute, { person, version: 2, timeZone: 'Pacific/Midway' }, { id: itemId })).status).toBe(200);
-      const rows = await prisma.dailyPublication.findMany({ where: { artifactId: source.id }, orderBy: { teamCopyVersion: 'asc' } });
-      expect(rows.map((row) => row.timeZone)).toEqual(['Pacific/Kiritimati', 'Pacific/Midway']);
-    });
-
     test('the check route: 401 without the token, 400 for a shape that does not fit, and the same answers as the service', async () => {
       const source = await makeArtifact('maker', { versions: 2 });
       const body = { universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 };
@@ -2775,22 +2764,6 @@ run('the team Library (real database)', () => {
       await reportTeamCopy(itemId, personOf('member'));
       await deleteTeamCopy(itemId, personOf('owner'), ctx());
       expect(await prisma.libraryReport.count({ where: { itemId } })).toBe(0);
-    });
-
-    test('adding and updating a team copy write the daily publishing record, and say whether it completed the day', async () => {
-      const who = 'member';
-      const work = await makeArtifact(who, { versions: 2 });
-      const added = await addTeamCopy({ universeId: id, person: personOf(who), artifactId: work.id, version: 1 }, ctx());
-      const updated = await updateTeamCopy({ itemId: added.item.id, person: personOf(who), version: 2 }, ctx());
-      const rows = await prisma.dailyPublication.findMany({ where: { userId: people[who].id, artifactId: work.id }, orderBy: { version: 'asc' } });
-      expect(rows.map((row) => [row.action, row.destination, row.teamId, row.teamCopyId, row.teamCopyVersion, row.version])).toEqual([
-        ['publish', 'library', id, added.item.id, 1, 1],
-        ['publish', 'library', id, added.item.id, 2, 2],
-      ]);
-      expect(added.dayEarned).toBe(rows[0].dayEarned);
-      expect(added.localDate).toBe(rows[0].localDate);
-      // One earned day however many publishes
-      expect(updated.dayEarned).toBe(false);
     });
 
     test('the two routes ask for the game server’s token and keep to their bodies', async () => {

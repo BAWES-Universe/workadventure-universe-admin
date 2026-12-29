@@ -1,7 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
-import { recordTeamCopy } from '@/lib/daily-publishing/events';
 import { prisma } from '@/lib/db';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles } from '@/lib/artifact-storage';
@@ -461,8 +460,6 @@ export interface AddInput {
   version?: number | null;
   /** Put it on this shelf as it is added: needs Organize. */
   shelfId?: string | null;
-  /** The person's IANA zone, for the daily publishing record. */
-  timeZone?: string;
 }
 
 /**
@@ -470,7 +467,7 @@ export interface AddInput {
  * version's page and its media is carried: not the other versions, no draft, no later version, no secret, no payment or
  * dependency grant, and nothing about how the artifact is shared (their personal shares stay theirs, revocable, and separate).
  */
-export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext()): Promise<LibraryWritten> {
+export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView; version: LibraryVersionView; you: LibraryRights }> {
   const { files, now } = ctx;
   // A guest hears this before anything about the Universe, so the answer tells them nothing about it
   const who = await resolveUser(input.person);
@@ -505,7 +502,6 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const fileKey = libraryFileKey(input.universeId, itemId, 1, kind);
   const media = placeMedia(fileKey, { keep: mediaOf(row), add: [] });
   let created: ItemRow & { versions: VersionRow[] };
-  let day = { dayEarned: false, localDate: '' };
   try {
     created = await storing(files, fileKey, kind, content, media, () =>
       // The Library's size and its shelf are looked at and written under one lock, so a crowd adding at once cannot pass the limits
@@ -519,7 +515,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           if (placed._count._all >= MAX_SHELF_ITEMS) throw new ArtifactError('shelf_full', 409, `A shelf shows up to ${MAX_SHELF_ITEMS} items.`);
           position = (placed._max.position ?? -1) + 1;
         }
-        const item = await tx.libraryItem.create({
+        return tx.libraryItem.create({
           data: {
             id: itemId,
             universeId: input.universeId,
@@ -548,8 +544,6 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           },
           include: { ...ITEM_INCLUDE, versions: true },
         });
-        day = await recordTeamCopy(tx, { userId: who.id, artifactId: source.id, now, timeZone: input.timeZone }, { teamId: input.universeId, teamCopyId: itemId, teamCopyVersion: 1, sourceVersion: row.number });
-        return item;
       }),
       { committed: async (error) => !neverWritten.has(error as object) && (await namesFile(input.universeId, fileKey)) },
     );
@@ -563,16 +557,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     }
     throw error;
   }
-  return { item: viewOf(created), version: versionViewOf(created.versions[0]), you: rightsOf(access), ...day };
-}
-
-/** What Add and Update answer: the copy, and whether giving it completed the person's daily publishing day (and which day). */
-export interface LibraryWritten {
-  item: LibraryItemView;
-  version: LibraryVersionView;
-  you: LibraryRights;
-  dayEarned: boolean;
-  localDate: string;
+  return { item: viewOf(created), version: versionViewOf(created.versions[0]), you: rightsOf(access) };
 }
 
 export interface UpdateInput {
@@ -585,8 +570,6 @@ export interface UpdateInput {
    * update is made only if that is still the latest, so what is confirmed is the exact change that was previewed.
    */
   teamVersion?: number | null;
-  /** The person's IANA zone, for the daily publishing record. */
-  timeZone?: string;
 }
 
 /**
@@ -594,7 +577,7 @@ export interface UpdateInput {
  * automatic: the original can change, and the team copy does not follow it. Nobody else updates it: only the person who gave
  * it, from their own artifact, while they are still in the Library.
  */
-export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultContext()): Promise<LibraryWritten> {
+export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView; version: LibraryVersionView; you: LibraryRights }> {
   const { files, now } = ctx;
   const { item, who, access } = await loadForMember(input.itemId, input.person, now);
   if (item.withdrawnAt) throw notFound();
@@ -643,13 +626,12 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
           mediaKeys: media.files.map((file) => file.key),
         },
       });
-      const day = await recordTeamCopy(tx, { userId: who.id, artifactId: source.id, now, timeZone: input.timeZone }, { teamId: item.universeId, teamCopyId: item.id, teamCopyVersion: next, sourceVersion: row.number });
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
-      return { version, day, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
+      return { version, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
     }),
     { committed: async (error) => !neverWritten.has(error as object) && (await namesFile(item.universeId, fileKey)) },
   );
-  return { item: viewOf(made.item), version: versionViewOf(made.version), you: rightsOf(access), ...made.day };
+  return { item: viewOf(made.item), version: versionViewOf(made.version), you: rightsOf(access) };
 }
 
 // ---- What can be done with a version: a read-only look ----------------------------------------------------------------
