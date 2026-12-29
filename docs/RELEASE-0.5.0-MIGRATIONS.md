@@ -128,7 +128,7 @@ already ran part of the 0.5.0 work (development, staging): there they run agains
 | `20261216130000_cold_first_return_guard` | One `BEFORE UPDATE OF machine` trigger on `brick_computers`; no column or row changes (see the paragraph below the table) |
 | `20261216140000_discover_retirement_events` | Two statement-level `AFTER DELETE` triggers (on `discover_listings` and `discover_items`) that write the retirement lines of the Discover log; no column or row changes (see the paragraph below the table) |
 | `20261216150000_computer_files_save_began_at` | Adds one nullable column `brick_computers.files_save_began_at` (no default, no rewrite, no row changes); a save written by an older Orbit leaves it empty (see the paragraph below the table) |
-| `20261229150000_real_template_maps` | Adds one nullable column `room_template_maps.tagline`. In the room template list: new pictures, short lines and names for maps still as seeded, the real maps added, the placeholder entries they replace switched off (the four on the outside test map also get one name, line and picture), and the categories renamed and reordered where still as seeded. What an admin changed stays; no room row is touched |
+| `20261229170000_real_template_maps` | Adds one nullable column `room_template_maps.tagline`. In the room template list: new pictures, short lines and names for maps still as seeded, the real maps added, the placeholder entries they replace switched off (the four on the outside test map also get one name, line and picture), and the categories renamed and reordered where still as seeded. What an admin changed stays; no room row is touched |
 
 Three migrations build an index and say so in their own header: `20261119090001` and `20261119090002` use `CREATE INDEX CONCURRENTLY` (one statement each, so
 Prisma runs them outside a transaction and checkouts in flight are never blocked), and `20261119230000_ai_usage_report_key` builds a **non-concurrent** unique
@@ -605,7 +605,7 @@ the statements it sends keep working against the new columns, which are all null
 271. `20261227140400_nearby_shared_listed_file_index`
 272. `20261227145000_brick_run_told_event`
 273. `20261227150000_bot_file_removal_lists_end`
-274. `20261229150000_real_template_maps`
+274. `20261229170000_real_template_maps`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.
