@@ -3,7 +3,7 @@ import { ownsBrick } from '@/lib/brick';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { sameApp } from '@/lib/app-same';
 import { selectionForBrick } from '@/lib/app-selection';
-import { INSTANT_APPS } from '@/lib/instant/values';
+import { INSTANT_APPS, researchRoute } from '@/lib/instant/values';
 
 /**
  * Who an Instant run is for. Instant runs only on a person's own Brick (no room), for the Brick's OWNER's own request, and is paid
@@ -44,7 +44,7 @@ export async function brickOwnResearch(botId: string, ownerId?: string): Promise
  */
 export async function brickApps(botId: string): Promise<Set<string>> {
   const own = await brickOwnResearch(botId);
-  return new Set(Object.keys(INSTANT_APPS).map(appKeyOf).filter((key) => !own.has(key)));
+  return new Set(Object.entries(INSTANT_APPS).filter(([key,app]) => researchRoute(app,own.has(appKeyOf(key)))?.route === 'instant').map(([key]) => appKeyOf(key)));
 }
 
 /**

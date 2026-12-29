@@ -1119,8 +1119,12 @@ run('usage for people, and cost for us, in a real database', () => {
     });
 
     it('counts the people waiting beyond the ones listed', async () => {
-      const sara = await person('sara');
-      await prisma.meterRequest.createMany({ data: Array.from({ length: 202 }, (_, i) => ({ personId: sara.id, what: `thing-${i}`, createdAt: hours(-i) })) });
+      // One person can have one open request of each kind: 101 people asking about both kinds this page lists
+      const asking = await prisma.user.createManyAndReturn({ data: Array.from({ length: 101 }, (_, i) => ({ uuid: `waiting-${tag}-${i}`, email: `waiting-${tag}-${i}@example.test`, name: 'Waiting' })), select: { id: true } });
+      people.push(...asking.map((user) => user.id));
+      await prisma.meterRequest.createMany({ data: asking.flatMap((user, i) => ['computer', 'apps'].map((what) => ({ personId: user.id, what, createdAt: hours(-i) }))) });
+      // A request for connected Apps is answered on Grants: it is neither listed nor counted here
+      await prisma.meterRequest.create({ data: { personId: asking[0].id, what: 'quick', createdAt: hours(0) } });
       const report = await costsReport(range.from, range.to, NOW);
       expect(report.asked).toHaveLength(200);
       expect(report.askedMore).toBe(2);

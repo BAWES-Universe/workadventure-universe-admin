@@ -66,7 +66,7 @@ async function send(url: string, body: unknown): Promise<{ ok: true; data: unkno
 export function CapabilityPauses() {
   const { addToast } = useToast();
   const [rows, setRows] = useState<PauseRow[] | null>(null);
-  const [limit, setLimit] = useState<{ at: string; revision: string } | null>(null);
+  const [limit, setLimit] = useState<{ at: string; revision: string; holding: boolean } | null>(null);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [ending, setEnding] = useState(false);
@@ -144,8 +144,10 @@ export function CapabilityPauses() {
       {limit && (
         <div role="alert" className="grid gap-2 rounded-xl border border-amber-500 p-4 text-sm">
           <strong>Shared account limit reached {since(limit.at)}</strong>
-          <p>Quick connect, including personal keys, Instant Apps and code jobs are paused. Own connections still work. Check the balance before resuming.</p>
-          <Button disabled={busy !== null} onClick={() => void checkedBalance()}>Balance checked, resume these routes</Button>
+          <p>{limit.holding
+            ? 'Quick connect, including personal keys, Instant Apps and code jobs are paused. Own connections still work. They try again by themselves every 15 minutes, so adding to the balance is enough.'
+            : 'Calls are being tried again. If the balance is still empty, they pause again.'}</p>
+          <Button disabled={busy !== null} onClick={() => void checkedBalance()}>{limit.holding ? 'Balance added, try now' : 'Balance added'}</Button>
         </div>
       )}
       {failed ? (

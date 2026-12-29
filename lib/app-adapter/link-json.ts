@@ -114,6 +114,8 @@ function validPart(part: unknown): boolean {
  * A batch envelope alone cannot establish what happened to every action inside it.
  */
 export function linkEvidence(answer: LinkAnswer, id: unknown, batch = false): Evidence {
+  // The provider's account is empty: refused before anything ran, a batch included
+  if (answer.status === 402) return { outcome: 'failed', providerCallId: null };
   const message = matchedReply(answer, id);
   if (!message || message.jsonrpc !== '2.0' || 'method' in message) return { outcome: 'unknown', providerCallId: null };
   const providerCallId = receiptId(message.log_id);

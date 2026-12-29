@@ -1862,10 +1862,10 @@ run('every App the provider lists, in a real database', () => {
         expect(text).toContain('busy');
         expect(text).not.toMatch(/limit/i);
         expect(managed.adapter.callLink).not.toHaveBeenCalled();
-        // The month's limit still has its own words
+        // A limit that was reached is not "busy": it stops the run and points at the person's notice
         jest.restoreAllMocks();
         await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
-          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('limit') } });
+          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('A separate notice') } });
         });
         expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toEqual({ ok: true, data: { fine: true } });
       });

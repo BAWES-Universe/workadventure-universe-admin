@@ -1,3 +1,4 @@
+import { holdMonthly } from '../usage-waits';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter, AdapterError, type LinkAnswer } from '@/lib/app-adapter';
@@ -363,6 +364,12 @@ async function meterUse(input: { taskKey?: string; botId: string; connectionId: 
       ...(Object.keys(priced.inner).length > 0 ? { inner: priced.inner } : {}),
     },
   }, occurredAt, { exempt });
+  // Their own limit and the one everyone shares are both told in the person's notice, with what they can do
+  if (recorded.stopped === 'person' || recorded.stopped === 'month') {
+    const shared = recorded.stopped === 'month';
+    await holdMonthly(input.ownerId,input.botId,'apps',null,{ shared, needMicros: exposure,
+      limitMicros: shared ? settings.appUseCeilingMicros : settings.appUseMemberCeilingMicros });
+  }
   return { ...recorded, eventId, provider: provider as 'composio' | 'universe', batch: priced.kind === 'batch' };
 }
 
@@ -378,7 +385,9 @@ export const APP_STOPPED_WORDS = 'Apps are resting right now: the month’s limi
 export const APP_BUSY_WORDS = 'Apps are busy right now. Nothing was done. Try again in a moment.';
 
 /** The words for a use that was held back, by why: the limit's own, or "busy" when the check itself failed. */
-const heldWords = (stopped: string): string => (stopped === 'busy' ? APP_BUSY_WORDS : APP_STOPPED_WORDS);
+/** A limit that ran out (the person's own or the shared one) is told in the person's notice: the Brick only says nothing ran. */
+const NOTICE_WORDS = 'Nothing ran. A separate notice shows the person their options. Do not repeat the notice or quote amounts.';
+const heldWords = (stopped: string): string => (stopped === 'busy' ? APP_BUSY_WORDS : stopped === 'person' || stopped === 'month' ? NOTICE_WORDS : APP_STOPPED_WORDS);
 
 export type ReadyMadeLinkOutcome =
   | { status: 'done'; answer: LinkAnswer }
@@ -663,7 +672,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   }
 
   const written = await meterUse({ botId: input.botId, connectionId: connection.id, credentialOwnerId: connection.providerAccountId ? connection.ownerId : null, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
-  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
+  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: heldWords(written.stopped), stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {
@@ -683,8 +692,10 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   } catch (error) {
     if (error instanceof AdapterError) console.error('[ReadyMade] Provider failed:', error.message);
     else console.error('[ReadyMade] Could not use:', error instanceof Error ? error.message : 'unknown');
-    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...pending });
-    return { status: 'unknown' };
+    // An empty provider account refuses before anything runs: the room is given back and the Brick is told Apps are paused
+    const refused = error instanceof AdapterError && error.status === 402;
+    await recordAppOutcome({ eventId: written.eventId, appKey: toolkit, provider: written.provider, ...(refused ? { outcome: 'failed' as const, providerCallId: null } : pending) });
+    return { status: refused ? 'paused' : 'unknown' };
   }
 }
 

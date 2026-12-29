@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1300" height="1010" viewBox="0 0 1300 1010" role="img" aria-labelledby="title desc">
+<title id="title">When an allowance runs out</title>
+<desc id="desc">Today two routines can send two messages. Proposed shows one notice per person with actions, one summary after recovery, App and search notices and one-tap gifts.</desc>
+<style>
+text { font-family: system-ui, sans-serif; font-size: 17px; fill: #213649 }
+.heading { font-size: 26px; font-weight: 680 }
+.section { font-size: 15px; font-weight: 650; fill: #466279; letter-spacing: 1.1px }
+.primary { font-size: 16px; fill: white; font-weight: 600 }
+.other { font-size: 16px; fill: #076858; font-weight: 600 }
+.small { font-size: 15px; fill: #48617a }
+</style>
+<rect x="0" y="0" width="1300" height="1010" fill="#f0f4f7" rx="0"/>
+<text x="44" y="49" class="heading">When an allowance runs out</text>
+<text x="942" y="47" class="small">Draft wording · Illustrative data · Local time</text>
+<rect x="36" y="79" width="377" height="552" fill="#fff" rx="15"/>
+<rect x="433" y="79" width="831" height="552" fill="#fff" rx="15"/>
+<text x="62" y="125" class="heading">Today</text>
+<text x="461" y="125" class="heading">Proposed</text>
+<text x="62" y="165" class="section">TWO ROUTINES · ONE PERSON</text>
+<rect x="59" y="190" width="330" height="115" fill="#f1f4f7" rx="15"/>
+<text x="78" y="220" class="">“Remind me to revise …”</text>
+<text x="78" y="246" class="">has to wait. Goals and tasks</text>
+<text x="78" y="272" class="">have used their share.</text>
+<rect x="59" y="323" width="330" height="115" fill="#f1f4f7" rx="15"/>
+<text x="78" y="353" class="">“Check my study list …”</text>
+<text x="78" y="379" class="">has to wait. Goals and tasks</text>
+<text x="78" y="405" class="">have used their share.</text>
+<text x="62" y="496" class="small">Each routine can send its own notice.</text>
+<text x="62" y="522" class="small">A second message can follow even</text>
+<text x="62" y="548" class="small">when the same person is still waiting.</text>
+<text x="461" y="165" class="section">ONE NOTICE FOR THE PERSON</text>
+<rect x="460" y="185" width="772" height="173" fill="#eff8f5" rx="15"/>
+<text x="482" y="217" class="">Your hourly study routine is paused for now: goals and tasks have used their</text>
+<text x="482" y="243" class="">share of your usage. It carries on at 5:23 AM. Nothing is lost. Still working:</text>
+<text x="482" y="269" class="">chat with me as usual.</text>
+<rect x="482" y="293" width="146" height="40" fill="#076858" rx="9"/>
+<text x="496" y="319" class="primary">Ask for more</text>
+<rect x="640" y="293" width="207" height="40" fill="#def3eb" rx="9"/>
+<text x="654" y="319" class="other">Use your own AI key</text>
+<text x="461" y="395" class="section">IF THEY ASK</text>
+<text x="461" y="427" class="">Sent. I'll tell you here when you have more.</text>
+<text x="461" y="473" class="section">IF THEY CHOOSE THEIR OWN KEY</text>
+<text x="461" y="503" class="">Add your own AI key and your goals and tasks never wait for Universe usage.</text>
+<rect x="1075" y="518" width="146" height="40" fill="#076858" rx="9"/>
+<text x="1089" y="544" class="primary">Add my key</text>
+<text x="461" y="561" class="section">ONCE USAGE RETURNS</text>
+<text x="461" y="593" class="">Back to normal. I paused your hourly study routine 3 times while usage was out.</text>
+<rect x="36" y="653" width="599" height="324" fill="#fff" rx="15"/>
+<rect x="654" y="653" width="610" height="324" fill="#fff" rx="15"/>
+<text x="59" y="690" class="section">APPS AND WEB SEARCH</text>
+<text x="59" y="723" class="">Your App allowance for December is used up. It comes back</text>
+<text x="59" y="749" class="">on 1 January. Still working: Apps you connected yourself, and</text>
+<text x="59" y="775" class="">chat with me.</text>
+<rect x="59" y="791" width="146" height="40" fill="#076858" rx="9"/>
+<text x="73" y="817" class="primary">Ask for more</text>
+<rect x="215" y="791" width="185" height="40" fill="#def3eb" rx="9"/>
+<text x="229" y="817" class="other">Use your own App</text>
+<text x="59" y="855" class="">Your free web searches for December are used up. They come</text>
+<text x="59" y="881" class="">back on 1 January. Still working: chat with me, and any search</text>
+<text x="59" y="907" class="">App you connected yourself.</text>
+<rect x="59" y="922" width="146" height="40" fill="#076858" rx="9"/>
+<text x="73" y="948" class="primary">Ask for more</text>
+<rect x="215" y="922" width="244" height="40" fill="#def3eb" rx="9"/>
+<text x="229" y="948" class="other">Use your own search App</text>
+<text x="680" y="690" class="section">GRANTS · ONE MORE MONTH</text>
+<text x="680" y="729" class="">Ari · Web searches · 19 December</text>
+<rect x="680" y="747" width="285" height="40" fill="#076858" rx="9"/>
+<text x="694" y="773" class="primary">Give Ari one more month's worth</text>
+<rect x="975" y="747" width="114" height="40" fill="#def3eb" rx="9"/>
+<text x="989" y="773" class="other">Not now</text>
+<rect x="680" y="796" width="345" height="40" fill="#def3eb" rx="9"/>
+<text x="694" y="822" class="other">Give everyone one more month's worth</text>
+<text x="680" y="869" class="small">Give extra any time · Choose a person or everyone</text>
+<text x="680" y="912" class="section">IN CHAT AFTER A GRANT</text>
+<text x="680" y="947" class="">You have more web searches now. Thanks for waiting.</text>
+</svg>

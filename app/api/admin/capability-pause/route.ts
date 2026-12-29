@@ -3,7 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { providerPause, resumeProvider } from '@/lib/app-route-events';
+import { providerAlert, resumeProvider } from '@/lib/app-route-events';
 import { windDownWords } from '@/lib/capability-pause-words';
 import { CAPABILITIES, getCapabilityPauses, pauseCapability, pauseReasonWords, resumeCapability, type Capability } from '@/lib/capability-pause';
 import { liftWindDown, windDownStatus } from '@/lib/computer';
@@ -49,7 +49,7 @@ async function answer() {
       ...(key === 'computers' ? { jobsLeft: wind.jobsLeft, machinesLeft: wind.machinesLeft } : {}),
     };
   });
-  return { capabilities, providerLimit: await providerPause() };
+  return { capabilities, providerLimit: await providerAlert() };
 }
 
 export async function GET(request: NextRequest) {

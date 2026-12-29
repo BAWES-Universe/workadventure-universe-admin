@@ -1,8 +1,7 @@
 'use client';
 
 // What Universe gives people (spec v3 sections 2, 7a and 11): Universe AI replies, Instant Apps credit and computer credit.
-// The super admin sets each default (amount, how often, who), the exceptions for people or a universe, and gifts. All amounts are
-// typed by the super admin: nothing here has a built-in value. Nothing needs a payment gateway.
+// The super admin sets each default, the exceptions for people or a universe, and gifts. Extra gifts use the starting value on the server.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Gift, Plus } from 'lucide-react';
@@ -15,6 +14,7 @@ import styles from '../../components/ds/ds.module.css';
 import { AppLimits } from '@/app/admin/components/app-limits';
 import { AiSheet, DefaultSheet, ExceptionSheet, GiftSheet } from './grants-sheets';
 import { sendJson } from './grants-parts';
+import { MoreGrants } from './more-grants';
 import {
   CATEGORY_NAME,
   MONEY_CATEGORIES,
@@ -156,6 +156,7 @@ export default function GrantsPage() {
         <LoadingRows label="the grants" rows={3} />
       ) : (
         <>
+          <MoreGrants onSaved={load} />
           <AppLimits grants />
           <section aria-labelledby="grants-default" className="min-w-0" data-testid="grants-defaults">
             <SectionHeader id="grants-default" title="For everyone" />
@@ -276,7 +277,7 @@ export default function GrantsPage() {
               </Button>
             </div>
             <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-              A gift is a one-time extra with an end date. Separate gifts add up. When someone’s credit runs out, they can ask for more, and it shows on the Costs page under “Asked for more”.
+              A gift is a one-time extra with an end date. Separate gifts add up. Requests for App allowance, web searches and goals appear above.
             </p>
           </section>
         </>

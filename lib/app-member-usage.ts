@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { extraRoom } from './extra-room';
 import { prisma } from './db';
 import { lastAppVersion } from './app-limit-history';
 import { APP_LIMITS_RECOMMENDED } from './app-limit-values';
@@ -22,7 +23,8 @@ export async function quickAllowance(personId:string, now:Date) {
         AND e.payer_kind='universe' AND COALESCE(e.detail->>'capExempt','false') <> 'true'
         AND e.occurred_at >= ${start} AND e.occurred_at < ${end} AND r.action IS DISTINCT FROM 'release'`;
     const used = Number(sum.used);
-    const total = settings.appUseMemberCeilingMicros;
+    const base = settings.appUseMemberCeilingMicros;
+    const total = base === null ? null : base + await extraRoom(tx, personId, 'apps', now);
     const warnings: string[] = [];
     for (const kind of warningLevels(used,total,level)) {
       const key = 'apps.notice.' + createHash('sha256').update(JSON.stringify([personId,start.toISOString(),kind])).digest('hex');
