@@ -16,7 +16,7 @@ import { universeAiDefaults } from '@/lib/voice-providers';
 import { digestOf, isDigest, randomSecret } from './crypto';
 import { badRequest, deviceRefused, type Refusal } from './errors';
 import { botOnSeat, holdByToken } from './tokens';
-import { SPEECH_CONSENT, TICKET_LIFE_MS } from './values';
+import { ACT_CONSENT, SPEECH_CONSENT, TICKET_LIFE_MS } from './values';
 
 /** The board's own name for a turn: 16 random bytes in base64url. */
 const TURN = /^dev:[A-Za-z0-9_-]{22}$/;
@@ -98,6 +98,10 @@ export interface RedeemedTurn {
   turnId: string;
   contentHash: string;
   seconds: number;
+  /** Whether this link's owner was told that the device can have the Brick do things: without it a turn is talk only. */
+  canAct: boolean;
+  /** Goes up each time the device is linked again, so that a yes asked for under one link never counts under another. */
+  linkNumber: number;
   /** Universe AI's own speaking voice, for a Brick with no voice of its own turned on. Null when there is none. */
   defaultVoice: { providerId: string; adapter: string; model: string; voiceId: string } | null;
 }
@@ -115,10 +119,10 @@ export async function redeemTicket(ticket: unknown, now: Date = new Date()): Pro
     const device = await tx.brickDevice.findUnique({ where: { id: row.deviceId }, include: { owner: { select: { uuid: true, name: true, matrixChatId: true } } } });
     if (!device || device.revokedAt || device.linkNumber !== row.linkNumber || device.speechVersion < SPEECH_CONSENT) return null;
     if ((await botOnSeat(tx, { deviceId: device.id, ownerId: device.ownerId }, row.seatId)) !== row.botId) return null;
-    return { row, owner: device.owner };
+    return { row, owner: device.owner, canAct: device.speechVersion >= ACT_CONSENT };
   });
   if (!found) return null;
-  const { row, owner } = found;
+  const { row, owner, canAct } = found;
   const speech = (await universeAiDefaults()).speech;
   return {
     ok: true,
@@ -128,6 +132,8 @@ export async function redeemTicket(ticket: unknown, now: Date = new Date()): Pro
     turnId: turnIdOf(row.deviceId, row.seatId, row.turn),
     contentHash: row.contentHash,
     seconds: row.seconds,
+    canAct,
+    linkNumber: row.linkNumber,
     defaultVoice: speech?.defaultVoice ? { providerId: speech.providerId, adapter: speech.adapter, model: speech.model, voiceId: speech.defaultVoice.voiceId } : null,
   };
 }

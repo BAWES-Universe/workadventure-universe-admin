@@ -52,7 +52,19 @@ export const TICKET_LIFE_MS = 60 * SECOND;
 export const TURN_KEPT_MS = 60 * MINUTE;
 
 /**
- * What a person was told when they linked a device. 1: whoever holds it can talk to the Bricks, and what that uses. A link
- * made under anything older can't talk until its owner disconnects it and links it again.
+ * What a person was told when they linked a device, kept on the link. 1: whoever holds it can talk to the Bricks, and what
+ * that uses. 2: they can use those Bricks and the owner's Apps as the owner does, and the Bricks may ask the owner's others.
+ * A link made under anything older can't talk until its owner disconnects it and links it again; one made under 1 talks and
+ * nothing more until then.
  */
 export const SPEECH_CONSENT = 1;
+export const ACT_CONSENT = 2;
+
+/**
+ * The warning on the link screen, which is what ACT_CONSENT means: change these words and that number goes up with them.
+ * PROPOSED, NOT APPROVED (31 Dec 2026): not to be shipped before the owner's yes.
+ */
+export const LINK_WARNING = {
+  lead: 'Only link it if it’s in your hand.',
+  rest: 'Whoever holds it can use your Bricks and your Apps like you do. Paying and deleting for good still need a tap on your phone.',
+} as const;
