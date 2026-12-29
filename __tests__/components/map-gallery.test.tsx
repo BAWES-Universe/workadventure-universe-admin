@@ -2,7 +2,7 @@
  * @jest-environment jsdom
  */
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import { MapGallery } from '@/components/templates/MapGallery';
+import { MapGrid } from '@/components/templates/MapGallery';
 
 const map = (id: string, name: string, tagline: string, slug: string, category: string) => ({
   id,
@@ -20,30 +20,41 @@ function screenWidth(wide: boolean) {
   window.matchMedia = jest.fn().mockReturnValue({ matches: wide, addEventListener: jest.fn(), removeEventListener: jest.fn() });
 }
 
-beforeEach(() => {
-  global.fetch = jest.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ maps: MAPS }) }) as unknown as typeof fetch;
-});
+const grid = (props: Partial<Parameters<typeof MapGrid>[0]> = {}) => (
+  <MapGrid maps={MAPS} chosen="olive" onChoose={jest.fn()} onOwnMap={jest.fn()} {...props} />
+);
 
-describe('Pick a map', () => {
-  it('shows what each room is for, and looks at the first one beside the maps on a wide screen', async () => {
+describe('Maps to pick from', () => {
+  it('marks the picked map, and looks at it closer with what each room is for', () => {
     screenWidth(true);
-    const onUse = jest.fn();
-    render(<MapGallery onBack={jest.fn()} onUse={onUse} onOwnMap={jest.fn()} />);
-    const look = await screen.findByRole('complementary', { name: 'Selected map' });
-    expect(within(look).getByRole('heading', { name: 'Olive Academy' })).toBeTruthy();
-    expect(within(look).getByText('Starts with members only')).toBeTruthy();
+    const onChoose = jest.fn();
+    render(grid({ onChoose }));
+    expect(screen.getByRole('button', { name: /Classroom and study rooms/ }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByRole('button', { name: /Look closer at Tea Garden/ })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /Tables by the water/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'Use Tea Garden' }));
-    expect(onUse).toHaveBeenCalledWith(MAPS[1]);
+    expect(onChoose).toHaveBeenCalledWith(MAPS[1]);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Look closer at Olive Academy' }));
+    const sheet = screen.getByRole('dialog');
+    expect(within(sheet).getByRole('button', { name: 'Use Olive Academy' })).toBeTruthy();
+    expect(within(sheet).getByText('Starts with members only')).toBeTruthy();
     // No way to walk through is offered until there is one.
-    expect(screen.queryByRole('button', { name: 'Walk through it first' })).toBeNull();
+    expect(within(sheet).queryByRole('button', { name: 'Walk through it first' })).toBeNull();
   });
 
-  it('filters by what the room is for and by words, and offers your own map', async () => {
+  it('offers a walk through from the closer look, on a phone too', () => {
+    screenWidth(false);
+    const onTry = jest.fn();
+    render(grid({ onTry }));
+    fireEvent.click(screen.getByRole('button', { name: 'Look closer at Olive Academy' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Walk through it first' }));
+    expect(onTry).toHaveBeenCalledWith(MAPS[0]);
+  });
+
+  it('filters by what the room is for and by words, and offers your own map', () => {
     screenWidth(true);
     const onOwnMap = jest.fn();
-    render(<MapGallery onBack={jest.fn()} onUse={jest.fn()} onOwnMap={onOwnMap} />);
-    await screen.findByRole('complementary', { name: 'Selected map' });
+    render(grid({ onOwnMap }));
     fireEvent.click(screen.getByRole('button', { name: 'Meet' }));
     expect(screen.queryByRole('button', { name: /Classroom and study rooms/ })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'All' }));
@@ -51,25 +62,7 @@ describe('Pick a map', () => {
     expect(screen.queryByRole('button', { name: /Tables by the water/ })).toBeNull();
     fireEvent.change(screen.getByLabelText('Search maps'), { target: { value: 'zzz' } });
     expect(screen.getByText(/No maps match/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Your own map' }));
+    fireEvent.click(screen.getByRole('button', { name: /Your own map/ }));
     expect(onOwnMap).toHaveBeenCalled();
-  });
-
-  it('on a phone, looks at a map only once it is tapped', async () => {
-    screenWidth(false);
-    render(<MapGallery onBack={jest.fn()} onUse={jest.fn()} onOwnMap={jest.fn()} onTry={jest.fn()} />);
-    const tea = await screen.findByRole('button', { name: /Tables by the water/ });
-    expect(screen.queryByRole('dialog')).toBeNull();
-    fireEvent.click(tea);
-    const sheet = screen.getByRole('dialog');
-    expect(within(sheet).getByRole('button', { name: 'Use Tea Garden' })).toBeTruthy();
-    expect(within(sheet).getByRole('button', { name: 'Walk through it first' })).toBeTruthy();
-  });
-
-  it('says so when the maps do not load, with a way to try again', async () => {
-    screenWidth(true);
-    global.fetch = jest.fn().mockResolvedValue({ ok: false }) as unknown as typeof fetch;
-    render(<MapGallery onBack={jest.fn()} onUse={jest.fn()} onOwnMap={jest.fn()} />);
-    expect(await screen.findByRole('button', { name: /try again/i })).toBeTruthy();
   });
 });

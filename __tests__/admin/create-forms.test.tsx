@@ -25,24 +25,14 @@ jest.mock('next/navigation', () => ({
 }));
 
 const fetchMock = jest.fn();
+const TEA = '11111111-2222-3333-4444-555555555555';
+const SOUK = '99999999-2222-3333-4444-555555555555';
+const listedMap = (id: string, name: string) => ({
+  id, name, tagline: `${name} line`, description: null, mapUrl: `https://maps.example.com/${id}.tmj`,
+  previewImageUrl: null, sizeLabel: null, category: { slug: 'social', name: 'Meet' },
+});
 jest.mock('@/lib/client-auth', () => ({
   authenticatedFetch: (...args: unknown[]) => fetchMock(...args),
-}));
-
-jest.mock('@/components/templates/MapGallery', () => ({
-  ...jest.requireActual('@/components/templates/MapGallery'),
-  MapGallery: ({ onBack, onOwnMap, onUse }: { onBack: () => void; onOwnMap: () => void; onUse: (map: unknown) => void }) => (
-    <div data-testid="map-gallery">
-      <button type="button" onClick={onBack}>New room</button>
-      <button type="button" onClick={onOwnMap}>Your own map</button>
-      <button
-        type="button"
-        onClick={() => onUse({ id: '11111111-2222-3333-4444-555555555555', name: 'Tea Garden', mapUrl: 'https://maps.example.com/tea.tmj', previewImageUrl: null })}
-      >
-        Use Tea Garden
-      </button>
-    </div>
-  ),
 }));
 
 // Radix's checkbox measures itself; jsdom has no ResizeObserver.
@@ -73,6 +63,12 @@ const UNIVERSE_A = { id: 'ua', name: 'Alpha', slug: 'alpha' };
 const UNIVERSE_B = { id: 'ub', name: 'Beta', slug: 'beta' };
 
 beforeEach(() => {
+  // The public list of maps is read with a plain request.
+  global.fetch = jest.fn().mockResolvedValue({
+    ok: true,
+    json: () => Promise.resolve({ maps: [listedMap(SOUK, 'Lantern Souk'), listedMap(TEA, 'Tea Garden')] }),
+  }) as unknown as typeof fetch;
+  window.matchMedia = jest.fn().mockReturnValue({ matches: false, addEventListener: jest.fn(), removeEventListener: jest.fn() });
   fetchMock.mockReset();
   replace.mockReset();
   search = new URLSearchParams();
@@ -213,19 +209,36 @@ describe('New universe on the way to a world', () => {
 describe('New room without a world in the address', () => {
   const W1 = { id: 'w1', name: 'Office', slug: 'office', universe: { id: 'ua', name: 'Alpha', slug: 'alpha' } };
   const W2 = { id: 'w2', name: 'Park', slug: 'park', universe: { id: 'ub', name: 'Beta', slug: 'beta' } };
+  const create = () => fireEvent.click(screen.getByRole('button', { name: 'Create room' }));
 
-  it('offers the worlds you can add rooms to', async () => {
+  it('with several worlds, asks which one before making anything', async () => {
     route({ '/api/admin/worlds/managed': { worlds: [W1, W2] } });
     render(<NewRoomPage />);
-    fireEvent.click(await screen.findByRole('radio', { name: /Park/ }));
+    const where = await screen.findByRole('combobox', { name: 'Where it goes' });
+    await screen.findByRole('button', { name: /Lantern Souk line/ });
+    create();
+    expect(await screen.findByText('Choose the world this room belongs to.')).toBeTruthy();
+    expect(posted('/api/admin/rooms')).toBeNull();
+    fireEvent.change(where, { target: { value: 'w2' } });
     expect(await screen.findByRole('link', { name: 'Park' })).toBeTruthy();
-    expect(screen.queryByText(/Rooms must be created from a world detail page/)).toBeNull();
+    create();
+    await waitFor(() => expect(posted('/api/admin/rooms')).toMatchObject({ worldId: 'w2' }));
   });
 
-  it('with none, leads to creating a world', async () => {
+  it('with none, makes a place of their own along with the room, in one tap', async () => {
     route({ '/api/admin/worlds/managed': { worlds: [] } });
+    const answer = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
+      url === '/api/admin/worlds/own' ? ok({ world: W1 }) : answer(url, init),
+    );
     render(<NewRoomPage />);
-    expect((await screen.findByTestId('room-needs-world')).getAttribute('href')).toBe('/admin/worlds/new');
+    await screen.findByRole('button', { name: /Lantern Souk line/ });
+    expect(screen.queryByRole('combobox', { name: 'Where it goes' })).toBeNull();
+    create();
+    await waitFor(() => expect(posted('/api/admin/rooms')).not.toBeNull());
+    expect(posted('/api/admin/rooms')).toMatchObject({
+      worldId: 'w1', name: 'Lantern Souk', slug: 'lantern-souk', isPublic: false, templateMapId: SOUK,
+    });
   });
 });
 
@@ -275,10 +288,10 @@ describe('New room waits for its world', () => {
       url === '/api/auth/me' ? ok({ user: { id: 'me' } }) : Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({}) }),
     );
     render(<NewRoomPage />);
-    expect(screen.queryByText('Map')).toBeNull();
+    expect(screen.queryByLabelText('Search maps')).toBeNull();
     expect(await screen.findByRole('button', { name: /try again/i })).toBeTruthy();
-    expect(screen.queryByText('Map')).toBeNull();
-    expect(screen.queryByLabelText(/Name/)).toBeNull();
+    expect(screen.queryByLabelText('Search maps')).toBeNull();
+    expect(screen.queryByLabelText('Room name')).toBeNull();
   });
 
   it('offers a retry when the world in the address cannot be loaded', async () => {
@@ -288,56 +301,97 @@ describe('New room waits for its world', () => {
     );
     render(<NewRoomPage />);
     expect(await screen.findByRole('button', { name: /try again/i })).toBeTruthy();
-    expect(screen.queryByLabelText(/Name/)).toBeNull();
+    expect(screen.queryByLabelText('Room name')).toBeNull();
   });
 });
 
 describe('New room starts from a map', () => {
   const WORLD = { id: 'w1', name: 'Office', slug: 'office', universe: { id: 'ua', name: 'Alpha', slug: 'alpha' } };
+  const who = () => screen.getByRole('combobox', { name: 'Who can enter' }) as HTMLSelectElement;
+  const roomName = () => screen.getByLabelText('Room name') as HTMLInputElement;
 
-  it('opens "Pick a map", and the room made from the chosen one starts with only invited people', async () => {
+  it('picks the first map and its name, and starts with members only', async () => {
     search = new URLSearchParams('worldId=w1');
     route({ '/api/admin/worlds/w1': WORLD });
     render(<NewRoomPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Use Tea Garden' }));
-    expect(screen.getByText('Tea Garden')).toBeTruthy();
-    expect(screen.getByRole('switch', { name: 'Public' }).getAttribute('aria-checked')).toBe('false');
-    fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'Lounge' } });
+    await screen.findByRole('button', { name: /Lantern Souk line/ });
+    expect(roomName().value).toBe('Lantern Souk');
+    expect(who().value).toBe('members');
+    // Another map brings its own name, until one is typed.
+    fireEvent.click(screen.getByRole('button', { name: /Tea Garden line/ }));
+    expect(roomName().value).toBe('Tea Garden');
+    fireEvent.change(roomName(), { target: { value: 'Lounge' } });
+    fireEvent.click(screen.getByRole('button', { name: /Lantern Souk line/ }));
+    expect(roomName().value).toBe('Lounge');
     fireEvent.click(screen.getByRole('button', { name: 'Create room' }));
     await waitFor(() => expect(posted('/api/admin/rooms')).not.toBeNull());
-    expect(posted('/api/admin/rooms')).toMatchObject({ isPublic: false, templateMapId: '11111111-2222-3333-4444-555555555555' });
+    expect(posted('/api/admin/rooms')).toMatchObject({ isPublic: false, slug: 'lounge', templateMapId: SOUK });
+    await waitFor(() => expect(replace).toHaveBeenCalledWith('/admin/rooms/new-id'));
   });
 
-  it('keeps a room public when its maker switched that on', async () => {
+  it('takes the next address when the one from the name is taken', async () => {
+    search = new URLSearchParams('worldId=w1');
+    route({ '/api/admin/worlds/w1': WORLD });
+    const answer = fetchMock.getMockImplementation()!;
+    const slugs: string[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url !== '/api/admin/rooms') return answer(url, init);
+      slugs.push(JSON.parse(init!.body as string).slug);
+      return slugs.length < 3
+        ? Promise.resolve({ ok: false, status: 409, json: () => Promise.resolve({ error: 'Room address already in use.' }) })
+        : ok({ id: 'new-id' });
+    });
+    render(<NewRoomPage />);
+    await screen.findByRole('button', { name: /Lantern Souk line/ });
+    fireEvent.click(screen.getByRole('button', { name: 'Create room' }));
+    await waitFor(() => expect(replace).toHaveBeenCalledWith('/admin/rooms/new-id'));
+    expect(slugs).toEqual(['lantern-souk', 'lantern-souk-2', 'lantern-souk-3']);
+  });
+
+  it('says an address typed by hand is taken, and leaves it as typed', async () => {
+    search = new URLSearchParams('worldId=w1');
+    route({ '/api/admin/worlds/w1': WORLD });
+    const answer = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
+      url === '/api/admin/rooms'
+        ? Promise.resolve({ ok: false, status: 409, json: () => Promise.resolve({ error: 'Room address already in use.' }) })
+        : answer(url, init),
+    );
+    render(<NewRoomPage />);
+    await screen.findByRole('button', { name: /Lantern Souk line/ });
+    fireEvent.click(screen.getByRole('button', { name: 'More options' }));
+    fireEvent.change(screen.getByLabelText('Address'), { target: { value: 'front' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create room' }));
+    expect(await screen.findByText('Room address already in use.')).toBeTruthy();
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/admin/rooms')).toHaveLength(1);
+  });
+
+  it('keeps a room public when its maker chose that', async () => {
     search = new URLSearchParams('worldId=w1');
     route({ '/api/admin/worlds/w1': WORLD });
     const { unmount } = render(<NewRoomPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Your own map' }));
-    fireEvent.click(screen.getByRole('switch', { name: 'Public' }));
+    await screen.findByRole('button', { name: /Lantern Souk line/ });
+    fireEvent.change(who(), { target: { value: 'anyone' } });
     await waitFor(() => expect(readDraft<{ isPublic: boolean }>('room.new:w1')?.isPublic).toBe(true));
     unmount();
     render(<NewRoomPage />);
-    await waitFor(() => expect(screen.getByRole('switch', { name: 'Public' }).getAttribute('aria-checked')).toBe('true'));
+    await waitFor(() => expect(who().value).toBe('anyone'));
   });
 
-  it('looking again and backing out keeps the chosen map', async () => {
+  it('asks for a link and a name with your own map', async () => {
     search = new URLSearchParams('worldId=w1');
     route({ '/api/admin/worlds/w1': WORLD });
     render(<NewRoomPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Use Tea Garden' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Change map' }));
-    fireEvent.click(screen.getByRole('button', { name: 'New room' }));
-    expect(screen.getByText('Tea Garden')).toBeTruthy();
-  });
-
-  it('backing out of "Pick a map" leaves the page with a way back to it', async () => {
-    search = new URLSearchParams('worldId=w1');
-    route({ '/api/admin/worlds/w1': WORLD });
-    render(<NewRoomPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'New room' }));
-    expect(screen.queryByTestId('map-gallery')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Pick a map' }));
-    expect(screen.getByTestId('map-gallery')).toBeTruthy();
+    fireEvent.click(await screen.findByRole('button', { name: /Your own map/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create room' }));
+    expect(await screen.findByText('Paste the link to your map.')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Map link'), { target: { value: 'https://maps.example.com/mine.tmj' } });
+    fireEvent.change(roomName(), { target: { value: 'Mine' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create room' }));
+    await waitFor(() => expect(posted('/api/admin/rooms')).not.toBeNull());
+    expect(posted('/api/admin/rooms')).toMatchObject({ mapUrl: 'https://maps.example.com/mine.tmj', slug: 'mine' });
+    expect(posted('/api/admin/rooms')).not.toHaveProperty('templateMapId');
   });
 });
 
@@ -364,20 +418,18 @@ describe('Creation drafts', () => {
     route({ '/api/admin/worlds/w1': WORLD });
     render(<NewRoomPage />);
     expect(await screen.findByTestId('draft-notice')).toBeTruthy();
-    expect(screen.queryByTestId('map-gallery')).toBeNull();
     // A draft kept from when rooms started public never held that as a choice.
-    await waitFor(() => expect(screen.getByRole('switch', { name: 'Public' }).getAttribute('aria-checked')).toBe('false'));
-    expect((screen.getByLabelText(/Map URL/) as HTMLInputElement).value).toBe('https://maps.example.com/lobby.tmj');
-    const slug = screen.getByLabelText(/Address/) as HTMLInputElement;
-    expect(slug.value).toBe('front-desk');
+    await waitFor(() => expect((screen.getByRole('combobox', { name: 'Who can enter' }) as HTMLSelectElement).value).toBe('members'));
+    expect((screen.getByLabelText('Map link') as HTMLInputElement).value).toBe('https://maps.example.com/lobby.tmj');
     // The address was edited by hand, so a new name leaves it alone.
-    fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'Main Lobby' } });
-    expect((screen.getByLabelText(/Address/) as HTMLInputElement).value).toBe('front-desk');
+    fireEvent.change(screen.getByLabelText('Room name'), { target: { value: 'Main Lobby' } });
+    fireEvent.click(screen.getByRole('button', { name: 'More options' }));
+    expect((screen.getByLabelText('Address') as HTMLInputElement).value).toBe('front-desk');
     await screen.findByText('/@/alpha/office/front-desk');
   });
 
   it('restore a room’s template map', async () => {
-    const mapId = '11111111-2222-3333-4444-555555555555';
+    const mapId = '22222222-2222-3333-4444-555555555555';
     search = new URLSearchParams('worldId=w1');
     window.sessionStorage.setItem(
       `${DRAFT_KEY_PREFIX}room.new:w1`,
@@ -390,10 +442,9 @@ describe('Creation drafts', () => {
       },
     });
     render(<NewRoomPage />);
-    expect(await screen.findByText('Small office')).toBeTruthy();
-    expect(screen.queryByTestId('map-gallery')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Change map' })).toBeTruthy();
-    expect((screen.getByLabelText(/Name/) as HTMLInputElement).value).toBe('Lobby');
+    // A map that is not on the public list is asked for by itself, and stays the picked one.
+    expect((await screen.findByRole('button', { name: /^Small office/ })).getAttribute('aria-pressed')).toBe('true');
+    expect((screen.getByLabelText('Room name') as HTMLInputElement).value).toBe('Lobby');
     expect(readDraft<{ templateMapId: string }>('room.new:w1')?.templateMapId).toBe(mapId);
   });
 
@@ -414,10 +465,11 @@ describe('Creation drafts', () => {
 describe('Cancel on a create form', () => {
   const WORLD = { id: 'w1', name: 'Office', slug: 'office', universe: { id: 'ua', name: 'Alpha', slug: 'alpha' } };
 
-  async function typeThenCancel(draftKey: string) {
-    fireEvent.change(await screen.findByLabelText(/Name/), { target: { value: 'Members only' } });
+  async function typeThenCancel(draftKey: string, more = false) {
+    fireEvent.change(await screen.findByLabelText(more ? 'Room name' : /Name/), { target: { value: 'Members only' } });
     await waitFor(() => expect(readDraft<{ name: string }>(draftKey)?.name).toBe('Members only'));
-    fireEvent.click(screen.getByRole('link', { name: 'Cancel' }));
+    if (more) fireEvent.click(screen.getByRole('button', { name: 'More options' }));
+    fireEvent.click(screen.getByRole('link', { name: more ? 'Cancel this room' : 'Cancel' }));
     expect(readDraft(draftKey)).toBeNull();
   }
 
@@ -443,8 +495,8 @@ describe('Cancel on a create form', () => {
     search = new URLSearchParams('worldId=w1');
     route({ '/api/admin/worlds/w1': WORLD });
     render(<NewRoomPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Your own map' }));
-    await typeThenCancel('room.new:w1');
+    await screen.findByRole('button', { name: /Lantern Souk line/ });
+    await typeThenCancel('room.new:w1', true);
   });
 
   it('leaving any other way still keeps the draft', async () => {
