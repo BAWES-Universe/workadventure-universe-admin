@@ -44,6 +44,8 @@ model User {
   requestedFriendships Friendship[]   @relation("RequestedBy")
   playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
   blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
+  teachingMute       BrickTeachingMute?
+  teachingInvites    BrickTeachingInvite[]
   playerBlockLifts   PlayerBlockLift[]   @relation("PlayerBlockLifter")
   liftedByPlayers    PlayerBlockLift[]   @relation("PlayerBlockLifted")
   heldRequestsSent   HeldFriendRequest[] @relation("HeldRequestFrom")
@@ -1172,6 +1174,8 @@ model Bot {
   // other Brick, and null again when the maker is gone.
   madeByBrickId       String?  @map("made_by_brick_id")
   brickSkills         BrickSkill[]
+  learningRequests    BrickTeachingRequest[]
+  teachingInvites     BrickTeachingInvite[]
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
   madeByBrick Bot? @relation("BrickMadeBy", fields: [madeByBrickId], references: [id], onDelete: SetNull)
@@ -5641,4 +5645,55 @@ model BrickSkill {
   @@index([botId, status])
   @@index([status, claimedUntil])
   @@map("brick_skills")
+}
+
+// One direct request can produce at most one offer. No message, prompt, file, draft text or name is copied here.
+model BrickTeachingRequest {
+  id           String    @id @default(uuid())
+  learnerId    String    @map("learner_id")
+  eventHash    String    @map("event_hash")
+  topic        String
+  question     String
+  state        String    @default("offer")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  startedAt    DateTime? @map("started_at")
+  draftId      String?   @unique @map("draft_id")
+  dismissed    Boolean   @default(false)
+  learner      Bot       @relation(fields: [learnerId], references: [id], onDelete: Cascade)
+  invites      BrickTeachingInvite[]
+
+  @@unique([learnerId, eventHash])
+  @@index([learnerId, dismissed])
+  @@map("brick_teaching_requests")
+}
+
+// A later slot can never be opened before the earlier slot has ended. Only opened slots count against the person's allowance.
+model BrickTeachingInvite {
+  id          String    @id @default(uuid())
+  requestId   String    @map("request_id")
+  teacherId   String?   @map("teacher_id")
+  personId    String    @map("person_id")
+  skillId     String    @map("skill_id")
+  startsAt    DateTime  @map("starts_at")
+  endsAt      DateTime  @map("ends_at")
+  askedAt     DateTime? @map("asked_at")
+  answer      String?
+  review      String?
+  digest      String?
+  dismissed   Boolean   @default(false)
+  request     BrickTeachingRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  teacher     Bot?      @relation(fields: [teacherId], references: [id], onDelete: SetNull)
+  person      User      @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@unique([requestId, personId])
+  @@index([teacherId, dismissed])
+  @@index([personId, askedAt])
+  @@map("brick_teaching_invites")
+}
+
+model BrickTeachingMute {
+  userId String @id @map("user_id")
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("brick_teaching_mutes")
 }
