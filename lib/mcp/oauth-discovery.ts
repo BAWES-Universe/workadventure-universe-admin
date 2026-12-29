@@ -505,10 +505,13 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
   // same token address: the return is checked against it (app/api/oauth/mcp-callback says what is taken when none is kept).
   // A templated one ("{tenantid}") names no one in particular, so no return could equal it
   const claimed = typeof metadata.issuer === 'string' && metadata.issuer.startsWith('https://') && !metadata.issuer.includes('{') ? metadata.issuer : null;
-  const issuer =
-    claimed && (sameSite(claimed, metadata.publishedAt ?? serverUrl) || sameSite(claimed, tokenUrl) || (await namesTokenAddress(claimed, tokenUrl, fetcher)))
-      ? claimed
-      : null;
+  let issuer = claimed && (sameSite(claimed, metadata.publishedAt ?? serverUrl) || sameSite(claimed, tokenUrl)) ? claimed : null;
+  if (claimed && !issuer) {
+    const page = await issuerTokenAddress(claimed, tokenUrl, fetcher);
+    if (page === 'same') issuer = claimed;
+    // Its own page was not reached: not the same as a page that does not name this token address
+    else if (page === 'unreachable') options.onUnreachable?.();
+  }
 
   // Where the app takes a sign-in back (RFC 7009), kept with the sign-in so Disconnect can use it. Only a public address.
   const revocation = (metadata as unknown as { revocation_endpoint?: unknown }).revocation_endpoint;

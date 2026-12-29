@@ -69,6 +69,13 @@ describe('a sign-in that could not be asked', () => {
     expect(await unreached(async () => Promise.reject(new Error('offline')))).toEqual({ found: null, told: true });
   });
 
+  it('is told of a sign-in whose own page was not reached', async () => {
+    const own = at({ issuer: 'https://accounts.third.example' });
+    const { found, told } = await unreached(async (url, init) => (url.startsWith('https://accounts.third.example/') ? new Response('', { status: 503 }) : own(url, init)));
+    expect(found).toMatchObject({ issuer: null });
+    expect(told).toBe(true);
+  });
+
   it('is not said of an address that answers it has none', async () => {
     expect(await unreached(async () => new Response('', { status: 404 }))).toEqual({ found: null, told: false });
   });

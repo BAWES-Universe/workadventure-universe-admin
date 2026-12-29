@@ -497,6 +497,37 @@ run('an App with its own sign-in, in a real database', () => {
     expect(mockApp.mock.calls.map(([url]) => url).filter((url: string) => url.endsWith('/register'))).toEqual([]);
   });
 
+  it('keeps a kept setup when it could not be checked', async () => {
+    await turnOn();
+    const issuer = 'https://id.parent.example/tenant';
+    const stored = async () => JSON.parse(decryptApiKey((await entry())!.authConfig!)) as Record<string, unknown>;
+    const kept = { ...(await stored()), issuer, revocationUrl: `https://auth.${tag}.example/revoke` };
+    await prisma.appCatalogEntry.update({ where: { key: KEY }, data: { authConfig: encryptApiKey(JSON.stringify(kept)) } });
+    await save({ on: false });
+    const answers = mockApp.getMockImplementation()!;
+    mockApp.mockImplementation(async (url: string, init?: unknown) => {
+      if (url.startsWith('https://id.parent.example/')) return new Response('', { status: 503 });
+      const response = await answers(url, init);
+      return url.endsWith('/.well-known/oauth-authorization-server') && response.ok ? new Response(JSON.stringify({ ...(await response.json()), issuer }), { headers: { 'content-type': 'application/json' } }) : response;
+    });
+    expect((await turnOn()).status).toBe(200);
+    expect(await entry()).toMatchObject({ ownSignInOn: true });
+    expect(await stored()).toEqual(kept);
+  });
+
+  it('does not write over codes saved while the address was being asked', async () => {
+    await turnOn();
+    await save({ on: false });
+    const newer = encryptApiKey(JSON.stringify({ ...JSON.parse(decryptApiKey((await entry())!.authConfig!)), clientId: 'saved-meanwhile' }));
+    const answers = mockApp.getMockImplementation()!;
+    mockApp.mockImplementation(async (url: string, init?: unknown) => {
+      await prisma.appCatalogEntry.update({ where: { key: KEY }, data: { authConfig: newer } });
+      return answers(url, init);
+    });
+    expect(await turnOn()).toEqual({ status: 422, body: expect.objectContaining({ code: 'changed' }) });
+    expect((await entry())!.authConfig).toBe(newer);
+  });
+
   it('gives a new issuer or a new address for ending sign-ins to the next sign-in', async () => {
     await turnOn();
     const made = (await connect()).body.id!;

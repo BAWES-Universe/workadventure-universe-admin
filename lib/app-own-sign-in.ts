@@ -113,13 +113,21 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     unreachable = true;
   }
   if (!found) return refused(unreachable ? 'Could not check the link. Try again.' : `We couldn’t find a sign-in at this address. Check it in ${app.name}’s help pages.`);
-  if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return { status: 'changed', message: 'The sign-in at this address changed since it was checked. Check it again.' };
+  const changed: SaveOutcome = { status: 'changed', message: 'The sign-in at this address changed since it was checked. Check it again.' };
+  if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return changed;
+  const cannotBeUsed = `The sign-in ${app.name} described can’t be used. Check the address.`;
   // The same address with nothing typed keeps the sign-in it has, so turning it off and on again registers nothing new, as long as the
   // address still signs in at the same places
   if (existing && sameAddress && !clientId && signsInAt(existing.authConfig, found)) {
-    const refreshed = withWhatItSaysNow(existing.authConfig!, found);
-    await prisma.appCatalogEntry.update({ where: { key: input.key }, data: { ownSignInOn: true, ...(refreshed ? { authConfig: refreshed } : {}) } });
-    return saved();
+    // Refreshed only from a look that got every answer: what was not reached just now is not taken for gone
+    const refreshed = unreachable ? null : withWhatItSaysNow(existing.authConfig!, found);
+    if (refreshed && !createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'oauth', authConfig: refreshed }).success) return refused(cannotBeUsed);
+    // Written only over what was read: codes or a link saved while the address was being asked stay
+    const { count } = await prisma.appCatalogEntry.updateMany({
+      where: { key: input.key, serverUrl, authConfig: existing.authConfig },
+      data: { ownSignInOn: true, ...(refreshed ? { authConfig: encryptApiKey(refreshed) } : {}) },
+    });
+    return count ? saved() : changed;
   }
   if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
 
@@ -149,7 +157,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     ...(clientId ? { byHand: true, developerUrl: found.documentationUrl } : {}),
   });
   const setup = createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'oauth', authConfig });
-  if (!setup.success) return refused(`The sign-in ${app.name} described can’t be used. Check the address.`);
+  if (!setup.success) return refused(cannotBeUsed);
 
   const data = { name: app.name, serverUrl, authType: 'oauth', authConfig: encryptApiKey(authConfig), enabled: false, ownSignIn: true, ownSignInOn: true };
   const typed = clientId ? { clientId, clientSecret: client.clientSecret, tokenUrl: found.tokenUrl } : null;
@@ -174,7 +182,7 @@ function signsInAt(authConfig: string | null, found: { authorizeUrl: string; tok
   }
 }
 
-/** A kept setup with what the address says about its sign-in now, the client as it was. Null when nothing differs. */
+/** A kept setup with what the address says about its sign-in now, the client as it was, ready to be stored. Null when nothing differs. */
 function withWhatItSaysNow(authConfig: string, found: FoundSignIn): string | null {
   const kept = JSON.parse(decryptApiKey(authConfig)) as McpOAuthConfig;
   const rest: McpOAuthConfig = { ...kept };
@@ -189,7 +197,7 @@ function withWhatItSaysNow(authConfig: string, found: FoundSignIn): string | nul
   };
   // As it is stored, so that a field left out and one that is empty read the same
   const same = (a: McpOAuthConfig) => JSON.stringify(Object.entries(JSON.parse(JSON.stringify(a)) as object).sort(([x], [y]) => x.localeCompare(y)));
-  return same(now) === same(kept) ? null : encryptApiKey(JSON.stringify(now));
+  return same(now) === same(kept) ? null : JSON.stringify(now);
 }
 
 /** What makes a sign-in: the address, the client and where the person is sent. Never the tokens. */
