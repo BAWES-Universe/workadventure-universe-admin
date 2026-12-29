@@ -366,6 +366,8 @@ run('goals and tasks, in a real database', () => {
 
   it('ends a watch after its one more look finds nothing, but not while it waits for an OK, and not once it was reopened', async () => {
     const lark = await person('lark');
+    // Four looks at once are more than the usual share holds, and usage is not what is tested here
+    await recordGrant({ personId: lark.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: lark.id, grantKey: `lark-${randomUUID()}`, noLimit: true });
     const told = async (words: string) => {
       const watch = await set(lark, { kind: 'watch', words, condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });
       const [first] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === watch.id);
@@ -627,6 +629,7 @@ run('goals and tasks, in a real database', () => {
 
   it('a run that is handed out again while its server reports does not deadlock or lose what was claimed', async () => {
     const lou = await person('lou');
+    await recordGrant({ personId: lou.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: lou.id, grantKey: `lou-${randomUUID()}`, noLimit: true });
     const items: { id: string }[] = [];
     for (const name of ['a', 'b', 'c', 'd']) items.push(await set(lou, { kind: 'schedule', words: name, cadence: { type: 'every', minutes: 60 } }));
     const claimed = (await claimDueRuns(at(HOUR + MIN))).filter((one) => items.some((item) => item.id === one.itemId));
@@ -1464,11 +1467,13 @@ run('goals and tasks, in a real database', () => {
       const first = await set(gsbat, { kind: 'watch', words: 'One', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const second = await set(gsbat, { kind: 'watch', words: 'Two', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const third = await set(gsbat, { kind: 'watch', words: 'Three', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
-      // 5 of the 9 calls goals and tasks may use are used: a look starts with room for three, so two start (each holding a place), not three
-      await usage(gsbat, 5, 'task');
+      // 3 of the 9 calls goals and tasks may use are used: each look that starts holds three, so two start, not three. The third is behind
+      // runs that are going on, so it is not held and nothing is said
+      await usage(gsbat, 3, 'task');
       const work = await claimWork(at(HOUR + 2 * MIN));
       expect(mineIn(work, first.id, second.id, third.id)).toHaveLength(2);
-      expect(work.held.filter((one) => one.userId === gsbat.uuid)).toHaveLength(1);
+      expect(work.held.filter((one) => one.userId === gsbat.uuid)).toEqual([]);
+      expect(await prisma.brickItem.count({ where: { ownerId: gsbat.id, heldSince: { not: null } } })).toBe(0);
     });
 
     it('a run on the owner’s own key is not counted against the Universe AI room of their other Bricks', async () => {
@@ -1485,15 +1490,15 @@ run('goals and tasks, in a real database', () => {
       expect(work.held.filter((one) => one.userId === gsmix.uuid)).toEqual([]);
     });
 
-    it('a run that has written a call holds no place more, so nothing is counted twice', async () => {
+    it('a call a run has written takes one of the places it held, so nothing is counted twice', async () => {
       const gspast = await person('gspast');
       const first = await set(gspast, { kind: 'watch', words: 'One', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       // Set a little later, so it falls due after the first one's run has been handed out
       const second = await set(gspast, { kind: 'watch', words: 'Two', condition: 'It drops', cadence: { type: 'every', minutes: 60 } }, at(3 * MIN));
-      // 5 of the 9 calls goals and tasks may use are used
-      await usage(gspast, 5, 'task');
+      // 3 of the 9 calls goals and tasks may use are used
+      await usage(gspast, 3, 'task');
       expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), first.id)).toHaveLength(1);
-      // The run writes one call, naming itself, while it is still open: 6 are counted, and it holds no place more
+      // The run writes one call, naming itself, while it is still open: 4 are counted and it holds 2, which leaves a look's 3
       const started = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId: first.id } });
       await prisma.botsAiUsage.create({ data: { botId: gspast.brickId, providerId: 'universe-ai', talkedPersonId: gspast.id, channel: 'task', brickRunId: started.id, timestamp: at(HOUR + 3 * MIN) } });
       const work = await claimWork(at(HOUR + 5 * MIN));
@@ -2286,18 +2291,18 @@ run('goals and tasks, in a real database', () => {
       const a = await set(gsover, { kind: 'watch', words: 'A', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const b = await set(gsover, { kind: 'watch', words: 'B', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const c = await set(gsover, { kind: 'watch', words: 'C', condition: 'It drops', cadence: { type: 'every', minutes: 60 } }, at(3 * MIN));
-      // 5 of the 9 calls goals and tasks may use are used: room for two looks to start
-      await usage(gsover, 5, 'task');
+      // 3 of the 9 calls goals and tasks may use are used: room for two looks to start
+      await usage(gsover, 3, 'task');
       const first = await claimWork(at(HOUR + 2 * MIN));
       expect(mineIn(first, a.id, b.id)).toHaveLength(2);
-      // B writes its call and finishes; A has written nothing yet and still holds its place
+      // B writes its call and finishes; A has written nothing yet and still holds its three
       const runB = first.runs.find((one) => one.itemId === b.id)!;
       await prisma.botsAiUsage.create({ data: { botId: gsover.brickId, providerId: 'universe-ai', talkedPersonId: gsover.id, channel: 'task', brickRunId: runB.runId, timestamp: at(HOUR + 3 * MIN) } });
       await finishRun(runB.runId, { attempt: runB.attempt, state: 'done', outcome: 'quiet' }, at(HOUR + 4 * MIN));
-      // 6 counted plus A's place leaves no room for a look: C waits
+      // 4 counted plus A's 3 leaves no room for a look: C waits for A, with nothing held or said
       const next = await claimWork(at(HOUR + 5 * MIN));
       expect(mineIn(next, c.id)).toEqual([]);
-      expect(next.held.map((one) => one.itemId)).toContain(c.id);
+      expect(next.held.map((one) => one.itemId)).not.toContain(c.id);
     });
 
     it('lets extra usage raise the room goals and tasks have, as it does for chat: a multiple raises it, no limit lifts it, and it is back to the usual when it ends', async () => {

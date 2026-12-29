@@ -120,6 +120,8 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     return payer.get(key) as boolean;
   };
   const dailyFull = today >= brickLimits.runsPerDay;
+  // Behind runs that are going on nothing is held, so nothing is said to be used up
+  const full = standing.busy ? null : standing.hold;
   const freeDay = dailyFull ? await dayRunFreeAt(personId, now, brickLimits.runsPerDay) : null;
   // Who waits for the owner's word is asked once for each provider and model too, by the same rule as the list of a Brick's tasks
   const accounts = new Map<string, Awaited<ReturnType<typeof ownAccountOf>>>();
@@ -140,7 +142,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
       continue;
     }
     // The window or the share comes first, as it does when a run is handed out. A held item with room again is about to run: not waiting
-    const reason = standing.hold ?? (dailyFull ? 'daily_runs' : null);
+    const reason = full ?? (dailyFull ? 'daily_runs' : null);
     if (!reason) continue;
     // With both used up, the later of the two is when it can run
     const eligible = reason === 'daily_runs' ? freeDay : freeDay && standing.resumesAt && freeDay > standing.resumesAt ? freeDay : standing.resumesAt;
@@ -155,7 +157,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
 
   const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
   return {
-    state: standing.noLimit ? 'no_limit' : standing.hold ?? 'ok',
+    state: standing.noLimit ? 'no_limit' : full ?? 'ok',
     total: standing.total,
     percent: standing.percent,
     share: standing.share,
