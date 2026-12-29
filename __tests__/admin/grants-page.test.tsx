@@ -57,6 +57,8 @@ beforeEach(() => {
   fetchMock.mockImplementation((url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     const ok = (data: unknown, status = 200) => Promise.resolve({ ok: true, status, json: () => Promise.resolve(data) });
+    // The App limits card has its own tests (universe-ai-limits); here it cannot read, which must not take the page with it
+    if (url === '/api/admin/app-limits') return Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({}) });
     if (url === '/api/admin/grants' && method === 'GET') return ok(overview);
     if (url === '/api/admin/grants/preview') return ok(preview);
     if (url.startsWith('/api/admin/grants/find')) return ok({ results: [{ id: 'omar', name: 'Omar', woka: [] }, { id: 'noor', name: 'Noor', woka: [] }] });
@@ -67,17 +69,16 @@ beforeEach(() => {
 describe('the defaults', () => {
   it('says Not set and what that means, and shows no number the admin did not type', async () => {
     render(<GrantsPage />);
-    expect(await screen.findByTestId('grants-instant_apps')).toHaveTextContent('Not set');
-    expect(screen.getByTestId('grants-instant_apps')).toHaveTextContent('Nobody gets Instant Apps credit yet');
-    expect(screen.getByTestId('grants-computers')).toHaveTextContent('Computer jobs are refused until you set it');
-    expect(screen.getByTestId('grants-instant_apps')).toHaveTextContent('Set');
+    expect(await screen.findByTestId('grants-computers')).toHaveTextContent('Computer jobs are refused until you set it');
+    expect(screen.getByTestId('grants-computers')).toHaveTextContent('Set');
+    // The Instant Apps default is set on the dated card above, not on a line of its own
+    expect(screen.queryByTestId('grants-instant_apps')).toBeNull();
   });
 
   it('shows the set defaults, the exception and the gift in the mock’s words', async () => {
     overview = set;
     render(<GrantsPage />);
-    expect(await screen.findByTestId('grants-instant_apps')).toHaveTextContent('$2 once, when someone joins');
-    expect(screen.getByTestId('grants-computers')).toHaveTextContent('$10 a month, renews on the 1st');
+    expect(await screen.findByTestId('grants-computers')).toHaveTextContent('$10 a month, renews on the 1st');
     expect(screen.getByTestId('grants-exception')).toHaveTextContent('Omar');
     expect(screen.getByTestId('grants-exception')).toHaveTextContent('Instant Apps $10 a month');
     expect(screen.getByTestId('grants-gift')).toHaveTextContent('$5 each, $5 in total');
@@ -93,16 +94,16 @@ describe('the defaults', () => {
 
   it('keeps Save shut until an amount is typed, then previews and saves exactly what was typed', async () => {
     render(<GrantsPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Set', hidden: false, description: undefined }).catch(() => within(screen.getByTestId('grants-instant_apps')).getByRole('button')));
+    fireEvent.click(within(await screen.findByTestId('grants-computers')).getByRole('button'));
     const save = await screen.findByTestId('grants-save');
     expect(save).toBeDisabled();
     fireEvent.change(screen.getByTestId('grants-amount'), { target: { value: '2.50' } });
     await waitFor(() => expect(calls('POST', '/preview').length).toBeGreaterThan(0));
-    expect(body(calls('POST', '/preview').at(-1)!)).toMatchObject({ what: 'default', category: 'instant_apps', amountMicros: 2_500_000, interval: 'once', recipients: { kind: 'all' } });
+    expect(body(calls('POST', '/preview').at(-1)!)).toMatchObject({ what: 'default', category: 'computers', amountMicros: 2_500_000, interval: 'monthly', recipients: { kind: 'all' } });
     expect(await screen.findByTestId('grants-preview')).toHaveTextContent('Most credit issued');
     fireEvent.click(screen.getByTestId('grants-save'));
-    await waitFor(() => expect(calls('PUT', '/defaults/instant_apps')).toHaveLength(1));
-    expect(body(calls('PUT', '/defaults/instant_apps')[0])).toEqual({ amountMicros: 2_500_000, interval: 'once', recipients: { kind: 'all' } });
+    await waitFor(() => expect(calls('PUT', '/defaults/computers')).toHaveLength(1));
+    expect(body(calls('PUT', '/defaults/computers')[0])).toEqual({ amountMicros: 2_500_000, interval: 'monthly', recipients: { kind: 'all' }, startsOn: 'next' });
   });
 
   it('refuses an amount that is not dollars and sends nothing', async () => {

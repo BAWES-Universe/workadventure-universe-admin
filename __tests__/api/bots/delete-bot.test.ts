@@ -5,19 +5,23 @@ import { getSessionUser } from '@/lib/auth-session';
 import { canManageBots } from '@/lib/bot-permissions';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 
-jest.mock('@/lib/db', () => ({
-  prisma: {
+jest.mock('@/lib/db', () => {
+  const prisma: Record<string, unknown> = {
+    // A delete locks what goes (lib/bot-privacy.ts): nothing is found to lock here, so it is just the delete
+    $transaction: (run: (tx: unknown) => unknown) => run(prisma),
+    $queryRaw: async () => [],
+    $executeRaw: async () => 0,
     bot: {
       findUnique: jest.fn(),
-      findMany: jest.fn().mockResolvedValue([]), // Hide bot conversations (#435): no bot hides, so a delete is just the delete
       deleteMany: jest.fn(),
     },
     user: {
       findFirst: jest.fn(),
       create: jest.fn(),
     },
-  },
-}));
+  };
+  return { prisma };
+});
 
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({
