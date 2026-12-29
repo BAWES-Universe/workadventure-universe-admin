@@ -58,12 +58,12 @@ export const PERMISSIONS: readonly PermissionInfo[] = [
   { key: 'REACH_UNIVERSE', bit: 10, group: 'broadcast', label: 'Reach all of {universe}', description: 'Go live or send a message to every world in the universe.' },
   { key: 'MODERATE_CALLS', bit: 11, group: 'calls', label: 'Moderate calls', description: "Mute someone's mic or camera without asking, mute everyone, lower hands, bring people on stage or send them back, and remove someone from a call. Anyone in a call can still ask someone to mute, and they can say no." },
   { key: 'MODERATE_AREA_CHATS', bit: 12, group: 'calls', label: 'Moderate area chats', description: 'Moderator in the chat of every map area: delete messages and remove people from it.' },
-  { key: 'MANAGE_BOTS', bit: 13, group: 'bots', label: 'Manage bots', description: 'Create bots, change what they say and where they stand.' },
-  { key: 'CHAT_BOTS_NEARBY', bit: 14, group: 'bots', label: 'Chat with bots nearby', description: 'Lets people walk up to a bot on the map and chat in its bubble. Everyone in the bubble sees it.' },
-  { key: 'DM_BOTS', bit: 15, group: 'bots', label: 'DM bots', description: "Lets signed-in people who can see the bot's room send it direct messages, one to one, from anywhere. Only they and the bot see them." },
-  { key: 'SUMMON_BOTS', bit: 16, group: 'bots', label: 'Summon bots', description: 'Lets people, including guests, summon a bot to them in its own room.' },
-  { key: 'BOTS_CHANGE_THINGS', bit: 17, group: 'bots', label: 'Have bots change things', description: 'Lets people have a bot create or edit things with its apps, like a Linear issue or a post. Each bot chooses whether it asks first.' },
-  { key: 'BOTS_DELETE_OR_SEND', bit: 18, group: 'bots', label: 'Have bots delete or send', description: 'Lets people have a bot delete things, or send email and messages outside Universe, with its apps.' },
+  { key: 'MANAGE_BOTS', bit: 13, group: 'bots', label: 'Manage Bricks', description: 'Create Bricks, change what they say and where they stand.' },
+  { key: 'CHAT_BOTS_NEARBY', bit: 14, group: 'bots', label: 'Chat with Bricks nearby', description: 'Lets people walk up to a Brick on the map and chat in its bubble. Everyone in the bubble sees it.' },
+  { key: 'DM_BOTS', bit: 15, group: 'bots', label: 'DM Bricks', description: "Lets signed-in people who can see the Brick's room send it direct messages, one to one, from anywhere. Only they and the Brick see them." },
+  { key: 'SUMMON_BOTS', bit: 16, group: 'bots', label: 'Summon Bricks', description: 'Lets people, including guests, summon a Brick to them in its own room.' },
+  { key: 'BOTS_CHANGE_THINGS', bit: 17, group: 'bots', label: 'Ask Bricks to create and edit in Apps', description: "Ask a Brick to create or edit things in its connected Apps, like a Linear issue or a draft post. The Brick's settings decide whether it asks first." },
+  { key: 'BOTS_DELETE_OR_SEND', bit: 18, group: 'bots', label: 'Ask Bricks to delete and send in Apps', description: 'Ask a Brick to delete things in its connected Apps, or send email and messages outside Universe.' },
   { key: 'ADMINISTRATOR', bit: 30, group: 'owner', label: 'Administrator', description: "Like owning {universe}: all permissions in every world, gets past every room and area rule, and can't be limited to some worlds." },
 ];
 
@@ -72,7 +72,7 @@ export const PERMISSION_GROUPS: readonly { group: PermissionGroup; label: string
   { group: 'places', label: 'Places' },
   { group: 'broadcast', label: 'Broadcast' },
   { group: 'calls', label: 'Calls and chat' },
-  { group: 'bots', label: 'Bots' },
+  { group: 'bots', label: 'Bricks' },
   { group: 'owner', label: 'Owner level' },
 ];
 

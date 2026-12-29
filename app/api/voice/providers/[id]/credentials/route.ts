@@ -5,6 +5,7 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 import { effectiveBotVoice, ownServerLentToBot } from '@/lib/bot-voice';
 import { isOwnSpeechAdapter } from '@/lib/voice-own-server';
+import { voiceKeyVersion } from '@/lib/voice-key-version';
 
 export const runtime = 'nodejs';
 
@@ -51,6 +52,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         apiKeyEncrypted: row.apiKeyEncrypted,
         // Said out loud, so the bot server never takes a missing key for a mistake: only a speech server with no key is served without one
         ...(row.apiKeyEncrypted ? {} : { keyless: true }),
+        // A person's key: a report of a call names this back
+        ...(row.ownerId !== null ? { keyVersion: voiceKeyVersion(row) } : {}),
       },
       { headers: { 'Cache-Control': 'no-store' } }
     );

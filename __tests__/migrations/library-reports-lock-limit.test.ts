@@ -3,8 +3,8 @@ import { join } from 'path';
 
 /** Each of these takes a lock on a table that is in use, so the whole file runs inside the 5 s limit. */
 const NEW_TABLES = [
-  { number: 252, name: '20261222160000_library_reports', table: 'library_reports' },
-  { number: 253, name: '20261223120000_library_platform_reports', table: 'library_platform_reports' },
+  { number: 255, name: '20261222160000_library_reports', table: 'library_reports' },
+  { number: 257, name: '20261223120000_library_platform_reports', table: 'library_platform_reports' },
 ];
 const REMOVALS = '20261225120000_library_platform_removals';
 const RECORD = '20261225150000_library_removal_record';

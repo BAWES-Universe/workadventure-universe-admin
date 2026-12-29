@@ -6,6 +6,8 @@ import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles } from '@/lib/artifact-storage';
 import { getServerLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
+import { recordPublish, wasShown, zoneOf } from '@/lib/daily-publishing/record';
+import { reconcileWork } from '@/lib/daily-publishing/reconcile';
 import {
   ArtifactError,
   MAX_NAME_LENGTH,
@@ -15,6 +17,7 @@ import {
   cleanLine,
   hasExpired,
   fileTypeOf,
+  linkFollowsLatest,
   mediaOf,
   type ArtifactKind,
 } from '@/lib/artifacts';
@@ -29,6 +32,7 @@ import {
   passAddress,
   passFolderAddress,
 } from '@/lib/artifact-pass';
+import { withLinkOpener } from '@/lib/page-links';
 import {
   PRIVATE_HEADERS,
   placeMedia,
@@ -75,7 +79,7 @@ import {
  * Nothing in this file reads a Discover setting, so a paused or failing Discover check cannot reach a Library.
  */
 
-const defaultContext = (): Context => ({ files: artifactFiles, now: new Date() });
+const defaultContext = (): Context => ({ files: artifactFiles, now: new Date(), clock: () => new Date() });
 
 const notFound = () => new ArtifactError('not_found', 404, 'No such Library item.');
 
@@ -222,18 +226,21 @@ export async function shutOut(universeId: string, userId: string, now: Date, db:
  * In it: the owner of the Universe, or anyone with a UniverseMember row (the row `lib/universe-members.ts` removes when someone
  * is taken out), in any world scope. NOT in it: someone who only has a world_members row (they were let into one world without
  * joining the Universe) and visitors. Out again at once when there is an active ban from the whole Universe or from everywhere
- * that has not run out. A ban from one world does not reach the Library, as it does not reach the Universe's other worlds.
+ * that has not run out, a ban from one of its worlds included (see `shutOut`).
  */
-export async function libraryAccess(universeId: string, userId: string | null | undefined, now: Date = new Date()): Promise<LibraryAccess | null> {
+export async function libraryAccess(
+  universeId: string,
+  userId: string | null | undefined,
+  now: Date = new Date(),
+  db: Prisma.TransactionClient | typeof prisma = prisma,
+): Promise<LibraryAccess | null> {
   if (!userId) return null;
-  const [universe, user] = await Promise.all([
-    prisma.universe.findUnique({ where: { id: universeId }, select: { ownerId: true } }),
-    prisma.user.findUnique({ where: { id: userId }, select: { isGuest: true } }),
-  ]);
+  const universe = await db.universe.findUnique({ where: { id: universeId }, select: { ownerId: true } });
+  const user = await db.user.findUnique({ where: { id: userId }, select: { isGuest: true } });
   if (!universe || !user || user.isGuest) return null;
-  if (await shutOut(universeId, userId, now)) return null;
+  if (await shutOut(universeId, userId, now, db)) return null;
   const owner = universe.ownerId === userId;
-  const member = await prisma.universeMember.findUnique({
+  const member = await db.universeMember.findUnique({
     where: { universeId_userId: { universeId, userId } },
     select: { roles: { select: { allWorlds: true, role: { select: { key: true, permissions: true } } } } },
   });
@@ -279,9 +286,23 @@ function removedByUniverse(): ArtifactError {
 export const pageHash = (content: string) => createHash('sha256').update(content).digest('hex');
 
 /** A page Universe removed from this Library is not taken in again, however it was saved, while the removal stands. */
-async function requireNotRemoved(universeId: string, content: string): Promise<void> {
-  const removed = await prisma.libraryPlatformRemoval.findFirst({ where: { universeId, putBackAt: null, contentHashes: { has: pageHash(content) } }, select: { number: true } });
+async function requireNotRemoved(universeId: string, content: string, db: Prisma.TransactionClient = prisma): Promise<void> {
+  const removed = await db.libraryPlatformRemoval.findFirst({ where: { universeId, putBackAt: null, contentHashes: { has: pageHash(content) } }, select: { number: true } });
   if (removed) throw new ArtifactError('removed_by_universe', 403, 'The Universe team removed this from the Library. Only they can allow it again.');
+}
+
+/**
+ * Asked again inside a write, under the Library's lock, once the slow part (a person's own upload, which can take seconds) is over:
+ * someone removed or banned in the meantime must not add, update or organize anything. Whoever asks is told "not found", as for
+ * anyone outside the Library. Membership changes do not take the Library's lock, so a removal committing at the very same instant
+ * as this check can still be too late for it; that remainder is accepted (the person gains no reading access, and an Administrator
+ * can withdraw what they added).
+ */
+async function requireStillIn(tx: Prisma.TransactionClient, universeId: string, userId: string, now: Date, need: 'organize' | 'manage' | null = null): Promise<void> {
+  const access = await libraryAccess(universeId, userId, now, tx);
+  if (!access) throw notFound();
+  if (need === 'organize') requireOrganize(access);
+  if (need === 'manage') requireManage(access);
 }
 
 type ItemRow = Prisma.LibraryItemGetPayload<{ include: { shelfItems: { select: { shelfId: true } } } }>;
@@ -452,6 +473,8 @@ async function requireAskedByThem(source: { id: string; copiedFromId: string | n
 }
 
 export interface AddInput {
+  /** The person's IANA time zone, for the day this counts on. */
+  timeZone?: string;
   universeId: string;
   person: Person;
   /** The person's own artifact to copy. */
@@ -487,6 +510,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     throw new ArtifactError('no_authority', 403, 'Only something you made yourself can be given to a team for good. This one is a copy of someone else’s work.');
   }
   const sourceVersion = input.version ?? source.latestVersion;
+  // Before the version is read: its identity goes onto the team copy
+  await reconcileWork(who.id, files, source.id);
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
@@ -496,6 +521,9 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
 
   const kind = source.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? 'Untitled';
+  // Asked before the write: a version already shown by link counts for the team, not as new work of the person's own
+  const seen = await wasShown(prisma, who.id, source.id, row.number);
+  const previouslyPublished = linkFollowsLatest(source) || seen.shown;
   const content = await files.get(row.fileKey);
   await requireNotRemoved(input.universeId, content);
   const itemId = randomUUID();
@@ -506,6 +534,9 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     created = await storing(files, fileKey, kind, content, media, () =>
       // The Library's size and its shelf are looked at and written under one lock, so a crowd adding at once cannot pass the limits
       inLibrary(input.universeId, async (tx) => {
+        await requireStillIn(tx, input.universeId, who.id, now, input.shelfId ? 'organize' : null);
+        // Asked again: Universe may have removed this page while it was uploading
+        await requireNotRemoved(input.universeId, content, tx);
         if ((await tx.libraryItem.count({ where: { universeId: input.universeId } })) >= MAX_LIBRARY_ITEMS) {
           throw new ArtifactError('library_full', 409, `A Library keeps up to ${MAX_LIBRARY_ITEMS.toLocaleString('en-US')} items. Delete some to add more.`);
         }
@@ -515,7 +546,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           if (placed._count._all >= MAX_SHELF_ITEMS) throw new ArtifactError('shelf_full', 409, `A shelf shows up to ${MAX_SHELF_ITEMS} items.`);
           position = (placed._max.position ?? -1) + 1;
         }
-        return tx.libraryItem.create({
+        const item = await tx.libraryItem.create({
           data: {
             id: itemId,
             universeId: input.universeId,
@@ -532,6 +563,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
                 title,
                 summary: `Copy of version ${row.number}`,
                 sourceVersion: row.number,
+                workId: row.workId ?? row.id,
                 addedById: who.id,
                 addedByName: who.name,
                 fileKey,
@@ -544,6 +576,13 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
           },
           include: { ...ITEM_INCLUDE, versions: true },
         });
+        // In the same step (lib/daily-publishing): a Library addition is a publish
+        await recordPublish(tx, {
+          userId: who.id, requestId: `library:${itemId}:1`, artifactId: source.id, version: row.number, workId: row.workId ?? row.id, trigger: 'person', action: 'publish',
+          destination: 'library', teamId: input.universeId, teamCopyId: itemId, teamCopyVersion: 1,
+          previouslyPublished, unsureOf: seen.unsureOf, succeededAt: ctx.clock?.() ?? now, timeZone: zoneOf(input.timeZone),
+        });
+        return item;
       }),
       { committed: async (error) => !neverWritten.has(error as object) && (await namesFile(input.universeId, fileKey)) },
     );
@@ -563,6 +602,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
 export interface UpdateInput {
   itemId: string;
   person: Person;
+  /** The person's IANA time zone, for the day this counts on. */
+  timeZone?: string;
   /** The version of the personal artifact to bring in: always the one the person chose, never "whatever is latest when the server looks". */
   version: number;
   /**
@@ -590,6 +631,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
     throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
   }
   if (source.kind !== item.kind) throw new ArtifactError('original_changed_kind', 422, 'The original is not the same kind of thing any more.');
+  await reconcileWork(who.id, files, source.id);
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: input.version } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
@@ -600,6 +642,8 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const kind = item.kind as ArtifactKind;
   const title = cleanLine(row.title ?? source.title, MAX_TITLE_LENGTH) ?? item.title;
   const next = item.latestVersion + 1;
+  const seen = await wasShown(prisma, who.id, source.id, row.number);
+  const previouslyPublished = linkFollowsLatest(source) || seen.shown;
   const content = await files.get(row.fileKey);
   await requireNotRemoved(item.universeId, content);
   const fileKey = libraryFileKey(item.universeId, item.id, next, kind);
@@ -607,6 +651,11 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const made = await storing(files, fileKey, kind, content, media, () =>
     // Under the Library's lock like every other write, so that "did it land?" (namesFile) can wait for this transaction to end
     inLibrary(item.universeId, async (tx) => {
+      await requireStillIn(tx, item.universeId, who.id, now);
+      await requireNotRemoved(item.universeId, content, tx);
+      // The limit as it is now, not as it was before the upload: an administrator may have lowered it in between (read on this
+      // transaction's own connection, never through the pool while the Library's lock is held)
+      checkVersionRoom(item.latestVersion, (await getServerLimits(tx)).artifacts.versions);
       // The one who gets here first moves it on; a second update from the same version fails here, and so does one that lands
       // after the item was withdrawn
       const moved = await tx.libraryItem.updateMany({ where: { id: item.id, latestVersion: item.latestVersion, withdrawnAt: null }, data: { latestVersion: next, title } });
@@ -618,6 +667,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
           title,
           summary: cleanLine(`Updated from version ${row.number}`, MAX_SUMMARY_LENGTH),
           sourceVersion: row.number,
+          workId: row.workId ?? row.id,
           addedById: who.id,
           addedByName: who.name,
           fileKey,
@@ -625,6 +675,11 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
           media: media.files as unknown as Prisma.InputJsonValue,
           mediaKeys: media.files.map((file) => file.key),
         },
+      });
+      await recordPublish(tx, {
+        userId: who.id, requestId: `library:${item.id}:${next}`, artifactId: source.id, version: row.number, workId: row.workId ?? row.id, trigger: 'person', action: 'publish',
+        destination: 'library', teamId: item.universeId, teamCopyId: item.id, teamCopyVersion: next,
+        previouslyPublished, unsureOf: seen.unsureOf, succeededAt: ctx.clock?.() ?? now, timeZone: zoneOf(input.timeZone),
       });
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
       return { version, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
@@ -908,9 +963,11 @@ export async function readTeamCopyForBrick(input: { itemId: string; person: Pers
 export async function withdrawTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView }> {
   const { item, who, access } = await loadForMember(itemId, person, ctx.now);
   requireManage(access);
+  // Under the Library's lock, asking again who may do this just before it is done (a manager removed a moment ago must not finish it).
   // The answer is read in the transaction that wrote it: a restore, or a delete, that comes a moment later changes what the item is,
   // not what this withdrawal did
-  const left = await prisma.$transaction(async (tx) => {
+  const left = await inLibrary(item.universeId, async (tx) => {
+    await requireStillIn(tx, item.universeId, who.id, ctx.now, 'manage');
     await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { withdrawnAt: ctx.now, withdrawnById: who.id } });
     await tx.libraryPass.deleteMany({ where: { itemId: item.id } });
     return tx.libraryItem.findUnique({ where: { id: item.id }, include: ITEM_INCLUDE });
@@ -921,9 +978,10 @@ export async function withdrawTeamCopy(itemId: string, person: Person, ctx: Cont
 }
 
 export async function restoreTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView }> {
-  const { item, access } = await loadForMember(itemId, person, ctx.now);
+  const { item, who, access } = await loadForMember(itemId, person, ctx.now);
   requireManage(access);
-  const left = await prisma.$transaction(async (tx) => {
+  const left = await inLibrary(item.universeId, async (tx) => {
+    await requireStillIn(tx, item.universeId, who.id, ctx.now, 'manage');
     await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: { not: null }, platformRemovedAt: null }, data: { withdrawnAt: null, withdrawnById: null } });
     return tx.libraryItem.findUnique({ where: { id: item.id }, include: ITEM_INCLUDE });
   });
@@ -934,13 +992,17 @@ export async function restoreTeamCopy(itemId: string, person: Person, ctx: Conte
 
 /** Removes a team copy for good, with all its versions and files. The personal artifact it was copied from is not touched. */
 export async function deleteTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ deleted: true }> {
-  const { item, access } = await loadForMember(itemId, person, ctx.now);
+  const { item, who, access } = await loadForMember(itemId, person, ctx.now);
   requireManage(access);
   // The files are listed for removal by the database in the same statement that removes the versions (whichever versions exist at
-  // that moment, however a race went), then the bucket is asked; a bucket that is down leaves them listed for the next pass
-  // A copy Universe removed stays: deleting it and adding it again would undo the removal
-  const { count } = await prisma.libraryItem.deleteMany({ where: { id: item.id, platformRemovedAt: null } });
-  if (!count && (await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { id: true } }))) throw removedByUniverse();
+  // that moment, however a race went), then the bucket is asked; a bucket that is down leaves them listed for the next pass.
+  // Done under the Library's lock after asking again who may do it
+  await inLibrary(item.universeId, async (tx) => {
+    await requireStillIn(tx, item.universeId, who.id, ctx.now, 'manage');
+    // A copy Universe removed stays: deleting it and adding it again would undo the removal
+    const { count } = await tx.libraryItem.deleteMany({ where: { id: item.id, platformRemovedAt: null } });
+    if (!count && (await tx.libraryItem.findUnique({ where: { id: item.id }, select: { id: true } }))) throw removedByUniverse();
+  });
   await retireLibraryFiles(ctx);
   return { deleted: true };
 }
@@ -1017,6 +1079,7 @@ export async function createShelf(input: { universeId: string; person: Person; n
   await ensureStartShelf(input.universeId);
   try {
     const shelf = await inLibrary(input.universeId, async (tx) => {
+      await requireStillIn(tx, input.universeId, access.userId, ctx.now, 'organize');
       const count = await tx.libraryShelf.count({ where: { universeId: input.universeId, kind: SHELF_COLLECTION } });
       if (count >= MAX_SHELVES) throw new ArtifactError('too_many_shelves', 409, `A Library keeps up to ${MAX_SHELVES} collections.`);
       await requireFreeShelfName(input.universeId, name, undefined, tx);
@@ -1044,12 +1107,17 @@ async function organizableShelf(shelfId: string, person: Person, now: Date) {
 }
 
 export async function renameShelf(input: { shelfId: string; person: Person; name: string }, ctx: Context = defaultContext()): Promise<{ shelf: ShelfView }> {
-  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   if (shelf.kind === SHELF_START) throw new ArtifactError('shelf_fixed', 403, '"Start here" keeps its name.');
   const name = shelfNameOf(input.name);
   await requireFreeShelfName(shelf.universeId, name, shelf.id);
   try {
-    const renamed = await prisma.libraryShelf.update({ where: { id: shelf.id }, data: { name, nameKey: nameKeyOf(name) }, include: { _count: { select: { items: { where: { item: { withdrawnAt: null } } } } } } });
+    // Under the Library's lock, asking again who may do it just before it is done; the name is checked again there too
+    const renamed = await inLibrary(shelf.universeId, async (tx) => {
+      await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
+      await requireFreeShelfName(shelf.universeId, name, shelf.id, tx);
+      return tx.libraryShelf.update({ where: { id: shelf.id }, data: { name, nameKey: nameKeyOf(name) }, include: { _count: { select: { items: { where: { item: { withdrawnAt: null } } } } } } });
+    });
     return { shelf: { id: renamed.id, kind: renamed.kind, name: renamed.name, position: renamed.position, itemCount: renamed._count.items } };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ArtifactError('shelf_name_taken', 409, 'A collection with that name is already there.');
@@ -1061,21 +1129,25 @@ export async function renameShelf(input: { shelfId: string; person: Person; name
 
 /** Removes a collection. What was on it stays in the Library, and stays open to every member: a shelf is only where it is shown. */
 export async function deleteShelf(input: { shelfId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ deleted: true }> {
-  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   if (shelf.kind === SHELF_START) throw new ArtifactError('shelf_fixed', 403, '"Start here" stays.');
-  // Two deletes at the same moment: the second finds it gone, which is what it asked for
-  await prisma.libraryShelf.deleteMany({ where: { id: shelf.id, kind: SHELF_COLLECTION } });
+  // Two deletes at the same moment: the second finds it gone, which is what it asked for. Under the Library's lock, after asking again
+  await inLibrary(shelf.universeId, async (tx) => {
+    await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
+    await tx.libraryShelf.deleteMany({ where: { id: shelf.id, kind: SHELF_COLLECTION } });
+  });
   return { deleted: true };
 }
 
 /** Shows a copy on a shelf (last place). Only where it is shown: who may open it does not change. */
 export async function placeOnShelf(input: { shelfId: string; itemId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ placed: true }> {
-  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   const item = await prisma.libraryItem.findUnique({ where: { id: input.itemId }, select: { universeId: true } });
   // An item of another Universe is "not there", whoever asks
   if (!item || item.universeId !== shelf.universeId) throw notFound();
   try {
     await inLibrary(shelf.universeId, async (tx) => {
+      await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
       const already = await tx.libraryShelfItem.findUnique({ where: { shelfId_itemId: { shelfId: shelf.id, itemId: input.itemId } }, select: { itemId: true } });
       if (already) return;
       const placed = await tx.libraryShelfItem.aggregate({ where: { shelfId: shelf.id }, _count: { _all: true }, _max: { position: true } });
@@ -1092,8 +1164,9 @@ export async function placeOnShelf(input: { shelfId: string; itemId: string; per
 
 /** Takes a copy off a shelf. Placement only: members can still open it, and it stays in the Library. */
 export async function removeFromShelf(input: { shelfId: string; itemId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ removed: true }> {
-  const { shelf } = await organizableShelf(input.shelfId, input.person, ctx.now);
+  const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   await inLibrary(shelf.universeId, async (tx) => {
+    await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
     await tx.libraryShelfItem.deleteMany({ where: { shelfId: shelf.id, itemId: input.itemId } });
   });
   return { removed: true };
@@ -1104,6 +1177,7 @@ export async function reorderShelf(input: { shelfId: string; itemIds: string[]; 
   const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   try {
     await inLibrary(shelf.universeId, async (tx) => {
+      await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
       const current = await tx.libraryShelfItem.findMany({ where: { shelfId: shelf.id }, orderBy: [{ position: 'asc' }, { addedAt: 'asc' }, { itemId: 'asc' }], select: { itemId: true, item: { select: { withdrawnAt: true } } } });
       // What the person was shown is what they put in order: an item that was withdrawn is not shown to an organizer (only to the owner and
       // Administrators, when they ask for it), so it is not asked for and keeps its place after the rest
@@ -1184,7 +1258,8 @@ export async function serveLibraryFile(request: PrivateFileRequest, ctx: Context
     const early = fresh ? await files.get(row.fileKey) : null;
     const cookie = await tieToBrowser(pass, request, tokenHash, now, libraryPassStore);
     if (cookie) headers['Set-Cookie'] = cookie;
-    return { status: 200, headers, body: early ?? (await files.get(row.fileKey)) };
+    const text = early ?? (await files.get(row.fileKey));
+    return { status: 200, headers, body: kind === 'svg' ? text : withLinkOpener(text) };
   }
 
   const media = mediaOf(row).find((file) => file.name === request.name);

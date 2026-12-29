@@ -38,19 +38,19 @@ export async function GET(request: NextRequest) {
   })
 
   if (!bot) {
-    return NextResponse.json({ error: 'Bot not found' }, { status: 404 })
+    return NextResponse.json({ error: 'Brick not found' }, { status: 404 })
   }
 
   if (!bot.room) {
     return NextResponse.json(
-      { error: 'Bot is not assigned to any room' },
+      { error: 'Brick is not assigned to any room' },
       { status: 400 }
     )
   }
 
   if (!bot.room.world) {
     return NextResponse.json(
-      { error: 'Bot room is not associated with any world' },
+      { error: 'Brick room is not associated with any world' },
       { status: 400 }
     )
   }

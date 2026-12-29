@@ -49,7 +49,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     });
     if (!key) return respond(request, { error: 'Key not found' }, 404);
     if (!(await lendAccess(user.id, universeId))) {
-      return respond(request, { error: 'You need Manage bots in that universe to lend a key to it.' }, 403);
+      return respond(request, { error: 'You need Manage Bricks in that universe to lend a key to it.' }, 403);
     }
     // Only models the key has now that can call tools can be allowed; they are kept in the provider's order
     let models = parsed.models;
@@ -65,12 +65,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
     const where = { providerId_universeId: { providerId: id, universeId } };
     const update = models === undefined ? {} : { models: models ?? Prisma.DbNull };
-    // What bots there reply with now is judged by the lend as it was, so only bots on a model taken out move
-    const before = models ? await prisma.aiKeyLend.findUnique({ where, select: { models: true } }) : null;
-    // A change of a lend (`existing`) never lends again: one removed meanwhile, in another tab or by the universe, stays removed
-    const saved = existing
-      ? await prisma.aiKeyLend.update({ where, data: update, select: { models: true } })
-      : await prisma.aiKeyLend.upsert({ where, create: { providerId: id, universeId, models: models ?? Prisma.DbNull }, update, select: { models: true } });
+    // With the key's row held, as an edit of the key holds it: a move off a gone model decides on the lend as it is saved
+    const { before, saved } = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT 1 FROM "bots_ai_providers" WHERE "provider_id" = ${id} FOR UPDATE`;
+      // What bots there reply with now is judged by the lend as it was, so only bots on a model taken out move
+      const before = models ? await tx.aiKeyLend.findUnique({ where, select: { models: true } }) : null;
+      // A change of a lend (`existing`) never lends again: one removed meanwhile, in another tab or by the universe, stays removed
+      const saved = existing
+        ? await tx.aiKeyLend.update({ where, data: update, select: { models: true } })
+        : await tx.aiKeyLend.upsert({ where, create: { providerId: id, universeId, models: models ?? Prisma.DbNull }, update, select: { models: true } });
+      return { before, saved };
+    });
     const moved = models ? await moveBotsToAllowedModel(key, { universeId, allowed: models, firstAllowed: firstForBots(models, key), actor: { id: user.id, name: user.name }, before: lendModels(before?.models) }) : { count: 0 };
     return respond(request, { status: 'lent', models: lendModels(saved.models), moved: moved.count }, 200);
   } catch (error) {
