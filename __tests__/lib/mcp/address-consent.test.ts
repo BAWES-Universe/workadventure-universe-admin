@@ -252,3 +252,13 @@ it('reads a resource page named without quotes', async () => {
   expect(await checkAddress(resource, true, {}, signal())).toMatchObject({ issuer });
 });
 
+
+it('takes a site’s own web page for a well-known path as no page, but not for the page the App named', async () => {
+  const web = () => new Response('<!doctype html><title>Home</title>', { status: 200 });
+  publicRequest.mockImplementation((url: string) => url === resource ? new Response(null, { status: 401 }) : web());
+  const typed = { authorizeUrl: authorization.authorization_endpoint, tokenUrl: authorization.token_endpoint };
+  expect(await checkAddress(resource, true, typed, signal())).toMatchObject({ issuer: null, manual: ['authorizeUrl', 'tokenUrl'] });
+  publicRequest.mockImplementation((url: string) => url === resource
+    ? new Response(null, { status: 401, headers: { 'www-authenticate': `Bearer resource_metadata="${ownOrigin}/metadata"` } }) : web());
+  await expect(checkAddress(resource, true, typed, signal())).rejects.toThrow(/details have changed/);
+});

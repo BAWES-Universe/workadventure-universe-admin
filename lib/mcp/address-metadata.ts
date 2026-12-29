@@ -75,8 +75,15 @@ export async function addressFetch(address: string, options: Parameters<typeof p
   return response;
 }
 
-async function publicJson(response: Response): Promise<Json> {
-  if (!response.body) throw changed();
+/** The answer as a JSON object. An `optional` page that is anything else, such as the site's own web page, is not there. */
+async function publicJson(response: Response): Promise<Json>;
+async function publicJson(response: Response, optional: boolean): Promise<Json | null>;
+async function publicJson(response: Response, optional = false): Promise<Json | null> {
+  const missing = () => {
+    if (optional) return null;
+    throw changed();
+  };
+  if (!response.body) return missing();
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let length = 0;
@@ -88,9 +95,13 @@ async function publicJson(response: Response): Promise<Json> {
       if (length > MAX_ERROR_BODY_BYTES) throw new AddressProblem('The sign-in details were too large to check. ' + HOLD);
       chunks.push(next.value);
     }
-    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    if (!record(parsed)) throw changed();
-    return parsed;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      return missing();
+    }
+    return record(parsed) ? parsed : missing();
   } finally {
     await reader.cancel().catch(() => undefined);
   }
@@ -104,7 +115,7 @@ async function metadata(address: string, signal: AbortSignal, optional = false):
     return null;
   }
   if (response.status !== 200) throw new AddressProblem('The App did not return its sign-in details. ' + HOLD);
-  return publicJson(response);
+  return publicJson(response, optional);
 }
 
 const normalized = (resource: string) => resource.replace(/\/$/, '');
