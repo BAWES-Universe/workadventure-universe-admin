@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/bots/configuration/route';
+import { POST as CREATE } from '@/app/api/bots/route';
 import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
 import { prisma } from '@/lib/db';
 
@@ -88,5 +89,31 @@ describe('a new bot starts with "Show tool calls" on', () => {
     expect(response.status).toBe(200);
     expect(prisma.bot.create).not.toHaveBeenCalled();
     expect((prisma.bot.update as jest.Mock).mock.calls[0][0].data.behaviorConfig).not.toHaveProperty('showToolCalls');
+  });
+});
+
+describe('the other room bot saves and how much the bot says', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('the configuration save refuses any other answer and writes nothing', async () => {
+    const response = await create({ answerLength: 'loud' });
+    expect(response.status).toBe(400);
+    expect(prisma.bot.create).not.toHaveBeenCalled();
+    expect(prisma.bot.update).not.toHaveBeenCalled();
+  });
+
+  it('the create refuses any other answer and writes nothing', async () => {
+    const response = await CREATE(
+      new NextRequest('http://localhost:3333/api/bots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-admin-token' },
+        body: JSON.stringify({ roomId: 'room-123', name: 'Test Bot', behaviorType: 'idle', behaviorConfig: { answerLength: 'loud' } }),
+      })
+    );
+    expect(response.status).toBe(400);
+    expect((await response.json()).details[0].path).toEqual(['behaviorConfig', 'answerLength']);
+    expect(prisma.bot.create).not.toHaveBeenCalled();
   });
 });
