@@ -283,8 +283,12 @@ export async function POST(
         // Purged while this save was running: nothing more is written
         if (await isPurged(botId)) break;
 
-        // An account that was deleted: nothing is written of theirs, and the people after them are still saved
-        if (await accountIsGone(userId)) continue;
+        // An account that was deleted: nothing is written of theirs, and the people after them are still saved. It is answered
+        // as done, as for a purged Brick: a bot server holds a numbered save until its row says so, here for good
+        if (await accountIsGone(userId)) {
+          report(sentAs, memoryData, true);
+          continue;
+        }
 
         // Determine if user is logged in
         const userIsLogged = isGuest === false || isLogged === true;
@@ -398,7 +402,10 @@ export async function POST(
       // IMPORTANT: Always store full memory data when provided, regardless of saveType
       // saveType is just metadata for logging/analytics, not a signal to skip storing full memory
       const storedUuid = body.userUuid ? storedPlayerId(String(body.userUuid)) : '';
-      if (saveType === 'immediate' && body.emotions && body.userUuid && !forgets(body.userUuid) && !forgets(storedUuid) && !(await accountIsGone(body.userId))) {
+      const stays = !!urgent && !forgets(body.userUuid) && !forgets(storedUuid);
+      const urgentGone = stays && (await accountIsGone(body.userId));
+      if (urgentGone) report(body.userUuid, body.memories || body.memory || body.memoryData, true);
+      if (stays && !urgentGone) {
         // Try to match userUuid to User table
         let finalUserId: string | null = body.userId || null;
         let finalIsGuest = true;
