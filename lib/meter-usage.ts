@@ -12,7 +12,7 @@ import { creditUsage, type CreditEntry, type MoneyLine, type Unavailable } from 
 
 /**
  * What a person sees about their usage (game #1999): one bar and plain words, never a count of replies. The one price shown is a bill's,
- * as the admin typed it (item 6, 27 Dec 2026).
+ * as the admin typed it.
  *
  *  - Chat and voice: the Universe AI bar (the shipped fair usage, text and voice together, game #1159). It counts only what
  *    Universe AI paid for: a Brick on the person's own key uses none of it.

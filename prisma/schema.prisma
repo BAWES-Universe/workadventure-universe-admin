@@ -5621,7 +5621,7 @@ model DiscoverCase {
   @@map("discover_cases")
 }
 
-// A bill a person was told about in chat (item 6): once for each bill and price. `toldAt` is set only once the line reached the chat
+// A bill a person was told about in chat: once for each bill and price. `toldAt` is set only once the line reached the chat
 model BillNotice {
   personId   String    @map("person_id")
   billKey    String    @map("bill_key") @db.VarChar(80)

@@ -1,5 +1,5 @@
 /**
- * A bill said once (item 6), against a real database:
+ * A bill said once, against a real database:
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/bills-db.test.ts
  */
 import { randomUUID } from 'node:crypto';

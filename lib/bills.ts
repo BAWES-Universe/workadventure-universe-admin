@@ -2,7 +2,7 @@ import { prisma } from '@/lib/db';
 import { priceText } from '@/lib/bill-price';
 
 /**
- * Extra usage and credit a person is billed for, while it runs (item 6, Khalid's yes, 27 Dec 2026). The person is told the price the
+ * Extra usage and credit a person is billed for, while it runs. The person is told the price the
  * admin typed: once in their own chat by their own Brick, and on their Usage page for as long as it runs. Nothing waits for the money,
  * and nothing here ever says "not paid".
  */
