@@ -458,7 +458,7 @@ describe('taking a model off a lent voice key (#768)', () => {
     fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/me/voice-keys/vk-1', expect.objectContaining({ method: 'PATCH' })));
     const sent = JSON.parse(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')![1].body);
-    expect(sent).toEqual({ models: models.slice(0, 2) });
+    expect(sent).toEqual({ models: models.slice(0, 2), takenOff: ['speech:eleven_v3'] });
   });
 
   it('changes nothing on Cancel, and never saves a key with no model', async () => {

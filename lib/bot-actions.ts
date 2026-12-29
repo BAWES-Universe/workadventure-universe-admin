@@ -184,13 +184,18 @@ async function load(db: Db, botId: string, id: string): Promise<RequestRow> {
  * A card and a remembered approval name an App by the Brick's row for it (`connectionRef`). Whatever acts on one holds that row, shared, until
  * its own write commits; whatever ends them holds it for itself first. So each waits for the other: nothing is saved, claimed or answered beside
  * a new sign-in that is being written. Everyone takes the App's row BEFORE any card or approval, so two of them never wait for each other.
+ *
+ * Before the App's row comes the bot's own (FOR KEY SHARE, what the foreign key of a new card or approval asks for). A delete of the bot takes
+ * that row FOR UPDATE and only then reaches its cards and Apps (lib/bot-privacy.ts): asked for after the App's row or a card, the two would
+ * wait for each other. An end of approvals writes no new row that names the bot, so it never asks for it.
  */
 
 async function holdApp(db: Db, botId: string, connectionRef: string | null): Promise<void> {
+  await db.$queryRaw`SELECT 1 AS one FROM "bots" WHERE "id" = ${botId} FOR KEY SHARE`;
   if (connectionRef) await db.$queryRaw`SELECT 1 AS one FROM "bot_mcp_servers" WHERE "id" = ${connectionRef} AND "bot_id" = ${botId} FOR SHARE`;
 }
 
-/** The request as it is once its App is held: read again, since an end of approvals that was waited for may have closed it. */
+/** The request as it is once its bot and App are held: read again, since an end of approvals that was waited for may have closed it. */
 async function loadHeld(db: Db, botId: string, id: string): Promise<RequestRow> {
   await holdApp(db, botId, (await load(db, botId, id)).connectionRef);
   return load(db, botId, id);
@@ -223,6 +228,9 @@ async function move(
   return true;
 }
 
+/** Whatever closes several cards takes them in this order, so two closers never wait for each other. */
+const CARD_ORDER = { id: 'asc' } as const;
+
 /**
  * Closes every card that waits for a tap or was approved and not yet started, for `where`. A card that moved while it was being closed
  * (a tap, a start) no longer matches the revision it was read at: it is read again and closed at its new one, so nothing a person
@@ -231,7 +239,7 @@ async function move(
 async function closeOpenCards(db: Db, where: Prisma.BotActionRequestWhereInput, closedReason: string, event: string, now: Date, actorKey: string | null = null): Promise<number> {
   let closed = 0;
   for (let attempt = 0; attempt < CLOSE_TRIES; attempt++) {
-    const open = await db.botActionRequest.findMany({ where: { ...where, status: { in: ['waiting', 'approved'] } }, select: { id: true, revision: true } });
+    const open = await db.botActionRequest.findMany({ where: { ...where, status: { in: ['waiting', 'approved'] } }, select: { id: true, revision: true }, orderBy: CARD_ORDER });
     if (open.length === 0) break;
     for (const row of open) {
       if (await move(db, row, ['waiting', 'approved'], { status: 'closed', closedReason, finishedAt: now }, event, actorKey)) closed += 1;
@@ -497,6 +505,7 @@ export async function supersedeWaiting(
   return prisma.$transaction(async (tx) => {
     const rows = await tx.botActionRequest.findMany({
       where: { botId, requesterKey: input.requesterKey, conversationKey: input.conversationKey, status: { in: ['waiting', 'approved'] } },
+      orderBy: CARD_ORDER,
     });
     const closed: string[] = [];
     for (const row of rows) {
@@ -719,15 +728,17 @@ export async function sweep(botId: string, now: Date = new Date()): Promise<{ ex
   return prisma.$transaction(async (tx) => {
     const counts = { expired: 0, stale: 0, unconfirmed: 0 };
 
-    const waiting = await tx.botActionRequest.findMany({ where: { botId, status: 'waiting', reviewExpiresAt: { lte: now } } });
-    for (const row of waiting) if (await closeIfLapsed(tx, row, now)) counts.expired += 1;
-
-    const approved = await tx.botActionRequest.findMany({ where: { botId, status: 'approved', startBy: { lte: now } } });
-    for (const row of approved) if (await closeIfLapsed(tx, row, now)) counts.stale += 1;
+    // Both kinds in one pass: waiting ones and then approved ones would be two orders, not one
+    const lapsed = await tx.botActionRequest.findMany({
+      where: { botId, OR: [{ status: 'waiting', reviewExpiresAt: { lte: now } }, { status: 'approved', startBy: { lte: now } }] },
+      orderBy: CARD_ORDER,
+    });
+    for (const row of lapsed) if (await closeIfLapsed(tx, row, now)) counts[row.status === 'waiting' ? 'expired' : 'stale'] += 1;
 
     const running = await tx.botActionRequest.findMany({
       where: { botId, status: 'running', attempts: { some: { state: 'claimed', leaseExpiresAt: { lte: now } } } },
       include: { attempts: true },
+      orderBy: CARD_ORDER,
     });
     for (const row of running) {
       const attempt = row.attempts.find((a) => a.state === 'claimed');
@@ -926,8 +937,8 @@ export async function endApprovalsForSignIn(db: Db, target: { connectionId: stri
  * Whether what this call was let through by ended since (a new sign-in, another key, the App taken away, "ask again"). Asked at the last
  * server step before a send, AFTER the credential it would use was read, so a sign-in saved later cannot be the one used.
  * A call from a card: `callId` is the attempt's id, sometimes with more after a colon (one call reaching several Apps, or tried again).
- * A call an "allow more" let through: `allowedBy` names those approvals, and every one of them must still be alive. A call that
- * came from neither is never ended.
+ * A call an "allow more" let through is looked at only when `allowedBy` names those approvals (the bot server's `x-allowed-by-grant`, which
+ * a later game change sends): every one of them must then still be alive. A call with neither a card nor a named approval is never ended.
  */
 export async function endedSinceAllowed(botId: string, callId: string | null | undefined, allowedBy: string[] = []): Promise<boolean> {
   const id = callId?.split(':')[0];

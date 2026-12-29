@@ -63,7 +63,7 @@ export function effectiveServer<T extends ServerRow>(row: T): T {
     ...row,
     // The whole connection rides along on the row for callers that read other fields of it: for a key app it carries no key, and the
     // account's address (personal data, lib/app-account.ts) never rides along to a Brick
-    connection: { ...connection, accountAddress: null, ...(connection.kind === 'direct' ? { keyCipher: null } : {}) },
+    connection: { ...connection, accountAddress: null, accountSignIn: null, ...(connection.kind === 'direct' ? { keyCipher: null } : {}) },
     name: connection.name,
     serverUrl: connection.serverUrl,
     // A key app (game #2044) is never an app link and its key is never handed on: a grant of one carries no way in at all
@@ -140,7 +140,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     include: { connection: true, bot: { select: { roomId: true, ownerId: true, deletedAt: true } } },
   });
   if (!row) return null;
-  // A card or an "allow more" whose App was signed in again, or changed, after it let this call through: nothing is sent, and nothing is counted
+  // A card (or an "allow more" the call names) whose App was signed in again, or changed, after it let this call through: nothing is sent, and nothing is counted
   if (await endedSinceAllowed(botId, input.callId, allowedBy)) return { allowed: false, reason: 'gone', viaConnection: !!row.connectionId };
   if (!row.connectionId) return { allowed: row.enabled, ...(row.enabled ? {} : { reason: 'off' as const }), viaConnection: false };
   const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection: true });

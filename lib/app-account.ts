@@ -6,10 +6,15 @@
  * token. Only a ready-made App and GitHub are asked: an App connected by its link is never asked and never named, because whoever its
  * sign-in is for need not be the account that sends (a hub link with a mailbox connected inside it).
  *
+ * An Orbit from before these columns, still serving while this one comes up, saves another sign-in without clearing them. So the address is
+ * kept with a fingerprint of the sign-in it was read for (`signInOf`): it is shown only while that is still the connection's, and another
+ * one is asked about at once.
+ *
  * It is personal data: kept only on the person's own connection (never a universe's own App), sent only to that person
  * (`ownAccount`, in their own list of Apps), never written to a log, and cleared by every write that puts another sign-in on a
  * ready-made or GitHub connection. It goes with the connection when the App is disconnected or the account is deleted.
  */
+import { createHash } from 'node:crypto';
 import type { AppConnection } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
@@ -75,6 +80,19 @@ async function readReadyMade(connection: AppConnection): Promise<Read> {
 
 /* ------------------------------------- reading ------------------------------------- */
 
+/**
+ * The fingerprint of the sign-in a connection has now, null when it has none that names an account: a ready-made App's account at the
+ * provider (every new sign-in gets another), GitHub's user. A renewed token is the same sign-in.
+ */
+function signInOf(connection: AppConnection): string | null {
+  const github = connection.source === 'github' ? readGitHubAuth(connection) : null;
+  const who = connection.source === 'ready_made' ? connection.providerAccountId : github?.login ? [github.githubId ?? null, github.login] : null;
+  return who ? createHash('sha256').update(JSON.stringify([connection.source, who])).digest('hex') : null;
+}
+
+/** Whether what is kept (an address, or that there is none) was asked about the sign-in the connection has now. */
+const aboutThisSignIn = (connection: AppConnection): boolean => (connection.accountSignIn ?? null) === signInOf(connection);
+
 interface Way {
   read: (connection: AppConnection) => Promise<Read>;
   /** The fields that hold the sign-in an answer is about: it is saved only while they are unchanged. */
@@ -101,7 +119,7 @@ function wayFor(connection: AppConnection): Way | null {
 const reading = new Map<string, Promise<void>>();
 
 const due = (connection: AppConnection): boolean =>
-  connection.accountAddress === null && (connection.accountCheckedAt === null || Date.now() - connection.accountCheckedAt.getTime() >= ASK_AGAIN_MS);
+  !aboutThisSignIn(connection) || (connection.accountAddress === null && (connection.accountCheckedAt === null || Date.now() - connection.accountCheckedAt.getTime() >= ASK_AGAIN_MS));
 
 async function read(connectionId: string): Promise<void> {
   const connection = await prisma.appConnection.findUnique({ where: { id: connectionId } });
@@ -110,8 +128,8 @@ async function read(connectionId: string): Promise<void> {
   // Claimed first, so two servers never ask at once and one that never answers is left alone for a day
   const claim = new Date();
   const claimed = await prisma.appConnection.updateMany({
-    where: { id: connectionId, accountAddress: null, accountCheckedAt: connection.accountCheckedAt },
-    data: { accountCheckedAt: claim },
+    where: { id: connectionId, accountAddress: connection.accountAddress, accountCheckedAt: connection.accountCheckedAt, accountSignIn: connection.accountSignIn },
+    data: { accountAddress: null, accountCheckedAt: claim, accountSignIn: signInOf(connection) },
   });
   if (claimed.count !== 1) return;
   const answer = await way.read(connection);
@@ -162,7 +180,8 @@ export function ownAccount(connection: AppConnection, repoKeyLogins: readonly (s
   if (connection.source !== 'ready_made' && connection.source !== 'github') return undefined;
   // GitHub's is read from the sign-in itself, while there is one: a key that was dropped leaves no account to name
   const auth = connection.source === 'github' ? readGitHubAuth(connection) : null;
-  const account = connection.source === 'github' ? (auth?.accessToken ? cleanAccount(auth.login) : null) : connection.accountAddress;
+  // A ready-made App's is the kept one, and only while it was read for the sign-in the connection has now
+  const account = connection.source === 'github' ? (auth?.accessToken ? cleanAccount(auth.login) : null) : aboutThisSignIn(connection) ? connection.accountAddress : null;
   if (!account) return undefined;
   if (connection.source === 'github' && repoKeyLogins.some((login) => login?.toLowerCase() !== account.toLowerCase())) return undefined;
   return account;

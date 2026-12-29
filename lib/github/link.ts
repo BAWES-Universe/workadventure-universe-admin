@@ -258,7 +258,7 @@ export async function linkGitHub(
       if (token.status === 'reconnect') {
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
       }
-      // The last step before anything is kept or sent, after the token was read: a card or an "allow more" ended since sends nothing
+      // The last step before anything is kept or sent, after the token was read: a card (or an "allow more" the call names) ended since sends nothing
       if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) return { status: 'done', answer: notSentAnswer(id, ENDED_SINCE_WORDS) };
       if (!(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, callId: input.callId, tool: params.name }))) {
         return { status: 'already_asked' };

@@ -10,7 +10,7 @@ export async function OPTIONS(request: NextRequest) {
 
 /**
  * POST /api/bots/:id/mcp-servers/:serverId/use { requesterKey?, forOwner?, callId?, heading?, tool?, argumentNames? }
- * A call that "allow more" let through names those approvals in `x-allowed-by-grant`; one that has ended refuses the use.
+ * A call may name the "allow more" approvals that let it through in `x-allowed-by-grant`; one that has ended then refuses the use.
  * An empty body is the same as {}; a body that is not valid JSON is a 400, before anything about the app is looked at.
  * May this app be used right now, for this request? The bot server asks on EVERY use of an app (not once per chat or goal), so a
  * grant taken away, a disconnected app or a switch turned off stops it at once, also in a chat that is already open (game

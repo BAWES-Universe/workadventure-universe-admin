@@ -13,7 +13,7 @@ export const preflight = (request: NextRequest) => NextResponse.json({}, { heade
 /**
  * The remembered approvals ("allow more") the bot server let this call through by, for the last step before a send (`endedSinceAllowed`).
  * A header, not a body field: the bodies are strict, so an Orbit without this takes a newer bot server's call as before, and an older
- * bot server sends none.
+ * bot server sends none. Sending it is a later game change: a call without it is not refused for an "allow more" that ended.
  */
 export const allowedByGrants = (request: NextRequest): string[] =>
   (request.headers.get('x-allowed-by-grant') ?? '')

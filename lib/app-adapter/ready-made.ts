@@ -478,7 +478,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
         return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
       }
     }
-    // The last step before anything is counted or sent, after the account was read: a card or an "allow more" ended since sends nothing
+    // The last step before anything is counted or sent, after the account was read: a card (or an "allow more" the call names) ended since sends nothing
     if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) return { status: 'done', answer: notSentAnswer(input.message.id, ENDED_SINCE_WORDS) };
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
@@ -647,7 +647,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
     return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
   }
 
-  // The last step before anything is counted or sent, after the account was read: a card or an "allow more" ended since sends nothing
+  // The last step before anything is counted or sent, after the account was read: a card (or an "allow more" the call names) ended since sends nothing
   if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) return { status: 'done', ok: false, data: { error: ENDED_SINCE_WORDS } };
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });

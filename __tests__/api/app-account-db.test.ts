@@ -211,6 +211,29 @@ run('the account an App is signed in to', () => {
     expect((await row(connection.id)).accountAddress).toBeNull();
   });
 
+  it('shows no address read for a sign-in that an older Orbit replaced without clearing it, and asks about the new one at once', async () => {
+    const other = `other.${tag}@noor.co`;
+    for (const first of [{ emailAddress: ADDRESS }, {}]) {
+      const adapter = fake(first);
+      setAdapterForTests(adapter);
+      const connection = await ready();
+      await listConnections(sara);
+      await accountsRead();
+      expect(await shownTo(sara)).toEqual(['emailAddress' in first ? ADDRESS : undefined]);
+      // The Orbit from before these columns connects another account while both serve: it writes only the columns it knows
+      await prisma.appConnection.update({ where: { id: connection.id }, data: { providerAccountId: `ca_older_${tag}`, providerConfirmedAt: new Date(), reconnectedAt: new Date() } });
+      adapter.whoIs.mockResolvedValue(profile({ emailAddress: other }));
+      // Neither shown nor read back from the answer that starts the new read
+      expect(await shownTo(sara)).toEqual([undefined]);
+      expect((await readConnection(connection.id, sara))?.account).not.toBe(ADDRESS);
+      await accountsRead();
+      expect(adapter.whoIs).toHaveBeenLastCalledWith(expect.objectContaining({ providerAccountId: `ca_older_${tag}` }));
+      expect(await shownTo(sara)).toEqual([other]);
+      expect(adapter.whoIs).toHaveBeenCalledTimes(2);
+      await prisma.appConnection.delete({ where: { id: connection.id } });
+    }
+  });
+
   it('goes with the connection when the App is disconnected, and with the person', async () => {
     setAdapterForTests(fake());
     const connection = await ready();
@@ -240,6 +263,17 @@ run('the account an App is signed in to', () => {
       expect(await shownTo(sara)).toEqual([undefined]);
       expect((await readConnection(connection.id, sara))?.account).toBeUndefined();
     }
+  });
+
+  it('keeps a GitHub connection’s address up with a sign-in that an older Orbit saved', async () => {
+    const connection = await github({ accessToken: 't', login: 'sara-gh' });
+    await listConnections(sara);
+    await accountsRead();
+    expect((await row(connection.id)).accountAddress).toBe('sara-gh');
+    await prisma.appConnection.update({ where: { id: connection.id }, data: { authConfig: encryptApiKey(JSON.stringify({ provider: 'github', accessToken: 't2', login: 'sara-work' })) } });
+    expect(await shownTo(sara)).toEqual(['sara-work']);
+    await accountsRead();
+    expect((await row(connection.id)).accountAddress).toBe('sara-work');
   });
 
   it('forgets a GitHub account when the person’s own key is dropped', async () => {

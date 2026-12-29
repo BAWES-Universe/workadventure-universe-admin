@@ -37,6 +37,7 @@ const nextId = (prefix: string) => `${prefix}-${++ids}`;
 function matches(row: Row, where: Row = {}): boolean {
   return Object.entries(where).every(([key, expected]) => {
     if (expected === undefined) return true;
+    if (key === 'OR') return (expected as Row[]).some((clause) => matches(row, clause));
     if (key === 'attempts') {
       const children = db.attempts.filter((attempt) => attempt.requestId === row.id);
       return children.some((child) => matches(child, expected.some));
@@ -78,6 +79,7 @@ function table(rows: Row[], prefix: string, defaults: () => Row, unique?: (row: 
     findMany: async ({ where, include, orderBy }: { where?: Row; include?: Row; orderBy?: Row } = {}) => {
       const found = rows.filter((row) => matches(row, where));
       // Newest first by the time each was created; rows made at the same moment, the last saved first
+      if (orderBy?.id === 'asc') found.sort((a, b) => String(a.id).localeCompare(String(b.id)));
       if (orderBy?.createdAt === 'desc') found.reverse().sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
       return found.map((row) => withInclude(row, include));
     },
@@ -154,6 +156,6 @@ export const fakePrisma: any = {
   botActionGrant: grants,
   // No rollback here: each rule under test is one conditional update, which is what the tests check.
   $transaction: async (run: (tx: any) => Promise<unknown>) => run(fakePrisma),
-  // The only raw queries are the holds on an App's row (rows of this stand-in are never held)
+  // The only raw queries are the holds on a bot's and an App's row (rows of this stand-in are never held)
   $queryRaw: async () => [],
 };

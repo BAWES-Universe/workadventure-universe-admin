@@ -14,7 +14,8 @@ jest.mock('@/lib/provider-apps/detail', () => ({ providerDetail: jest.fn(async (
 jest.mock('@/lib/app-direct/catalog', () => jest.requireActual('../helpers/example-gateway').catalogWithExample());
 
 import { prisma } from '@/lib/db';
-import { claim, createRequest, decide, endAllApprovals, endApprovalsForSignIn, endedSinceAllowed, findGrant, finishAttempt, readRequest, revokeGrants, sweep } from '@/lib/bot-actions';
+import { claim, createRequest, decide, endAllApprovals, endApprovalsForSignIn, endedSinceAllowed, findGrant, finishAttempt, readRequest, revokeGrants, supersedeWaiting, sweep } from '@/lib/bot-actions';
+import { deleteWithBotData } from '@/lib/bot-privacy';
 import { checkAppUse, grantToBrick, removeGrant } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
@@ -86,7 +87,7 @@ async function heldUp(done: Promise<unknown>, waiting = 1): Promise<void> {
 }
 
 /** Every insert into `table` waits until `open()`: the write that makes it stays open, holding what it holds. */
-async function gate(table: 'bot_action_grants' | 'bot_action_decisions' | 'app_connections', when = 'true', event: 'INSERT' | 'UPDATE' = 'INSERT') {
+async function gate(table: 'bot_action_requests' | 'bot_action_grants' | 'bot_action_decisions' | 'app_connections', when = 'true', event: 'INSERT' | 'UPDATE' = 'INSERT') {
   await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION test_gate() RETURNS trigger AS $$ BEGIN IF ${when} THEN PERFORM pg_advisory_xact_lock(${GATE}); END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
   await prisma.$executeRawUnsafe(`CREATE TRIGGER test_gate_on BEFORE ${event} ON "${table}" FOR EACH ROW EXECUTE FUNCTION test_gate()`);
   const shut = deferred();
@@ -162,6 +163,7 @@ run('approvals around the moment they end', () => {
     mockUser.current = null;
     setAdapterForTests(undefined);
     global.fetch = fetchBefore;
+    await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_gate_on ON "bot_action_requests"');
     await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_gate_on ON "bot_action_grants"');
     await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_gate_on ON "bot_action_decisions"');
     await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS test_gate_on ON "app_connections"');
@@ -220,6 +222,128 @@ run('approvals around the moment they end', () => {
       const connection = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Notes', serverUrl: 'https://notes.example/mcp' } });
       const grant = (await grantToBrick(sara, connection.id, brick))!;
       await race(grant.id, () => removeGrant(sara, connection.id, brick));
+    });
+  });
+
+  describe('a card saved while the bot is being deleted: both go through, neither is broken off as a deadlock', () => {
+    // A save that already holds what it holds, and then needs the bot's row for the foreign key of what it writes
+    const race = async (table: 'bot_action_requests' | 'bot_action_grants', prepare: () => Promise<() => Promise<unknown>>) => {
+      const before = brick;
+      // A bot of its own: this delete takes it for good
+      brick = (await createBrick({ ownerId: sara, name: `Deleted ${(asked += 1)}` })).id;
+      try {
+        const save = await prepare();
+        const held = await gate(table);
+        const saving = save();
+        await heldUp(saving);
+        const deleting = deleteWithBotData({ id: brick }, (tx) => tx.bot.delete({ where: { id: brick } }));
+        await heldUp(deleting, 2);
+        // Past Postgres's deadlock_timeout: the delete has looked for a cycle already, so one closed from here on breaks off the save (a delete
+        // broken off runs again by itself and would hide it)
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        await held.open();
+        const results = await Promise.allSettled([saving, deleting]);
+        expect(results.map((result) => (result.status === 'rejected' ? String(result.reason) : 'ok'))).toEqual(['ok', 'ok']);
+        expect(await prisma.bot.count({ where: { id: brick } })).toBe(0);
+      } finally {
+        brick = before;
+      }
+    };
+
+    it('a new card for an App', async () => {
+      await race('bot_action_requests', async () => {
+        const server = await own();
+        return () => ask(server.id);
+      });
+    });
+
+    it.each([
+      ['an App', true],
+      ['no server row', false],
+    ])('"allow more" on a card for %s', async (_name, onServer) => {
+      await race('bot_action_grants', async () => {
+        const action = await ask(onServer ? (await own()).id : 'computer');
+        return () => tap(action, 'approveAndRemember');
+      });
+    });
+  });
+
+  describe('whatever closes several cards takes them in the order of their ids, so two closers never wait for each other', () => {
+    const past = () => new Date(Date.now() - 60_000);
+    const soon = () => new Date(Date.now() + 10 * 60_000);
+    type Kind = 'waiting' | 'lapsed' | 'unstarted' | 'running';
+    const save = async (id: string, kind: Kind) => {
+      await prisma.botActionRequest.create({
+        data: {
+          id,
+          botId: brick,
+          proposalKey: id,
+          requesterKey: `sara-${tag}`,
+          conversationKey: 'dm:!room',
+          toolName: 'create_note',
+          heading: 'changesThings',
+          toolFingerprint: 'fp-1',
+          policyRevision: 1,
+          arguments: encryptApiKey('{}'),
+          argumentsDigest: 'd',
+          reviewExpiresAt: kind === 'lapsed' ? past() : soon(),
+          ...(kind === 'unstarted' ? { status: 'approved', approvedAt: past(), startBy: past() } : {}),
+          ...(kind === 'running' ? { status: 'running', approvedAt: past(), startBy: soon() } : {}),
+        },
+      });
+      if (kind === 'running') await prisma.botActionAttempt.create({ data: { id: `att-${id}`, requestId: id, attemptNo: 1, idempotencyKey: id, leaseExpiresAt: past() } });
+    };
+
+    /**
+     * Another closer holds the first card (by id) and then takes the second: it must get it at once. The second id's card is saved first, so
+     * that a closer with no order of its own comes to it first.
+     */
+    const race = async (kinds: [Kind, Kind], close: () => Promise<unknown>, table: 'bot_action_requests' | 'bot_action_attempts' = 'bot_action_requests') => {
+      const first = `a-${tag}-${(asked += 1)}`;
+      const second = `z-${tag}-${asked}`;
+      await save(second, kinds[1]);
+      await save(first, kinds[0]);
+      const row = (id: string) => (table === 'bot_action_attempts' ? `att-${id}` : id);
+      const shut = deferred();
+      const taken = deferred();
+      const other = prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRawUnsafe(`SELECT 1 FROM "${table}" WHERE "id" = $1 FOR UPDATE`, row(first));
+          taken.release();
+          await shut.released;
+          await tx.$queryRawUnsafe(`SELECT 1 FROM "${table}" WHERE "id" = $1 FOR UPDATE NOWAIT`, row(second));
+        },
+        { timeout: 20_000 },
+      );
+      await taken.released;
+      const closing = close();
+      await heldUp(closing);
+      shut.release();
+      const results = await Promise.allSettled([other, closing]);
+      expect(results.map((result) => (result.status === 'rejected' ? String(result.reason) : 'ok'))).toEqual(['ok', 'ok']);
+      return [await readRequest(brick, first), await readRequest(brick, second)].map((action) => action.status);
+    };
+
+    it('an end of approvals', async () => {
+      expect(await race(['waiting', 'waiting'], () => prisma.$transaction((tx) => endAllApprovals(tx, brick)))).toEqual(['closed', 'closed']);
+    });
+
+    it('a replacement instruction', async () => {
+      expect(await race(['waiting', 'waiting'], () => supersedeWaiting(brick, { requesterKey: `sara-${tag}`, conversationKey: 'dm:!room' }))).toEqual(['closed', 'closed']);
+    });
+
+    it.each<[string, Kind, Kind]>([
+      ['two that waited too long', 'lapsed', 'lapsed'],
+      ['two approvals nobody started', 'unstarted', 'unstarted'],
+      ['one of each', 'unstarted', 'lapsed'],
+    ])('the sweep: %s', async (_name, first, second) => {
+      let counts: unknown;
+      expect(await race([first, second], async () => (counts = await sweep(brick)))).toEqual(['closed', 'closed']);
+      expect(counts).toEqual({ expired: [first, second].filter((kind) => kind === 'lapsed').length, stale: [first, second].filter((kind) => kind === 'unstarted').length, unconfirmed: 0 });
+    });
+
+    it('the sweep: two runs whose claim ran out', async () => {
+      expect(await race(['running', 'running'], () => sweep(brick), 'bot_action_attempts')).toEqual(['couldntConfirm', 'couldntConfirm']);
     });
   });
 

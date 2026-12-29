@@ -29,11 +29,15 @@ export function VoiceModelsSheet({ target, onClose, onSaved }: { target: VoiceKe
     if (!target) return;
     setBusy(true);
     setFailure(null);
+    // The unticked ones are named as taken off: only those stay off when the company's list is read again. A model it added while this
+    // was open isn't named either way, so Save keeps it (lib/voice-hidden-models.ts)
+    const kept = target.models.filter((model) => picked.includes(lendModelId(model)));
+    const takenOff = target.models.map(lendModelId).filter((id) => !picked.includes(id));
     try {
       const response = await authenticatedFetch(`/api/me/voice-keys/${encodeURIComponent(target.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ models: target.models.filter((model) => picked.includes(lendModelId(model))) }),
+        body: JSON.stringify({ models: kept, takenOff }),
       });
       const body: { key?: VoiceKeySummary; error?: string } = await response.json().catch(() => ({}));
       if (!response.ok || !body.key) {
