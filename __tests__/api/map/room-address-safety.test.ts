@@ -10,7 +10,7 @@ import { validateAccessToken } from '@/lib/oidc';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), delete: jest.fn(), count: jest.fn(async () => 0) },
+    room: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn(), delete: jest.fn(), count: jest.fn(async () => 0) },
     roomTemplateMap: { findUnique: jest.fn() },
     $queryRaw: jest.fn(async () => [{ id: 'world' }]),
     $executeRaw: jest.fn(),
@@ -19,7 +19,7 @@ jest.mock('@/lib/db', () => ({
 }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/oidc', () => ({ validateAccessToken: jest.fn() }));
-jest.mock('@/lib/bot-privacy', () => ({ deleteWithHiddenBotData: (_where: unknown, run: () => unknown) => run() }));
+jest.mock('@/lib/bot-privacy', () => ({ deleteWithBotData: (_what: unknown, run: (db: unknown) => unknown) => run(jest.requireMock('@/lib/db').prisma) }));
 jest.mock('@/lib/access-scope', () => ({}));
 
 const play = 'https://play.example.test';
@@ -28,6 +28,7 @@ const mapUrl = play + '/one.tmj';
 const at = (slug: string, host = 'play.example.test') => `${host}/u/w/${slug}/map.wam`;
 const blank = () => ({ mapUrl, areas: [] as unknown[], entities: {}, vendor: {} as Record<string, unknown> });
 const furnished = () => ({ ...blank(), areas: [{ name: 'Exit' }] });
+const aside = (slug: string) => `${at(slug)}.left-room`;
 const missing = () => new Response(null, { status: 404, headers: { 'x-powered-by': 'Express' } });
 
 let files: Map<string, ReturnType<typeof blank>>;
@@ -42,12 +43,16 @@ function fakeStorage() {
     if (key === 'maps') return Response.json({ maps: Object.fromEntries([...files.keys()].map(path => [path, {}])) });
     if (key === 'move') {
       const { source, destination } = JSON.parse(String(init.body));
+      // As map-storage answers since it saves waiting edits before a move.
+      if (!files.has(source)) return new Response('Source does not exist!', { status: 404 });
+      if (files.has(destination)) return new Response('Destination already exist!', { status: 409 });
       files.set(destination, files.get(source)!);
       files.delete(source);
       writes.push(`MOVE ${source} ${destination}`);
       return new Response(null);
     }
-    const file = files.get(key);
+    // map-storage looks a file that is not a .wam up by the decoded path.
+    const file = files.get(key.endsWith('.wam') ? key : decodeURIComponent(key.replace(/\+/g, ' ')));
     if (init.method === 'PUT') {
       writes.push(`PUT ${key}`);
       files.set(key, JSON.parse(String(init.body)));
@@ -84,6 +89,14 @@ beforeEach(() => {
   (prisma.room.findUnique as jest.Mock).mockImplementation(async ({ where }) => (where.id ? { ...room } : null));
   (prisma.room.update as jest.Mock).mockReset().mockImplementation(async ({ data }) => Object.assign(room, data));
   (prisma.room.delete as jest.Mock).mockReset().mockImplementation(async () => ({ ...room }));
+  // A write is undone when its transaction throws, as in the database.
+  jest.spyOn(prisma, '$transaction').mockImplementation((async (run: (db: unknown) => Promise<unknown>) => {
+    const before = { ...room };
+    return run(prisma).catch((error: unknown) => {
+      room = before;
+      throw error;
+    });
+  }) as never);
   fakeStorage();
 });
 afterEach(() => jest.restoreAllMocks());
@@ -152,12 +165,187 @@ describe('switching a room with a file under two host names', () => {
 });
 
 describe('room addresses', () => {
-  it('lets a renamed room return to its address, with its areas and its current map', async () => {
+  it('refuses a new address for a room with something built in it, and still takes a new name', async () => {
     files.set(at('r'), furnished());
-    expect((await save({ slug: 'typo' })).status).toBe(200);
-    expect(files.get(at('r'))!.vendor.orbit).toEqual({ roomId: 'room', worldId: 'world' });
+    const response = await save({ slug: 'typo' });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      code: 'ADDRESS_BUILT',
+      error: "This room already has areas or objects, so its address can't change. You can still change its name.",
+    });
+    expect(room.slug).toBe('r');
+    expect(writes).toEqual([]);
+    expect((await save({ slug: 'r', name: 'Renamed' })).status).toBe(200);
+    expect(room.name).toBe('Renamed');
+  });
 
-    room.mapUrl = play + '/two.tmj'; // switched while it was at the other address
+  it.each([
+    ['nothing built', blank()],
+    ['only the trace of an edit since undone', { ...blank(), lastCommandId: 'edit' }],
+  ])('takes a new address for a room with %s, and sets the empty file aside', async (_name, file) => {
+    files.set(at('r'), file);
+    expect((await save({ slug: 'typo' })).status).toBe(200);
+    expect(room.slug).toBe('typo');
+    expect([...files.keys()]).toEqual([aside('r')]);
+  });
+
+  it('looks at a file a visit bound to the room after the page was read', async () => {
+    const bound = 'old.example.test';
+    files.set(at('r', bound), furnished());
+    (prisma.room.findUnique as jest.Mock).mockImplementation(async ({ where, select }) => {
+      if (select?.wamUrl) return { wamUrl: `${storage}/${at('r', bound)}` };
+      return where.id ? { ...room } : null;
+    });
+    expect((await save({ slug: 'typo' })).status).toBe(409);
+    expect(room.slug).toBe('r');
+  });
+
+  it('keeps the address when something was saved while the empty file was being set aside', async () => {
+    files.set(at('r'), blank());
+    const storageFake = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (url, init) => {
+      // map-storage puts the edits still waiting into the file before it moves it.
+      const { source } = String(url).endsWith('/move') ? JSON.parse(String(init!.body)) : { source: '' };
+      if (source === at('r')) files.set(source, furnished());
+      return storageFake(url, init);
+    });
+    const response = await save({ slug: 'typo' });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toContain('already has areas or objects');
+    expect(room.slug).toBe('r');
+    expect([...files.keys()]).toEqual([at('r')]);
+    expect(files.get(at('r'))).toMatchObject({ areas: [{ name: 'Exit' }] });
+  });
+
+  it.each([
+    ['cannot be moved', false],
+    ['moves but its reply is lost and the read back fails', true],
+  ])('keeps the address and the file when the empty file %s', async (_what, moves) => {
+    files.set(at('r'), blank());
+    const storageFake = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (url, init) => {
+      if (String(url).endsWith('/move') && JSON.parse(String(init!.body)).source === at('r')) {
+        if (moves) await storageFake(url, init);
+        return new Response(null, { status: 503 });
+      }
+      if (String(url).includes('.left-') && init?.method === 'GET') return new Response(null, { status: 503 });
+      return storageFake(url, init);
+    });
+    expect((await save({ slug: 'typo' })).status).toBe(503);
+    expect(room.slug).toBe('r');
+    expect([...files.keys()]).toEqual([at('r')]);
+  });
+
+  it('reads a set-aside file back for an address with a space or a plus', async () => {
+    room.slug = 'my room+1';
+    const key = at('my%20room+1');
+    files.set(key, blank());
+    const storageFake = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (url, init) => {
+      // Something is saved just before the move, so only a read of the right file can notice it.
+      const { source } = String(url).endsWith('/move') ? JSON.parse(String(init!.body)) : { source: '' };
+      if (source === key) files.set(key, furnished());
+      return storageFake(url, init);
+    });
+    expect((await save({ slug: 'typo' })).status).toBe(409);
+    expect([...files.keys()]).toEqual([key]);
+  });
+
+  it('keeps blocking the address after a restore failed, and puts the map back on the next try', async () => {
+    files.set(at('r'), blank());
+    const storageFake = jest.mocked(fetch).getMockImplementation()!;
+    let restoring = false;
+    jest.mocked(fetch).mockImplementation(async (url, init) => {
+      const { source } = String(url).endsWith('/move') ? JSON.parse(String(init!.body)) : { source: '' };
+      if (source === at('r')) files.set(source, furnished());
+      if (source === aside('r') && !restoring) return new Response(null, { status: 503 });
+      return storageFake(url, init);
+    });
+    expect((await save({ slug: 'typo' })).status).toBe(409);
+    expect([...files.keys()]).toEqual([aside('r')]);
+    // While it cannot go back, no later rename gets past it.
+    expect((await save({ slug: 'typo' })).status).toBe(503);
+    expect(room.slug).toBe('r');
+    restoring = true;
+    expect((await save({ slug: 'typo' })).status).toBe(409);
+    expect([...files.keys()]).toEqual([at('r')]);
+    expect(room.slug).toBe('r');
+  });
+
+  it('puts back a map left aside by a process that stopped, when the room is next opened', async () => {
+    files.set(aside('r'), { ...furnished(), mapUrl: play + '/old.tmj' });
+    expect((await (await open()).json()).wamUrl).toBe(`${storage}/${at('r')}`);
+    expect([...files.keys()]).toEqual([at('r')]);
+    expect(files.get(at('r'))).toMatchObject({ mapUrl, areas: [{ name: 'Exit' }] });
+    expect(writes).not.toContain(`PUT ${at('r')}`);
+  });
+
+  it('puts a map back aside when its current selection cannot be written, so the next visit tries again', async () => {
+    files.set(aside('r'), { ...furnished(), mapUrl: play + '/old.tmj' });
+    const storageFetch = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (input, init) =>
+      init?.method === 'PATCH' ? new Response(null, { status: 503 }) : storageFetch(input, init));
+    expect(await (await open()).json()).toMatchObject({ code: 'WAM_NOT_READY' });
+    expect([...files.keys()]).toEqual([aside('r')]);
+
+    jest.mocked(fetch).mockImplementation(storageFetch);
+    expect((await (await open()).json()).wamUrl).toBe(`${storage}/${at('r')}`);
+    expect(files.get(at('r'))).toMatchObject({ mapUrl, areas: [{ name: 'Exit' }] });
+  });
+
+  it('never makes an empty map over one that cannot be put back', async () => {
+    // Its own address: a failed visit is reported once per room.
+    room.slug = 'stuck';
+    files.set(aside('stuck'), furnished());
+    const storageFake = jest.mocked(fetch).getMockImplementation()!;
+    jest.mocked(fetch).mockImplementation(async (url, init) =>
+      String(url).endsWith('/move') ? new Response(null, { status: 503 }) : storageFake(url, init));
+    await open();
+    expect([...files.keys()]).toEqual([aside('stuck')]);
+    expect(writes).toEqual([]);
+  });
+
+  it('leaves a newer map in place and keeps the address while an older one is still aside', async () => {
+    files.set(at('r'), blank());
+    files.set(aside('r'), furnished());
+    expect((await save({ slug: 'typo' })).status).toBe(409);
+    expect(files.get(aside('r'))).toMatchObject({ areas: [{ name: 'Exit' }] });
+    expect(files.get(at('r'))).toMatchObject({ areas: [] });
+  });
+
+  it('moves again over an empty map that an earlier move left aside', async () => {
+    files.set(at('r'), blank());
+    files.set(aside('r'), blank());
+    expect((await save({ slug: 'typo' })).status).toBe(200);
+    expect(files.has(at('r'))).toBe(false);
+    expect([...files.keys()].sort()).toEqual([aside('r'), expect.stringContaining(`${aside('r')}.`)]);
+  });
+
+  it('moves nothing while map-storage does not save waiting edits before a move', async () => {
+    files.set(at('r'), blank());
+    const storageFake = jest.mocked(fetch).getMockImplementation()!;
+    // The older version on S3 reports a move of nothing as done.
+    jest.mocked(fetch).mockImplementation(async (url, init) =>
+      String(url).endsWith('/move') ? new Response(null) : storageFake(url, init));
+    const response = await save({ slug: 'typo' });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject(
+      { code: 'ADDRESS_BUILT', error: expect.stringContaining('can\u2019t be changed right now. Nothing was changed.') });
+    expect(room.slug).toBe('r');
+    expect([...files.keys()]).toEqual([at('r')]);
+  });
+
+  it('keeps the address when what is built cannot be read', async () => {
+    jest.mocked(fetch).mockRejectedValue(new Error('down'));
+    expect((await save({ slug: 'typo' })).status).toBe(503);
+    expect(room.slug).toBe('r');
+  });
+
+  it('lets a room renamed before return to its address, with its areas and its current map', async () => {
+    // Renamed while that was still allowed: its built file stayed behind, marked as its own.
+    files.set(at('r'), { ...furnished(), vendor: { orbit: { roomId: 'room', worldId: 'world' } } });
+    room.slug = 'typo';
+    room.mapUrl = play + '/two.tmj';
     expect((await save({ slug: 'r' })).status).toBe(200);
     expect(files.get(at('r'))).toMatchObject({ mapUrl: play + '/two.tmj', areas: [{ name: 'Exit' }] });
   });

@@ -9,13 +9,19 @@ on:
   push:
     branches: [develop]
 
+# A pull request's new commit cancels its older run, so runners are not spent on commits nobody is
+# waiting for. A push to develop has a group to itself and always finishes.
+concurrency:
+  group: db-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
   db-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16
@@ -45,7 +51,30 @@ jobs:
       - name: The migrations match the schema
         run: npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
       - name: Run the database tests
-        run: npx jest --runInBand __tests__/api/file-reviews-db.test.ts __tests__/api/discover-listing-db.test.ts __tests__/api/computer-cold-db.test.ts __tests__/api/computer-cold-hold-guard-db.test.ts __tests__/migrations/artifact-facts.test.ts __tests__/api/brick-check-actions-db.test.ts __tests__/api/brick-check-context-db.test.ts __tests__/api/brick-check-records-db.test.ts __tests__/api/brick-items-db.test.ts __tests__/api/decisions-store-db.test.ts __tests__/api/library-db.test.ts __tests__/api/daily-publishing-db.test.ts __tests__/api/daily-publishing-access-db.test.ts __tests__/api/discover-browse-db.test.ts __tests__/api/discover-cases-db.test.ts __tests__/api/discover-measure-db.test.ts __tests__/api/admin/room-reservation-db.test.ts __tests__/api/friends/friends-lock-db.test.ts __tests__/api/brick-self-db.test.ts __tests__/api/brick-voice-db.test.ts
+        run: npx jest --runInBand __tests__/api/file-reviews-db.test.ts __tests__/api/discover-listing-db.test.ts __tests__/api/computer-cold-db.test.ts __tests__/api/computer-cold-hold-guard-db.test.ts __tests__/migrations/artifact-facts.test.ts __tests__/migrations/artifact-work-identity.test.ts __tests__/api/brick-check-actions-db.test.ts __tests__/api/brick-check-context-db.test.ts __tests__/api/brick-check-records-db.test.ts __tests__/api/brick-items-db.test.ts __tests__/api/decisions-store-db.test.ts __tests__/api/library-db.test.ts __tests__/api/daily-publishing-db.test.ts __tests__/api/daily-publishing-access-db.test.ts __tests__/api/discover-browse-db.test.ts __tests__/api/discover-cases-db.test.ts __tests__/api/discover-measure-db.test.ts __tests__/api/bot-memory-person-db.test.ts __tests__/migrations/bot-rows-without-email.test.ts __tests__/api/admin/room-reservation-db.test.ts __tests__/api/friends/friends-lock-db.test.ts __tests__/api/brick-task-cards-db.test.ts __tests__/api/computer-broker-db.test.ts __tests__/api/fake-gateway-journeys-db.test.ts __tests__/api/brick-delete-db.test.ts __tests__/api/artifact-picture-db.test.ts __tests__/api/bot-data-delete-db.test.ts __tests__/api/brick-files-db.test.ts __tests__/api/brick-purge-db.test.ts __tests__/api/bot-places-db.test.ts __tests__/api/bot-save-hold-db.test.ts __tests__/api/brick-self-db.test.ts __tests__/api/brick-voice-db.test.ts
         env:
           # The App facts harness makes its own throwaway database on this server (see __tests__/helpers/credit-books-db.ts) and runs on real Postgres.
+          CREDIT_BOOKS_PG: postgresql://postgres:orbit-ci@localhost:5432/postgres
+      # Every other database test (scripts/other-db-tests.mjs finds them, so a new one needs no listing), side by side so they add less time: each Jest worker
+      # has a throwaway server of its own on ports 5441 to 5446 (jest.setup.js)
+      - name: Run every other database test
+        run: |
+          servers="1 2 3 4 5 6"
+          for n in $servers; do
+            docker run -d --name "db-worker-$n" -p "$((5440 + n)):5432" -e POSTGRES_PASSWORD=orbit-ci -e POSTGRES_DB=orbit_ci postgres:16 \
+              -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+          done
+          pids=()
+          for n in $servers; do
+            timeout 60 bash -c "until pg_isready -q -h localhost -p $((5440 + n)); do sleep 1; done"
+            DATABASE_URL="postgresql://postgres:orbit-ci@localhost:$((5440 + n))/orbit_ci" npx prisma migrate deploy --schema=prisma/schema.prisma > "/tmp/migrate-$n.log" &
+            pids+=($!)
+          done
+          for pid in "${pids[@]}"; do wait "$pid" || { cat /tmp/migrate-*.log; exit 1; }; done
+          files=$(node scripts/other-db-tests.mjs)
+          npx jest --maxWorkers=6 $files
+          # The Brick action rules once more on the real database (the run above uses the in-memory stand-in, which has a few checks of its own)
+          BOT_ACTIONS_REAL_DB=1 npx jest __tests__/lib/bot-actions.test.ts
+        env:
+          DB_WORKER_PORT_BASE: '5440'
           CREDIT_BOOKS_PG: postgresql://postgres:orbit-ci@localhost:5432/postgres

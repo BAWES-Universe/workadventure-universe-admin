@@ -11,8 +11,9 @@ export const runtime = 'nodejs';
  * (Orbit #800): the answer is a copy of its own, made from the latest version with the change, and the original is untouched.
  *
  * Auth: BOT_SERVICE_TOKEN (the admin token also works).
- * Body: { botId, person, chat, edits?: [{ old, new, all? }], content?, summary?, title?, baseVersion?, dropMedia? }, one
- *   of edits and content, or neither when only the media change. New songs, images or videos come as a form, the same
+ * Body: { botId, person, chat, edits?: [{ old, new, all? }], content?, summary?, title?, baseVersion?, dropMedia?, onlyTheirOwn? },
+ *   one of edits and content, or neither when only the media change. `onlyTheirOwn` lands the change only where nobody but
+ *   the owner sees it, judged as it is written (409 stale_version or shared_with_others otherwise). New songs, images or videos come as a form, the same
  *   way as for POST /api/artifacts (#1510); the new version keeps the media it had unless `dropMedia` names them, and a
  *   new one with a kept name takes its place. `baseVersion` is the version the bot read; a newer one in between answers 409 stale_version.
  * Response: { artifact, version, hidden } (for a copy, the new artifact, at version 1, with `copiedFromId`). An edit that finds nothing, or finds its text more than once, answers 422
