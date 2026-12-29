@@ -32,7 +32,9 @@ const DECISION_ROUTE = /\/api\/admin\/decisions(?:[/?#\s]|$)/;
 const isDecisionRequest = (value: unknown) => typeof value === 'string' && DECISION_ROUTE.test(value);
 
 const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(?:cases|collections))(?:[/?#]|$)/;
-const isDiscoverRequest = (value: unknown) => typeof value === 'string' && DISCOVER_ROUTE.test(value);
+// A Brick's look at its computer (file names, searched words) is a request body too
+const LOOK_ROUTE = /\/api\/bots\/[^/?#]+\/computer-look(?:[/?#]|$)/;
+const isDiscoverRequest = (value: unknown) => typeof value === 'string' && (DISCOVER_ROUTE.test(value) || LOOK_ROUTE.test(value));
 
 /** The sampler for Sentry.init: private files and gallery bodies stay out of traces. */
 export function tracesSamplerAt(rate: number) {

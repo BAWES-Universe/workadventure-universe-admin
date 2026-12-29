@@ -106,3 +106,23 @@ describe('errors', () => {
     expect(scrubPrivateAddress({ request: {}, transaction: '' })).toEqual({ request: {}, transaction: '' });
   });
 });
+
+describe('a Brick’s look at its computer (file names and searched words are in the body)', () => {
+  const url = 'https://orbit.example.test/api/bots/abc/computer-look';
+
+  it('is never traced', () => {
+    const inheritOrSampleWith = jest.fn(() => 1);
+    for (const context of [{ name: 'POST /api/bots/[id]/computer-look' }, { normalizedRequest: { url } }, { attributes: { 'http.target': '/api/bots/abc/computer-look' } }]) {
+      expect(tracesSamplerAt(1)({ ...context, inheritOrSampleWith })).toBe(0);
+    }
+    expect(inheritOrSampleWith).not.toHaveBeenCalled();
+  });
+
+  it('an error about it, and a breadcrumb of a call to it, carry no body', () => {
+    const event = scrubKeyRequest({
+      request: { url, data: '{"query":"my password"}', query_string: 'x', headers: {}, cookies: {} },
+      breadcrumbs: [{ data: { url, request_body: '{"path":"taxes.pdf"}' } }],
+    });
+    expect(JSON.stringify(event)).not.toMatch(/password|taxes/);
+  });
+});
