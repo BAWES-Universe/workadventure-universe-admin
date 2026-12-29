@@ -123,7 +123,7 @@ async function payload(tx: Tx, n: Notice, now: Date) {
   // The day in the answering person's zone, so "Thursday" and "this week" mean theirs.
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: zone ?? 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
   const weekday = new Intl.DateTimeFormat('en-US', { timeZone: zone ?? 'UTC', weekday: 'long' }).format(now);
-  return { ...common, question: ask.question, askerUuid: asker?.uuid, today: `${weekday} ${today}`, ownerId: owner };
+  return { ...common, question: ask.question, askerUuid: asker?.uuid, today: `${weekday} ${today}`, ownerId: owner, drafted: !!ask.digest };
 }
 
 /**
