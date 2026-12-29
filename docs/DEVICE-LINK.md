@@ -95,6 +95,8 @@ in working memory only, and sends it with `signin` and with the press that links
 | `sessionSignature` | session | `universe-device:v1`, `session`, challenge or deviceCode, publicKey, sessionKey |
 
 - A link **needs the OK** once it has signed in with a session key, and always when its owner is not a test account.
+- Such a link takes no `signin` and no press without a session key: `426`, nothing changes and the device is told to
+  update. So an older or altered board cannot link, or sign in, the old way.
 - While it waits, `signin` and `confirm` answer `{ token, expiresAt, linkNumber, waiting: true }`, with no name and no
   Bricks. That token opens only `request`, and `device` to see where things stand.
 - `request` takes `{ token, address? }` and answers `{ open: false, code, expiresIn }`: four digits for the device's
@@ -102,7 +104,10 @@ in working memory only, and sends it with `signin` and with the press that links
   the same request. A device may ask ten times in ten minutes.
 - The owner types the digits into their signed-in phone (`POST /api/me/devices/{id}/open` `{ code }`). Five wrong tries
   end the request, and it ends by itself after ten minutes. The digits are shown only on the device.
-- The press that links counts as the first OK.
+- The press that links counts as the first OK: its owner typed the six digits from that screen minutes before.
+- A second device with a copy of the stored key and secret can sign in and ask, and ends no open session by doing so.
+  It does move the changing secret on: the real device's next sign-in then ends the link for both, and the owner is told
+  by a notice and a push (not in a chat: Orbit writes none).
 - The OK is for that session key alone. It ends after 24 hours, on Disconnect, when the link number goes up (a Brick
   taken off), or when another session of the device is let in, which the owner is told of. Sleep keeps the session key.
 - Nothing of a session is stored but digests of the session key and of the digits.

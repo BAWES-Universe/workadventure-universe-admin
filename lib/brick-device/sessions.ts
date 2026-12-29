@@ -4,10 +4,11 @@ import { isTestAccount, mayLinkDevice } from './allowed';
 import { digestOf, readPublicKey, sameText, signedBy } from './crypto';
 import { badCode, notAllowed, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
+import { OK_QUESTION } from './ok-question';
 import type { Linker } from './pairing';
 import { lockDevice } from './seats';
 import { clearAskingNotice, tellReplaced } from './told';
-import { MAX_WRONG_TRIES, OPEN_LIFE_MS } from './values';
+import { OPEN_LIFE_MS } from './values';
 
 /**
  * The owner's OK after a restart (contract part 7). What a board stores opens nothing by itself: at each start it makes
@@ -66,7 +67,7 @@ export const codeDigestOf = (deviceId: string, code: string): string => digestOf
 export async function letIn(who: Linker, deviceId: string, code: unknown, now: Date = new Date()): Promise<{ ok: true } | Refusal> {
   if (!mayLinkDevice(who)) return notAllowed;
   if (!(await withinLimits([['account', who.id], ['ownerAddress', who.address]], now))) return tooMany;
-  if (typeof code !== 'string' || !/^\d{4}$/.test(code)) return badCode;
+  if (!OK_QUESTION.reads(code)) return badCode;
   const given = codeDigestOf(deviceId, code);
   const done = await prisma.$transaction(async (tx) => {
     await lockDevice(tx, deviceId);
@@ -76,7 +77,7 @@ export async function letIn(who: Linker, deviceId: string, code: unknown, now: D
     const match = (await tx.brickDeviceSession.findMany({ where: asking })).find((row) => !!row.codeDigest && sameText(row.codeDigest, given));
     if (!match) {
       await tx.brickDeviceSession.updateMany({ where: asking, data: { wrongTries: { increment: 1 } } });
-      await tx.brickDeviceSession.updateMany({ where: { ...asking, wrongTries: { gte: MAX_WRONG_TRIES } }, data: { state: 'ended' } });
+      await tx.brickDeviceSession.updateMany({ where: { ...asking, wrongTries: { gte: OK_QUESTION.wrongTries } }, data: { state: 'ended' } });
       return null;
     }
     return { name: device.name, replaced: await openSession(tx, device, match.keyDigest, now) };

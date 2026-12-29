@@ -1,9 +1,10 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { mayLinkDevice } from './allowed';
-import { digestOf, isDeviceSecret, isDigest, randomDigits, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
+import { digestOf, isDeviceSecret, isDigest, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
 import { badRequest, deviceRefused, notOpen, oldFirmware, staleChallenge, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
+import { OK_QUESTION } from './ok-question';
 import { endDevice, lockDevice, seatsOf, type SeatView } from './seats';
 import { codeDigestOf, isOpen, needsOk, readSessionKey } from './sessions';
 import { tellAsking, tellCopied } from './told';
@@ -74,7 +75,8 @@ export type SignedIn = ({ ok: true } & Entry) | Refusal;
  * The second line has no time limit: only the maker of that next secret can send it, and an honest board may be off for
  * days. A bad signature or a used challenge never ends a link.
  *
- * With a session key (sessions.ts) both keys sign, and the link needs the owner's OK from then on.
+ * With a session key (sessions.ts) both keys sign, and the link needs the owner's OK from then on. A link that needs it
+ * and signs in without one is told to update, before its secrets are read: nothing changes and the link stays.
  */
 export async function signIn(
   input: { publicKey: unknown; challenge: unknown; firmwareVersion: unknown; secret: unknown; nextDigest: unknown; signature: unknown; sessionKey?: unknown; sessionSignature?: unknown; address?: string | null },
@@ -108,6 +110,9 @@ export async function signIn(
     if (!device || device.revokedAt) return null;
     // Before the secrets are touched: an old board keeps its link and what it holds, and needs an update
     if (device.minFirmwareVersion && !atLeast(version, device.minFirmwareVersion)) return { outdated: true };
+    const owner = await tx.user.findUniqueOrThrow({ where: { id: device.ownerId }, select: { id: true, email: true } });
+    // Not only made to wait: a board that asks for no OK, an older one or an altered one, gets nothing at all
+    if (!session && needsOk(device, owner)) return { outdated: true };
     const current = sameText(given, device.secretDigest);
     const repeated = !current && !!device.previousSecretDigest && sameText(given, device.previousSecretDigest) && sameText(next, device.secretDigest);
     if (!current && !repeated) {
@@ -119,7 +124,6 @@ export async function signIn(
       data: { lastSeenAt: now, firmwareVersion: version, ...(current ? { secretDigest: next, previousSecretDigest: given } : {}), ...(session ? { needsOk: true } : {}) },
     });
     const minted = await mintToken(tx, device.id, now, session?.digest);
-    const owner = await tx.user.findUniqueOrThrow({ where: { id: device.ownerId }, select: { id: true, email: true } });
     const open = !needsOk({ needsOk: device.needsOk || !!session }, owner) || (await isOpen(tx, device, session?.digest ?? null, now));
     if (!open) return { signedIn: { ...minted, waiting: true } };
     return { signedIn: { ...minted, name: device.name, seats: await seatsOf(tx, device.id, device.ownerId) } };
@@ -203,7 +207,7 @@ export async function askForOk(token: unknown, address: string | null | undefine
     const held = await holdByToken(tx, token, now);
     if (!held) return deviceRefused;
     if (held.open) return { ok: true as const, open: true as const };
-    // A sign-in without a session key can never be let in, and neither can an account that is on no list
+    // A token from a sign-in without a session key can never be let in, and neither can an account that is on no list
     const keyDigest = held.sessionKeyDigest;
     if (!keyDigest || !mayLinkDevice(held.owner)) return notOpen;
     const { deviceId, linkNumber } = held;
@@ -211,8 +215,8 @@ export async function askForOk(token: unknown, address: string | null | undefine
     const pending = rows.find((row) => row.keyDigest === keyDigest);
     // Digits no other pending request of this device has, so what the owner types names one of them
     const taken = new Set(rows.filter((row) => row !== pending).map((row) => row.codeDigest));
-    let code = randomDigits(4);
-    while (taken.has(codeDigestOf(deviceId, code))) code = randomDigits(4);
+    let code = OK_QUESTION.make();
+    while (taken.has(codeDigestOf(deviceId, code))) code = OK_QUESTION.make();
     const codeDigest = codeDigestOf(deviceId, code);
     const expiresAt = pending?.expiresAt ?? new Date(now.getTime() + PAIRING_LIFE_MS);
     if (pending) await tx.brickDeviceSession.update({ where: { id: pending.id }, data: { codeDigest } });

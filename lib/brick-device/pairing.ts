@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { PLAY_URL } from '@/lib/play-origin';
 import { isTestAccount, mayLinkDevice } from './allowed';
 import { ALGORITHM, digestOf, isDigest, randomDigits, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
-import { badCode, badRequest, deviceRefused, notAllowed, staleChallenge, tooMany, type Refusal } from './errors';
+import { badCode, badRequest, deviceRefused, notAllowed, oldFirmware, staleChallenge, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
 import { holdOwnBricks, lockDevice, seatsOf } from './seats';
 import { openSession, readSessionKey } from './sessions';
@@ -186,6 +186,8 @@ export async function confirmPairing(
     if (!owner || owner.isGuest || !mayLinkDevice(owner)) return null;
     // Every picked Brick must still be theirs: what the screen showed is what gets linked, or nothing
     if (row.botIds.length === 0 || !row.botIds.every((id) => owned.has(id))) return null;
+    // Anyone who is not a test account is linked only by a board that asks for their OK after a restart
+    if (!session && !isTestAccount(owner)) return 'outdated' as const;
 
     const before = await tx.brickDevice.findUnique({ where: { publicKey: row.publicKey }, select: { id: true, ownerId: true, linkNumber: true, revokedAt: true } });
     if (before && before.revokedAt === null) return null;
@@ -207,10 +209,10 @@ export async function confirmPairing(
     // The owner has just typed the digits from this screen, so the session that pressed is let in
     if (session) await openSession(tx, { id: deviceId, linkNumber: minted.linkNumber }, session.digest, now);
     await tx.brickDevicePairing.update({ where: { id: row.id }, data: { state: 'linked', deviceId } });
-    const shown = fields.needsOk && !session ? { waiting: true as const } : { name: fields.name, seats: await seatsOf(tx, deviceId, ownerId) };
-    return { ownerId, deviceId, deviceName: fields.name, entry: { ...minted, ...shown } };
+    return { ownerId, deviceId, deviceName: fields.name, entry: { ...minted, name: fields.name, seats: await seatsOf(tx, deviceId, ownerId) } };
   });
   if (!done) return deviceRefused;
+  if (done === 'outdated') return oldFirmware;
   await tellLinked(done.ownerId, done.deviceId, done.deviceName, done.entry.linkNumber);
   return { ok: true, linked: true, ...done.entry };
 }
