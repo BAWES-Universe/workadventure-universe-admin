@@ -31,7 +31,19 @@ describe('POST /api/bricks/items/held/:itemId/told', () => {
     const response = await call(JSON.stringify({ waitId: '2026-11-12T10:00:00.000Z' }));
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ told: true });
-    expect(markHeldTold).toHaveBeenCalledWith('item-1', '2026-11-12T10:00:00.000Z');
+    expect(markHeldTold).toHaveBeenCalledWith('item-1', '2026-11-12T10:00:00.000Z', undefined, undefined);
+  });
+
+  it('passes on the message a new card went out as', async () => {
+    jest.mocked(markHeldTold).mockResolvedValue({ ok: true, told: true });
+    expect((await call(JSON.stringify({ waitId: '2026-11-12T10:00:00.000Z', eventId: '$card' }))).status).toBe(200);
+    expect(markHeldTold).toHaveBeenCalledWith('item-1', '2026-11-12T10:00:00.000Z', '$card', undefined);
+  });
+
+  it('passes on which telling it confirms', async () => {
+    jest.mocked(markHeldTold).mockResolvedValue({ ok: true, told: true });
+    expect((await call(JSON.stringify({ waitId: '2026-11-12T10:00:00.000Z', delivery: 'message-1' }))).status).toBe(200);
+    expect(markHeldTold).toHaveBeenCalledWith('item-1', '2026-11-12T10:00:00.000Z', undefined, 'message-1');
   });
 
   it('answers 404 for an item that is not there', async () => {
