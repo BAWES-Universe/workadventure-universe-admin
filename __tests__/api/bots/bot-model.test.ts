@@ -119,6 +119,13 @@ describe('PUT /api/bots/:id and how much the bot says', () => {
     expect(saved().behaviorConfig).toMatchObject({ moves: 'wander', answerLength: 'full' });
   });
 
+  it.each(['any', 'full'])('renames a bot when the older screen sends "any" back, leaving the saved %j', async (answerLength) => {
+    (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ ...stored, behaviorConfig: { answerLength } });
+    const response = await save({ name: 'Renamed', behaviorConfig: { moves: 'wander', answerLength: 'any' } });
+    expect(response.status).toBe(200);
+    expect(saved()).toMatchObject({ name: 'Renamed', behaviorConfig: { moves: 'wander', answerLength } });
+  });
+
   it.each(['loud', '', null, 3, ['short']])('refuses %j and leaves the bot as it was', async (answerLength) => {
     const response = await save({ name: 'Guide', behaviorConfig: { answerLength } });
     expect(response.status).toBe(400);
