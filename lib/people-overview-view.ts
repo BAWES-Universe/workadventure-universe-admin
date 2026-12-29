@@ -7,7 +7,7 @@ export interface PersonRow {
   id: string;
   name: string;
   woka: string[];
-  /** The newest thing that stopped them in the last week, or what they asked for. */
+  /** While they wait for an answer, what they asked for; otherwise the newest thing that stopped them in the last week. */
   stop: { kind: StopKind; at: string } | null;
   /** When they asked for more, while that waits for an answer. */
   askedAt: string | null;
@@ -16,7 +16,8 @@ export interface PersonRow {
 
 export interface PeopleList {
   people: PersonRow[];
-  counts: { stopped: number; extra: number };
+  /** `stopped` is who the tab lists (anyone still waiting, however long); `thisWeek` is who the heading speaks of. */
+  counts: { stopped: number; extra: number; thisWeek: number };
   /** There are more than the list shows: search by name or email. */
   more: boolean;
 }
@@ -29,10 +30,12 @@ export interface PersonDetail {
   bricks: number;
   stop: { kind: StopKind; at: string } | null;
   askedAt: string | null;
+  /** The ask that "Say no" answers: the one waiting longest. */
+  askId: string | null;
   /** How much of each limit is used, 0 to 1; null when there is no limit on it. */
   used: { replies: number | null; computer: number | null; files: number | null; apps: number | null };
-  /** Every extra they were given: what, and until when (null for one that doesn't end). */
-  given: { words: string; until: string | null }[];
+  /** Every extra they were given: what, and until when (null for one that doesn't end). `endKey` is there while it can be ended. */
+  given: { words: string; until: string | null; endKey?: string }[];
   /** The hours in one window of AI replies. */
   windowHours: number;
 }
@@ -45,6 +48,9 @@ export const STOP_WORDS: Record<StopKind, string> = {
   instant: 'Instant Apps credit ran out',
   voice: 'Voice minutes ran out',
 };
+
+/** How the page names money given from it when it asks to end it (a counted extra is named by its grant key). */
+export const LOT_KEY = 'lot:';
 
 export const GIVE_KINDS = ['replies', 'computer', 'apps', 'instant', 'voice'] as const;
 export type GiveKind = (typeof GIVE_KINDS)[number];

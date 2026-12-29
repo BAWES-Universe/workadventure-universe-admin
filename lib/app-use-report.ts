@@ -23,6 +23,8 @@ export interface AppUsePerson {
   name: string;
   usedMicros: number;
   steps: number;
+  /** Their own limit now: the usual, plus any extra they were given. Null when nobody has set the usual. */
+  limitMicros: number | null;
   /** Less than one paid step is left of their own limit. */
   atLimit: boolean;
   /** Times a limit turned them away this month, by why, and the last time. */
@@ -80,6 +82,9 @@ export async function getAppUseReport(now: Date = new Date()): Promise<AppUseRep
   const extras = await extrasByPerson('apps', now);
   const theirs = (id: string) => (settings.appUseMemberCeilingMicros === null ? null : settings.appUseMemberCeilingMicros + (extras.get(id) ?? 0));
   for (const [id, row] of byPerson) if (out(theirs(id), Number(row.total))) ids.add(id);
+  // Grouped once: every listed person looking through every stop row would grow with the square of those stopped
+  const stopsOf = new Map<string, typeof stops>();
+  for (const stop of stops) stopsOf.set(stop.person_id, [...(stopsOf.get(stop.person_id) ?? []), stop]);
   const users = ids.size ? await prisma.user.findMany({ where: { id: { in: [...ids] } }, select: { id: true, name: true, email: true } }) : [];
   const names = new Map(users.map((user) => [user.id, user.name || user.email || 'Someone without a name']));
 
@@ -92,8 +97,9 @@ export async function getAppUseReport(now: Date = new Date()): Promise<AppUseRep
         name: names.get(id) ?? 'A removed account',
         usedMicros: total,
         steps: Number(row?.steps ?? 0),
+        limitMicros: theirs(id),
         atLimit: out(theirs(id), total),
-        stopped: stops.filter((stop) => stop.person_id === id).map((stop) => ({ reason: stop.reason, times: Number(stop.times), lastAt: stop.last_at.toISOString() })),
+        stopped: (stopsOf.get(id) ?? []).map((stop) => ({ reason: stop.reason, times: Number(stop.times), lastAt: stop.last_at.toISOString() })),
       };
     })
     .sort((a, b) => Number(b.atLimit || b.stopped.length > 0) - Number(a.atLimit || a.stopped.length > 0) || b.usedMicros - a.usedMicros);

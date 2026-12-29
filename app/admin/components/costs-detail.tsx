@@ -83,7 +83,7 @@ export function CostsDetail() {
     <div className="grid min-w-0 gap-6" data-testid="costs-page">
       {datesReady && report && (
         <Figures>
-          <Figure value={dollars(report.totals.costMicros)} label="cost to us" />
+          <Figure value={dollars(report.totals.costMicros)} label={report.totals.partEstimated ? 'cost to us · part estimated' : 'cost to us'} />
           <Figure value={report.totals.people} label="people" />
           <Figure value={report.totals.guests} label="guests" />
           <Figure value={report.totals.bricks} label="Bricks" />
@@ -125,7 +125,7 @@ export function CostsDetail() {
               ))}
             </div>
             <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-              Measured: we counted it and the provider gave its own figure. Estimated: we counted it with a price from a list. Paid by someone else: on a person’s own key. Unknown: nothing to price it with yet. “Settled” is what the provider has settled so far.
+              Measured: we counted it and the provider gave its own figure. Estimated: we counted it with a price from a list; for a stopped reply, we estimate how much it used too. Paid by someone else: on a person’s own key. Unknown: nothing to price it with yet. “Settled” is what the provider has settled so far.
             </p>
           </section>
 
@@ -158,7 +158,7 @@ export function CostsDetail() {
             <div className="grid min-w-0 gap-0.5">
               {asked.map((person) => (
                 <EntityRow
-                  key={`${person.personId}:${person.category ?? 'computer'}`}
+                  key={`${person.personId}:${person.category ?? 'unnamed'}`}
                   href={`/admin/users/${person.personId}`}
                   kind="people"
                   chevron

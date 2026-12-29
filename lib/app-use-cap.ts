@@ -17,7 +17,8 @@ import { monthOf, type MeterEventInput } from '@/lib/meter-values';
  * price of 0) and a step whose price is not ours to know are never stopped here.
  */
 
-export type AppUseWritten = RecordedEvent & { stopped?: 'month' | 'person' | 'not_set' | 'busy' };
+/** `paused`: the Limit that stopped it is set to nothing, so next month brings none back. */
+export type AppUseWritten = RecordedEvent & { stopped?: 'month' | 'person' | 'not_set' | 'busy'; paused?: true };
 
 /**
  * An App used with the person's OWN key (`exempt`) is never stopped here and is not counted toward either Limit (decision D4, from the
@@ -91,7 +92,14 @@ async function countedUnderLock(event: MeterEventInput, price: number, now: Date
     const seen = await tx.meterEvent.findUnique({ where: { eventId: event.eventId }, select: { id: true } });
     if (seen) return recordMeterEvent(event, tx);
     const stopped = await stoppedBy(tx, event.personId ?? null, price, now);
-    if (stopped) return { recorded: false, conflict: false, stopped };
+    if (stopped) {
+      const settings = await getMeterSettings(tx);
+      // The person's limit comes back next month when their usual amount, or an extra still running then, is more than nothing
+      const limit = stopped === 'month' ? settings.appUseCeilingMicros
+        : stopped === 'person' ? (settings.appUseMemberCeilingMicros ?? 0) + (await extraFor(event.personId as string, 'apps', monthOf(now).end, tx))
+        : null;
+      return { recorded: false, conflict: false, stopped, ...(limit === 0 && { paused: true as const }) };
+    }
     return recordMeterEvent(event, tx);
   }, { maxWait: 10_000, timeout: 20_000 });
 }

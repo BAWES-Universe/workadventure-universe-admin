@@ -32,10 +32,14 @@ interface Typed {
   stat?: RanOut;
 }
 
+/** The figure as it is saved, or null when it is not one: a number too large once scaled would be sent as nothing, and clear the limit. */
 const wholeOf = (scale: number) => (text: string) => {
-  const value = Number(text.trim());
-  return text.trim() !== '' && Number.isFinite(value) && value >= 0 ? Math.round(value * scale) : null;
+  const value = Math.round(Number(text.trim()) * scale);
+  return text.trim() !== '' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 };
+
+/** Two decimals, and more for a limit so small it would read as 0. */
+const gigabytesText = (gigabytes: number) => String(gigabytes > 0 && gigabytes < 0.01 ? +gigabytes.toPrecision(2) : +gigabytes.toFixed(2));
 
 /** A limit may be 0 (it stops that thing), which `microsOfDollars` does not take: it reads amounts to give. */
 const dollarsOrZero = (text: string) => (/^\$?0+(\.0{1,2})?$/.test(text.trim()) ? 0 : microsOfDollars(text));
@@ -60,7 +64,7 @@ function typedRows(data: LimitsOverview): Partial<Record<Exclude<Open, null>, Ty
       title: 'Files for each person',
       description: 'How much one person may keep of the files their Bricks’ jobs made.',
       unit: 'GB',
-      saved: data.each.files === null ? '' : String(+(data.each.files / gigabyte).toFixed(2)),
+      saved: data.each.files === null ? '' : gigabytesText(data.each.files / gigabyte),
       read: wholeOf(gigabyte),
       url: '/api/admin/workbench',
       field: 'maxKeptBytesPerPerson',
@@ -100,6 +104,8 @@ function TypedSheet({ row, onClose, onSaved }: { row: Typed | null; onClose: () 
 
   async function save() {
     if (!row || value === null) return;
+    // What was shown is rounded: saved as typed back, it would move the limit nobody touched
+    if (text === row.saved) return onClose();
     setSaving(true);
     const result = await sendJson(row.url, 'PATCH', { [row.field]: value });
     setSaving(false);
@@ -121,7 +127,6 @@ function TypedSheet({ row, onClose, onSaved }: { row: Typed | null; onClose: () 
             save();
           }}
         >
-          <p className="text-sm text-muted-foreground">{row.description}</p>
           <div className="flex items-center gap-3">
             <Input className="h-12" inputMode="decimal" aria-label={row.title} placeholder="Type an amount" value={text} onChange={(event) => setText(event.target.value)} />
             <span className="whitespace-nowrap text-sm text-muted-foreground">{row.unit}</span>
@@ -173,6 +178,24 @@ export default function LimitsPage() {
   const [open, setOpen] = useState<Open>(null);
   // "computers" names both a person's row and the shared one, so the shared card opens its own
   const [sharedOpen, setSharedOpen] = useState<SharedKey | null>(null);
+  // Which editor is on screen, counted: a save that finishes after its editor was dismissed must not close the one opened since
+  const [opening, setOpening] = useState(0);
+  const onScreen = useRef(0);
+  // The figures an editor opened with: a read that lands while it is open must not put them back over what is being typed
+  const [openedWith, setOpenedWith] = useState<LimitsOverview | null>(null);
+  const nextEditor = () => {
+    onScreen.current += 1;
+    setOpening(onScreen.current);
+    setOpenedWith(data);
+  };
+  const edit = (which: Open) => {
+    nextEditor();
+    setOpen(which);
+  };
+  const editShared = (which: SharedKey) => {
+    nextEditor();
+    setSharedOpen(which);
+  };
 
   // Only the newest read is shown: a save reads again, and the earlier read finishing last must not put old figures back
   const latest = useRef(0);
@@ -202,11 +225,15 @@ export default function LimitsPage() {
   }, [read, show]);
 
   const saved = () => {
-    setOpen(null);
+    if (onScreen.current === opening) {
+      setOpen(null);
+      setSharedOpen(null);
+    }
     load();
   };
-  const typed = data && open ? typedRows(data)[open] : undefined;
-  const sharedTyped = data && sharedOpen ? typedRows(data)[sharedOpen] : undefined;
+  const edited = openedWith ?? data;
+  const typed = edited && open ? typedRows(edited)[open] : undefined;
+  const sharedTyped = edited && sharedOpen ? typedRows(edited)[sharedOpen] : undefined;
 
   return (
     <div className="grid min-w-0 gap-5" data-testid="limits-page">
@@ -219,16 +246,16 @@ export default function LimitsPage() {
         <>
           <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2">
             <Card icon={<User className="h-5 w-5" />} title="Each person">
-              <Row label="AI replies" value={`${data.each.aiReplies.signedIn.toLocaleString('en')} every ${data.each.aiReplies.windowHours} hours`} onOpen={() => setOpen('aiReplies')} />
-              <Row label="Computer time" value={moneyEachWords(data.each.computers)} onOpen={() => setOpen('computers')} />
-              <Row label="Files" value={bytesWords(data.each.files)} onOpen={() => setOpen('files')} />
-              <Row label="App uses" value={data.each.appUses === null ? 'Not set' : `${usd(data.each.appUses)} a month`} onOpen={() => setOpen('appUses')} />
-              <Row label="Instant Apps" value={moneyEachWords(data.each.instant)} onOpen={() => setOpen('instant')} />
+              <Row label="AI replies" value={`${data.each.aiReplies.signedIn.toLocaleString('en')} every ${data.each.aiReplies.windowHours} hours`} onOpen={() => edit('aiReplies')} />
+              <Row label="Computer time" value={moneyEachWords(data.each.computers)} onOpen={() => edit('computers')} />
+              <Row label="Files" value={bytesWords(data.each.files)} onOpen={() => edit('files')} />
+              <Row label="App uses" value={data.each.appUses === null ? 'Not set' : `${usd(data.each.appUses)} a month`} onOpen={() => edit('appUses')} />
+              <Row label="Instant Apps" value={moneyEachWords(data.each.instant)} onOpen={() => edit('instant')} />
             </Card>
             <Card icon={<Users className="h-5 w-5" />} title="Everyone together">
               {data.together.map((row) => {
                 const state = sharedState(row);
-                return <Row key={row.key} label={SHARED_NAME[row.key]} value={state.words} share={state.share} onOpen={() => setSharedOpen(row.key)} />;
+                return <Row key={row.key} label={SHARED_NAME[row.key]} value={state.words} share={state.share} onOpen={() => editShared(row.key)} />;
               })}
               <p className="border-t border-border pt-3.5 text-sm text-muted-foreground">{"You're told at 50%, 75% and 100%."}</p>
             </Card>
@@ -244,10 +271,10 @@ export default function LimitsPage() {
             <ChevronRight className="h-5 w-5 shrink-0 rtl:rotate-180" aria-hidden />
           </Link>
 
-          <AiSheet open={open === 'aiReplies'} onClose={() => setOpen(null)} onSaved={saved} ai={data.each.aiReplies} note={<RanOutBox stat={data.stats.aiReplies} />} />
+          <AiSheet open={open === 'aiReplies'} onClose={() => setOpen(null)} onSaved={saved} ai={(edited ?? data).each.aiReplies} note={<RanOutBox stat={data.stats.aiReplies} />} />
           <DefaultSheet
             category={open === 'computers' ? 'computers' : open === 'instant' ? 'instant_apps' : null}
-            view={open === 'computers' ? data.each.computers : open === 'instant' ? data.each.instant : null}
+            view={open === 'computers' ? (edited ?? data).each.computers : open === 'instant' ? (edited ?? data).each.instant : null}
             onClose={() => setOpen(null)}
             onSaved={saved}
             note={open === 'computers' ? <RanOutBox stat={data.stats.computers} /> : undefined}
@@ -257,10 +284,7 @@ export default function LimitsPage() {
             key={`shared-${sharedOpen ?? ''}`}
             row={sharedTyped ?? null}
             onClose={() => setSharedOpen(null)}
-            onSaved={() => {
-              setSharedOpen(null);
-              load();
-            }}
+            onSaved={saved}
           />
         </>
       )}

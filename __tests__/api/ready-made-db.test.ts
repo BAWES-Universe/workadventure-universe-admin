@@ -922,7 +922,8 @@ run('ready-made apps through the adapter, in a real database', () => {
         expect(await (await useIt({ serverId })).json()).toMatchObject({ data: { stopped: true, error: expect.stringContaining('aren’t set up yet') } });
       });
       await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 1_000_000 }, async () => {
-        expect(await (await useIt({ serverId })).json()).toMatchObject({ data: { stopped: true } });
+        // No date is promised: a limit of 0 does not come back next month
+        expect(await (await useIt({ serverId })).json()).toMatchObject({ data: { stopped: true, error: expect.stringMatching(/^Apps that Universe pays for are off right now, so nothing was done\./) } });
       });
       expect(adapter.use).not.toHaveBeenCalled();
       expect(await paidUses()).toBe(0);
@@ -973,7 +974,7 @@ run('ready-made apps through the adapter, in a real database', () => {
       await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
         const stopped = await (await call({ callId: `call-${randomUUID()}`, message: { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } } })).json();
         expect(stopped.status).toBe(200);
-        expect(JSON.parse(stopped.body)).toMatchObject({ id: 7, result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('Nothing was done') }] } });
+        expect(JSON.parse(stopped.body)).toMatchObject({ id: 7, result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('are off right now, so nothing was done.') }] } });
         expect(adapter.callLink).not.toHaveBeenCalled();
         expect(await paidUses()).toBe(0);
         // A listing is not a use and costs nothing: it still goes through

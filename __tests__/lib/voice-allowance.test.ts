@@ -29,6 +29,7 @@ jest.mock('@/lib/db', () => ({
     botsAiUsage: { count: jest.fn() },
     replyWindow: { findUnique: jest.fn() },
     meterGrant: { findMany: jest.fn() },
+    limitExtra: { aggregate: jest.fn() },
     voiceReplyUse: { findUnique: jest.fn(), create: jest.fn(), count: jest.fn(), deleteMany: jest.fn() },
     $executeRaw: jest.fn(),
     $transaction: jest.fn(),
@@ -43,6 +44,7 @@ const db = prisma as unknown as {
   botsAiUsage: { count: jest.Mock };
   replyWindow: { findUnique: jest.Mock };
   meterGrant: { findMany: jest.Mock };
+  limitExtra: { aggregate: jest.Mock };
   voiceReplyUse: { findUnique: jest.Mock; create: jest.Mock; count: jest.Mock; deleteMany: jest.Mock };
   $executeRaw: jest.Mock;
   $transaction: jest.Mock;
@@ -69,6 +71,7 @@ beforeEach(() => {
   db.replyWindow.findUnique.mockReset().mockResolvedValue({ startedAt: STARTED });
   // Extra usage a super admin gave: none unless a test says so
   db.meterGrant.findMany.mockReset().mockResolvedValue([]);
+  db.limitExtra.aggregate.mockReset().mockResolvedValue({ _sum: { amount: null } });
   db.voiceReplyUse.findUnique.mockReset().mockResolvedValue(null);
   db.voiceReplyUse.create.mockReset().mockResolvedValue({});
   db.voiceReplyUse.count.mockReset().mockResolvedValue(0);
@@ -91,6 +94,17 @@ describe('a super admin’s reply exception', () => {
     expect(await checkVoiceAllowance('bot-1', { ...SARA, turnId: 'ten' }, NOW)).toMatchObject({ allowed: true, left: 0 });
     db.voiceReplyUse.count.mockResolvedValue(8);
     expect(await checkVoiceAllowance('bot-1', { ...SARA, turnId: 'ten-2' }, NOW)).toMatchObject({ allowed: false });
+  });
+});
+
+describe('extra replies given on the People page', () => {
+  it('are spoken as well as typed, for that signed-in person', async () => {
+    // 30 a window gives 25 spoken; 30 more make it 60, with 10 kept for text
+    db.voiceReplyUse.count.mockResolvedValue(30);
+    expect(await checkVoiceAllowance('bot-1', SARA, NOW)).toMatchObject({ allowed: false });
+    db.limitExtra.aggregate.mockResolvedValue({ _sum: { amount: BigInt(30) } });
+    expect(await checkVoiceAllowance('bot-1', SARA, NOW)).toMatchObject({ allowed: true, left: 19 });
+    expect(await voiceRepliesLeft('bot-1', SARA, NOW)).toMatchObject({ left: 20 });
   });
 });
 

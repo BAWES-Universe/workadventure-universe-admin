@@ -3,6 +3,26 @@ import { prisma } from '@/lib/db';
 /** Why a use was turned away: the person's own monthly limit, everyone's, or a limit nobody has set. */
 export type LimitStopReason = 'person' | 'month' | 'not_set';
 
+/** From when stops are on record; null when that is not known. A migration writes it, once. */
+export async function stopsRecordedFrom(): Promise<Date | null> {
+  const row = await prisma.appSetting.findUnique({ where: { key: 'limitStopsSince' } });
+  const at = typeof row?.value === 'string' ? new Date(row.value) : null;
+  return at && !Number.isNaN(at.getTime()) ? at : null;
+}
+
+/** Whether the person's own limit is on record as turning them away since a day. A read that fails says so: nothing is written twice over it. */
+export async function turnedAwaySince(product: 'apps' | 'speech' | 'replies' | 'computer', personId: string, from: Date): Promise<boolean> {
+  try {
+    const [row] = await prisma.$queryRaw<{ found: number }[]>`
+      SELECT 1 AS found FROM "limit_stops"
+      WHERE "product" = ${product} AND "reason" = 'person' AND "person_id" = ${personId} AND "day" >= ${from.toISOString().slice(0, 10)}::date LIMIT 1`;
+    return !!row;
+  } catch (error) {
+    console.error('[LimitStop] Could not read:', error instanceof Error ? error.message : 'unknown');
+    return true;
+  }
+}
+
 /**
  * Keeps that a monthly limit turned a use away, so an admin can see it without reading logs or the database. Counted by day, person,
  * Brick, product, item and reason: a Brick that keeps trying adds to one row. Never a reason the answer to the Brick fails: if it

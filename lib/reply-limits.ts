@@ -92,6 +92,8 @@ export interface ReplySlot {
   who: Asker;
   usage: Prisma.BotsAiUsageWhereInput;
   pending: PendingNotes;
+  /** The signed-in person whose own Universe AI replies these are, so a slot found full is on record as their limit turning them away. */
+  personId: string | null;
   /** What to write down when the slot is found full, as when the first check finds a limit reached. */
   hit: { botId: string; kind: LimitKind; talkedUserId: string; windowEndsAt: Date };
 }
@@ -186,7 +188,7 @@ export async function checkReplyAllowance(
     const used = await prisma.botsAiUsage.count({ where: check.where(since) });
     if (used < check.limit) {
       const endsAt = new Date(since.getTime() + check.hours * HOUR);
-      collect?.push({ kind: check.kind, limit: check.limit, resetsAt: endsAt.toISOString(), who, usage: check.where(since), pending: check.pending, hit: { botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: endsAt } });
+      collect?.push({ personId: check.kind === 'universe-ai' ? person.personId : null, kind: check.kind, limit: check.limit, resetsAt: endsAt.toISOString(), who, usage: check.where(since), pending: check.pending, hit: { botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: endsAt } });
       continue;
     }
     const resetsAt = new Date(since.getTime() + check.hours * HOUR);

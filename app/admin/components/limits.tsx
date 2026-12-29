@@ -239,21 +239,32 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
  */
 export function LimitGroup({ title, note, limits, onChange }: { title: string; note?: string; limits: Limit[]; onChange: (id: string, value: number) => Promise<boolean> }) {
   const [open, setOpen] = useState<Limit | null>(null);
+  // Which sheet is on screen, counted: a save that finishes after its sheet was dismissed must not close the one opened since
+  const [opening, setOpening] = useState(0);
+  const onScreen = useRef(0);
   return (
     <section className="grid gap-2" aria-label={title}>
       <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">{title}</h3>
       {note && <p className="-mt-1 text-sm text-muted-foreground">{note}</p>}
       {limits.map((limit) => (
-        <LimitRow key={limit.id} limit={limit} onOpen={() => setOpen(limit)} />
+        <LimitRow
+          key={limit.id}
+          limit={limit}
+          onOpen={() => {
+            onScreen.current += 1;
+            setOpening(onScreen.current);
+            setOpen(limit);
+          }}
+        />
       ))}
       <FormSheet open={open !== null} onOpenChange={(value) => !value && setOpen(null)} title={open?.label ?? ''} description={open?.hint}>
         {open && (
           <LimitChoices
-            key={open.id}
+            key={opening}
             limit={open}
             onCancel={() => setOpen(null)}
             onDone={async (value) => {
-              if (await onChange(open.id, value)) setOpen(null);
+              if ((await onChange(open.id, value)) && onScreen.current === opening) setOpen(null);
             }}
           />
         )}
@@ -533,6 +544,32 @@ export function fileLimits(values: FileLimits): Limit[] {
         { value: 1, label: '1 day', meaning: 'The same as a guest’s artifacts.' },
         { value: 7, label: '7 days', meaning: 'Guests who come back to the same bubble.' },
         { value: 30, label: '30 days', meaning: 'Uses more storage.' },
+      ],
+    },
+    {
+      id: 'zipTotalMb',
+      label: 'Opened ZIP, all files together',
+      hint: 'The most a ZIP may unpack to when a Brick reads it, PDFs included. Files past it are skipped, and the Brick says which.',
+      unit: 'MB',
+      value: values.zipTotalMb,
+      recommended: recommended.zipTotalMb,
+      options: [
+        { value: 50, label: '50 MB', meaning: 'Everyday folders of documents.' },
+        { value: 100, label: '100 MB', meaning: 'Many or long PDFs.' },
+        { value: 200, label: '200 MB', meaning: 'Very large folders. The server works harder.' },
+      ],
+    },
+    {
+      id: 'zipFileMb',
+      label: 'One file inside a ZIP',
+      hint: 'The largest file inside a ZIP a Brick reads. A bigger one is skipped, and the Brick says which.',
+      unit: 'MB',
+      value: values.zipFileMb,
+      recommended: recommended.zipFileMb,
+      options: [
+        { value: 5, label: '5 MB', meaning: 'Most documents.' },
+        { value: 10, label: '10 MB', meaning: 'Long reports with pictures.' },
+        { value: 25, label: '25 MB', meaning: 'Scanned or picture-heavy files.' },
       ],
     },
   ], LIMIT_RANGES.files);
@@ -1805,8 +1842,17 @@ export function UniverseAiLimits() {
     row.focus({ preventScroll: true });
   });
 
+  // One save of the meter settings at a time, in the order they were made: each answers with all of them, so an older answer arriving
+  // last would put old figures back on screen
+  const meterQueue = useRef<Promise<unknown>>(Promise.resolve());
+  function sendMeter(change: unknown): ReturnType<typeof sendLimits> {
+    const next = meterQueue.current.then(() => sendLimits('/api/admin/meter-settings', change));
+    meterQueue.current = next.catch(() => undefined);
+    return next;
+  }
+
   async function saveAllowance(dollars: number): Promise<boolean> {
-    const result = await sendLimits('/api/admin/meter-settings', { memberAllowanceMicros: dollarsToMicros(dollars) });
+    const result = await sendMeter({ memberAllowanceMicros: dollarsToMicros(dollars) });
     if (!result.ok) {
       addToast({ description: result.error, variant: 'error' });
       return false;
@@ -1820,7 +1866,7 @@ export function UniverseAiLimits() {
 
   async function saveMoney(id: string, dollars: number): Promise<boolean> {
     if (id !== ROLLOUT_BUDGET_ID) return false;
-    const result = await sendLimits('/api/admin/meter-settings', { rolloutBudgetMicros: dollarsToMicros(dollars) });
+    const result = await sendMeter({ rolloutBudgetMicros: dollarsToMicros(dollars) });
     if (!result.ok) {
       addToast({ description: result.error, variant: 'error' });
       return false;
@@ -1836,7 +1882,7 @@ export function UniverseAiLimits() {
   }
 
   async function saveMeter(change: MeterSettings): Promise<boolean> {
-    const result = await sendLimits('/api/admin/meter-settings', change);
+    const result = await sendMeter(change);
     if (!result.ok) {
       addToast({ description: result.error, variant: 'error' });
       return false;

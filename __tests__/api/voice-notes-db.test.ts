@@ -84,6 +84,7 @@ import { prisma } from '@/lib/db';
 import { saveVoiceLimits } from '@/lib/voice-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { leaseVoiceNoteStage, recordVoiceNote, reserveVoiceNote, sweepStaleReservations, type Reservation } from '@/lib/voice-note-turns';
+import { saveServerLimits } from '@/lib/bot-limits';
 import { checkVoiceAllowance, releaseVoiceReply } from '@/lib/voice-allowance';
 import { lockSpeech, speechReserved, SPEECH_LOCK } from '@/lib/speech-reserved';
 import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
@@ -702,6 +703,25 @@ run('voice notes for every bot, in a real database', () => {
       expect(await reserveFor(capped, person, { source: 'own-key', seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: 'bot' } });
     });
 
+    it('notes that a signed-in person ran out of replies when their note is refused for it, under the lock too', async () => {
+      const before = await prisma.appSetting.findUnique({ where: { key: 'bot-limits' }, select: { value: true } });
+      await prisma.botsAiProvider.upsert({ where: { providerId: 'universe-ai' }, create: { providerId: 'universe-ai', name: 'Universe AI', type: 'universe-ai', enabled: true }, update: {} });
+      const signed = await prisma.user.create({ data: { uuid: `out-${randomUUID()}`, email: `out-${randomUUID()}@example.test`, name: 'Out' } });
+      people.push(signed.id);
+      const stops = () => prisma.limitStop.count({ where: { product: 'replies', personId: signed.id, reason: 'person' } });
+      await saveServerLimits({ fairUsage: { signedIn: 1 } }, makerId);
+      try {
+        const bot = await newBot('Out of replies');
+        const results = await Promise.all([reserveFor(bot, signed.uuid, { isGuest: false, source: 'universe-ai', seconds: 10 }), reserveFor(bot, signed.uuid, { isGuest: false, source: 'universe-ai', seconds: 10 })]);
+        expect(results.filter((result) => result.ok)).toHaveLength(1);
+        expect(results.find((result) => !result.ok)).toMatchObject({ reason: 'reply-limit', allowance: { limit: 'universe-ai' } });
+        expect(await stops()).toBe(1);
+      } finally {
+        if (before) await prisma.appSetting.update({ where: { key: 'bot-limits' }, data: { value: before.value as never } });
+        else await prisma.appSetting.deleteMany({ where: { key: 'bot-limits' } });
+      }
+    });
+
     it('takes the last reply under the reservation lock: two notes at the same instant never both get it', async () => {
       const capped = await newBot('Capped at once');
       await prisma.bot.update({ where: { id: capped }, data: { dailyReplyCap: 1 } });
@@ -1055,6 +1075,21 @@ run('voice notes for every bot, in a real database', () => {
       await leaseVoiceNoteStage(timedOut.id, { stage: 'hearing', adapters: ADAPTERS });
       await recordVoiceNote(timedOut.id, { event: 'hearing-failed', generation: 1, charged: 'unknown' });
       expect(await prisma.voiceNoteTurn.findUniqueOrThrow({ where: { id: timedOut.id } })).toMatchObject({ state: 'failed', released: false });
+    });
+
+    it('writes a charged hearing that gave no words into the books once, with the note\'s seconds, and nothing for one that only may have been charged', async () => {
+      const event = (id: string) => prisma.meterEvent.findUnique({ where: { eventId: `speech:note:${id}` } });
+      const charged = await fresh();
+      await leaseVoiceNoteStage(charged.id, { stage: 'hearing', adapters: ADAPTERS });
+      await recordVoiceNote(charged.id, { event: 'hearing-failed', generation: 1, charged: 'yes' });
+      expect(await event(charged.id)).toMatchObject({ kind: 'speech', quantity: BigInt(charged.seconds), payerKind: 'universe', costMicros: null, basis: 'unknown' });
+      // In the books, so no longer also held as waiting
+      expect(await prisma.voiceNoteTurn.findUniqueOrThrow({ where: { id: charged.id } })).toMatchObject({ state: 'failed', released: false, heardSeconds: charged.seconds });
+
+      const unsure = await fresh();
+      await leaseVoiceNoteStage(unsure.id, { stage: 'hearing', adapters: ADAPTERS });
+      await recordVoiceNote(unsure.id, { event: 'hearing-failed', generation: 1, charged: 'unknown' });
+      expect(await event(unsure.id)).toBeNull();
     });
 
     it('tries the answer again from the words heard, never hearing the note again, and keeps the hearing counted', async () => {
