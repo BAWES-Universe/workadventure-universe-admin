@@ -20,14 +20,75 @@ Read the whole list before the first step. The details are further down under ea
 - Pick a quiet time. `20261224090000_bot_file_upload_proven` holds `bot_files` locked, reads too, until it has marked the old rows (`SELECT count(*) FROM bot_files;` says how many it reads), and `20261222120000_bot_rows_without_email` holds back writes of Brick memory, Forgets and files while it moves them.
 - Write down the answer of the email count under `20261222120000_bot_rows_without_email`.
 - The live bot server's container is given 40 s to stop (at least 30; Docker's default is 10), or a new bot server is killed before it has saved.
+- The new game's map storage saves open rooms as it stops: give its container at least 90 s. `back` and `map-storage` need the same `SECRET_KEY`, and `back` needs `PUBLIC_MAP_STORAGE_URL`.
+- The game is closed from step 2 until step 8. Say so to the people who use it.
+- Save the check under step 3 as `cutover-check.ts` on the game's host.
 
 **The deploy**
 
 1. Stop every bot server while the old Orbit still serves, so what it saves on the way out arrives, and check that each one has stopped. Do not start an old bot server again at any point after this.
-2. Check that no transaction has been open for long: `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND now() - xact_start > interval '5 seconds' ORDER BY 2 DESC;` answers no row. Four migrations that lock tables in use set no lock timeout and would wait for one without end while everything else queues behind them: `20261222120500_bot_memory_forgets_done` (Forgets), `20261222170000_friend_request_reason` (friendships), `20261224170000_player_blocks` and `20261226200000_player_block_order` (both `users`, so sign-in and profile writes). The index builds wait for open transactions too.
-3. Deploy Orbit. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving.
-4. Check that every migration in the list is recorded as finished (the query above answers the manifest's `shipping.count`) and that no old Orbit instance is still running. Until then, do not use a Brick's Forget.
-5. Deploy the new game right away: that starts the new bot servers.
+2. Stop the game's `play` and `back` containers and check that they have stopped. **Leave `map-storage` running.** This closes the game, so no new room edit can start. Until the new game is up, upload no map and change no room's map or address.
+3. Wait one minute, then prove that the latest room edits are stored. The live map storage saves a room up to 15 s after an edit, does not save when it stops and does not retry a save that failed, so waiting alone proves nothing. Run:
+
+   ```sh
+   docker exec -i <map-storage container> sh -c 'cat > /tmp/cutover-check.ts' < cutover-check.ts
+   docker exec -w /usr/src/map-storage <map-storage container> npx tsx /tmp/cutover-check.ts save
+   ```
+
+   It asks the running server for every room, writes what the server holds over a stored file that differs, reads the file back and compares. **Go on only when it ends `N rooms checked, 0 not proven saved` and N is not 0.** The one exception is an installation that has never held a room file: it ends `0 rooms checked`, and you go on only after looking in the bucket or on the disk yourself and finding no `.wam` file. If there are any, the check is looking in the wrong place. A `NOT SAVED` line means that room is not proven: fix the disk or bucket and run it again. Do not stop, restart or redeploy this map storage before it passes: an edit that is not stored exists only in its memory. If it cannot pass today, leave it running and postpone the release.
+4. Stop the old `map-storage`. With it down, the new Orbit cannot change a map, so nothing lands on the old server.
+5. Check that no transaction has been open for long: `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND now() - xact_start > interval '5 seconds' ORDER BY 2 DESC;` answers no row. Four migrations that lock tables in use set no lock timeout and would wait for one without end while everything else queues behind them: `20261222120500_bot_memory_forgets_done` (Forgets), `20261222170000_friend_request_reason` (friendships), `20261224170000_player_blocks` and `20261226200000_player_block_order` (both `users`, so sign-in and profile writes). The index builds wait for open transactions too.
+6. Deploy Orbit. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving.
+7. Check that every migration in the list is recorded as finished (the query above answers the manifest's `shipping.count`) and that no old Orbit instance is still running. Until then, do not use a Brick's Forget.
+8. Deploy the new game right away: that starts the new bot servers.
+9. Editing is back once the new game is up. Open a room that was edited shortly before step 2 and check that the edit is there, then tell people.
+
+`cutover-check.ts`, for step 3:
+
+```ts
+import { isDeepStrictEqual } from "node:util";
+import { fileSystem } from "/usr/src/map-storage/src/fileSystem";
+import { USE_DOMAIN_NAME_IN_PATH } from "/usr/src/map-storage/src/Enum/EnvironmentVariable";
+
+async function main() {
+    const save = process.argv.includes("save");
+    const rooms = await fileSystem.listFiles("", ".wam");
+    let bad = 0;
+    for (const key of rooms) {
+        try {
+            const cut = USE_DOMAIN_NAME_IN_PATH ? key.indexOf("/") : -1;
+            const headers: Record<string, string> = cut > 0 ? { "x-forwarded-host": key.slice(0, cut) } : {};
+            // What the server holds: its own copy for a room edited since it started, else the stored file.
+            const path = key.slice(cut + 1).replace(/#/g, "%23").replace(/\?/g, "%3F");
+            const answer = await fetch(`http://localhost:3000/${path}`, { headers });
+            if (!answer.ok) throw new Error(`the server answered ${answer.status}`);
+            const held = await answer.text();
+            if (save && !same(await fileSystem.readFileAsString(key).catch(() => ""), held)) {
+                await fileSystem.writeStringAsFile(key, held);
+            }
+            if (!same(await fileSystem.readFileAsString(key), held)) throw new Error("storage differs");
+        } catch (error) {
+            bad++;
+            console.log("NOT SAVED", key, String(error));
+        }
+    }
+    console.log(`${rooms.length} rooms checked, ${bad} not proven saved`);
+    process.exit(bad === 0 && rooms.length > 0 ? 0 : 1);
+}
+
+function same(stored: string, held: string): boolean {
+    try {
+        return isDeepStrictEqual(JSON.parse(stored), JSON.parse(held));
+    } catch {
+        return false;
+    }
+}
+
+main().catch((error) => {
+    console.log("CHECK FAILED", error);
+    process.exit(1);
+});
+```
 
 ## Superseded: `20261119135000_app_key_holds` (NOT shipped)
 
@@ -567,7 +628,17 @@ the statements it sends keep working against the new columns, which are all null
 276. `20261227150000_limit_stops_since`
 <!-- migrations:end -->
 
-**Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. A restored database backup needs the numbers moved above any a bot server has heard, before Orbit is up again. (1) Stop every bot server before the restore and start none until step 3 is done. (2) Before the restore overwrites it, if the database being replaced still answers, note `SELECT last_value FROM "bot_memory_forgets_number_seq";`: it is the highest number given so far, so nothing a bot server heard is above it. The copies bot servers leave in Redis are sealed, so the number cannot be read from there. (3) On the restored database, with that number in place of the `0` (leave `0` only if the old database could not be read): `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), 0, floor(extract(epoch FROM now()))::bigint - 1700000000 + 1000000));`. The clock is there for when the old database is gone: it stays above the numbers given since an earlier restore unless more than a million Forgets, plus one for each second passed, were made in between. A restart of the bot servers does not clear what they left in Redis.
+**Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.
+
+**Restoring a database backup.** A backup brings back what was forgotten, deleted or taken away after it was taken (Brick memory, chats, files, Bricks, accounts, access), and it does not hold the record that it was. Bot servers also keep what Orbit had not taken when they stopped, and send it later.
+
+1. Stop every bot server, then every Orbit instance and anything else that writes to the database, and check that each one has stopped. Start nothing again before step 7.
+2. Keep the database being replaced: restore into a new database, never over it, and do not drop it. If it answers, read the last Forget number given, now that nothing writes to it: `SELECT last_value FROM "bot_memory_forgets_number_seq";`. Write it down outside both databases, with the date and which database it was read from. This is the **verified number**. If the query does not answer, or that database is gone, there is no verified number: never guess one, take an older note of it or work it out from the clock.
+3. Restore the backup into the new database and check that it was taken from migration 254 on: `SELECT count(*) FROM _prisma_migrations WHERE migration_name = '20261222120500_bot_memory_forgets_done' AND finished_at IS NOT NULL AND rolled_back_at IS NULL;` must answer `1`. **A backup that answers anything else, or has no such table, is not covered by this procedure:** run no migration on it, keep everything stopped and go to the owner.
+4. With a verified number, run on the restored database, with that number in place of `<verified number>`: `SELECT setval('bot_memory_forgets_number_seq', GREATEST((SELECT last_value FROM "bot_memory_forgets_number_seq"), <verified number>));`. The next Forget is then numbered above it.
+5. **Stop here. Do not point Orbit or a bot server at the restored database until the owner of the production data has cleared it.** A number that could be read is not clearance: it restores no Forget and no deletion. Clearing it takes evidence from outside the restored database that nothing forgotten, deleted or taken away since the backup comes back, or the owner's own decision on how to deal with what would. The Forget tables of the database being replaced are only part of that evidence: a reported Forget is noted there for 8 days at most (a Brick purge, or deleting a room bot or its room, world or universe, removes its notes at once), and not every deletion or access change is recorded at all, so an empty table proves nothing. The bot servers' Redis also holds direct messages they had taken in and not yet answered; those under 24 hours old are answered, and can be remembered, when a bot server starts, so the clearance covers them too. Without the evidence or the decision, everything stays stopped.
+6. Once the restored database is cleared, and before any bot server starts, set aside the memory the bot servers kept, with or without a verified number. In the bot servers' Redis (their `REDIS_HOST`, `REDIS_PORT` and `REDIS_PASSWORD`, database `REDIS_DB_NUMBER`, which is 1 when unset): `redis-cli -h <host> -p <port> -n <db> RENAME bots:memory:held bots:memory:held:set-aside-<date>`. When Redis has a password, never type it into a command (the shell keeps its history): first run `read -rs REDISCLI_AUTH && export REDISCLI_AUTH` (in bash; type the password, which is not shown, and press Enter), then the `redis-cli` commands, and `unset REDISCLI_AUTH` after the last one. `OK` means it is set aside; `ERR no such key` means nothing was kept. Then `EXISTS bots:memory:held`, run the same way, must answer `0`. If Redis cannot be reached, do not start any bot server. **Never rename it back while the restored database is in use:** it expires by itself within 7 days. The cost is the chat memory Orbit had not yet taken.
+7. Then start Orbit, then the bot servers. A restart of a bot server does not clear what it left in Redis, so a later restore goes through all of these steps again.
 
 **The removal queue's turns and the four file-link indexes.** `20261227140000_bot_file_removal_turns` adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. `20261227140100_bot_files_file_id_index`, `20261227140200_bot_files_url_file_index`, `20261227140300_nearby_shared_link_file_index` and `20261227140400_nearby_shared_listed_file_index` each build one index `CONCURRENTLY`, alone in its file, so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration's name>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
 
