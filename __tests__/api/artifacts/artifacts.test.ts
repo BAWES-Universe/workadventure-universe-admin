@@ -653,8 +653,49 @@ describe('artifacts', () => {
       expect((await call(mine, { person: guest }, asGame)).body.artifacts).toEqual([]);
     });
 
+    it('lands a change asked for as only theirs where nobody else sees it, judged as it is written', async () => {
+      const mine = { botId: 'bot1', person: person('owner'), chat: DM, onlyTheirOwn: true };
+      const id = (await makeApp(person('owner'), DM)).artifact.id;
+      expect((await call(change, { ...mine, content: '<p>2</p>' }, { id })).status).toBe(200);
+      // A link that follows every change shows it to others: the write is refused
+      Object.assign(db.artifacts.find((a) => a.id === id)!, { openScope: 'link', followsLatest: true, publishedVersion: null });
+      const refused = await call(change, { ...mine, content: '<p>3</p>' }, { id });
+      expect(refused.status).toBe(409);
+      expect(db.versions.filter((v) => v.artifactId === id)).toHaveLength(2);
+      // A link showing a published version does not show the next one
+      Object.assign(db.artifacts.find((a) => a.id === id)!, { followsLatest: false, publishedVersion: 1 });
+      expect((await call(change, { ...mine, content: '<p>3</p>' }, { id })).status).toBe(200);
+      // A reply everyone here reads would put what was made in front of them
+      const forAll = await call(change, { ...mine, content: '<p>4</p>', everyoneHere: true }, { id });
+      expect(forAll.status).toBe(409);
+      expect(forAll.body.error).toBe('shared_with_others');
+      expect(db.versions.filter((v) => v.artifactId === id)).toHaveLength(3);
+    });
+
+    it("changes nobody else's page when the change is asked for as only theirs", async () => {
+      const id = (await makeApp(person('owner'), DM)).artifact.id;
+      // Anyone who can open it may ask for changes, and it is open by a link showing a published version
+      Object.assign(db.artifacts.find((a) => a.id === id)!, { openScope: 'link', changeScope: 'openers', publishedVersion: 1 });
+      const asked = { botId: 'bot1', person: person('friend'), chat: DM, content: '<p>mine</p>' };
+      const refused = await call(change, { ...asked, onlyTheirOwn: true }, { id });
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toBe('shared_with_others');
+      expect(db.versions.filter((v) => v.artifactId === id)).toHaveLength(1);
+      // The same change is allowed when it is not asked for as only theirs
+      expect((await call(change, asked, { id })).status).toBe(200);
+    });
+
     describe('between bots', () => {
       beforeEach(() => addBot('bot2', 'Pixel'));
+
+      it('makes no copy in a chat others read when the change is asked for as only theirs', async () => {
+        const made = await makeApp();
+        const other = { botId: 'bot2', person: person('owner'), chat: NEARBY, content: '<p>x</p>', onlyTheirOwn: true };
+        const refused = await call(change, other, { id: made.artifact.id });
+        expect(refused.status).toBe(409);
+        expect(refused.body.error).toBe('shared_with_others');
+        expect(db.artifacts).toHaveLength(1);
+      });
 
       it("lets any bot in the chat read the owner's artifact when the owner asks it, whichever bot made it, but a change from another bot is made on its own copy (Orbit #800)", async () => {
         const made = await makeApp();

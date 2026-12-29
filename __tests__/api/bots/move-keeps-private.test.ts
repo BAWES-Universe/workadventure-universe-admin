@@ -10,11 +10,11 @@ import { holdForRoomSave } from '@/lib/map-share';
 
 jest.mock('@/lib/map-share', () => ({ holdForRoomSave: jest.fn(async () => false) }));
 jest.mock('@/lib/db', () => {
-  const prisma: Record<string, unknown> = {
+  const prisma = {
     bot: { findUnique: jest.fn(), update: jest.fn() },
     room: { findUnique: jest.fn() },
     user: { findFirst: jest.fn(), findUnique: jest.fn(), create: jest.fn() },
-    // A move holds the Brick while it is saved
+    // The save holds the bot's row while it writes it
     $queryRaw: jest.fn(async () => []),
     $transaction: jest.fn(async (run: (tx: unknown) => unknown): Promise<unknown> => run(prisma)),
   };
