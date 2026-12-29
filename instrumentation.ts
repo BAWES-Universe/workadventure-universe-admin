@@ -24,6 +24,12 @@ export async function register() {
     } catch (error) {
       console.error("[Apps] Could not give older connections their kind:", error instanceof Error ? error.message : "unknown");
     }
+    try {
+      const { startOpenReports } = await import("./lib/artifact-analytics/open-sweep");
+      startOpenReports();
+    } catch {
+      console.error("[Apps] Could not start the opening count sweep.");
+    }
     // Code jobs look after themselves: one that outlives its deadline or its process is ended and its workspace deleted by this timer,
     // so nothing depends on another service remembering to ask. A failure here never takes the server down.
     try {
