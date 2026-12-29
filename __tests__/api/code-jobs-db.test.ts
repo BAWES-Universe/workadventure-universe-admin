@@ -931,7 +931,9 @@ run('code jobs for Apps, in a real database', () => {
       provider.state.runs.push(provider.hang);
       const job = jobOf(await start({ code: 'while True: pass' }));
       // The worker has to be inside its run before the clock moves: one still on its way there sees the deadline itself and ends the job first
-      while (provider.state.codes.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+      // Bounded, so a worker that never gets there fails here instead of leaving timers running
+      for (let waited = 0; provider.state.codes.length === 0 && waited < 3_000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(provider.state.codes).toHaveLength(1);
       // Not yet: inside its time and the time to copy files
       expect((await sweepCodeJobs(deps())).stopped).toBe(0);
       clock.offset += 10_000 + 60_000 + 1_000;
