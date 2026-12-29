@@ -448,7 +448,8 @@ run('a chat file on the computer for one job, in a real database', () => {
       // a clean machine takes the last one at the next start, and says nothing about it
       fake.execAnswer = () => ({});
       expect(await bringJobFiles(next.job.id, {})).toEqual({ ok: true, ready: [], pending: [], copying: [] });
-    });
+      // Twelve jobs end here, and each machine rest now holds for a moment so that no look can be running on another server
+    }, 30_000);
   });
 
   describe('the copy goes with the job', () => {
@@ -862,7 +863,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       const sara = await owner('retention');
       const file = await fileOf(sara);
       await prisma.botFile.update({ where: { id: file.id }, data: { createdAt: new Date(Date.now() - 31 * 86_400_000) } });
-      const limits = { text: 2_000_000, findable: 30, guestDays: 1, drive: 0 };
+      const limits = { text: 2_000_000, findable: 30, guestDays: 1, zipTotalMb: 50, zipFileMb: 5, drive: 0 };
       expect(await checkFileByNumber(sara.brickId, sara.id, file.number, new Date(), limits)).toEqual({ ok: false, reason: 'file_gone' });
       expect(await checkFileById(sara.brickId, sara.id, file.id, new Date(), limits)).toEqual({ ok: false, reason: 'file_gone' });
       // a fresh file passes the same checks, and so does an old one when the days are not limited

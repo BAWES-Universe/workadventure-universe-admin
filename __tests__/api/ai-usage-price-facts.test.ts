@@ -71,11 +71,12 @@ describe('the usage report', () => {
       row({ costMicros: 5, costBasis: 'priced' }),
       row({ cost: '0.0300' }),
       row({ costBasis: 'unknown', apiCalls: 2 }),
+      row({ costMicros: 250, costBasis: 'estimated' }),
     ]);
     const response = await usageReport(new NextRequest('http://localhost:3333/api/admin/ai-providers/usage'));
     const { stats } = await response.json();
-    expect(stats).toMatchObject({ totalCost: 0.000025, oldEstimateCost: 0.03, unknownCalls: 2, totalCalls: 5 });
-    expect(stats.byProvider['deepseek-flash']).toMatchObject({ cost: 0.000025, oldEstimateCost: 0.03, unknownCalls: 2 });
-    expect(stats.byBot.b1).toMatchObject({ cost: 0.000025, oldEstimateCost: 0.03, unknownCalls: 2 });
+    expect(stats).toMatchObject({ totalCost: 0.000025, estimateCost: 0.00025, oldEstimateCost: 0.03, unknownCalls: 2, totalCalls: 6 });
+    expect(stats.byProvider['deepseek-flash']).toMatchObject({ cost: 0.000025, estimateCost: 0.00025, oldEstimateCost: 0.03, unknownCalls: 2 });
+    expect(stats.byBot.b1).toMatchObject({ cost: 0.000025, estimateCost: 0.00025, oldEstimateCost: 0.03, unknownCalls: 2 });
   });
 });

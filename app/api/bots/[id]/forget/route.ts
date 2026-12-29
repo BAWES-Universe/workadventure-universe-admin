@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
+import { botStands } from '@/lib/brick-purge-lock';
 import { purgeTrash } from '@/lib/drive-trash';
 import { accountOfSaved, addressesLast, addressesStillKept, adoptEmailRows, idsOfAccount, lockPeople, lockForgetNumbers, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
@@ -73,6 +74,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         await lockForgetNumbers(tx, id);
       };
       const deleted = await inStoredDeletes(async (tx) => {
+        // A Brick deleted a moment ago gets no Forget. After the turn with the deletes, as a delete takes it before the Brick
+        if (!(await botStands(tx, id))) return null;
         await tx.botMemoryForget.create({ data: { botId: id, userUuid: null } });
         const rows = await tx.botsMemory.deleteMany({ where: { botId: id } });
         await deleteFileRowsIn(tx, files);
@@ -82,6 +85,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         await deleteFileRowsIn(tx, files);
         return rows.count;
       }, { first: locks });
+      if (deleted === null) return json(request, { error: 'Brick not found' }, 404);
       await forgetTrash({ botId: id });
       return json(request, { forgotten: deleted, everyone: true });
     }
@@ -126,6 +130,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       await lockPeople(tx, id, locked);
     };
     const forget = () => inStoredDeletes(async (tx) => {
+      // As above: a Brick deleted a moment ago remembers nobody
+      if (!(await botStands(tx, id))) return 'gone' as const;
       // Looked at again, now that nothing of theirs can change. Where they have a name that is not locked, all of it starts
       // over: a lock taken while others are held can cross their own Forget, which takes them in one order
       const { gone, nowAs, ownerId, addresses, theirIds, names: theirNames } = await identify(tx);
