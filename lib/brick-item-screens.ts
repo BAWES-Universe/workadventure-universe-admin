@@ -34,7 +34,8 @@ const groupOf = (item: ItemView): ItemGroup => (item.state === 'done' ? 'done' :
  */
 export async function itemsForScreen(ownerId: string, brickId?: string): Promise<ScreenItem[]> {
   const rows = await prisma.brickItem.findMany({
-    where: { ownerId, ...(brickId ? { botId: brickId } : {}), state: { not: 'deleted' }, bot: { roomId: null, deletedAt: null } },
+    // Going over chats at night is shown on the Brick's page on its own (lib/overnight.ts), not among goals and tasks
+    where: { ownerId, ...(brickId ? { botId: brickId } : {}), kind: { not: 'dream' }, state: { not: 'deleted' }, bot: { roomId: null, deletedAt: null } },
     include: { bot: { select: { name: true } } },
     orderBy: [{ nextDueAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }],
   });

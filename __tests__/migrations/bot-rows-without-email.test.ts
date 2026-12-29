@@ -95,6 +95,8 @@ run('bot rows without email ids', () => {
     `);
     // A file needs its Brick
     await db.client.query(`INSERT INTO bots (id, name, owner_id, updated_at) VALUES ('b1', 'Nora', 'u-ana', now())`);
+    // The rest of the rows are of Bricks that stand too: a later step of the deploy removes those of a bot that does not exist (#512)
+    await db.client.query(`INSERT INTO bots (id, name, owner_id, updated_at) SELECT 'b' || n, 'Brick ' || n, 'u-ana', now() FROM generate_series(2, 22) AS n`);
     await db.client.query(`
       INSERT INTO bot_files (id, bot_id, number, person_ref, source, kind, name, chat_kind, chat_ref, seen_by) VALUES
         ('file-1', 'b1', 1, 'ana@example.com', 'sent', 'file', 'a.txt', 'dm', 'r', ARRAY['guest-1', 'ana@example.com', 'nobody@example.com']),

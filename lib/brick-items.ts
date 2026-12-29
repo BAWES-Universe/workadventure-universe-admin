@@ -17,6 +17,7 @@ import { clearCheckReferences } from '@/lib/brick-check-clear';
 import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
+import { NOTES_MAX, NOTE_MAX_CHARS, type NightNote } from '@/lib/overnight-notes';
 import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, readCadence, readWorkweek, repeatMinutes, snoozePlan, hasHours, withinHours, type Cadence } from '@/lib/brick-item-time';
 
 /**
@@ -41,7 +42,8 @@ import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, re
  *    runs for it.
  */
 
-export const ITEM_KINDS = ['reminder', 'schedule', 'watch', 'goal'] as const;
+// 'dream' is "Go over our chats at night" (universe-ux #135): one per Brick, run like a briefing, but it says nothing: it leaves notes
+export const ITEM_KINDS = ['reminder', 'schedule', 'watch', 'goal', 'dream'] as const;
 export type ItemKind = (typeof ITEM_KINDS)[number];
 export const ITEM_STATES = ['on', 'paused', 'done', 'deleted'] as const;
 export type ItemState = (typeof ITEM_STATES)[number];
@@ -243,7 +245,8 @@ export async function listItems(viaBrickId: string, userId: string): Promise<{ o
   const ownerId = await ownerAskingThrough(viaBrickId, userId);
   if (!ownerId) return { ok: false, status: 404, error: 'Brick not found' };
   const rows = await prisma.brickItem.findMany({
-    where: { ownerId, botId: viaBrickId, state: { not: 'deleted' } },
+    // Going over chats at night is not one of their goals and tasks: the Brick's page shows it on its own (lib/overnight.ts)
+    where: { ownerId, botId: viaBrickId, kind: { not: 'dream' }, state: { not: 'deleted' } },
     orderBy: [{ nextDueAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }],
   });
   return { ok: true, items: rows.map(viewOf) };
@@ -262,6 +265,7 @@ function cadenceFits(kind: ItemKind, cadence: Cadence): boolean {
   if (kind === 'reminder') return cadence.type === 'once' || cadence.type === 'daily';
   if (kind === 'schedule') return cadence.type === 'daily' || cadence.type === 'every';
   if (kind === 'watch') return cadence.type === 'every' || cadence.type === 'daily';
+  if (kind === 'dream') return cadence.type === 'daily';
   // A goal lasts until its outcome is reached, so it is never a single moment: a date it cares about is a check it sets (a reminder or a
   // watch under it). It repeats, or it just waits and says for what.
   return cadence.type !== 'once';
@@ -335,8 +339,12 @@ export async function createItem(viaBrickId: string, input: NewItemInput, now: D
       const checks = await tx.brickItem.count({ where: { parentId: goal.id, state: { in: ['on', 'paused'] } } });
       if (checks >= limits.itemsPerPerson) return { ok: false as const, status: 422 as const, code: 'too_many' as const, limit: limits.itemsPerPerson, error: `${limits.itemsPerPerson} checks for one goal is the most` };
       parentId = goal.id;
+    } else if (input.kind === 'dream') {
+      // Asked twice is asked once: the one already on stays
+      const on = await tx.brickItem.findFirst({ where: { ownerId, botId: viaBrickId, kind: 'dream', state: 'on' } });
+      if (on) return { ok: true as const, item: viewOf(on) };
     } else {
-      const have = await tx.brickItem.count({ where: { ownerId, parentId: null, state: { in: ['on', 'paused'] } } });
+      const have = await tx.brickItem.count({ where: { ownerId, parentId: null, kind: { not: 'dream' }, state: { in: ['on', 'paused'] } } });
       if (have >= limits.itemsPerPerson) return { ok: false as const, status: 422 as const, code: 'too_many' as const, limit: limits.itemsPerPerson, error: `${limits.itemsPerPerson} goals and tasks at once is the most` };
     }
     const row = await tx.brickItem.create({
@@ -436,7 +444,7 @@ async function comingBackProblem(tx: Prisma.TransactionClient, row: ItemRow, own
     const checks = await tx.brickItem.count({ where: { parentId: row.parentId, state: { in: ['on', 'paused'] } } });
     if (checks >= limits.itemsPerPerson) return { ok: false as const, status: 422 as const, code: 'too_many' as const, limit: limits.itemsPerPerson, error: `${limits.itemsPerPerson} checks for one goal is the most` };
   } else {
-    const have = await tx.brickItem.count({ where: { ownerId, parentId: null, state: { in: ['on', 'paused'] } } });
+    const have = await tx.brickItem.count({ where: { ownerId, parentId: null, kind: { not: 'dream' }, state: { in: ['on', 'paused'] } } });
     if (have >= limits.itemsPerPerson) return { ok: false as const, status: 422 as const, code: 'too_many' as const, limit: limits.itemsPerPerson, error: `${limits.itemsPerPerson} goals and tasks at once is the most` };
   }
   return null;
@@ -951,6 +959,8 @@ export interface ClaimedRun {
   deliveredReport: DeliveredReport | null;
   /** What this check already raised with its person and when it last looked completely (a reminder has none). See lib/brick-check-records.ts. */
   checkpoint: Checkpoint | null;
+  /** A night over the owner's chats: when the last one that worked began, so only what was said since is read. */
+  since?: string | null;
   history: CheckHistory | null;
   /** An extra delivery at the time picked for an item. No App reads or model work. */
   itemReminder: boolean;
@@ -1199,7 +1209,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           // Given up with no report, so no report can say "tell the person": the notice goes out with this call (and again until it is
           // confirmed), told once per row of failures like any other
           const tellAt = item.kind === 'reminder' || item.kind === 'schedule' ? 1 : limits.failuresBeforeTelling;
-          const tell = item.failuresInRow + 1 >= tellAt && !item.failureTold;
+          const tell = item.kind !== 'dream' && item.failuresInRow + 1 >= tellAt && !item.failureTold;
           // A check that keeps to hours is not spoken about outside them: its notice is picked up when they next begin
           const later = run.manual ? null : noticeWaits(hours, item.timeZone, now, noticeRetry);
           await tx.brickItem.update({ where: { id: run.itemId }, data: { failuresInRow: { increment: 1 }, lastRunAt: now, ...(tell ? { tellRunId: id, failureNoticeAt: later ?? now } : {}), ...(!run.manual && endsOnFailure(item) ? endedOneOff(now) : {}) } });
@@ -1440,6 +1450,11 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           onUniverse = await paidByUniverse(tx, bot);
           // A run taken back was let in before: its own calls do not count against it, as for any other try of a run
           const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id) : ({ ok: true } as const);
+          if (!room.ok && item.kind === 'dream') {
+            // Nothing is said about a night that was skipped: it tries again the next night
+            await tx.brickItem.update({ where: { id }, data: { nextDueAt: cadence ? nextDue(cadence, item.timeZone, dueAt, room.resumesAt > now ? room.resumesAt : now) : null, ...NOT_HELD } });
+            return null;
+          }
           if (!room.ok) {
             // A check that keeps to hours carries on inside them, and that is the time it is told
             const resumesAt = windowed && !withinHours(windowed, item.timeZone, room.resumesAt) ? firstDue(windowed, item.timeZone, room.resumesAt) ?? room.resumesAt : room.resumesAt;
@@ -1607,6 +1622,16 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       console.error('[BrickItems] Could not hand a failure notice out again:', error instanceof Error ? error.message : 'unknown');
     }
   }
+  for (const run of out) {
+    if (run.kind !== 'dream') continue;
+    try {
+      const last = await prisma.brickItemRun.findFirst({ where: { itemId: run.itemId, state: 'done', id: { not: run.runId } }, orderBy: { claimedAt: 'desc' }, select: { claimedAt: true } });
+      run.since = last?.claimedAt.toISOString() ?? null;
+    } catch {
+      // Unknown: it reads what the Brick keeps, and the run goes on
+      run.since = null;
+    }
+  }
   // A check is handed what it already raised (never a reminder: it says its fixed words)
   const checks = out.filter((run) => run.kind !== 'reminder');
   if (checks.length > 0) {
@@ -1650,6 +1675,8 @@ export const runReportSchema = z
     ask: z.enum(GOAL_ASKS).optional(),
     /** The question is about something its person was never asked about, so "keep going" to an earlier one does not answer it. */
     askAgain: z.boolean().optional(),
+    /** A night over the owner's chats: the short notes it left (universe-ux #135). */
+    notes: z.array(z.object({ text: line(NOTE_MAX_CHARS), kind: z.enum(['save', 'open', 'note']), fact: line(NOTE_MAX_CHARS).nullish() }).strict()).max(NOTES_MAX).optional(),
     /** Whether the run saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time. Left out, it counts as not complete. */
     complete: z.boolean().optional(),
     /** What the run's message carried, by the source's own ids (never a subject or words), so the next run leaves it out. */
@@ -1768,7 +1795,7 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
       : {};
     await tx.brickItemRun.update({
       where: { id: runId },
-      data: { ...moreLeft, state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, ...(report.headline ? { headline: report.headline } : {}), error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: !run.itemReminder && report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
+      data: { ...moreLeft, ...nightNotes(item, run, report), state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, ...(report.headline ? { headline: report.headline } : {}), error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: !run.itemReminder && report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
     });
     await keepCarried(tx, run, item);
     if (run.itemReminder) {
@@ -1808,7 +1835,8 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     // It is kept as told only when the bot server says it did tell (markTold), so a tell that failed is asked for again with the next failure.
     // A timeout notice still waiting to be confirmed (failureNoticeAt) is kept when a later run's failure takes the tell over: the notice is
     // then retried until confirmed, instead of being forgotten
-    const tellPerson = report.state === 'failed' && failuresInRow >= tellAt && !item.failureTold;
+    // A night that did not work says nothing: it is on record in "Everything Brick did", and the next night tries again
+    const tellPerson = kind !== 'dream' && report.state === 'failed' && failuresInRow >= tellAt && !item.failureTold;
     const data: Prisma.BrickItemUpdateInput = { lastRunAt: now, failuresInRow, ...(report.state === 'failed' ? (tellPerson ? { tellRunId: runId, ...(item.failureNoticeAt && !item.failureTold ? {} : { failureNoticeAt: null }) } : {}) : { failureTold: false, tellRunId: null, failureNoticeAt: null }) };
     if (report.progress && kind === 'goal') {
       if (report.progress.statusLine !== undefined) data.statusLine = report.progress.statusLine;
@@ -1873,6 +1901,13 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     // super admin sets. Told once as it reaches that number, never again for each failure after it.
     return { ok: true as const, item: viewOf(updated), applied: true, failuresInRow, tellPerson, askPerson };
   });
+}
+
+/** What a night over the owner's chats left, kept on its run: passwords and keys hidden, and nothing at all when they stopped it or forgot something since it started. */
+function nightNotes(item: Pick<ItemRow, 'kind' | 'state' | 'revision' | 'recordsClearedAt'>, run: { claimedAt: Date; revision: number }, report: z.infer<typeof runReportSchema>): { notes?: Prisma.InputJsonValue } {
+  if (item.kind !== 'dream' || report.state !== 'done' || !report.notes || item.state !== 'on' || item.revision !== run.revision || (item.recordsClearedAt && run.claimedAt <= item.recordsClearedAt)) return {};
+  const notes: NightNote[] = report.notes.map((note) => ({ text: hiddenCheckResult(note.text), kind: note.kind, ...(note.kind === 'save' && note.fact ? { fact: hiddenCheckResult(note.fact) } : {}) }));
+  return { notes: notes as unknown as Prisma.InputJsonValue };
 }
 
 function canKeep(item: Pick<ItemRow, 'kind' | 'state' | 'recordsClearedAt'>, run: { claimedAt: Date }) {

@@ -21,6 +21,8 @@ export interface NewBrick {
   hello?: string | null;
   /** The key a New Brick came with (see makeBrickOnce): the same key from the same person is the same Brick. */
   createRequestKey?: string | null;
+  /** The saved handover note it starts from: the link only (see Bot.startHandoverId). */
+  startHandoverId?: string | null;
   /** The name the keyed request asked for, kept so a retry is checked against it after a rename. */
   createRequestName?: string | null;
   /** The Brick that made this one in its owner's chat with it. Set by makeBrickFromChat only, never from a request. */
@@ -49,6 +51,7 @@ export async function createBrick(input: NewBrick, db: Prisma.TransactionClient 
       chatInstructions: input.chatInstructions ?? null,
       hello: input.hello ?? null,
       createRequestKey: input.createRequestKey ?? null,
+      startHandoverId: input.startHandoverId ?? null,
       createRequestName: input.createRequestKey ? input.name : null,
       behaviorType: 'idle',
       behaviorConfig: startMatchingAnswers(startWithToolCallsOn({})),

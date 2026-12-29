@@ -10,6 +10,9 @@ datasource db {
 model User {
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
+  ownerFacts   OwnerFact[]
+  brickCorrections BrickCorrection[]
+  brickHandovers   BrickHandover[]
   uuid         String   @unique // WorkAdventure user identifier
   email        String?  @unique
   name         String?
@@ -1171,9 +1174,15 @@ model Bot {
   // The Brick of the same owner that made this Brick when its owner asked for it in their chat with it ("made by" in its hello). Written only by makeBrickFromChat, from the Brick that asked, never from a request body. Null for every
   // other Brick, and null again when the maker is gone.
   madeByBrickId       String?  @map("made_by_brick_id")
+  // The saved handover note this Brick was started from (universe-ux #145). Only its owner's own chat with it reads the note; the
+  // Brick carries none of its words, so a visit or a template copies nothing
+  startHandoverId     String?  @map("start_handover_id")
+  // Whether the owner's Brick keeps how they like things done when they correct it
+  learnsCorrections   Boolean  @default(true) @map("learns_corrections")
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
   madeByBrick Bot? @relation("BrickMadeBy", fields: [madeByBrickId], references: [id], onDelete: SetNull)
+  startHandover BrickHandover? @relation(fields: [startHandoverId], references: [id], onDelete: SetNull)
   madeBricks  Bot[] @relation("BrickMadeBy")
   owner User? @relation("BotOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   createdBy User? @relation("BotCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
@@ -1212,6 +1221,9 @@ model Bot {
   @@index([ownerId])
   @@index([goneAt])
   @@index([madeByBrickId])
+  corrections BrickCorrection[]
+
+  @@index([startHandoverId])
   @@map("bots")
 }
 
@@ -1376,6 +1388,48 @@ model BrickOffer {
   @@map("brick_offers")
 }
 
+// A short fact about a person that every Brick of theirs may know (universe-ux #135). Only the person writes one, by
+// tapping "Save for all my Bricks" or editing it on a Brick's page; a bot server can read the saved ones for its own
+// owner's direct chat, and take one out when asked to forget it. "Not now" keeps only the hash, so it is not asked again.
+model BrickHandover {
+  id                 String   @id @default(uuid())
+  ownerId            String   @map("owner_id")
+  // The Brick it is about. No relation: the note outlives the Brick
+  botId              String   @map("bot_id")
+  name               String
+  characterTextureId String?  @map("character_texture_id")
+  // { did: string[], learned: string[], open: string[], goodbye: string | null }: only what they ticked
+  note               Json
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  startedBricks Bot[]
+
+  @@unique([ownerId, botId])
+  @@map("brick_handovers")
+}
+
+model OwnerFact {
+  id        String   @id @default(uuid())
+  ownerId   String   @map("owner_id")
+  // What it was saved from (a night note or a correction)
+  offerId   String?  @map("offer_id") @db.VarChar(64)
+  // "saved", or "declined" once forgotten (only its hash stays)
+  state     String   @db.VarChar(10)
+  text      String?  @db.VarChar(200)
+  // SHA-256 of the text as compared (spaces and case folded)
+  textHash  String   @map("text_hash") @db.VarChar(64)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@unique([ownerId, textHash])
+  @@index([ownerId, state, createdAt])
+  @@map("owner_facts")
+}
+
 // A reminder, a schedule, a watch or a goal a person gave their Brick (game #2002). Universe's own scheduler keeps them all
 // here: no provider timer ever starts a run. `kind` is never asked of the person; the Brick works it out from their words.
 // `cadence` is one of { type: once | daily | every | none } (lib/brick-item-time.ts) and is read on the clock of `timeZone`,
@@ -1507,6 +1561,8 @@ model BrickItemRun {
   headline         String?   @db.VarChar(120)
   /// Set when that message left news for the next one, to the report's own outcome. Kept beside the report, which an older Orbit reads strictly.
   deliveredMore    String?   @map("delivered_more") @db.VarChar(10)
+  // What a run that went over the owner's chats at night left for them (universe-ux #135): [{ text, kind, fact? }]
+  notes            Json?
   /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.
   complete         Boolean   @default(false)
 
@@ -5612,4 +5668,29 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// How the owner of a Brick likes things done, kept by that Brick when they correct it (universe-ux #135)
+model BrickCorrection {
+  id        String   @id @default(uuid())
+  botId     String   @map("bot_id")
+  ownerId   String   @map("owner_id")
+  // Null once forgotten or replaced
+  text      String?  @db.VarChar(200)
+  // SHA-256 of the text as compared (spaces and case folded)
+  textHash  String   @map("text_hash") @db.VarChar(64)
+  // When the line it came from was said
+  saidAt    DateTime @map("said_at")
+  // Other chat lines that said the same words, and lines whose words no longer hold (changed since)
+  alsoSaidAt DateTime[] @default([]) @map("also_said_at")
+  goneAt     DateTime[] @default([]) @map("gone_at")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  bot   Bot  @relation(fields: [botId], references: [id], onDelete: Cascade)
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@unique([botId, ownerId, textHash])
+  @@index([botId, ownerId, updatedAt])
+  @@map("brick_corrections")
 }

@@ -27,6 +27,7 @@ import { sentCopiesOf } from '@/lib/brick-files';
  * What stays, on purpose and nothing else:
  *  - What the Brick made and a person or team owns: artifacts (Artifact rows). The Brick's name on them is replaced with a neutral line.
  *    The files it made in chats belong to the person too (they stay where the chat put them; the Brick's list of them goes).
+ *  - A handover note its owner read and saved (BrickHandover, universe-ux #145): their own note, which they can delete.
  *  - Accounting: amounts, ids and dates of what it cost, and the line of when the machine's disk stopped being billed. Never a chat, a title,
  *    a name or any text: the titles of its task receipts are replaced, and what a voice note was kept for is erased.
  *  - A retry note (BrickPurge) until the outside deletions are confirmed, and after that a bare marker with the Brick's id, for good, so a bot
