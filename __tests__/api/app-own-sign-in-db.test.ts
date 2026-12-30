@@ -40,6 +40,7 @@ import { forgetCodesEndedBefore, tellCodesEnded } from '@/lib/app-codes-ended';
 import { sealRegisterHelp } from '@/lib/app-register-help';
 import { readConnectPage } from '@/lib/app-connect-page';
 import { readOwnSignIn } from '@/lib/app-own-sign-in';
+import { ownSignIns } from '@/lib/app-own-sign-in-read';
 import { POST as registerHelp } from '@/app/api/me/apps/register-help/route';
 import { checkAppUse, createConnection, grantToBrick, listConnections } from '@/lib/app-connections';
 import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
@@ -804,6 +805,8 @@ run('an App with its own sign-in, in a real database', () => {
     }
     // The row an early off leaves behind reads as nothing saved, and the sign-in can be turned on over it
     expect((await readOwnSignIn(KEY))).toMatchObject({ on: false, address: '', hasClient: false });
+    expect((await ownSignIns([KEY])).has(KEY)).toBe(false);
+    expect((await demandReport(30)).apps.map((app) => app.key)).not.toContain(KEY);
     appAnswers();
     expect((await turnOn()).body.on).toBe(true);
   });
