@@ -24,6 +24,18 @@ export const answerTopicSchema = z
   .object({ topic: answerTopicNameSchema, length: z.enum(['short', 'full']) })
   .strict();
 export const answerTopicsSchema = z.array(answerTopicSchema).max(ANSWER_TOPICS_MAX);
+/**
+ * A room bot's whole config as a save sends it: how much it says is one of the three, the rest is the bot's own. "any" was
+ * saved by the older screen, which sends it back with everything else: it reads as not said.
+ */
+export const roomBehaviorConfigSchema = z
+  .record(z.string(), z.any())
+  .transform((config) => Object.fromEntries(Object.entries(config).filter(([key, value]) => key !== 'answerLength' || value !== 'any')))
+  .superRefine((config, ctx) => {
+  if (config.answerLength !== undefined && !answerLengthSchema.safeParse(config.answerLength).success) {
+    ctx.addIssue({ code: 'custom', path: ['answerLength'], message: `answerLength must be one of: ${ANSWER_LENGTHS.join(', ')}` });
+  }
+  });
 export const answerSettingSchema = z
   .object({ length: answerLengthSchema.nullable(), topics: answerTopicsSchema })
   .strict();
