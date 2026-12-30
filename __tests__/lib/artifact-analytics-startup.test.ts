@@ -6,6 +6,10 @@ jest.mock('@/lib/funding/instant-funds', () => ({ wireInstantFunds: jest.fn() })
 jest.mock('@/lib/provider-apps/connect-kind', () => ({ freezeConnectKinds: jest.fn(async () => {}) }));
 jest.mock('@/lib/workbench/timer', () => ({ startCodeJobSweep: jest.fn() }));
 jest.mock('@/lib/discover-sweep', () => ({ startDiscoverSweep: jest.fn() }));
+// register() also starts these long-lived workers. Keep them in the same test boundary as the other sweeps.
+jest.mock('@/lib/discover-case-alerts', () => ({ startDiscoverCaseAlerts: jest.fn() }));
+jest.mock('@/lib/library-sweep', () => ({ startLibrarySweep: jest.fn() }));
+jest.mock('@/lib/forget-notes-sweep', () => ({ startForgetNotesSweep: jest.fn() }));
 
 it('logs one missing-key notice at startup, never the key', async () => {
   const env = process.env;
