@@ -64,3 +64,31 @@ it('says when the list could not be read again, and keeps the switches held unti
   expect(onDevice('Bo').getAttribute('aria-checked')).toBe('true');
   expect(onDevice('Cy').disabled).toBe(false);
 });
+
+it('reads the list again when the answer to a save is lost, so the next change keeps what was saved', async () => {
+  const after = held();
+  authenticatedFetch
+    .mockResolvedValueOnce(answer(listOf(['Ana'])))
+    .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    .mockReturnValueOnce(after.promise)
+    .mockResolvedValue(answer(listOf(['Ana', 'Bo', 'Cy'])));
+  render(<DevicesPage />);
+  await act(async () => undefined);
+
+  await act(async () => void fireEvent.click(onDevice('Bo')));
+  expect(onDevice('Cy').disabled).toBe(true);
+  await after.give(answer(listOf(['Ana', 'Bo'])));
+
+  await act(async () => void fireEvent.click(onDevice('Cy')));
+  expect(sent()).toEqual([{ botIds: ['Ana', 'Bo'] }, { botIds: ['Ana', 'Bo', 'Cy'] }]);
+});
+
+it('keeps the switches held when a save and the read after it both fail', async () => {
+  authenticatedFetch.mockResolvedValueOnce(answer(listOf(['Ana']))).mockRejectedValue(new TypeError('Failed to fetch'));
+  render(<DevicesPage />);
+  await act(async () => undefined);
+
+  await act(async () => void fireEvent.click(onDevice('Bo')));
+  expect(onDevice('Cy').disabled).toBe(true);
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+});
