@@ -131,9 +131,30 @@ async function main() {
       assert.deepEqual(record.toRoute, route);
       assert(!('files' in record || 'claim' in record || 'matrixUserId' in record));
       const pending = (await poll()).notice!;
+      assert.equal(pending.forgotten, undefined);
       assert.equal((await poll()).notice, null, 'cannot concurrently deliver');
       await expire(work.id);
       await mustFail({ op: 'deliver', id: work.id, claim: pending.claim });
+      // A Forget since the job was asked is said with every offer of the outcome, whichever way it was recorded and with either Brick
+      const forgottenNow = async () => {
+        const offered = (await poll()).notice!;
+        await expire(work.id);
+        return offered.forgotten ?? false;
+      };
+      const earlier = new Date(Date.now() - 60_000);
+      await prisma.botMemoryForget.create({ data: { botId: fromId, userUuid: userId, createdAt: earlier } });
+      await prisma.botMemoryForget.create({ data: { botId: fromId, userUuid: 'someone-else' } });
+      assert.equal(await forgottenNow(), false, 'an earlier Forget, or another person\'s, leaves the outcome to be kept');
+      const whole = await prisma.botMemoryForget.create({ data: { botId: fromId, userUuid: userId } });
+      assert.equal(await forgottenNow(), true);
+      await prisma.botMemoryForget.delete({ where: { id: whole.id } });
+      const done = await prisma.botMemoryForgetDone.create({ data: { botId: toId, userUuid: null, doneAt: new Date(), number: 1 } });
+      assert.equal(await forgottenNow(), true);
+      await prisma.botMemoryForgetDone.delete({ where: { id: done.id } });
+      const item = await prisma.botMemoryItemForget.create({ data: { botId: fromId, userUuid: userId, itemKey: 'a'.repeat(64), kind: 'fact' } });
+      assert.equal(await forgottenNow(), true);
+      await prisma.botMemoryItemForget.delete({ where: { id: item.id } });
+      await prisma.botMemoryForget.deleteMany({ where: { botId: fromId } });
       await receipt(null);
       assert.equal(await deleteWorkRecord(ownerId, work.id), true);
       assert.equal(await readWorkRecord(ownerId, work.id), null);

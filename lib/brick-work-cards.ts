@@ -10,6 +10,8 @@ import { windowStart } from './reply-limits';
 import { goalsRoom, MAX_TRIES } from './brick-items';
 import { cancelWorkActions, sweepWorkActions } from './bot-actions';
 import { privatePeers, privateStarter, workOwner } from './brick-work-access';
+import { FORGET_NOTE_KEPT_MS } from './bot-memory-person';
+import { storedPlayerId } from './player-id';
 import type { WorkCommand, WorkFile, WorkNotice, WorkRoute, WorkRun } from './brick-work-contract';
 
 type Tx = Prisma.TransactionClient;
@@ -31,7 +33,7 @@ async function lock(tx: Tx, id: string) {
 }
 
 async function currentOwner(tx: Tx, row: Card) {
-  const owner = await tx.user.findUnique({ where: { id: row.ownerId }, select: { uuid: true, matrixChatId: true, isGuest: true } });
+  const owner = await tx.user.findUnique({ where: { id: row.ownerId }, select: { uuid: true, email: true, matrixChatId: true, isGuest: true } });
   return owner && !owner.isGuest && owner.matrixChatId === row.matrixUserId ? owner : null;
 }
 
@@ -304,6 +306,27 @@ async function cleared(tx: Tx, input: Extract<WorkCommand, { op: 'cleared' }>) {
   return accepted;
 }
 
+/** A Forget's time is written by the database and a job's by this server: a Forget this close before the ask counts too. */
+const FORGET_CLOCK_MARGIN_MS = 5_000;
+
+/**
+ * The bot server writes an outcome into the starting Brick's memory. A Forget of this person, with either Brick, since the
+ * job was asked means it must not. Said with every offer of the outcome, so it stands across a retry and another bot server.
+ */
+async function forgottenSinceAsked(tx: Tx, row: Card, owner: { uuid: string; email: string | null }) {
+  // The notes of reported Forgets are swept after a while: an older job's outcome cannot be told apart, so it is not kept
+  if (Date.now() - row.createdAt.getTime() >= FORGET_NOTE_KEPT_MS) return true;
+  const since = new Date(row.createdAt.getTime() - FORGET_CLOCK_MARGIN_MS);
+  const botId = { in: [row.fromId, row.toId] };
+  const theirs = [...new Set([owner.uuid, storedPlayerId(owner.uuid), ...(owner.email ? [owner.email] : [])])];
+  const whole = { botId, OR: [{ userUuid: { in: theirs } }, { userUuid: null }] };
+  return !!(
+    (await tx.botMemoryForget.findFirst({ where: { ...whole, createdAt: { gte: since } }, select: { id: true } })) ??
+    (await tx.botMemoryForgetDone.findFirst({ where: { ...whole, doneAt: { gte: since } }, select: { id: true } })) ??
+    (await tx.botMemoryItemForget.findFirst({ where: { botId, userUuid: { in: theirs }, createdAt: { gte: since } }, select: { id: true } }))
+  );
+}
+
 async function noticeFor(tx: Tx, row: Card): Promise<WorkNotice | null> {
   const { id, claim, fromId, matrixUserId, roomId, status, answer, reason, effects, toName, ask } = row;
   if (!claim || row.deliveredAt || !isOutcome(status)) return null;
@@ -312,7 +335,8 @@ async function noticeFor(tx: Tx, row: Card): Promise<WorkNotice | null> {
   const owner = await currentOwner(tx, row);
   if (!owner) return null;
   // The name and the request word the end line; the owner's own id is what the chat's memory is kept under.
-  const destination = { id, claim, fromId, matrixUserId, roomId, effects, userId: owner.uuid, toName, ask };
+  const forgotten = await forgottenSinceAsked(tx, row, owner);
+  const destination = { id, claim, fromId, matrixUserId, roomId, effects, userId: owner.uuid, toName, ask, ...(forgotten ? { forgotten: true as const } : {}) };
   if (!available && status === 'answered') return { ...destination, status: 'ended', reason: 'access', answer: null };
   return { ...destination, status, answer, reason };
 }
