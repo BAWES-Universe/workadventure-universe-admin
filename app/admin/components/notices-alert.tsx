@@ -6,6 +6,7 @@ import { Bell, ChevronRight, KeyRound, LogIn, Loader2, Unplug, X } from 'lucide-
 import { authenticatedFetch } from '@/lib/client-auth';
 import { announceAttentionChanged } from './shell/attention-badge';
 import { describeToolSignIn, type ToolSignInNoticeData } from '@/lib/tool-signin-words';
+import { noteSignInStarted } from '@/lib/sign-in-return-client';
 
 interface Notice {
   id: string;
@@ -85,6 +86,7 @@ export function NoticesAlert() {
       if (!response.ok) throw new Error('start failed');
       const { authorizeUrl } = (await response.json()) as { authorizeUrl?: string };
       if (!authorizeUrl) throw new Error('no sign-in address');
+      noteSignInStarted(authorizeUrl);
       popup.location.href = authorizeUrl;
       pollRef.current = setInterval(() => {
         if (!popup.closed) return;

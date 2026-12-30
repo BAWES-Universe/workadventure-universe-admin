@@ -1,6 +1,6 @@
 import type { LinkAnswer } from '@/lib/app-adapter/types';
 import { linkJson } from '@/lib/app-adapter/link-json';
-import { BATCH_TOOL } from '@/lib/workbench/values';
+import { BATCH_TOOL, CONNECTION_TOOLS } from '@/lib/workbench/values';
 import type { ActionJudge, ActionVerdict } from '@/lib/app-actions/grant';
 
 /**
@@ -46,6 +46,21 @@ export function toolsOfCall(name: string, args: unknown, depth = 0): string[] {
 export function actionsOfCall(name: string, args: unknown, depth = 0): string[] {
   return toolsOfCall(name, args, depth).filter((tool) => !runsNoAction(tool));
 }
+
+/** Whether a call would start or wait for a sign-in from inside the link: the tool itself, or a batch that holds it at any depth. */
+export function touchesConnectionTools(name: string, args: unknown): boolean {
+  return toolsOfCall(name, args).some((tool) => CONNECTION_TOOLS.includes(tool.toUpperCase()));
+}
+
+/** Whether a call holds a batch whose list of steps cannot be read: what it would run is not known. */
+export function unreadableBatch(name: string, args: unknown): boolean {
+  return toolsOfCall(name, args).some((tool) => tool.toUpperCase() === BATCH_TOOL);
+}
+
+export const UNREADABLE_BATCH_WORDS = 'That batch of steps could not be read, so nothing in it ran. Send the steps one at a time.';
+
+/** The words a Brick reads when it asks an App link to start or wait for a sign-in. */
+export const CONNECT_ON_PAGE_WORDS = 'An App cannot be connected from here. Tell the person to open Apps in Universe and connect it there.';
 
 /** The actions of a call that are Off for this Brick, each once, in the order they were asked. */
 export function offActions(judge: ActionJudge, slugs: readonly string[]): ActionVerdict[] {

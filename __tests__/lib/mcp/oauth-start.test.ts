@@ -66,6 +66,12 @@ describe('the sign-in return goes back to Orbit’s public address, not the one 
     expect(stateOf(result.authorizeUrl).redirectUrl).toBe(opener);
   });
 
+  it('knows an allowed opener though the setting carries a space and a trailing slash', () => {
+    process.env.CORS_ALLOWED_ORIGINS = 'https://other.example.test, https://play.example.test/';
+    const result = startOAuth({ request: new NextRequest('https://localhost:3333/api/x?redirectUrl=https%3A%2F%2Fplay.example.test%2Froom'), oauthConfig: { clientId: 'c', authorizeUrl: 'https://auth.example.test/a', scopes: 'read' }, serverUrl: null, fallbackPath: '/done', state: { botId: 'b' } });
+    expect(result.ok && stateOf(result.authorizeUrl).redirectUrl).toBe('https://play.example.test/room');
+  });
+
   it('falls back to Orbit’s public address, never localhost, for an opener that is not allowed', () => {
     process.env.CORS_ALLOWED_ORIGINS = 'https://play.example.test';
     const result = behindProxy('https://evil.test/x');

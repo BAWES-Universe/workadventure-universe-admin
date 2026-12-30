@@ -4,7 +4,7 @@ import { linkJson } from '@/lib/app-adapter/link-json';
 import type { LinkAnswer } from '@/lib/app-adapter/types';
 import { cancelCodeJob, getCodeJob, startCodeJob, type JobView, type ReadRunner } from '@/lib/workbench/executor';
 import { getCodeJobLimits, getCodeJobPause } from '@/lib/workbench/state';
-import { BATCH_TOOL, type CodeJobReason, CODE_JOB_TOOLS, SANDBOX_TOOLS, TOOL_CANCEL, TOOL_RESULT, TOOL_START, filledLimits } from '@/lib/workbench/values';
+import { BATCH_TOOL, type CodeJobReason, CODE_JOB_TOOLS, CONNECTION_TOOLS, SANDBOX_TOOLS, TOOL_CANCEL, TOOL_RESULT, TOOL_START, filledLimits } from '@/lib/workbench/values';
 
 /**
  * Code jobs on an App's link. The bot server only knows how to list an App's tools and call one, so a code job is offered the same way:
@@ -93,7 +93,7 @@ export const sandboxRefusal = (id: unknown): LinkAnswer =>
   toolText(id, `This App does not run code itself. To run code, use ${TOOL_START}.`, true);
 
 /**
- * A tools/list answer from an App with the provider's sandbox tools taken out and the code job tools added (on the first page only, and only when
+ * A tools/list answer from an App with the provider's sandbox and sign-in tools taken out and the code job tools added (on the first page only, and only when
  * code jobs can run). An answer that cannot be read is passed on as it is (nothing is added), never turned into an error.
  */
 export async function withCodeJobTools(answer: LinkAnswer, id: unknown, firstPage: boolean): Promise<LinkAnswer> {
@@ -101,7 +101,8 @@ export async function withCodeJobTools(answer: LinkAnswer, id: unknown, firstPag
   const parsed = linkJson(answer.body, typeof id === 'number' || typeof id === 'string' ? id : undefined);
   if (!parsed || !isObject(parsed.result) || !Array.isArray((parsed.result as { tools?: unknown }).tools)) return answer;
   const result = parsed.result as { tools: unknown[] } & Record<string, unknown>;
-  const kept = result.tools.filter((tool) => !(isObject(tool) && typeof tool.name === 'string' && SANDBOX_TOOLS.includes(tool.name.trim().toUpperCase())));
+  const refused = [...SANDBOX_TOOLS, ...CONNECTION_TOOLS];
+  const kept = result.tools.filter((tool) => !(isObject(tool) && typeof tool.name === 'string' && refused.includes(tool.name.trim().toUpperCase())));
   const ours = firstPage && (await codeJobsAvailable()) ? codeJobTools() : [];
   const have = new Set(kept.map((tool) => (isObject(tool) && typeof tool.name === 'string' ? tool.name : '')));
   const tools = [...kept, ...ours.filter((tool) => !have.has(tool.name))];

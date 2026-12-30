@@ -11,8 +11,7 @@ import * as authSession from '@/lib/auth-session';
 /**
  * An app lent by someone else (or a universe's own) is handled only by whoever manages the app itself, never by a bot's manager
  * alone. The sign-in start already said so; the connection test did not, and a test uses the lender's sign-in and may renew their
- * token. And the admin token, which is no person, must not start a sign-in on a connection: its return is refused, and starting it
- * replaced the sign-in the owner may be in the middle of.
+ * token. And the admin token, which is no person, starts no sign-in at all: only the person who started one can finish it.
  */
 
 jest.mock('@/lib/db', () => ({
@@ -100,11 +99,11 @@ describe('starting a sign-in with the admin token', () => {
   it('is refused for an app on a connection, and leaves the owner’s pending sign-in alone', async () => {
     getSessionUser.mockResolvedValue(null);
     const response = await startSignIn({ authorization: 'Bearer admin-secret' });
-    expect(response.status).toBe(403);
+    expect(response.status).toBe(401);
     expect(beginConnectionSignIn).not.toHaveBeenCalled();
   });
 
-  it('still works for a bot’s own app (no connection, nothing to replace)', async () => {
+  it('is refused for a bot’s own app too: only a person can finish a sign-in', async () => {
     getSessionUser.mockResolvedValue(null);
     findUnique.mockResolvedValue({
       id: SERVER_ID,
@@ -117,7 +116,7 @@ describe('starting a sign-in with the admin token', () => {
       bot: grant.bot,
     });
     const response = await startSignIn({ authorization: 'Bearer admin-secret' });
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(401);
     expect(beginConnectionSignIn).not.toHaveBeenCalled();
   });
 });

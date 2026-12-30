@@ -10,11 +10,12 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => moc
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test' }));
 
 import { prisma } from '@/lib/db';
-import { setAdapterForTests, type LinkAnswer, type ReadyMadeAdapter } from '@/lib/app-adapter';
+import { setAdapterForTests, AdapterError, type LinkAnswer, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { saveReadyMadeApps, forgetOverrides } from '@/lib/app-adapter/settings';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
 import { GET as listReadyMade, POST as connectReadyMadeApp } from '@/app/api/me/apps/ready-made/route';
+import { POST as finishReadyMade } from '@/app/api/me/apps/ready-made/finish/route';
 import { GET as adminGet, PUT as adminPut } from '@/app/api/admin/ready-made-apps/route';
 import { GET as offerable } from '@/app/api/bots/[id]/apps/offerable/route';
 import { GET as listServers } from '@/app/api/bots/[id]/mcp-servers/route';
@@ -182,6 +183,44 @@ run('ready-made apps through the adapter, in a real database', () => {
     expect((await again.json()).id).toBe(body.id);
     expect(await prisma.appConnection.count({ where: { ownerId: sara } })).toBe(1);
     expect(adapter.startConnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('finishes a sign-in the provider holds only for the person it was started for, taken from their session', async () => {
+    const adapter = fake();
+    const completeAuth = jest.fn(async ({ person }: { person: string; sessionUri: string }) => {
+      if (person !== sara) throw new AdapterError('provider', 'Provider answered 400', 400);
+      return { providerAccountId: `ca_${tag}` };
+    });
+    setAdapterForTests({ ...adapter, completeAuth });
+    await list();
+    asSara();
+    const made = await (await connect()).json();
+    const finish = () => finishReadyMade(request('/api/me/apps/ready-made/finish', { method: 'POST', body: { sessionUri: 'urn:session:1', userId: sara } }));
+    const confirmed = async () => (await prisma.appConnection.findUniqueOrThrow({ where: { id: made.id } })).providerConfirmedAt;
+
+    mockUser.current = { id: omar, email: `omar-${tag}@example.test` };
+    expect((await finish()).status).toBe(404);
+    expect(completeAuth).toHaveBeenLastCalledWith({ person: omar, sessionUri: 'urn:session:1' });
+    expect(await confirmed()).toBeNull();
+
+    asSara();
+    const done = await finish();
+    expect([done.status, await done.json()]).toEqual([200, { id: made.id }]);
+    expect(await confirmed()).not.toBeNull();
+
+    mockUser.current = null;
+    expect((await finish()).status).toBe(401);
+    // A sign-in with no connection here (started some other way, or replaced by a newer one) is not found, and its account is removed
+    const dropConnectedAccount = jest.fn(async () => {});
+    setAdapterForTests({ ...adapter, dropConnectedAccount, completeAuth: async () => ({ providerAccountId: `ca_elsewhere_${tag}` }) });
+    asSara();
+    expect((await finish()).status).toBe(404);
+    expect(dropConnectedAccount).toHaveBeenCalledWith(`ca_elsewhere_${tag}`);
+    expect(await confirmed()).not.toBeNull();
+    // A provider that does not hold sign-ins has nothing to finish
+    setAdapterForTests(adapter);
+    asSara();
+    expect((await finish()).status).toBe(404);
   });
 
   it('does not read as connected until the provider says the sign-in finished, and a repeat tap starts it again', async () => {

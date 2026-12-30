@@ -26,6 +26,7 @@ import {
 import { EmptyCard, Figure, Figures, LoadError, LoadingRows, PageHeader, SectionHeader, SettingSwitch } from '../../../components/ds';
 import { Pill } from '../../bots-ui';
 import { resultFromTestAnswer, summarizeTestResult, type McpTestResult } from '@/lib/mcp/test-result';
+import { noteSignInStarted } from '@/lib/sign-in-return-client';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -443,6 +444,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
       const authorizeUrl = data.authorizeUrl;
 
       // Open OAuth popup
+      noteSignInStarted(authorizeUrl);
       const popup = window.open(authorizeUrl, 'oauth-popup', 'width=600,height=700');
       if (!popup) {
         throw new Error('Popup blocked. Please allow popups for this site.');

@@ -1343,12 +1343,12 @@ run('every App the provider lists, in a real database', () => {
       adapter.use.mockClear();
       // The link's own tools inside a batch are not this App's either (its search, its connection steps): refused with the rest
       const withLinkTool = await runApp(
-        serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'COMPOSIO_MANAGE_CONNECTIONS', arguments: {} }] }, callId: `call-${randomUUID()}` }),
+        serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'COMPOSIO_SEARCH_TOOLS', arguments: {} }] }, callId: `call-${randomUUID()}` }),
       );
       expect(await withLinkTool.json()).toMatchObject({ ok: false, data: { notThisApp: true } });
       expect(adapter.use).not.toHaveBeenCalled();
       const empty = await runApp(serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: 'COMPOSIO_MULTI_EXECUTE_TOOL', arguments: {}, callId: `call-${randomUUID()}` }));
-      expect(await empty.json()).toMatchObject({ ok: false, data: { notThisApp: true } });
+      expect(await empty.json()).toMatchObject({ ok: false, data: { error: expect.stringContaining('could not be read') } });
       expect(adapter.use).not.toHaveBeenCalled();
       // The same through the App's link: another App's action, alone or in a batch, is refused before it is counted or sent; its own runs
       const counted = await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } });
@@ -1357,14 +1357,23 @@ run('every App the provider lists, in a real database', () => {
       for (const [name, args] of [
         ['GMAIL_FETCH_EMAILS', {}],
         ['COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'GMAIL_FETCH_EMAILS', arguments: {} }] }],
-        ['COMPOSIO_MANAGE_CONNECTIONS', {}],
-        ['COMPOSIO_WAIT_FOR_CONNECTIONS', {}],
         ['COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'COMPOSIO_SEARCH_TOOLS', arguments: {} }] }],
       ] as const) {
         const refused = await viaLink(name, args);
         expect(refused.status).toBe(200);
         expect(await refused.text()).toContain('on this App’s list');
       }
+      // Nothing starts or waits for a sign-in from a link, alone or in a batch, or as a use
+      for (const [name, args] of [
+        ['COMPOSIO_MANAGE_CONNECTIONS', {}],
+        ['COMPOSIO_WAIT_FOR_CONNECTIONS', {}],
+        ['COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'HACKERNEWS_GET_ITEM', arguments: {} }, { tool_slug: 'COMPOSIO_MANAGE_CONNECTIONS', arguments: {} }] }],
+      ] as const) {
+        expect(await (await viaLink(name, args)).text()).toContain('cannot be connected from here');
+        const asUse = await runApp(serviceRequest('/api/ready-made/use', { botId: saraBrick, serverId: grant.id, requesterKey: `sara-${tag}`, tool: name, arguments: args, callId: `call-${randomUUID()}` }));
+        expect(await asUse.json()).toMatchObject({ ok: false, data: { error: expect.stringContaining('cannot be connected from here') } });
+      }
+      expect(adapter.use).not.toHaveBeenCalled();
       expect(adapter.callLink).not.toHaveBeenCalled();
       expect(await prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use' } })).toBe(counted);
       expect((await viaLink('HACKERNEWS_GET_ITEM')).status).toBe(200);

@@ -44,7 +44,9 @@ import { GET as signInStart } from '@/app/api/me/apps/[connectionId]/sign-in/rou
 import { GET as listServers } from '@/app/api/bots/[id]/mcp-servers/route';
 import { PATCH as patchServer, DELETE as deleteServer } from '@/app/api/bots/[id]/mcp-servers/[serverId]/route';
 import { POST as checkUse } from '@/app/api/bots/[id]/mcp-servers/[serverId]/use/route';
-import { GET as signInReturn } from '@/app/api/oauth/mcp-callback/route';
+import { GET as returnAddress } from '@/app/api/oauth/mcp-callback/route';
+import { POST as finishSignIn } from '@/app/api/me/apps/sign-in/finish/route';
+import { returnAndFinish } from '../helpers/sign-in-return';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -521,6 +523,33 @@ run('apps a person connects once, in a real database', () => {
     expect(await takeSignInNonce(connection.id, second)).toBe(true);
     expect(await takeSignInNonce(connection.id, second)).toBe(false);
     expect(await takeSignInNonce(connection.id, undefined)).toBe(false);
+  });
+
+  const signInReturn = (req: NextRequest) => returnAndFinish(req, (userId) => (mockUser.current = { id: userId }));
+
+  it('saves nothing from the return address alone, and nobody but the person who started a sign-in can finish it', async () => {
+    const connection = await newOAuthApp(sara);
+    mockUser.current = { id: sara };
+    const started = await (await signInStart(request(`/api/me/apps/${connection.id}/sign-in`), params({ connectionId: connection.id }))).json();
+    const state = new URL(started.authorizeUrl).searchParams.get('state')!;
+    global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'signed-in', refresh_token: 'r', expires_in: 3600 }), { status: 200 })) as unknown as typeof fetch;
+    const stored = async () => JSON.parse(decryptApiKey((await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).authConfig!)) as { accessToken?: string };
+
+    // The return address alone saves nothing and spends nothing
+    const back = await returnAddress(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(state)}`));
+    expect(back.headers.get('location')).toContain('oauth=finish');
+    const finish = () => finishSignIn(request('/api/me/apps/sign-in/finish', { method: 'POST', body: { state, code: 'abc' } }));
+    mockUser.current = { id: omar };
+    expect((await finish()).status).toBe(404);
+    mockUser.current = null;
+    expect((await finish()).status).toBe(401);
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect((await stored()).accessToken).toBeUndefined();
+
+    // The person who started it finishes it
+    mockUser.current = { id: sara };
+    expect(await (await finish()).json()).toEqual({ id: connection.id });
+    expect((await stored()).accessToken).toBe('signed-in');
   });
 
   it('signs in through the app’s own page once for every Brick, and refuses a replayed or stale return', async () => {
