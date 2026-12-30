@@ -53,8 +53,7 @@ export const universeFiles = (skill: UniverseSkill) => [{ path: 'SKILL.md', text
  */
 export function asReleased<T extends { source: string; name: string; title?: string; description?: string; files?: unknown }>(row: T): T[] {
   if (row.source !== 'universe') return [row];
-  // A taught skill that takes its name moves it to the next free one (`-2`)
-  const skill = universeSkill(row.name) ?? universeSkill(row.name.replace(/-\d+$/, ''));
+  const skill = universeSkill(row.name);
   if (!skill) return [];
   return [
     {

@@ -197,20 +197,23 @@ async function freeName(tx: Prisma.TransactionClient, botId: string, name: strin
 
 async function addOwn(botId: string, data: { name: string; title: string; description: string; source: SkillSource; files: SkillFile[] }): Promise<'added' | 'full'> {
   return prisma.$transaction(async (tx) => {
-    // Nothing is replaced unseen. Their own newer steps for the same job, or the same Universe skill again, take its place; any other
-    // skill that has the name stays, under the next free one. A taught job is the same only by its whole title: its name keeps Latin
-    // letters alone, so titles in other letters can share one
+    // Nothing is replaced unseen. Their own newer steps for the same job, or the same Universe skill again, take its place; of two
+    // other skills with one name, both stay and one takes the next free one. A taught job is the same only by its whole title: its
+    // name keeps Latin letters alone, so titles in other letters can share one
     const same = data.source === 'taught' ? { title: data.title } : { name: data.name };
     await dropWithdrawn(tx, botId);
     const mine = await tx.brickSkill.findFirst({ where: { botId, status: 'added', source: data.source, ...same }, select: { id: true, name: true } });
     // Said before anything is changed: a full list is left exactly as it was
     if (!mine && (await tx.brickSkill.count({ where: { botId, status: 'added' } })) >= MAX_SKILLS) return 'full';
+    let name = mine?.name ?? data.name;
     if (mine) await tx.brickSkill.delete({ where: { id: mine.id } });
     else {
-      const other = await tx.brickSkill.findFirst({ where: { botId, name: data.name, status: 'added' }, select: { id: true } });
-      if (other) await tx.brickSkill.update({ where: { id: other.id }, data: { name: await freeName(tx, botId, data.name) } });
+      const other = await tx.brickSkill.findFirst({ where: { botId, name, status: 'added' }, select: { id: true, source: true } });
+      // One from Universe is known by its name, so it keeps it and the newcomer moves
+      if (other?.source === 'universe') name = await freeName(tx, botId, name);
+      else if (other) await tx.brickSkill.update({ where: { id: other.id }, data: { name: await freeName(tx, botId, name) } });
     }
-    await tx.brickSkill.create({ data: { ...data, name: mine?.name ?? data.name, botId, files: data.files as unknown as Prisma.InputJsonValue, status: 'added' } });
+    await tx.brickSkill.create({ data: { ...data, name, botId, files: data.files as unknown as Prisma.InputJsonValue, status: 'added' } });
     return 'added';
   });
 }
