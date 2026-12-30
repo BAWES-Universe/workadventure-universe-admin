@@ -122,6 +122,13 @@ async function showToAccount(invitation: EmailInvitation): Promise<void> {
   notifyInvitation(accounts[0], universe);
 }
 
+/** In the app for whoever has the address, and by email. Sent again, someone who already has it in the app is not told twice. */
+async function showAndDeliver(invitation: EmailInvitation, token: string, settings: Ready): Promise<void> {
+  // Showing it in the app never stands in the way of the email
+  await showToAccount(invitation).catch((error) => console.error('[EmailInvitation] Not shown in the app:', error));
+  await deliverOrMark(invitation, token, settings);
+}
+
 /** The answer has already gone, so anything that stops the email is written on the row, where the inviter sees it. */
 async function deliverOrMark(invitation: EmailInvitation, token: string, settings: Ready): Promise<void> {
   try {
@@ -212,11 +219,7 @@ export async function createEmailInvitation(
       },
     });
   });
-  await afterAnswer(async () => {
-    // Showing it in the app never stands in the way of the email
-    await showToAccount(invitation).catch((error) => console.error('[EmailInvitation] Not shown in the app:', error));
-    await deliverOrMark(invitation, token, settings);
-  });
+  await afterAnswer(() => showAndDeliver(invitation, token, settings));
   return invitation;
 }
 
@@ -245,7 +248,7 @@ export async function sendAgain(
     return changed.count === 1 ? tx.emailInvitation.findUniqueOrThrow({ where: { id: invitation.id } }) : null;
   });
   if (!next) return false;
-  await afterAnswer(() => deliverOrMark(next, token, settings));
+  await afterAnswer(() => showAndDeliver(next, token, settings));
   return true;
 }
 

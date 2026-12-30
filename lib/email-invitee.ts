@@ -6,6 +6,16 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { acceptEmailInvitation, isExpired, openedBy, shownWorldId, waitingFor } from '@/lib/email-invitations';
 
+/** The ones openedInvitationRows would show, for a count: one whose every world is gone has nothing left to answer. */
+export async function openedInvitationIds(userId: string): Promise<string[]> {
+  const rows = await prisma.emailInvitation.findMany({
+    where: waitingFor(userId),
+    select: { id: true, universeId: true, allWorlds: true, worldIds: true },
+  });
+  const worlds = await Promise.all(rows.map((row) => shownWorldId(prisma, row)));
+  return rows.filter((_, index) => worlds[index] !== null).map((row) => row.id);
+}
+
 /** The rows of GET /api/memberships/invitations for invitations opened from an email. */
 export async function openedInvitationRows(userId: string) {
   const rows = await prisma.emailInvitation.findMany({

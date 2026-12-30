@@ -14,6 +14,7 @@ jest.mock('@/lib/email-send', () => ({ ...jest.requireActual('@/lib/email-send')
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { sendEmail, type Email } from '@/lib/email-send';
+import { notifyInvitation } from '@/lib/push-messages';
 import { ensureBuiltInRoles } from '@/lib/roles';
 import { joinUniverse } from '@/lib/universe-members';
 import { claimForVerifiedAddress, emailHash } from '@/lib/email-invitations';
@@ -26,6 +27,7 @@ import { GET as myInvitations } from '@/app/api/memberships/invitations/route';
 import { GET as invitationDetail } from '@/app/api/memberships/invitations/[id]/route';
 import { POST as accept } from '@/app/api/memberships/invitations/[id]/accept/route';
 import { POST as decline } from '@/app/api/memberships/invitations/[id]/reject/route';
+import { GET as attention } from '@/app/api/me/attention/route';
 import { POST as stop } from '@/app/api/email/stop/route';
 import { POST as report } from '@/app/api/email/report/route';
 import { POST as events } from '@/app/api/email/events/route';
@@ -34,6 +36,7 @@ import * as settingsRoute from '@/app/api/admin/invitation-emails/route';
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const session = getSessionUser as jest.Mock;
 const mail = sendEmail as jest.Mock;
+const notified = notifyInvitation as jest.Mock;
 
 const tag = randomUUID().slice(0, 8);
 const address = (name: string) => `${name}-${tag}@example.test`;
@@ -97,6 +100,7 @@ run('invitations by email (real database)', () => {
 
   beforeEach(() => {
     mail.mockReset();
+    notified.mockReset();
     mail.mockImplementation(async () => ({ ok: true, id: randomUUID() }));
   });
 
@@ -261,6 +265,40 @@ run('invitations by email (real database)', () => {
     const again = await invite(address('cased'));
     expect(again.status).toBe(201);
     expect((await prisma.emailInvitation.findUniqueOrThrow({ where: { id: again.body.invitation.id } })).claimedByUserId).toBeNull();
+  });
+
+  it('shows one sent again after it expired to an account made meanwhile, and tells them once', async () => {
+    const { id } = await invited(address('renewed'));
+    await prisma.emailInvitation.update({ where: { id }, data: { expiresAt: new Date(Date.now() - 1000) } });
+    const user = await prisma.user.create({
+      data: { uuid: `renewed-${tag}`, email: address('renewed'), name: 'renewed', signInEmail: address('renewed'), signInEmailVerified: true },
+    });
+    people.renewed = user.id;
+    // Signing in passes over an expired one
+    await claimForVerifiedAddress(user.id, address('renewed'));
+    expect((await call('renewed', myInvitations)).body.invitations).toEqual([]);
+    expect(notified).not.toHaveBeenCalled();
+
+    const sendAgain = () => call('owner', one.POST, { params: { invitationId: id }, body: {} });
+    expect((await sendAgain()).status).toBe(200);
+    expect((await call('renewed', myInvitations)).body.invitations.map((row: { id: string }) => row.id)).toEqual([id]);
+    expect(notified.mock.calls).toEqual([[expect.objectContaining({ id: user.id }), { id: universeId, name: 'Email test' }]]);
+    expect((await sendAgain()).status).toBe(200);
+    expect(notified).toHaveBeenCalledTimes(1);
+    expect(mail).toHaveBeenCalledTimes(3);
+  });
+
+  it('counts for attention only what the list shows, also after every world it named is gone', async () => {
+    const world = await prisma.world.create({ data: { universeId, slug: `gone-${tag}`, name: 'gone' } });
+    const user = await prisma.user.create({
+      data: { uuid: `badge-${tag}`, email: address('badge'), name: 'badge', signInEmail: address('badge'), signInEmailVerified: true },
+    });
+    people.badge = user.id;
+    await invited(address('badge'), 'owner', { worlds: { allWorlds: false, worldIds: [world.id] } });
+    const seen = async () => [(await call('badge', attention)).body.invitations, (await call('badge', myInvitations)).body.invitations.length];
+    expect(await seen()).toEqual([1, 1]);
+    await prisma.world.delete({ where: { id: world.id } });
+    expect(await seen()).toEqual([0, 0]);
   });
 
   it('takes _ in an address as itself, never as any character', async () => {
