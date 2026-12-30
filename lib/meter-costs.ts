@@ -106,7 +106,7 @@ export interface AskedRow {
   name: string;
   woka: string[];
   askedAt: string;
-  category?: 'apps' | 'computer';
+  category?: 'apps' | 'computer' | 'replies' | 'storage';
   askedByBrick?: string;
 }
 
@@ -501,7 +501,7 @@ export async function costsReport(from: Date, to: Date, now: Date = new Date()):
     woka: wokas.get(request.personId) ?? [],
     askedAt: request.createdAt.toISOString(),
     // Only what was actually asked for is named
-    ...(request.what === 'apps' || request.what === 'computer' ? { category: request.what } : {}),
+    ...(request.what === 'apps' || request.what === 'computer' || request.what === 'replies' || request.what === 'storage' ? { category: request.what } : {}),
     ...attribution(request),
   }));
 

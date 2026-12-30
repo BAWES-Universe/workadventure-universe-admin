@@ -55,7 +55,7 @@ const addTo = (split: Split, channel: string | null, n: number) => {
  * look at an image. The tabs that hide a bot's chats say this number and point to Usage.
  */
 export function repliesSoFar(botId: string): Promise<number> {
-  return prisma.botsAiUsage.count({ where: { botId, error: false, imageRead: false } });
+  return prisma.botsAiUsage.count({ where: { botId, error: false, imageRead: false, providerId: { not: null } } });
 }
 
 export function readTimeZone(value: string | null): string {
@@ -107,12 +107,12 @@ export async function botUsageReport(
              min("timestamp") FILTER (WHERE ${counted}) AS first_at, max("timestamp") FILTER (WHERE ${counted}) AS last_at,
              max("timestamp") FILTER (WHERE "error" = false) AS last_reply_at
         FROM "bots_ai_usage"
-       WHERE "bot_id" = ${bot.id} AND "image_read" = false AND "timestamp" >= ${roughSince}
+       WHERE "bot_id" = ${bot.id} AND "image_read" = false AND "provider_id" IS NOT NULL AND "timestamp" >= ${roughSince}
          AND to_char(("timestamp" AT TIME ZONE 'UTC') AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') >= ${first}
        GROUP BY 1, 2, 3, 4, 5, 6, 7`),
     // A look Universe AI's vision took at an image is not a reply, so this page of replies leaves it out (Universe's books keep its cost)
     // A Brick whose own key has only paid for failed replies has been used too
-    prisma.botsAiUsage.findFirst({ where: { botId: bot.id, imageRead: false, OR: [{ error: false }, { keyOwnerId: { not: null }, OR: [{ tokensUsed: { gt: 0 } }, { costMicros: { gt: 0 } }] }] }, select: { id: true } }),
+    prisma.botsAiUsage.findFirst({ where: { botId: bot.id, imageRead: false, providerId: { not: null }, OR: [{ error: false }, { keyOwnerId: { not: null }, OR: [{ tokensUsed: { gt: 0 } }, { costMicros: { gt: 0 } }] }] }, select: { id: true } }),
     prisma.botReplyLimitHit.findMany({
       where: { botId: bot.id, createdAt: { gte: roughSince } },
       select: { kind: true, talkedUserId: true, createdAt: true, askedAt: true },
