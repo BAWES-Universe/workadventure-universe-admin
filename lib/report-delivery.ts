@@ -8,6 +8,8 @@ import { EVENT_KEY, REPORT_TOOLS, VERSION, reportTool, reasonsFor, versionAtLeas
 const active = { takenBackAt: null, deliveredAt: { not: null } };
 /** A fix stays live this long after the last poll from a release that has it. Each bot server polls every half minute. */
 export const LIVE_HOLD_MS = 5 * 60 * 1000;
+/** How long a fix stands before its owners are told. */
+export const NOTICE_HOLD_MS = 60 * 60 * 1000;
 /** How often a poll renews that, so a live fix is not written on every one. */
 const LIVE_RENEW_MS = 60 * 1000;
 
@@ -77,6 +79,8 @@ export async function claimFixNotice(release: string | undefined, now: Date, pla
   const lease = new Date(now.getTime() + RECEIPT_WAIT_MS);
   // `idea` picks the words: an idea that was built is not a problem that was fixed
   // A setting fix has no release to name: only a game that can say so is given its notice (`plain`)
+  // Nobody is told for an hour after somebody marks it fixed, so a mistake can be opened again first
+  const settled = new Date(now.getTime() - NOTICE_HOLD_MS);
   const rows = await prisma.$queryRaw<Array<{ key: string; botId: string; address: string; release: string | null; idea: boolean; problemId: string; lang: ReaderLang | null }>>`
     WITH eligible AS (
       SELECT n.created_at, n.bot_id, n.owner_hash, p.id AS problem_id, u.matrix_chat_id, p.release, p.kind = 'idea' AS idea,
@@ -86,7 +90,7 @@ export async function claimFixNotice(release: string | undefined, now: Date, pla
       JOIN brick_report_problems p ON p.id = COALESCE(m.same_as_id, m.id)
       JOIN bots b ON b.id = n.bot_id
       JOIN users u ON b.owner_id = u.id
-      WHERE p.state = 'fixed' AND p.live_at IS NOT NULL
+      WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND (p.closed_at IS NULL OR p.closed_at <= ${settled})
         AND (p.release = ANY(${held}::text[]) OR p.fix_kind = 'orbit' OR (p.fix_kind = 'setting' AND ${plain}))
         AND n.delivered_at IS NOT NULL AND n.taken_back_at IS NULL
         AND b.deleted_at IS NULL AND b.gone_at IS NULL AND u.matrix_chat_id IS NOT NULL

@@ -46,7 +46,7 @@ import {
   takeBackReportNote,
   withdrawUndelivered,
 } from '@/lib/brick-reports';
-import { LIVE_HOLD_MS } from '@/lib/report-delivery';
+import { LIVE_HOLD_MS, NOTICE_HOLD_MS } from '@/lib/report-delivery';
 import { DETAILS_KEPT_DAYS, forgetOldDetails, sweepReports } from '@/lib/report-triage';
 import { POST as sendNote } from '@/app/api/bricks/reports/route';
 import { POST as takeBack } from '@/app/api/me/brick-reports/take-back/route';
@@ -100,6 +100,9 @@ const setReportState = (id: string, state: 'new' | 'working' | 'fixed' | 'not_a_
   );
 /** Whether the list holds this problem under this tab. */
 const listed = async (tab: 'new' | 'working' | 'closed', problemId: string) => (await reportInbox()).problems.some((row) => row.id === problemId && row.tab === tab);
+
+/** Moves a closing past the hour in which nobody is told yet. */
+const anHourOn = (id: string) => prisma.brickReportProblem.update({ where: { id }, data: { closedAt: new Date(Date.now() - NOTICE_HOLD_MS - 1000) } });
 
 /** Marks a case fixed the way the operator page does: with the working state it read. */
 const markFixed = async (problemId: string, release: string, now?: Date) =>
@@ -911,6 +914,9 @@ run('Brick reports', () => {
     expect((await call({ ...claim, release: 'v1.44.3' })).notice).toBeNull();
     // Production jumped over the fix's own release: a later one has the fix, so the notices go
     const live = { ...claim, release: 'v1.44.5' };
+    // Not within the hour after it was marked fixed, so a mistake can be opened again before anybody is told
+    expect((await call(live)).notice).toBeNull();
+    await anHourOn(problem);
     const notices = (await Promise.all([call(live), call(live)])).filter((r) => r.notice);
     expect(notices).toHaveLength(1);
     expect(notices[0].notice).toMatchObject({ botId: brick, release: 'v1.44.4', idea: false });
@@ -1354,6 +1360,8 @@ run('Brick reports', () => {
     expect(await statusOf(sent)).toBe('fixed');
     const claim = async (query: string) => (await (await work(request('/api/bricks/reports/work' + query, { method: 'POST', token: SERVICE_TOKEN, body: { action: 'claim', release: 'v0.0.1' } }))).json()).notice;
     // Other tests' game fixes are far newer than this release, so only this one could be offered
+    expect(await claim('?states=2')).toBeNull();
+    await anHourOn(problemId);
     expect(await claim('')).toBeNull();
     const notice = await claim('?states=2');
     expect(notice).toMatchObject({ botId: brick });
