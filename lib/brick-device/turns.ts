@@ -174,6 +174,9 @@ export async function claimSpeech(input: { turnId: unknown; claim: unknown; seco
   });
 }
 
+/** The voice reply a turn took from its person, if it took one: what keeps its place in their count and its hold on the month. */
+const voiceReplyOf = (row: BrickDeviceTurn) => ({ botId: row.botId, turnId: turnIdOf(row.deviceId, row.seatId, row.turn) });
+
 /** The seconds of one claimed turn, into the books once. Call it under `lockSpeech`, in the same transaction. */
 async function book(tx: Prisma.TransactionClient, row: BrickDeviceTurn, seconds: number, payer: 'universe-ai' | 'owner', occurredAt: Date): Promise<void> {
   const { count } = await tx.brickDeviceTurn.updateMany({ where: { id: row.id, spokenSeconds: null }, data: { spokenSeconds: seconds } });
@@ -208,12 +211,16 @@ async function book(tx: Prisma.TransactionClient, row: BrickDeviceTurn, seconds:
       tx,
     );
   }
-  await tx.voiceReplyUse.updateMany({ where: { botId: row.botId, turnId: turnIdOf(row.deviceId, row.seatId, row.turn) }, data: { seconds: 0 } });
+  // Made: the seconds are in the books now, so the hold ends and the reply stays counted. Nothing made: the reply is theirs
+  // again, also when the bot server never heard that it was taken
+  if (seconds > 0) await tx.voiceReplyUse.updateMany({ where: voiceReplyOf(row), data: { seconds: 0 } });
+  else await tx.voiceReplyUse.deleteMany({ where: voiceReplyOf(row) });
 }
 
 /**
  * What a turn's sound took, into the books once, whoever's key made it. Taken also after a disconnect: the sound was
- * made. The hold its voice reply kept on the month's speech ends here, as the seconds are now in the books.
+ * made. The hold its voice reply kept on the month's speech ends here, as the seconds are now in the books. 0 means nothing was
+ * made, and the voice reply is given back.
  *
  * 0 also takes a claim back: a bot server that never heard whether its claim was taken makes no sound and says so. Should
  * the claim itself arrive after that, it finds the turn spent and nothing is ever booked for it.
@@ -233,7 +240,10 @@ export async function recordSpoken(input: { turnId: unknown; claim: unknown; sec
     if (!row.speechAt) {
       if (seconds !== 0) return false;
       const { count } = await tx.brickDeviceTurn.updateMany({ where: { id: row.id, speechAt: null }, data: { speechAt: now, speechClaim: claim, spokenSeconds: 0 } });
-      if (count === 1) return true;
+      if (count === 1) {
+        await tx.voiceReplyUse.deleteMany({ where: voiceReplyOf(row) });
+        return true;
+      }
       // The claim got there in between
       row = await tx.brickDeviceTurn.findUnique({ where });
     }
