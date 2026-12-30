@@ -510,6 +510,8 @@ export async function addressesStillKept(tx: MemoryTx, botId: string, savedIds: 
       SELECT "user_uuid" AS "ref" FROM "bots_memory" WHERE "bot_id" = ${botId}
       UNION SELECT "person_ref" FROM "bot_files" WHERE "bot_id" = ${botId}
       UNION SELECT unnest("seen_by") FROM "bot_files" WHERE "bot_id" = ${botId}
+      UNION SELECT "row"->>'personRef' FROM "drive_trash" WHERE "bot_id" = ${botId}
+      UNION SELECT jsonb_array_elements_text("row"->'seenBy') FROM "drive_trash" WHERE "bot_id" = ${botId} AND jsonb_typeof("row"->'seenBy') = 'array'
     ) x WHERE x."ref" ~ ${email}`;
   const wanted = new Set(savedIds);
   return found.flatMap(({ ref }) => (wanted.has(storedPlayerId(ref)) ? [ref] : []));

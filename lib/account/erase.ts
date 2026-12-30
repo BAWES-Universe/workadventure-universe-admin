@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { addNotice } from '@/lib/notices';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick, sweepPurges } from '@/lib/brick-purge';
+import { emptyTrash } from '@/lib/drive-trash';
 import { deleteWithBotData } from '@/lib/bot-privacy';
 import { botStands } from '@/lib/brick-purge-lock';
 import { addressesLast, lockForgetNumbers, lockPeople, lockRowMoves } from '@/lib/bot-memory-person';
@@ -131,6 +132,9 @@ async function run(userId: string, now: Date): Promise<Erased> {
     const code = accountCode(userId);
     await tx.erasedAccount.upsert({ where: { code }, create: { code, messages: request.messages, erasedAt: new Date(cutoff) }, update: {} });
     await tx.user.delete({ where: { id: userId } });
+    // After the row is gone, so after the database has written down the gallery name they held
+    await tx.discoverHandleReservation.updateMany({ where: { userId }, data: { userId: person.token } });
+    await tx.discoverCollection.updateMany({ where: { ownerId: userId }, data: { ownerId: person.token } });
   }, { timeout: 120_000 });
   await retireFiles({ files: artifactFiles, now });
   await retireLibraryFiles();
@@ -310,10 +314,13 @@ async function eraseSharedNames(person: Person, messages: string): Promise<void>
  */
 async function eraseSentFiles(person: Person, messages: string): Promise<void> {
   const refs = Prisma.join(person.refs);
+  // What they had already deleted goes for good now, whatever they chose about their messages
+  await emptyTrash(person.userId);
   const theirs: Prisma.BotFileWhereInput = { OR: [{ ownerId: person.userId }, { ownerId: null, personRef: { in: person.refs } }] };
   await inStoredDeletes(async (tx) => {
     await deleteErasedFileRows(tx, theirs, messages === 'erase');
-    // Who was in the chat of someone else's file
+    // Who was in the chat of someone else's file, also one that waits in somebody's deleted files
+    await tx.$executeRaw`UPDATE "drive_trash" SET "row" = jsonb_set("row", '{seenBy}', ("row"->'seenBy') - ARRAY[${refs}]::text[]) WHERE jsonb_exists_any("row"->'seenBy', ARRAY[${refs}]::text[])`;
     await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = ARRAY(SELECT x FROM unnest("seen_by") AS x WHERE x NOT IN (${refs})) WHERE "seen_by" && ARRAY[${refs}]::text[]`;
   }, { maxWait: 10_000 });
 }

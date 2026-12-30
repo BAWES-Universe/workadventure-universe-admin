@@ -20,6 +20,7 @@ import { createBrick } from '@/lib/brick-create';
 import { deleteBrick } from '@/lib/brick-delete';
 import { purgeBrick } from '@/lib/brick-purge';
 import { confirmFileRemovals, deleteSentFile, pendingFileRemovals, LISTS_HOLD_DAYS } from '@/lib/brick-files';
+import { emptyTrash } from '@/lib/drive-trash';
 import { forgetItemKey, forgetMyEverything, lockForgetNumbers, lockPeople, rememberingOf, saveMemoryRow } from '@/lib/bot-memory-person';
 import { POST as saveMemory } from '@/app/api/bots/memory/[id]/route';
 import { POST as saveConversation } from '@/app/api/bots/[id]/conversations/route';
@@ -269,6 +270,10 @@ run('bot data goes for good (real database)', () => {
     expect(await deleteSentFile(theirs, other, passedOn.id)).toBe(true);
     expect(await handedOut(theirs)).toEqual([]);
     expect(await deleteSentFile(mine, ownerId, own.id)).toBe(true);
+    // Each delete waits in Deleted files: the copy stays while either of the two can still put it back
+    await emptyTrash(ownerId);
+    expect([...(await handedOut(theirs)), ...(await handedOut(mine))]).toEqual([]);
+    await emptyTrash(other);
     expect([...(await handedOut(theirs)), ...(await handedOut(mine))]).toEqual([wanted]);
     await clearFile(wanted);
   });
@@ -299,7 +304,9 @@ run('bot data goes for good (real database)', () => {
     expect(await deleteSentFile(one, ownerId, first.id)).toBe(true);
     expect(await handedOut(one)).toEqual([]);
     expect(await deleteSentFile(two, ownerId, second.id)).toBe(true);
-    expect(await handedOut(one)).toEqual([wanted]);
+    await emptyTrash(ownerId);
+    // Listed under whichever of the two was cleared first
+    expect([...(await handedOut(one)), ...(await handedOut(two))]).toEqual([wanted]);
     await clearFile(wanted);
   });
 
@@ -329,6 +336,7 @@ run('bot data goes for good (real database)', () => {
     process.env.UPLOADER_URL = 'https://PLAY.example:443/uploader/';
     try {
       expect(await deleteSentFile(mine, ownerId, own.id)).toBe(true);
+      await emptyTrash(ownerId);
       expect(await handedOut(mine)).toEqual([id]);
     } finally {
       process.env.UPLOADER_URL = before;
@@ -356,6 +364,7 @@ run('bot data goes for good (real database)', () => {
     const passedOn = await rowFor(theirs, other, { url });
 
     expect(await deleteSentFile(theirs, other, passedOn.id)).toBe(true);
+    await emptyTrash(other);
     expect(await handedOut(theirs)).toEqual([]);
     await prisma.botFile.deleteMany({ where: { botId: mine } });
     expect(await handedOut(theirs)).toEqual([id]);
@@ -373,6 +382,7 @@ run('bot data goes for good (real database)', () => {
     if (what === 'the file') {
       expect(await deleteSentFile(brick, ownerId, linked.id)).toBe(true);
       expect(await deleteSentFile(brick, ownerId, outside.id)).toBe(true);
+      await emptyTrash(ownerId);
     } else {
       await deleteBrick(brick, ownerId, new Date(Date.now() - 30 * DAY));
       expect(await purgeBrick(brick)).toBe('purged');
@@ -435,6 +445,7 @@ run('bot data goes for good (real database)', () => {
     if (what === 'the file') {
       const row = await prisma.botFile.findFirstOrThrow({ where: { botId: brick } });
       expect(await deleteSentFile(brick, ownerId, row.id)).toBe(true);
+      await emptyTrash(ownerId);
     } else {
       await deleteBrick(brick, ownerId, new Date(Date.now() - 30 * DAY));
       expect(await purgeBrick(brick)).toBe('purged');

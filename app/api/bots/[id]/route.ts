@@ -10,6 +10,7 @@ import { validateAccessToken } from '@/lib/oidc';
 import { parsePlayUri } from '@/lib/utils';
 import { z } from 'zod';
 import { checkAiProviderRef, checkBotModel } from '@/lib/ai-provider-ref';
+import { roomBehaviorConfigSchema } from '@/lib/bot-answer-length';
 import { toolTimeoutSecondsSchema } from '@/lib/bot-tool-timeout';
 import { maxReplyTokensSchema, maxStepsSchema } from '@/lib/bot-limits';
 import { keepAnswerLength, keepToolCallSetting, keepVisionPick } from '@/lib/bot-config-helpers';
@@ -109,7 +110,7 @@ const updateBotSchema = z.object({
   behaviorType: z.enum(['idle', 'patrol', 'social'], {
     message: 'behaviorType must be one of: idle, patrol, social',
   }).optional(),
-  behaviorConfig: z.record(z.string(), z.any()).optional(),
+  behaviorConfig: roomBehaviorConfigSchema.optional(),
   chatInstructions: z.string().optional().nullable(),
   movementInstructions: z.string().optional().nullable(),
   aiProviderRef: z.string().max(100, 'aiProviderRef must be at most 100 characters').optional().nullable(),

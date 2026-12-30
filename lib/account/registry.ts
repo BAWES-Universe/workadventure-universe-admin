@@ -91,6 +91,16 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   ErasedAccount: nothing('One-way codes of erased accounts, kept so a restored backup can erase them again.'),
   AccountCleanup: nothing('What is still to delete outside Orbit. Removed once it is done.'),
 
+  // ---------------------------------------------------------------- linked devices: disconnected when deletion is asked for, gone with the account
+  BrickDevice: own('ownerId', 'cascade', { omit: ['publicKey', 'secretDigest', 'previousSecretDigest'] }),
+  BrickDeviceSeat: inside((p) => ({ device: { ownerId: p.userId } }), { omit: ['id'] }),
+  BrickDeviceEvent: inside((p) => ({ byUserId: p.userId })),
+  // A link being made lasts ten minutes and holds only what would let someone act: not in the file
+  BrickDevicePairing: { parts: [{ mine: id('claimedById'), erase: 'cascade', file: false }] },
+  BrickDeviceToken: { parts: [{ mine: (p) => ({ device: { ownerId: p.userId } }), erase: 'with', file: false }] },
+  BrickDeviceChallenge: nothing('A device’s key and a number to sign, for two minutes.'),
+  BrickDeviceLimit: nothing('Counts per one-way code, for a short window.'),
+
   // ---------------------------------------------------------------- friends, places and memberships
   Follow: { parts: [{ mine: (p) => ({ OR: [{ followerId: p.userId }, { followingId: p.userId }] }), erase: 'cascade' }], names_nobody: ['followerId', 'followingId'] },
   Friendship: { parts: [{ mine: (p) => ({ OR: [{ user1Id: p.userId }, { user2Id: p.userId }, { requestedById: p.userId }] }), erase: 'delete' }] },
@@ -138,6 +148,12 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   RoomTemplate: { parts: [{ mine: ref('authorId'), erase: nulled('authorId') }] },
   RoomTemplateMap: { parts: [{ mine: ref('authorId'), erase: nulled('authorId') }] },
   AppSetting: { parts: [acted('updatedById')] },
+  DecisionConnection: { parts: [acted('createdById')] },
+  DecisionMonth: nothing('Money spent per month, no person.'),
+  DecisionSpend: nothing('Money spent per kind of check, no person.'),
+  DecisionReceipt: nothing('Which check was answered, by the id of what was checked.', ['subjectRef']),
+  VoiceDecisionLog: nothing('What a voice check decided, no person and no words.'),
+  VoiceCallCount: nothing('A count of voice checks.'),
 
   // ---------------------------------------------------------------- bans and reports: they stay
   Ban: {
@@ -161,9 +177,16 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   // ---------------------------------------------------------------- Bricks
   Bot: {
     // Their Bricks are purged like a deleted Brick; bots of theirs in a universe go with their data (the step)
-    parts: [{ mine: id('ownerId'), erase: 'step' }, acted('createdById'), acted('updatedById')],
+    parts: [{ mine: id('ownerId'), erase: 'step' }, acted('createdById'), acted('updatedById'), acted('instructionsChangedById')],
+    omit: ['instructionsChangedById'],
     names_nobody: ['createRequestName'],
   },
+  // A Brick a team shares: their place in one goes with the account; who added or invited whom stays without them
+  BrickMember: { parts: [{ mine: id('userId'), erase: 'cascade' }, acted('invitedById')], omit: ['invitedById'] },
+  BrickTeam: { parts: [acted('addedById')] },
+  // A request one of their Bricks sent another of them, with its answer
+  BrickWorkCard: { parts: [{ mine: id('ownerId'), erase: 'delete' }], omit: ['claim', 'admitted'], names_nobody: ['matrixUserId', 'toName'] },
+  BrickWorkCardLeftover: nothing('Ids of cards waiting to be removed.'),
   DefaultBrick: own('userId'),
   BrickVisit: own('userId'),
   BrickMet: own('userId'),
@@ -212,6 +235,8 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   },
   BotFilePart: inside((p) => ({ file: { ownerId: p.userId } })),
   BotFileCounter: nothing('A number per Brick.'),
+  // Files they deleted, kept 30 days. Deleting the account clears them for good (lib/account/erase.ts)
+  DriveTrash: { parts: [{ mine: id('ownerId'), erase: 'step' }], omit: ['row', 'bucket', 'fileId'] },
   BotFileRemoval: nothing('Stored files waiting to be removed.'),
   BotFileRemovalEarlier: nothing('Stored files listed by the release before, waiting to be removed.'),
   BrickRemoval: nothing('Ids of removed Bricks.'),
@@ -234,12 +259,21 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   ArtifactRender: nothing('One opening, no person.'),
   ArtifactStar: { parts: [{ mine: id('userId'), erase: 'delete' }] },
   // A copy put in a team's library belongs to the team: it stays, without the person's name
-  LibraryItem: { parts: [{ mine: id('addedById'), erase: () => ({ addedById: null, addedByName: GONE }) }, acted('withdrawnById')], omit: ['withdrawnById'], names_nobody: ['makerName', 'addedByName'] },
+  LibraryItem: { parts: [{ mine: id('addedById'), erase: () => ({ addedById: null, addedByName: GONE }) }, acted('withdrawnById'), acted('platformRemovedById')], omit: ['withdrawnById', 'platformRemovedById'], names_nobody: ['makerName', 'addedByName'] },
   LibraryItemVersion: { parts: [{ mine: id('addedById'), erase: () => ({ addedById: null, addedByName: GONE }) }], omit: ['fileKey', 'mediaKeys'], names_nobody: ['addedByName'] },
   LibraryShelf: nothing('A team’s shelves.'),
   LibraryShelfItem: nothing('What is on a shelf.'),
   LibraryPass: own('userId'),
   LibraryPendingFile: nothing('Stored files waiting to be removed.'),
+  LibraryReport: own('reporterId'),
+  LibraryPlatformReport: { parts: [{ mine: id('reporterId'), erase: 'cascade' }, acted('closedBy')], omit: ['closedBy'] },
+  LibraryPlatformRemoval: { parts: [acted('removedById', token('removedById')), acted('putBackById')] },
+  // The database removes their gallery with the account and keeps its name reserved, so nobody else can take it
+  // (trigger user_discover_galleries). lib/account/erase.ts then takes their id off what stays
+  DiscoverMaker: own('userId', 'step'),
+  DiscoverHandleReservation: own('userId', 'step'),
+  DiscoverCollection: own('ownerId', 'step'),
+  DiscoverCollectionEntry: inside((p) => ({ collection: { ownerId: p.userId } }), { names_nobody: ['subjectId'] }),
   DiscoverShelf: nothing('Shelves of Discover.'),
   DiscoverItem: { parts: [acted('lockedById')] },
   DiscoverListing: nothing('Goes with its item.'),

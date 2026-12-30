@@ -12,7 +12,7 @@ import { mayReadRoomBots } from '@/lib/bot-room-access';
 import { maySeeBotPrivateParts, toPublicBotCard } from '@/lib/bot-public-card';
 import { checkConfigVision } from '@/lib/bot-vision';
 import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
-import { startMatchingAnswers } from '@/lib/bot-answer-length';
+import { roomBehaviorConfigSchema, startMatchingAnswers } from '@/lib/bot-answer-length';
 import { corsHeaders } from '@/lib/cors';
 import { claimBans } from '@/lib/account/bans';
 import { isLeaving } from '@/lib/account/leaving-check';
@@ -39,7 +39,7 @@ const createBotSchema = z.object({
   behaviorType: z.enum(['idle', 'patrol', 'social'], {
     message: 'behaviorType must be one of: idle, patrol, social',
   }),
-  behaviorConfig: z.record(z.string(), z.any()).default({}),
+  behaviorConfig: roomBehaviorConfigSchema.default({}),
   chatInstructions: z.string().optional().nullable(),
   movementInstructions: z.string().optional().nullable(),
   aiProviderRef: z.string().max(100, 'aiProviderRef must be at most 100 characters').optional().nullable(),

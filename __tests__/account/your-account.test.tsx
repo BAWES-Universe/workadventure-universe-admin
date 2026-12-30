@@ -88,12 +88,14 @@ describe('Download my data and Delete my account', () => {
     expect(asked.find((one) => one.url === '/api/me/account/deletion')!.body).toEqual({ proof: 'p'.repeat(43), messages: 'erase' });
   });
 
-  it('shows what has to be handed over first', async () => {
-    state.blocked = [{ id: 'u1', kind: 'universe', name: 'Coffee', people: 5 }];
+  it('shows what has to be handed over first, saying which Brick can only be deleted', async () => {
+    state.blocked = [{ id: 'u1', kind: 'universe', name: 'Coffee', people: 5 }, { id: 'b1', kind: 'brick', name: 'Juno', people: 1, computer: true }];
     render(<YourAccount />);
     await signInAgain('Delete my account');
     await answerFromWindow('delete');
     expect(screen.getByText('Coffee').closest('a')!.getAttribute('href')).toBe('/admin/universes/u1');
+    expect(screen.getByText('Juno').closest('a')!.getAttribute('href')).toBe('/admin/bots/b1');
+    expect(screen.getByText(/can only be deleted/)).toBeTruthy();
     expect(screen.queryByRole('radio')).toBeNull();
   });
 

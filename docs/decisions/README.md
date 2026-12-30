@@ -1,7 +1,7 @@
 # Universe AI "Decisions": the automatic check engine
 
-What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check and the Picture check). It lives in
-`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. It has no screens and no switch of any kind.
+What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check; the engine also has a Picture check that nothing uses today). It lives in
+`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins see the **Automatic checks** page (`/admin/checks`) or use these routes.
 
 ## How a setting changes
 
@@ -15,6 +15,19 @@ replaced). There is nothing that turns the engine off or on.
 - With no Live setting nothing is approved: versions wait as Checking. That is a state, not a switch.
 - An outage fails safe: the item keeps its state, the check is retried with a growing wait, and a stale answer is dropped.
 
+## What runs by itself
+
+Nothing on the page needs doing once a model is in use.
+
+- **Unsure.** A community page the model is unsure of is not listed, unless a second model was chosen for it and passes it. No other AI is
+  asked.
+- **Slow or down.** A page waits and is tried again. A Brick asks the speaker.
+- **Wrong.** Once a day each model in use is asked the made-up test set again (`lib/decisions/health.ts`), which costs a test's worth. One that
+  would now get a bad item through, on two runs an hour apart, is left alone until a later run passes: community pages wait, and a Brick asks
+  the speaker. It is measured against the higher of the bar it runs at and the bar its own test needed. A run that could not finish says
+  nothing and is made again in an hour.
+- **Told afterwards.** The page says what was fixed in the last 48 hours. No one is asked anything.
+
 ## The contract with the listing side (SubjectGate)
 
 The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gate.ts`) is the only way content reaches it:
@@ -25,8 +38,7 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
   answer was lost can arrive twice. The listing side must make `commit` idempotent on `(jobId, claim)`.
 - **Which verdict wins.** A job can be decided more than once: a promote or roll back right after a delivered hand-over sends the job back
   in line, and the new route decides it again under a higher claim. The verdict with the HIGHER claim for the same job replaces the older
-  one. A lower or equal claim changes nothing. This is only enforced once the listing side implements `commit` (see the acceptance tests below, and
-  "Replacing an applied verdict" for what the listing core needs for it).
+  one. A lower or equal claim changes nothing. The receiver stores each claim with the applied verdict in the same transaction.
   The job record ends with the same verdict as the listing only when the new decision actually commits. If the version left Discover in the
   meantime, or the new route keeps failing, the listing keeps the earlier (correct) verdict while the job ends stale or failed with no verdict.
 - **Fence at the write.** `commit` must call `engine.verifyHandOver(committed, decisionStoreFor(tx))` inside the SAME Prisma transaction
@@ -47,7 +59,7 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
 4. The version leaves Discover (or is replaced by a new version) while the job is being decided again: the listing keeps the earlier correct verdict and the job ends stale, not handed over.
 5. The new route keeps failing after a delivered hand-over: the listing keeps the earlier verdict; the job ends failed with no verdict.
 6. A listing write in the same transaction as `engine.verifyHandOver(committed, decisionStoreFor(tx))` (the core's write takes that `tx`) blocks a concurrent promote until it ends, and a false check writes nothing. A write that opens its own transaction fails this test.
-7. A text-only version passes on the Discover check alone; a version with images stays `checking` after an eligible Discover verdict until the Picture check has passed, also when no Picture route is live; a refusal from either applies at once.
+7. A text-only version passes on the Discover check alone; a version marked as holding a picture stays `checking` after an eligible Discover verdict until the Picture check has passed, also when no Picture route is live; a refusal from either applies at once.
 8. A check that gave up (job `failed`, no verdict) makes the listing `cant_verify` for its current epoch, and only the consumer of failed jobs does it; a job that failed with a settled verdict never does.
 9. A pass that was applied and then re-decided under a higher claim replaces the applied verdict (same epoch, same job); a replay with a higher claim and the same verdict changes nothing and writes no second log row; a different epoch is refused.
 10. A Candidate's watching job on an `on_discover` listing finishes its check and logs its answer; a live job on that listing is stale, except one asking again for a verdict this engine wrote for the same fingerprint (a promote or roll back: see "Replacing an applied verdict"), which is let through.
@@ -78,31 +90,29 @@ title or a new epoch gives another fingerprint and so a no. Which of two claims 
 
 Everything else the gate refuses is the refusals above (`team_library`, `private`, `gone`, `not_authorized`).
 
-How the two queues relate (nothing here is wired yet, `denyAllGate` still is):
+How the two queues relate
 
 - The listing core owns the **question**: a listing in `checking` with an `epoch`, a `check_queued_at` (when it may be asked: now for a new
   version, later for one that keeps coming back, `recheckDelayMs`) and `asked_gen`/`gate_gen` (what it was asked at). It is read with
   `listChecking()`. The core never calls a model.
 - The engine owns the **work**: one `decision_jobs` row per live `(slot, subjectRef, fingerprint)` (a Candidate's watching job also per
-  Candidate), with its own claim, retries and growing wait after a failure. Whatever drains `listChecking()` (the next piece) calls
+  Candidate), with its own claim, retries and growing wait after a failure. The runner in `lib/decisions/runner.ts` calls
   `engine.enqueue` with a `subjectRef` that names the listing, and a fingerprint that covers the version, the shown title and the epoch, so
   a new epoch is a new job and an old one goes stale. The engine's wait for retries is the engine's; `check_queued_at` stays the core's and
   is not moved by the engine.
 - The answer goes back through the core only: `commit` maps the verdict to the core's outcome (eligible to a `pass`, not_listed to
   `needs_changes` with a fixed reason). The core accepts it for the open question (same epoch, still `checking`, still allowed), or as a replacement
   of a verdict this engine wrote earlier for the same fingerprint ("Replacing an applied verdict" below), and drops anything else as stale. So the engine's claim makes a hand-over idempotent and ordered, and the core's epoch decides whether the answer still
-  belongs to a question that is open; both must hold. Four things the listing work must add to the core for this to be safe, each with a test:
-  1. **A write that takes the caller's transaction.** `acceptCheckResult` opens its own `prisma.$transaction` (`lib/discover.ts`), so awaiting it
-     from inside the fence transaction would be two transactions that commit or roll back separately, and the fence would protect nothing. The core
-     needs a form that takes the caller's `tx` (the same one given to `decisionStoreFor(tx)`), and `commit` calls `verifyHandOver` and that write
-     with that one `tx`.
+  belongs to a question that is open; both must hold. The receiver enforces four conditions.
+  1. **A write that takes the caller's transaction.** The receiver calls `verifyHandOver` with `decisionStoreFor(tx)` and
+     passes the same `tx` to `acceptCheckResult`. A failed verification rolls back the entire transaction.
   2. **One verdict per slot, combined before the core is told.** `commit` is given ONE slot's verdict. The receiver records each slot's verdict for the
      same listing and epoch, with its `(jobId, claim)`, and combines them with `combineSlotVerdicts` (`lib/decisions/outcome.ts`) before it writes an
-     outcome. A text-only version passes on the Discover check alone. A version with images stays `checking` until both the Discover check and the
+     outcome. A text-only version passes on the Discover check alone. A version marked as holding a picture stays `checking` until both the Discover check and the
      Picture check have passed (a missing Picture route is a wait, never a pass). A refusal from either applies at once. A Discover `eligible` alone
-     must never be written as a `pass` for a version with images.
+     must never be written as a `pass` for a version marked as holding a picture.
   3. **Who marks `cant_verify`.** A check that gave up (the route kept failing until the attempts ran out) ends the job as `failed` with NO verdict and
-     the engine never calls `commit` for it. The consumer that drains `listChecking()` (the next piece) also reads jobs that ended `failed` without a
+     the engine never calls `commit` for it. The runner that drains `listChecking()` also reads jobs that ended `failed` without a
      verdict and writes the core's `cant_verify` outcome with a fixed reason, for the listing's current epoch (`recheckListing` later asks again under
      a new epoch). A job that ended `failed` WITH a settled verdict is a hand-over that gave up: that is not `cant_verify`; asking for the version again
      (`engine.enqueue`) hands the same verdict over again without asking the route.
@@ -126,7 +136,57 @@ first one, and how a replay is told from a new decision:
   changes nothing else (no second listing log row, no second shelf write).
 - If the version left Discover in the meantime, the listing keeps the earlier correct verdict and the job ends stale (the gate refuses it).
 
-In production `denyAllGate` is wired, so the engine reads nothing (and its hand-over refuses) until the listing work (brief 3) replaces it.
+## Runtime and provider setup
+
+Orbit instrumentation starts one non-overlapping timer per process. The engine claims the work in PostgreSQL.
+The runner exits each pass before reading a submission if both slots have neither a Live route nor a watching Candidate.
+An outage leaves a version in Checking through the engine retries. When retries are exhausted, the runner
+records `cant_verify` only for a still-open question with no applied verdict. The listing core sets the retry delay.
+Missing coverage waits for a changed route. A settled handover retries delivery without another provider call.
+
+A version the check refused stays off Discover for that version and title. Its maker can ask for a review (`POST /api/discover/review`), and a super
+admin then lists it or keeps it off on the cases page. Listing it moves the listing to a new epoch, so a late answer to the old question is stale.
+
+**Pictures are not checked, and games and apps are judged by their code** (both decided 23 Dec 2026). No picture is read or sent, and a page
+does not wait because it has them, so a nude or violent picture with harmless words is listed until a person reports it. What is checked is
+the whole source: words and code. A page that hides its words in its code can get through. A page counts as partly read, and is never passed
+by itself, when its source is longer than what can be sent (100,000 characters, set in `lib/decisions/engine.ts` with its sources; a document: 20,000) or it can show what is not in its source: a script with an
+address, a code library or peer connection named anywhere in it, a frame, an embedded object, an outside stylesheet (Google's fonts apart),
+or a redirect (`lib/decisions/page-words.ts`). A finding in what was read still keeps it off. Audio and video still make a page wait. The
+engine's Picture check is left in place and given nothing: no version is marked as holding a picture.
+
+A collection is reviewed as one ordered selection. The runner reads the revision through O2's
+`collectionCheckSubject` and hands the verdict to `acceptCollectionCheck` in the fenced transaction.
+The collection path needs O2's module, generated client and tables. An absent prerequisite cannot publish a collection.
+
+A super admin adds a model in Orbit, on the **Automatic checks** page (`lib/decisions/connections.ts`). It is kept in its own
+table, `decision_connections`, never as a chat provider a Brick can pick. The add sheet shows what the company does with the words before anything
+is added, asks for the key, sends two made-up lines, saves the model and tries it on both jobs (community pages:
+their words; voice) on made-up examples only. "Use" makes what was just tried the one that decides. Removing a model that was only the second
+one leaves the job without a second model.
+
+Companies and their wire formats are in `lib/decisions/companies.ts` and `wire.ts`. Saving a setting makes no provider call. A company never gets a real item or
+line until "Use", except that a Discover model being tried may also see real published items after a second yes (`watch`). The voice
+model being tried only ever sees made-up lines.
+
+## What checks spend
+
+**There is no money limit and no amount to type.** A check costs a small fraction of a cent, so none waits for a budget. Every paid call is
+still counted before it is sent, at its most possible cost, and settled to the charge afterwards (`decision_month`, one row a UTC month, and the
+books). What stops a call: a model that once charged more than its own price allows (until it is added anew), books that cannot be written, and,
+for voice, the 600 calls a minute (see `voice.md`).
+
+**Retries after a paid answer was rejected** (`bad_schema`, `route_mismatch`, `provider_http_*`): 2 unless another number is saved. That is
+the default `max_retries` of the OpenAI client libraries (https://github.com/openai/openai-python#retries). The runner's retry loops skip a subject
+that used them up, counting the last 24 hours only, so it is asked about again the next day. A refusal with nothing to pay for (401, 402, 403,
+429) does not count, here or in the month's spend: it passes, and the subject is tried again with the usual growing wait. A subject with 10
+unreadable answers (`bad_schema`, `route_mismatch`) in 30 days from the model in use is left too; a new version still gets its first try, and
+changing the model starts the count again.
+
+**A second model** has its own threshold, set from its own answers on the test, and fails the test if it is sure a bad page is fine. A first
+model's unsure answer is kept on the job (codes only), so a second model that is down does not make the first be paid for again.
+
+Synthetic adapters (only tests register them) are not metered.
 
 ## What the engine will not do
 
@@ -136,7 +196,7 @@ In production `denyAllGate` is wired, so the engine reads nothing (and its hand-
   and clearing a finding is a person's route (the restricted-hold piece).
 - A Candidate's watching jobs belong to that Candidate: a replacement Candidate checks the same version again.
 - A job whose route was replaced while a worker was checking goes back in line under today's route; it is never left ended.
-- A version with pictures needs a passed Picture check; without one it waits.
+- A version marked as holding a picture needs a passed Picture check. Nothing marks one today (see "Pictures are not checked").
 - What was not handed to a route was not read: text cut at the bound, media past the bound, audio or video not handed over all count as
   partly read, and a partly read version is never a pass.
 - The decision log keeps codes only (verdict, reason, provider, model, usage, latency, error code). No content is stored or logged.
@@ -150,12 +210,12 @@ Live route would see. This entry stays in the consent and data record until a pe
 
 ## Merge order
 
-This PR carries a migration (`20261217060000_decisions_check_engine`). Merge it last among the Orbit PRs for the release, or regenerate
-`prisma/migration-manifest.json` and `docs/RELEASE-0.5.0-MIGRATIONS.md` with `node scripts/migration-manifest.mjs --write` after the
-others.
+Apply `20261217060000_decisions_check_engine` before `20261217130000_discover_decision_receipts`.
+When combining branches that add migrations, keep their schema additions and regenerate the manifest and
+release list with `node scripts/migration-manifest.mjs --write`.
 
 ## Tests
 
 `__tests__/lib/decisions/`, `__tests__/api/admin/decisions.test.ts`, and the real-database suite
-`__tests__/api/decisions-store-db.test.ts` (run with `ROLES_DB_TEST=yes`). The labelled sets are in `__tests__/fixtures/decisions/`;
+`__tests__/api/decisions-*-db.test.ts` (run with `ROLES_DB_TEST=yes`). The labelled sets are in `__tests__/fixtures/decisions/`;
 the pass bars were committed before any run.

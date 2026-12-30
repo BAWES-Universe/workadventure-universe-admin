@@ -2,6 +2,8 @@ import * as Sentry from '@sentry/nextjs';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
+import { endAllDevices } from '@/lib/brick-device/seats';
+import { sharedBricksToHandOn } from '@/lib/brick-members';
 import { stopComputerWork, stopJobFor } from '@/lib/computer';
 import { queueCleanups, runCleanups } from '@/lib/account/cleanup';
 import { accountCode } from '@/lib/account/ids';
@@ -9,7 +11,8 @@ import { accountCode } from '@/lib/account/ids';
 /**
  * Asking for an account to be deleted, and taking it back (Orbit #509). From the request until the day it is erased the person
  * is signed out everywhere, and their Bricks, keys, checks, computers and pages that take money are off. "Keep my account"
- * switches back exactly what this switched off. Signing in alone never does.
+ * switches back what this switched off; a linked device is disconnected instead and is linked again. Signing in alone never
+ * keeps an account.
  */
 
 export const MESSAGE_CHOICES = ['keep', 'erase'] as const;
@@ -23,13 +26,15 @@ export const ADMINISTRATOR_STAYS = 'This account is an Orbit administrator. Take
 /** Something other people use, which has to be handed on or deleted before the account can go. */
 export interface Shared {
   id: string;
-  kind: 'universe';
+  kind: 'universe' | 'brick';
   name: string;
   /** How many other people are in it. */
   people: number;
+  /** A Brick with a computer cannot be handed on yet (lib/brick-members.ts): only deleted. */
+  computer?: boolean;
 }
 
-type Db = Pick<Prisma.TransactionClient, 'universe'>;
+type Db = NonNullable<Parameters<typeof sharedBricksToHandOn>[1]>;
 
 export async function sharedThings(userId: string, db: Db = prisma): Promise<Shared[]> {
   const others = { userId: { not: userId } };
@@ -38,12 +43,26 @@ export async function sharedThings(userId: string, db: Db = prisma): Promise<Sha
     select: { id: true, name: true, members: { where: others, select: { userId: true } }, worlds: { select: { members: { where: others, select: { userId: true } } } } },
     orderBy: { createdAt: 'asc' },
   });
-  return universes.map((universe) => ({
-    id: universe.id,
-    kind: 'universe' as const,
-    name: universe.name,
-    people: new Set([...universe.members, ...universe.worlds.flatMap((world) => world.members)].map((member) => member.userId)).size,
-  }));
+  // A Brick a team shares goes with its holder's account, so it is handed on or deleted first
+  const bricks = await sharedBricksToHandOn(userId, db);
+  const ids = bricks.map((brick) => brick.id);
+  const joined = ids.length ? await db.brickMember.groupBy({ by: ['botId'], where: { botId: { in: ids }, state: 'joined', userId: { not: userId } }, _count: { _all: true } }) : [];
+  const computers = ids.length ? await db.brickComputer.findMany({ where: { botId: { in: ids } }, select: { botId: true } }) : [];
+  return [
+    ...universes.map((universe) => ({
+      id: universe.id,
+      kind: 'universe' as const,
+      name: universe.name,
+      people: new Set([...universe.members, ...universe.worlds.flatMap((world) => world.members)].map((member) => member.userId)).size,
+    })),
+    ...bricks.map((brick) => ({
+      id: brick.id,
+      kind: 'brick' as const,
+      name: brick.name,
+      people: joined.find((row) => row.botId === brick.id)?._count._all ?? 0,
+      computer: computers.some((row) => row.botId === brick.id),
+    })),
+  ];
 }
 
 /** What a request switched off, so "Keep my account" switches back that and nothing else. */
@@ -87,6 +106,8 @@ export async function requestDeletion(userId: string, messages: MessageChoice, n
 
     const dueAt = new Date(now.getTime() + accountUndoDays * DAY_MS);
     await tx.accountDeletion.create({ data: { userId, messages, requestedAt: now, dueAt, paused: paused as unknown as object } });
+    // Linked devices are disconnected at once
+    await endAllDevices(tx, userId, now);
     await askForChat(tx, userId, 'lock', now);
     // Every open page ends at once; signing in again shows "Keep my account"
     await tx.user.update({ where: { id: userId }, data: { sessionsEndedAt: now } });

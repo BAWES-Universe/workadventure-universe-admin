@@ -10,7 +10,7 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import OrbitBridge from './components/orbit-bridge';
 import { AdminBootstrapProvider, type AdminBootstrap } from './admin-bootstrap-context';
-import { OrbitFrameProvider, type OrbitFrameState } from './orbit-frame-context';
+import { OrbitFrameProvider, type PageBack, type OrbitFrameState } from './orbit-frame-context';
 import { resolveRoute } from './config/routes';
 import { sectionOf } from './components/shell/root-of';
 import WorkAdventureProvider from './workadventure-provider';
@@ -26,7 +26,8 @@ import LeavingPage from './components/leaving-page';
 
 function loginRedirect() {
   const redirect = `${window.location.pathname}${window.location.search}`;
-  window.location.replace(`/admin/login?redirect=${encodeURIComponent(redirect)}`);
+  // What sits after the # (a device's link secret) goes along after the # too, so no server ever sees it
+  window.location.replace(`/admin/login?redirect=${encodeURIComponent(redirect)}${window.location.hash}`);
 }
 
 /**
@@ -296,6 +297,8 @@ function ShellChrome({
   // What Back says: the page it really returns to.
   const backLabel = behindTop ? resolveRoute(behindTop).title : route.parentTitle;
 
+  const [pageBack, setPageBack] = useState<PageBack | null>(null);
+
   const closeOrbit = useCallback(() => {
     if (!inFrame) return;
     try {
@@ -339,8 +342,8 @@ function ShellChrome({
   }, [menuOpen, closeOrbit]);
 
   const frame: OrbitFrameState = useMemo(
-    () => ({ inFrame, view, route, section, goBack, backLabel, replacePage, closeOrbit, menuOpen, setMenuOpen }),
-    [inFrame, view, route, section, goBack, backLabel, replacePage, closeOrbit, menuOpen],
+    () => ({ inFrame, view, route, section, goBack: pageBack?.go ?? goBack, backLabel: pageBack?.label ?? backLabel, replacePage, setPageBack, closeOrbit, menuOpen, setMenuOpen }),
+    [inFrame, view, route, section, goBack, backLabel, pageBack, replacePage, closeOrbit, menuOpen],
   );
 
   return (

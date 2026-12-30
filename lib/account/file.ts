@@ -146,8 +146,15 @@ async function* contents(person: Person, now: Date): AsyncGenerator<ZipEntry> {
     select: { name: true, sizeBytes: true, bucket: true, fileId: true, url: true },
     orderBy: { createdAt: 'asc' },
   });
+  // And the ones they deleted that still wait in their deleted files, by the same rule
+  const trashed = await prisma.driveTrash.findMany({ where: { ownerId: person.userId }, select: { name: true, sizeBytes: true, row: true }, orderBy: { deletedAt: 'asc' } });
+  const waiting = trashed.flatMap(({ name, sizeBytes, row }) => {
+    const was = row as { bucket?: string | null; fileId?: string | null; url?: string | null; uploadProven?: boolean; chatKind?: string; source?: string };
+    const theirs = was.uploadProven || (was.chatKind === 'dm' && was.source === 'person');
+    return theirs ? [{ name, sizeBytes, bucket: was.bucket ?? null, fileId: was.fileId ?? null, url: was.url ?? null }] : [];
+  });
   const seen = new Set<string>();
-  for (const row of kept) {
+  for (const row of [...kept, ...waiting]) {
     const store = row.bucket && row.fileId ? `${row.bucket}/${row.fileId}` : row.url;
     if (!store || seen.has(store)) continue;
     seen.add(store);

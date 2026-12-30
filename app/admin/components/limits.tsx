@@ -520,6 +520,15 @@ export function fileLimits(values: FileLimits): Limit[] {
       ],
     },
     {
+      id: 'drive',
+      label: 'Drive space per person',
+      hint: 'The most each person’s Drive holds. When it is full nothing is deleted and everything stays readable; only new uploads stop. Nobody sees a limit until one is set here. One person can be given more on their page.',
+      unit: 'GB',
+      value: values.drive,
+      recommended: recommended.drive,
+      options: [{ value: 0, label: 'No limit', meaning: 'Nobody sees an amount, and nothing is refused.' }],
+    },
+    {
       id: 'guestDays',
       label: 'Guests’ files',
       hint: 'How long the files of someone who isn’t signed in stay, only in the chat they came in.',

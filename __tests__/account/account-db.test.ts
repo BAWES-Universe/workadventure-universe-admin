@@ -37,7 +37,7 @@ import { prisma } from '@/lib/db';
 import { storedPlayerId } from '@/lib/player-id';
 import { accountCode, personOf, signInCode } from '@/lib/account/ids';
 import { eraseAccount } from '@/lib/account/erase';
-import { pendingFileRemovals } from '@/lib/brick-files';
+import { deleteSentFile, pendingFileRemovals } from '@/lib/brick-files';
 import { keepAccount, requestDeletion, sharedThings } from '@/lib/account/leaving';
 import { fileState, makeFile, openFile, personRows, requestFile } from '@/lib/account/file';
 import { orderedPair } from '@/lib/friends';
@@ -56,7 +56,7 @@ import { GET as roomAccess } from '@/app/api/room/access/route';
 import { GET as bootstrap } from '@/app/api/admin/bootstrap/route';
 import { GET as myAccount } from '@/app/api/me/account/route';
 import { POST as askToLeave } from '@/app/api/me/account/deletion/route';
-import { DELETE as endStuck, GET as stuck } from '@/app/api/admin/account-deletions/route';
+import { DELETE as endStuck, GET as stuck, PATCH as unstick } from '@/app/api/admin/account-deletions/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const stored = (storage as unknown as { stored: Map<string, Uint8Array> }).stored;
@@ -326,6 +326,44 @@ run('a person’s data file and account deletion', () => {
       .map(([, init]) => (JSON.parse(String((init as RequestInit).body)) as { stored?: { bucket: string; fileId: string } }).stored)
       .filter(Boolean);
     expect(stored).toEqual(expect.arrayContaining([{ bucket: 'chat', fileId: `tree-${s.tag}` }, { bucket: 'chat', fileId: `plan-${s.tag}` }]));
+  });
+
+  it('takes their deleted files, their gallery and their place in a team with the account', async () => {
+    const s = await seed();
+    const row = (name: string) => prisma.botFile.findFirstOrThrow({ where: { botId: s.roomBot.id, name } });
+    const [mine, theirs] = [await row('cat.png'), await row('dog.png')];
+    expect(await deleteSentFile(s.roomBot.id, s.leaver.id, mine.id)).toBe(true);
+    // Somebody else's deleted file, which they were there for
+    expect(await deleteSentFile(s.roomBot.id, s.other.id, theirs.id)).toBe(true);
+    const handle = `lina-${s.tag}`;
+    await prisma.discoverMaker.create({ data: { userId: s.leaver.id, handle, name: s.name, enabled: true } });
+    const shelf = await prisma.discoverCollection.create({ data: { ownerId: s.leaver.id, title: 'Staff shelf', curated: true } });
+    const own = await prisma.discoverCollection.create({ data: { ownerId: s.leaver.id, title: 'Mine' } });
+    await prisma.brickMember.create({ data: { botId: s.otherBrick.id, userId: s.leaver.id, part: 'uses', state: 'joined', invitedById: s.other.id, joinedAt: new Date() } });
+
+    await requestFile(s.leaver.id);
+    expect(await makeFile(s.leaver.id)).toBe('ready');
+    const chunks: Buffer[] = [];
+    for await (const chunk of (await openFile(s.leaver.id))!.body) chunks.push(Buffer.from(chunk));
+    const entries = unzip(Buffer.concat(chunks));
+    expect([...entries.keys()].filter((name) => name.startsWith('files/bricks/') && name.endsWith('cat.png'))).toHaveLength(1);
+    const { tables } = JSON.parse(entries.get('data.json')!.toString()) as { tables: Record<string, Record<string, unknown>[]> };
+    expect(tables.DriveTrash).toMatchObject([{ name: 'cat.png' }]);
+    expect(tables.DriveTrash[0]).not.toHaveProperty('row');
+    expect(tables.BrickMember[0]).not.toHaveProperty('invitedById');
+
+    await requestDeletion(s.leaver.id, 'keep');
+    expect(await eraseAccount(s.leaver.id, new Date(Date.now() + 30 * 24 * 60 * 60 * 1000))).toBe('erased');
+    expect(await prisma.driveTrash.count({ where: { ownerId: s.leaver.id } })).toBe(0);
+    expect(await prisma.botFileRemoval.count({ where: { fileId: mine.fileId! } })).toBe(1);
+    const kept = await prisma.driveTrash.findUniqueOrThrow({ where: { id: theirs.id } });
+    expect((kept.row as { seenBy: string[] }).seenBy).toEqual([s.other.uuid]);
+    expect(await prisma.discoverMaker.findUnique({ where: { userId: s.leaver.id } })).toBeNull();
+    // Their gallery name stays taken, under nobody's id; a shelf made for Universe stays without theirs
+    expect((await prisma.discoverHandleReservation.findUniqueOrThrow({ where: { handle } })).userId).toMatch(/^erased-/);
+    expect((await prisma.discoverCollection.findUniqueOrThrow({ where: { id: shelf.id } })).ownerId).toMatch(/^erased-/);
+    expect(await prisma.discoverCollection.findUnique({ where: { id: own.id } })).toBeNull();
+    expect(await prisma.brickMember.count({ where: { userId: s.leaver.id } })).toBe(0);
   });
 
   it('says so in the file when the game left out a chat account that may be theirs', async () => {
@@ -808,6 +846,45 @@ run('a person’s data file and account deletion', () => {
     expect(await reserveRoom({ key, personId: s.leaver.id, amountMicros: 5 })).toMatchObject({ ok: true, created: false });
     expect(await reserveRoom({ key: `new-${s.tag}`, personId: s.leaver.id, amountMicros: 5 })).toMatchObject({ ok: false });
     await keepAccount(s.leaver.id);
+  });
+
+  it('lets an admin end a held account’s shared Brick: hand it to someone joined, or delete it, also one with a computer', async () => {
+    process.env.ADMIN_API_TOKEN = 'admin-token';
+    const act = async (body: object) => {
+      const response = await unstick(new NextRequest('http://localhost:3333/api/admin/account-deletions', { method: 'PATCH', headers: { authorization: 'Bearer admin-token', 'content-type': 'application/json' }, body: JSON.stringify(body) }));
+      return [response.status, await response.json()] as const;
+    };
+    const heldWith = async (part: 'runs' | 'uses', computer: boolean) => {
+      const s = await seed();
+      await prisma.brickMember.create({ data: { botId: s.brick.id, userId: s.other.id, part, state: 'joined', joinedAt: new Date() } });
+      if (computer) await prisma.brickComputer.create({ data: { botId: s.brick.id } });
+      erasedList.set(accountCode(s.leaver.id), { messages: 'erase', cutoff: Date.now() });
+      await reapplyErasures();
+      erasedList.delete(accountCode(s.leaver.id));
+      expect(await eraseAccount(s.leaver.id, new Date(Date.now() + 1000))).toBe('held');
+      return s;
+    };
+    const erasedNext = async (id: string) => eraseAccount(id, new Date(Date.now() + 2 * 24 * 60 * 60 * 1000));
+
+    const handed = await heldWith('runs', false);
+    const ids = { userId: handed.leaver.id, brickId: handed.brick.id };
+    expect((await act({ ...ids, brickId: handed.otherBrick.id, delete: true }))[0]).toBe(404);
+    expect(await act({ ...ids, handTo: handed.other.uuid })).toEqual([200, { handedOn: true, asked: null }]);
+    expect(await erasedNext(handed.leaver.id)).toBe('erased');
+    expect((await prisma.bot.findUniqueOrThrow({ where: { id: handed.brick.id } })).ownerId).toBe(handed.other.id);
+
+    const withComputer = await heldWith('runs', true);
+    const mine = { userId: withComputer.leaver.id, brickId: withComputer.brick.id };
+    expect(await act({ ...mine, handTo: withComputer.other.uuid })).toMatchObject([409, { code: 'has_computer' }]);
+    expect(await act({ ...mine, delete: true })).toEqual([200, { deleted: true }]);
+    expect(await erasedNext(withComputer.leaver.id)).toBe('erased');
+    expect(await prisma.bot.findUnique({ where: { id: withComputer.brick.id } })).toBeNull();
+
+    // Someone who only uses it is asked first, and nothing is erased until they answer
+    const asked = await heldWith('uses', false);
+    expect(await act({ userId: asked.leaver.id, brickId: asked.brick.id, handTo: asked.other.uuid })).toEqual([200, { handedOn: false, asked: `Omar ${asked.tag}` }]);
+    expect(await erasedNext(asked.leaver.id)).toBe('held');
+    await prisma.accountDeletion.delete({ where: { userId: asked.leaver.id } });
   });
 
   /** What the game was asked to do with chat accounts, answering `state` each time. */

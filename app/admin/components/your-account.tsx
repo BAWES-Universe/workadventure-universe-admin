@@ -15,9 +15,11 @@ import { ListGroup, ListRow } from './shell/list-row';
 
 interface Shared {
   id: string;
-  kind: 'universe';
+  kind: 'universe' | 'brick';
   name: string;
   people: number;
+  /** A Brick with a computer can only be deleted, not handed on. */
+  computer?: boolean;
 }
 
 interface Account {
@@ -290,9 +292,9 @@ export function YourAccount() {
           {account.blocked.map((thing) => (
             <ListRow
               key={thing.id}
-              href={`/admin/universes/${thing.id}`}
+              href={thing.kind === 'universe' ? `/admin/universes/${thing.id}` : `/admin/bots/${thing.id}`}
               title={thing.name}
-              subtitle={<span className="whitespace-normal">{t.universe(thing.people)}</span>}
+              subtitle={<span className="whitespace-normal">{thing.kind === 'universe' ? t.universe(thing.people) : t.brick(thing.people)}{thing.computer && <><br />{t.brickComputer}</>}</span>}
             />
           ))}
         </ListGroup>
