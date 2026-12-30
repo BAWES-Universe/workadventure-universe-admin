@@ -82,7 +82,7 @@ export function createSelfTest(deps: SelfTestDeps): () => Promise<void> {
         if (test.code === 'charge_outside_ceiling') await store.markOvercharged(providerId);
       }
       const spent = trial.report.measuredUsage;
-      if (spent) await deps.book?.({ slot, revisionId: revision!.id, connectionId: providerId, actorId: 'system', calls: trial.report.score?.total ?? 1, costMicros: spent.costMicros });
+      if (spent) await deps.book?.({ slot, revisionId: revision!.id, connectionId: providerId, actorId: 'system', calls: trial.report.score?.total ?? 1, costMicros: spent.costMicros })?.catch(() => console.warn('[Decisions] test_not_booked', { slot }));
       return verdictOf(bar, trial);
     }
     const testOf = (asked: RouteUnderTest) => () => validateWithFallback(asked, null, revision.policyVersion, undefined, stillLive, samples);

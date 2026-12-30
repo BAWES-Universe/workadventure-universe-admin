@@ -238,7 +238,7 @@ function build(db: Db): DecisionStore {
       const passedIn = (row: { evidence: unknown } | null) => (row?.evidence as { passed?: unknown } | null)?.passed;
       return {
         passed: (passedIn(verdict) as boolean | undefined) ?? null,
-        finished: typeof passedIn(latest) === 'boolean',
+        finished: typeof passedIn(latest) === 'boolean' && !(latest.evidence as { again?: boolean } | null)?.again,
         doubt: !!doubt && (!verdict || doubt.createdAt > verdict.createdAt),
         at: latest.createdAt,
       };

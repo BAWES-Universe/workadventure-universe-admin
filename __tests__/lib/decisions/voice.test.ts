@@ -72,6 +72,29 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
       expect(log.mock.calls).toEqual([[{ revisionId: id, latencyMs: expect.any(Number), reason: 'limit', outcome: 'review', score: null }]]);
     });
 
+    it('sends nothing to a model replaced while its call was being reserved', async () => {
+      const { promote, decide, spend, config } = setup();
+      await promote();
+      spend.mockImplementation(async () => {
+        await promote('pplx-decider-flash-v1.3');
+        await config.rollback(slot, null, 'admin');
+        return jest.fn(async (_actual: number | null) => {});
+      });
+      const sent = jest.fn();
+      const ask: AskVoice = async (_r, _i, _s, beforeSend) => ((await beforeSend(5)) ?? (sent(), .95));
+      expect(await decide(ask)).toMatchObject({ outcome: 'review' });
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('asks the speaker when the model\'s own test result cannot be read', async () => {
+      const { promote, decide, store } = setup();
+      await promote();
+      jest.spyOn(store, 'lastSelfTest').mockRejectedValueOnce(new Error('database down'));
+      const ask = jest.fn<ReturnType<AskVoice>, Parameters<AskVoice>>(async () => .95);
+      expect(await decide(ask)).toMatchObject({ outcome: 'review', reason: 'unavailable' });
+      expect(ask).not.toHaveBeenCalled();
+    });
+
     it('settles each sent call to what the company charged', async () => {
       const { promote, decide, spend } = setup();
       await promote();

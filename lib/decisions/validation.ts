@@ -155,7 +155,8 @@ async function probe(
       }
       if (!isBound(most)) return check('price', 'unknown_ceiling');
       if (!check('reserve', spending.reserve(most))) return false;
-      if (!(await stillOwnsRun())) return check('lease', 'validation_expired');
+      // A lease that cannot be read is a lost one: what was already paid for stays in the report
+      if (!(await stillOwnsRun().catch(() => false))) return check('lease', 'validation_expired');
     }
     if (Date.now() - started > TEST_BUDGET_MS) return check('time', 'too_slow');
     const answer = await runAdapter(adapter, input, expected, timeoutMs, most ?? undefined);
@@ -280,6 +281,8 @@ export async function validateVoiceRoute(
     result.wrong = Math.max(result.wrong, addressed ? 1 - answer : answer);
   }
   if (!result.total) return stop('no_test_lines');
+  // Most of its answers would come after the longest a speaker is kept waiting
+  if (result.waits.toSorted((a, b) => a - b)[Math.floor(result.waits.length / 2)] > VOICE_DEADLINE.max) return stop('too_slow');
   const sure = Math.max(SURE.voice, hundredths(result.wrong + SURE.margin));
   if (sure > SURE.max) return stop('not_sure_enough');
   report.passed = true;

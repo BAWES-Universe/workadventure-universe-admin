@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { checkMediaFile, mediaKeyFor, type ArtifactKind, type MediaFile } from '@/lib/artifacts';
 import { artifactFiles } from '@/lib/artifact-storage';
+import { LINK_OPENER_BYTES, withoutLinkOpener } from '@/lib/page-links';
 import { blocksSharing, findInText } from '@/lib/brick-template-secrets';
 import { notHeldSql, staleSql, stillEligibleSql } from '@/lib/discover';
 import { collectionSubject } from './collections';
@@ -86,29 +87,44 @@ export async function inspectSubject(tx: Tx, ref: string, purpose: GatePurpose):
 }
 
 // A storage outage, a partial response or an invalid UTF-8 body cannot stand in for the file.
-async function bytes(key: string, size: number): Promise<Buffer> {
+async function bytes(key: string, size: number, extra: number): Promise<Buffer> {
   if (!Number.isSafeInteger(size) || size <= 0) throw new Error('invalid_version_size');
-  const source = await artifactFiles.read(key, { start: 0, end: size - 1 });
+  const most = size + extra;
+  const source = await artifactFiles.read(key, { start: 0, end: most - 1 });
   if (source instanceof Uint8Array) {
-    if (source.byteLength !== size) throw new Error('incomplete_version');
+    if (source.byteLength < size || source.byteLength > most) throw new Error('incomplete_version');
     return Buffer.from(source);
   }
   const reader = source.getReader();
-  const body = Buffer.alloc(size);
+  const body = Buffer.alloc(most);
   let offset = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (offset + value.byteLength > size) throw new Error('invalid_version_size');
+      if (offset + value.byteLength > most) throw new Error('invalid_version_size');
       body.set(value, offset);
       offset += value.byteLength;
     }
   } finally {
     await reader.cancel().catch(() => undefined);
   }
-  if (offset !== size) throw new Error('incomplete_version');
-  return body;
+  if (offset < size) throw new Error('incomplete_version');
+  return body.subarray(0, offset);
+}
+
+/**
+ * A version's file as it was published. A page is stored with the script for its links, which its recorded size does not count:
+ * reading only that many bytes would check the script and miss the end of the page.
+ */
+async function published(key: string, size: number): Promise<string> {
+  const stored = await bytes(key, size, key.endsWith('.html') ? LINK_OPENER_BYTES : 0);
+  let text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(stored);
+  if (stored.byteLength > size) {
+    text = withoutLinkOpener(text);
+    if (Buffer.byteLength(text) !== size) throw new Error('incomplete_version');
+  }
+  return text.replace(/^\uFEFF/, '');
 }
 
 type Evidence = Pick<DecisionSubject, 'text' | 'textTruncated' | 'contains' | 'media'>;
@@ -142,7 +158,7 @@ async function evidence(tx: Tx, item: Allowed): Promise<Evidence> {
   if (!file || !kind || !size || !Array.isArray(media)) throw new Error('invalid_version');
   // UTF-8 uses at most four bytes per scalar. Inline pictures, which are taken out before reading, get room of their own.
   if (size > MAX_TEXT_CHARS * 4 + DECISION_IMAGE_BYTES) return { ...words(title), textTruncated: true };
-  const body = new TextDecoder('utf-8', { fatal: true }).decode(await bytes(file, size));
+  const body = await published(file, size);
   return pageEvidence(title, kind, body, file, media);
 }
 

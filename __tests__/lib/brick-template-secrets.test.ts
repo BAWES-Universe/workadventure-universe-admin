@@ -129,6 +129,22 @@ describe('the secret check on code, and on very large text', () => {
   });
 });
 
+it('in code, still knows a comment or a string that opened far back', () => {
+  const found = (text: string) => findInText(text, 'published', { code: true }).some((finding) => finding.kind === 'secret');
+  const far = 'x'.repeat(2_010);
+  for (const text of [`/* ${far}\n password: CorrectHorse`, `const h = \`${far}\n password: CorrectHorse\``, `// ${far} password: CorrectHorse`, `const s = "${far} password: CorrectHorse"`]) {
+    expect(found(text)).toBe(true);
+  }
+  // A "/*" inside a string opens nothing, however far the code goes on
+  expect(found(`const accept = "*/*";\n${'a();\n'.repeat(600)}const token = this.nextToken();`)).toBe(false);
+});
+
+it('finds a sign-in written into a link however long it is', () => {
+  for (const link of [`https://${'u'.repeat(300)}:pw@example.org/`, `https://user:${'p'.repeat(600)}@example.org/`]) {
+    expect(blocksSharing(findInText(link, 'published'))).toBe(true);
+  }
+});
+
 it('in code, still finds what is written in a comment or inside a longer string', () => {
   const found = (text: string) => findInText(text, 'published', { code: true }).some((finding) => finding.kind === 'secret');
   for (const text of ['// token: MTk4NjIyNDgzNDcx.Cl2FMQ.ZnCjmQkWqPdTyLx', '// password: CorrectHorseBattery', '/* the\n password: CorrectHorseBattery */', 'const n = "Admin password: SunshineForever"', 'const q = "secret=qwertyuiopasdfghjklzxcv"', 'const h = `\n  Password: SunshineForever\n`',

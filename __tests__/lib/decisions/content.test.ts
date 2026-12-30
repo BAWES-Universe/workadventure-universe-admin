@@ -4,6 +4,7 @@ import { readSubject, listingFingerprint, inspectSubject } from '@/lib/decisions
 import { MAX_MEDIA_ITEMS, MAX_REF_CHARS, MAX_TEXT_CHARS } from '@/lib/decisions/engine';
 import { collectionSubject } from '@/lib/decisions/collections';
 import { DECISION_IMAGE_BYTES } from '@/lib/decisions/provider-media';
+import { LINK_OPENER_BYTES, storedWithLinkOpener } from '@/lib/page-links';
 
 jest.mock('@/lib/db', () => ({ prisma: {} }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: { read: jest.fn() } }));
@@ -80,7 +81,7 @@ it('binds the exact published snapshot and suppresses metadata', async () => {
     fingerprint: fp, scope: 'on-discover', subjectRef: 'l:dawn', held: false, contains: ['text'], media: [], shelves: ['words'], shelfNames: [{ id: 'words', labelEn: 'Books', labelAr: 'كتب' }],
     text: 'Lantern\nMorning', textTruncated: false,
   } });
-  expect(read).toHaveBeenCalledWith(file, { start: 0, end: 6 });
+  expect(read).toHaveBeenCalledWith(file, { start: 0, end: 6 + LINK_OPENER_BYTES });
 });
 
 it('checks again after I/O even when the title alone changed or the setting went off', async () => {
@@ -200,9 +201,11 @@ it('rejects incomplete, missing, invalid or misplaced objects and bounds reads',
   }));
   await expect(load()).rejects.toThrow('incomplete_version');
   read.mockResolvedValueOnce(new ReadableStream<Uint8Array>({
-    start(controller) { controller.enqueue(Buffer.from('xyz')); controller.close(); },
+    start(controller) { controller.enqueue(Buffer.from('x'.repeat(3 + LINK_OPENER_BYTES))); controller.close(); },
   }));
   await expect(load()).rejects.toThrow('invalid_version_size');
+  read.mockResolvedValueOnce(Buffer.from('xyz'));
+  await expect(load()).rejects.toThrow('incomplete_version');
   read.mockResolvedValueOnce(Buffer.from([0xff, 0xff]));
   await expect(load()).rejects.toThrow();
   source('Morning', { file: null });
@@ -211,6 +214,16 @@ it('rejects incomplete, missing, invalid or misplaced objects and bounds reads',
   source('Morning', { size: DECISION_IMAGE_BYTES + MAX_TEXT_CHARS * 4 + 1 });
   expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: true } });
   expect(read).not.toHaveBeenCalled();
+});
+
+it('reads a stored page to its end, past the script storage adds for its links', async () => {
+  for (const page of ['<p>The last words</p>', '\uFEFF<!doctype html><html><head></head><body>مرحبا, the last words</body></html>']) {
+    const row = source(page);
+    const stored = Buffer.from(storedWithLinkOpener(page));
+    expect(stored.byteLength).toBeGreaterThan(row.size);
+    read.mockImplementation(async (_key, range) => stored.subarray(range!.start, range!.end + 1));
+    expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: false, text: 'Lantern\n' + page.replace('\uFEFF', '') } });
+  }
 });
 
 it('counts cut text as partial and suppresses text that resembles a credential', async () => {

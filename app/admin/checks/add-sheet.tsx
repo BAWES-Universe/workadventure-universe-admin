@@ -136,76 +136,79 @@ export function AddSheet({ open, onClose, onChanged, screen }: { open: boolean; 
           <Ready tests={added.tests} onChanged={onChanged} onDone={onClose} />
         ) : (
           <>
-            <div className="grid gap-1.5">
-              <span id="decision-company-label" className="text-sm font-medium">{w.company}</span>
-              <Select
-                value={company}
-                dir={dir}
-                onValueChange={(next) => {
-                  setCompany(next as CompanyId);
-                  setModels([]);
-                  setModel('');
-                  setKey('');
-                  setUs(false);
-                  setFailure(null);
-                }}
-              >
-                <SelectTrigger aria-labelledby="decision-company-label" className="h-11 rounded-xl px-3 text-[15px]">
-                  <SelectValue placeholder={w.chooseCompany} />
-                </SelectTrigger>
-                <SelectContent>
-                  {COMPANIES.map((item) => (
-                    <SelectItem key={item.id} value={item.id}>
-                      {item.id === 'own' ? w.own : <bdi>{item.offers === item.name ? item.name : `${item.name} (${item.offers})`}</bdi>}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            {/* Nothing typed or picked moves while the test runs: what is shown ready is what was sent */}
+            <fieldset className="grid min-w-0 gap-4" disabled={busy}>
+              <div className="grid gap-1.5">
+                <span id="decision-company-label" className="text-sm font-medium">{w.company}</span>
+                <Select
+                  value={company}
+                  dir={dir}
+                  onValueChange={(next) => {
+                    setCompany(next as CompanyId);
+                    setModels([]);
+                    setModel('');
+                    setKey('');
+                    setUs(false);
+                    setFailure(null);
+                  }}
+                >
+                  <SelectTrigger aria-labelledby="decision-company-label" className="h-11 rounded-xl px-3 text-[15px]">
+                    <SelectValue placeholder={w.chooseCompany} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {COMPANIES.map((item) => (
+                      <SelectItem key={item.id} value={item.id}>
+                        {item.id === 'own' ? w.own : <bdi>{item.offers === item.name ? item.name : `${item.name} (${item.offers})`}</bdi>}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-            {company && (
-              <>
-                <Terms company={company} checked={screen.termsChecked} />
-                {vendor && <Terms company={vendor} checked={screen.termsChecked} />}
-                {company === 'openrouter' && <ModelPick models={models} model={model} onPick={setModel} />}
-                {company === 'own' && (
-                  <>
-                    <label className="grid gap-1.5 text-sm font-medium">
-                      {w.address}
-                      <Input className="h-11" dir="ltr" type="url" inputMode="url" placeholder="https://" value={address} onChange={(event) => setAddress(event.target.value)} />
-                    </label>
-                    <label className="grid gap-1.5 text-sm font-medium">
-                      {w.modelName}
-                      <Input className="h-11" dir="ltr" autoComplete="off" value={model} onChange={(event) => setModel(event.target.value)} />
-                    </label>
-                    <label className="grid gap-1.5 text-sm font-medium">
-                      {w.price}
-                      <Input className="h-11" dir="ltr" inputMode="decimal" placeholder={w.youType} value={price} onChange={(event) => setPrice(event.target.value)} />
-                      <span className="text-xs font-normal text-muted-foreground">{w.priceHint}</span>
-                    </label>
-                  </>
-                )}
-                <label className="grid gap-1.5 text-sm font-medium">
-                  {w.key}
-                  <Input className="h-11" dir="ltr" type="password" autoComplete="off" value={key} onChange={(event) => setKey(event.target.value)} />
-                </label>
-                {company !== 'own' && company !== 'openrouter' && (
-                  <details className="rounded-[14px] border border-border bg-card px-3.5 py-2.5">
-                    <summary className="min-h-7 cursor-pointer text-sm font-semibold">{w.more}</summary>
-                    <div className="grid gap-3 pt-3">
-                      <ModelPick models={models} model={model} onPick={setModel} />
-                      {info?.usUrl && (
-                        <label className="flex min-h-11 items-center gap-2.5 text-sm">
-                          <Checkbox checked={us} onCheckedChange={(next) => setUs(next === true)} />
-                          {w.usOnly}
-                        </label>
-                      )}
-                    </div>
-                  </details>
-                )}
-                <p className="text-xs text-muted-foreground">{w.testNote} {company === 'own' ? w.freeOwn : w.spends(companyName(w, company))}</p>
-              </>
-            )}
+              {company && (
+                <>
+                  <Terms company={company} checked={screen.termsChecked} />
+                  {vendor && <Terms company={vendor} checked={screen.termsChecked} />}
+                  {company === 'openrouter' && <ModelPick models={models} model={model} onPick={setModel} />}
+                  {company === 'own' && (
+                    <>
+                      <label className="grid gap-1.5 text-sm font-medium">
+                        {w.address}
+                        <Input className="h-11" dir="ltr" type="url" inputMode="url" placeholder="https://" value={address} onChange={(event) => setAddress(event.target.value)} />
+                      </label>
+                      <label className="grid gap-1.5 text-sm font-medium">
+                        {w.modelName}
+                        <Input className="h-11" dir="ltr" autoComplete="off" value={model} onChange={(event) => setModel(event.target.value)} />
+                      </label>
+                      <label className="grid gap-1.5 text-sm font-medium">
+                        {w.price}
+                        <Input className="h-11" dir="ltr" inputMode="decimal" placeholder={w.youType} value={price} onChange={(event) => setPrice(event.target.value)} />
+                        <span className="text-xs font-normal text-muted-foreground">{w.priceHint}</span>
+                      </label>
+                    </>
+                  )}
+                  <label className="grid gap-1.5 text-sm font-medium">
+                    {w.key}
+                    <Input className="h-11" dir="ltr" type="password" autoComplete="off" value={key} onChange={(event) => setKey(event.target.value)} />
+                  </label>
+                  {company !== 'own' && company !== 'openrouter' && (
+                    <details className="rounded-[14px] border border-border bg-card px-3.5 py-2.5">
+                      <summary className="min-h-7 cursor-pointer text-sm font-semibold">{w.more}</summary>
+                      <div className="grid gap-3 pt-3">
+                        <ModelPick models={models} model={model} onPick={setModel} />
+                        {info?.usUrl && (
+                          <label className="flex min-h-11 items-center gap-2.5 text-sm">
+                            <Checkbox checked={us} onCheckedChange={(next) => setUs(next === true)} />
+                            {w.usOnly}
+                          </label>
+                        )}
+                      </div>
+                    </details>
+                  )}
+                  <p className="text-xs text-muted-foreground">{w.testNote} {company === 'own' ? w.freeOwn : w.spends(companyName(w, company))}</p>
+                </>
+              )}
+            </fieldset>
 
             <div aria-live="polite">{failure && <p role="alert" className="text-sm text-destructive">{failure}</p>}</div>
             <div className="flex flex-wrap justify-end gap-2">

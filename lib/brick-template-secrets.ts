@@ -27,7 +27,7 @@ interface Pattern {
   what: string;
   pattern: RegExp;
   /** A further test on the match (and the text before it), to keep ordinary words out. */
-  accept?: (match: string, head: string, code: boolean, next: string) => boolean;
+  accept?: (match: string, head: string, code: boolean, next: string, inLongWords: () => boolean) => boolean;
 }
 
 const hasDigit = (value: string) => /\d/.test(value);
@@ -67,6 +67,36 @@ function inWords(head: string, match: string): boolean {
   }
   return !!quote;
 }
+/**
+ * The same question over the whole text, however far back the comment or string opened: one pass, read forward only, so the
+ * positions asked about must not go back. What `inWords` sees in the text just before a match is still counted too.
+ */
+function writtenThrough(text: string): (target: number) => boolean {
+  let at = 0;
+  let open: '' | '"' | "'" | '`' | '//' | '/*' = '';
+  return (target) => {
+    for (; at < target; at++) {
+      const char = text[at];
+      if (open === '') {
+        if (char === '"' || char === "'" || char === '`') open = char;
+        else if (char === '/' && (text[at + 1] === '/' || text[at + 1] === '*')) {
+          open = text[at + 1] === '/' ? '//' : '/*';
+          at += 1;
+        } else if (char === '<' && text.startsWith('<!--', at)) open = '//';
+      } else if (open === '/*') {
+        if (char === '*' && text[at + 1] === '/') {
+          open = '';
+          at += 1;
+        }
+      } else if (char === '\n' && open !== '`') open = '';
+      else if (open !== '//') {
+        if (char === '\\') at += 1;
+        else if (char === open) open = '';
+      }
+    }
+    return open !== '';
+  };
+}
 /** The words a query parameter is named with when it carries a credential ("key", "access_token", "X-Amz-Signature", "apiKey"). Whole words only: "keyword" is not "key". */
 const CREDENTIAL_WORDS = new Set(['key', 'apikey', 'accesskey', 'accesstoken', 'authtoken', 'token', 'secret', 'password', 'passwd', 'pwd', 'auth', 'authorization', 'sig', 'signature', 'credential', 'credentials']);
 /** The value of a link's query parameter that is named like a credential ("?key=", "&access_token=", "&sig="): that one is a key, not an address. */
@@ -92,7 +122,7 @@ const PATTERNS: Pattern[] = [
   { kind: 'secret', what: 'a payment key', pattern: /\b[sr]k_(?:live|test)_[0-9a-zA-Z]{16,}/g },
   { kind: 'secret', what: 'a sign-in token', pattern: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g },
   { kind: 'secret', what: 'a bearer token', pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/g },
-  { kind: 'secret', what: 'a link with a password in it', pattern: /\b[a-z][a-z0-9+.-]{0,40}:\/\/[^\s:@/]{1,256}:[^\s@/]{1,512}@/gi },
+  { kind: 'secret', what: 'a link with a password in it', pattern: /\b[a-z][a-z0-9+.-]{0,40}:\/\/[^\s:@/]+:[^\s@/]+@/gi },
   {
     kind: 'secret',
     what: 'a password or key written out',
@@ -100,12 +130,12 @@ const PATTERNS: Pattern[] = [
     // "the password is something you give it" is a sentence, so after "is" a password has a digit in it. Written as "password: x" or
     // "password = x" it is an assignment and looks like a password without needing a digit: a symbol, mixed case or a long run counts
     // too. A plain word ("password: required", "token: confidential") is prose and is left alone
-    accept: (match, head, code, next) => {
+    accept: (match, head, code, next, inLongWords) => {
       const value = match.replace(/^[^=:]*?(?:\bis\b(?:\s*[=:])?|=|:)\s*["'`]?/i, '');
       // In code, `const token = this.nextToken()` is not a key written out: an unquoted value that is a call, a lookup or a name is
       // worked out. In a comment or inside a longer string it is words, read as written
       if (code && !/["'`]/.test(match.charAt(match.length - value.length - 1)) &&
-        (next === '(' || next === '[' || /^(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*;?$|^[A-Za-z_$]+;?$/.test(value)) && !inWords(head, match)) return false;
+        (next === '(' || next === '[' || /^(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*;?$|^[A-Za-z_$]+;?$/.test(value)) && !inWords(head, match) && !inLongWords()) return false;
       if (!/^[^=:]*?[=:]/.test(match)) return hasDigit(value);
       const bare = value.replace(/[.!,;]+$/, '');
       return hasDigit(bare) || /[^A-Za-z0-9]/.test(bare) || (/[a-z]/.test(bare) && /[A-Z]/.test(bare)) || bare.length >= 20;
@@ -133,9 +163,12 @@ export function findInText(text: string | null | undefined, where: string, { cod
   const taken: [number, number][] = [];
   for (const { kind, what, pattern, accept } of PATTERNS) {
     pattern.lastIndex = 0;
+    const written = writtenThrough(text);
     for (const match of text.matchAll(pattern)) {
       const start = match.index ?? 0;
-      if (accept && !accept(match[0], text.slice(Math.max(0, start - HEAD_CHARS), start), code, text.charAt(start + match[0].length))) continue;
+      // In `"password": x` the quote before the name opens the name, not a string around it
+      const from = () => (/["'`]/.test(text.charAt(start - 1)) && /^[A-Za-z][A-Za-z _-]*["'`]/.test(match[0]) ? start - 1 : start);
+      if (accept && !accept(match[0], text.slice(Math.max(0, start - HEAD_CHARS), start), code, text.charAt(start + match[0].length), () => written(from()))) continue;
       const end = start + match[0].length;
       // The same text is reported once, under the first and most serious name it matches
       if (taken.some(([from, to]) => start < to && from < end)) continue;

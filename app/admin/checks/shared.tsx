@@ -88,6 +88,8 @@ export function Spinner({ busy }: { busy: boolean }) {
 /** A typed value that starts from what is saved and follows it when it changes. */
 export function useDraft(saved: string) {
   const [draft, setDraft] = useState<{ from: string; value: string }>({ from: saved, value: saved });
+  // Forget what was typed as soon as the saved value moves, so that going back to it later does not bring it up again
+  if (draft.from !== saved) setDraft({ from: saved, value: saved });
   const value = draft.from === saved ? draft.value : saved;
   return [value, (next: string) => setDraft({ from: saved, value: next }), value.trim() !== saved] as const;
 }

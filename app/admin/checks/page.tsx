@@ -86,7 +86,7 @@ export default function AutomaticChecksPage() {
   return (
     <div className="grid min-w-0 gap-4" dir={dir} lang={lang}>
       <PageHeader title={w.title} context={w.subtitle} />
-      {failed && !screen && <LoadError label={w.loadError} retry={reload} />}
+      {failed && <LoadError label={w.loadError} retry={reload} />}
       {!screen && !failed && <LoadingRows label={w.title} rows={2} />}
       {screen && (
         <>

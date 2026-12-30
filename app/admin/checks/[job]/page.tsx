@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
+import { Plus } from 'lucide-react';
 import { useIsSuperAdmin } from '@/app/admin/admin-bootstrap-context';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { Button } from '@/components/ui/button';
@@ -16,6 +17,7 @@ import type { SlotTest } from '@/lib/decisions/setup';
 import { PAID_RETRIES, type DecisionSlotId } from '@/lib/decisions/types';
 import { LoadError, LoadingRows, PageHeader, SectionHeader } from '../../components/ds';
 import { Confirm, Dot, Field, Spinner, callDecisions, companyName, day, modelOf, money, problemLine, scoreLine, testProblem, useDecisionScreen, useDraft, type Failure } from '../shared';
+import { AddSheet } from '../add-sheet';
 import { useDecisionWords } from '../words';
 
 const card = 'grid min-w-0 gap-2.5 rounded-[14px] border border-border bg-card px-3.5 py-3';
@@ -65,10 +67,14 @@ function TryCard({ job, screen, onTried }: { job: JobId; screen: DecisionScreen;
   const { w, dir, locale } = useDecisionWords();
   const [picked, setPicked] = useState('');
   const connection = screen.connections.find((item) => item.id === picked) ?? screen.connections[0];
-  const [second, setSecond] = useState('none');
+  const [pickedSecond, setSecond] = useState('none');
+  // A second model removed since it was picked, or now the first, is none
+  const second = screen.connections.some((item) => item.id === pickedSecond && item.id !== connection?.id) ? pickedSecond : 'none';
   const [running, setRunning] = useState(false);
-  const [tests, setTests] = useState<SlotTest[]>([]);
+  const [tried, setTried] = useState<{ id: string; tests: SlotTest[] } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  // A result is shown only beside the model it was for
+  const tests = tried && tried.id === connection?.id ? tried.tests : [];
   if (!connection) return <p className="text-sm text-muted-foreground">{w.tryNone}</p>;
   const costs = JOBS[job].map((slot) => screen.testMicros[connection.id]?.[slot] ?? 0);
   const ceiling = costs.reduce((sum, cost) => sum + cost, 0);
@@ -77,13 +83,13 @@ function TryCard({ job, screen, onTried }: { job: JobId; screen: DecisionScreen;
   async function run() {
     setRunning(true);
     setFailure(null);
-    setTests([]);
+    setTried(null);
     const answer = await callDecisions<{ tests: SlotTest[] }>('/api/admin/decisions', {
       action: 'try', connectionId: connection.id, jobs: [job], ...(job === 'community' && second !== 'none' && { secondId: second }),
     });
     setRunning(false);
     onTried();
-    if (answer.ok) setTests(answer.data.tests);
+    if (answer.ok) setTried({ id: connection.id, tests: answer.data.tests });
     else setFailure(problemLine(w, answer));
   }
 
@@ -92,7 +98,7 @@ function TryCard({ job, screen, onTried }: { job: JobId; screen: DecisionScreen;
       <h3 className="text-sm font-semibold">{w.tryTitle}</h3>
       <div className="grid gap-1.5">
         <span id="try-model-label" className="text-sm font-medium">{w.model}</span>
-        <Select value={connection.id} onValueChange={(next) => { setPicked(next); if (next === second) setSecond('none'); }} dir={dir}>
+        <Select value={connection.id} onValueChange={(next) => { setPicked(next); setFailure(null); if (next === pickedSecond) setSecond('none'); }} dir={dir}>
           <SelectTrigger aria-labelledby="try-model-label" className="h-11 rounded-xl px-3 text-[15px]"><SelectValue /></SelectTrigger>
           <SelectContent>{screen.connections.map((item) => <SelectItem key={item.id} value={item.id}>{label(item)}</SelectItem>)}</SelectContent>
         </Select>
@@ -169,6 +175,9 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
   const [failure, setFailure] = useState<string | null>(null);
   const [asking, setAsking] = useState<'watch' | 'back' | null>(null);
   const [removing, setRemoving] = useState<ConnectionView | null>(null);
+  const [adding, setAdding] = useState(false);
+  // Each opening is a new sheet, so nothing typed before is still in it
+  const [opening, setOpening] = useState(0);
   const views = JOBS[job].flatMap((slot) => screen.slots.filter((view) => view.slot === slot));
   const words = w.jobs[job];
   const [main] = views;
@@ -303,6 +312,10 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
         </summary>
         <div className="grid gap-5 pt-3">
           <TryCard job={job} screen={screen} onTried={reload} />
+          <Button variant="outline" className="h-11 justify-self-start px-5" onClick={() => { setOpening((value) => value + 1); setAdding(true); }}>
+            <Plus size={16} aria-hidden="true" />
+            {w.add}
+          </Button>
           {main?.live && <Sure slot={main.slot} live={main.live} label={job === 'voice' ? w.sure : w.sureText} change={change} busy={busy} />}
           {second && secondAt !== null && (
             <p className="text-xs text-muted-foreground">
@@ -330,6 +343,8 @@ function Job({ job, screen, reload }: { job: JobId; screen: DecisionScreen; relo
           )}
         </div>
       </details>
+
+      <AddSheet key={opening} open={adding} onClose={() => setAdding(false)} onChanged={reload} screen={screen} />
 
       <Confirm
         open={asking === 'watch' && !!candidate}
@@ -388,5 +403,10 @@ export default function DecisionJobPage() {
   if (away || !job) return null;
   if (failed && !screen) return <LoadError label={w.loadError} retry={reload} />;
   if (!screen) return <LoadingRows label={w.title} rows={4} />;
-  return <Job job={job} screen={screen} reload={reload} />;
+  return (
+    <div className="grid min-w-0 gap-4">
+      {failed && <LoadError label={w.loadError} retry={reload} />}
+      <Job job={job} screen={screen} reload={reload} />
+    </div>
+  );
 }

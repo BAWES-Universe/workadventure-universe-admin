@@ -386,7 +386,7 @@ export function createConfigService(deps: {
       await tx.addEvent({ slot, revisionId: next.id, action: 'sure', actorId, evidence: { from: live.calibration, to: calibration } });
       // A model left alone for failing its test stays so under the new bar, until a run passes it (in about an hour)
       if ((await tx.lastSelfTest(slot, live.id))?.passed === false) {
-        for (const passed of [false, null]) await tx.addEvent({ slot, revisionId: next.id, action: 'selftest', actorId: null, evidence: { passed } });
+        await tx.addEvent({ slot, revisionId: next.id, action: 'selftest', actorId: null, evidence: { passed: false, again: true } });
       }
       return live.id;
     });

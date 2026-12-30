@@ -24,7 +24,7 @@ type Run = {
   /** Reserves and records one paid call BEFORE it is sent (lib/voice-spend.ts). */
   spend: (upperMicros: number) => Promise<Reserved>;
   /** Told why the check could not be made, for the log: the caller is not. */
-  why: (cause: VoiceCause | 'limit') => void;
+  why: (cause: VoiceCause | 'limit' | null) => void;
 };
 
 /** One absolute deadline for provider lookup, attempts, decoding and pointer checks, even if a transport ignores abort. */
@@ -59,6 +59,8 @@ async function run({ ask, revision, input, started, caller, current, spend, why 
       why(typeof reserved === 'string' ? reserved : 'limit');
       return 'limit' as const;
     }
+    // Reserving took time: a model removed or replaced meanwhile is not sent the words. The reservation stays counted
+    if (current && !(await current())) return 'route_changed' as const;
     return expired() ? 'timeout' as const : null;
   }
 
@@ -70,6 +72,7 @@ async function run({ ask, revision, input, started, caller, current, spend, why 
     if (result === 'transient' && !expired()) {
       if (current && !(await current())) return review('route_changed');
       if (expired()) return review('timeout');
+      why(null);
       result = await ask(revision, input, controller.signal, beforeSend, used, why);
     }
     if (expired()) return review('timeout');
@@ -112,7 +115,7 @@ export function createVoiceService(deps: {
       if (!revision || revision.slot !== 'voice-check' || revision.state !== 'live') return review('route_changed');
       if (!revision.validation?.passed) return review('unavailable');
       // It got its made-up test lines wrong since: the speaker is asked until it passes again, and nothing is sent to it
-      if ((await deps.store.lastSelfTest('voice-check', revision.id).catch(() => null))?.passed === false) {
+      if ((await deps.store.lastSelfTest('voice-check', revision.id))?.passed === false) {
         cause = 'model_stopped';
         return review('unavailable');
       }
