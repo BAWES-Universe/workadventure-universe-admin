@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { botServerAsker, forgetsHeardOf, takeItemForgets } from '@/lib/bot-memory-person';
 import { BOT_PRIVACY_CHOICES, forgetNotice, forgetsNotHeard, loadBotPrivacy, memoryTally, storedFor, takeForgets, type BotPrivacyChoice } from '@/lib/bot-privacy';
+import { repliesSoFar } from '@/lib/bot-usage-report';
 import { validateServiceToken } from '@/lib/service-tokens';
 import { matchesSavedIds } from '@/lib/player-id';
 import { corsHeaders } from '@/lib/cors';
@@ -63,7 +64,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 
     const [tally, replies, people] = await Promise.all([
       memoryTally(id),
-      prisma.botsAiUsage.count({ where: { botId: id } }),
+      repliesSoFar(id),
       privacy.hidden
         ? prisma.botsMemory.findMany({
             where: { botId: id },

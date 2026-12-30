@@ -22,6 +22,7 @@ import { ModelPicker } from '../../components/ds/model-picker';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { PickCard, Radio, Segmented } from '@/components/ui/choice';
 import { AiKeyFailure, aiKeyError, aiKeyFailureText, useAiKeys } from '../../hooks/use-ai-keys';
+import { KeyModels } from './key-models';
 import { RenameButton, RenameKey } from './rename-key';
 import { DOWN_PHRASE, StatusPill, isRefusing, names, sinceText, withNotWorking } from './key-text';
 import { RefusingActions, refusingText } from './refusing';
@@ -273,6 +274,15 @@ export default function AiKeysPage() {
   const voiceKeys = voiceResult.status === 'ready' ? voiceResult.items : [];
   // Text and voice keys in the order they were added
   const keys: AnyKey[] = [...textKeys, ...voiceKeys].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  // A notice about one key opens the page at that key (`#key-…`). The cards are not there yet when the address is followed
+  const shownAtKey = useRef(false);
+  useEffect(() => {
+    if (shownAtKey.current || textResult.status !== 'ready' || !window.location.hash.startsWith('#key-')) return;
+    const card = document.getElementById(window.location.hash.slice(1));
+    if (!card) return;
+    shownAtKey.current = true;
+    card.scrollIntoView({ block: 'start' });
+  });
 
   return (
     <div className="grid gap-6" data-testid="ai-keys-page">
@@ -327,6 +337,7 @@ export default function AiKeysPage() {
       ) : (
         <article
           key={key.id}
+          id={`key-${key.id}`}
           className={`grid gap-4 rounded-2xl border bg-foreground/[.03] p-4 ${key.status === 'down' || isRefusing(key) ? 'border-[rgb(245_196_81/0.55)]' : 'border-foreground/10'}`}
           data-testid="ai-key"
         >
@@ -348,7 +359,7 @@ export default function AiKeysPage() {
                   <ProviderLogo info={key.kind ? kindInfo(key.kind) : undefined} />
                   <h2 className="orbit-display text-lg font-bold [overflow-wrap:anywhere]">{key.name}</h2>
                   <RenameButton name={key.name} onClick={() => setRenaming(key.id)} />
-                  <StatusPill down={key.status === 'down'} refusing={isRefusing(key)} />
+                  <StatusPill down={key.status === 'down'} refusing={isRefusing(key)} notWorking={key.notWorking?.length ?? 0} />
                 </>
               )}
             </div>
@@ -364,10 +375,18 @@ export default function AiKeysPage() {
               {downText(key)}
             </p>
           )}
-          {key.status !== 'down' && (key.notWorking?.length ?? 0) > 0 && (
-            <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
-              <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key. Until {key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use {key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or {key.ifDown === 'stop' ? 'stop replying' : 'with Universe AI'} if none can.
-            </p>
+          {key.status !== 'down' && (
+            <KeyModels
+              keyItem={key}
+              fallback={(key.notWorking?.length ?? 0) > 0 ? (
+                <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
+                  <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key.{' '}
+                  {key.repliesWith
+                    ? `Bricks that use ${key.notWorking.length === 1 ? 'it' : 'them'} reply with ${key.repliesWith} until ${key.notWorking.length === 1 ? 'it answers' : 'they answer'}.`
+                    : `Until ${key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use ${key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or ${key.ifDown === 'stop' ? 'stop replying' : 'with Universe AI'} if none can.`}
+                </p>
+              ) : null}
+            />
           )}
           {isRefusing(key) && (
             <div className="grid gap-3" data-testid="ai-key-refusing">

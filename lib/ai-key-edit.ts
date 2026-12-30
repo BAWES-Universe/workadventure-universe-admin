@@ -8,6 +8,7 @@ import { modelNoticePrefix, tellStillMarked } from '@/lib/ai-key-model-marks';
 import { clearNotices } from '@/lib/notices';
 import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 import { canCallTools, forgetKeyModels, isRefusedModel, keyModels, lendModels, noToolsWords, slimFacts, toolModels, refusedModels } from '@/lib/ai-key-model-list';
+import { noteAnswered } from '@/lib/ai-key-answered';
 
 /** The most the second, normal-sized ask of a saved key may take, so the person's save is not left waiting on it. */
 const SECOND_ASK_MS = 20_000;
@@ -106,7 +107,7 @@ function withTools(list: { models: string[]; facts: ModelFactsById }, label: str
 /** What a key's settings remember about single models (lib/ai-key-model-marks.ts, lib/ai-key-health.ts). */
 const MODEL_MEMORY = ['refusedModels', 'tripped', 'failedOn'] as const;
 /** Remembered of the key's models as one value each: gone with a new address, else kept as the row has it. */
-const KEY_MEMORY = ['standIn', 'lostSight'] as const;
+const KEY_MEMORY = ['standIn', 'lostSight', 'answered'] as const;
 
 export async function editSavedKey(ownerId: string, id: string, input: KeyEditInput): Promise<KeyEditResult> {
   const key = await loadOwnKey(ownerId, id);
@@ -181,6 +182,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (probed.ok) {
     settings.modelFacts = slimFacts(models.facts);
     settings.modelCount = models.models.length;
+    settings.modelIds = [...models.models].sort();
   }
 
   // Same row, same id: lends and the bots running on it stay. The checks took a while: when only the address changed, a
@@ -202,7 +204,11 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
     // known of the other models as it is, and takes off only what was kept about the one that has just been asked. Another edit
     // that saved this same address since the key was read has its marks, made there, kept
     newAddress = typedAddress !== null && before?.endpoint !== target.target.endpoint;
-    if (newAddress) for (const field of [...MODEL_MEMORY, ...KEY_MEMORY]) delete settings[field];
+    if (newAddress) {
+      for (const field of [...MODEL_MEMORY, ...KEY_MEMORY]) delete settings[field];
+      // Nor are the old address's model names the new one's, where it shares no list
+      if (!probed.ok) delete settings.modelIds;
+    }
     // What the row remembers of single models is read under its lock: a mark made while this change was checked is kept
     else {
       const row = await tx.botsAiProvider.findFirst({ where: { providerId: id, ownerId }, select: { settings: true } });
@@ -272,6 +278,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
   if (count === 0) return { ok: false, status: 409, message: 'This key changed while it was checked. Open Edit again.' };
   // A new address can list other models: the list kept for the old one is asked again next time
   forgetKeyModels(id);
+  if (answered) await noteAnswered({ providerId: id, endpoint: target.target.endpoint, apiKeyEncrypted: key.apiKeyEncrypted, settings }, model);
   // Where a mark went, its notice goes too
   try {
     if (newAddress || (answered && !refusedSince)) await clearNotices(ownerId, 'ai-key-down', newAddress ? modelNoticePrefix(id) : modelNoticePrefix(id, model));
