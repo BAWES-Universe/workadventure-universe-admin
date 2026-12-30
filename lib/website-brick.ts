@@ -416,7 +416,7 @@ async function countAsking(botId: string): Promise<number> {
   const rows = await prisma.$queryRaw<{ n: bigint }[]>(Prisma.sql`
     SELECT COUNT(*)::bigint AS n FROM "website_visitors" v
     WHERE v."bot_id" = ${botId} AND EXISTS (SELECT 1 FROM "website_handoffs" h
-      WHERE h."visitor_id" = v."id" AND h."state" = 'received' AND (v."handled_at" IS NULL OR h."delivered_at" > v."handled_at"))`);
+      WHERE h."visitor_id" = v."id" AND h."state" = 'received' AND h."again_of" IS NULL AND (v."handled_at" IS NULL OR h."delivered_at" > v."handled_at"))`);
   return Number(rows[0]?.n ?? 0);
 }
 
@@ -441,7 +441,8 @@ export async function listChats(botId: string, ownerId: string, before?: string)
     take: 50,
     include: {
       messages: { where: { sender: 'visitor' }, orderBy: { createdAt: 'asc' }, take: 1 },
-      handoffs: { where: { state: 'received' }, orderBy: { deliveredAt: 'desc' }, take: 1 },
+      // A send of only a file again is not another question: it never stands in for one
+      handoffs: { where: { state: 'received', againOf: null }, orderBy: { deliveredAt: 'desc' }, take: 1 },
       _count: { select: { messages: { where: { sender: 'brick' } } } },
     },
   });
@@ -466,7 +467,7 @@ async function visitorOf(botId: string, ownerId: string, visitorId: string) {
     where: { id: visitorId },
     include: {
       messages: { orderBy: { createdAt: 'desc' }, take: 500 },
-      handoffs: { where: { state: 'received' }, orderBy: { deliveredAt: 'desc' } },
+      handoffs: { where: { state: 'received', againOf: null }, orderBy: { deliveredAt: 'desc' } },
     },
   });
   if (!visitor || visitor.botId !== botId) throw new WebsiteError('That chat is gone.', 404, 'chat_gone');

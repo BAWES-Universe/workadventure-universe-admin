@@ -523,6 +523,19 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect(chat.sentFiles).toContain(photo.id);
     expect(chat.handoff!.requestId).toBe(asked.requestId);
 
+    // The owner still reads the question they asked: a file sent again neither replaces it nor asks anew once handled
+    const owned = async () => (await listChats(brickId, sara.id)).chats[0];
+    const { id, preview } = await owned();
+    const read = await readChat(brickId, sara.id, id);
+    expect(read).toMatchObject({ asking: true, question: asked.question });
+    expect(preview).toBe(asked.question);
+    await carryOn(brickId, sara.id, id);
+    const fourth = handoff(token, { question: '', files: [smaller.id], again: { requestId: asked.requestId, fileId: photo.id }, ip });
+    await prisma.websiteHandoff.create({ data: { requestId: fourth.requestId, visitorId: id, question: '', fileIds: [], againOf: asked.requestId, state: 'received', deliveredAt: new Date(Date.now() + 1000) } });
+    expect(await owned()).toMatchObject({ asking: false, preview: asked.question });
+    expect((await websiteView(brickId, sara.id, 'https://universe.example')).chats.asking).toBe(0);
+    expect(await readChat(brickId, sara.id, id)).toMatchObject({ asking: false, question: asked.question, sentAt: read.sentAt });
+
     // A file that is no longer kept is named
     await expect(askForPerson(handoff(token, { files: [randomUUID()], ip }))).rejects.toMatchObject({ code: 'file_gone', details: { files: [expect.any(String)] } });
   });
