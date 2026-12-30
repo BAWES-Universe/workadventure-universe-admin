@@ -173,7 +173,9 @@ const copiesOf = (userId: string, since: Date | null) => Prisma.sql`
          OR (f.name = f.keep_name AND f.line IS NOT DISTINCT FROM f.keep_line AND f.made_prompt IS NOT DISTINCT FROM f.keep_prompt))
     AND (cardinality(f.seen_by) <= 1 OR (f.chat_kind = f.keep_chat_kind AND f.chat_ref = f.keep_chat_ref))
     AND NOT (f.text_state = 'kept' AND f.keep_text <> 'kept')
-    AND NOT (COALESCE(f.bucket, '') <> '' AND COALESCE(f.first_bucket, '') = '')`;
+    AND NOT (COALESCE(f.bucket, '') <> '' AND COALESCE(f.first_bucket, '') = '')
+    -- A copy with a file review stays: the review's notes go with its file and Deleted files does not bring them back
+    AND NOT EXISTS (SELECT 1 FROM file_reviews r WHERE r.bot_file_id = f.id)`;
 
 type Copy = { id: string; keep_id: string; bucket: string | null; file_id: string | null; url: string | null; size_bytes: number | null };
 
