@@ -105,3 +105,30 @@ describe('PUT /api/bots/:id and the notices about where the bot runs (#643)', ()
     expect(clearBotRunsOnNotices).not.toHaveBeenCalled();
   });
 });
+
+describe('PUT /api/bots/:id and how much the bot says', () => {
+  it('saves one of the three answers, with the rest of the config as sent', async () => {
+    const response = await save({ behaviorConfig: { moves: 'route', answerLength: 'short' } });
+    expect(response.status).toBe(200);
+    expect(saved().behaviorConfig).toMatchObject({ moves: 'route', answerLength: 'short' });
+  });
+
+  it('keeps the saved answer when a save leaves it out', async () => {
+    (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ ...stored, behaviorConfig: { answerLength: 'full' } });
+    await save({ behaviorConfig: { moves: 'wander' } });
+    expect(saved().behaviorConfig).toMatchObject({ moves: 'wander', answerLength: 'full' });
+  });
+
+  it.each(['any', 'full'])('renames a bot when the older screen sends "any" back, leaving the saved %j', async (answerLength) => {
+    (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ ...stored, behaviorConfig: { answerLength } });
+    const response = await save({ name: 'Renamed', behaviorConfig: { moves: 'wander', answerLength: 'any' } });
+    expect(response.status).toBe(200);
+    expect(saved()).toMatchObject({ name: 'Renamed', behaviorConfig: { moves: 'wander', answerLength } });
+  });
+
+  it.each(['loud', '', null, 3, ['short']])('refuses %j and leaves the bot as it was', async (answerLength) => {
+    const response = await save({ name: 'Guide', behaviorConfig: { answerLength } });
+    expect(response.status).toBe(400);
+    expect(prisma.bot.update).not.toHaveBeenCalled();
+  });
+});
