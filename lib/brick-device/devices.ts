@@ -1,11 +1,13 @@
 import { prisma } from '@/lib/db';
+import { REPLY_HOLD_MS } from '@/lib/speech-reserved';
 import { mayLinkDevice } from './allowed';
 import { randomSecret } from './crypto';
 import { noDevice, type Refusal } from './errors';
 import { endDevice, holdOwnBricks, lockDevice } from './seats';
 import { clearLinkedNotice } from './told';
 import { keepLastSeenToTheDay } from './tokens';
-import { LIMIT_WINDOW_MS, ON_NOW_MS } from './values';
+import { LIMIT_WINDOW_MS, ON_NOW_MS, TURN_KEPT_MS } from './values';
+import { settleSpeech } from './turns';
 
 /** A person's own devices: the list, a new name, which Bricks live on one and in what order, and Disconnect. */
 
@@ -102,5 +104,8 @@ export async function tidyDeviceRows(now: Date = new Date()): Promise<void> {
   await prisma.brickDevicePairing.deleteMany({ where: { expiresAt: { lte: now } } });
   await prisma.brickDeviceChallenge.deleteMany({ where: { expiresAt: { lte: now } } });
   await prisma.brickDeviceLimit.deleteMany({ where: { windowStart: { lte: new Date(now.getTime() - LIMIT_WINDOW_MS) } } });
+  // Sound never reported is counted once its hold is over, and a turn is only removed with its sound in the books
+  await settleSpeech({ speechAt: { lte: new Date(now.getTime() - REPLY_HOLD_MS) } }, now);
+  await prisma.brickDeviceTurn.deleteMany({ where: { createdAt: { lte: new Date(now.getTime() - TURN_KEPT_MS) }, OR: [{ speechAt: null }, { spokenSeconds: { not: null } }] } });
   await keepLastSeenToTheDay(now);
 }
