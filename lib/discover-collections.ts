@@ -107,6 +107,21 @@ async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
   });
 }
 
+/** A curator looking at a newer version is told when it reached Discover. */
+async function withListedAt<T extends { entries: { listingId: string | null; reviewReplacement: boolean }[] }>(tx: Tx, rows: T[]) {
+  const ids = rows.flatMap(row => row.entries.flatMap(item => (item.reviewReplacement && item.listingId ? [item.listingId] : [])));
+  if (!ids.length) return rows;
+  const listings = await tx.discoverListing.findMany({ where: { id: { in: ids } }, select: { id: true, listedAt: true } });
+  const when = new Map(listings.map(listing => [listing.id, listing.listedAt]));
+  return rows.map(row => ({
+    ...row,
+    entries: row.entries.map(item => {
+      const listedAt = item.reviewReplacement && item.listingId ? when.get(item.listingId) : undefined;
+      return listedAt ? { ...item, listedAt: listedAt.toISOString() } : item;
+    }),
+  }));
+}
+
 /** The one public line under a row. Only a Brick template has a public description. */
 async function templateLines(tx: Tx, refs: DiscoverCollectionEntry[]) {
   const ids = [...new Set(refs.filter(ref => ref.kind === 'brick_template').map(ref => ref.subjectId))];
@@ -404,7 +419,8 @@ async function read(viewer: Viewer, input: unknown, adminId?: string) {
   if (command.action === 'mine') return snapshot(async tx => {
     const where = adminId ? { curated: true } : { ownerId: await signedIn(tx, viewer), curated: false };
     const rows = await tx.discoverCollection.findMany({ where, include, orderBy: { updatedAt: 'desc' } });
-    return { collections: await hydrate(tx, rows, { viewer }) };
+    const found = await hydrate(tx, rows, { viewer });
+    return { collections: adminId ? await withListedAt(tx, found) : found };
   });
   // The locks that keep a selection valid until it is written can meet another writer's locks in the opposite order (a legacy copy's deletion
   // takes an item's lock and then updates its copies' pages, retireDiscoverOf). The database ends one of the two with a deadlock (the deletion
