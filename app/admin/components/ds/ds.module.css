@@ -71,6 +71,7 @@ a.empty:hover::before { opacity: 1 !important; }
 .emptyText strong { font-size: 14px; font-weight: 600; }
 .emptyText > span { font-size: 12px; line-height: 1.55; color: hsl(var(--muted-foreground)); }
 .emptyText > .emptyAction { margin-top: 4px; font-size: 12px; font-weight: 700; color: hsl(var(--foreground)); }
+.emptyText > .emptyButton { justify-self: start; min-height: 44px; margin-block-start: 8px; }
 
 .figures { display: flex; flex-wrap: wrap; gap: 10px 22px; }
 .figure { display: grid; gap: 2px; }

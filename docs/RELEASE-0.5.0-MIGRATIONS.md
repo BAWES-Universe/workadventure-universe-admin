@@ -647,6 +647,7 @@ the statements it sends keep working against the new columns, which are all null
 271. `20261227140400_nearby_shared_listed_file_index`
 272. `20261227145000_brick_run_told_event`
 273. `20261227150000_bot_file_removal_lists_end`
+274. `20261229150000_email_invitations`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.

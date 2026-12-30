@@ -19,7 +19,7 @@ jest.mock('@/lib/client-auth', () => ({
   authenticatedFetch: (url: string, options?: RequestInit) => mockFetch(url, options),
 }));
 
-import OrbitBridge, { inviteInGame, messageInGame, openArtifactInGame, openArtifactsListInGame, useGameCapability } from '@/app/admin/components/orbit-bridge';
+import OrbitBridge, { emailInvitationLookedUp, inviteInGame, messageInGame, openArtifactInGame, openArtifactsListInGame, useGameCapability } from '@/app/admin/components/orbit-bridge';
 import { ProfileLinks } from '@/app/admin/components/profile-card';
 
 const revision = 'rev-aaaaaaaaaaaaaaaa';
@@ -54,7 +54,7 @@ describe('OrbitBridge', () => {
 
   it('tells the game it is ready once mounted (after sign-in)', () => {
     render(<OrbitBridge onRefresh={jest.fn()} />);
-    expect(posted).toContainEqual({ type: 'orbit-bridge-ready', version: 1, capabilities: ['navigate', 'event', 'view'] });
+    expect(posted).toContainEqual({ type: 'orbit-bridge-ready', version: 1, capabilities: ['navigate', 'event', 'view', 'email-invitation'] });
   });
 
   it("tells a game that walks back over Orbit's steps how many its pages added, and nothing to one that doesn't", () => {
@@ -190,6 +190,37 @@ describe('OrbitBridge', () => {
         artifactVersion: 3,
         maker: 'HuggingFace',
       });
+    });
+  });
+
+  describe('an emailed invitation that was looked up (game #2476)', () => {
+    const settled = { type: 'orbit-email-invitation-settled', version: 1, roomRevision: revision };
+    const told = () => posted.filter((message) => (message as { type: string }).type === settled.type);
+    const listening = { type: 'orbit-bridge-init', version: 1, roomRevision: revision, capabilities: ['email-invitation'] };
+
+    it('is told to the game that listens for it, with its visit and nothing else', () => {
+      render(<OrbitBridge onRefresh={jest.fn()} />);
+      fromGame(listening);
+      expect(told()).toEqual([]);
+      emailInvitationLookedUp();
+      expect(told()).toEqual([settled]);
+    });
+
+    it('waits for the game to say which visit it is, and is told once', () => {
+      render(<OrbitBridge onRefresh={jest.fn()} />);
+      emailInvitationLookedUp();
+      expect(told()).toEqual([]);
+      fromGame(listening);
+      fromGame(listening);
+      expect(told()).toEqual([settled]);
+    });
+
+    it('is not told to a game that does not listen for it, now or later', () => {
+      render(<OrbitBridge onRefresh={jest.fn()} />);
+      emailInvitationLookedUp();
+      init();
+      fromGame(listening);
+      expect(told()).toEqual([]);
     });
   });
 

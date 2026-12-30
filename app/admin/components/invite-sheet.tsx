@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Search } from 'lucide-react';
+import { ChevronRight, Mail, Search } from 'lucide-react';
 import { authenticatedFetch } from '@/lib/client-auth';
 import { timeAgo } from '@/lib/time-ago';
 import Link from 'next/link';
@@ -23,6 +23,19 @@ export interface InvitePerson {
   note?: string | null;
   /** The line for each universe, when it differs by universe (a visit is in one universe). */
   notes?: Record<string, string | null>;
+  /** Set when they are invited at an address instead of by account (no userId then). */
+  email?: string;
+}
+
+/** A whole address typed into the search: offered an invitation by email. */
+const EMAIL_ADDRESS = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+function MailCircle() {
+  return (
+    <span aria-hidden="true" className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-foreground/[.08]">
+      <Mail className="h-5 w-5" />
+    </span>
+  );
 }
 
 /** An invitation still waiting for an answer: who sent it, when, and what it would give. */
@@ -161,10 +174,17 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
     open ? `${base}/me` : null,
     (body) => ({ highest: body.highestPosition ?? null, full: !!body.full, give: body.giveWorlds ?? [], invite: body.inviteWorlds ?? [] }),
   );
-  const [people, retryPeople] = useJson<{ visitors: Candidate[]; friends: Candidate[]; results: Candidate[] }>(
-    open && !picked ? `${base}/invite-candidates?q=${encodeURIComponent(searched)}` : null,
-    (body) => ({ visitors: body.visitors ?? [], friends: body.friends ?? [], results: body.results ?? [] }),
+  // An address is never sent to the name search: it would only end up in the server's logs
+  const address = EMAIL_ADDRESS.test(searched) ? searched.toLowerCase() : null;
+  const [people, retryPeople] = useJson<{ visitors: Candidate[]; friends: Candidate[]; results: Candidate[]; byEmail: { expiryDays: number } | null }>(
+    open && !picked ? `${base}/invite-candidates?q=${encodeURIComponent(address ? '' : searched)}` : null,
+    (body) => ({ visitors: body.visitors ?? [], friends: body.friends ?? [], results: body.results ?? [], byEmail: body.byEmail ?? null }),
   );
+  // Kept from step one: how long an emailed invitation lasts, or null when addresses can't be invited
+  const [byEmail, setByEmail] = useState<{ expiryDays: number } | null>(null);
+  useEffect(() => {
+    if (people.status === 'ready') setByEmail(people.value.byEmail);
+  }, [people]);
 
   const chosen = universes?.find((universe) => universe.id === chosenUniverse);
   const chosenStatus = chosen?.status;
@@ -215,11 +235,11 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
     setSending(true);
     setError(null);
     try {
-      const response = await authenticatedFetch(`${base}/invitations`, {
+      const response = await authenticatedFetch(`${base}/${picked.email ? 'email-invitations' : 'invitations'}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          userId: picked.userId,
+          ...(picked.email ? { email: picked.email } : { userId: picked.userId }),
           roleIds,
           worlds: shownAll ? { allWorlds: true, worldIds: [] } : { allWorlds: false, worldIds: chosenWorlds },
           message: message.trim() || undefined,
@@ -241,7 +261,7 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
   const first = picked?.name.trim().split(/\s+/)[0] ?? '';
   // What the sheet is about follows where they stand: the button on the card said the same
   const givingTitle = chosenStatus === 'invited' ? `${first}’s invitation` : chosenStatus === 'member' ? (membership.status === 'ready' && !membership.value.canGive ? `${first}’s membership` : `${first}’s roles`) : `Give ${first} membership`;
-  const title = picked ? (giving ? givingTitle : `Invite ${first} to ${universeName}`) : `Invite to ${universeName}`;
+  const title = picked ? (giving ? givingTitle : `Invite ${picked.email ?? first} to ${universeName}`) : `Invite to ${universeName}`;
 
   async function cancelInvite(invitation: SentInvitation) {
     setCancelling(true);
@@ -271,12 +291,12 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
         <>
           <label className="flex min-h-14 items-center gap-3 rounded-2xl border border-foreground/15 bg-background px-4 text-muted-foreground focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring">
             <Search aria-hidden="true" className="h-5 w-5 shrink-0" />
-            <span className="sr-only">Search by name</span>
+            <span className="sr-only">{byEmail ? 'Search by name or email address' : 'Search by name'}</span>
             <input
               type="search"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search by name"
+              placeholder={byEmail ? 'Name or email address' : 'Search by name'}
               className="h-12 min-w-0 flex-1 bg-transparent text-base text-foreground outline-none [&::-webkit-search-cancel-button]:hidden"
             />
           </label>
@@ -288,7 +308,25 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
           )}
           {people.status === 'ready' && (
             <div className="grid max-h-[46dvh] gap-4 overflow-y-auto">
-              {searched.length >= 2 ? (
+              {address && people.value.byEmail ? (
+                <ul className="grid">
+                  <li>
+                    <button
+                      type="button"
+                      data-testid="invite-by-email"
+                      onClick={() => {
+                        setPicked({ userId: '', name: address, email: address });
+                        setError(null);
+                      }}
+                      className="flex min-h-14 w-full items-center gap-3 rounded-2xl px-1 py-1.5 text-left transition-colors hover:bg-foreground/[.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <MailCircle />
+                      <strong className="min-w-0 flex-1 break-all text-[15px] font-bold">Invite {address} by email</strong>
+                      <ChevronRight aria-hidden="true" className="h-5 w-5 shrink-0 text-muted-foreground" />
+                    </button>
+                  </li>
+                </ul>
+              ) : searched.length >= 2 ? (
                 <Group title={`People named “${searched}”`}>
                   {people.value.results.map((result) => (
                     <PersonRow
@@ -327,7 +365,9 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
             </div>
           )}
           <p className="text-sm text-muted-foreground">
-            Anyone with an account can be invited, no email needed. Guests appear once they sign up. Members already in {universeName} aren’t listed.
+            {byEmail
+              ? `Invite anyone by name or email address. They don’t need an account yet. Members already in ${universeName} aren’t listed.`
+              : `Anyone with an account can be invited, no email needed. Guests appear once they sign up. Members already in ${universeName} aren’t listed.`}
           </p>
           <div className="flex justify-end">
             <Button variant="outline" className="h-11 px-5" onClick={() => onOpenChange(false)}>
@@ -338,9 +378,10 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
       ) : (
         <>
           <div className="flex items-center gap-3 rounded-2xl border border-foreground/[.12] p-3">
-            <WokaAvatar layers={picked.woka ?? []} name={picked.name} size={40} tinted round />
+            {picked.email ? <MailCircle /> : <WokaAvatar layers={picked.woka ?? []} name={picked.name} size={40} tinted round />}
             <span className="min-w-0 flex-1">
               <strong className="block truncate text-[15px] font-bold">{picked.name}</strong>
+              {picked.email && <span className="block text-[13px] text-muted-foreground">By email</span>}
               {note && <span className="block text-[13px] text-muted-foreground">{note}</span>}
             </span>
             {!given && (
@@ -490,7 +531,11 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
               className="rounded-2xl"
             />
           </label>
-          <p className="text-sm text-muted-foreground">They get it in Orbit and in the game, and join {universeName} once they accept.</p>
+          <p className="text-sm text-muted-foreground">
+            {picked.email
+              ? `They get an email, and join ${universeName} once they sign in with this address and accept.${byEmail ? ` It expires in ${byEmail.expiryDays} days.` : ''}`
+              : `They get it in Orbit and in the game, and join ${universeName} once they accept.`}
+          </p>
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <div className="flex justify-end gap-2">
             <Button variant="outline" className="h-11 px-5" onClick={() => onOpenChange(false)}>

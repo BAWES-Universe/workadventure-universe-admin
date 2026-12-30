@@ -7,6 +7,7 @@ import { NextRequest } from 'next/server';
 jest.mock('@/lib/db', () => ({
   prisma: {
     membershipInvitation: { findUnique: jest.fn() },
+    emailInvitation: { findUnique: jest.fn(async () => null), findFirst: jest.fn(async () => null) },
     worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
   },
 }));
