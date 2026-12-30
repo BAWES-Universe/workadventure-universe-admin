@@ -64,6 +64,8 @@ describe('map details of members-only rooms', () => {
     process.env.MAP_STORAGE_API_TOKEN = 'storage-token';
     process.env.PLAY_URL = 'https://play.example.test';
     process.env.BASE_START_MAP_URL = 'https://start.example.test/office.tmj';
+    // A 'check' address of a hidden map is signed with it.
+    process.env.ENCRYPTION_KEY = 'a'.repeat(64);
   });
 
   beforeEach(() => {
