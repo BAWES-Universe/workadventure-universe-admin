@@ -5,9 +5,11 @@ import { GalleryError, noStore } from './discover-gallery';
 // Standalone, script-free visitor views. Neither the Orbit shell nor its
 // signed-in profile are part of a maker address.
 const headings = {
-  en: { pinned: 'Pinned', work: 'Work', collections: 'Collections', brick_template: 'Brick template',
+  en: { unavailable: 'This link is not available', failed: 'This could not be loaded', retry: 'Try again in a moment.',
+    pinned: 'Pinned', work: 'Work', collections: 'Collections', brick_template: 'Brick template',
     app: 'App', page: 'Page', markdown: 'Doc', svg: 'Picture' },
-  ar: { pinned: 'مثبّت', work: 'الأعمال', collections: 'المجموعات', brick_template: 'قالب بريك',
+  ar: { unavailable: 'هذا الرابط غير متاح', failed: 'تعذّر التحميل', retry: 'حاول مرة أخرى بعد قليل.',
+    pinned: 'مثبّت', work: 'الأعمال', collections: 'المجموعات', brick_template: 'قالب بريك',
     app: 'تطبيق', page: 'صفحة', markdown: 'مستند', svg: 'صورة' },
 };
 const escape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
@@ -63,11 +65,14 @@ async function content(w: Words, page: { handle: string } | { id: string }) {
 export async function galleryPage(request: Request, page: { handle: string } | { id: string }) {
   const lang = /^ar\b/i.test(request.headers.get('accept-language') || '') ? 'ar' : 'en';
   let status = 200;
-  let body = { title: '', html: '' };
+  const words = headings[lang];
+  let body: { title: string; html: string };
   try {
-    body = await content(headings[lang], page);
+    body = await content(words, page);
   } catch (error) {
     status = error instanceof GalleryError ? error.status : 503;
+    const title = status === 503 ? words.failed : words.unavailable;
+    body = { title, html: `<h1>${title}</h1>${status === 503 ? `<p>${words.retry}</p>` : ''}` };
   }
   return new Response(`<!doctype html><html lang="${lang}" dir="${lang === 'ar' ? 'rtl' : 'ltr'}"><head>
     <meta charset="utf-8"><meta name="robots" content="noindex"><meta name="viewport" content="width=device-width,initial-scale=1">
