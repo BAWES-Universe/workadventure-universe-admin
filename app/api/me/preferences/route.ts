@@ -3,10 +3,8 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
-import { shownPeople } from '@/lib/discover-credit';
 import {
   LANGUAGE_KEY,
-  NAME_ON_PAGES_KEY,
   PREFERENCE_VALUE_MAX_BYTES,
   isAllowedPreferenceKey,
   isAllowedPreferenceValue,
@@ -23,8 +21,7 @@ export async function OPTIONS(request: NextRequest) {
   return respond(request, {}, request.headers.get('origin') && originAllowed(request) ? 204 : 403);
 }
 
-// GET /api/me/preferences[?key=] - the caller's own preferences. Asked for the name switch alone, it also says the name
-// the caller's shared pages would show (`shownName`, null when there is none), so the switch can quote the very line
+// GET /api/me/preferences[?key=] - the caller's own preferences
 export async function GET(request: NextRequest) {
   if (!originAllowed(request)) return respond(request, { error: 'Origin not allowed' }, 403);
   const user = await getSessionUser(request);
@@ -42,7 +39,6 @@ export async function GET(request: NextRequest) {
     });
     const preferences: Record<string, unknown> = {};
     for (const row of rows) preferences[row.key] = row.value;
-    if (key === NAME_ON_PAGES_KEY) return respond(request, { preferences, shownName: (await shownPeople(prisma, [user.id])).get(user.id) ?? null });
     return respond(request, { preferences });
   } catch (error) {
     console.error('[Preferences] Read failed:', error);

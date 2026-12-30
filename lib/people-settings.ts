@@ -9,8 +9,6 @@ export const HIDE_LOCATION_KEY = 'people.hideLocation';
 export const SHARE_ROOM_KEY = 'people.shareRoom';
 /** Who sees your passport: everyone, friends, or no one. */
 export const SHARE_PASSPORT_KEY = 'people.sharePassport';
-/** "Show my name on pages I share": on until it is stored as exactly `false` (lib/discover-credit). */
-export const NAME_ON_PAGES_KEY = 'sharing.nameOnPages';
 
 export type Audience = 'everyone' | 'friends' | 'nobody';
 export const AUDIENCES: readonly Audience[] = ['everyone', 'friends', 'nobody'];

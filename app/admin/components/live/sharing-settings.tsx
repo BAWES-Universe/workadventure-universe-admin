@@ -4,7 +4,6 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent }
 import { Check, ChevronDown } from 'lucide-react';
 import { authenticatedFetch } from '@/lib/client-auth';
 import {
-  NAME_ON_PAGES_KEY,
   SHARE_PASSPORT_KEY,
   SHARE_ROOM_KEY,
   SHARING_KEYS,
@@ -17,17 +16,12 @@ import styles from '../../sharing/sharing.module.css';
 const LABEL: Record<Audience, string> = { everyone: 'Everyone', friends: 'Friends', nobody: 'No one' };
 const CHOICES: Audience[] = ['everyone', 'friends', 'nobody'];
 
-type Choices = { room: Audience; passport: Audience; name: boolean };
+type Choices = { room: Audience; passport: Audience };
 
-const KEY: Record<keyof Choices, string> = { room: SHARE_ROOM_KEY, passport: SHARE_PASSPORT_KEY, name: NAME_ON_PAGES_KEY };
-
-/** The caller's sharing choices, saved the moment one changes; a failed save puts the old choice back. */
+/** The caller's two sharing choices, saved the moment one changes; a failed save puts the old choice back. */
 function useSharing() {
   const [choices, setChoices] = useState<Choices | null>(null);
   const [failed, setFailed] = useState(false);
-  // The choices with a save on its way: the ref refuses a second tap at once, the state marks the control as saving
-  const inFlight = useRef(new Set<keyof Choices>());
-  const [saving, setSaving] = useState<ReadonlySet<keyof Choices>>(new Set());
 
   useEffect(() => {
     let cancelled = false;
@@ -36,8 +30,7 @@ function useSharing() {
         if (!response.ok) throw new Error(`Preferences answered ${response.status}`);
         const data = (await response.json()) as { preferences?: Record<string, unknown> };
         const rows = SHARING_KEYS.map((key) => ({ key, value: data.preferences?.[key] }));
-        const name = data.preferences?.[NAME_ON_PAGES_KEY] !== false;
-        if (!cancelled) setChoices({ room: shareRoomFromRows(rows), passport: sharePassportFromRows(rows), name });
+        if (!cancelled) setChoices({ room: shareRoomFromRows(rows), passport: sharePassportFromRows(rows) });
       })
       .catch(() => {
         if (!cancelled) setFailed(true);
@@ -47,50 +40,23 @@ function useSharing() {
     };
   }, []);
 
-  const change = async <K extends keyof Choices>(field: K, value: Choices[K]) => {
-    // One save of a choice at a time: two on their way at once can land out of order and keep the older one
-    if (!choices || inFlight.current.has(field)) return;
-    inFlight.current.add(field);
-    setSaving(new Set(inFlight.current));
-    const before = choices[field];
-    // Only this choice is set, and only it is put back: another saved meanwhile keeps its own answer
-    setChoices((now) => (now ? { ...now, [field]: value } : now));
+  const change = async (field: keyof Choices, value: Audience) => {
+    const before = choices;
+    if (!before) return;
+    setChoices({ ...before, [field]: value });
     setFailed(false);
     try {
       const response = await authenticatedFetch('/api/me/preferences', {
         method: 'PUT',
-        body: JSON.stringify({ key: KEY[field], value }),
+        body: JSON.stringify({ key: field === 'room' ? SHARE_ROOM_KEY : SHARE_PASSPORT_KEY, value }),
       });
       if (!response.ok) throw new Error(`Preferences answered ${response.status}`);
     } catch {
-      setChoices((now) => (now ? { ...now, [field]: before } : now));
+      setChoices(before);
       setFailed(true);
-    } finally {
-      inFlight.current.delete(field);
-      setSaving(new Set(inFlight.current));
     }
   };
-  return { choices, failed, saving, change };
-}
-
-/** The name a shared page would show for the caller, or null while it is unknown or there is none. */
-function useShownName() {
-  const [name, setName] = useState<string | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    authenticatedFetch(`/api/me/preferences?key=${NAME_ON_PAGES_KEY}`)
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`Preferences answered ${response.status}`);
-        const data = (await response.json()) as { shownName?: unknown };
-        if (!cancelled && typeof data.shownName === 'string') setName(data.shownName);
-      })
-      // Only the quoted line is missing then; the switch itself reads and saves on its own
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-  return name;
+  return { choices, failed, change };
 }
 
 /**
@@ -98,7 +64,7 @@ function useShownName() {
  * else (which also closes it when the other one is opened), on Escape and on Tab; arrow keys move, Enter picks, and the
  * list opens upward when there is no room under the field.
  */
-function AudiencePick({ id, label, value, disabled, busy, onPick }: { id: string; label: string; value: Audience | null; disabled: boolean; busy: boolean; onPick: (value: Audience) => void }) {
+function AudiencePick({ id, label, value, disabled, onPick }: { id: string; label: string; value: Audience | null; disabled: boolean; onPick: (value: Audience) => void }) {
   const [open, setOpen] = useState(false);
   const [upward, setUpward] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -140,7 +106,7 @@ function AudiencePick({ id, label, value, disabled, busy, onPick }: { id: string
   };
 
   const show = () => {
-    if (disabled || busy || !head.current) return;
+    if (disabled || !head.current) return;
     const rect = head.current.getBoundingClientRect();
     const listHeight = CHOICES.length * 46 + 12;
     setUpward(rect.bottom + listHeight + 8 > window.innerHeight && rect.top - listHeight - 8 > 0);
@@ -187,9 +153,6 @@ function AudiencePick({ id, label, value, disabled, busy, onPick }: { id: string
         aria-expanded={open}
         aria-labelledby={`${id}-label ${id}-value`}
         disabled={disabled}
-        // Not `disabled` while saving: that would drop the keyboard focus
-        aria-disabled={busy || undefined}
-        aria-busy={busy || undefined}
         onClick={() => (open ? close() : show())}
         onKeyDown={onHeadKeyDown}
         data-testid={id}
@@ -224,12 +187,10 @@ function AudiencePick({ id, label, value, disabled, busy, onPick }: { id: string
   );
 }
 
-/** Who sees which room you are in, who sees your passport, and whether shared pages name you. On, or everyone, until you choose otherwise. */
+/** Who sees which room you are in, and who sees your passport. Everyone until you choose otherwise. */
 export function SharingSettings() {
-  const { choices, failed, saving, change } = useSharing();
-  const myName = useShownName();
-  // Only a choice that could not be read is locked: after a failed save it can be tried again
-  const unread = choices === null;
+  const { choices, failed, change } = useSharing();
+  const loading = choices === null && !failed;
   return (
     <section className={styles.card} aria-label="Sharing" id="sharing">
       <div className={styles.line}>
@@ -241,7 +202,7 @@ export function SharingSettings() {
             Shows in Live now and your friends’ list.
           </p>
         </div>
-        <AudiencePick id="share-room" label="Share which room I’m in with" value={choices?.room ?? null} disabled={unread} busy={saving.has('room')} onPick={(value) => change('room', value)} />
+        <AudiencePick id="share-room" label="Share which room I’m in with" value={choices?.room ?? null} disabled={loading || failed} onPick={(value) => change('room', value)} />
       </div>
       <div className={styles.line}>
         <div>
@@ -252,30 +213,7 @@ export function SharingSettings() {
             The stamps on your profile.
           </p>
         </div>
-        <AudiencePick id="share-passport" label="Show my passport to" value={choices?.passport ?? null} disabled={unread} busy={saving.has('passport')} onPick={(value) => change('passport', value)} />
-      </div>
-      <div className={styles.line}>
-        <div>
-          <h2 id="share-name-label" className={styles.q}>
-            Show my name on pages I share
-          </h2>
-          <p className={styles.hint} id="share-name-hint">
-            {myName ? <>“By <bdi>{myName}</bdi> with Brick”. Off: </> : null}“By Brick”. For all your pages, old and new.
-          </p>
-        </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={choices?.name ?? false}
-          aria-labelledby="share-name-label"
-          aria-describedby="share-name-hint"
-          className={styles.switch}
-          disabled={unread}
-          aria-disabled={saving.has('name') || undefined}
-          aria-busy={saving.has('name') || undefined}
-          onClick={() => change('name', !choices?.name)}
-          data-testid="share-name"
-        />
+        <AudiencePick id="share-passport" label="Show my passport to" value={choices?.passport ?? null} disabled={loading || failed} onPick={(value) => change('passport', value)} />
       </div>
       {failed && (
         <p className={styles.hint} role="status">

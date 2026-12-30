@@ -1,12 +1,10 @@
 import { Prisma } from '@prisma/client';
-import { NAME_ON_PAGES_KEY } from '@/lib/people-settings';
 import { shownName } from '@/lib/shown-name';
 
 /**
- * The one credit rule (approved 30 Dec): a page someone shared names its owner beside the Brick until they turn off "Show my name on pages I
- * share" on Orbit's Sharing page, the pages published before that switch existed too. The person is named by their maker page name when they
- * chose one, else the name they go by, never an email address. Where nothing may be named there is no name at all, and the Brick's name stands
- * alone: no stand-in phrase. The switch covers pages only: a Brick template or a collection names its maker as before.
+ * The one credit rule (approved 23 Dec): an item names the person beside the Brick only while its owner's "Show my name" is on. The person is
+ * named by their maker page name when they chose one, else the name they go by, never an email address. Where nothing may be named there is no
+ * name at all, and the Brick's name stands alone: no stand-in phrase.
  */
 
 /** The names of these people as others may read them, keyed by user id. Someone with none is left out. */
@@ -22,20 +20,6 @@ export async function shownPeople(db: Prisma.TransactionClient, userIds: string[
     if (name) names.set(user.id, name);
   }
   return names;
-}
-
-/** `shownPeople` as the owners of shared pages: without those who turned their name off. */
-export async function pageOwners(db: Prisma.TransactionClient, userIds: string[]): Promise<Map<string, string>> {
-  const names = await shownPeople(db, userIds);
-  if (!names.size) return names;
-  const rows = await db.userPreference.findMany({ where: { userId: { in: [...names.keys()] }, key: NAME_ON_PAGES_KEY }, select: { userId: true, value: true } });
-  for (const row of rows) if (row.value === false) names.delete(row.userId);
-  return names;
-}
-
-/** Whether this owner's shared pages may name them, inside a query: they may until the switch is stored off. */
-export function namesOnPages(ownerId: Prisma.Sql) {
-  return Prisma.sql`NOT EXISTS (SELECT 1 FROM "user_preferences" up WHERE up."user_id" = ${ownerId} AND up."key" = ${NAME_ON_PAGES_KEY} AND up."value" = 'false'::jsonb)`;
 }
 
 /** The same rule inside a list's own query. `named` says whether this item may name its maker; `profiles` whether the maker tables exist yet. */

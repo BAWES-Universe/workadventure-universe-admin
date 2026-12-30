@@ -97,8 +97,8 @@ export function ArtifactBox({ view, mine = false, again }: { view: PublicView; m
 
 /**
  * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with only small pills floating in the
- * bottom right corner: who it is by (the Brick alone when the owner keeps their name off), and the "Made with Universe"
- * badge. The title and version header stays in the game's window.
+ * bottom right corner: who it is by, when the owner lets the link show their name, and the "Made with Universe" badge. The
+ * title and version header stays in the game's window.
  */
 export function PublicArtifact({ view, universeUrl, artifactId, opening }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening }) {
   return (
@@ -110,9 +110,11 @@ export function PublicArtifact({ view, universeUrl, artifactId, opening }: { vie
       {artifactId && view.url !== null ? <PagePaymentsBridge artifactId={artifactId} version={view.version} /> : null}
       {/* Never on paper: the pills sit over the page only on screen */}
       <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center justify-end gap-2 print:hidden">
-        <span data-testid="publicArtifactBy" className="inline-flex min-h-7 max-w-full items-center rounded-full border border-white/12 bg-[#0A0814]/72 px-[11px] py-1 [overflow-wrap:anywhere] text-[11.5px] font-semibold leading-tight text-[#b3acc7] shadow-[0_4px_14px_rgba(0,0,0,.35)] backdrop-blur-[6px] [font-family:var(--font-inter),system-ui,sans-serif]">
-          By {artifactCredit(view)}
-        </span>
+        {view.byName ? (
+          <span data-testid="publicArtifactBy" className="inline-flex min-h-7 max-w-full items-center rounded-full border border-white/12 bg-[#0A0814]/72 px-[11px] py-1 [overflow-wrap:anywhere] text-[11.5px] font-semibold leading-tight text-[#b3acc7] shadow-[0_4px_14px_rgba(0,0,0,.35)] backdrop-blur-[6px] [font-family:var(--font-inter),system-ui,sans-serif]">
+            By {artifactCredit(view)}
+          </span>
+        ) : null}
         {view.content !== null ? <DownloadPill title={view.title} markdown={view.content} hasTables={hasTable(view.content)} /> : null}
         <MadeWithUniverse href={universeUrl} floating />
       </div>
