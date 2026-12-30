@@ -102,11 +102,15 @@ export async function readMap(mapUrl: string): Promise<ReadMap> {
   return parseMap(data, mapUrl);
 }
 
+/** A host that answers a missing file with a page of its own says so in the type. A type that says nothing is let be. */
+const isPicture = (response: Response) =>
+  response.ok && !/^\s*(text\/|application\/(json|xhtml))/i.test(response.headers?.get('content-type') ?? '');
+
 async function loads(url: string, again = true): Promise<boolean> {
   try {
     let response = await fetch(url, { method: 'HEAD', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(WAIT_MS) });
     if (response.status === 405 || response.status === 501) response = await fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(WAIT_MS) });
-    if (response.ok || !again) return response.ok;
+    if (isPicture(response) || !again) return isPicture(response);
   } catch {
     if (!again) return false;
   }

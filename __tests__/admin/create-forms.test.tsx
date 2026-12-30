@@ -428,6 +428,25 @@ describe('Creation drafts', () => {
     await screen.findByText('/@/alpha/office/front-desk');
   });
 
+  it('restore the world picked over the one in the address', async () => {
+    search = new URLSearchParams('worldId=w1');
+    const world = (id: string, name: string) => ({ id, name, slug: id, universe: { name: 'Alpha', slug: 'alpha' } });
+    route({
+      '/api/admin/worlds/managed': { worlds: [world('w1', 'First'), world('w2', 'Second')] },
+      '/api/admin/worlds/w1': world('w1', 'First'),
+    });
+    const first = render(<NewRoomPage />);
+    const where = () => screen.findByRole('combobox', { name: 'Where it goes' }) as Promise<HTMLSelectElement>;
+    const select = await where();
+    await waitFor(() => expect(select.value).toBe('w1'));
+    fireEvent.change(select, { target: { value: 'w2' } });
+    await waitFor(() => expect(JSON.stringify(window.sessionStorage)).toContain('w2'));
+    first.unmount();
+    render(<NewRoomPage />);
+    const again = await where();
+    await waitFor(() => expect(again.value).toBe('w2'));
+  });
+
   it('restore a room’s template map', async () => {
     const mapId = '22222222-2222-3333-4444-555555555555';
     search = new URLSearchParams('worldId=w1');

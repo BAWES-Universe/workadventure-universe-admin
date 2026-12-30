@@ -175,7 +175,7 @@
   ],
   "shipping": {
     "lastMigration": "20261229180000_your_place",
-    "count": 296,
+    "count": 298,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -470,6 +470,8 @@
       "20261227150000_brick_report_cases",
       "20261227200000_brick_work_cards",
       "20261229100000_brick_devices",
+      "20261229100100_brick_device_turns",
+      "20261229100200_brick_device_pairing_speech",
       "20261229150000_artifact_name_on_link",
       "20261229170000_real_template_maps",
       "20261229180000_your_place"

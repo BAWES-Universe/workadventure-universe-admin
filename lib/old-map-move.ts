@@ -262,9 +262,6 @@ export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResu
   if (start?.state === 'moved' && !rooms.length) return { done: true, rooms: 0 };
   const problem = await copyProblem(sha256);
   if (problem) return { done: false, why: problem };
-  const unsafe = rooms.length ? await storageProblem() : null;
-  if (unsafe) return { done: false, why: unsafe };
-
   const since = start?.since ?? new Date().toISOString();
   // Written before anything changes, so that an Orbit that stops part way goes on next time and can still move them
   // back. New rooms open the copy from here on.
@@ -288,6 +285,9 @@ export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResu
   for (const found of [rooms, null]) {
     const batch = found ?? (await left());
     if (found === null && !batch.length) break;
+    // Before every batch that switches anything: the first look may have found no room at all.
+    const unsafe = batch.length ? await storageProblem() : null;
+    if (unsafe) return { done: false, why: unsafe, ...(switched ? { moved: switched } : {}) };
     if (!(await begin(batch))) return { done: true, rooms: switched }; // Turned around meanwhile.
     const result = await switchRooms(batch, OLD_MAP, OWN_MAP);
     switched += result.switched;
@@ -311,22 +311,37 @@ export async function moveOldMapRoomsBack(): Promise<MoveResult> {
   const nothing: MoveResult = { done: false, why: 'there is nothing to move back' };
   const record = await moveRecord();
   if (!record || record.state === 'back') return nothing;
-  const onCopy = (ids: string[]) => prisma.room.findMany({ where: { id: { in: ids }, mapUrl: OWN_MAP }, select: roomsSelect });
-  const problem = (await onCopy(record.rooms)).length ? await storageProblem() : null;
+  const roomsOn = (mapUrl: string, ids: string[]) => prisma.room.findMany({ where: { id: { in: ids }, mapUrl }, select: roomsSelect });
+  const touches = (await roomsOn(OWN_MAP, record.rooms)).length + (await roomsOn(OLD_MAP, record.pending)).length;
+  const problem = touches ? await storageProblem() : null;
   if (problem) return { done: false, why: problem };
 
   // From here the move onto the copy stops, also one that is running on another server.
   const turned = await updateRecord(async (now) => (now && now.state !== 'back' ? { ...now, state: 'returning' } : null));
   if (!turned) return nothing;
-  const rooms = await onCopy(turned.rooms);
-  const { switched, failed } = await switchRooms(rooms, OWN_MAP, OLD_MAP);
-  if (failed) return { done: false, why: `${failed} of ${rooms.length} rooms could not be moved back`, moved: switched };
-  await updateRecord(async (now, tx) => {
-    if (!now) return null;
+  // A switch onto the copy that the server did not live through leaves the room's file on the copy while its row still
+  // says the old map. Every such room is still in `pending`, written before its file could be: put the file in step.
+  const unfinished = await roomsOn(OLD_MAP, turned.pending);
+  const healed = await switchRooms(unfinished, OLD_MAP, OLD_MAP);
+  if (healed.switched < unfinished.length) {
+    return { done: false, why: `${unfinished.length - healed.switched} rooms are still to move back` };
+  }
+  let switched = 0;
+  // Twice: a room renamed while it was being switched is read again under its new address.
+  for (let pass = 0; pass < 2; pass += 1) {
+    const rooms = await roomsOn(OWN_MAP, turned.rooms);
+    const result = await switchRooms(rooms, OWN_MAP, OLD_MAP);
+    switched += result.switched;
+    if (result.failed) return { done: false, why: `${result.failed} of ${rooms.length} rooms could not be moved back`, moved: switched };
+  }
+  const back = await updateRecord(async (now, tx) => {
+    // Still 'returning' while any of them is on the copy, so that asking again takes it back too.
+    if (!now || (await tx.room.count({ where: { id: { in: now.rooms }, mapUrl: OWN_MAP } }))) return null;
     const entries = await oldEntries();
     await tx.roomTemplateMap.updateMany({ where: { id: { in: entries.map((entry) => entry.id) } }, data: { mapUrl: OLD_MAP } });
     return { ...now, state: 'back' };
   });
+  if (!back) return { done: false, why: 'some rooms are still to move back', moved: switched };
   return { done: true, rooms: switched };
 }
 
