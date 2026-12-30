@@ -194,6 +194,26 @@ run('moving the rooms off the outside map', () => {
     await (db as Throwaway).client.query(`DELETE FROM rooms WHERE id = 'r6'`);
   });
 
+  it('is not done while a room renamed as it was being switched is still to move', async () => {
+    publish();
+    await (db as Throwaway).client.query(`
+      INSERT INTO rooms (id, world_id, slug, name, map_url, template_map_id, updated_at) VALUES ('r8', 'w', 'renaming', 'Renaming', '${OLD}', 'std', now());
+      UPDATE app_settings SET value = jsonb_set(jsonb_set(jsonb_set(value::jsonb, '{rooms}', (value::jsonb->'rooms') || '"r8"'), '{pending}', '["r8"]'), '{movedAt}', '"2026-01-01T00:00:00.000Z"') WHERE key = 'old-map-move';
+      -- Renamed again each time the move writes its record, so each switch misses it.
+      CREATE FUNCTION rename_r8() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE rooms SET slug = slug || 'x' WHERE id = 'r8' AND map_url = '${OLD}'; RETURN NEW; END $$;
+      CREATE TRIGGER rename_r8 AFTER UPDATE ON app_settings FOR EACH ROW EXECUTE FUNCTION rename_r8();
+    `);
+    expect(await lib.moveOldMapRooms(sha())).toEqual({ done: false, why: '1 rooms are still to move' });
+    expect((await lib.moveRecord())?.pending).toEqual(['r8']);
+    await (db as Throwaway).client.query(`DROP TRIGGER rename_r8 ON app_settings; DROP FUNCTION rename_r8()`);
+    const slug = (await rows(`SELECT slug FROM rooms WHERE id = 'r8'`))[0].slug as string;
+    files.set(wam(slug), { mapUrl: OLD, areas: [{ id: 'saved' }] });
+    expect(await lib.moveOldMapRooms(sha())).toEqual({ done: true, rooms: 1 });
+    expect(files.get(wam(slug))).toMatchObject({ mapUrl: OWN, areas: [{ id: 'saved' }] });
+    expect((await lib.moveRecord())?.pending).toEqual([]);
+    await (db as Throwaway).client.query(`DELETE FROM rooms WHERE id = 'r8'`);
+  });
+
   it('looks once more after the move, for a room that reached the database after it', async () => {
     publish();
     await (db as Throwaway).client.query(`

@@ -253,7 +253,7 @@ export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResu
       unwritten.createdAt = { gte: new Date(Date.parse(record.since) - LATE_MS), lte: new Date(until) };
     }
     return prisma.room.findMany({
-      where: { templateMapId: { in: ids }, mapUrl: OLD_MAP, OR: [{ id: { in: record?.pending ?? [] } }, unwritten] },
+      where: { mapUrl: OLD_MAP, OR: [{ id: { in: record?.pending ?? [] } }, { ...unwritten, templateMapId: { in: ids } }] },
       select: roomsSelect,
     });
   };
@@ -300,6 +300,8 @@ export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResu
       ? { ...record, state: 'moved', movedAt: record.movedAt ?? new Date().toISOString(), pending: await stillOld(tx, record.pending) }
       : null,
   );
+  // A room renamed just as it was being switched is still on the old map: not done until it has moved too.
+  if (done?.pending.length) return { done: false, why: `${done.pending.length} rooms are still to move` };
   if (done) console.info(`[OldMap] ${done.rooms.length} rooms now open our own copy of the old map`);
   return { done: true, rooms: switched };
 }
