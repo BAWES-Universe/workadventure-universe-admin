@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, GripVertical, MoreHorizontal, Pin, Play, Search, TriangleAlert } from 'lucide-react';
+import { usePageBack } from '@/app/admin/orbit-frame-context';
 import { Cover, Credit, key, type Item, type Row } from './parts';
 import type { Words } from './words';
 
@@ -72,7 +73,7 @@ function Review({ row, item, words: w, locale, busy, use, remove, close }: {
             <h2 className="orbit-display text-xl"><bdi>{heading}</bdi></h2>
             <p className="text-sm text-muted-foreground">{w.hiddenUntil.replace('{collection}', () => row.title)}</p>
             <div className="relative">
-              <Cover item={item} className="h-56 w-full rounded-2xl" />
+              <Cover item={item} titled className="h-56 w-full rounded-2xl" />
               {/* A template has no page of its own: it is tried in the game */}
               {item.kind === 'artifact' && (
                 <a className="absolute start-1/2 top-1/2 inline-flex -translate-x-1/2 -translate-y-1/2 items-center gap-2 whitespace-nowrap rounded-full border border-white/25 bg-black/80 px-5 py-2.5 text-sm font-semibold text-white rtl:translate-x-1/2"
@@ -167,6 +168,8 @@ export function Editor({ row, items, words: w, locale, busy, back, act, save }: 
   const leave = () => {
     if (!dirty || window.confirm(w.leave)) back();
   };
+  // The bar's own Back, so the page never shows two
+  const inBar = usePageBack(w.back, leave);
 
   const looked = reviewing ? row.entries.find(item => key(item) === reviewing && item.reviewReplacement) : undefined;
   const drop = async (item: Item) => {
@@ -178,7 +181,7 @@ export function Editor({ row, items, words: w, locale, busy, back, act, save }: 
 
   return (
     <div className="grid min-w-0 gap-4">
-      <div><button type="button" className={pill} onClick={leave}><ChevronLeft className="size-4 rtl:rotate-180" aria-hidden="true" />{w.back}</button></div>
+      {!inBar && <div><button type="button" className={pill} onClick={leave}><ChevronLeft className="size-4 rtl:rotate-180" aria-hidden="true" />{w.back}</button></div>}
       <header className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h1 className="orbit-display min-w-0 flex-1 break-words text-2xl lg:flex-none"><bdi>{current.title || row.title}</bdi></h1>
         <span className="order-3 flex basis-full flex-wrap gap-2 lg:order-none lg:basis-auto">
@@ -243,8 +246,8 @@ export function Editor({ row, items, words: w, locale, busy, back, act, save }: 
                 const id = key(item);
                 const title = item.unavailable ? w.unavailable : item.title;
                 return (
-                  <li key={id} className={`flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2.5 ${lifted === id ? 'bg-muted' : ''}`}>
-                    <button type="button" className="grid min-h-11 w-6 shrink-0 cursor-grab touch-none place-items-center text-muted-foreground" disabled={busy}
+                  <li key={id} className={`grid grid-cols-[1.5rem_4rem_minmax(0,1fr)_auto_auto] items-center gap-x-3 px-3 py-2.5 [grid-template-areas:'handle_cover_info_info_menu'_'._note_note_review_review'] lg:[grid-template-areas:'handle_cover_info_review_menu'_'handle_cover_note_review_menu'] ${lifted === id ? 'bg-muted' : ''}`}>
+                    <button type="button" className="grid min-h-11 w-6 shrink-0 cursor-grab touch-none place-items-center text-muted-foreground [grid-area:handle]" disabled={busy}
                       aria-label={w.dragToMove.replace('{title}', () => title)}
                       onKeyDown={event => {
                         const step = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0;
@@ -261,16 +264,16 @@ export function Editor({ row, items, words: w, locale, busy, back, act, save }: 
                       onPointerCancel={() => setLifted(null)}>
                       <GripVertical className="size-4" aria-hidden="true" />
                     </button>
-                    {!item.unavailable && <Cover item={item} className="h-11 w-16" />}
-                    <span className="grid min-w-0 flex-1 gap-0.5">
+                    {!item.unavailable && <Cover item={item} className="h-11 w-16 [grid-area:cover]" />}
+                    <span className="grid min-w-0 gap-0.5 [grid-area:info]">
                       <strong className="truncate text-[15px]"><bdi>{title}</bdi></strong>
                       <Credit words={w} item={item} />
                     </span>
                     {item.reviewReplacement && (
-                      <button type="button" className={`${pill} order-last border-amber-500/60 text-amber-600 lg:order-none dark:text-amber-300`} disabled={busy}
+                      <button type="button" className={`${pill} mt-2 border-amber-500/60 text-amber-600 [grid-area:review] lg:mt-0 dark:text-amber-300`} disabled={busy}
                         onClick={() => setReviewing(id)}>{w.review}</button>
                     )}
-                    <Menu small label={w.rowMore.replace('{title}', () => title)}>
+                    <span className="[grid-area:menu]"><Menu small label={w.rowMore.replace('{title}', () => title)}>
                       {close => (
                         <>
                           {item.kind === 'artifact' && !item.unavailable && (
@@ -280,9 +283,9 @@ export function Editor({ row, items, words: w, locale, busy, back, act, save }: 
                           <button type="button" className={menuItem} disabled={busy} onClick={() => { close(); takeOut(item); }}>{w.remove}</button>
                         </>
                       )}
-                    </Menu>
+                    </Menu></span>
                     {item.reviewReplacement && (
-                      <p className="flex basis-full items-start gap-1.5 ps-9 text-[13px] font-semibold text-amber-600 dark:text-amber-300">
+                      <p className="mt-2 flex min-w-0 items-start gap-1.5 text-[13px] font-semibold text-amber-600 [grid-area:note] lg:mt-1 dark:text-amber-300">
                         <TriangleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />{w.newVersion}
                       </p>
                     )}
@@ -314,7 +317,13 @@ export function Editor({ row, items, words: w, locale, busy, back, act, save }: 
             <strong dir="auto">{current.title}</strong>
             <span className="text-[13px] text-muted-foreground" dir="auto">{current.intro}</span>
             <span className="grid grid-cols-2 gap-2">
-              {rows.filter(item => !item.unavailable).slice(0, 2).map(item => <Cover key={key(item)} item={item} className="aspect-video w-full" />)}
+              {rows.filter(item => !item.unavailable).slice(0, 2).map(item => (
+                <span key={key(item)} className="grid min-w-0 content-start gap-1">
+                  <Cover item={item} titled className="aspect-video w-full" />
+                  <strong className="truncate text-[13px]"><bdi>{item.title}</bdi></strong>
+                  <Credit words={w} item={item} />
+                </span>
+              ))}
             </span>
           </div>
         </aside>

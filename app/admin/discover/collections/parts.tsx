@@ -26,15 +26,17 @@ export function creditLine(w: Words, item: Item) {
   return item.makerName ?? item.brickName ?? null;
 }
 
-export function Cover({ item, className = '' }: { item: Pick<Item, 'title' | 'kind' | 'artifactKind'>; className?: string }) {
+/** The game's plain cover: small without words, and `titled` as Discover's card shows it. */
+export function Cover({ item, className = '', titled = false }: { item: Pick<Item, 'title' | 'kind' | 'artifactKind'>; className?: string; titled?: boolean }) {
   const tone = COVER_TONES[coverTone(item.title)];
   return (
-    <span aria-hidden="true" className={`grid shrink-0 place-items-center overflow-hidden rounded-lg ${className}`} style={{ background: tone.base, color: tone.ink }}>
+    <span aria-hidden="true" className={`flex shrink-0 flex-col items-center justify-center gap-[8%] overflow-hidden rounded-lg [container-type:inline-size] ${className}`} style={{ background: tone.base, color: tone.ink }}>
       {item.kind === 'brick_template'
         ? <span className="block h-2/5 w-1/3" style={{ background: tone.tile }} />
         : item.artifactKind === 'app'
-        ? <span className="grid w-3/4 grid-cols-4 gap-0.5">{[0, 1, 2, 3, 4, 5, 6, 7].map(i => <i key={i} className="block h-1.5 rounded-sm" style={{ background: tone.tile }} />)}</span>
-        : <span className="max-w-full truncate px-1 font-mono text-[10px] font-bold">{item.title}</span>}
+        ? <span className="grid w-3/4 grid-cols-4 gap-0.5">{[0, 1, 2, 3, 4, 5, 6, 7].map(i => <i key={i} className="block aspect-[3/1] rounded-sm" style={{ background: tone.tile }} />)}</span>
+        : !titled && <span className="flex w-3/5 flex-col items-center gap-1">{['w-full', 'w-4/5', 'w-3/5'].map(width => <i key={width} className={`block h-1 rounded-sm ${width}`} style={{ background: tone.tile }} />)}</span>}
+      {titled && <span className="max-w-[88%] truncate font-mono font-bold [font-size:clamp(11px,9cqi,24px)]">{item.title}</span>}
     </span>
   );
 }

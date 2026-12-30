@@ -1,12 +1,14 @@
 /** @jest-environment jsdom */
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import DiscoverCollections from '@/app/admin/discover/collections/page';
 import { getNavItems } from '@/app/admin/config/navigation';
 
 const replace = jest.fn();
+// False is a page outside the shell, which draws its own way back
+const pageBack = jest.fn<boolean, [string, () => void]>(() => false);
 const fetcher = jest.fn();
-jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace }));
+jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace, usePageBack: (label: string, go: () => void) => pageBack(label, go) }));
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetcher(...args) }));
 
 const selected = { kind: 'artifact', subjectId: 'quiz', title: 'Pixel Quiz', version: 2, makerName: 'Sara', brickName: 'Scout', listingId: 'listing-a', epoch: 3 };
@@ -20,6 +22,7 @@ let refuse: { status: number; error: string } | undefined;
 
 beforeEach(() => {
   replace.mockReset();
+  pageBack.mockReset();
   fetcher.mockReset();
   collection = row;
   changes = [];
@@ -57,7 +60,7 @@ it('hides the shelf manager from ordinary accounts and exits on a refused sessio
 it('offers Save only after a change, and sends everything in one', async () => {
   await openArcade();
   expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
-  expect(screen.getByText('Sara with Scout')).toBeTruthy();
+  expect(screen.getAllByText('Sara with Scout').length).toBeGreaterThan(0);
   fireEvent.focus(screen.getByRole('searchbox'));
   await press(/Racer/);
   expect(screen.getByText('Not saved yet')).toBeTruthy();
@@ -137,4 +140,15 @@ it('removes a reviewed item at once, and offers no page to open for a template',
   expect(screen.queryByRole('link', { name: 'Open and try it' })).toBeNull();
   await press('Remove from collection');
   await waitFor(() => expect(changes).toEqual([{ action: 'remove', id: 'arcade', kind: 'brick_template', subjectId: 'racer' }]));
+});
+
+it('hands Back to the bar inside the shell, so there is never a second one', async () => {
+  pageBack.mockImplementation(() => true);
+  await openArcade();
+  await settled();
+  expect(screen.queryByRole('button', { name: 'Collections' })).toBeNull();
+  const [label, leave] = pageBack.mock.calls.at(-1)!;
+  expect(label).toBe('Collections');
+  act(() => leave());
+  expect(await screen.findByRole('heading', { name: 'Collections on Discover' })).toBeTruthy();
 });
