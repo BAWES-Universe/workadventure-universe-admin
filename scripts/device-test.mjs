@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // A test device for device linking: it does what a board and the gateway will do, so the whole path runs without either.
 //
-//   ORBIT_URL=http://localhost:3000 BRICK_DEVICE_GATEWAY_TOKEN=... node scripts/device-test.mjs
+//   ORBIT_URL=http://localhost:3333 BRICK_DEVICE_GATEWAY_TOKEN=... node scripts/device-test.mjs
 //
 // It starts a link, prints the address and the six digits, waits while you approve it in Orbit, asks you to press Link or
 // No, and then signs in again with its key. The key lives only in this run. For a test server and a test account.
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
 
-const base = (process.env.ORBIT_URL ?? 'http://localhost:3000').replace(/\/$/, '');
+const base = (process.env.ORBIT_URL ?? 'http://localhost:3333').replace(/\/$/, '');
 const credential = process.env.BRICK_DEVICE_GATEWAY_TOKEN;
 if (!credential) {
   console.error('Set BRICK_DEVICE_GATEWAY_TOKEN to the test server’s value.');

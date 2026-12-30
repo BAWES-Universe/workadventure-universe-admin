@@ -9,7 +9,7 @@ import { authenticatedFetch } from '@/lib/client-auth';
 import type { DeviceList } from '@/lib/brick-device/devices';
 import { DEFAULT_DEVICE_NAME, NAME_MAX } from '@/lib/brick-device/values';
 import { timeAgo } from '@/lib/time-ago';
-import { LoadingRows } from '../../components/ds';
+import { LoadError, LoadingRows } from '../../components/ds';
 import { useOrbitFrame } from '../../orbit-frame-context';
 import { BrickFace, BrickText } from '../brick-face';
 import styles from '../devices.module.css';
@@ -105,6 +105,8 @@ export default function LinkDevicePage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [mine, setMine] = useState<DeviceList['bricks'] | null>(null);
+  const [mineFailed, setMineFailed] = useState(false);
+  const [mineTry, setMineTry] = useState(0);
   const [picked, setPicked] = useState<string[]>([]);
   const [name, setName] = useState(DEFAULT_DEVICE_NAME);
 
@@ -156,8 +158,8 @@ export default function LinkDevicePage() {
         setMine(list.bricks);
         setPicked((current) => (current.length || list.bricks.length !== 1 ? current : [list.bricks[0].id]));
       })
-      .catch(() => setError('We couldn’t load your Bricks. Try again.'));
-  }, [picking, mine]);
+      .catch(() => setMineFailed(true));
+  }, [picking, mine, mineTry]);
 
   // While the phone waits for the press on the device
   const waiting = view.step === 'press';
@@ -331,7 +333,16 @@ export default function LinkDevicePage() {
           <h1 className={`${styles.title} orbit-display`}>Who lives on it?</h1>
           <p className={styles.lead}>Pick one or more of your Bricks. The first one you pick shows first.</p>
         </div>
-        {!mine && !error && <LoadingRows label="your Bricks" />}
+        {!mine && !mineFailed && <LoadingRows label="your Bricks" />}
+        {!mine && mineFailed && (
+          <LoadError
+            label="your Bricks"
+            retry={() => {
+              setMineFailed(false);
+              setMineTry((tries) => tries + 1);
+            }}
+          />
+        )}
         {mine && mine.length === 0 && <p className={styles.lead}>You don’t have a Brick yet. Make one in Universe, then scan the device again.</p>}
         {mine && mine.length > 0 && (
           <>
