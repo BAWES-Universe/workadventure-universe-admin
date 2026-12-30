@@ -172,7 +172,7 @@ async function onMachine(machine: Machine, action: SignInsAction, jobId: string,
     return answer;
   } catch (error) {
     console.error(`[Computer] Could not ${action} a job’s browser sign-ins:`, error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer-browser-profile', '[Computer] Could not … a job’s browser sign-ins', error);
+    reportFailure('lib/computer-browser-profile', `[Computer] Could not ${action} a job’s browser sign-ins`, error);
     return { done: 'failed', reason: 'unreachable', cookies: 0, pages: 0 };
   }
 }

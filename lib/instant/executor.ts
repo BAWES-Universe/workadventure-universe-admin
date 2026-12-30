@@ -530,7 +530,7 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
       gone = holdIsGone(await ctx.funds.release({ key: fundsKey(run.id) }));
     } catch (error) {
       console.error('[Instant] The credit books could not release:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/instant/executor', '[Instant] The credit books could not release', error);
+      reportFailure('lib/instant/executor', '[Instant] The credit books could not release (the person’s side)', error);
     }
     if (!gone) return run;
     await prisma.$transaction(async (tx) => {
@@ -589,7 +589,7 @@ async function settleSuccess(run: Row, tx: Prisma.TransactionClient, providerMic
 async function describeKnown(run: Row, ctx: Ctx): Promise<InstantOutcome> {
   let current = run;
   if (['ambiguous', 'sent', 'held', 'reserving'].includes(run.state) || (run.providerState === 'pending' && (run.state === 'succeeded' || run.state === 'failed'))) {
-    await reconcileRun(run.id, ctx).catch((error) => { console.error('[Instant] Could not look the run up:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/executor', '[Instant] Could not look the run up', error); });
+    await reconcileRun(run.id, ctx).catch((error) => { console.error('[Instant] Could not look the run up:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/executor', '[Instant] Could not look the run up (answering about a run)', error); });
     current = (await prisma.instantRun.findUnique({ where: { id: run.id } })) ?? run;
   }
   // A worked run whose answer is asked for again is handed back from Composio's own log, never run (and paid) again
@@ -896,10 +896,10 @@ export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
   });
   // The person's side of whatever is over, said to the books now that the transaction is done (never inside it)
   await finishCustomer(runId, ctx);
-  await evaluatePause(ctx.now).catch((error) => { console.error('[Instant] The pause check failed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/executor', '[Instant] The pause check failed', error); });
+  await evaluatePause(ctx.now).catch((error) => { console.error('[Instant] The pause check failed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/executor', '[Instant] The pause check failed (in the sweep)', error); });
   // The task's receipt follows what the run came to. Never throws into the sweep: a receipt that could not be moved now is moved by the
   // sweep's own pass over receipts still in checking.
-  await hooks.afterSettle?.(runId).catch((error) => { console.error('[Instant] A receipt hook failed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/executor', '[Instant] A receipt hook failed', error); });
+  await hooks.afterSettle?.(runId).catch((error) => { console.error('[Instant] A receipt hook failed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/executor', '[Instant] A receipt hook failed (in the sweep)', error); });
 }
 
 // ---------- Stopping by itself ----------

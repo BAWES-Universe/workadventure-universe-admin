@@ -185,7 +185,7 @@ export async function moveBotsOffKey(
       });
     } catch (error) {
       console.error('[AiKeys] Could not tell the universe owner:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/ai-key-lend', '[AiKeys] Could not tell the universe owner', error);
+      reportFailure('lib/ai-key-lend', '[AiKeys] Could not tell the universe owner (moving Bricks off a key)', error);
     }
   }
   return { count: movedBots.length, universes };
@@ -260,7 +260,7 @@ export async function moveBotsToAllowedModel(
       });
     } catch (error) {
       console.error('[AiKeys] Could not tell the universe owner:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/ai-key-lend', '[AiKeys] Could not tell the universe owner', error);
+      reportFailure('lib/ai-key-lend', '[AiKeys] Could not tell the universe owner (moving Bricks to an allowed model)', error);
     }
   }
   return { count: moved.length };

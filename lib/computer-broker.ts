@@ -770,7 +770,7 @@ export async function cancelJobTurn(jobId: string, owner: { epoch: EpochSaid; re
     await provider.cancelTurn(row.providerRef, named);
   } catch (error) {
     console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer-broker', '[Computer] Could not cancel a turn', error);
+    reportFailure('lib/computer-broker', '[Computer] Could not cancel a turn (stopping a job)', error);
     return { ok: false, reason: 'failed' };
   }
   return { ok: true, cancelled: true };

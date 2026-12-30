@@ -41,7 +41,7 @@ async function readRow(key: string, db: SettingsDb = prisma): Promise<Capability
   } catch (error) {
     // A pause that cannot be read is a pause: nothing new runs on a guess
     console.error(`[Pause] Could not read the pause (${key}):`, error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/capability-pause', '[Pause] Could not read the pause (…)', error);
+    reportFailure('lib/capability-pause', `[Pause] Could not read the pause (${key})`, error);
     return { paused: true, reason: 'unreadable', at: null };
   }
 }

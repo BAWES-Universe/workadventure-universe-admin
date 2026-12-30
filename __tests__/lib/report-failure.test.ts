@@ -121,3 +121,20 @@ it('sends no trace ids', () => {
   const report = { tags: { report: 'allowlisted' }, contexts: { trace: { trace_id: 'a', span_id: 'b' }, os: { name: 'linux' } } };
   expect(keepAllowlisted(report).contexts).toEqual({ os: { name: 'linux' } });
 });
+
+it('makes room one window at a time when the list is full: the open ones and their counts stay', () => {
+  const now = jest.spyOn(Date, 'now').mockReturnValue(5_000_000_000);
+  for (let i = 0; i < 1_000; i++) reportFailure('api/full', `Step ${i}`);
+  reportFailure('api/full', 'Step 999');
+  reportFailure('api/full', 'One more'); // full: only the oldest goes
+  capture.mockReset();
+  reportFailure('api/full', 'Step 999');
+  reportFailure('api/full', 'Step 1');
+  expect(capture).not.toHaveBeenCalled();
+  reportFailure('api/full', 'Step 0');
+  expect(capture).toHaveBeenCalledTimes(1);
+  now.mockReturnValue(5_000_000_000 + 10 * 60_000);
+  reportFailure('api/full', 'Step 999');
+  expect(capture.mock.calls[1][1].extra).toEqual({ heldSinceLast: 2 });
+  now.mockRestore();
+});

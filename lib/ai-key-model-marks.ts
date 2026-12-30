@@ -128,7 +128,7 @@ export async function tellStillMarked(key: MarkedKey, model: string, { stuck = f
     if (!open) await tellOwner(key.ownerId, key, [id], [], `${stamp}:again`, [], stuck);
   } catch (error) {
     console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-model-marks', '[AiKeys] Could not update the model notice', error);
+    reportFailure('lib/ai-key-model-marks', '[AiKeys] Could not update the model notice (still marked)', error);
   }
 }
 
@@ -245,7 +245,7 @@ export async function refreshStoppedNotices(ownerId: string): Promise<void> {
     }
   } catch (error) {
     console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-model-marks', '[AiKeys] Could not update the model notice', error);
+    reportFailure('lib/ai-key-model-marks', '[AiKeys] Could not update the model notice (stopped notices)', error);
   }
 }
 

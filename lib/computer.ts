@@ -1722,7 +1722,7 @@ async function refuseReused(botId: string, found: { id: string; personId: string
     return await afterRemoval(await removeWithRefusal(who, found.id, answer, remove), who, found.id, answer);
   } catch (error) {
     console.error('[Computer] Could not keep the refusal of a start before taking its job away:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer', '[Computer] Could not keep the refusal of a start before taking its job away', error);
+    reportFailure('lib/computer', '[Computer] Could not keep the refusal of a start before taking its job away (a start asked again)', error);
     return { ok: false, reason: 'not_kept' };
   }
 }
@@ -3929,7 +3929,7 @@ async function recordMissingComputerTime(now: Date, batch: number, botId?: strin
     const cost = await recordComputerTime(job, job.secondsRun, job.endedAt ?? now, { endedBy: job.endedBy as EndedBy | null, status: job.status }, undefined, job.pricedUntil);
     // Its room is closed at what it ran too, when the end that wrote the time did not get to (a room already closed stays as it closed): so the time is in the
     // books and the room is settled, never one of them only
-    await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now).catch((error) => { console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not settle a job’s room', error); });
+    await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now).catch((error) => { console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not settle a job’s room (time written late)', error); });
   }
   await giveBackMissingModelCalls(batch, botId, now);
 }
@@ -4296,7 +4296,7 @@ export async function startWindDown(by: string, now: Date = new Date()): Promise
     await prisma.appSetting.upsert({ where: { key: WIND_DOWN_KEY }, create: { key: WIND_DOWN_KEY, value }, update: { value } });
     console.warn('[Computer] A wind-down was started by', by);
   }
-  await continueWindDown(now, SWEEP_BATCH).catch((error) => { console.error('[Computer] The wind-down could not go on:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] The wind-down could not go on', error); });
+  await continueWindDown(now, SWEEP_BATCH).catch((error) => { console.error('[Computer] The wind-down could not go on:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] The wind-down could not go on (as it starts)', error); });
   return windDownStatus();
 }
 
@@ -4476,7 +4476,7 @@ async function fenceMachineHeld(botId: string, stillLeader: StillLeader | undefi
     const turns = await prisma.computerJob.findMany({ where: { botId, status: { in: ['running', 'waiting'] }, NOT: { agentResponseId: null } }, select: { id: true, agentResponseId: true } });
     for (const turn of turns) {
       if (stillLeader && !(await stillLeader())) return 'lost';
-      if (turn.agentResponseId) await provider.cancelTurn(ref, turn.agentResponseId).catch((error) => { console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not cancel a turn', error); });
+      if (turn.agentResponseId) await provider.cancelTurn(ref, turn.agentResponseId).catch((error) => { console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer', '[Computer] Could not cancel a turn (fencing the machine)', error); });
       await prisma.computerJob.updateMany({ where: { id: turn.id, agentResponseId: turn.agentResponseId }, data: { agentResponseId: null } });
     }
     // The mark is Orbit's own (never read back from the computer, where the agent could have rewritten it). A computer row with none (a machine made ready before marks

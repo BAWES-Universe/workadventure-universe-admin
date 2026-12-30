@@ -993,7 +993,7 @@ export async function reconcileMissingBatch(limit = 100, now: Date = new Date(),
       handled += 1;
     } catch (error) {
       console.error(`[Discover] Could not bring ${ref.kind} ${ref.id} in line:`, error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/discover', '[Discover] Could not bring … … in line', error);
+      reportFailure('lib/discover', `[Discover] Could not bring ${ref.kind} in line`, error);
     }
   }
   const last = rows[rows.length - 1];

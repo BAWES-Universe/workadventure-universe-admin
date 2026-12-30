@@ -69,6 +69,14 @@ function framesOf(error: unknown): string[] {
   });
 }
 
+/** Room for one more: windows that are over go, then the oldest. The rest keep their window and their count. */
+function makeRoom(now: number): void {
+  for (const [key, { at }] of seen) {
+    if (seen.size < MOST_KEPT && now - at < EVERY_MS) break;
+    seen.delete(key);
+  }
+}
+
 export function reportFailure(area: string, step: string, error?: unknown): void {
   try {
     if (isExpected(error)) return;
@@ -80,7 +88,9 @@ export function reportFailure(area: string, step: string, error?: unknown): void
       last.held += 1;
       return;
     }
-    if (seen.size >= MOST_KEPT) seen.clear();
+    // Re-entered at the end, so the list stays in the order the windows opened
+    seen.delete(key);
+    if (seen.size >= MOST_KEPT) makeRoom(now);
     seen.set(key, { at: now, held: 0 });
     const safe = new Error(`${area}: ${step} (${code})`);
     safe.name = 'OurFailure';

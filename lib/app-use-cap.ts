@@ -32,7 +32,7 @@ export async function recordAppUseWithinCap(event: MeterEventInput, now: Date = 
   } catch (error) {
     // The lock or the books did not answer in time (or the write itself failed): the use is held back (nothing was called), never let through unchecked and never a server error
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/app-use-cap', '[AppUseCap] Could not check the limits', error);
+    reportFailure('lib/app-use-cap', '[AppUseCap] Could not check the limits (recording a use)', error);
     return { recorded: false, conflict: false, stopped: 'busy' };
   }
 }
@@ -70,7 +70,7 @@ export async function appUseHasRoom(personId: string | null, priceMicros: number
     return (await stoppedBy(prisma, personId, priceMicros, now)) === null;
   } catch (error) {
     console.error('[AppUseCap] Could not check the limits:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/app-use-cap', '[AppUseCap] Could not check the limits', error);
+    reportFailure('lib/app-use-cap', '[AppUseCap] Could not check the limits (looking for room)', error);
     return false;
   }
 }

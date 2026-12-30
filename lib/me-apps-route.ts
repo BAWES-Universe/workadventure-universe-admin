@@ -28,7 +28,8 @@ export async function appsRoute(
   } catch (error) {
     if (error instanceof AppConnectionError) return respond({ error: error.message }, error.status);
     console.error(`[Apps] ${what} failed:`, error);
-    reportFailure('lib/me-apps-route', '[Apps] … failed', error);
+    // `what` is a fixed word of each route: one report name for each, so repeats of one never hide another
+    reportFailure('lib/me-apps-route', `[Apps] ${what} failed`, error);
     return respond({ error: 'Internal server error' }, 500);
   }
 }

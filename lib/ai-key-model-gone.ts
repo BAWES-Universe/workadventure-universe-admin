@@ -237,7 +237,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
             });
           } catch (error) {
             console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
-            reportFailure('lib/ai-key-model-gone', '[AiKeys] Could not tell the key owner', error);
+            reportFailure('lib/ai-key-model-gone', '[AiKeys] Could not tell the key owner (a model is gone)', error);
           }
         }
         return true;
@@ -265,7 +265,7 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
           });
         } catch (error) {
           console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
-          reportFailure('lib/ai-key-model-gone', '[AiKeys] Could not tell the key owner', error);
+          reportFailure('lib/ai-key-model-gone', '[AiKeys] Could not tell the key owner (no allowed model left)', error);
         }
       }
       return true;
@@ -315,7 +315,7 @@ async function tellBrickMoved(
     });
   } catch (error) {
     console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-model-gone', '[AiKeys] Could not tell the key owner', error);
+    reportFailure('lib/ai-key-model-gone', '[AiKeys] Could not tell the key owner (a Brick was moved)', error);
   }
 }
 

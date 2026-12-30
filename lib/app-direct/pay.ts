@@ -1317,7 +1317,7 @@ async function sweepPass(
       for (const order of left) {
         const view = await verifyOrder(order.id, deps, undefined, { ...how, expireOnly: true }).catch((error) => {
           console.error(`[PagePayments] ${failure}`, error instanceof Error ? error.message : 'unknown');
-          reportFailure('lib/app-direct/pay', '[PagePayments] …', error);
+          reportFailure('lib/app-direct/pay', `[PagePayments] ${failure} (a checkout out of time)`, error);
           return null;
         });
         if (view && moved(view, order.status)) sweep.moved += 1;
@@ -1357,7 +1357,7 @@ async function readPages(
       const trace: { contacted: boolean; noRoom?: 'owner' | 'platform' } = { contacted: false };
       const view = await verifyOrder(order.id, deps, trace, room.platformSpent ? { ...how, expireOnly: true } : how).catch((error) => {
         console.error(`[PagePayments] ${failure}`, error instanceof Error ? error.message : 'unknown');
-        reportFailure('lib/app-direct/pay', '[PagePayments] …', error);
+        reportFailure('lib/app-direct/pay', `[PagePayments] ${failure}`, error);
         return null;
       });
       // What the look did to the order is counted FIRST, whatever the budget said: an order that ran out of time while no room was left did move

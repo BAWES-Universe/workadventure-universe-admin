@@ -68,7 +68,7 @@ export async function POST(request: NextRequest) {
     }
     
     console.error('Error verifying token:', error);
-    reportFailure('api/auth/verify-token', 'Error verifying token', error);
+    reportFailure('api/auth/verify-token', 'Error verifying token (POST)', error);
     return NextResponse.json(
       { 
         error: 'Failed to verify token',
@@ -135,7 +135,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error verifying token:', error);
-    reportFailure('api/auth/verify-token', 'Error verifying token', error);
+    reportFailure('api/auth/verify-token', 'Error verifying token (GET)', error);
     return NextResponse.json(
       { 
         error: 'Failed to verify token',

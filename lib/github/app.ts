@@ -95,7 +95,7 @@ export async function getGitHubApp(): Promise<GitHubApp | null> {
     app = (await readGitHubApp()).app;
   } catch (error) {
     console.error('[GitHubApp] Could not read the app:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/github/app', '[GitHubApp] Could not read the app', error);
+    reportFailure('lib/github/app', '[GitHubApp] Could not read the app (to use it)', error);
   }
   // Forgotten while this was being read: what was read may be older than what was saved, so it answers this call only
   if (forgotten === startedAt) cached = { at: Date.now(), app };
