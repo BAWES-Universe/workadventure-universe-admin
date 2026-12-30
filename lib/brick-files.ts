@@ -660,6 +660,8 @@ export async function pendingFileRemovals(botId?: string, take = 100): Promise<F
   return prisma.$transaction(
     async (tx) => {
       await lockStoredDeletes(tx);
+      // This Orbit looks in Deleted files itself (namedAmong). The database refuses a handout of a file there by one that does not
+      await tx.$executeRaw`SELECT set_config('orbit.knows_drive_trash', 'yes', true)`;
       const asked: FileRemoval[] = await tx.botFileRemovalEarlier.findMany({ where: of, select: { id: true, bucket: true, fileId: true }, orderBy: { createdAt: 'asc' }, take });
       const waiting = await tx.botFileRemoval.findMany({
         where: { ...of, removedAt: null },

@@ -17,7 +17,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { createBrick } from '@/lib/brick-create';
 import { addFile, keepFingerprint } from '@/lib/bot-files';
-import { deleteSentFile, listBrickFiles } from '@/lib/brick-files';
+import { deleteSentFile, listBrickFiles, pendingFileRemovals } from '@/lib/brick-files';
 import { getServerLimits, saveServerLimits } from '@/lib/bot-limits';
 import { setCopySourceForTests } from '@/lib/computer-browse';
 import { driveRoomCheck } from '@/lib/drive-room';
@@ -294,6 +294,23 @@ run('the Drive', () => {
     } finally {
       await saveServerLimits({ files: { findable: before } }, people.root.id);
     }
+  });
+
+  it('keeps a deleted file when an Orbit from before the Drive asks what to remove', async () => {
+    const fileId = `${randomUUID()}.pdf`;
+    const mate = (await createBrick({ ownerId: people.sara.id, name: `Mate ${tag}` })).id;
+    const first = await sent('sara', brickId, 'shared.pdf', 4, null, fileId);
+    const second = await sent('sara', mate, 'shared.pdf', 4, null, fileId);
+    // What the older Orbit left waiting when the first of the two was deleted: the second row held the stored file
+    await prisma.botFile.delete({ where: { id: first } });
+    await prisma.botFileRemoval.deleteMany({ where: { fileId } });
+    const queued = await prisma.botFileRemoval.create({ data: { botId: brickId, bucket: 'chat', fileId } });
+    expect(await deleteSentFile(mate, people.sara.id, second)).toBe(true);
+    // The older Orbit sees no row that names the file and hands it out, knowing nothing of the bin
+    await expect(prisma.botFileRemoval.updateMany({ where: { id: { in: [queued.id] }, handedAt: null }, data: { handedAt: new Date() } })).rejects.toThrow(/Deleted files/);
+    expect((await prisma.botFileRemoval.findUniqueOrThrow({ where: { id: queued.id } })).handedAt).toBeNull();
+    expect((await pendingFileRemovals()).map((one) => one.fileId)).not.toContain(fileId);
+    expect(await restoreFile(people.sara.id, second)).toBe(true);
   });
 
   const twice = (name: string, fileId: string, bytes: number) =>

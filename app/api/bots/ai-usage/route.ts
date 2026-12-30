@@ -7,7 +7,7 @@ import { readUsagePriceFacts } from '@/lib/ai-usage-cost';
 import { readUsageChannel, resolveUsagePerson } from '@/lib/usage-person';
 import { recordModelCall } from '@/lib/meter';
 import { runOfBrick } from '@/lib/brick-items';
-import { workUsage } from '@/lib/brick-work-usage';
+import { taskReportKey, workUsage } from '@/lib/brick-work-usage';
 import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
 
 /**
@@ -88,9 +88,16 @@ export async function POST(request: NextRequest) {
     // A bot server also marks it a greeting, so an Orbit from before this still keeps it out of every reply count; this one stores what it is
     const image = imageRead === true;
 
-    // This report's own id, made here and never taken from the request: every write of this report carries it, so a write that meets the row an
-    // earlier write of the same report left (its commit went through and only the answer was lost) is told so by the database, exactly
-    const reportKey = work?.reportKey ?? randomUUID();
+    // This report's own id, made here: every write of this report carries it, so a write that meets the row an earlier write of the same report
+    // left (its commit went through and only the answer was lost) is told so by the database, exactly
+    // A goal or task call the bot server names (its run and which call of it) has the same key every time it is reported, as it has one
+    // event in the books: a report sent twice is one row and one reply used
+    const namedCall = task && !work && !image && greeting !== true && typeof sentRunId === 'string' && sentRunId
+      && typeof clientEventId === 'string' && clientEventId
+      ? taskReportKey(botId, sentRunId.slice(0, 36), clientEventId.slice(0, 200))
+      : null;
+    const onceKey = work?.reportKey ?? namedCall;
+    const reportKey = onceKey ?? randomUUID();
     const saving = (async () => {
       // A model call a goal or task made is the usage of whoever's goal or task it is (the Brick may have been handed on since it began), whoever the bot server names (it may name nobody), so it is
       // always counted in their window and against the share goals and tasks may use. Looked up here, with the write, so a failed lookup is
@@ -135,7 +142,7 @@ export async function POST(request: NextRequest) {
         reportKey,
       };
       const insert = async (db: Pick<typeof prisma, 'botsAiUsage'>) => {
-        if (!work) return db.botsAiUsage.create({ data });
+        if (!onceKey) return db.botsAiUsage.create({ data });
         // ON CONFLICT avoids aborting the transaction if the same report arrived concurrently.
         // Read back the original figures so a replay always copies that same row to the meter.
         await db.botsAiUsage.createMany({ data: [data], skipDuplicates: true });
