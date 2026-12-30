@@ -23,6 +23,12 @@ const edits = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('replace'), id, ...ref, version, listingId: id.optional(), epoch: z.int32().positive().optional() }),
   z.strictObject({ action: z.literal('remove'), id, ...ref }),
   z.strictObject({ action: z.literal('reorder'), id, order: z.array(z.strictObject(ref)).max(COLLECTION_SIZE) }),
+  // One Done in the editor: the words, the order, what was taken out and what was added, all or nothing
+  z.strictObject({
+    action: z.literal('save'), id, title, intro: description.optional(),
+    entries: z.array(z.strictObject({ ...ref, add: z.boolean().optional() })).max(COLLECTION_SIZE),
+    removed: z.array(z.strictObject(ref)).max(COLLECTION_SIZE),
+  }),
   z.strictObject({ action: z.literal('publish'), id }),
   z.strictObject({ action: z.literal('private'), id }),
   z.strictObject({ action: z.literal('delete'), id }),
@@ -115,18 +121,38 @@ async function templateLines(tx: Tx, refs: DiscoverCollectionEntry[]) {
 }
 
 /**
- * The owner's picture beside their name. It is read after the collection's transaction, so no connection is held while pictures are looked up,
- * and only for a collection that already names its owner. A picture that cannot be read is left out.
+ * The picture beside each name, the owner's and each row's. It is read after the collection's transaction, so no connection is held while pictures are looked up,
+ * and only where a name is already shown. A picture that cannot be read is left out.
  */
-async function withFaces<T extends { id: string; ownerName: string | null }>(list: T[]): Promise<(T & { ownerPicture?: string[] })[]> {
+type Credited = { id: string; ownerName: string | null; entries: { kind: string; subjectId: string; makerName: string | null }[] };
+async function withFaces<T extends Credited>(list: T[]): Promise<T[]> {
   const named = list.filter(row => row.ownerName).map(row => row.id);
-  if (!named.length) return list;
-  const owners = await prisma.discoverCollection.findMany({ where: { id: { in: named }, curated: false }, select: { id: true, ownerId: true } });
-  const faces = await wokaLayersForMany(owners.map(row => row.ownerId)).catch(() => new Map<string, string[]>());
-  const byId = new Map(owners.map(row => [row.id, faces.get(row.ownerId)?.filter(layer => /^https?:\/\//.test(layer))]));
+  const shown = (kind: string) => list.flatMap(row => row.entries.filter(item => item.kind === kind && item.makerName).map(item => item.subjectId));
+  const pages = shown('artifact'), templates = shown('brick_template');
+  if (!named.length && !pages.length && !templates.length) return list;
+  const [owners, artifacts, bricks] = await Promise.all([
+    named.length ? prisma.discoverCollection.findMany({ where: { id: { in: named }, curated: false }, select: { id: true, ownerId: true } }) : [],
+    pages.length ? prisma.artifact.findMany({ where: { id: { in: pages } }, select: { id: true, ownerId: true } }) : [],
+    templates.length ? prisma.brickTemplate.findMany({ where: { id: { in: templates } }, select: { id: true, makerId: true } }) : [],
+  ]);
+  const personOf = new Map<string, string | null>([
+    ...owners.map(row => ['collection:' + row.id, row.ownerId] as const),
+    ...artifacts.map(row => ['artifact:' + row.id, row.ownerId] as const),
+    ...bricks.map(row => ['brick_template:' + row.id, row.makerId] as const),
+  ]);
+  const people = [...personOf.values()].filter((id): id is string => !!id);
+  const faces = await wokaLayersForMany(people).catch(() => new Map<string, string[]>());
+  const face = (subject: string) => {
+    const layers = faces.get(personOf.get(subject) ?? '')?.filter(layer => /^https?:\/\//.test(layer));
+    return layers?.length ? layers : undefined;
+  };
   return list.map(row => {
-    const ownerPicture = byId.get(row.id);
-    return ownerPicture?.length ? { ...row, ownerPicture } : row;
+    const ownerPicture = row.ownerName ? face('collection:' + row.id) : undefined;
+    const entries = row.entries.map(item => {
+      const makerPicture = item.makerName ? face(item.kind + ':' + item.subjectId) : undefined;
+      return makerPicture ? { ...item, makerPicture } : item;
+    });
+    return { ...row, entries, ...(ownerPicture ? { ownerPicture } : {}) };
   });
 }
 
@@ -298,6 +324,21 @@ async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, c
   } else if (command.action === 'remove') {
     next = next.filter(e => key(e) !== key(command));
     if (next.length === row.entries.length) unavailable();
+  } else if (command.action === 'save') {
+    const byKey = new Map(next.map(e => [key(e), e]));
+    const wanted = new Set(command.entries.map(key));
+    if (wanted.size !== command.entries.length) invalid();
+    // Something that changed here since the editor was opened is never dropped or brought back by saving over it
+    const removed = new Set(command.removed.map(key));
+    if (next.some(e => !wanted.has(key(e)) && !removed.has(key(e)))) throw new GalleryError('changed');
+    const saved: Choice[] = [];
+    for (const one of command.entries) {
+      const kept = byKey.get(key(one));
+      if (kept) saved.push(kept);
+      else if (one.add) saved.push(await choose(tx, row, { action: 'add', id: row.id, kind: one.kind, subjectId: one.subjectId }, viewer));
+      else throw new GalleryError('changed');
+    }
+    next = saved;
   } else if (command.action === 'reorder') {
     const byKey = new Map(next.map(e => [key(e), e]));
     if (command.order.length !== byKey.size || new Set(command.order.map(key)).size !== byKey.size) invalid();
@@ -319,7 +360,7 @@ async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, c
   const state = next.length && (publishing || row.state !== 'private') ? 'checking' : 'private';
   const data: Prisma.DiscoverCollectionUpdateInput = {
     revision: { increment: 1 }, state, pinned: state !== 'private' && (row.pinned || command.action === 'pin'),
-    ...(command.action === 'rename' ? { title: command.title, intro: command.intro ?? row.intro } : {}),
+    ...(command.action === 'rename' || command.action === 'save' ? { title: command.title, intro: command.intro ?? row.intro } : {}),
   };
   await tx.discoverCollectionEntry.deleteMany({ where: { collectionId: row.id } });
   if (next.length) {

@@ -220,6 +220,29 @@ run('Discover collections and makers', () => {
     await answer(admin({ action: 'delete', id: shelf.id }));
   });
 
+  it('saves everything one Done changed at once, and refuses to save over what changed meanwhile', async () => {
+    const one = await page(sara), two = await page(sara), three = await page(sara), id = await create('Arcade');
+    await add(id, one);
+    await add(id, two);
+    const save = (entries: object[], removed: object[] = [], title = 'Friday Arcade') =>
+      collection({ action: 'save', id, title, intro: 'Quick games', entries, removed });
+    const saved = (await answer(save([{ ...ref(three), add: true }, ref(one)], [ref(two)]))).collection;
+    expect(saved).toMatchObject({ title: 'Friday Arcade', intro: 'Quick games', state: 'private' });
+    expect(saved.entries.map((e: { subjectId: string }) => e.subjectId)).toEqual([three, one]);
+    expect(saved.entries[0].makerPicture.length).toBeGreaterThan(0);
+    // Added on another screen since this one was opened: saving would drop it
+    await add(id, two);
+    await answer(save([ref(one), ref(three)]), 409);
+    // Taken out on another screen: saving would bring it back
+    await answer(collection({ action: 'remove', id, ...ref(three) }));
+    await answer(save([ref(one), ref(two), ref(three)], [], 'Other'), 409);
+    expect((await mine(id)).title).toBe('Friday Arcade');
+    await answer(save([ref(one), ref(one)], [ref(two)]), 400);
+    await answer(collection({ action: 'publish', id }));
+    expect((await answer(save([ref(two), ref(one)]))).collection.state).toBe('checking');
+    await answer(collection({ action: 'save', id, title: 'x', entries: [ref(one)], removed: [ref(two)] }, omar), 404);
+  });
+
   it('orders private work without widening access, supports many collections, rename, remove and delete', async () => {
     const one = await page(sara, false), two = await page(omar), id = await create(), another = await create('Try next');
     expect((await add(id, one)).collection).toMatchObject({ state: 'private', entries: [{ title: 'Draft title', version: 2 }] });
