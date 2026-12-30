@@ -1366,6 +1366,10 @@ run('Brick reports', () => {
     const notice = await claim('?states=2');
     expect(notice).toMatchObject({ botId: brick });
     expect(notice).not.toHaveProperty('release');
+    // The first time a release asked is kept, and asking again does not move it
+    const first = await prisma.brickReportGame.findUniqueOrThrow({ where: { id: 'first:v0.0.1' } });
+    await claim('?states=2');
+    expect(await prisma.brickReportGame.findUniqueOrThrow({ where: { id: 'first:v0.0.1' } })).toEqual(first);
     await prisma.brickReportNotice.delete({ where: { key: notice.key } });
   });
 

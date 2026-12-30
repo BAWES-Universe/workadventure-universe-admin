@@ -5826,7 +5826,7 @@ model BrickReportPair {
 
 // The game release that last asked for notices
 model BrickReportGame {
-  id      String   @id @db.VarChar(10)
+  id      String   @id @db.VarChar(48)
   release String
   seenAt  DateTime @map("seen_at")
 

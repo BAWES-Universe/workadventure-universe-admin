@@ -57,6 +57,8 @@ export async function claimFixNotice(release: string | undefined, now: Date, pla
   if (!release || !release.startsWith('v') || !VERSION.test(release)) return null;
   // What "live" means when an admin marks a game fix
   await prisma.brickReportGame.upsert({ where: { id: 'live' }, create: { id: 'live', release, seenAt: now }, update: { release, seenAt: now } });
+  // And the first time it asked, kept once: "since it went live" cannot be counted without it
+  await prisma.brickReportGame.createMany({ data: [{ id: `first:${release}`.slice(0, 48), release, seenAt: now }], skipDuplicates: true });
   await markOrbitFixesLive(now);
   // The release that runs is the fix's, or a later one: a production that jumps from v1.44.3 to v1.44.5 still has the fix entered as v1.44.4.
   // Decided once for each release a fix names, not fix by fix, so every waiting fix is covered on every poll however many there are.

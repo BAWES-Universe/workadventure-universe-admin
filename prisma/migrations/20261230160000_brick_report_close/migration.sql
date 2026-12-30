@@ -32,9 +32,10 @@ CREATE TABLE "brick_report_pairs" (
 );
 CREATE INDEX "brick_report_pairs_problem_id_idx" ON "brick_report_pairs" ("problem_id");
 CREATE INDEX "brick_report_pairs_other_id_idx" ON "brick_report_pairs" ("other_id");
--- The game release that last asked for notices: what "live" means when an admin marks a game fix
+-- The game release that last asked for notices ('live'): what "live" means when an admin marks a game fix. And when each
+-- release first asked ('first:<release>'), which cannot be worked out later
 CREATE TABLE "brick_report_game" (
-    "id" VARCHAR(10) PRIMARY KEY,
+    "id" VARCHAR(48) PRIMARY KEY,
     "release" TEXT NOT NULL,
     "seen_at" TIMESTAMP(3) NOT NULL
 );
