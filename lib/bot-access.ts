@@ -268,7 +268,7 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
       const answer = refusal('not_allowed', action, bot.name);
       // Someone who was in it: their chat is still theirs to read, and says why it takes no more
       if (action === 'dm' && user && bot.deletedAt === null && (await wasMember(bot.id, user.id)) && !(await activeMember(bot.id, user.id))) {
-        answer.reason = `You’re no longer in ${bot.name}. This chat is still yours to read.`;
+        answer.reason = `You can no longer use ${bot.name}. This chat is still yours to read.`;
       }
       return named ? { ...answer, person: named } : answer;
     }
