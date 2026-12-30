@@ -136,6 +136,9 @@ function openerPlace(html: string): number {
   return place;
 }
 
+/** The most the script adds to a stored page, in bytes: how far past its recorded size a stored page is read. */
+export const LINK_OPENER_BYTES = Math.max(...WORDINGS.map((one) => Buffer.byteLength(one)));
+
 /**
  * The page as it was written. The script comes off only where it is put, ahead of everything the page holds, so nothing a
  * page wrote can be taken for it: a page that quotes the script keeps its quote.

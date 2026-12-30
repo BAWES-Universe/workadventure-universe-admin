@@ -47,5 +47,7 @@ export type WorkNotice = {
   id: string; claim: string; fromId: string; roomId: string; matrixUserId: string;
   userId: string; toName: string; ask: string;
   status: 'answered' | 'ended' | 'stopped'; answer: string | null; reason: string | null; effects: string[];
+  /** The person was forgotten since they asked: the bot server says the outcome but does not keep it in memory. */
+  forgotten?: true;
 };
 export { route as workRouteSchema };
