@@ -1,0 +1,94 @@
+From f44f85e937ad88e02ad2a72de1ba77d32ce96ca5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 15:06:00 +0000
+Subject: [PATCH] Room cards: a room open to chosen roles shows its card only
+ to them
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JGxPLuVRNpWac6puAFHuuY
+---
+ __tests__/api/room-card.test.ts | 24 +++++++++++++++++++++++-
+ lib/room-card.ts                |  4 +++-
+ 2 files changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/__tests__/api/room-card.test.ts b/__tests__/api/room-card.test.ts
+index 1dc0d97eb..2685a6ea7 100644
+--- a/__tests__/api/room-card.test.ts
++++ b/__tests__/api/room-card.test.ts
+@@ -4,7 +4,14 @@
+  */
+ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
+ jest.mock('@/lib/access-scope', () => ({ memberWorldIdsOf: jest.fn() }));
+-jest.mock('@/lib/db', () => ({ prisma: { room: { findFirst: jest.fn() }, ban: { findFirst: jest.fn() } } }));
++jest.mock('@/lib/db', () => ({
++  prisma: {
++    room: { findFirst: jest.fn() },
++    ban: { findFirst: jest.fn() },
++    worldMember: { findMany: jest.fn() },
++    role: { findMany: jest.fn() },
++  },
++}));
+ 
+ import { NextRequest } from 'next/server';
+ import { getSessionUser } from '@/lib/auth-session';
+@@ -22,6 +29,7 @@ const room = ({ isPublic = true, mapUrl = null as string | null, preview = 'http
+   id: 'r1',
+   name: 'Diwaniya',
+   isPublic,
++  enterRoleIds: [] as string[],
+   mapUrl,
+   templateMap: { previewImageUrl: preview, mapUrl: 'https://maps.example/a.tmj' },
+   world: {
+@@ -70,6 +78,20 @@ it('answers a guest about a public room without reading who they are', async ()
+   expect(memberWorldIdsOf).not.toHaveBeenCalled();
+ });
+ 
++it('gives a room open to chosen roles only to a member who has one', async () => {
++  findRoom.mockResolvedValue({ ...room({ isPublic: false }), enterRoleIds: ['role-staff'] });
++  (memberWorldIdsOf as jest.Mock).mockResolvedValue(new Set(['w1']));
++  (prisma.role.findMany as jest.Mock).mockResolvedValue([{ id: 'role-staff', universeId: 'v1', key: 'staff', permissions: null }]);
++  const member = (tags: string[]) =>
++    (prisma.worldMember.findMany as jest.Mock).mockResolvedValue([{ userId: me.id, worldId: 'w1', tags, world: { universeId: 'v1' } }]);
++
++  member([]);
++  expect((await answer(ask(PATH, signedIn))).body).toEqual({ status: 'unavailable' });
++  member(['staff']);
++  expect((await answer(ask(PATH, signedIn))).body.status).toBe('open');
++  expect(findRoom.mock.calls[0][0].select.enterRoleIds).toBe(true);
++});
++
+ it('answers a private room exactly as a missing one', async () => {
+   findRoom.mockResolvedValue(room({ isPublic: false }));
+   const hidden = await answer(ask(PATH, signedIn));
+diff --git a/lib/room-card.ts b/lib/room-card.ts
+index c5154cea9..36067cd1c 100644
+--- a/lib/room-card.ts
++++ b/lib/room-card.ts
+@@ -2,6 +2,7 @@ import { prisma } from '@/lib/db';
+ import type { SessionUser } from '@/lib/auth-session';
+ import { memberWorldIdsOf } from '@/lib/access-scope';
+ import { bansCoveringWorld } from '@/lib/moderation';
++import { roomsOpenByRole } from '@/lib/room-entry';
+ import { canSeeRoom } from '@/lib/room-visibility';
+ import { parsePlayUri } from '@/lib/utils';
+ 
+@@ -43,6 +44,7 @@ export async function findRoomCard(
+       id: true,
+       name: true,
+       isPublic: true,
++      enterRoleIds: true,
+       mapUrl: true,
+       templateMap: { select: { previewImageUrl: true, mapUrl: true } },
+       world: {
+@@ -59,7 +61,7 @@ export async function findRoomCard(
+   if (!room) return null;
+ 
+   const memberWorldIds = viewer ? await memberWorldIdsOf(viewer.id, [room.world.id]) : new Set<string>();
+-  if (!canSeeRoom(room, viewer, memberWorldIds)) return null;
++  if (!canSeeRoom(room, viewer, memberWorldIds, await roomsOpenByRole(viewer?.id, [room]))) return null;
+ 
+   const who = [...(viewer ? [{ userId: viewer.id }] : []), ...(ipAddress ? [{ ipAddress }] : [])];
+   if (who.length) {
+-- 
+2.43.0
+

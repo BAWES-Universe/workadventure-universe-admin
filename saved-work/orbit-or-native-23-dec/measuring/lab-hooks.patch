@@ -1,0 +1,31 @@
+diff --git a/play/src/front/external-modules/admin-api/index.ts b/play/src/front/external-modules/admin-api/index.ts
+index 33b7b493..def724d1 100644
+--- a/play/src/front/external-modules/admin-api/index.ts
++++ b/play/src/front/external-modules/admin-api/index.ts
+@@ -833,3 +833,26 @@ const adminExtensionModule: ExtensionModule = {
+ };
+ 
+ export default adminExtensionModule;
++
++// ---- LOCAL MEASURING ONLY (never pushed) ----
++export const labWarm = { ready: false };
++(window as unknown as Record<string, unknown>).__lab = {
++    openOrbit: (path: string) => openOrbitPage(path),
++    close: () => closeAdminModal(),
++    token: () => getAccessTokenFromJwt(extensionOptions?.userAccessToken ?? null),
++    adminUrl: () => extensionOptions?.adminUrl,
++    can: () => canOpenOrbit(),
++    warm: () => {
++        const f = document.createElement("iframe"); f.id = "labWarm"; f.allow = "fullscreen";
++        f.style.cssText = "position:fixed;inset:0 0 70px 0;width:100%;height:calc(100% - 70px);border:0;z-index:3000;visibility:hidden";
++        f.src = buildAdminLoginUrl(extensionOptions!.adminUrl!, extensionOptions!.roomId, window.location.href, "/admin");
++        document.body.appendChild(f); modalIframeWindowStore.set(f.contentWindow);
++    },
++    native: async (sel: string) => {
++        const { default: C } = await import("./LabSpace.svelte");
++        const t = document.createElement("div"); t.id = "labNative"; t.style.cssText = "position:fixed;inset:0 0 70px 0;z-index:3000;background:#14121f;overflow:auto";
++        document.body.appendChild(t);
++        const c = new C({ target: t, props: { mode: sel } });
++        return () => { c.$destroy(); t.remove(); };
++    },
++};

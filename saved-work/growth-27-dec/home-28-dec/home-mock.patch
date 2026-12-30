@@ -1,0 +1,59 @@
+diff --git a/components/home/BrickSection.tsx b/components/home/BrickSection.tsx
+index 566f2a5..52196bc 100644
+--- a/components/home/BrickSection.tsx
++++ b/components/home/BrickSection.tsx
+@@ -7,7 +7,7 @@ import { Avatar, Brick } from './sprites'
+ 
+ const ABILITIES: { title: string; body: string }[] = [
+   { title: 'Chat or call', body: 'Message it, or call it and talk out loud.' },
+-  { title: 'Uses your Apps', body: 'Connect the Apps you already use. It asks before it changes anything.' },
++  { title: 'Uses your Apps', body: 'Connect the Apps you already use. You choose when it asks first.' },
+   { title: 'Remembers', body: 'It keeps what matters, and you can see it and remove it.' },
+   { title: 'Keeps going', body: 'Give it a reminder, a daily briefing or a goal. It works while you are away.' },
+   { title: 'Has a computer', body: 'For bigger jobs it gets its own computer, and you can watch it work.' },
+@@ -91,7 +91,7 @@ export default function BrickSection() {
+             <small>Here, ready</small>
+           </div>
+         </div>
+-        <div className="uh-msg uh-me">Build a sign-up page for Friday game night and put it on my calendar.</div>
++        <div className="uh-msg uh-me">Make an invite page for Friday game night and add the event to my calendar.</div>
+         <div className="uh-msg uh-it">On it.</div>
+         <div className="uh-steps">Building the app · asking Google Calendar · 4 steps</div>
+         <div className="uh-acard">
+@@ -105,7 +105,7 @@ export default function BrickSection() {
+             </div>
+           </div>
+         </div>
+-        <div className="uh-msg uh-it">Done. The event is on your calendar. Want me to remind everyone on Friday?</div>
++        <div className="uh-msg uh-it">Done. The event is on your calendar. Want me to remind you on Friday?</div>
+         <div className="uh-msg uh-me">Yes please.</div>
+       </div>
+ 
+diff --git a/i18n/ar.json b/i18n/ar.json
+index 966953e..89de976 100644
+--- a/i18n/ar.json
++++ b/i18n/ar.json
+@@ -84,19 +84,19 @@
+   "Yours from day one.": "لك من أول يوم.",
+   "Brick is your own AI companion. It starts free on Universe AI, and it gets more useful the more you give it to do.": "Brick رفيقك الخاص من الذكاء الاصطناعي. يبدأ مجانًا، ويزداد فائدة كلما أعطيته ما يفعله.",
+   "Here, ready": "هنا، جاهز",
+-  "Build a sign-up page for Friday game night and put it on my calendar.": "اصنع صفحة تسجيل لليلة الألعاب يوم الجمعة، وضعها في تقويمي.",
++  "Make an invite page for Friday game night and add the event to my calendar.": "أنشئ صفحة دعوة لأمسية ألعاب يوم الجمعة، وأضف الموعد إلى تقويمي.",
+   "On it.": "حاضر.",
+   "Building the app · asking Google Calendar · 4 steps": "يبني التطبيق · يسأل تقويم Google‏ · 4 خطوات",
+-  "Friday Game Night": "ليلة ألعاب الجمعة",
++  "Friday Game Night": "أمسية ألعاب الجمعة",
+   "App · version 1": "تطبيق · النسخة 1",
+   "Open": "افتح",
+   "Share": "شارك",
+-  "Done. The event is on your calendar. Want me to remind everyone on Friday?": "تم. الموعد في تقويمك. هل أذكّر الجميع يوم الجمعة؟",
++  "Done. The event is on your calendar. Want me to remind you on Friday?": "تم. الموعد في تقويمك. هل أذكّرك يوم الجمعة؟",
+   "Yes please.": "نعم لو سمحت.",
+   "Chat or call": "راسله أو اتصل به",
+   "Message it, or call it and talk out loud.": "اكتب له، أو اتصل به وتحدّث بصوتك.",
+   "Uses your Apps": "يستخدم تطبيقاتك",
+-  "Connect the Apps you already use. It asks before it changes anything.": "اربط التطبيقات التي تستخدمها. يسألك قبل أن يغيّر أي شيء.",
++  "Connect the Apps you already use. You choose when it asks first.": "اربط التطبيقات التي تستخدمها. وأنت تختار متى يسألك أولًا.",
+   "Remembers": "يتذكّر",
+   "It keeps what matters, and you can see it and remove it.": "يحتفظ بالمهم، ويمكنك أن تراه وتحذفه.",
+   "Keeps going": "يواصل العمل",

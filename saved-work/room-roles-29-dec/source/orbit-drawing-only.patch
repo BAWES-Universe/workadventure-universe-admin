@@ -1,0 +1,588 @@
+diff --git a/app/admin/components/best-artifacts.module.css b/app/admin/components/best-artifacts.module.css
+new file mode 100644
+index 00000000..61adcd05
+--- /dev/null
++++ b/app/admin/components/best-artifacts.module.css
+@@ -0,0 +1,17 @@
++.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 12px; margin: 0; padding: 0; list-style: none; }
++@media (min-width: 720px) { .wide { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px 16px; } }
++.item { display: grid; align-content: start; gap: 2px; width: 100%; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: start; border-radius: 14px; cursor: pointer; }
++.item:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 3px; }
++.tile { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 1.55; padding-top: 12px; border-radius: 14px; border: 1px solid #ffffff20; }
++.item:hover .tile { border-color: #c4abff; }
++.app { color: #d7d1ff; background: radial-gradient(circle, #ffffff14 1px, transparent 1px) 0 0 / 9px 9px, linear-gradient(125deg, #241950, #403491); }
++.page { color: #b2efff; background: linear-gradient(135deg, #08243e, #17445d); }
++.markdown { color: #6c4208; background: #fff1c5; }
++.svg { color: #ffd0e7; background: linear-gradient(135deg, #642045, #8e164c); }
++.kind { position: absolute; top: 7px; left: 7px; padding: 2px 7px; border-radius: 6px; font-size: 10px; font-weight: 700; line-height: 1.4; text-transform: uppercase; color: #fff; background: #0a0814ba; }
++.item b { margin-top: 6px; font-size: 14px; font-weight: 600; line-height: 1.32; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
++.item small { font-size: 12px; color: hsl(var(--muted-foreground)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++.item[data-picked='true'] .tile { border-color: transparent; box-shadow: 0 0 0 2px #a78bfa, 0 0 24px -8px rgb(134 41 252 / .8); }
++.mark { position: absolute; top: 7px; right: 7px; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 999px; border: 2px solid #fffc; background: #0a08147a; color: #fff; font-size: 13px; font-weight: 800; }
++.item[data-picked='true'] .mark { border-color: #fff; background: #8629fc; }
++.item:disabled { opacity: .45; cursor: not-allowed; }
+diff --git a/app/admin/components/best-artifacts.tsx b/app/admin/components/best-artifacts.tsx
+new file mode 100644
+index 00000000..3d2bd15c
+--- /dev/null
++++ b/app/admin/components/best-artifacts.tsx
+@@ -0,0 +1,99 @@
++'use client';
++
++import { useEffect, useState } from 'react';
++import { AppWindow, FileText, Globe, Image as ImageIcon, Lock, Pencil, Plus } from 'lucide-react';
++import { Button } from '@/components/ui/button';
++import { authenticatedFetch } from '@/lib/client-auth';
++import { FormSheet } from './form-sheet';
++import dsStyles from './ds/ds.module.css';
++import you from './passport.module.css';
++import styles from './best-artifacts.module.css';
++
++interface Art { id: string; title: string; kind: string; makerName: string; openScope: string; published?: unknown }
++const KIND: Record<string, [string, typeof Globe]> = { app: ['App', AppWindow], page: ['Page', Globe], markdown: ['Doc', FileText], svg: ['Picture', ImageIcon] };
++const MAX = 6;
++const canShow = (art: Art) => Boolean(art.published) && (art.openScope === 'public' || art.openScope === 'link');
++const read = (): Art[] => JSON.parse(localStorage.getItem('mock_best') ?? '[]');
++
++function Tile({ art, mark, picked, disabled, onClick }: { art: Art; mark?: number | null; picked?: boolean; disabled?: boolean; onClick?: () => void }) {
++  const [word, Icon] = KIND[art.kind] ?? KIND.page;
++  return (
++    <li>
++      <button type="button" className={styles.item} data-picked={picked} aria-pressed={mark === undefined ? undefined : !!picked} disabled={disabled} onClick={onClick}>
++        <span className={`${styles.tile} ${styles[art.kind]}`}>
++          <span className={styles.kind}>{word}</span>
++          <Icon size={34} strokeWidth={1.7} aria-hidden="true" />
++          {mark !== undefined && <span className={styles.mark}>{mark}</span>}
++        </span>
++        <b>{art.title}</b>
++        <small>with {art.makerName}</small>
++      </button>
++    </li>
++  );
++}
++
++/** Someone's best artifacts, under their profile card. On your own page you choose them here. */
++export function BestArtifacts({ mine = false, name }: { mine?: boolean; name?: string }) {
++  const [best, setBest] = useState<Art[] | null>(null);
++  const [choosing, setChoosing] = useState(false);
++  useEffect(() => setBest(read()), []);
++  if (!best || (!mine && best.length === 0)) return null;
++  return (
++    <section className={you.section} aria-labelledby="best-heading" data-testid="best-artifacts">
++      <div className={you.head}>
++        <div className={you.headRow}>
++          <h2 id="best-heading" className="orbit-display">{mine ? 'Your best artifacts' : 'Best artifacts'}</h2>
++          {mine && best.length > 0 && (
++            <button type="button" className={`orbit-press ${dsStyles.sectionAction}`} onClick={() => setChoosing(true)}><Pencil size={14} aria-hidden="true" /> Change</button>
++          )}
++        </div>
++      </div>
++      {best.length > 0 ? (
++        <ul className={`${styles.grid} ${styles.wide}`} aria-label={mine ? 'Your best artifacts' : `${name}’s best artifacts`}>{best.map((art) => <Tile key={art.id} art={art} />)}</ul>
++      ) : (
++        <div className={you.artifactEmpty}>
++          <div className={you.artifactEmptyIntro}>
++            <strong>Show people your best work</strong>
++            <span>Pick up to {MAX} artifacts. They show here and on your card in the game.</span>
++          </div>
++          <Button className="h-11 justify-self-start px-5" onClick={() => setChoosing(true)}><Plus aria-hidden="true" />Choose artifacts</Button>
++        </div>
++      )}
++      {mine && best.length > 0 && <p className="text-xs text-muted-foreground">The first 3 show on your card in the game.</p>}
++      {choosing && <Picker start={best} onClose={() => setChoosing(false)} onSave={(next) => { localStorage.setItem('mock_best', JSON.stringify(next)); setBest(next); setChoosing(false); }} />}
++    </section>
++  );
++}
++
++function Picker({ start, onClose, onSave }: { start: Art[]; onClose: () => void; onSave: (next: Art[]) => void }) {
++  const [all, setAll] = useState<Art[]>([]);
++  const [picked, setPicked] = useState<Art[]>(start);
++  useEffect(() => { void authenticatedFetch('/api/me/artifacts').then((r) => r.json()).then((d) => setAll(d.artifacts)); }, []);
++  const toggle = (art: Art) => setPicked((now) => (now.some((x) => x.id === art.id) ? now.filter((x) => x.id !== art.id) : now.length < MAX ? [...now, art] : now));
++  const hidden = all.filter((art) => !canShow(art));
++  return (
++    <FormSheet open onOpenChange={(open) => !open && onClose()} title="Choose your best" description="Tap them in the order you want. The first 3 show on your card in the game. Anyone who sees your profile can open them." className="sm:w-[680px]">
++      <div className="-mx-1 grid max-h-[56dvh] gap-5 overflow-y-auto px-1 py-1">
++        <ul className={`${styles.grid} ${styles.wide}`} aria-label="Your artifacts">
++          {all.filter(canShow).map((art) => {
++            const at = picked.findIndex((x) => x.id === art.id);
++            return <Tile key={art.id} art={art} mark={at < 0 ? null : at + 1} picked={at >= 0} disabled={at < 0 && picked.length >= MAX} onClick={() => toggle(art)} />;
++          })}
++        </ul>
++        {hidden.length > 0 && (
++          <div className="grid gap-1">
++            <p className="flex items-center gap-2 text-sm font-semibold"><Lock className="size-4 text-muted-foreground" aria-hidden />Publish these first to show them</p>
++            <ul className={you.artifactList}>{hidden.map((art) => (
++              <li key={art.id}><button type="button" className={you.artifactRow}><span className={you.artifactText}><b>{art.title}</b><span>with {art.makerName}</span></span></button></li>
++            ))}</ul>
++          </div>
++        )}
++      </div>
++      <div className="flex items-center gap-2">
++        <span className="me-auto text-sm text-muted-foreground" aria-live="polite">{picked.length} of {MAX}</span>
++        <Button variant="outline" className="h-11 px-5" onClick={onClose}>Cancel</Button>
++        <Button className="h-11 px-6" onClick={() => onSave(picked)}>Save</Button>
++      </div>
++    </FormSheet>
++  );
++}
+diff --git a/app/admin/components/person-page.module.css b/app/admin/components/person-page.module.css
+new file mode 100644
+index 00000000..bbbf70d0
+--- /dev/null
++++ b/app/admin/components/person-page.module.css
+@@ -0,0 +1,36 @@
++/* A person's page, in the look of a Brick's page: the place behind, who they are in the middle, then what there is to see. */
++.page { display: grid; gap: 28px; min-width: 0; }
++.page h2 { font-family: inherit; font-size: 14px !important; font-weight: 700; letter-spacing: 0; color: #c4b5fd; }
++.hero { position: relative; display: grid; justify-items: center; gap: 12px; min-width: 0; text-align: center; }
++.cover { position: absolute; inset: 0 0 auto; height: 230px; border-radius: 22px 22px 0 0; background-size: cover; background-position: 50% 42%; -webkit-mask-image: linear-gradient(#000 45%, transparent); mask-image: linear-gradient(#000 45%, transparent); }
++.stars { background:
++  radial-gradient(1.5px 1.5px at 12% 30%, #fff9, transparent), radial-gradient(1px 1px at 28% 60%, #fff7, transparent), radial-gradient(1.5px 1.5px at 46% 22%, #fff8, transparent),
++  radial-gradient(1px 1px at 63% 48%, #fff6, transparent), radial-gradient(1.5px 1.5px at 81% 34%, #fff9, transparent),
++  radial-gradient(120% 140% at 85% -20%, rgb(65 86 246 / .55), transparent 60%), radial-gradient(120% 160% at 5% 120%, rgb(134 41 252 / .5), transparent 55%), #0d1526; }
++.share { position: absolute; top: 12px; inset-inline-end: 12px; display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; border: 0; color: #fff; background: rgb(12 10 20 / .7); z-index: 1; }
++.face { position: relative; margin-top: 116px; }
++.hero h1 { position: relative; font-size: 30px; line-height: 1.1; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; }
++.bio { max-width: 34rem; font-size: 15px; line-height: 1.55; color: hsl(var(--foreground) / .72); white-space: pre-line; overflow-wrap: anywhere; margin-top: -4px; }
++.thanks { display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; border-radius: 99px; background: rgb(167 139 250 / .14); font-size: 14px; color: hsl(var(--foreground) / .7); }
++.thanks b { font-size: 15px; color: hsl(var(--foreground)); }
++.thanks svg, .count svg { color: #c4b5fd; }
++.buttons { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
++.buttons > * { min-width: 0; padding-inline: 20px; }
++.hero ul { justify-content: center; }
++.two { display: grid; gap: 28px; min-width: 0; align-items: start; }
++.stack { display: grid; gap: 28px; min-width: 0; }
++@media (min-width: 960px) { .two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px 32px; } .cover { height: 260px; background-position: 50% 45%; } .face { margin-top: 140px; } }
++.part { display: grid; gap: 8px; min-width: 0; }
++.list { margin: 0; padding: 0 14px; list-style: none; border-radius: 20px; border: 1px solid hsl(var(--border)); background: hsl(var(--card)); }
++.list li { display: flex; align-items: center; gap: 12px; min-height: 66px; padding: 9px 0; border-top: 1px solid hsl(var(--border)); }
++.list li:first-child { border-top: 0; }
++.text { display: grid; gap: 2px; flex: 1; min-width: 0; }
++.text b { font-size: 15px; font-weight: 600; line-height: 1.3; }
++.text span { font-size: 13px; color: hsl(var(--muted-foreground)); }
++.count { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 14px; font-weight: 600; }
++.chip { display: grid; place-items: center; flex: none; width: 42px; height: 42px; border-radius: 12px; background: rgb(167 139 250 / .14); color: #c4b5fd; }
++.brick { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border-radius: 50%; background: #1c3a5e; }
++.brick i { width: 32px; height: 32px; background-size: 300% 400%; background-position: 50% 0; image-rendering: pixelated; }
++.more { display: grid; place-items: center; flex: none; width: 44px; height: 44px; margin-inline-end: -10px; border: 0; border-radius: 50%; background: none; color: hsl(var(--muted-foreground)); }
++.note { max-width: 30rem; font-size: 13.5px; line-height: 1.5; color: hsl(var(--muted-foreground)); }
++.stack:empty, .two:has(> .stack:empty:only-child) { display: none; }
+diff --git a/app/admin/components/person-page.tsx b/app/admin/components/person-page.tsx
+new file mode 100644
+index 00000000..f1cadf26
+--- /dev/null
++++ b/app/admin/components/person-page.tsx
+@@ -0,0 +1,83 @@
++'use client';
++
++import type { ReactNode } from 'react';
++import { EyeOff, HeartHandshake, MoreHorizontal, Share2 } from 'lucide-react';
++import { useState } from 'react';
++import { Button } from '@/components/ui/button';
++import { FormSheet } from './form-sheet';
++import { WokaAvatar } from './profile-card';
++import styles from './person-page.module.css';
++
++export { styles as personPage };
++
++/* Drawing only: example Bricks and thanks. */
++export const EXAMPLE = {
++  Sara: {
++    cover: '/mock/m-workshop.jpg', thanks: 16, from: 12,
++    bricks: [['teal', 'Scout', 'Draws maps', 10], ['violet', 'Pixel', 'Makes small tools', 6], ['orange', 'Melon', 'Plans the week', 0]] as [string, string, string, number][],
++    helped: [['Scout taught Echo to draw a map', 'Omar said thanks, this week'], ['Pixel made a poster for Layla', 'Layla said thanks, November']] as [string, string][],
++  },
++} as Record<string, { cover: string; thanks: number; from: number; bricks: [string, string, string, number][]; helped: [string, string][] }>;
++
++export function PersonHero({ name, layers, bio, links, now, buttons, mine }: { name: string; layers: string[]; bio?: string; links?: ReactNode; now?: ReactNode; buttons?: ReactNode; mine?: boolean }) {
++  const more = EXAMPLE[name];
++  return (
++    <section className={styles.hero} aria-labelledby="person-name" data-testid="person-card">
++      <div className={`${styles.cover} ${more ? '' : styles.stars}`} style={more ? { backgroundImage: `url(${more.cover})` } : undefined} aria-hidden="true" />
++      {mine && <button type="button" className={styles.share} aria-label="Share"><Share2 size={20} aria-hidden="true" /></button>}
++      <div className={styles.face}><WokaAvatar layers={layers} name={name} size={84} tinted round /></div>
++      <h1 id="person-name" className="orbit-display">{name}</h1>
++      {bio && <p className={styles.bio}>{bio}</p>}
++      {more && <p className={styles.thanks}><HeartHandshake size={20} aria-hidden="true" /><b>{more.thanks} thanks</b> from {more.from} people</p>}
++      {now}
++      {buttons && <div className={styles.buttons}>{buttons}</div>}
++      {links}
++      {mine && <p className={styles.note}>This is what others see. It fills in by itself, from what you already shared. Nothing from your chats.</p>}
++    </section>
++  );
++}
++
++export function PersonBricks({ name, mine }: { name: string; mine?: boolean }) {
++  const bricks = EXAMPLE[name]?.bricks;
++  if (!bricks) return null;
++  return (
++    <section className={styles.part} aria-labelledby="person-bricks">
++      <h2 id="person-bricks">{mine ? 'Your Bricks' : `${name}’s Bricks`}</h2>
++      <ul className={styles.list}>
++        {bricks.map(([look, brick, does, thanks]) => (
++          <li key={brick}>
++            <span className={styles.brick}><i style={{ backgroundImage: `url(/mock/brick-${look}.png)` }} /></span>
++            <span className={styles.text}><b>{brick}</b><span>{does}</span></span>
++            {thanks > 0 && <span className={styles.count}><HeartHandshake size={17} aria-hidden="true" />{thanks} thanks</span>}
++          </li>
++        ))}
++      </ul>
++    </section>
++  );
++}
++
++export function PersonHelped({ name, mine }: { name: string; mine?: boolean }) {
++  const [open, setOpen] = useState<[string, string] | null>(null);
++  const helped = EXAMPLE[name]?.helped;
++  if (!helped) return null;
++  return (
++    <section className={styles.part} aria-labelledby="person-helped">
++      <h2 id="person-helped">Helped</h2>
++      <ul className={styles.list}>
++        {helped.map((line) => (
++          <li key={line[0]}>
++            <span className={styles.chip}><HeartHandshake size={21} aria-hidden="true" /></span>
++            <span className={styles.text}><b>{line[0]}</b><span>{line[1]}</span></span>
++            {mine && <button type="button" className={styles.more} aria-label={`More for ${line[0]}`} onClick={() => setOpen(line)}><MoreHorizontal size={20} aria-hidden="true" /></button>}
++          </li>
++        ))}
++      </ul>
++      {open && (
++        <FormSheet open onOpenChange={(next) => !next && setOpen(null)} title={open[0]} description={open[1]}>
++          <Button variant="outline" className="h-12 w-full gap-2" onClick={() => setOpen(null)}><EyeOff aria-hidden="true" />Hide from the page</Button>
++          <p className="text-center text-sm text-muted-foreground">You can show it again at any time.</p>
++        </FormSheet>
++      )}
++    </section>
++  );
++}
+diff --git a/app/admin/components/rooms/access-check.tsx b/app/admin/components/rooms/access-check.tsx
+new file mode 100644
+index 00000000..ce9cdfbd
+--- /dev/null
++++ b/app/admin/components/rooms/access-check.tsx
+@@ -0,0 +1,125 @@
++'use client';
++
++import { useEffect, useState, type ReactNode } from 'react';
++import Link from 'next/link';
++import { Check, ChevronLeft, ChevronRight, Globe, Lock, Search, UserRound, UserX } from 'lucide-react';
++import { Button } from '@/components/ui/button';
++import { Input } from '@/components/ui/input';
++import { RolePill } from '@/components/ui/choice';
++import { authenticatedFetch } from '@/lib/client-auth';
++import { FormSheet } from '../form-sheet';
++import { WokaAvatar } from '../profile-card';
++import { KindIcon } from '../ds';
++import type { EntryRole } from './who-can-enter';
++
++interface Person { userId: string; name: string; email?: string; woka: string[]; isOwner: boolean; roles: { roleId: string }[] }
++interface RoomRow { id: string; name: string; isPublic: boolean; enterRoleIds?: string[]; world: { id: string; name: string } }
++const GUEST = 'guest';
++
++/** Pick a person and a room: whether they can get in, and why. */
++export function AccessCheck({ open, onClose, universeId, roomId, userId }: { open: boolean; onClose: () => void; universeId: string; roomId?: string; userId?: string }) {
++  const [people, setPeople] = useState<Person[]>([]);
++  const [rooms, setRooms] = useState<RoomRow[]>([]);
++  const [roles, setRoles] = useState<EntryRole[]>([]);
++  const [person, setPerson] = useState<string | null>(userId ?? null);
++  const [room, setRoom] = useState<string | null>(roomId ?? null);
++  const [picking, setPicking] = useState<'person' | 'room' | null>(null);
++  const [query, setQuery] = useState('');
++  useEffect(() => {
++    if (!open) return;
++    void (async () => {
++      const get = async (path: string) => (await authenticatedFetch(path)).json();
++      const [m, r] = await Promise.all([get(`/api/admin/universes/${universeId}/members`), get('/api/admin/rooms')]);
++      const list = (r.rooms as (RoomRow & { world: { universe: { id: string } } })[]).filter((x) => x.world.universe.id === universeId);
++      const full = await Promise.all(list.map(async (x) => ({ ...x, ...(await get(`/api/admin/rooms/${x.id}`)) })));
++      setPeople(m.members);
++      setRooms(full.map((x) => ({ ...x, isPublic: x.isPublic ?? true })));
++      setRoles((await get(`/api/admin/rooms/${list[0].id}/entry`)).roles);
++    })();
++  }, [open, universeId]);
++
++  const who = people.find((p) => p.userId === person) ?? null;
++  const where = rooms.find((r) => r.id === room) ?? null;
++  const pick = (kind: 'person' | 'room', id: string) => { if (kind === 'person') setPerson(id); else setRoom(id); setPicking(null); setQuery(''); };
++
++  if (picking) {
++    const rows = picking === 'person'
++      ? people.filter((p) => p.name.toLowerCase().includes(query.toLowerCase())).map((p) => ({ id: p.userId, name: p.name, sub: p.email, icon: <WokaAvatar layers={p.woka} name={p.name} size={40} tinted round /> }))
++      : rooms.filter((r) => r.name.toLowerCase().includes(query.toLowerCase())).map((r) => ({ id: r.id, name: r.name, sub: r.world.name, icon: <KindIcon kind="room" /> }));
++    return (
++      <FormSheet open={open} onOpenChange={(o) => !o && onClose()} title={
++        <button type="button" onClick={() => setPicking(null)} className="-ms-2 flex min-h-11 items-center gap-1.5"><ChevronLeft className="size-6" aria-hidden />{picking === 'person' ? 'Pick a person' : 'Pick a room'}</button>
++      }>
++        <label className="relative block"><Search className="pointer-events-none absolute start-3.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
++          <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={picking === 'person' ? 'Search names' : 'Search rooms'} className="h-11 rounded-full ps-10" /></label>
++        <ul className="grid max-h-[50dvh] gap-1 overflow-y-auto">
++          {rows.map((row) => <Row key={row.id} icon={row.icon} title={row.name} sub={row.sub} onClick={() => pick(picking, row.id)} />)}
++          {picking === 'person' && !query && <Row icon={<Round><UserX className="size-5" /></Round>} title="Someone not signed in" sub="A visitor with the link" onClick={() => pick('person', GUEST)} />}
++        </ul>
++      </FormSheet>
++    );
++  }
++
++  return (
++    <FormSheet open={open} onOpenChange={(o) => !o && onClose()} title="Can they get in?">
++      <div className="grid gap-2">
++        <Field label="Person" onClick={() => setPicking('person')} icon={who ? <WokaAvatar layers={who.woka} name={who.name} size={40} tinted round /> : person !== GUEST ? <Round><UserRound className="size-5" /></Round> : <Round><UserX className="size-5" /></Round>}>{who?.name ?? (person === GUEST ? 'Someone not signed in' : 'Pick a person')}</Field>
++        <Field label="Room" onClick={() => setPicking('room')} icon={<span className="grid size-10 place-items-center"><KindIcon kind="room" /></span>}>{where?.name ?? 'Pick a room'}</Field>
++      </div>
++      {where && (who || person === GUEST) && <Answer who={who} room={where} roles={roles} universeId={universeId} />}
++      <Button variant="outline" className="h-11 px-5 sm:justify-self-end" onClick={onClose}>Done</Button>
++    </FormSheet>
++  );
++}
++
++const Round = ({ children }: { children: ReactNode }) => <span className="grid size-10 shrink-0 place-items-center rounded-full bg-foreground/[.08] text-muted-foreground">{children}</span>;
++
++function Row({ icon, title, sub, onClick }: { icon: ReactNode; title: string; sub?: string; onClick: () => void }) {
++  return <li><button type="button" onClick={onClick} className="flex min-h-14 w-full items-center gap-3 rounded-2xl px-2 py-2 text-start hover:bg-foreground/[.05]">{icon}<span className="min-w-0"><b className="block truncate text-base font-semibold">{title}</b>{sub && <span className="block truncate text-sm text-muted-foreground">{sub}</span>}</span></button></li>;
++}
++
++function Field({ label, icon, onClick, children }: { label: string; icon: ReactNode; onClick: () => void; children: ReactNode }) {
++  return (
++    <button type="button" onClick={onClick} className="flex min-h-16 w-full items-center gap-3 rounded-2xl border border-foreground/[.1] bg-foreground/[.04] px-3 py-2 text-start hover:border-foreground/25">
++      {icon}
++      <span className="min-w-0 flex-1"><span className="block text-xs text-muted-foreground">{label}</span><span className="block truncate text-base font-semibold">{children}</span></span>
++      <ChevronRight className="size-5 text-muted-foreground" aria-hidden />
++    </button>
++  );
++}
++
++function Answer({ who, room, roles, universeId }: { who: Person | null; room: RoomRow; roles: EntryRole[]; universeId: string }) {
++  const name = who?.name ?? 'Someone not signed in';
++  const has = who ? roles.filter((role) => role.key === 'member' || who.roles.some((g) => g.roleId === role.id)) : [];
++  const needed = roles.filter((role) => room.enterRoleIds?.includes(role.id));
++  const banned = who?.name === 'Yousef';
++  const admin = has.find((role) => role.key === 'admin');
++  const match = has.find((role) => needed.some((n) => n.id === role.id));
++  const pill = (role: EntryRole) => <RolePill key={role.id} name={role.name} color={role.color} className="align-middle" />;
++  let yes = true;
++  let why: ReactNode;
++  let link: { href: string; label: string } | null = null;
++  if (banned) {
++    yes = false;
++    why = <>They’re banned from {room.world.name} until 4 January.</>;
++    link = { href: `/admin/worlds/${room.world.id}/safety`, label: 'See the ban' };
++  } else if (who?.isOwner) why = <>They own this universe, so every room is open to them.</>;
++  else if (room.isPublic) why = <>{room.name} is public. Anyone can enter.</>;
++  else if (admin) why = <>They have {pill(admin)} which opens every room.</>;
++  else if (match) why = <>They have {pill(match)}</>;
++  else if (needed.length === 0 && who) why = <>{room.name} is open to everyone who joined.</>;
++  else {
++    yes = false;
++    why = who ? <>It’s open to {needed.map(pill)}{' '}<br />{name} has {has.filter((r) => r.key !== 'member' || has.length === 1).map(pill)}</> : <>{room.name} is private. They need to sign in and have {needed.map(pill)}</>;
++    if (who) link = { href: `/admin/universes/${universeId}/members/${who.userId}`, label: `Change ${name}’s roles` };
++  }
++  return (
++    <div className="grid gap-3 rounded-2xl bg-foreground/[.05] p-4" role="status" data-testid="access-answer">
++      <div className="flex items-start gap-3">
++        <span className={`mt-0.5 grid size-8 shrink-0 place-items-center rounded-full ${yes ? 'bg-emerald-500/20 text-emerald-300' : 'bg-foreground/10 text-foreground'}`}>{yes ? (room.isPublic && !who?.isOwner ? <Globe className="size-4" /> : <Check className="size-[18px]" strokeWidth={3} />) : <Lock className="size-4" />}</span>
++        <div className="min-w-0"><p className="text-lg font-bold leading-snug">{name} {yes ? 'can' : 'can’t'} enter {room.name}</p><p className="mt-1 text-sm leading-7 text-muted-foreground">{why}</p></div>
++      </div>
++      {link && <Button asChild className="h-11 w-full px-5 sm:w-auto sm:justify-self-start"><Link href={link.href}>{link.label}</Link></Button>}
++    </div>
++  );
++}
+diff --git a/app/admin/rooms/[id]/detail.tsx b/app/admin/rooms/[id]/detail.tsx
+index 4562ad29..b5ae560f 100644
+--- a/app/admin/rooms/[id]/detail.tsx
++++ b/app/admin/rooms/[id]/detail.tsx
+@@ -37,6 +37,8 @@ import { TemplateDetail } from '@/components/templates/TemplateDetail';
+ import { cn } from '@/lib/utils';
+ import { timeAgoShort } from '@/lib/time-ago';
+ import { authenticatedFetch } from '@/lib/client-auth';
++import { UserSearch } from 'lucide-react';
++import { AccessCheck } from '../../components/rooms/access-check';
+ import { LeavingSheet, useEntryRoles, WhoCanEnter, type LeavingPreview } from '../../components/rooms/who-can-enter';
+ import { EmptyCard, Figure, Figures, InContext, KindIcon, LoadingRows, PageHeader, SectionHeader, SettingSwitch, Settings, StatusPill } from '../../components/ds';
+ import { useReplacePage } from '@/app/admin/orbit-frame-context';
+@@ -153,6 +155,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
+   // "Who can enter": what was tapped since opening the form (null: nothing), and who a save would send out
+   const [chosenRoles, setChosenRoles] = useState<string[] | null>(null);
+   const [leaving, setLeaving] = useState<{ preview: LeavingPreview; body: Partial<Room> } | null>(null);
++  const [checking, setChecking] = useState(false);
+   const { entry, failed: entryFailed } = useEntryRoles(id, isEditing);
+   const [typedMapUrl, setTypedMapUrl] = useState(false);
+   const [selectedTemplateSlug, setSelectedTemplateSlug] = useState<string | null>(null);
+@@ -706,10 +709,17 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
+         manageLine={canEdit && room.manages !== false ? 'You run this room’s world' : undefined}
+         manage={
+           canEdit ? (
++            <>
+             <Button variant="outline" onClick={() => setIsEditing(true)}>
+               <Pencil aria-hidden="true" />
+               Edit
+             </Button>
++            <Button variant="outline" onClick={() => setChecking(true)}>
++              <UserSearch aria-hidden="true" />
++              Check a person
++            </Button>
++            <AccessCheck open={checking} onClose={() => setChecking(false)} universeId={room.world.universe.id} roomId={id} />
++            </>
+           ) : undefined
+         }
+       />
+diff --git a/app/admin/universes/[id]/members/[userId]/member-page.tsx b/app/admin/universes/[id]/members/[userId]/member-page.tsx
+index 17ba7c1a..cbe1c54e 100644
+--- a/app/admin/universes/[id]/members/[userId]/member-page.tsx
++++ b/app/admin/universes/[id]/members/[userId]/member-page.tsx
+@@ -8,6 +8,8 @@ import { authenticatedFetch } from '@/lib/client-auth';
+ import { timeAgo } from '@/lib/time-ago';
+ import { cn } from '@/lib/utils';
+ import { whatMoves, ownerSinceLine } from '@/lib/ownership-text';
++import { UserSearch } from 'lucide-react';
++import { AccessCheck } from '@/app/admin/components/rooms/access-check';
+ import { dayWord, isAdministrator, pickableWorlds, rolePickableWorlds, worldsLabel, type AllowedWorlds, type Worlds } from '@/lib/member-roles';
+ import { Button } from '@/components/ui/button';
+ import { Checkbox } from '@/components/ui/checkbox';
+@@ -85,6 +87,7 @@ export function MemberPage() {
+   // The newest change made to each role, and the save running for it; one request per role at a time, in order
+   const revisions = useRef<Map<string, number>>(new Map());
+   const queues = useRef<Map<string, Promise<void>>>(new Map());
++  const [roomCheck, setRoomCheck] = useState(false);
+   const [confirming, setConfirming] = useState(false);
+   const [removing, setRemoving] = useState(false);
+   // Taking a role that keeps them in the room they are in now is asked about first
+@@ -491,6 +494,11 @@ export function MemberPage() {
+             Everyone who joins is a Member. Roles add up on top. Changes save as you tap, and you can give only the roles below your own.
+             {busy > 0 && ' Saving…'}
+           </p>
++          <Button variant="outline" className="h-11 justify-self-start px-5" onClick={() => setRoomCheck(true)}>
++            <UserSearch aria-hidden="true" />
++            Check a room for {first}
++          </Button>
++          <AccessCheck open={roomCheck} onClose={() => setRoomCheck(false)} universeId={id} userId={member.userId} />
+         </section>
+       )}
+ 
+diff --git a/app/admin/users/[id]/page.tsx b/app/admin/users/[id]/page.tsx
+index a2ba7faf..2eb241e7 100644
+--- a/app/admin/users/[id]/page.tsx
++++ b/app/admin/users/[id]/page.tsx
+@@ -1,9 +1,11 @@
+ 'use client';
+ 
++import { BestArtifacts } from '../../components/best-artifacts';
++import { PersonBricks, PersonHelped, PersonHero, personPage } from '../../components/person-page';
+ import { useEffect, useRef, useState, type ReactNode } from 'react';
+ import Link from 'next/link';
+ import { useParams, useRouter, useSearchParams } from 'next/navigation';
+-import { Check, ChevronLeft, ChevronRight, Clock, UserCog, UserMinus, UserPlus, X } from 'lucide-react';
++import { Check, ChevronLeft, ChevronRight, Clock, Pencil, UserCog, UserMinus, UserPlus, X } from 'lucide-react';
+ import { Button } from '@/components/ui/button';
+ import {
+   AlertDialog,
+@@ -634,6 +636,7 @@ export default function UserDetailPage() {
+   const bio = user.visitCard?.bio?.trim();
+   const links = user.visitCard?.links ?? [];
+ 
++  const isNew = typeof window !== 'undefined' && !window.location.search.includes('today');
+   // The buttons on their card, in the order drawn: Invite over, Message, the friend button, then Give membership.
+   const online = !isSelf && Boolean(live?.people.some((person) => person.uuid === user.uuid));
+   const blocked = connect?.relationship === 'blocked_by_me' || connect?.relationship === 'blocked_by_them';
+@@ -687,7 +690,27 @@ export default function UserDetailPage() {
+   }
+ 
+   return (
+-    <div className="grid min-w-0 gap-7">
++    <div className={isNew ? personPage.page : 'grid min-w-0 gap-7'}>
++      {isNew ? (
++        <>
++          <PersonHero
++            name={name}
++            layers={user.woka ?? []}
++            bio={bio}
++            links={<ProfileLinks links={links} />}
++            now={!isSelf && <NowIn live={live} uuid={user.uuid} />}
++            mine={isSelf}
++            buttons={isSelf ? <Button variant="outline" className="h-11 gap-2"><Pencil aria-hidden="true" />Edit profile</Button> : pills.length > 0 ? pills : undefined}
++          />
++          <div className={personPage.two}>
++            <div className={personPage.stack}>
++              <PersonBricks name={name} mine={isSelf} />
++              <PersonHelped name={name} mine={isSelf} />
++            </div>
++            <BestArtifacts name={name} mine={isSelf} />
++          </div>
++        </>
++      ) : (
+       <ProfileFrame
+         headingId="person-name"
+         layers={user.woka ?? []}
+@@ -718,6 +741,7 @@ export default function UserDetailPage() {
+           </p>
+         )}
+       </ProfileFrame>
++      )}
+ 
+       {/* The same passport block as on You: your own in full, someone else's only as far as they share it with you. */}
+       {currentUser && (isSelf ? <PassportSection /> : <PassportSection userId={user.id} name={name} />)}
+@@ -728,7 +752,8 @@ export default function UserDetailPage() {
+         </p>
+       )}
+ 
+-      <section className="grid min-w-0 gap-2" aria-labelledby="person-universes">
++      <div className={isNew ? personPage.two : 'contents'}>
++      {(!isNew || user.ownedUniverses.length > 0) && <section className="grid min-w-0 gap-2" aria-labelledby="person-universes">
+         <SectionHeader id="person-universes" title="Universes" count={user.ownedUniverses.length} />
+         {user.ownedUniverses.length === 0 ? (
+           <EmptyCard kind="universe" title="No universes yet." text={isSelf ? 'You don’t own a universe yet.' : `${name} doesn’t own a universe yet.`} />
+@@ -766,9 +791,9 @@ export default function UserDetailPage() {
+             })}
+           </div>
+         )}
+-      </section>
++      </section>}
+ 
+-      <section className="grid min-w-0 gap-2" aria-labelledby="person-memberships">
++      {(!isNew || user.worldMemberships.length + waitingFor.length > 0) && <section className="grid min-w-0 gap-2" aria-labelledby="person-memberships">
+         <SectionHeader id="person-memberships" title="Memberships" count={user.worldMemberships.length} />
+         {waitingFor.length > 0 && (
+           <div className="grid min-w-0 gap-0.5" data-testid="waiting-invitations">
+@@ -833,9 +858,10 @@ export default function UserDetailPage() {
+             })}
+           </div>
+         )}
+-      </section>
++      </section>}
++      </div>
+ 
+-      <section className="grid min-w-0 gap-2" aria-labelledby="person-stars">
++      {(!isNew || starredRooms.length > 0) && <section className="grid min-w-0 gap-2" aria-labelledby="person-stars">
+         <SectionHeader id="person-stars" title="Stars" count={starredRooms.length} />
+         {starredRoomsLoading && starredRooms.length === 0 ? (
+           <LoadingRows label="starred rooms" />
+@@ -860,7 +886,7 @@ export default function UserDetailPage() {
+             ))}
+           </div>
+         )}
+-      </section>
++      </section>}
+ 
+       {showPrivate && (
+         <details className="group min-w-0 rounded-2xl border border-border bg-card" data-testid="admin-details">
+diff --git a/app/admin/you/page.tsx b/app/admin/you/page.tsx
+index 5e5f878f..0710557d 100644
+--- a/app/admin/you/page.tsx
++++ b/app/admin/you/page.tsx
+@@ -4,6 +4,7 @@ import { Suspense, useEffect } from 'react';
+ import { useRouter, useSearchParams } from 'next/navigation';
+ import { useAdminBootstrap } from '../admin-bootstrap-context';
+ import { StatLine, count } from '../components/ds';
++import { BestArtifacts } from '../components/best-artifacts';
+ import { AiKeysCard } from '../components/ai-keys-card';
+ import { ActivitySection, PassportSection } from '../components/passport';
+ import { ProfileCard } from '../components/profile-card';
+@@ -54,6 +55,7 @@ function You() {
+           )
+         }
+       />
++      <BestArtifacts mine />
+       <AiKeysCard />
+       <ArtifactsSection limit={3} />
+       <PassportSection small />

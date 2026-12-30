@@ -1,0 +1,238 @@
+From e75dd9b3c8032b8f2c5be36ba84fba9ff840c0e3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 08:06:21 +0000
+Subject: [PATCH] Linking: show "Unlinking..." until the board has saved it
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JGxPLrVGNGUpFiCPdDdebf
+---
+ firmware/host/snap.c           | 15 ++++++++++++++
+ firmware/host/test_link.c      | 38 ++++++++++++++++++++++++++++++++++
+ firmware/main/core/draw_link.c |  3 ++-
+ firmware/main/core/link.c      | 28 +++++++++++++++++++++----
+ firmware/main/core/link.h      |  4 ++++
+ firmware/main/core/linkview.c  |  1 +
+ firmware/main/core/linkview.h  |  1 +
+ 7 files changed, 85 insertions(+), 5 deletions(-)
+
+diff --git a/firmware/host/snap.c b/firmware/host/snap.c
+index 74162f6..4484c51 100644
+--- a/firmware/host/snap.c
++++ b/firmware/host/snap.c
+@@ -57,6 +57,19 @@ static void pose(const char *name, world_t w)
+     save(name, &w);
+ }
+ 
++/* after the second press: while the unlink is being saved, and once it is */
++static void link_gone(void)
++{
++    static const char *const name[] = { "65_unlinking", "66_unlinked" };
++    for (int saved = 0; saved < 2; saved++) {
++        world_t w = at(SCENE_SUNSET, 1.0);
++        w.view = VIEW_LINK;
++        w.link.page = LINKPAGE_GONE;
++        w.link.v.gone_rev = (uint16_t)saved;
++        pose(name[saved], w);
++    }
++}
++
+ int main(int argc, char **argv)
+ {
+     if (argc != 2) return 2;
+@@ -260,6 +273,7 @@ int main(int argc, char **argv)
+     world_step(&w, 1.0f / 30);        /* the bars move with the world, a few dozen times a second */
+     save("23_music_playing", &w);
+     music_pause();
++    link_gone();
+     save("24_music_paused", &w);
+ 
+     w = at(SCENE_SUNSET, 1.0);
+@@ -305,5 +319,6 @@ int main(int argc, char **argv)
+     music_play(1);
+     pose("31_home_timer_and_music", w);
+     music_pause();
++    link_gone();
+     return 0;
+ }
+diff --git a/firmware/host/test_link.c b/firmware/host/test_link.c
+index 4735c70..17ac4d9 100644
+--- a/firmware/host/test_link.c
++++ b/firmware/host/test_link.c
+@@ -722,6 +722,44 @@ static void singles(void)
+     boot(&b);
+     CHECK(!link_view(&b.l)->linked, "came back after a restart");
+ 
++    /* "unlinked" is said only when a restart could not bring the link back */
++    link_up(&b, &g, 3, 23);
++    v = link_view(&b.l);
++    uint16_t gone = v->gone_rev;
++    link_request(&b.l, LINKREQ_UNLINK, 0);
++    CHECK(v->gone_rev != gone && !v->linked, "wiped at once, and not said");
++    link_up(&b, &g, 3, 24);
++    v = link_view(&b.l);
++    gone = v->gone_rev;
++    b.fail_wipe = true;
++    link_request(&b.l, LINKREQ_UNLINK, 0);
++    CHECK(v->gone_rev != gone, "written over is saved: the old link cannot be read");
++    b.fail_wipe = false;
++    link_up(&b, &g, 3, 25);
++    v = link_view(&b.l);
++    gone = v->gone_rev;
++    b.fail_wipe = b.fail_keep = true;
++    link_request(&b.l, LINKREQ_UNLINK, 0);
++    run(&b, &g, 120);
++    CHECK(v->gone_rev == gone && !v->linked && b.has_s && b.nv_s.stage == LINK_KEPT_LINKED,
++          "said to be unlinked while the old link is still kept");
++    boot(&b);                                   /* the reason it must not be said */
++    CHECK(link_view(&b.l)->linked, "the old record was there to be read");
++    v = link_view(&b.l);
++    gone = v->gone_rev;
++    link_request(&b.l, LINKREQ_UNLINK, 0);
++    run(&b, &g, 60);
++    CHECK(v->gone_rev == gone, "still nothing saved");
++    b.fail_keep = false;                        /* writing works again, wiping not yet */
++    run(&b, &g, 120);
++    CHECK(v->gone_rev == (uint16_t)(gone + 1) && b.l.wipe_due && b.nv_s.stage == LINK_KEPT_NONE,
++          "not written over once it could be");
++    b.fail_wipe = false;
++    run(&b, &g, 120);
++    CHECK(v->gone_rev == (uint16_t)(gone + 1) && !b.has_s && !b.l.wipe_due, "said twice, or not wiped");
++    boot(&b);
++    CHECK(!link_view(&b.l)->linked, "came back after a restart");
++
+     /* half a pairing message changes nothing */
+     board_new(&b, 21);
+     link_request(&b.l, LINKREQ_BEGIN, 0);
+diff --git a/firmware/main/core/draw_link.c b/firmware/main/core/draw_link.c
+index c1bf8ee..3c6d7b1 100644
+--- a/firmware/main/core/draw_link.c
++++ b/firmware/main/core/draw_link.c
+@@ -151,7 +151,8 @@ void link_build(render_t *r, const world_t *w)
+         button(r, SCREEN_C + 78, 144, 0xD92C3C, "Unlink", 0xFFFFFF);
+         return;
+     case LINKPAGE_GONE:
+-        title(r, "Unlinked", 100);
++        /* not "Unlinked" until the board has saved it: until then a restart could undo it */
++        title(r, v->gone_rev != w->link.gone_rev ? "Unlinked" : "Unlinking...", 100);
+         brick(r, w, SCREEN_C, 270, 4.5f, FACE_REST, w->color);
+         note(r, "Disconnect it on your", 320);
+         note(r, "phone too", 350);
+diff --git a/firmware/main/core/link.c b/firmware/main/core/link.c
+index 4576bff..5a17b1f 100644
+--- a/firmware/main/core/link.c
++++ b/firmware/main/core/link.c
+@@ -130,6 +130,7 @@ static bool keep(link_t *l)
+ {
+     if (l->io.keep_secrets(l->io.ctx, &l->s)) {
+         l->wipe_due = false;        /* written over: what was to be wiped is gone, and this must stay */
++        l->old_kept = false;
+         return true;
+     }
+     note(l, "could not keep the link");
+@@ -189,9 +190,10 @@ static void forget(link_t *l)
+     memset(l->v.brick, 0, sizeof l->v.brick);
+     l->s.version = LINK_KEPT_VERSION;
+     l->b.version = LINK_KEPT_VERSION;
++    l->old_kept = false;
+     /* a wipe that failed: an empty record over the old one, so that a restart cannot bring it back */
+     if (l->wipe_due) {
+-        l->io.keep_secrets(l->io.ctx, &l->s);
++        l->old_kept = !l->io.keep_secrets(l->io.ctx, &l->s);
+         l->io.keep_bricks(l->io.ctx, &l->b);
+     }
+     l->public_key[0] = 0;
+@@ -206,6 +208,15 @@ static void forget(link_t *l)
+     show_bricks(l);
+ }
+ 
++/* An unlink asked for on the screen is said to be done only once a restart could not undo it. */
++static void say_gone(link_t *l)
++{
++    if (!l->unlinking || l->old_kept) return;
++    l->unlinking = false;
++    l->v.gone_rev++;
++    note(l, "unlinked here");
++}
++
+ /* the gateway or the person said no */
+ static void refused(link_t *l)
+ {
+@@ -649,9 +660,16 @@ void link_tick(link_t *l, int64_t now_ms, bool can_connect, bool has_address)
+     if (l->front_at && now_ms >= l->front_at) keep_front(l);
+     if ((l->wipe_due || l->bricks_due) && now_ms >= l->store_at) {
+         l->store_at = now_ms + LINK_KEEP_AGAIN_MS;
+-        if (l->wipe_due) l->wipe_due = !l->io.wipe(l->io.ctx);
+-        else keep_bricks(l);
++        if (l->wipe_due) {
++            l->wipe_due = !l->io.wipe(l->io.ctx);
++            if (!l->wipe_due) l->old_kept = false;
++            /* still not wiped, and the empty record has yet to go over the old one */
++            else if (l->old_kept && l->s.stage == LINK_KEPT_NONE) l->old_kept = !l->io.keep_secrets(l->io.ctx, &l->s);
++        } else {
++            keep_bricks(l);
++        }
+     }
++    say_gone(l);
+     const bool can = can_connect && has_address;
+     if (can && !l->can) {       /* woken, or back on Wi-Fi: try at once */
+         l->retry_at = 0;
+@@ -691,7 +709,9 @@ void link_request(link_t *l, unsigned requests, unsigned front)
+     if (requests & LINKREQ_UNLINK) {
+         hang_up(l);
+         forget(l);
+-        note(l, "unlinked here");
++        l->unlinking = true;
++        if (l->old_kept) note(l, "unlinking: not saved yet");
++        say_gone(l);
+     }
+     const unsigned seen = requests >> 8;   /* 0: not said */
+     if ((requests & LINKREQ_FRONT) && seen && seen != l->v.bricks_rev) {
+diff --git a/firmware/main/core/link.h b/firmware/main/core/link.h
+index bd0b669..03e9902 100644
+--- a/firmware/main/core/link.h
++++ b/firmware/main/core/link.h
+@@ -90,6 +90,8 @@ typedef struct {
+     uint16_t bricks_rev;            /* goes up, never to 0, when the list changed */
+     uint16_t linked_rev;            /* goes up when a new link is made */
+     uint16_t lost_rev;              /* goes up when the link was ended from outside */
++    uint16_t gone_rev;              /* goes up when an unlink asked for here is saved: before that, a
++                                       restart could bring the old link back */
+ } linkview_t;
+ 
+ /* what the screens ask: bits, each acted on once */
+@@ -136,6 +138,8 @@ typedef struct {
+     int64_t front_at;               /* when to keep the Brick in front; 0: nothing to keep */
+     char kept_front[LINK_ID_ROOM];  /* as last kept */
+     bool wipe_due, bricks_due;      /* a wipe, or keeping the list, has yet to work */
++    bool old_kept;                  /* neither wiped nor written over: the old link may still be read */
++    bool unlinking;                 /* unlinked on the screen, and not yet saved as gone */
+     int64_t store_at;               /* when to try it again */
+ } link_t;
+ 
+diff --git a/firmware/main/core/linkview.c b/firmware/main/core/linkview.c
+index 066e501..07619ac 100644
+--- a/firmware/main/core/linkview.c
++++ b/firmware/main/core/linkview.c
+@@ -177,6 +177,7 @@ void linkview_up(world_t *w, bool tap)
+         if (!settled) return;
+         if (on(w, SCREEN_C + 78, BUTTON_Y, 72)) {
+             l->request |= LINKREQ_UNLINK;
++            l->gone_rev = l->v.gone_rev;
+             sound_note(380, .16f, WAVE_TRIANGLE, .3f, 0, 0);
+             page(w, LINKPAGE_GONE);
+         } else if (on(w, SCREEN_C - 78, BUTTON_Y, 72)) {
+diff --git a/firmware/main/core/linkview.h b/firmware/main/core/linkview.h
+index d9feb44..464e771 100644
+--- a/firmware/main/core/linkview.h
++++ b/firmware/main/core/linkview.h
+@@ -22,6 +22,7 @@ typedef struct {
+     bool under_way;                 /* this link has been seen to start */
+     bool resting;                   /* put to sleep while linking: not left */
+     uint16_t linked_rev, lost_rev;
++    uint16_t gone_rev;              /* the board's when Unlink was pressed: the same until it is saved */
+     uint16_t pressed_rev;           /* the question on the screen when the finger came down */
+     double since;                   /* when the stage or the page last changed, on the animation clock */
+     double lost_at;                 /* when "Not linked any more" began */
+-- 
+2.43.0
+

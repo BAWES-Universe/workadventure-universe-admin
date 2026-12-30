@@ -1,0 +1,929 @@
+From 31b07dbf17d58d689a8e588c9952d6918ebdc753 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 09:06:54 +0000
+Subject: [PATCH] Weather sheet: an hourly job that makes one small file for
+ every Brick
+
+Weather data from MET Norway, CC BY 4.0. No firmware code.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JGxPLrVGNGUpFiCPdDdebf
+---
+ .github/workflows/ci.yml            |   2 +
+ .github/workflows/weather.yml       |  69 +++++
+ README.md                           |   7 +-
+ firmware/tools/cities.txt           | 459 ++++++++++++++++++++++++++++
+ firmware/weather/README.md          |  36 +++
+ firmware/weather/make_sheet.py      | 168 ++++++++++
+ firmware/weather/test_make_sheet.py | 108 +++++++
+ 7 files changed, 848 insertions(+), 1 deletion(-)
+ create mode 100644 .github/workflows/weather.yml
+ create mode 100644 firmware/tools/cities.txt
+ create mode 100644 firmware/weather/README.md
+ create mode 100644 firmware/weather/make_sheet.py
+ create mode 100644 firmware/weather/test_make_sheet.py
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index bdf2e32..7f8a69b 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -45,3 +45,5 @@ jobs:
+         run: |
+           ./build-host/brick_test
+           ./build-host/test_sound
++      - name: Test the weather sheet job (against a pretend MET Norway)
++        run: python3 firmware/weather/test_make_sheet.py
+diff --git a/.github/workflows/weather.yml b/.github/workflows/weather.yml
+new file mode 100644
+index 0000000..b435153
+--- /dev/null
++++ b/.github/workflows/weather.yml
+@@ -0,0 +1,69 @@
++# Makes the weather sheet every hour: firmware/weather/README.md. Needs Settings > Pages > Source
++# set to "GitHub Actions". The sheet is then at https://<owner>.github.io/<repo>/weather.txt.
++# This is the repository's whole Pages site: nothing else may be published to it without that file.
++name: weather sheet
++on:
++  schedule:
++    - cron: "17 * * * *"    # not on the hour, as MET Norway asks
++  workflow_dispatch:
++permissions:
++  contents: write           # the heartbeat branch, below
++  actions: write            # keeping this workflow switched on
++  pages: write
++  id-token: write
++concurrency:
++  group: weather-sheet
++  cancel-in-progress: false
++jobs:
++  sheet:
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    environment:
++      name: github-pages
++    steps:
++      - uses: actions/checkout@v6
++      - uses: actions/cache/restore@v5
++        with:
++          path: state.json
++          key: weather-state-${{ github.run_id }}
++          restore-keys: weather-state-
++      - run: python3 firmware/weather/make_sheet.py
++      - uses: actions/cache/save@v5
++        if: always()
++        with:
++          path: state.json
++          key: weather-state-${{ github.run_id }}
++      - uses: actions/upload-pages-artifact@v5
++        with:
++          path: public
++      - uses: actions/deploy-pages@v5
++      # GitHub switches timed workflows off in a public repository with no activity for 60 days.
++      - name: stay switched on
++        if: always()
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/weather.yml/enable"
++      # A commit a month, on a branch of its own: main may only be changed by a pull request.
++      - name: heartbeat
++        if: always()
++        continue-on-error: true
++        run: |
++          branch=weather-heartbeat
++          git fetch -q --depth=1 origin "+$branch:refs/remotes/origin/$branch" || true
++          last=$(git log -1 --format=%ct)
++          from=HEAD
++          if git rev-parse -q --verify "origin/$branch" > /dev/null; then
++            from="origin/$branch"
++            beat=$(git log -1 --format=%ct "$from")
++            if [ "$beat" -gt "$last" ]; then last=$beat; fi
++          fi
++          if [ $(( $(date +%s) - last )) -gt $(( 30 * 86400 )) ]; then
++            git switch -q -C "$branch" "$from"
++            mkdir -p firmware/weather
++            date -u +%F > firmware/weather/alive.txt
++            git add firmware/weather/alive.txt
++            git -c user.name="github-actions[bot]" \
++                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
++                commit -q -m "weather: still running"
++            git push -q origin "$branch"
++          fi
+diff --git a/README.md b/README.md
+index 768d9b3..04d74bd 100644
+--- a/README.md
++++ b/README.md
+@@ -169,10 +169,15 @@ cmake -S host -B build-host && cmake --build build-host -j
+ | `firmware/main/core/` | The Brick and its apps: movement, tilt and shake, sleep, drawing, sound |
+ | `firmware/main/` | The screen and board code |
+ | `firmware/host/` | The PC tests and picture maker |
+-| `firmware/tools/` | Scripts that made the art, icons and text from the design mock, and the font |
++| `firmware/tools/` | Scripts that made the art, icons and text from the design mock, the font, and the city list for the weather |
++| `firmware/weather/` | The hourly job that makes the [weather sheet](firmware/weather/README.md) |
+ 
+ Changes come in as pull requests to `main`. CI builds the firmware and runs the tests on each one, and keeps the built image (`brick-merged.bin`) with the run.
+ 
++## Weather sheet
++
++Every hour a job in this repository makes one small file with the weather of 456 cities, for Bricks to read. The firmware here does not read it yet. Weather data from [MET Norway](https://api.met.no), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
++
+ ## Related
+ 
+ - [workadventure-universe](https://github.com/BAWES-Universe/workadventure-universe): the Universe world where Bricks live
+diff --git a/firmware/tools/cities.txt b/firmware/tools/cities.txt
+new file mode 100644
+index 0000000..24a18e4
+--- /dev/null
++++ b/firmware/tools/cities.txt
+@@ -0,0 +1,459 @@
++# number|name|time zone|latitude|longitude|landmark|ground|Ramadan shown
++# A number is a city for good: never reused, and new cities take the next one. The first city of a zone
++# in this file is the one a phone in that zone gets until its owner chooses another.
++1|Andorra|Europe/Andorra|42.50|1.52|town|grass|0
++2|Dubai|Asia/Dubai|25.30|55.30|dubai|sea|1
++3|Kabul|Asia/Kabul|34.52|69.20|town|sand|1
++4|Antigua|America/Antigua|17.05|-61.80|town|sea|0
++5|Anguilla|America/Anguilla|18.20|-63.07|town|sea|0
++6|Tirane|Europe/Tirane|41.33|19.83|town|sea|1
++7|Yerevan|Asia/Yerevan|40.18|44.50|town|grass|0
++8|Luanda|Africa/Luanda|-8.80|13.23|town|sea|0
++9|Buenos Aires|America/Argentina/Buenos_Aires|-34.60|-58.45|town|sea|0
++10|Cordoba|America/Argentina/Cordoba|-31.40|-64.18|town|grass|0
++11|Salta|America/Argentina/Salta|-24.78|-65.42|town|grass|0
++12|Jujuy|America/Argentina/Jujuy|-24.18|-65.30|town|grass|0
++13|Tucuman|America/Argentina/Tucuman|-26.82|-65.22|town|grass|0
++14|Catamarca|America/Argentina/Catamarca|-28.47|-65.78|town|grass|0
++15|La Rioja|America/Argentina/La_Rioja|-29.43|-66.85|town|grass|0
++16|San Juan|America/Argentina/San_Juan|-31.53|-68.52|town|grass|0
++17|Mendoza|America/Argentina/Mendoza|-32.88|-68.82|town|grass|0
++18|San Luis|America/Argentina/San_Luis|-33.32|-66.35|town|grass|0
++19|Rio Gallegos|America/Argentina/Rio_Gallegos|-51.63|-69.22|town|sea|0
++20|Ushuaia|America/Argentina/Ushuaia|-54.80|-68.30|town|sea|0
++21|Pago Pago|Pacific/Pago_Pago|-14.27|-170.70|town|sea|0
++22|Vienna|Europe/Vienna|48.22|16.33|town|grass|0
++23|Lord Howe|Australia/Lord_Howe|-31.55|159.08|town|grass|0
++24|Hobart|Australia/Hobart|-42.88|147.32|town|sea|0
++25|Melbourne|Australia/Melbourne|-37.82|144.97|town|sea|0
++26|Sydney|Australia/Sydney|-33.87|151.22|town|sea|0
++27|Broken Hill|Australia/Broken_Hill|-31.95|141.45|town|grass|0
++28|Brisbane|Australia/Brisbane|-27.47|153.03|town|sea|0
++29|Lindeman|Australia/Lindeman|-20.27|149.00|town|sea|0
++30|Adelaide|Australia/Adelaide|-34.92|138.58|town|grass|0
++31|Darwin|Australia/Darwin|-12.47|130.83|town|sea|0
++32|Perth|Australia/Perth|-31.95|115.85|town|sea|0
++33|Eucla|Australia/Eucla|-31.72|128.87|town|sea|0
++34|Aruba|America/Aruba|12.50|-69.97|town|sea|0
++35|Mariehamn|Europe/Mariehamn|60.10|19.95|town|grass|0
++36|Baku|Asia/Baku|40.38|49.85|town|sea|1
++37|Sarajevo|Europe/Sarajevo|43.87|18.42|town|grass|0
++38|Barbados|America/Barbados|13.10|-59.62|town|sea|0
++39|Dhaka|Asia/Dhaka|23.72|90.42|town|grass|1
++40|Brussels|Europe/Brussels|50.83|4.33|town|grass|0
++41|Ouagadougou|Africa/Ouagadougou|12.37|-1.52|town|sand|1
++42|Sofia|Europe/Sofia|42.68|23.32|town|grass|0
++43|Manama|Asia/Bahrain|26.38|50.58|town|sea|1
++44|Bujumbura|Africa/Bujumbura|-3.38|29.37|town|grass|0
++45|Porto-Novo|Africa/Porto-Novo|6.48|2.62|town|sea|0
++46|St Barthelemy|America/St_Barthelemy|17.88|-62.85|town|sea|0
++47|Bermuda|Atlantic/Bermuda|32.28|-64.77|town|sea|0
++48|Bandar Seri Begawan|Asia/Brunei|4.93|114.92|town|sea|1
++49|La Paz|America/La_Paz|-16.50|-68.15|town|grass|0
++50|Kralendijk|America/Kralendijk|12.15|-68.28|town|sea|0
++51|Noronha|America/Noronha|-3.85|-32.42|town|grass|0
++52|Belem|America/Belem|-1.45|-48.48|town|sea|0
++53|Fortaleza|America/Fortaleza|-3.72|-38.50|town|sea|0
++54|Recife|America/Recife|-8.05|-34.90|town|sea|0
++55|Araguaina|America/Araguaina|-7.20|-48.20|town|grass|0
++56|Maceio|America/Maceio|-9.67|-35.72|town|sea|0
++57|Bahia|America/Bahia|-12.98|-38.52|town|sea|0
++58|Sao Paulo|America/Sao_Paulo|-23.53|-46.62|town|grass|0
++59|Campo Grande|America/Campo_Grande|-20.45|-54.62|town|grass|0
++60|Cuiaba|America/Cuiaba|-15.58|-56.08|town|grass|0
++61|Santarem|America/Santarem|-2.43|-54.87|town|grass|0
++62|Porto Velho|America/Porto_Velho|-8.77|-63.90|town|grass|0
++63|Boa Vista|America/Boa_Vista|2.82|-60.67|town|grass|0
++64|Manaus|America/Manaus|-3.13|-60.02|town|grass|0
++65|Eirunepe|America/Eirunepe|-6.67|-69.87|town|grass|0
++66|Rio Branco|America/Rio_Branco|-9.97|-67.80|town|grass|0
++67|Nassau|America/Nassau|25.08|-77.35|town|sea|0
++68|Thimphu|Asia/Thimphu|27.47|89.65|town|grass|0
++69|Gaborone|Africa/Gaborone|-24.65|25.92|town|sand|0
++70|Minsk|Europe/Minsk|53.90|27.57|town|grass|0
++71|Belize|America/Belize|17.50|-88.20|town|grass|0
++72|St Johns|America/St_Johns|47.57|-52.72|town|sea|0
++73|Halifax|America/Halifax|44.65|-63.60|town|sea|0
++74|Glace Bay|America/Glace_Bay|46.20|-59.95|town|grass|0
++75|Moncton|America/Moncton|46.10|-64.78|town|grass|0
++76|Goose Bay|America/Goose_Bay|53.33|-60.42|town|grass|0
++77|Blanc-Sablon|America/Blanc-Sablon|51.42|-57.12|town|grass|0
++78|Toronto|America/Toronto|43.65|-79.38|town|grass|0
++79|Iqaluit|America/Iqaluit|63.73|-68.47|town|grass|0
++80|Atikokan|America/Atikokan|48.76|-91.62|town|grass|0
++81|Winnipeg|America/Winnipeg|49.88|-97.15|town|grass|0
++82|Resolute|America/Resolute|74.70|-94.83|town|grass|0
++83|Rankin Inlet|America/Rankin_Inlet|62.82|-92.08|town|grass|0
++84|Regina|America/Regina|50.40|-104.65|town|grass|0
++85|Swift Current|America/Swift_Current|50.28|-107.83|town|grass|0
++86|Edmonton|America/Edmonton|53.55|-113.47|town|grass|0
++87|Cambridge Bay|America/Cambridge_Bay|69.11|-105.05|town|grass|0
++88|Inuvik|America/Inuvik|68.35|-133.72|town|grass|0
++89|Vancouver|America/Vancouver|49.27|-123.12|town|sea|0
++90|Creston|America/Creston|49.10|-116.52|town|grass|0
++91|Dawson Creek|America/Dawson_Creek|55.77|-120.23|town|grass|0
++92|Fort Nelson|America/Fort_Nelson|58.80|-122.70|town|grass|0
++93|Whitehorse|America/Whitehorse|60.72|-135.05|town|grass|0
++94|Dawson|America/Dawson|64.07|-139.42|town|grass|0
++95|Cocos|Indian/Cocos|-12.17|96.92|town|sea|0
++96|Kinshasa|Africa/Kinshasa|-4.30|15.30|town|grass|0
++97|Lubumbashi|Africa/Lubumbashi|-11.67|27.47|town|grass|0
++98|Bangui|Africa/Bangui|4.37|18.58|town|grass|0
++99|Brazzaville|Africa/Brazzaville|-4.27|15.28|town|grass|0
++100|Zurich|Europe/Zurich|47.38|8.53|town|grass|0
++101|Abidjan|Africa/Abidjan|5.32|-4.03|town|sea|0
++102|Rarotonga|Pacific/Rarotonga|-21.23|-159.77|town|sea|0
++103|Santiago|America/Santiago|-33.45|-70.67|town|grass|0
++104|Coyhaique|America/Coyhaique|-45.57|-72.07|town|grass|0
++105|Punta Arenas|America/Punta_Arenas|-53.15|-70.92|town|sea|0
++106|Easter|Pacific/Easter|-27.15|-109.43|town|sea|0
++107|Douala|Africa/Douala|4.05|9.70|town|sea|0
++108|Shanghai|Asia/Shanghai|31.23|121.47|town|sea|0
++109|Urumqi|Asia/Urumqi|43.80|87.58|town|sand|0
++110|Bogota|America/Bogota|4.60|-74.08|town|grass|0
++111|San Jose|America/Costa_Rica|9.93|-84.08|town|grass|0
++112|Havana|America/Havana|23.13|-82.37|town|sea|0
++113|Cape Verde|Atlantic/Cape_Verde|14.92|-23.52|town|sea|0
++114|Curacao|America/Curacao|12.18|-69.00|town|sea|0
++115|Christmas|Indian/Christmas|-10.42|105.72|town|sea|0
++116|Nicosia|Asia/Nicosia|35.17|33.37|town|sea|0
++117|Famagusta|Asia/Famagusta|35.12|33.95|town|sea|0
++118|Prague|Europe/Prague|50.08|14.43|town|grass|0
++119|Berlin|Europe/Berlin|52.50|13.37|town|grass|0
++120|Busingen|Europe/Busingen|47.70|8.68|town|grass|0
++121|Djibouti|Africa/Djibouti|11.60|43.15|town|sea|1
++122|Copenhagen|Europe/Copenhagen|55.67|12.58|town|sea|0
++123|Dominica|America/Dominica|15.30|-61.40|town|sea|0
++124|Santo Domingo|America/Santo_Domingo|18.47|-69.90|town|sea|0
++125|Algiers|Africa/Algiers|36.78|3.05|town|sea|1
++126|Guayaquil|America/Guayaquil|-2.17|-79.83|town|sea|0
++127|Galapagos|Pacific/Galapagos|-0.90|-89.60|town|sea|0
++128|Tallinn|Europe/Tallinn|59.42|24.75|town|sea|0
++129|Cairo|Africa/Cairo|30.05|31.25|cairo|sand|1
++130|El Aaiun|Africa/El_Aaiun|27.15|-13.20|town|sand|1
++131|Asmara|Africa/Asmara|15.33|38.88|town|sea|0
++132|Madrid|Europe/Madrid|40.40|-3.68|town|grass|0
++133|Ceuta|Africa/Ceuta|35.88|-5.32|town|grass|0
++134|Canary|Atlantic/Canary|28.10|-15.40|town|sea|0
++135|Addis Ababa|Africa/Addis_Ababa|9.03|38.70|town|grass|0
++136|Helsinki|Europe/Helsinki|60.17|24.97|town|sea|0
++137|Fiji|Pacific/Fiji|-18.13|178.42|town|sea|0
++138|Stanley|Atlantic/Stanley|-51.70|-57.85|town|sea|0
++139|Chuuk|Pacific/Chuuk|7.42|151.78|town|sea|0
++140|Pohnpei|Pacific/Pohnpei|6.97|158.22|town|sea|0
++141|Kosrae|Pacific/Kosrae|5.32|162.98|town|sea|0
++142|Faroe|Atlantic/Faroe|62.02|-6.77|town|sea|0
++143|Paris|Europe/Paris|48.87|2.33|paris|grass|0
++144|Libreville|Africa/Libreville|0.38|9.45|town|sea|0
++145|London|Europe/London|51.51|-0.13|london|sea|0
++146|Grenada|America/Grenada|12.05|-61.75|town|sea|0
++147|Tbilisi|Asia/Tbilisi|41.72|44.82|town|grass|0
++148|Cayenne|America/Cayenne|4.93|-52.33|town|sea|0
++149|Guernsey|Europe/Guernsey|49.45|-2.54|town|grass|0
++150|Accra|Africa/Accra|5.55|-0.22|town|sea|0
++151|Gibraltar|Europe/Gibraltar|36.13|-5.35|town|sea|0
++152|Nuuk|America/Nuuk|64.18|-51.73|town|grass|0
++153|Danmarkshavn|America/Danmarkshavn|76.77|-18.67|town|grass|0
++154|Scoresbysund|America/Scoresbysund|70.48|-21.97|town|grass|0
++155|Thule|America/Thule|76.57|-68.78|town|grass|0
++156|Banjul|Africa/Banjul|13.47|-16.65|town|sea|1
++157|Conakry|Africa/Conakry|9.52|-13.72|town|sea|1
++158|Guadeloupe|America/Guadeloupe|16.23|-61.53|town|sea|0
++159|Malabo|Africa/Malabo|3.75|8.78|town|sea|0
++160|Athens|Europe/Athens|37.97|23.72|town|sea|0
++161|South Georgia|Atlantic/South_Georgia|-54.27|-36.53|town|sea|0
++162|Guatemala|America/Guatemala|14.63|-90.52|town|grass|0
++163|Guam|Pacific/Guam|13.47|144.75|town|sea|0
++164|Bissau|Africa/Bissau|11.85|-15.58|town|sea|0
++165|Georgetown|America/Guyana|6.80|-58.17|town|sea|0
++166|Hong Kong|Asia/Hong_Kong|22.28|114.15|town|sea|0
++167|Tegucigalpa|America/Tegucigalpa|14.10|-87.22|town|grass|0
++168|Zagreb|Europe/Zagreb|45.80|15.97|town|grass|0
++169|Port-au-Prince|America/Port-au-Prince|18.53|-72.33|town|sea|0
++170|Budapest|Europe/Budapest|47.50|19.08|town|grass|0
++171|Jakarta|Asia/Jakarta|-6.17|106.80|town|sea|1
++172|Pontianak|Asia/Pontianak|-0.03|109.33|town|sea|1
++173|Makassar|Asia/Makassar|-5.12|119.40|town|sea|1
++174|Jayapura|Asia/Jayapura|-2.53|140.70|town|sea|1
++175|Dublin|Europe/Dublin|53.33|-6.25|town|sea|0
++176|Jerusalem|Asia/Jerusalem|31.78|35.22|town|grass|0
++177|Isle of Man|Europe/Isle_of_Man|54.15|-4.47|town|grass|0
++178|Kolkata|Asia/Kolkata|22.53|88.37|town|grass|0
++179|Chagos|Indian/Chagos|-7.33|72.42|town|sea|0
++180|Baghdad|Asia/Baghdad|33.35|44.42|town|sand|1
++181|Tehran|Asia/Tehran|35.67|51.43|town|sand|1
++182|Reykjavik|Atlantic/Reykjavik|64.15|-21.85|town|sea|0
++183|Rome|Europe/Rome|41.90|12.48|town|grass|0
++184|Jersey|Europe/Jersey|49.18|-2.11|town|grass|0
++185|Kingston|America/Jamaica|17.97|-76.79|town|sea|0
++186|Amman|Asia/Amman|31.95|35.93|town|sand|1
++187|Tokyo|Asia/Tokyo|35.65|139.74|tokyo|grass|0
++188|Nairobi|Africa/Nairobi|-1.28|36.82|town|grass|0
++189|Bishkek|Asia/Bishkek|42.90|74.60|town|grass|1
++190|Phnom Penh|Asia/Phnom_Penh|11.55|104.92|town|grass|0
++191|Tarawa|Pacific/Tarawa|1.42|173.00|town|sea|0
++192|Kanton|Pacific/Kanton|-2.78|-171.72|town|sea|0
++193|Kiritimati|Pacific/Kiritimati|1.87|-157.33|town|sea|0
++194|Moroni|Indian/Comoro|-11.68|43.27|town|sea|1
++195|St Kitts|America/St_Kitts|17.30|-62.72|town|sea|0
++196|Pyongyang|Asia/Pyongyang|39.02|125.75|town|grass|0
++197|Seoul|Asia/Seoul|37.55|126.97|town|sea|0
++198|Kuwait City|Asia/Kuwait|29.33|47.98|kuwait|sea|1
++199|George Town|America/Cayman|19.30|-81.38|town|sea|0
++200|Almaty|Asia/Almaty|43.25|76.95|town|grass|1
++201|Qyzylorda|Asia/Qyzylorda|44.80|65.47|town|sand|1
++202|Qostanay|Asia/Qostanay|53.20|63.62|town|grass|1
++203|Aqtobe|Asia/Aqtobe|50.28|57.17|town|sand|1
++204|Aqtau|Asia/Aqtau|44.52|50.27|town|sea|1
++205|Atyrau|Asia/Atyrau|47.12|51.93|town|sand|1
++206|Oral|Asia/Oral|51.22|51.35|town|sand|1
++207|Vientiane|Asia/Vientiane|17.97|102.60|town|grass|0
++208|Beirut|Asia/Beirut|33.88|35.50|town|sea|1
++209|St Lucia|America/St_Lucia|14.02|-61.00|town|sea|0
++210|Vaduz|Europe/Vaduz|47.15|9.52|town|grass|0
++211|Colombo|Asia/Colombo|6.93|79.85|town|sea|0
++212|Monrovia|Africa/Monrovia|6.30|-10.78|town|sea|0
++213|Maseru|Africa/Maseru|-29.47|27.50|town|grass|0
++214|Vilnius|Europe/Vilnius|54.68|25.32|town|grass|0
++215|Luxembourg|Europe/Luxembourg|49.60|6.15|town|grass|0
++216|Riga|Europe/Riga|56.95|24.10|town|sea|0
++217|Tripoli|Africa/Tripoli|32.90|13.18|town|sea|1
++218|Casablanca|Africa/Casablanca|33.65|-7.58|town|sea|1
++219|Monaco|Europe/Monaco|43.70|7.38|town|sea|0
++220|Chisinau|Europe/Chisinau|47.00|28.83|town|grass|0
++221|Podgorica|Europe/Podgorica|42.43|19.27|town|sea|0
++222|Marigot|America/Marigot|18.07|-63.08|town|sea|0
++223|Antananarivo|Indian/Antananarivo|-18.92|47.52|town|sea|0
++224|Majuro|Pacific/Majuro|7.15|171.20|town|sea|0
++225|Kwajalein|Pacific/Kwajalein|9.08|167.33|town|sea|0
++226|Skopje|Europe/Skopje|41.98|21.43|town|grass|0
++227|Bamako|Africa/Bamako|12.65|-8.00|town|sand|1
++228|Yangon|Asia/Yangon|16.78|96.17|town|sea|0
++229|Ulaanbaatar|Asia/Ulaanbaatar|47.92|106.88|town|sand|0
++230|Hovd|Asia/Hovd|48.02|91.65|town|sand|0
++231|Macau|Asia/Macau|22.20|113.54|town|sea|0
++232|Saipan|Pacific/Saipan|15.20|145.75|town|sea|0
++233|Martinique|America/Martinique|14.60|-61.08|town|sea|0
++234|Nouakchott|Africa/Nouakchott|18.10|-15.95|town|sand|1
++235|Montserrat|America/Montserrat|16.72|-62.22|town|sea|0
++236|Malta|Europe/Malta|35.90|14.52|town|sea|0
++237|Mauritius|Indian/Mauritius|-20.17|57.50|town|sea|0
++238|Male|Indian/Maldives|4.17|73.50|town|sea|1
++239|Blantyre|Africa/Blantyre|-15.78|35.00|town|grass|0
++240|Mexico City|America/Mexico_City|19.40|-99.15|town|grass|0
++241|Cancun|America/Cancun|21.08|-86.77|town|sea|0
++242|Merida|America/Merida|20.97|-89.62|town|grass|0
++243|Monterrey|America/Monterrey|25.67|-100.32|town|grass|0
++244|Matamoros|America/Matamoros|25.83|-97.50|town|grass|0
++245|Chihuahua|America/Chihuahua|28.63|-106.08|town|sand|0
++246|Ciudad Juarez|America/Ciudad_Juarez|31.73|-106.48|town|sand|0
++247|Ojinaga|America/Ojinaga|29.57|-104.42|town|sand|0
++248|Mazatlan|America/Mazatlan|23.22|-106.42|town|sea|0
++249|Bahia Banderas|America/Bahia_Banderas|20.80|-105.25|town|grass|0
++250|Hermosillo|America/Hermosillo|29.07|-110.97|town|sand|0
++251|Tijuana|America/Tijuana|32.53|-117.02|town|sea|0
++252|Kuala Lumpur|Asia/Kuala_Lumpur|3.17|101.70|town|grass|1
++253|Kuching|Asia/Kuching|1.55|110.33|town|sea|1
++254|Maputo|Africa/Maputo|-25.97|32.58|town|sea|0
++255|Windhoek|Africa/Windhoek|-22.57|17.10|town|sand|0
++256|Noumea|Pacific/Noumea|-22.27|166.45|town|sea|0
++257|Niamey|Africa/Niamey|13.52|2.12|town|sand|1
++258|Norfolk|Pacific/Norfolk|-29.05|167.97|town|sea|0
++259|Lagos|Africa/Lagos|6.45|3.40|town|sea|0
++260|Managua|America/Managua|12.15|-86.28|town|grass|0
++261|Amsterdam|Europe/Amsterdam|52.37|4.90|town|grass|0
++262|Oslo|Europe/Oslo|59.92|10.75|town|sea|0
++263|Kathmandu|Asia/Kathmandu|27.72|85.32|town|grass|0
++264|Nauru|Pacific/Nauru|-0.52|166.92|town|sea|0
++265|Niue|Pacific/Niue|-19.02|-169.92|town|sea|0
++266|Auckland|Pacific/Auckland|-36.87|174.77|town|sea|0
++267|Chatham|Pacific/Chatham|-43.95|-176.55|town|sea|0
++268|Muscat|Asia/Muscat|23.60|58.58|town|sea|1
++269|Panama|America/Panama|8.97|-79.53|town|sea|0
++270|Lima|America/Lima|-12.05|-77.05|town|sea|0
++271|Tahiti|Pacific/Tahiti|-17.53|-149.57|town|sea|0
++272|Marquesas|Pacific/Marquesas|-9.00|-139.50|town|sea|0
++273|Gambier|Pacific/Gambier|-23.13|-134.95|town|sea|0
++274|Port Moresby|Pacific/Port_Moresby|-9.50|147.17|town|sea|0
++275|Bougainville|Pacific/Bougainville|-6.22|155.57|town|sea|0
++276|Manila|Asia/Manila|14.59|120.97|town|sea|0
++277|Karachi|Asia/Karachi|24.87|67.05|town|sea|1
++278|Warsaw|Europe/Warsaw|52.25|21.00|town|grass|0
++279|Miquelon|America/Miquelon|47.05|-56.33|town|sea|0
++280|Pitcairn|Pacific/Pitcairn|-25.07|-130.08|town|sea|0
++281|San Juan|America/Puerto_Rico|18.47|-66.11|town|sea|0
++282|Gaza|Asia/Gaza|31.50|34.47|town|sea|1
++283|Hebron|Asia/Hebron|31.53|35.09|town|sand|1
++284|Lisbon|Europe/Lisbon|38.72|-9.13|town|sea|0
++285|Madeira|Atlantic/Madeira|32.63|-16.90|town|sea|0
++286|Azores|Atlantic/Azores|37.73|-25.67|town|sea|0
++287|Palau|Pacific/Palau|7.33|134.48|town|sea|0
++288|Asuncion|America/Asuncion|-25.27|-57.67|town|grass|0
++289|Doha|Asia/Qatar|25.28|51.53|town|sea|1
++290|Reunion|Indian/Reunion|-20.87|55.47|town|sea|0
++291|Bucharest|Europe/Bucharest|44.43|26.10|town|grass|0
++292|Belgrade|Europe/Belgrade|44.83|20.50|town|grass|0
++293|Kaliningrad|Europe/Kaliningrad|54.72|20.50|town|sea|0
++294|Moscow|Europe/Moscow|55.76|37.62|town|grass|0
++295|Simferopol|Europe/Simferopol|44.95|34.10|town|sea|0
++296|Kirov|Europe/Kirov|58.60|49.65|town|grass|0
++297|Volgograd|Europe/Volgograd|48.73|44.42|town|grass|0
++298|Astrakhan|Europe/Astrakhan|46.35|48.05|town|grass|0
++299|Saratov|Europe/Saratov|51.57|46.03|town|grass|0
++300|Ulyanovsk|Europe/Ulyanovsk|54.33|48.40|town|grass|0
++301|Samara|Europe/Samara|53.20|50.15|town|grass|0
++302|Yekaterinburg|Asia/Yekaterinburg|56.85|60.60|town|grass|0
++303|Omsk|Asia/Omsk|55.00|73.40|town|grass|0
++304|Novosibirsk|Asia/Novosibirsk|55.03|82.92|town|grass|0
++305|Barnaul|Asia/Barnaul|53.37|83.75|town|grass|0
++306|Tomsk|Asia/Tomsk|56.50|84.97|town|grass|0
++307|Novokuznetsk|Asia/Novokuznetsk|53.75|87.12|town|grass|0
++308|Krasnoyarsk|Asia/Krasnoyarsk|56.02|92.83|town|grass|0
++309|Irkutsk|Asia/Irkutsk|52.27|104.33|town|grass|0
++310|Chita|Asia/Chita|52.05|113.47|town|grass|0
++311|Yakutsk|Asia/Yakutsk|62.00|129.67|town|grass|0
++312|Khandyga|Asia/Khandyga|62.66|135.55|town|grass|0
++313|Vladivostok|Asia/Vladivostok|43.17|131.93|town|sea|0
++314|Ust-Nera|Asia/Ust-Nera|64.56|143.23|town|grass|0
++315|Magadan|Asia/Magadan|59.57|150.80|town|sea|0
++316|Sakhalin|Asia/Sakhalin|46.97|142.70|town|sea|0
++317|Srednekolymsk|Asia/Srednekolymsk|67.47|153.72|town|grass|0
++318|Kamchatka|Asia/Kamchatka|53.02|158.65|town|sea|0
++319|Anadyr|Asia/Anadyr|64.75|177.48|town|sea|0
++320|Kigali|Africa/Kigali|-1.95|30.07|town|grass|0
++321|Riyadh|Asia/Riyadh|24.63|46.72|riyadh|sand|1
++322|Guadalcanal|Pacific/Guadalcanal|-9.53|160.20|town|sea|0
++323|Mahe|Indian/Mahe|-4.67|55.47|town|sea|0
++324|Khartoum|Africa/Khartoum|15.60|32.53|town|sand|1
++325|Stockholm|Europe/Stockholm|59.33|18.05|town|sea|0
++326|Singapore|Asia/Singapore|1.28|103.85|town|sea|0
++327|St Helena|Atlantic/St_Helena|-15.92|-5.70|town|sea|0
++328|Ljubljana|Europe/Ljubljana|46.05|14.52|town|grass|0
++329|Longyearbyen|Arctic/Longyearbyen|78.00|16.00|town|grass|0
++330|Bratislava|Europe/Bratislava|48.15|17.12|town|grass|0
++331|Freetown|Africa/Freetown|8.50|-13.25|town|sea|1
++332|San Marino|Europe/San_Marino|43.92|12.47|town|grass|0
++333|Dakar|Africa/Dakar|14.67|-17.43|town|sea|1
++334|Mogadishu|Africa/Mogadishu|2.07|45.37|town|sea|1
++335|Paramaribo|America/Paramaribo|5.83|-55.17|town|sea|0
++336|Juba|Africa/Juba|4.85|31.62|town|grass|0
++337|Sao Tome|Africa/Sao_Tome|0.33|6.73|town|sea|0
++338|San Salvador|America/El_Salvador|13.70|-89.20|town|grass|0
++339|Lower Princes|America/Lower_Princes|18.05|-63.05|town|sea|0
++340|Damascus|Asia/Damascus|33.50|36.30|town|sand|1
++341|Mbabane|Africa/Mbabane|-26.30|31.10|town|grass|0
++342|Grand Turk|America/Grand_Turk|21.47|-71.13|town|sea|0
++343|Ndjamena|Africa/Ndjamena|12.12|15.05|town|sand|1
++344|Kerguelen|Indian/Kerguelen|-49.35|70.22|town|sea|0
++345|Lome|Africa/Lome|6.13|1.22|town|sea|0
++346|Bangkok|Asia/Bangkok|13.75|100.52|town|grass|0
++347|Dushanbe|Asia/Dushanbe|38.58|68.80|town|grass|1
++348|Fakaofo|Pacific/Fakaofo|-9.37|-171.23|town|sea|0
++349|Dili|Asia/Dili|-8.55|125.58|town|sea|0
++350|Ashgabat|Asia/Ashgabat|37.95|58.38|town|sand|1
++351|Tunis|Africa/Tunis|36.80|10.18|town|sea|1
++352|Tongatapu|Pacific/Tongatapu|-21.13|-175.20|town|sea|0
++353|Istanbul|Europe/Istanbul|41.02|28.97|town|sea|1
++354|Port of Spain|America/Port_of_Spain|10.65|-61.52|town|sea|0
++355|Funafuti|Pacific/Funafuti|-8.52|179.22|town|sea|0
++356|Taipei|Asia/Taipei|25.05|121.50|town|sea|0
++357|Dar es Salaam|Africa/Dar_es_Salaam|-6.80|39.28|town|sea|0
++358|Kyiv|Europe/Kyiv|50.43|30.52|town|grass|0
++359|Kampala|Africa/Kampala|0.32|32.42|town|grass|0
++360|Midway|Pacific/Midway|28.22|-177.37|town|sea|0
++361|Wake|Pacific/Wake|19.28|166.62|town|sea|0
++362|New York|America/New_York|40.71|-74.01|newyork|sea|0
++363|Detroit|America/Detroit|42.33|-83.05|town|grass|0
++364|Louisville|America/Kentucky/Louisville|38.25|-85.76|town|grass|0
++365|Monticello|America/Kentucky/Monticello|36.83|-84.85|town|grass|0
++366|Indianapolis|America/Indiana/Indianapolis|39.77|-86.16|town|grass|0
++367|Vincennes|America/Indiana/Vincennes|38.68|-87.53|town|grass|0
++368|Winamac|America/Indiana/Winamac|41.05|-86.60|town|grass|0
++369|Marengo|America/Indiana/Marengo|38.38|-86.34|town|grass|0
++370|Petersburg|America/Indiana/Petersburg|38.49|-87.28|town|grass|0
++371|Vevay|America/Indiana/Vevay|38.75|-85.07|town|grass|0
++372|Chicago|America/Chicago|41.85|-87.65|town|grass|0
++373|Tell City|America/Indiana/Tell_City|37.95|-86.76|town|grass|0
++374|Knox|America/Indiana/Knox|41.30|-86.62|town|grass|0
++375|Menominee|America/Menominee|45.11|-87.61|town|grass|0
++376|Center|America/North_Dakota/Center|47.12|-101.30|town|grass|0
++377|New Salem|America/North_Dakota/New_Salem|46.84|-101.41|town|grass|0
++378|Beulah|America/North_Dakota/Beulah|47.26|-101.78|town|grass|0
++379|Denver|America/Denver|39.74|-104.98|town|grass|0
++380|Boise|America/Boise|43.61|-116.20|town|grass|0
++381|Phoenix|America/Phoenix|33.45|-112.07|town|sand|0
++382|Los Angeles|America/Los_Angeles|34.05|-118.24|town|sea|0
++383|Anchorage|America/Anchorage|61.22|-149.90|town|sea|0
++384|Juneau|America/Juneau|58.30|-134.42|town|sea|0
++385|Sitka|America/Sitka|57.18|-135.30|town|sea|0
++386|Metlakatla|America/Metlakatla|55.13|-131.58|town|sea|0
++387|Yakutat|America/Yakutat|59.55|-139.73|town|sea|0
++388|Nome|America/Nome|64.50|-165.41|town|sea|0
++389|Adak|America/Adak|51.88|-176.66|town|sea|0
++390|Honolulu|Pacific/Honolulu|21.31|-157.86|town|sea|0
++391|Montevideo|America/Montevideo|-34.91|-56.21|town|sea|0
++392|Samarkand|Asia/Samarkand|39.67|66.80|town|sand|1
++393|Tashkent|Asia/Tashkent|41.33|69.30|town|sand|1
++394|Vatican|Europe/Vatican|41.90|12.45|town|grass|0
++395|St Vincent|America/St_Vincent|13.15|-61.23|town|sea|0
++396|Caracas|America/Caracas|10.50|-66.93|town|sea|0
++397|Tortola|America/Tortola|18.45|-64.62|town|sea|0
++398|St Thomas|America/St_Thomas|18.35|-64.93|town|sea|0
++399|Ho Chi Minh City|Asia/Ho_Chi_Minh|10.75|106.67|town|sea|0
++400|Efate|Pacific/Efate|-17.67|168.42|town|sea|0
++401|Wallis|Pacific/Wallis|-13.30|-176.17|town|sea|0
++402|Apia|Pacific/Apia|-13.83|-171.73|town|sea|0
++403|Aden|Asia/Aden|12.75|45.20|town|sea|1
++404|Mayotte|Indian/Mayotte|-12.78|45.23|town|sea|0
++405|Johannesburg|Africa/Johannesburg|-26.25|28.00|town|grass|0
++406|Lusaka|Africa/Lusaka|-15.42|28.28|town|grass|0
++407|Harare|Africa/Harare|-17.83|31.05|town|grass|0
++408|Jeddah|Asia/Riyadh|21.54|39.17|town|sea|1
++409|Mecca|Asia/Riyadh|21.42|39.83|town|sand|1
++410|Medina|Asia/Riyadh|24.47|39.61|town|sand|1
++411|Dammam|Asia/Riyadh|26.43|50.10|town|sea|1
++412|Abu Dhabi|Asia/Dubai|24.45|54.38|town|sea|1
++413|Sharjah|Asia/Dubai|25.35|55.39|dubai|sea|1
++414|Alexandria|Africa/Cairo|31.20|29.92|town|sea|1
++415|Beijing|Asia/Shanghai|39.90|116.41|beijing|grass|0
++416|Guangzhou|Asia/Shanghai|23.13|113.26|town|sea|0
++417|Shenzhen|Asia/Shanghai|22.54|114.06|town|sea|0
++418|Mumbai|Asia/Kolkata|19.08|72.88|town|sea|0
++419|Delhi|Asia/Kolkata|28.61|77.21|town|grass|0
++420|Bengaluru|Asia/Kolkata|12.97|77.59|town|grass|0
++421|Chennai|Asia/Kolkata|13.08|80.27|town|sea|0
++422|Hyderabad|Asia/Kolkata|17.39|78.49|town|grass|0
++423|Lahore|Asia/Karachi|31.55|74.34|town|grass|1
++424|Islamabad|Asia/Karachi|33.68|73.05|town|grass|1
++425|Ankara|Europe/Istanbul|39.93|32.86|town|grass|1
++426|Izmir|Europe/Istanbul|38.42|27.14|town|sea|1
++427|Abuja|Africa/Lagos|9.06|7.49|town|grass|0
++428|Cape Town|Africa/Johannesburg|-33.92|18.42|town|sea|0
++429|Durban|Africa/Johannesburg|-29.86|31.02|town|sea|0
++430|Washington|America/New_York|38.91|-77.04|town|grass|0
++431|Boston|America/New_York|42.36|-71.06|town|sea|0
++432|Atlanta|America/New_York|33.75|-84.39|town|grass|0
++433|Miami|America/New_York|25.76|-80.19|town|grass|0
++434|Houston|America/Chicago|29.76|-95.37|town|grass|0
++435|Dallas|America/Chicago|32.78|-96.80|town|grass|0
++436|San Francisco|America/Los_Angeles|37.77|-122.42|town|sea|0
++437|Seattle|America/Los_Angeles|47.61|-122.33|town|grass|0
++438|Montreal|America/Toronto|45.50|-73.57|town|grass|0
++439|Calgary|America/Edmonton|51.05|-114.07|town|grass|0
++440|Manchester|Europe/London|53.48|-2.24|town|grass|0
++441|Edinburgh|Europe/London|55.95|-3.19|town|grass|0
++442|Lyon|Europe/Paris|45.76|4.84|town|grass|0
++443|Munich|Europe/Berlin|48.14|11.58|town|grass|0
++444|Frankfurt|Europe/Berlin|50.11|8.68|town|grass|0
++445|Hamburg|Europe/Berlin|53.55|9.99|town|grass|0
++446|Milan|Europe/Rome|45.46|9.19|town|grass|0
++447|Barcelona|Europe/Madrid|41.39|2.17|town|sea|0
++448|Geneva|Europe/Zurich|46.20|6.14|town|grass|0
++449|St Petersburg|Europe/Moscow|59.93|30.34|town|grass|0
++450|Osaka|Asia/Tokyo|34.69|135.50|town|sea|0
++451|Busan|Asia/Seoul|35.18|129.08|town|sea|0
++452|Rio de Janeiro|America/Sao_Paulo|-22.91|-43.17|town|grass|0
++453|Brasilia|America/Sao_Paulo|-15.79|-47.88|town|grass|0
++454|Guadalajara|America/Mexico_City|20.66|-103.35|town|grass|0
++455|Canberra|Australia/Sydney|-35.28|149.13|town|grass|0
++456|Wellington|Pacific/Auckland|-41.29|174.78|town|sea|0
+diff --git a/firmware/weather/README.md b/firmware/weather/README.md
+new file mode 100644
+index 0000000..f1d8bd1
+--- /dev/null
++++ b/firmware/weather/README.md
+@@ -0,0 +1,36 @@
++# The weather sheet
++
++One small file for all cities, the same for every Brick, so reading it says nothing about where
++the reader is. A Brick is meant to read it at most once an hour and keep only the line of its own
++city. The firmware in this repository does not read it yet.
++
++**Weather data from [MET Norway](https://api.met.no), licensed under
++[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).** The job shortens each forecast to one
++temperature and one of six skies.
++
++The job is `.github/workflows/weather.yml`, the script `make_sheet.py`, and the cities are in
++`../tools/cities.txt`. The sheet is at
++`https://bawes-universe.github.io/universe-brick-device/weather.txt`.
++
++## Switching it on
++
++1. Settings > Pages > Source: "GitHub Actions". This publishes the whole Pages site of the
++   repository, so nothing else may be published to it without keeping `weather.txt`.
++2. Run "weather sheet" once from the Actions tab. It then runs every hour.
++
++## Staying on
++
++GitHub switches timed workflows off in a public repository "when no repository activity has
++occurred in 60 days"
++([GitHub's page](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)).
++Two things try to prevent that. Each run asks GitHub to keep the workflow enabled. And when nothing
++has been committed for 30 days, the job makes a one line commit (`alive.txt`) on a branch of its own,
++`weather-heartbeat`, so that a rule on `main` cannot refuse it; if it fails, the run still succeeds.
++
++**Neither is proven to stop the 60 day switch-off**: GitHub does not say that either one counts.
++If it did stop, the sheet would go out of date; the Actions tab has a button to switch it on again.
++
++## Testing
++
++`python3 test_make_sheet.py` runs the job against a pretend MET Norway on this machine. CI runs it
++on every pull request.
+diff --git a/firmware/weather/make_sheet.py b/firmware/weather/make_sheet.py
+new file mode 100644
+index 0000000..53a6726
+--- /dev/null
++++ b/firmware/weather/make_sheet.py
+@@ -0,0 +1,168 @@
++#!/usr/bin/env python3
++"""Makes the one weather sheet every Brick reads, from MET Norway. Run hourly by weather.yml.
++
++The sheet (firmware/main/core/weather.h reads it):
++    brick-weather 1 1766570000      version, and when it was made (seconds since 1970, UTC)
++    30 24 clear                     city number, whole degrees, sky
++
++Weather data from MET Norway (https://api.met.no), CC BY 4.0. Their rules, kept here: a
++User-Agent that names the project, If-Modified-Since, Expires honoured, under 5 requests a second,
++4 decimals at most. Only the standard library is used.
++"""
++import argparse
++import calendar
++import email.utils
++import gzip
++import json
++import os
++import pathlib
++import sys
++import time
++import urllib.error
++import urllib.request
++
++AGENT = "UniverseBrickWeather/1.0 https://github.com/BAWES-Universe/universe-brick-device"
++API = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
++GAP_S = 0.25            # between two requests: 4 a second
++TIMEOUT_S = 15
++KEEP_S = 3 * 60 * 60    # a city that fails keeps its last answer this long
++HOURS = 30              # of the forecast kept between runs
++RUN_S = 20 * 60         # give up asking after this; what is left keeps its last answer
++SHEET_MAX = 8192        # the most the device takes
++
++
++def cities(path):
++    """(number, latitude, longitude) for each line of cities.txt."""
++    out = []
++    for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
++        if line and not line.startswith("#"):
++            number, _name, _zone, lat, lon = line.split("|")[:5]
++            out.append((int(number), round(float(lat), 4), round(float(lon), 4)))
++    return out
++
++
++def word(symbol, degrees):
++    """MET's symbol code as one of the device's six skies."""
++    name = symbol.split("_")[0]
++    if "thunder" in name:
++        return "storm"
++    if "snow" in name:
++        return "snow"
++    if "sleet" in name:
++        return "snow" if degrees <= 1 else "rain"
++    if "rain" in name:
++        return "rain"
++    if name == "fog":
++        return "fog"
++    if name in ("cloudy", "partlycloudy"):
++        return "clouds"
++    return "clear"      # clearsky, fair
++
++
++def hours_of(body):
++    """The first HOURS of a forecast as [seconds, degrees, symbol]."""
++    out = []
++    for step in json.loads(body)["properties"]["timeseries"]:
++        data = step["data"]
++        span = data.get("next_1_hours") or data.get("next_6_hours")
++        if not span:
++            continue
++        at = calendar.timegm(time.strptime(step["time"], "%Y-%m-%dT%H:%M:%SZ"))
++        out.append([at, data["instant"]["details"]["air_temperature"], span["summary"]["symbol_code"]])
++        if len(out) >= HOURS:
++            break
++    if not out:
++        raise ValueError("no forecast in the answer")
++    return out
++
++
++def http_time(text):
++    try:
++        return email.utils.parsedate_to_datetime(text).timestamp()
++    except (TypeError, ValueError):
++        return 0
++
++
++def ask(base, lat, lon, known):
++    """One request. Returns what to keep for this city; raises if it failed."""
++    request = urllib.request.Request(f"{base}?lat={lat:.4f}&lon={lon:.4f}",
++                                     headers={"User-Agent": AGENT, "Accept-Encoding": "gzip"})
++    if known.get("modified") and known.get("hours"):
++        request.add_header("If-Modified-Since", known["modified"])
++    now = time.time()
++    try:
++        with urllib.request.urlopen(request, timeout=TIMEOUT_S) as answer:
++            body = answer.read(1 << 20)
++            if answer.headers.get("Content-Encoding") == "gzip":
++                body = gzip.decompress(body)
++            return {"hours": hours_of(body), "modified": answer.headers.get("Last-Modified"),
++                    "expires": http_time(answer.headers.get("Expires")), "checked": now}
++    except urllib.error.HTTPError as error:
++        if error.code != 304:
++            raise
++        return {**known, "expires": http_time(error.headers.get("Expires")), "checked": now}
++
++
++def line(number, known, now):
++    """The sheet's line for a city, or None when there is nothing recent enough to say."""
++    if not known.get("hours") or (now - known.get("checked", 0) > KEEP_S and now >= known.get("expires", 0)):
++        return None
++    past = [h for h in known["hours"] if h[0] <= now]
++    at, degrees, symbol = past[-1] if past else known["hours"][0]
++    if abs(now - at) > 6 * 60 * 60:
++        return None
++    degrees = max(-99, min(99, int(degrees + 0.5) if degrees >= 0 else -int(0.5 - degrees)))
++    return f"{number} {degrees} {word(symbol, degrees)}"
++
++
++def main():
++    here = pathlib.Path(__file__).resolve().parent
++    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    p.add_argument("--cities", default=here.parent / "tools" / "cities.txt")
++    p.add_argument("--state", default="state.json", help="kept from one run to the next")
++    p.add_argument("--out", default="public/weather.txt")
++    p.add_argument("--api", default=API, help="another address, for the test")
++    args = p.parse_args()
++
++    try:
++        state = json.loads(pathlib.Path(args.state).read_text())
++    except (OSError, ValueError):
++        state = {}
++    start = time.time()
++    asked = failed = 0
++    refused = False
++    for number, lat, lon in cities(args.cities):
++        known = state.get(str(number), {})
++        now = time.time()
++        if now < known.get("expires", 0) or refused or now - start > RUN_S:
++            continue
++        asked += 1
++        try:
++            state[str(number)] = ask(args.api, lat, lon, known)
++        except urllib.error.HTTPError as error:
++            failed += 1
++            # told to slow down or to stop: no more requests in this run
++            refused = error.code in (403, 429)
++            if refused:
++                print(f"MET Norway answered {error.code}: no more requests this run", file=sys.stderr)
++        except Exception as error:      # one city failing must not stop the others
++            failed += 1
++            print(f"city {number}: {type(error).__name__}", file=sys.stderr)
++        time.sleep(GAP_S)
++
++    now = time.time()
++    lines = [s for number, _, _ in cities(args.cities) if (s := line(number, state.get(str(number), {}), now))]
++    sheet = f"brick-weather 1 {int(now)}\n" + "".join(s + "\n" for s in lines)
++    pathlib.Path(args.state).write_text(json.dumps(state, separators=(",", ":")))
++    if len(sheet.encode()) > SHEET_MAX:
++        sys.exit(f"the sheet is {len(sheet)} bytes, more than the device takes")
++    out = pathlib.Path(args.out)
++    out.parent.mkdir(parents=True, exist_ok=True)
++    out.write_text(sheet, encoding="ascii")
++    print(f"{len(lines)} cities, {len(sheet)} bytes, {asked} asked, {failed} failed")
++    if not lines:
++        sys.exit("no city has weather: the old sheet stays published")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/firmware/weather/test_make_sheet.py b/firmware/weather/test_make_sheet.py
+new file mode 100644
+index 0000000..46dc5c4
+--- /dev/null
++++ b/firmware/weather/test_make_sheet.py
+@@ -0,0 +1,108 @@
++"""python3 test_make_sheet.py: the job against a pretend MET Norway on this machine."""
++import gzip
++import http.server
++import json
++import pathlib
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++
++import make_sheet
++
++SEEN = []
++MODE = {"fail": set(), "refuse": False}
++
++
++class Met(http.server.BaseHTTPRequestHandler):
++    def log_message(self, *a):
++        pass
++
++    def do_GET(self):
++        lat = self.path.split("lat=")[1].split("&")[0]
++        SEEN.append((time.time(), self.path, self.headers.get("User-Agent"), self.headers.get("If-Modified-Since")))
++        if MODE["refuse"]:
++            self.send_response(429)
++            self.end_headers()
++            return
++        if lat in MODE["fail"]:
++            self.send_response(500)
++            self.end_headers()
++            return
++        if self.headers.get("If-Modified-Since"):
++            self.send_response(304)
++            self.send_header("Expires", "Thu, 01 Jan 1970 00:00:01 GMT")
++            self.end_headers()
++            return
++        hour = int(time.time()) // 3600 * 3600
++        steps = [{"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(hour + i * 3600)),
++                  "data": {"instant": {"details": {"air_temperature": -6.5 + i}},
++                           "next_1_hours": {"summary": {"symbol_code": "lightsnowshowers_day"}}}}
++                 for i in range(40)]
++        body = gzip.compress(json.dumps({"properties": {"timeseries": steps}}).encode())
++        self.send_response(200)
++        self.send_header("Content-Encoding", "gzip")
++        self.send_header("Last-Modified", "Thu, 24 Dec 2026 06:00:00 GMT")
++        self.send_header("Expires", "Thu, 01 Jan 1970 00:00:01 GMT")
++        self.end_headers()
++        self.wfile.write(body)
++
++
++def main():
++    for symbol, degrees, sky in [("clearsky_night", 20, "clear"), ("fair_day", 1, "clear"), ("partlycloudy_day", 1, "clouds"),
++                                 ("cloudy", 1, "clouds"), ("fog", 1, "fog"), ("heavyrainshowers_day", 9, "rain"),
++                                 ("lightrainandthunder", 9, "storm"), ("sleet", 4, "rain"), ("sleet", 0, "snow"),
++                                 ("lightssnowshowersandthunder_day", 0, "storm"), ("heavysnow", -3, "snow")]:
++        assert make_sheet.word(symbol, degrees) == sky, symbol
++    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Met)
++    threading.Thread(target=server.serve_forever, daemon=True).start()
++    here = pathlib.Path(__file__).resolve().parent
++    with tempfile.TemporaryDirectory() as tmp:
++        tmp = pathlib.Path(tmp)
++        (tmp / "cities.txt").write_text("# test\n30|A|X/A|29.37|47.98|KUWAIT|SEA|1\n3|B|X/B|-6.123456|7|TOWN|GRASS|0\n"
++                                        "31|C|X/C|50.5|1|TOWN|GRASS|0\n")
++
++        def run():
++            SEEN.clear()
++            r = subprocess.run([sys.executable, str(here / "make_sheet.py"), "--cities", str(tmp / "cities.txt"),
++                                "--state", str(tmp / "state.json"), "--out", str(tmp / "weather.txt"),
++                                "--api", f"http://127.0.0.1:{server.server_port}/compact"],
++                               capture_output=True, text=True, timeout=60)
++            return r, (tmp / "weather.txt").read_text() if (tmp / "weather.txt").exists() else ""
++
++        r, sheet = run()
++        lines = sheet.splitlines()
++        assert r.returncode == 0 and lines[0].startswith("brick-weather 1 "), r.stderr
++        assert lines[1:] == ["30 -7 snow", "3 -7 snow", "31 -7 snow"], lines
++        assert all(s[2] == make_sheet.AGENT and "@" not in s[2] for s in SEEN)
++        assert "lat=-6.1235&lon=7.0000" in SEEN[1][1], SEEN[1][1]
++        assert min(b[0] - a[0] for a, b in zip(SEEN, SEEN[1:])) >= make_sheet.GAP_S - .01
++
++        MODE["fail"] = {"29.3700"}                      # one city fails: the others go on, it keeps its line
++        r, sheet = run()
++        assert all(s[3] for s in SEEN), "no If-Modified-Since"
++        assert r.returncode == 0 and "30 -7 snow" in sheet and "31 -7 snow" in sheet, sheet
++
++        state = json.loads((tmp / "state.json").read_text())
++        state["30"]["checked"] -= 4 * 3600              # failing for longer than three hours
++        (tmp / "state.json").write_text(json.dumps(state))
++        r, sheet = run()
++        assert "30 " not in sheet and "31 -7 snow" in sheet, sheet
++
++        MODE["fail"], MODE["refuse"] = set(), True      # told to stop: one request, then no more
++        r, sheet = run()
++        assert len(SEEN) == 1, SEEN
++        state = json.loads((tmp / "state.json").read_text())
++        for city in state.values():
++            city["checked"] -= 4 * 3600
++        (tmp / "state.json").write_text(json.dumps(state))
++        before = sheet
++        r, sheet = run()
++        assert r.returncode != 0, "an empty sheet was taken for a good one"
++    server.shutdown()
++    print("ok")
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.43.0
+

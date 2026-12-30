@@ -1,0 +1,1131 @@
+From 7316f19f21a1feff39c034c9ca847ac2b332fee5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 11:26:37 +0000
+Subject: [PATCH] Uploads page for a world: replace, edit or delete without
+ walking the rooms
+
+Opens from the world's page. Map editors see every upload with where it is
+placed and who added it; anyone else sees their own. Map storage applies the
+map editor's rules.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JGxPLvcUK2LPXiFSLsxLFT
+---
+ __tests__/api/world-uploads.test.ts         | 137 ++++++
+ __tests__/components/world-uploads.test.tsx |  63 +++
+ app/admin/components/world-uploads.tsx      | 505 ++++++++++++++++++++
+ app/admin/config/routes.ts                  |   1 +
+ app/admin/worlds/[id]/detail.tsx            |  22 +-
+ app/admin/worlds/[id]/uploads/page.tsx      |   7 +
+ app/api/admin/worlds/[id]/uploads/route.ts  |  73 +++
+ lib/world-uploads.ts                        | 179 +++++++
+ 8 files changed, 983 insertions(+), 4 deletions(-)
+ create mode 100644 __tests__/api/world-uploads.test.ts
+ create mode 100644 __tests__/components/world-uploads.test.tsx
+ create mode 100644 app/admin/components/world-uploads.tsx
+ create mode 100644 app/admin/worlds/[id]/uploads/page.tsx
+ create mode 100644 app/api/admin/worlds/[id]/uploads/route.ts
+ create mode 100644 lib/world-uploads.ts
+
+diff --git a/__tests__/api/world-uploads.test.ts b/__tests__/api/world-uploads.test.ts
+new file mode 100644
+index 00000000..320b49ef
+--- /dev/null
++++ b/__tests__/api/world-uploads.test.ts
+@@ -0,0 +1,137 @@
++/** @jest-environment node */
++import { NextRequest } from 'next/server';
++import { GET, POST } from '@/app/api/admin/worlds/[id]/uploads/route';
++import { prisma } from '@/lib/db';
++import { getSessionUser } from '@/lib/auth-session';
++import { permissionsForWorld } from '@/lib/roles';
++import { PERMISSIONS } from '@/lib/permissions';
++
++jest.mock('@/lib/db', () => ({
++  prisma: {
++    world: { findUnique: jest.fn() },
++    ban: { findFirst: jest.fn() },
++    worldMember: { findUnique: jest.fn() },
++  },
++}));
++jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
++jest.mock('@/lib/roles', () => ({ permissionsForWorld: jest.fn() }));
++jest.mock('@/lib/moderation', () => ({ bansCoveringWorld: () => ({}) }));
++jest.mock('@/lib/access-scope', () => ({ memberWorldIdsOf: async () => new Set<string>() }));
++jest.mock('@/lib/room-wam', () => ({
++  configuredPlayUrl: () => 'https://play.test',
++  roomWamAddresses: (storage: string, host: string, u: string, w: string, room: string) => [
++    { url: `${storage}/${host}/${u}/${w}/${room}/map.wam`, path: `${host}/${u}/${w}/${room}/map.wam` },
++  ],
++  // The first room has no saved map yet
++  findRoomWam: async (_storage: string, _token: string, [address]: { url: string }[]) =>
++    address.url.includes('/empty/') ? undefined : address,
++}));
++
++const db = prisma as unknown as Record<string, Record<string, jest.Mock>>;
++const WORLD = {
++  id: 'w1', slug: 'hq', universeId: 'u1', isPublic: true,
++  universe: { id: 'u1', slug: 'bawes', ownerId: 'owner', isPublic: true },
++  rooms: [
++    { slug: 'empty', name: 'Empty', wamUrl: null },
++    { slug: 'lobby', name: 'Lobby', wamUrl: null },
++  ],
++};
++const UPLOAD = {
++  id: 'shelf', name: 'Bookcase', tags: ['Furniture'], depthOffset: 0, ownerId: 'uuid-omar', ownerName: 'Omar',
++  pictures: [{ id: 'shelf', imagePath: 'a shelf.png', direction: 'Down', color: '' }],
++  places: [{ pathInWorld: 'lobby/map.wam', count: 2 }],
++};
++const params = { params: Promise.resolve({ id: 'w1' }) };
++const realFetch = global.fetch;
++const storage = jest.fn();
++
++const get = () => GET(new NextRequest('https://orbit.test/api/admin/worlds/w1/uploads'), params);
++function post(change: unknown, file?: Blob) {
++  const form = new FormData();
++  form.set('change', JSON.stringify(change));
++  if (file) form.set('file', file, 'new.png');
++  return POST(new NextRequest('https://orbit.test/api/admin/worlds/w1/uploads', { method: 'POST', body: form }), params);
++}
++
++beforeEach(() => {
++  jest.clearAllMocks();
++  process.env.PUBLIC_MAP_STORAGE_URL = 'https://storage.test/map-storage/';
++  process.env.MAP_STORAGE_API_TOKEN = 'secret';
++  (getSessionUser as jest.Mock).mockResolvedValue({ id: 'omar', uuid: 'uuid-omar', name: 'Omar', email: 'o@x.test', tags: [], isSuperAdmin: false });
++  db.world.findUnique.mockResolvedValue(WORLD);
++  db.ban.findFirst.mockResolvedValue(null);
++  db.worldMember.findUnique.mockResolvedValue({ tags: ['member'] });
++  (permissionsForWorld as jest.Mock).mockResolvedValue(BigInt(0));
++  storage.mockResolvedValue({ ok: true, status: 200, json: async () => ({ uploads: [UPLOAD] }) });
++  global.fetch = storage;
++});
++afterAll(() => {
++  global.fetch = realFetch;
++});
++
++describe('a world’s uploads', () => {
++  it('asks map storage as this person, and names the rooms', async () => {
++    const response = await get();
++    expect(response.status).toBe(200);
++    const body = await response.json();
++    expect(body.canEdit).toBe(false);
++    expect(body.uploads[0]).toMatchObject({
++      mine: true,
++      places: [{ room: 'Lobby', count: 2 }],
++      pictures: [{ id: 'shelf', url: 'https://storage.test/map-storage/bawes/hq/assets/entities/a%20shelf.png' }],
++    });
++    const [url, init] = storage.mock.calls[0];
++    expect(url).toBe('https://storage.test/map-storage/uploads/list');
++    expect(init.headers.Authorization).toBe('Bearer secret');
++    expect(JSON.parse(init.body)).toEqual({
++      mapUrl: 'https://storage.test/map-storage/play.test/bawes/hq/lobby/map.wam',
++      user: { uuid: 'uuid-omar', name: 'Omar', tags: ['member'], canEdit: false },
++    });
++  });
++
++  it('says a map editor may edit', async () => {
++    const editMaps = PERMISSIONS.find((permission) => permission.key === 'EDIT_MAPS')!;
++    (permissionsForWorld as jest.Mock).mockResolvedValue(BigInt(1) << BigInt(editMaps.bit));
++    expect((await (await get()).json()).canEdit).toBe(true);
++  });
++
++  it('keeps out someone signed out, banned, or who may not see the world', async () => {
++    db.ban.findFirst.mockResolvedValue({ id: 'ban' });
++    expect((await get()).status).toBe(403);
++    expect((await post({ type: 'delete', id: 'shelf' })).status).toBe(403);
++    db.world.findUnique.mockResolvedValue({ ...WORLD, isPublic: false });
++    expect((await get()).status).toBe(404);
++    (getSessionUser as jest.Mock).mockResolvedValue(null);
++    expect((await get()).status).toBe(401);
++    expect(storage).not.toHaveBeenCalled();
++  });
++
++  it('sends a change on with who asks, and never takes the person from the browser', async () => {
++    const response = await post({ type: 'delete', id: 'shelf', user: { uuid: 'someone', canEdit: true } });
++    expect(response.status).toBe(200);
++    const [url, init] = storage.mock.calls[0];
++    expect(url).toBe('https://storage.test/map-storage/uploads/change');
++    expect(JSON.parse((init.body as FormData).get('request') as string)).toEqual({
++      mapUrl: expect.stringContaining('/lobby/map.wam'),
++      user: { uuid: 'uuid-omar', name: 'Omar', tags: ['member'], canEdit: false },
++      change: { type: 'delete', id: 'shelf' },
++    });
++  });
++
++  it('needs a picture to replace one, and passes it on', async () => {
++    const change = { type: 'replace', id: 'shelf', fileName: 'new.png' };
++    expect((await post(change)).status).toBe(400);
++    expect((await post({ ...change, fileName: '../new.png' }, new Blob(['x']))).status).toBe(400);
++    expect((await post(change, new Blob(['x']))).status).toBe(200);
++    expect((storage.mock.calls[0][1].body as FormData).get('file')).toBeTruthy();
++  });
++
++  it('explains a refusal', async () => {
++    storage.mockResolvedValue({ ok: false, status: 403, json: async () => ({ error: 'is not allowed' }) });
++    const refused = await post({ type: 'delete', id: 'shelf' });
++    expect(refused.status).toBe(403);
++    expect((await refused.json()).error).toContain('map editor');
++    storage.mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: 'The new picture does not have the same size' }) });
++    expect((await (await post({ type: 'delete', id: 'shelf' })).json()).error).toContain('same size');
++  });
++});
+diff --git a/__tests__/components/world-uploads.test.tsx b/__tests__/components/world-uploads.test.tsx
+new file mode 100644
+index 00000000..eb884233
+--- /dev/null
++++ b/__tests__/components/world-uploads.test.tsx
+@@ -0,0 +1,63 @@
++/** @jest-environment jsdom */
++import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
++import WorldUploads from '@/app/admin/components/world-uploads';
++
++const fetchMock = jest.fn();
++jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
++
++const upload = (id: string, name: string, places: unknown, mine = true) => ({
++  id, name, tags: ['Furniture'], depthOffset: 0, mine, ownerName: mine ? 'Me' : 'Sara',
++  pictures: [{ id, url: `https://storage.test/${id}.png` }], places,
++});
++const UPLOADS = [
++  upload('a', 'Bookcase', [{ room: 'Lobby', count: 2 }, { room: 'Lounge', count: 1 }]),
++  upload('b', 'Gate', null, false),
++];
++
++beforeEach(() => {
++  fetchMock.mockReset();
++  fetchMock.mockImplementation(async () => ({ ok: true, json: async () => ({ canEdit: true, uploads: UPLOADS }) }));
++});
++
++const sent = () => fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST').map(([, init]) => JSON.parse((init.body as FormData).get('change') as string));
++
++it('lists where each upload is, locks what can’t be changed there, and searches', async () => {
++  render(<WorldUploads worldId="w1" />);
++  const rows = await screen.findAllByTestId('upload-row');
++  expect(rows[0].textContent).toContain('3 places in 2 rooms');
++  expect((within(rows[0]).getByRole('button', { name: 'Delete Bookcase' }) as HTMLButtonElement).disabled).toBe(false);
++  expect((within(rows[1]).getByRole('button', { name: 'Delete Gate' }) as HTMLButtonElement).disabled).toBe(true);
++  expect((within(rows[1]).getByRole('button', { name: 'Replace the picture of Gate' }) as HTMLButtonElement).disabled).toBe(true);
++
++  fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'gat' } });
++  expect(screen.getAllByTestId('upload-row')).toHaveLength(1);
++});
++
++it('asks before deleting and names the rooms', async () => {
++  render(<WorldUploads worldId="w1" />);
++  fireEvent.click(await screen.findByRole('button', { name: 'Delete Bookcase' }));
++  const box = screen.getByRole('alertdialog');
++  expect(box.textContent).toContain('Lobby');
++  expect(box.textContent).toContain('Lounge');
++  expect(sent()).toHaveLength(0);
++  fireEvent.click(within(box).getByRole('button', { name: 'Delete' }));
++  await waitFor(() => expect(sent()).toEqual([{ type: 'delete', id: 'a' }]));
++  expect(await screen.findByText('Deleted.')).toBeTruthy();
++});
++
++it('saves a name, category and blocked squares', async () => {
++  render(<WorldUploads worldId="w1" />);
++  fireEvent.click(await screen.findByRole('button', { name: 'Edit Bookcase' }));
++  const picture = screen.getByRole('dialog').querySelector('img')!;
++  Object.defineProperty(picture, 'naturalWidth', { value: 64 });
++  Object.defineProperty(picture, 'naturalHeight', { value: 64 });
++  fireEvent.load(picture);
++  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Shelf' } });
++  fireEvent.click(screen.getByRole('button', { name: 'Row 2, column 1' }));
++  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
++  await waitFor(() =>
++    expect(sent()).toEqual([
++      { type: 'modify', id: 'a', name: 'Shelf', tags: ['Furniture'], depthOffset: 0, collisionGrid: [[0, 0], [1, 0]] },
++    ]),
++  );
++});
+diff --git a/app/admin/components/world-uploads.tsx b/app/admin/components/world-uploads.tsx
+new file mode 100644
+index 00000000..4fd9bb07
+--- /dev/null
++++ b/app/admin/components/world-uploads.tsx
+@@ -0,0 +1,505 @@
++'use client';
++
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { ChevronRight, Loader2, Pencil, RefreshCw, Search, Trash2 } from 'lucide-react';
++import { Button } from '@/components/ui/button';
++import { Input } from '@/components/ui/input';
++import { Label } from '@/components/ui/label';
++import {
++  AlertDialog,
++  AlertDialogCancel,
++  AlertDialogContent,
++  AlertDialogDescription,
++  AlertDialogFooter,
++  AlertDialogHeader,
++  AlertDialogTitle,
++} from '@/components/ui/alert-dialog';
++import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
++import { cn } from '@/lib/utils';
++import type { WorldUploadRow } from '@/lib/world-uploads';
++import { EmptyCard, LoadError, LoadingRows } from './ds';
++
++const TILE = 32;
++const FORMATS = 'image/png,image/jpeg,image/webp';
++
++interface Data {
++  canEdit: boolean;
++  uploads: WorldUploadRow[];
++}
++
++type Change = Record<string, unknown> & { type: 'delete' | 'modify' | 'replace'; id: string };
++
++export function placesText(places: WorldUploadRow['places']) {
++  if (places === null) return 'Placed where you can’t edit';
++  const total = places.reduce((sum, room) => sum + room.count, 0);
++  if (total === 0) return 'Not placed yet';
++  return `${total} ${total === 1 ? 'place' : 'places'} in ${places.length} ${places.length === 1 ? 'room' : 'rooms'}`;
++}
++
++const ownerText = (upload: WorldUploadRow) => (upload.mine ? 'You' : (upload.ownerName ?? 'Someone'));
++
++function Rooms({ places }: { places: NonNullable<WorldUploadRow['places']> }) {
++  return (
++    <ul className="rounded-xl bg-muted/40 px-3 py-1 text-sm">
++      {places.map((room) => (
++        <li key={room.room} className="flex justify-between gap-3 py-1.5">
++          <span className="min-w-0 truncate">{room.room}</span>
++          <span className="tabular-nums">{room.count}</span>
++        </li>
++      ))}
++    </ul>
++  );
++}
++
++/** A world's uploads: replace, edit or delete one without walking through the rooms. */
++export default function WorldUploads({ worldId }: { worldId: string }) {
++  const [data, setData] = useState<Data | null>(null);
++  const [failed, setFailed] = useState<string | null>(null);
++  const [search, setSearch] = useState('');
++  const [opened, setOpened] = useState<string | null>(null);
++  const [editing, setEditing] = useState<WorldUploadRow | null>(null);
++  const [replacing, setReplacing] = useState<WorldUploadRow | null>(null);
++  const [deleting, setDeleting] = useState<WorldUploadRow | null>(null);
++  const [busy, setBusy] = useState(false);
++  const [problem, setProblem] = useState<string | null>(null);
++  const [done, setDone] = useState<{ message: string; undo?: { id: string; file: File } } | null>(null);
++  const url = `/api/admin/worlds/${worldId}/uploads`;
++
++  const load = useCallback(async () => {
++    setFailed(null);
++    try {
++      const { authenticatedFetch } = await import('@/lib/client-auth');
++      const response = await authenticatedFetch(url);
++      const body = await response.json();
++      if (!response.ok) throw new Error(body.error);
++      setData(body);
++    } catch (error) {
++      setFailed(error instanceof Error && error.message ? error.message : 'Couldn’t load the uploads.');
++    }
++  }, [url]);
++
++  useEffect(() => {
++    load();
++  }, [load]);
++
++  async function change(body: Change, file?: File): Promise<boolean> {
++    setBusy(true);
++    setProblem(null);
++    setDone(null);
++    try {
++      const { authenticatedFetch } = await import('@/lib/client-auth');
++      const form = new FormData();
++      form.set('change', JSON.stringify(body));
++      if (file) form.set('file', file);
++      const response = await authenticatedFetch(url, { method: 'POST', body: form });
++      const answer = await response.json().catch(() => ({}));
++      if (!response.ok) throw new Error(answer.error);
++      await load();
++      return true;
++    } catch (error) {
++      setProblem(error instanceof Error && error.message ? error.message : 'That didn’t work. Please try again.');
++      return false;
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  if (failed) return <LoadError label={failed} retry={load} />;
++  if (!data) return <LoadingRows label="Loading uploads" />;
++
++  const term = search.trim().toLowerCase();
++  const shown = data.uploads.filter((upload) => upload.name.toLowerCase().includes(term));
++  const close = () => {
++    setEditing(null);
++    setReplacing(null);
++    setDeleting(null);
++    setProblem(null);
++  };
++
++  return (
++    <section className="space-y-4">
++      <p className="text-sm text-muted-foreground">
++        Pictures people added to this world’s maps.{data.canEdit ? '' : ' You see the ones you added.'}
++      </p>
++      {done && (
++        <div role="status" className="flex items-center justify-between gap-3 rounded-xl bg-muted/50 px-4 py-2 text-sm">
++          <span>{done.message}</span>
++          {done.undo && (
++            <Button
++              variant="ghost"
++              size="sm"
++              disabled={busy}
++              onClick={async () => {
++                const { id, file } = done.undo!;
++                if (await change({ type: 'replace', id, fileName: file.name }, file)) setDone({ message: 'Put back.' });
++              }}
++            >
++              Undo
++            </Button>
++          )}
++        </div>
++      )}
++      {problem && !editing && !replacing && !deleting && (
++        <p role="alert" className="text-sm text-destructive">{problem}</p>
++      )}
++      {data.uploads.length === 0 ? (
++        <EmptyCard kind="world" title="No uploads yet" text="Pictures added in the map editor show up here." />
++      ) : (
++        <>
++          <div className="relative max-w-sm">
++            <Search aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
++            <Input
++              type="search"
++              className="ps-9"
++              placeholder="Search uploads"
++              aria-label="Search uploads"
++              value={search}
++              onChange={(event) => setSearch(event.target.value)}
++            />
++          </div>
++          {shown.length === 0 && <p className="text-sm text-muted-foreground">Nothing matches.</p>}
++          <ul className="divide-y">
++            {shown.map((upload) => {
++              const locked = upload.places === null;
++              return (
++                <li key={upload.id} data-testid="upload-row" className="py-3 sm:flex sm:items-center sm:gap-4">
++                  <button
++                    type="button"
++                    aria-expanded={opened === upload.id}
++                    onClick={() => setOpened(opened === upload.id ? null : upload.id)}
++                    className="flex w-full min-w-0 items-center gap-3 text-start sm:pointer-events-none sm:flex-1"
++                  >
++                    <span className="grid h-14 w-14 shrink-0 place-items-center overflow-hidden rounded-xl bg-muted/50">
++                      {/* eslint-disable-next-line @next/next/no-img-element */}
++                      <img src={upload.pictures[0]?.url} alt="" className="max-h-[80%] max-w-[80%] object-contain" />
++                    </span>
++                    <span className="min-w-0 flex-1">
++                      <span className="block truncate font-medium">{upload.name}</span>
++                      <span className="block truncate text-sm text-muted-foreground sm:hidden">
++                        {placesText(upload.places)} · {ownerText(upload)}
++                      </span>
++                      <span className="hidden truncate text-sm text-muted-foreground sm:block">{upload.tags.join(', ')}</span>
++                    </span>
++                    <span className="hidden w-44 text-sm sm:block">{placesText(upload.places)}</span>
++                    <span className="hidden w-28 truncate text-sm text-muted-foreground sm:block">{ownerText(upload)}</span>
++                    <ChevronRight
++                      aria-hidden="true"
++                      className={cn('h-4 w-4 shrink-0 text-muted-foreground sm:hidden rtl:-scale-x-100', opened === upload.id && 'rotate-90')}
++                    />
++                  </button>
++                  <div className={cn('justify-end gap-2 pt-2 sm:flex sm:pt-0', opened === upload.id ? 'flex' : 'hidden')}>
++                    <Button variant="secondary" size="icon" className="rounded-full" aria-label={`Replace the picture of ${upload.name}`} title="Replace the picture" disabled={locked || busy} onClick={() => { setDone(null); setReplacing(upload); }}>
++                      <RefreshCw aria-hidden="true" />
++                    </Button>
++                    <Button variant="secondary" size="icon" className="rounded-full" aria-label={`Edit ${upload.name}`} title="Edit" disabled={busy} onClick={() => { setDone(null); setEditing(upload); }}>
++                      <Pencil aria-hidden="true" />
++                    </Button>
++                    <Button variant="secondary" size="icon" className="rounded-full text-[#E96D51]" aria-label={`Delete ${upload.name}`} title="Delete" disabled={locked || busy} onClick={() => { setDone(null); setDeleting(upload); }}>
++                      <Trash2 aria-hidden="true" />
++                    </Button>
++                  </div>
++                </li>
++              );
++            })}
++          </ul>
++        </>
++      )}
++
++      {editing && (
++        <EditUpload
++          upload={editing}
++          busy={busy}
++          problem={problem}
++          onClose={close}
++          onSave={async (body) => {
++            if (await change(body)) {
++              close();
++              setDone({ message: 'Saved.' });
++            }
++          }}
++        />
++      )}
++      {replacing && (
++        <ReplacePicture
++          upload={replacing}
++          busy={busy}
++          problem={problem}
++          onClose={close}
++          onReplace={async (id, file, before) => {
++            if (await change({ type: 'replace', id, fileName: file.name }, file)) {
++              close();
++              setDone({ message: 'Picture replaced.', undo: before ? { id, file: before } : undefined });
++            }
++          }}
++        />
++      )}
++      <AlertDialog open={!!deleting} onOpenChange={(open) => !open && close()}>
++        <AlertDialogContent>
++          <AlertDialogHeader>
++            <AlertDialogTitle>Delete {deleting?.name}?</AlertDialogTitle>
++            <AlertDialogDescription>
++              {deleting?.places?.length
++                ? 'It goes from these rooms too. This can’t be undone.'
++                : 'It isn’t placed anywhere. This can’t be undone.'}
++            </AlertDialogDescription>
++          </AlertDialogHeader>
++          {!!deleting?.places?.length && <Rooms places={deleting.places} />}
++          {problem && <p role="alert" className="text-sm text-destructive">{problem}</p>}
++          <AlertDialogFooter>
++            <AlertDialogCancel disabled={busy}>Keep it</AlertDialogCancel>
++            <Button
++              className="bg-[#E96D51] text-white hover:bg-[#E96D51]/90"
++              disabled={busy}
++              onClick={async () => {
++                if (deleting && (await change({ type: 'delete', id: deleting.id }))) {
++                  close();
++                  setDone({ message: 'Deleted.' });
++                }
++              }}
++            >
++              {busy && <Loader2 aria-hidden="true" className="animate-spin" />}
++              Delete
++            </Button>
++          </AlertDialogFooter>
++        </AlertDialogContent>
++      </AlertDialog>
++    </section>
++  );
++}
++
++function ReplacePicture({ upload, busy, problem, onClose, onReplace }: {
++  upload: WorldUploadRow;
++  busy: boolean;
++  problem: string | null;
++  onClose: () => void;
++  onReplace: (id: string, file: File, before: File | undefined) => Promise<void>;
++}) {
++  const [pictureId, setPictureId] = useState(upload.pictures[0].id);
++  const picture = upload.pictures.find((each) => each.id === pictureId) ?? upload.pictures[0];
++  const [chosen, setChosen] = useState<{ file: File; url: string } | null>(null);
++  const [current, setCurrent] = useState<{ width: number; height: number } | null>(null);
++  const [size, setSize] = useState<{ width: number; height: number } | null>(null);
++  const [wrongKind, setWrongKind] = useState(false);
++  const total = upload.places?.reduce((sum, room) => sum + room.count, 0) ?? 0;
++  const fits = !!size && !!current && size.width === current.width && size.height === current.height;
++
++  useEffect(() => () => {
++    if (chosen) URL.revokeObjectURL(chosen.url);
++  }, [chosen]);
++
++  /** The picture as it is now, kept so the change can be undone. */
++  async function keep(): Promise<File | undefined> {
++    try {
++      const response = await fetch(picture.url);
++      if (!response.ok) return undefined;
++      const name = decodeURIComponent(picture.url.split('/').pop() ?? 'picture.png').slice(-60);
++      const blob = await response.blob();
++      return new File([blob], name, { type: blob.type });
++    } catch {
++      return undefined;
++    }
++  }
++
++  return (
++    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
++      <DialogContent>
++        <DialogHeader>
++          <DialogTitle>Replace the picture</DialogTitle>
++          <DialogDescription>{upload.name}</DialogDescription>
++        </DialogHeader>
++        {upload.pictures.length > 1 && (
++          <div className="flex flex-wrap gap-2">
++            {upload.pictures.map((each, index) => (
++              <button
++                key={each.id}
++                type="button"
++                aria-pressed={each.id === picture.id}
++                aria-label={`Picture ${index + 1}`}
++                onClick={() => {
++                  setPictureId(each.id);
++                  setChosen(null);
++                  setCurrent(null);
++                  setSize(null);
++                }}
++                className={cn('grid h-11 w-11 place-items-center rounded-lg bg-muted/50', each.id === picture.id && 'ring-2 ring-primary')}
++              >
++                {/* eslint-disable-next-line @next/next/no-img-element */}
++                <img src={each.url} alt="" className="max-h-[80%] max-w-[80%] object-contain" />
++              </button>
++            ))}
++          </div>
++        )}
++        <div className="grid grid-cols-2 gap-3 text-center text-xs text-muted-foreground">
++          <figure className="space-y-1">
++            <span className="grid h-36 place-items-center overflow-hidden rounded-xl bg-muted/50">
++              {/* eslint-disable-next-line @next/next/no-img-element */}
++              <img
++                key={picture.url}
++                src={picture.url}
++                alt=""
++                className="max-h-[80%] max-w-[80%] object-contain"
++                onLoad={(event) => setCurrent({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
++              />
++            </span>
++            <figcaption>Now</figcaption>
++          </figure>
++          <figure className="space-y-1">
++            <label className={cn('grid h-36 cursor-pointer place-items-center overflow-hidden rounded-xl bg-muted/50', fits && 'ring-2 ring-primary')}>
++              <input
++                type="file"
++                className="sr-only"
++                accept={FORMATS}
++                disabled={busy}
++                data-testid="replace-file"
++                onChange={(event) => {
++                  const file = event.target.files?.[0];
++                  event.target.value = '';
++                  if (!file) return;
++                  setSize(null);
++                  setWrongKind(!FORMATS.split(',').includes(file.type));
++                  setChosen(FORMATS.split(',').includes(file.type) ? { file, url: URL.createObjectURL(file) } : null);
++                }}
++              />
++              {chosen ? (
++                // eslint-disable-next-line @next/next/no-img-element
++                <img
++                  src={chosen.url}
++                  alt=""
++                  className="max-h-[80%] max-w-[80%] object-contain"
++                  onLoad={(event) => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
++                />
++              ) : (
++                <span className="text-sm font-semibold text-foreground">Choose a picture</span>
++              )}
++            </label>
++            <figcaption>New</figcaption>
++          </figure>
++        </div>
++        {wrongKind && <p className="text-sm text-destructive">Use a PNG, JPEG or WebP picture.</p>}
++        {size && current && (
++          <p className={cn('text-sm', fits ? 'text-emerald-500' : 'text-destructive')}>
++            {fits ? 'Same size, so it fits every place' : `Choose a picture of the same size: ${current.width} × ${current.height}`}
++          </p>
++        )}
++        {total === 0 ? (
++          <p className="text-sm">Not placed yet</p>
++        ) : (
++          <>
++            <p className="text-sm">It changes in {total} {total === 1 ? 'place' : 'places'}:</p>
++            <Rooms places={upload.places!} />
++          </>
++        )}
++        <p className="text-xs text-muted-foreground">Its name, places and red squares stay as they are.</p>
++        {problem && <p role="alert" className="text-sm text-destructive">{problem}</p>}
++        <div className="flex justify-end gap-2">
++          <Button variant="outline" disabled={busy} onClick={onClose}>Keep the old</Button>
++          <Button
++            disabled={!fits || busy || !chosen}
++            onClick={async () => chosen && onReplace(picture.id, chosen.file, await keep())}
++          >
++            {busy && <Loader2 aria-hidden="true" className="animate-spin" />}
++            Replace
++          </Button>
++        </div>
++      </DialogContent>
++    </Dialog>
++  );
++}
++
++function EditUpload({ upload, busy, problem, onClose, onSave }: {
++  upload: WorldUploadRow;
++  busy: boolean;
++  problem: string | null;
++  onClose: () => void;
++  onSave: (body: Change) => Promise<void>;
++}) {
++  const [name, setName] = useState(upload.name);
++  const [category, setCategory] = useState(upload.tags.join(', '));
++  const [grid, setGrid] = useState<number[][]>(() => upload.collisionGrid?.map((row) => [...row]) ?? []);
++  const [size, setSize] = useState<{ width: number; height: number } | null>(null);
++  const image = useRef<HTMLImageElement>(null);
++  const columns = size ? Math.max(1, Math.ceil(size.width / TILE)) : 0;
++  const rows = size ? Math.max(1, Math.ceil(size.height / TILE)) : 0;
++  const blocked = (row: number, column: number) => grid[row]?.[column] === 1;
++  const cells = () => Array.from({ length: rows }, (_, r) => Array.from({ length: columns }, (_, c) => (blocked(r, c) ? 1 : 0)));
++
++  function toggle(row: number, column: number) {
++    const next = cells();
++    next[row][column] = next[row][column] ? 0 : 1;
++    setGrid(next);
++  }
++
++  function save() {
++    const any = grid.some((row) => row.includes(1));
++    // As in the map editor: with nothing blocked it floats, unless it was saved with an empty grid on purpose
++    const floating = !any && (upload.collisionGrid === undefined || upload.collisionGrid.some((row) => row.includes(1)));
++    return onSave({
++      type: 'modify',
++      id: upload.id,
++      name: name.trim() || upload.name,
++      tags: category.split(',').map((tag) => tag.trim()).filter(Boolean),
++      depthOffset: upload.depthOffset,
++      collisionGrid: floating ? undefined : size ? cells() : upload.collisionGrid,
++    });
++  }
++
++  // As large as fits, in whole pixels of the picture
++  const scale = size ? Math.min(4, Math.max(0.25, 256 / Math.max(columns * TILE, rows * TILE))) : 1;
++
++  return (
++    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
++      <DialogContent>
++        <DialogHeader>
++          <DialogTitle>Edit upload</DialogTitle>
++          <DialogDescription>{placesText(upload.places)}</DialogDescription>
++        </DialogHeader>
++        <div className="space-y-1.5">
++          <Label htmlFor="upload-name">Name</Label>
++          <Input id="upload-name" value={name} maxLength={200} onChange={(event) => setName(event.target.value)} />
++        </div>
++        <div className="space-y-1.5">
++          <Label htmlFor="upload-category">Category</Label>
++          <Input id="upload-category" value={category} onChange={(event) => setCategory(event.target.value)} />
++        </div>
++        <div className="space-y-1.5">
++          <p className="text-sm font-medium">Where people can’t walk</p>
++          <p className="text-xs text-muted-foreground">Tap a square to block or free it.</p>
++          {/* A map has no reading direction: the squares stay left to right in Arabic too */}
++          <div dir="ltr" className="mx-auto overflow-auto" style={{ width: columns * TILE * scale || undefined, maxWidth: '100%' }}>
++            <div className="relative" style={{ width: columns * TILE * scale || undefined, height: rows * TILE * scale || undefined }}>
++              {/* eslint-disable-next-line @next/next/no-img-element */}
++              <img
++                ref={image}
++                src={upload.pictures[0].url}
++                alt=""
++                style={{ width: size ? size.width * scale : undefined, imageRendering: 'pixelated' }}
++                onLoad={(event) => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
++              />
++              {Array.from({ length: rows }, (_, row) =>
++                Array.from({ length: columns }, (_, column) => (
++                  <button
++                    key={`${row}-${column}`}
++                    type="button"
++                    aria-pressed={blocked(row, column)}
++                    aria-label={`Row ${row + 1}, column ${column + 1}`}
++                    onClick={() => toggle(row, column)}
++                    className={cn('absolute border border-white/30', blocked(row, column) && 'bg-red-500/50')}
++                    style={{ left: column * TILE * scale, top: row * TILE * scale, width: TILE * scale, height: TILE * scale }}
++                  />
++                )),
++              )}
++            </div>
++          </div>
++        </div>
++        {problem && <p role="alert" className="text-sm text-destructive">{problem}</p>}
++        <div className="flex justify-end gap-2">
++          <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
++          <Button disabled={busy} onClick={save}>
++            {busy && <Loader2 aria-hidden="true" className="animate-spin" />}
++            Save
++          </Button>
++        </div>
++      </DialogContent>
++    </Dialog>
++  );
++}
+diff --git a/app/admin/config/routes.ts b/app/admin/config/routes.ts
+index 7ad9a081..cabd041a 100644
+--- a/app/admin/config/routes.ts
++++ b/app/admin/config/routes.ts
+@@ -40,6 +40,7 @@ export const ROUTES: RouteDefinition[] = [
+   { pattern: '/admin/worlds/[id]/visitors', title: 'Visitors', parent: '/admin/worlds/[id]' },
+   { pattern: '/admin/worlds/[id]/members', title: 'Members', parent: '/admin/worlds/[id]' },
+   { pattern: '/admin/worlds/[id]/safety', title: 'Safety', parent: '/admin/worlds/[id]' },
++  { pattern: '/admin/worlds/[id]/uploads', title: 'Uploads', parent: '/admin/worlds/[id]' },
+   { pattern: '/admin/rooms/new', title: 'New room', parent: '/admin/space' },
+   { pattern: '/admin/rooms/[id]', title: 'Room', parent: '/admin/space' },
+   { pattern: '/admin/rooms/[id]/visitors', title: 'Visitors', parent: '/admin/rooms/[id]' },
+diff --git a/app/admin/worlds/[id]/detail.tsx b/app/admin/worlds/[id]/detail.tsx
+index 8348d1a4..ab40c844 100644
+--- a/app/admin/worlds/[id]/detail.tsx
++++ b/app/admin/worlds/[id]/detail.tsx
+@@ -21,7 +21,7 @@ import {
+   AlertDialogHeader,
+   AlertDialogTitle,
+ } from '@/components/ui/alert-dialog';
+-import { AlertCircle, Loader2, Pencil, Plus, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
++import { AlertCircle, Images, Loader2, Pencil, Plus, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
+ import { activityStats } from '@/lib/analytics-peak';
+ import { EmptyCard, EntityCard, Figure, Figures, InContext, LoadError, LoadingRows, PageHeader, RolePills, SectionHeader, SettingSwitch, Settings, StatusPill, VisitLine } from '../../components/ds';
+ import InviteSheet from '../../components/invite-sheet';
+@@ -31,6 +31,7 @@ import MembersRow from '../../components/members-row';
+ import { AddButton, BrowseButton, Crumb, PlaceHero, RoomRows, SectionHead, StarButton, playPathOf, type RoomRowData } from '../../components/place-hero';
+ import WorldSafety, { useWorldSafety, waitingCount } from '../../components/world-safety';
+ import RecentVisitors from '../../components/recent-visitors';
++import WorldUploads from '../../components/world-uploads';
+ import { VisitorPeople } from '../../components/visitor-people';
+ import { useEntitySummaries } from '../../hooks/use-entity-summaries';
+ import { useHere, useMembersPreview, useStarToggle } from '../../hooks/use-place-data';
+@@ -76,7 +77,7 @@ const tabClass = (active: boolean) =>
+   `${TAB_CLASS} ${active ? 'bg-[image:var(--brand-gradient)] text-white shadow-[0_6px_18px_-8px_rgb(134_41_252/0.8)]' : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground'}`;
+ 
+ /** useSearchParams needs a Suspense boundary above it (the tab comes from ?tab=). */
+-type WorldView = 'details' | 'visitors' | 'members' | 'safety';
++type WorldView = 'details' | 'visitors' | 'members' | 'safety' | 'uploads';
+ 
+ export function WorldDetailPage({ view = 'details' }: { view?: WorldView }) {
+   return (
+@@ -86,7 +87,7 @@ export function WorldDetailPage({ view = 'details' }: { view?: WorldView }) {
+   );
+ }
+ 
+-const VIEW_TITLE: Record<WorldView, string> = { details: '', visitors: 'Visitors', members: 'Members', safety: 'Safety' };
++const VIEW_TITLE: Record<WorldView, string> = { details: '', visitors: 'Visitors', members: 'Members', safety: 'Safety', uploads: 'Uploads' };
+ 
+ function WorldDetail({ view }: { view: WorldView }) {
+   const router = useRouter();
+@@ -301,12 +302,20 @@ function WorldDetail({ view }: { view: WorldView }) {
+   // Your roles in this world: its members' tags, and owner when the universe is yours.
+   const yourRoles = currentUser && world.universe.ownerId === currentUser.id ? ['owner'] : (membersPreview?.yourTags ?? []);
+   const peakHour = summary?.peakHour ?? null;
++  const uploadsLink = (
++    <Button variant="outline" asChild>
++      <Link href={`/admin/worlds/${id}/uploads`}>
++        <Images aria-hidden="true" />
++        Uploads
++      </Link>
++    </Button>
++  );
+ 
+   return (
+     <div className="space-y-8">
+       {view !== 'details' ? (
+         <PageHeader
+-          kind={view === 'safety' ? 'world' : 'people'}
++          kind={view === 'safety' || view === 'uploads' ? 'world' : 'people'}
+           title={VIEW_TITLE[view]}
+           context={
+             <InContext
+@@ -350,6 +359,8 @@ function WorldDetail({ view }: { view: WorldView }) {
+           <>
+             {!isEditing && world.rooms.length > 0 && <BrowseButton label="Browse rooms" targetId="world-rooms-section" />}
+             {currentUser && <StarButton count={world.starCount ?? 0} starred={!!world.isStarred} onClick={star.toggle} disabled={star.busy} />}
++            {/* For members who added pictures and don't run the world; the page itself decides what each one sees */}
++            {!isEditing && world.canEdit !== true && yourRoles.length > 0 && uploadsLink}
+           </>
+         }
+         manageLine={!isEditing && world.manages === true ? 'You run this world' : undefined}
+@@ -360,6 +371,7 @@ function WorldDetail({ view }: { view: WorldView }) {
+                 <Pencil aria-hidden="true" />
+                 Edit
+               </Button>
++              {uploadsLink}
+               {(safety.data || safety.failed) && (
+                 <Button variant="outline" asChild>
+                   <Link href={`/admin/worlds/${id}/safety`}>
+@@ -481,6 +493,8 @@ function WorldDetail({ view }: { view: WorldView }) {
+       ) : (
+         <>
+ 
++          {activeTab === 'uploads' && <WorldUploads worldId={id} />}
++
+           {activeTab === 'safety' && (
+             <WorldSafety worldId={id} worldName={world.name} data={safety.data} failed={safety.failed} reload={safety.reload} />
+           )}
+diff --git a/app/admin/worlds/[id]/uploads/page.tsx b/app/admin/worlds/[id]/uploads/page.tsx
+new file mode 100644
+index 00000000..33232ce3
+--- /dev/null
++++ b/app/admin/worlds/[id]/uploads/page.tsx
+@@ -0,0 +1,7 @@
++'use client';
++
++import { WorldDetailPage } from '../detail';
++
++export default function WorldUploadsPage() {
++  return <WorldDetailPage view="uploads" />;
++}
+diff --git a/app/api/admin/worlds/[id]/uploads/route.ts b/app/api/admin/worlds/[id]/uploads/route.ts
+new file mode 100644
+index 00000000..d2ece2dc
+--- /dev/null
++++ b/app/api/admin/worlds/[id]/uploads/route.ts
+@@ -0,0 +1,73 @@
++import { NextRequest, NextResponse } from 'next/server';
++import { z } from 'zod';
++import { getSessionUser } from '@/lib/auth-session';
++import { UploadsError, changeWorldUpload, listWorldUploads } from '@/lib/world-uploads';
++
++/** The largest picture a replace accepts. */
++const MAX_PICTURE_BYTES = 10 * 1024 * 1024;
++
++const changeSchema = z.discriminatedUnion('type', [
++  z.object({ type: z.literal('delete'), id: z.string().min(1) }),
++  z.object({
++    type: z.literal('modify'),
++    id: z.string().min(1),
++    name: z.string().trim().min(1).max(200),
++    tags: z.array(z.string().trim().min(1).max(100)).max(50),
++    depthOffset: z.number().int(),
++    collisionGrid: z.array(z.array(z.number().int().min(0).max(1)).max(100)).max(100).optional(),
++  }),
++  z.object({
++    type: z.literal('replace'),
++    id: z.string().min(1),
++    fileName: z.string().min(1).max(100).regex(/^[^/\\]+\.(png|jpe?g|webp)$/i),
++  }),
++]);
++
++function failed(error: unknown) {
++  if (error instanceof UploadsError) return NextResponse.json({ error: error.message }, { status: error.status });
++  console.error('World uploads:', error);
++  return NextResponse.json({ error: 'That didn’t work. Please try again.' }, { status: 500 });
++}
++
++/** The world's uploads this person may change: all of them for a map editor, otherwise only their own. */
++export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
++  try {
++    const sessionUser = await getSessionUser(request);
++    if (!sessionUser) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
++    const { id } = await params;
++    return NextResponse.json(await listWorldUploads(sessionUser, id));
++  } catch (error) {
++    return failed(error);
++  }
++}
++
++/** Renames, replaces or deletes one upload. Sent as a form: `change` as JSON, and `file` for a new picture. */
++export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
++  try {
++    const sessionUser = await getSessionUser(request);
++    if (!sessionUser) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
++    const { id } = await params;
++
++    const form = await request.formData().catch(() => null);
++    let body: unknown;
++    try {
++      body = JSON.parse(String(form?.get('change') ?? ''));
++    } catch {
++      body = undefined;
++    }
++    const change = changeSchema.safeParse(body);
++    if (!change.success) return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
++
++    const file = form?.get('file');
++    if (change.data.type === 'replace') {
++      if (!(file instanceof Blob)) return NextResponse.json({ error: 'Choose a picture.' }, { status: 400 });
++      if (file.size > MAX_PICTURE_BYTES) {
++        return NextResponse.json({ error: 'That picture is too large.' }, { status: 413 });
++      }
++    }
++    await changeWorldUpload(sessionUser, id, change.data, file instanceof Blob ? file : undefined);
++    return NextResponse.json({ done: true });
++  } catch (error) {
++    return failed(error);
++  }
++}
+diff --git a/lib/world-uploads.ts b/lib/world-uploads.ts
+new file mode 100644
+index 00000000..f9365b1c
+--- /dev/null
++++ b/lib/world-uploads.ts
+@@ -0,0 +1,179 @@
++// A world's uploads, seen from Orbit. Map storage holds them and decides what each person may see and change, by the
++// map editor's own rules; Orbit says who is asking, with what the game would be told about them on entering.
++import { prisma } from '@/lib/db';
++import type { SessionUser } from '@/lib/auth-session';
++import { has } from '@/lib/permissions';
++import { permissionsForWorld } from '@/lib/roles';
++import { bansCoveringWorld } from '@/lib/moderation';
++import { memberWorldIdsOf } from '@/lib/access-scope';
++import { canSeeWorld } from '@/lib/room-visibility';
++import { configuredPlayUrl, findRoomWam, roomWamAddresses } from '@/lib/room-wam';
++
++export class UploadsError extends Error {
++  constructor(readonly status: number, message: string) {
++    super(message);
++  }
++}
++
++interface StoredUpload {
++  id: string;
++  name: string;
++  tags: string[];
++  depthOffset: number;
++  collisionGrid?: number[][];
++  ownerId?: string;
++  ownerName?: string;
++  pictures: { id: string; imagePath: string; direction: string; color: string }[];
++  places: { pathInWorld: string; count: number }[] | null;
++}
++
++export interface WorldUploadRow {
++  id: string;
++  name: string;
++  tags: string[];
++  depthOffset: number;
++  collisionGrid?: number[][];
++  mine: boolean;
++  ownerName: string | null;
++  pictures: { id: string; url: string }[];
++  /** Null when some copy is somewhere this person can't edit: only a map editor may replace or delete it. */
++  places: { room: string; count: number }[] | null;
++}
++
++function storageConfig() {
++  const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
++  const play = configuredPlayUrl();
++  if (!storage || !token || !play) throw new UploadsError(503, 'Map storage is not set up.');
++  return { storage: storage.replace(/\/$/, ''), token, host: new URL(play).hostname };
++}
++
++/** Who is asking and which map of the world speaks for it. Null map: the world has no saved map, so no uploads. */
++async function uploadsContext(sessionUser: SessionUser, worldId: string) {
++  const world = await prisma.world.findUnique({
++    where: { id: worldId },
++    include: {
++      universe: { select: { id: true, slug: true, ownerId: true, isPublic: true } },
++      rooms: { select: { slug: true, name: true, wamUrl: true }, orderBy: { createdAt: 'asc' } },
++    },
++  });
++  const memberWorldIds = world ? await memberWorldIdsOf(sessionUser.id, [world.id]) : new Set<string>();
++  if (!world || !canSeeWorld(world, sessionUser, memberWorldIds)) throw new UploadsError(404, 'World not found');
++  const ban = await prisma.ban.findFirst({
++    where: {
++      AND: [
++        bansCoveringWorld({ id: world.id, universeId: world.universeId }),
++        { userId: sessionUser.id },
++        { isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
++      ],
++    },
++    select: { id: true },
++  });
++  if (ban) throw new UploadsError(403, 'You can’t change anything in this world.');
++
++  // The same tags and permission the game is given when this person walks in (app/api/room/access)
++  const membership = await prisma.worldMember.findUnique({
++    where: { userId_worldId: { userId: sessionUser.id, worldId: world.id } },
++    select: { tags: true },
++  });
++  const tags = membership?.tags ?? [];
++  const permissions = await permissionsForWorld({
++    userId: sessionUser.id,
++    worldId: world.id,
++    universeId: world.universeId,
++    worldTags: tags,
++  });
++
++  const { storage, token, host } = storageConfig();
++  let mapUrl: string | null = null;
++  for (const room of world.rooms) {
++    const found = await findRoomWam(
++      storage,
++      token,
++      roomWamAddresses(storage, host, world.universe.slug, world.slug, room.slug, room.wamUrl),
++    );
++    if (found) {
++      mapUrl = found.url;
++      break;
++    }
++  }
++
++  return {
++    world,
++    storage,
++    token,
++    mapUrl,
++    user: {
++      uuid: sessionUser.uuid,
++      name: sessionUser.name ?? '',
++      tags,
++      canEdit: has(permissions, 'EDIT_MAPS'),
++    },
++  };
++}
++
++async function askStorage(url: string, token: string, body: BodyInit, headers: Record<string, string> = {}) {
++  // A change can touch every map of the world, so it gets longer than a read of one file
++  return fetch(url, {
++    method: 'POST',
++    body,
++    headers: { Authorization: `Bearer ${token}`, ...headers },
++    cache: 'no-store',
++    redirect: 'error',
++    signal: AbortSignal.timeout(60_000),
++  });
++}
++
++export async function listWorldUploads(sessionUser: SessionUser, worldId: string) {
++  const { world, storage, token, mapUrl, user } = await uploadsContext(sessionUser, worldId);
++  if (!mapUrl) return { canEdit: user.canEdit, uploads: [] as WorldUploadRow[] };
++
++  const response = await askStorage(`${storage}/uploads/list`, token, JSON.stringify({ mapUrl, user }), {
++    'Content-Type': 'application/json',
++  });
++  if (!response.ok) throw new UploadsError(502, 'Map storage could not list the uploads.');
++  const { uploads } = (await response.json()) as { uploads: StoredUpload[] };
++
++  const pictures = `${storage}/${encodeURIComponent(world.universe.slug)}/${encodeURIComponent(world.slug)}/assets/entities/`;
++  const roomNames = new Map(world.rooms.map((room) => [room.slug, room.name]));
++  const rows = uploads.map((upload): WorldUploadRow => ({
++    id: upload.id,
++    name: upload.name,
++    tags: upload.tags,
++    depthOffset: upload.depthOffset,
++    collisionGrid: upload.collisionGrid,
++    mine: upload.ownerId === user.uuid,
++    ownerName: upload.ownerName ?? null,
++    pictures: upload.pictures.map((picture) => ({
++      id: picture.id,
++      url: `${pictures}${encodeURIComponent(picture.imagePath)}`,
++    })),
++    places:
++      upload.places?.map(({ pathInWorld, count }) => {
++        const slug = pathInWorld.split('/')[0];
++        return { room: roomNames.get(slug) ?? slug, count };
++      }) ?? null,
++  }));
++  return { canEdit: user.canEdit, uploads: rows };
++}
++
++export type UploadChange =
++  | { type: 'delete'; id: string }
++  | { type: 'modify'; id: string; name: string; tags: string[]; depthOffset: number; collisionGrid?: number[][] }
++  | { type: 'replace'; id: string; fileName: string };
++
++export async function changeWorldUpload(sessionUser: SessionUser, worldId: string, change: UploadChange, file?: Blob) {
++  const { storage, token, mapUrl, user } = await uploadsContext(sessionUser, worldId);
++  if (!mapUrl) throw new UploadsError(404, 'There is no such upload.');
++
++  const form = new FormData();
++  form.set('request', JSON.stringify({ mapUrl, user, change }));
++  if (file) form.set('file', file, change.type === 'replace' ? change.fileName : 'picture');
++  const response = await askStorage(`${storage}/uploads/change`, token, form);
++  if (response.ok) return;
++  if (response.status === 403) {
++    throw new UploadsError(403, 'Only a map editor can change this one: a copy is where you can’t edit.');
++  }
++  const { error } = (await response.json().catch(() => ({}))) as { error?: string };
++  if (error?.includes('same size')) throw new UploadsError(409, 'The new picture has to be the same size.');
++  throw new UploadsError(502, 'That didn’t work. Nothing may have changed: reload and try again.');
++}
+-- 
+2.43.0
+

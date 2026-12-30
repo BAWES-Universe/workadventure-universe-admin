@@ -1,0 +1,411 @@
+diff --git a/app/ai-bots/AiBotsContent.tsx b/app/ai-bots/AiBotsContent.tsx
+index 63282dc..fd6a2ee 100644
+--- a/app/ai-bots/AiBotsContent.tsx
++++ b/app/ai-bots/AiBotsContent.tsx
+@@ -9,7 +9,7 @@ import PageClosing from '@/components/page/PageClosing'
+ 
+ const features = [
+   { title: 'Brick', icon: 'smart_toy', description: 'Your own AI companion. Everyone gets one, and it is yours from day one.' },
+-  { title: 'Apps', icon: 'apps', description: 'Connect email, calendar, GitHub and 1,700+ more. You choose what runs right away and what asks first.' },
++  { title: 'Apps', icon: 'apps', description: 'Connect email, calendar, GitHub and 2,100+ more. You choose what runs right away and what asks first.' },
+   { title: 'Artifacts', icon: 'auto_awesome', description: 'Ask for a page, a mini app, a document or a drawing, and keep what it makes.' },
+   { title: 'Community', icon: 'public', description: 'Make an artifact public, feature your best, and find what other people made.' },
+   { title: 'Brick Templates', icon: 'content_copy', description: 'Start a new Brick from one someone shared, or share yours.' },
+diff --git a/app/contact/ContactContent.tsx b/app/contact/ContactContent.tsx
+index 4be1908..630c97a 100644
+--- a/app/contact/ContactContent.tsx
++++ b/app/contact/ContactContent.tsx
+@@ -4,6 +4,15 @@
+ 
+ import React from 'react';
+ import PageHero from '@/components/page/PageHero'
++
++/** Opens the visitor's own email with everything they typed, addressed to us. */
++function openAsEmail(e: React.FormEvent<HTMLFormElement>) {
++  e.preventDefault()
++  const f = new FormData(e.currentTarget)
++  const body = [f.get('message'), f.get('details'), `${f.get('name')}, ${f.get('email')}`].filter(Boolean).join('\n\n')
++  window.location.href = `mailto:contact@bawes.net?subject=${encodeURIComponent('Hello from bawes.net')}&body=${encodeURIComponent(body)}`
++}
++
+ export default function ContactPageContent() {
+   return (
+     <main className="pt-20 pb-section-padding-v max-w-container-max mx-auto px-margin-mobile md:px-gutter">
+@@ -23,7 +32,7 @@ export default function ContactPageContent() {
+         {/* Main Form Card */}
+         <div className="lg:col-span-2 glass-card rounded-2xl p-8 md:p-12">
+           <h2 className="font-headline-section text-headline-section mb-12">Get in touch</h2>
+-          <form className="space-y-8" action="/contact" method="POST">
++          <form className="space-y-8" onSubmit={openAsEmail}>
+             <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+               <div className="space-y-2">
+                 <label htmlFor="name" className="font-label-navigation text-label-navigation text-text-secondary px-1">Your name</label>
+@@ -44,7 +53,7 @@ export default function ContactPageContent() {
+             </div>
+             <div className="pt-4 flex flex-col md:flex-row items-center justify-between gap-6">
+             <button type="submit" className="bg-gradient-to-r from-[#a078ff] to-[#d0bcff] text-on-primary-container px-12 py-4 rounded-full font-bold text-lg active:scale-95 transition-transform w-full md:w-auto shadow-lg">
+-                Send message
++                Send by email
+               </button>
+               <div className="flex items-center gap-4 text-text-secondary">
+                 <span className="text-caption font-caption">Prefer to connect another way?</span>
+@@ -54,6 +63,7 @@ export default function ContactPageContent() {
+                 </a>
+               </div>
+             </div>
++            <p className="text-text-secondary font-body-md">Your email opens with this message ready to send. Or write to us at <a href="mailto:contact@bawes.net" className="text-white font-semibold underline underline-offset-4">contact@bawes.net</a>.</p>
+           </form>
+         </div>
+ 
+@@ -65,7 +75,7 @@ export default function ContactPageContent() {
+               <h3 className="font-headline-card text-on-surface">Already in Universe?</h3>
+             </div>
+             <p className="text-text-secondary mb-8 font-body-md">
+-              Our bots and team members are on Universe daily. If you&apos;re already in a universe, just ask a bot for help or look for a team member. We&apos;re happy to assist with anything — setup, custom use cases, deployment, or just a chat.
++              Our residents and team are in Universe daily. If you&apos;re already inside, ask a resident for help or look for a team member. We&apos;re happy to assist with anything — setup, custom use cases, deployment, or just a chat.
+             </p>
+             <a href="https://universe.bawes.net" target="_blank" rel="noopener noreferrer" className="w-full bg-gradient-to-r from-[#a078ff] to-[#d0bcff] text-on-primary-container px-6 py-3 rounded-full font-bold active:scale-95 transition-transform shadow-lg inline-block text-center">
+               Enter the Universe
+diff --git a/app/features-overview/page.tsx b/app/features-overview/page.tsx
+index 9797da9..7d52c31 100644
+--- a/app/features-overview/page.tsx
++++ b/app/features-overview/page.tsx
+@@ -98,7 +98,7 @@ export default function FeaturesOverviewPage() {
+         </div>
+         <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-gutter">
+           <FeatureCard href="/features/brick" icon="smart_toy" title="Brick" desc="Your own AI companion. Everyone gets one, and it is yours from day one." />
+-          <FeatureCard href="/features/apps" icon="apps" title="Apps" desc="Connect email, calendar, GitHub and 1,700+ more. You choose what runs right away and what asks first." />
++          <FeatureCard href="/features/apps" icon="apps" title="Apps" desc="Connect email, calendar, GitHub and 2,100+ more. You choose what runs right away and what asks first." />
+           <FeatureCard href="/features/artifacts" icon="auto_awesome" title="Artifacts" desc="Ask for a page, a mini app, a document or a drawing, and keep what it makes." />
+           <FeatureCard href="/features/artifact-community" icon="public" title="Community" desc="Make an artifact public, feature your best, and find what other people made." />
+           <FeatureCard href="/features/brick-templates" icon="content_copy" title="Brick Templates" desc="Start a new Brick from one someone shared, or share yours." />
+diff --git a/app/features/apps/AppsContent.tsx b/app/features/apps/AppsContent.tsx
+index 3694a1a..d8218fd 100644
+--- a/app/features/apps/AppsContent.tsx
++++ b/app/features/apps/AppsContent.tsx
+@@ -9,7 +9,7 @@ export default function AppsPageContent() {
+         crumbs={[{ label: 'Features', href: '/features-overview' }, { label: 'AI Bots', href: '/ai-bots' }]}
+         here="Apps"
+         title={<>Hook up <span className="text-gradient-accent">anything.</span></>}
+-        lead={<>Connect an App once, then choose which of your Bricks can use it. Email, calendar, GitHub and 1,700+ more.</>}
++        lead={<>Connect an App once, then choose which of your Bricks can use it. Email, calendar, GitHub and 2,100+ more.</>}
+         detail={[<>You sign in on the App’s own page, so Universe never sees your password.</>]}
+         scene="desks"
+         actions={[{ label: 'Guide: Apps', href: '/guide/apps' }, { label: 'See all features', href: '/features-overview' }]}
+@@ -30,7 +30,7 @@ export default function AppsPageContent() {
+         eyebrow="What you can do"
+         title="Your Apps, on your terms"
+         cards={[
+-          { icon: "apps", title: "1,700+ Apps", text: "Search the list and connect in a tap." },
++          { icon: "apps", title: "2,100+ Apps", text: "Search the list and connect in a tap." },
+           { icon: "bolt", title: "Instant Apps", text: "Some Apps work without connecting anything. They are ready the moment you ask." },
+           { icon: "add_link", title: "Add your own App", text: "Not on the list? Paste its link and Universe checks how it signs in." },
+           { icon: "front_hand", title: "It asks first", text: "Four kinds of action: looks things up, makes new things, changes things, deletes or sends out. You decide which run right away.", more: { label: "Bot tool calling", href: "/features/bot-tools" } },
+@@ -51,7 +51,7 @@ export default function AppsPageContent() {
+           <>Disconnect an App and every Brick and bot stops using it at once. Nothing in the App itself is deleted.</>,
+         ]}
+         facts={[
+-          ["Apps", "1,700+"],
++          ["Apps", "2,100+"],
+           ["Your own", "Any MCP link"],
+           ["Sign-in", "OAuth, key or token, or none"],
+           ["For each Brick", "Right away, asks first, or off"],
+diff --git a/app/features/apps/page.tsx b/app/features/apps/page.tsx
+index 44ee0b7..ff8cf2a 100644
+--- a/app/features/apps/page.tsx
++++ b/app/features/apps/page.tsx
+@@ -4,16 +4,16 @@ import AppsPageContent from './AppsContent'
+ 
+ export const metadata: Metadata = {
+   title: 'Apps',
+-  description: 'Apps in Universe: connect email, calendar, GitHub and 1,700+ more to your Bricks and bots. You choose what each one does right away and what it asks first.',
++  description: 'Apps in Universe: connect email, calendar, GitHub and 2,100+ more to your Bricks and bots. You choose what each one does right away and what it asks first.',
+   openGraph: {
+     title: 'Apps',
+-    description: 'Apps in Universe: connect email, calendar, GitHub and 1,700+ more to your Bricks and bots. You choose what each one does right away and what it asks first.',
++    description: 'Apps in Universe: connect email, calendar, GitHub and 2,100+ more to your Bricks and bots. You choose what each one does right away and what it asks first.',
+     type: 'website',
+     images: [SOCIAL_IMAGE],
+   },
+   twitter: {
+     title: 'Apps',
+-    description: 'Apps in Universe: connect email, calendar, GitHub and 1,700+ more to your Bricks and bots. You choose what each one does right away and what it asks first.',
++    description: 'Apps in Universe: connect email, calendar, GitHub and 2,100+ more to your Bricks and bots. You choose what each one does right away and what it asks first.',
+     card: 'summary_large_image',
+     images: [SOCIAL_IMAGE],
+   },
+diff --git a/app/features/woka-avatars/WokaAvatarsContent.tsx b/app/features/woka-avatars/WokaAvatarsContent.tsx
+index d27dcf7..17fd309 100644
+--- a/app/features/woka-avatars/WokaAvatarsContent.tsx
++++ b/app/features/woka-avatars/WokaAvatarsContent.tsx
+@@ -8,9 +8,9 @@ export default function WokaAvatarsPageContent() {
+       <PageHero
+         crumbs={[{ label: 'Features', href: '/features-overview' }, { label: 'Build & Create', href: '/build' }]}
+         here="Avatars"
+-        title={<>Pixel art. <span className="text-gradient-accent">Infinite personalities.</span></>}
++        title={<>Your avatar. <span className="text-gradient-accent">Infinite personalities.</span></>}
+         lead={<>Pick a colourful avatar or build your own, change it whenever you like, and take it with you into every world.</>}
+-        detail={[<>Pipoya-style user avatars: colourful, expressive pixel art characters. Customize your look and express yourself in every world.</>]}
++        detail={[<>Six parts to mix, or one button for a surprise. Your look goes with you into every world.</>]}
+         scene="looks"
+         actions={[{ label: 'See all features', href: '/features-overview' }]}
+         source="page_features_woka_avatars"
+diff --git a/app/legal/LegalContent.tsx b/app/legal/LegalContent.tsx
+index a603536..5668d73 100644
+--- a/app/legal/LegalContent.tsx
++++ b/app/legal/LegalContent.tsx
+@@ -14,10 +14,7 @@ export default function LegalPageContent() {
+         crumbs={[{ label: 'About', href: '/about' }]}
+         here="Legal"
+         title={<><span className="text-gradient-accent">Transparency</span> by default</>}
+-        lead={<>Privacy policy, terms of service, and fair usage. We believe in clear, honest legal terms for the decentralized future.</>}
+-        detail={[
+-          <>GDPR Compliant · Open Source</>,
+-        ]}
++        lead={<>What we keep, the rules of the place, and what is free. In plain words.</>}
+         scene="desks"
+         noEnter
+         source="page_legal"
+@@ -32,8 +29,9 @@ export default function LegalPageContent() {
+             </div>
+             <h3 className="font-headline-card text-headline-card mb-4">Privacy</h3>
+             <p className="font-body-md text-body-md text-text-secondary leading-relaxed">
+-              We collect minimal data. Your identity is your own. We don&apos;t track your movements between worlds, and we don&apos;t sell your data to anyone. <strong>Decentralized by design</strong>, ensuring that your digital footprint remains exclusively yours.
++              We keep your account, your messages and files, what you make, and a record of the rooms you visit. When a Brick works for you, the AI and Apps it uses receive what the job needs. You can ask a Brick to forget what it remembers about you. We don&apos;t sell your data.
+             </p>
++            <Link href="/privacy-policy" className="inline-flex items-center gap-1.5 mt-5 text-sm font-semibold text-purple-300 hover:text-white">Privacy policy<span className="material-symbols-outlined text-[18px]">arrow_forward</span></Link>
+           </div>
+           <div className="glass-card p-card-padding rounded-2xl group">
+             <div className="w-12 h-12 bg-primary/10 rounded-xl flex items-center justify-center mb-6 border border-primary/20 group-hover:bg-primary/20 transition-colors">
+@@ -41,8 +39,9 @@ export default function LegalPageContent() {
+             </div>
+             <h3 className="font-headline-card text-headline-card mb-4">Terms</h3>
+             <p className="font-body-md text-body-md text-text-secondary leading-relaxed">
+-              Fair use and acceptable use policies. Respect the space, the bots, and the people. No malicious scraping or service disruption. We maintain a zero-tolerance policy towards harassment and exploitation within the BAWES Universe.
++              Respect the place, the people and the residents. No harassment, no exploitation, no scraping, and no breaking things for others.
+             </p>
++            <Link href="/terms-of-use" className="inline-flex items-center gap-1.5 mt-5 text-sm font-semibold text-purple-300 hover:text-white">Terms of use<span className="material-symbols-outlined text-[18px]">arrow_forward</span></Link>
+           </div>
+           <div className="glass-card p-card-padding rounded-2xl group">
+             <div className="w-12 h-12 bg-primary/10 rounded-xl flex items-center justify-center mb-6 border border-primary/20 group-hover:bg-primary/20 transition-colors">
+@@ -50,8 +49,9 @@ export default function LegalPageContent() {
+             </div>
+             <h3 className="font-headline-card text-headline-card mb-4">Open Source</h3>
+             <p className="font-body-md text-body-md text-text-secondary leading-relaxed">
+-              Built for the future. Universe is <strong>open source</strong>. We believe in open standards and the power of collective innovation. Our code is transparent, auditable, and ready for the community to expand upon.
++              Universe is <strong>open source</strong>. The code is on GitHub for anyone to read, run and help improve.
+             </p>
++            <Link href="/open-source" className="inline-flex items-center gap-1.5 mt-5 text-sm font-semibold text-purple-300 hover:text-white">Open source<span className="material-symbols-outlined text-[18px]">arrow_forward</span></Link>
+           </div>
+           <div className="glass-card p-card-padding rounded-2xl group">
+             <div className="w-12 h-12 bg-primary/10 rounded-xl flex items-center justify-center mb-6 border border-primary/20 group-hover:bg-primary/20 transition-colors">
+@@ -59,8 +59,9 @@ export default function LegalPageContent() {
+             </div>
+             <h3 className="font-headline-card text-headline-card mb-4">Fair Usage</h3>
+             <p className="font-body-md text-body-md text-text-secondary leading-relaxed">
+-              The free tier includes your first world and basic bot integrations. Usage-based pricing for AI-intensive agents and high-bandwidth server-heavy environments. Fair for creators, fair for us. We ensure sustainable scaling for all architects.
++              Start free on Universe AI. Add your own AI keys and your residents run on them. Want more? Talk to us and we set it up with you.
+             </p>
++            <Link href="/contact" className="inline-flex items-center gap-1.5 mt-5 text-sm font-semibold text-purple-300 hover:text-white">Talk to us<span className="material-symbols-outlined text-[18px]">arrow_forward</span></Link>
+           </div>
+         </div>
+       </section>
+diff --git a/app/page.tsx b/app/page.tsx
+index 9fc829a..d4ae370 100644
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -29,8 +29,8 @@ const botCaps = [
+ 
+ const useCases = [
+   { emoji: '🏠', title: 'Personal', desc: 'Your own space, your own AI companions, friends welcome anytime.', href: '/use-cases/personal' },
+-  { emoji: '🏢', title: 'Work', desc: 'Team rooms, focus pods, standup bots and a watercooler that works.', href: '/use-cases/work' },
+-  { emoji: '🎮', title: 'Community', desc: 'Event halls, gaming rooms, a bot that greets every newcomer by name.', href: '/use-cases/community' },
++  { emoji: '🏢', title: 'Work', desc: 'Team rooms, focus pods, a standup resident and a watercooler that works.', href: '/use-cases/work' },
++  { emoji: '🎮', title: 'Community', desc: 'Event halls, gaming rooms, a resident that greets every newcomer by name.', href: '/use-cases/community' },
+   { emoji: '🎓', title: 'Learning', desc: 'Lecture halls, study groups and teaching assistants that never sleep.', href: '/use-cases/learning' },
+   { emoji: '🌐', title: 'Events', desc: 'Sponsor rooms, networking zones and a main stage.', href: '/use-cases/events' },
+   { emoji: '💰', title: 'Commerce', desc: 'A shop people walk into, with your own payment tools behind it.', href: '/use-cases/commerce' },
+@@ -55,7 +55,7 @@ const artifacts: { kind: string; colour?: string; thumb: 'app' | 'page' | 'doc'
+ 
+ const appTiles = ['#93c5fd', '#fbbf24', '#f472b6', '#34d399', '#a78bfa', '#67e8f9']
+ 
+-/* Names shown in the moving rows. Apps: well-known ones from the 1,700+ list. AI and voice: providers Universe supports today. */
++/* Names shown in the moving rows. Apps: well-known ones from the 2,100+ list. AI and voice: providers Universe supports today. */
+ const appNames = ['Gmail', 'Google Calendar', 'Notion', 'GitHub', 'Slack', 'Google Drive', 'Linear', 'Google Sheets', 'Figma', 'Trello', 'Airtable', 'HubSpot', 'Discord', 'Outlook', 'Asana', 'Jira', 'Dropbox', 'Shopify', 'YouTube', 'Calendly']
+ const aiNames = ['Universe AI', 'OpenAI', 'Claude', 'Gemini', 'DeepSeek', 'xAI', 'Mistral', 'Groq', 'OpenRouter', 'Qwen', 'Kimi', 'Together AI', 'Fireworks AI', 'Cerebras', 'Hugging Face', 'LM Studio', 'Ollama', 'Any OpenAI-compatible server']
+ const voiceNames = ['ElevenLabs', 'Cartesia', 'Deepgram', 'Soniox', 'Fish Audio', 'Hume', 'Azure AI Speech', 'Google', 'OpenAI', 'AssemblyAI', 'Speechmatics', 'Rime', 'Inworld', 'MiniMax', 'Resemble AI', 'Gladia']
+@@ -155,14 +155,18 @@ export default function Home() {
+               </h1>
+             </motion.div>
+             <motion.div initial={{ opacity: 0, y: 18 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6, delay: 0.15 }}>
++              <div className="uh-greet">
++                <Brick colour="orange" />
++                <p className="uh-greet-say"><b>Hi, I&apos;m Brick!</b> Come in. I&apos;ll keep you company.</p>
++              </div>
+               <p className="uh-lead">
+                 Walk in, meet people and make a space of your own. <b>Build anything</b> with Brick, the AI
+                 that lives here with you, and connect it to the Apps you already use.
+               </p>
+               <div className="uh-cta">
+                 <EnterCta source="hero" />
+-                <a href="#brick" onClick={() => captureCtaClick('Meet Brick', 'hero')} className="cta-secondary">
+-                  Meet Brick
++                <a href="#feel" onClick={() => captureCtaClick('Look around', 'hero')} className="cta-secondary">
++                  Look around
+                 </a>
+               </div>
+               <ul className="uh-facts">
+@@ -321,7 +325,7 @@ export default function Home() {
+           <div className="uh-lane surface-card">
+             <div>
+               <b>
+-                <span className="uh-big text-gradient-accent">1,700+</span>Apps
++                <span className="uh-big text-gradient-accent">2,100+</span>Apps
+               </b>
+               <p>Connect one in a tap. Not listed? Paste its MCP link and add your own.</p>
+             </div>
+diff --git a/app/work/WorkContent.tsx b/app/work/WorkContent.tsx
+index ecd10cd..fcf5d95 100644
+--- a/app/work/WorkContent.tsx
++++ b/app/work/WorkContent.tsx
+@@ -212,7 +212,7 @@ export default function WorkContent() {
+                 color: 'teal-500',
+                 isLive: false,
+               },
+-            ].map((component, index) => {
++            ].filter((c) => c.website).map((component, index) => {
+               const colors = getColorClasses(component.color)
+               return (
+               <motion.div
+@@ -286,14 +286,7 @@ export default function WorkContent() {
+                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                         </svg>
+                       </motion.a>
+-                    ) : (
+-                      <div className="w-full flex items-center justify-between px-4 py-3 border border-white/10 bg-white/5 text-white/50 rounded-lg opacity-60 cursor-not-allowed">
+-                        <span>Coming Soon</span>
+-                        <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+-                        </svg>
+-                      </div>
+-                    )}
++                    ) : null}
+                     {component.discord && (
+                       <motion.a
+                         href={component.discord}
+diff --git a/components/Navigation.tsx b/components/Navigation.tsx
+index 7d60a4c..721eabb 100644
+--- a/components/Navigation.tsx
++++ b/components/Navigation.tsx
+@@ -28,7 +28,7 @@ const dropdowns: NavDropdown[] = [
+       { label: 'Brick templates', href: '/features/brick-templates', description: 'Start from a Brick someone shared' },
+       { label: 'Goals and tasks', href: '/features/goals-and-tasks', description: 'It keeps working while you are away' },
+       { label: 'A computer for your Brick', href: '/features/brick-computer', description: 'For the jobs no App can do' },
+-      { label: 'Apps', href: '/features/apps', description: '1,700+ Apps your Bricks can use' },
++      { label: 'Apps', href: '/features/apps', description: '2,100+ Apps your Bricks can use' },
+       { label: 'Artifacts', href: '/features/artifacts', description: 'Apps, pages, documents, drawings' },
+       { label: 'Community', href: '/features/artifact-community', description: 'See what people made' },
+       { label: 'Quests', href: '/features/quests', description: 'Little tours, led by your Brick' },
+@@ -205,7 +205,7 @@ export default function Navigation() {
+                 height={71}
+                 priority
+                 unoptimized
+-                className="h-8 min-[400px]:h-10 xl:h-8 w-auto"
++                className="h-7 min-[400px]:h-9 xl:h-7 2xl:h-8 w-auto"
+               />
+             </Link>
+ 
+@@ -216,7 +216,7 @@ export default function Navigation() {
+                 <Link
+                   key={link.label}
+                   href={link.href}
+-                  className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-sm font-medium text-white/70 hover:text-white hover:bg-white/5 transition-all duration-200 whitespace-nowrap"
++                  className="flex items-center gap-1.5 px-2 py-2 rounded-lg text-sm font-medium text-white/70 hover:text-white hover:bg-white/5 transition-all duration-200 whitespace-nowrap"
+                 >
+                   {link.label}
+                 </Link>
+@@ -231,7 +231,7 @@ export default function Navigation() {
+                   onMouseLeave={handleMouseLeave}
+                 >
+                   <div
+-                    className={`flex items-center gap-0 px-2.5 py-2 rounded-lg text-sm font-medium transition-all duration-200 whitespace-nowrap ${
++                    className={`flex items-center gap-0 px-2 py-2 rounded-lg text-sm font-medium transition-all duration-200 whitespace-nowrap ${
+                       openDropdown === dd.label
+                         ? 'text-white bg-white/10'
+                         : 'text-white/70 hover:text-white hover:bg-white/5'
+@@ -322,7 +322,7 @@ export default function Navigation() {
+                     href={link.href}
+                     target="_blank"
+                     rel="noopener noreferrer"
+-                    className="px-2.5 py-2 rounded-lg text-sm font-medium text-white/70 hover:text-white hover:bg-white/5 transition-all duration-200"
++                    className="px-2 py-2 rounded-lg text-sm font-medium text-white/70 hover:text-white hover:bg-white/5 transition-all duration-200"
+                   >
+                     {link.label}
+                   </a>
+@@ -330,13 +330,15 @@ export default function Navigation() {
+                   <Link
+                     key={link.href}
+                     href={link.href}
+-                    className="px-2.5 py-2 rounded-lg text-sm font-medium text-white/70 hover:text-white hover:bg-white/5 transition-all duration-200"
++                    className="px-2 py-2 rounded-lg text-sm font-medium text-white/70 hover:text-white hover:bg-white/5 transition-all duration-200"
+                   >
+                     {link.label}
+                   </Link>
+                 )
+               ))}
+ 
++              <Link href="/ar" lang="ar" className="px-2 py-2 rounded-lg text-sm font-medium text-white/70 hover:text-white hover:bg-white/5 transition-all duration-200">عربي</Link>
++
+               {/* Discord Button */}
+               <a
+                 href="https://discord.gg/CXceJWnwNT"
+@@ -355,6 +357,7 @@ export default function Navigation() {
+ 
+             {/* Mobile: Discord + Hamburger */}
+             <div className="xl:hidden flex items-center gap-2">
++              <Link href="/ar" lang="ar" className="hidden min-[360px]:flex items-center h-10 px-2 text-sm font-medium text-white/80">ع</Link>
+               <a
+                 href="https://discord.gg/CXceJWnwNT"
+                 target="_blank"
+diff --git a/components/PostHogProvider.tsx b/components/PostHogProvider.tsx
+index 7455ba0..b3679ab 100644
+--- a/components/PostHogProvider.tsx
++++ b/components/PostHogProvider.tsx
+@@ -31,7 +31,7 @@ export default function PostHogProvider({ children }: { children: React.ReactNod
+ 
+       // Session recording — full user sessions
+       session_recording: {
+-        maskAllInputs: false,
++        maskAllInputs: true,
+         maskInputOptions: {
+           password: true,
+         },
+diff --git a/components/home/home.css b/components/home/home.css
+index d74f224..083543a 100644
+--- a/components/home/home.css
++++ b/components/home/home.css
+@@ -379,3 +379,11 @@
+   .uh-build .uh-sheet i { width: 70%; }
+   .uh-cam, .uh-prox .uh-ring, .uh-prox .uh-hint, .uh-av.uh-mover, .uh-rug, .uh-swatches i { transition: none !important; }
+ }
++
++/* Brick says hello on the first screen */
++.uh-greet { display: flex; align-items: flex-end; gap: 14px; margin-bottom: 26px; --s: 3; }
++.uh-greet .uh-bk { position: relative; transform: none; flex: none; }
++.uh-greet-say { text-wrap: balance; background: #fff; color: #1b1830; font-size: 17px; line-height: 1.45; padding: 12px 16px; border-radius: 18px 18px 18px 4px; margin-bottom: 30px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35); }
++[dir='rtl'] .uh-greet-say { border-radius: 18px 18px 4px 18px; }
++@media (max-width: 640px) { .uh-greet { margin: 20px 0 18px; --s: 2.5; } .uh-greet-say { font-size: 15.5px; margin-bottom: 24px; } }
++@media (max-width: 640px) { .uh-cta > * { padding-inline: 20px; } }
+diff --git a/lib/guide.ts b/lib/guide.ts
+index 6265bbe..928cf70 100644
+--- a/lib/guide.ts
++++ b/lib/guide.ts
+@@ -253,7 +253,7 @@ export const GUIDE: GuidePage[] = [
+   {
+     slug: 'apps',
+     name: 'Apps',
+-    description: 'Connect email, calendar, GitHub and 1,700+ more Apps, choose which of your Bricks can use each one, and decide what they do right away and what they ask first.',
++    description: 'Connect email, calendar, GitHub and 2,100+ more Apps, choose which of your Bricks can use each one, and decide what they do right away and what they ask first.',
+     title: ['Connect', 'your Apps'],
+     lead: 'Connect an App once. Then choose which of your Bricks can use it, and what each one may do with it.',
+     scene: 'desks',
