@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { adapterIsOn } from '@/lib/app-adapter';
 import { saveOwnSignIn } from '@/lib/app-own-sign-in';
 import { checkConnectAddress, readConnectPage } from '@/lib/app-connect-page';
 import { sealRegisterHelp } from '@/lib/app-register-help';
@@ -37,10 +38,14 @@ const failed = (doing: string, error: unknown) => {
   return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
 };
 
-/** GET /api/admin/apps-sign-in/:key - the page of how one App's accounts connect. Never the client or its secret. Super admins only. */
+/**
+ * GET /api/admin/apps-sign-in/:key - the page of how one App's accounts connect. Never the client or its secret. Super admins only. 404 while
+ * the adapter is off, as is all of this: there is no list of Apps then, so nothing here could be connected.
+ */
 export async function GET(request: NextRequest, { params }: Params) {
   const admin = await superAdminOf(request);
   if (!admin) return refusal();
+  if (!adapterIsOn()) return notFound();
   const { key } = await params;
   try {
     const view = isAppKey(key) ? await readConnectPage(key) : null;
@@ -60,6 +65,7 @@ export async function GET(request: NextRequest, { params }: Params) {
  */
 export async function PUT(request: NextRequest, { params }: Params) {
   if (!(await superAdmin(request))) return refusal();
+  if (!adapterIsOn()) return notFound();
   const { key } = await params;
   const parsed = bodySchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
@@ -72,8 +78,8 @@ export async function PUT(request: NextRequest, { params }: Params) {
     if (outcome.status === 'register') {
       return NextResponse.json({ code: 'register', developerUrl: outcome.developerUrl, help: sealRegisterHelp(key, outcome.developerUrl), message: outcome.message }, { status: 422 });
     }
-    if (outcome.status === 'changed') return NextResponse.json({ code: 'changed', message: outcome.message }, { status: 422 });
-    if (outcome.status === 'refused') return NextResponse.json({ message: outcome.message }, { status: 422 });
+    if (outcome.status === 'changed') return NextResponse.json({ code: 'changed', reason: outcome.reason, message: outcome.message }, { status: 422 });
+    if (outcome.status === 'refused') return NextResponse.json({ reason: outcome.reason, message: outcome.message }, { status: 422 });
     return NextResponse.json(outcome.view);
   } catch (error) {
     return failed('save how an App signs in', error);
@@ -82,14 +88,19 @@ export async function PUT(request: NextRequest, { params }: Params) {
 
 const checkSchema = z.object({ address: z.string().trim().min(1).max(2000) }).strict();
 
-/** POST /api/admin/apps-sign-in/:key { address } - checks a website or MCP link for the App. Saves and registers nothing. Super admins only. */
+/**
+ * POST /api/admin/apps-sign-in/:key { address } - checks a website or MCP link for the App. Saves and registers nothing. 503 when the address
+ * could not be asked just now. Super admins only.
+ */
 export async function POST(request: NextRequest, { params }: Params) {
   if (!(await superAdmin(request))) return refusal();
+  if (!adapterIsOn()) return notFound();
   const { key } = await params;
   const parsed = checkSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
   try {
     const result = isAppKey(key) ? await checkConnectAddress(key, parsed.data.address) : null;
+    if (result === 'unavailable') return NextResponse.json({ error: 'Could not check the address' }, { status: 503 });
     return result ? NextResponse.json(result) : notFound();
   } catch (error) {
     return failed('check an App’s address', error);

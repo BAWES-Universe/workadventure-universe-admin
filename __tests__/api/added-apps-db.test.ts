@@ -9,7 +9,12 @@ const mockUser: { current: { id: string; email?: string | null; isGuest?: boolea
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => !!email?.startsWith('boss-'), superAdminEmails: () => (process.env.SUPER_ADMINS ?? '').split(',').filter(Boolean) }));
 const mockApp = jest.fn();
-jest.mock('@/lib/mcp/outbound-guard', () => ({ ...jest.requireActual('@/lib/mcp/outbound-guard'), pinnedFetch: (...args: unknown[]) => mockApp(...args) }));
+// The faked App's name does not resolve: the test that returns from its sign-in page says its token address may be asked
+const mockOutbound = { allow: false };
+jest.mock('@/lib/mcp/outbound-guard', () => {
+  const real = jest.requireActual('@/lib/mcp/outbound-guard');
+  return { ...real, pinnedFetch: (...args: unknown[]) => mockApp(...args), checkOutboundUrl: (...args: unknown[]) => (mockOutbound.allow ? Promise.resolve({ allowed: true }) : real.checkOutboundUrl(...args)) };
+});
 
 import { prisma } from '@/lib/db';
 import { createInstantFunds, wireInstantFunds } from '@/lib/funding/instant-funds';
@@ -33,7 +38,9 @@ import { toolPrice } from '@/lib/tool-price';
 import { offeredName } from '@/lib/added-apps/values';
 import { findMcpLink } from '@/lib/mcp/find-link';
 import { tellCodesEnded } from '@/lib/app-codes-ended';
-import { encryptApiKey } from '@/lib/encryption';
+import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
+import { GET as startSignIn } from '@/app/api/me/apps/[connectionId]/sign-in/route';
+import { GET as signInReturn } from '@/app/api/oauth/mcp-callback/route';
 import { createBrick } from '@/lib/brick-create';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -511,6 +518,41 @@ run('Apps added from Orbit, in a real database', () => {
     expect(notice.href).toBe('/admin/ai-providers/apps');
     await prisma.userNotice.deleteMany({ where: { userId: boss } });
     await prisma.appCatalogEntry.delete({ where: { key: `ours-signs-${tag}` } });
+  });
+
+  test('a sign-in to an added App that moved is made at its new address, and the old one works until then', async () => {
+    const key = `ours-moves-${tag}`;
+    const moved = `https://mcp2-${tag}.example/mcp`;
+    const setup = (at: string) => ({ clientId: 'c', authorizeUrl: `${new URL(at).origin}/authorize`, tokenUrl: `${new URL(at).origin}/token` });
+    const kept = async (id: string) => {
+      const row = await prisma.appConnection.findUniqueOrThrow({ where: { id } });
+      return { serverUrl: row.serverUrl, config: JSON.parse(decryptApiKey(row.authConfig!)) as Record<string, unknown> };
+    };
+    await prisma.appCatalogEntry.create({ data: { key, name: `Moves ${tag}`, blurb: 'Signs in', serverUrl: ADDRESS, authType: 'oauth', authConfig: encryptApiKey(JSON.stringify(setup(ADDRESS))), access: 'signin' } });
+    asSara();
+    const made = ((await (await connect(request('/api/me/apps', { method: 'POST', body: { catalogKey: key } }))).json()) as { id: string }).id;
+    await prisma.appConnection.update({ where: { id: made }, data: { authConfig: encryptApiKey(JSON.stringify({ ...setup(ADDRESS), accessToken: 'old' })) } });
+    await prisma.appCatalogEntry.update({ where: { key }, data: { serverUrl: moved, authConfig: encryptApiKey(JSON.stringify(setup(moved))) } });
+
+    const before = { orbit: process.env.ADMIN_API_URL, fetch: global.fetch };
+    process.env.ADMIN_API_URL = 'https://orbit.example.test';
+    try {
+      const started = (await (await startSignIn(request(`/api/me/apps/${made}/sign-in`), params({ connectionId: made }))).json()) as { authorizeUrl: string };
+      const authorize = new URL(started.authorizeUrl);
+      expect(authorize.searchParams.get('resource')).toBe(moved);
+      expect(await kept(made)).toMatchObject({ serverUrl: ADDRESS, config: { accessToken: 'old', next: { serverUrl: moved } } });
+
+      mockOutbound.allow = true;
+      global.fetch = jest.fn(async () => new Response(JSON.stringify({ access_token: 'new', expires_in: 3600 }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+      await signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(authorize.searchParams.get('state')!)}`));
+      expect(await kept(made)).toMatchObject({ serverUrl: moved, config: { accessToken: 'new' } });
+    } finally {
+      mockOutbound.allow = false;
+      global.fetch = before.fetch;
+      restore('ADMIN_API_URL', before.orbit);
+      await disconnect(sara, made);
+      await prisma.appCatalogEntry.delete({ where: { key } });
+    }
   });
 
   test('removing a paid App takes it from everyone', async () => {

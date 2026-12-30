@@ -355,6 +355,8 @@ export async function testMcpConnection(
      * for showing and storing: secrets taken out and cut short. Held in memory only, never kept.
      */
     onChallenge?: (challenge: string) => void;
+    /** Told when the app could not be reached, or did not answer in time, so a failure says nothing about it. */
+    onUnreachable?: () => void;
   } = {},
 ): Promise<{
   success: boolean;
@@ -708,6 +710,7 @@ export async function testMcpConnection(
   } catch (error: unknown) {
     const err = error as Record<string, unknown>;
     if (err.name === 'AbortError' || err.name === 'TimeoutError') {
+      options.onUnreachable?.();
       return {
         success: false,
         toolCount: 0,
@@ -715,7 +718,10 @@ export async function testMcpConnection(
         error: 'Connection timed out after 10 seconds',
       };
     }
-    if (wasNotReached(err)) return { success: false, toolCount: 0, toolNames: [], error: NOT_AN_MCP_SERVER.notReached };
+    if (wasNotReached(err)) {
+      options.onUnreachable?.();
+      return { success: false, toolCount: 0, toolNames: [], error: NOT_AN_MCP_SERVER.notReached };
+    }
     return {
       success: false,
       toolCount: 0,

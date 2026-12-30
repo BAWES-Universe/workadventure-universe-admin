@@ -500,9 +500,9 @@ export function Figures({ children }: { children: ReactNode }) {
 }
 
 /** A list still on its way: quiet placeholder rows, not a spinner. */
-export function LoadingRows({ label, rows = 2 }: { label: string; rows?: number }) {
+export function LoadingRows({ label, rows = 2, said }: { label: string; rows?: number; said?: string }) {
   return (
-    <div className={styles.loadingRows} role="status" aria-label={`Loading ${label}`}>
+    <div className={styles.loadingRows} role="status" aria-label={said ?? `Loading ${label}`}>
       {Array.from({ length: rows }, (_, index) => (
         <span key={index} className="orbit-skeleton" />
       ))}
@@ -511,12 +511,12 @@ export function LoadingRows({ label, rows = 2 }: { label: string; rows?: number 
 }
 
 /** A list that couldn't load says so, with one way to try again. */
-export function LoadError({ label, retry }: { label: string; retry: () => void }) {
+export function LoadError({ label, retry, said, again = 'Try again' }: { label: string; retry: () => void; said?: string; again?: string }) {
   return (
     <div className={styles.loadError} role="alert">
-      <span>We couldn’t load {label}.</span>
+      <span>{said ?? `We couldn’t load ${label}.`}</span>
       <button type="button" onClick={retry}>
-        Try again
+        {again}
       </button>
     </div>
   );

@@ -6,7 +6,8 @@ import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { signInOf } from '@/lib/mcp/sign-in-of';
-import { forgetCodesEnded } from '@/lib/app-codes-ended';
+import { forgetCodesEndedBefore, forgetCodesEndedFor, forgetCodesEndedOf, type UsedClient } from '@/lib/app-codes-ended';
+import { connectWords } from '@/lib/app-demand-words';
 import { sameSite } from '@/lib/mcp/sites';
 import { prepareSignIn, type PreparedSignIn } from '@/lib/app-own-sign-in';
 import { disconnect } from '@/lib/app-connections';
@@ -179,13 +180,16 @@ export async function checkApp(input: z.infer<typeof checkSchema>): Promise<Chec
   if (problem) return refused(problem);
   if (input.access === 'signin') {
     let found = null;
+    // An address that cannot be asked just now is not said to have no sign-in
+    let unreachable = false;
     try {
       // The same look saving takes, so what is checked is what can be saved
-      found = await signInOf(input.serverUrl, (url, init) => pinnedFetch(url, init));
+      found = await signInOf(input.serverUrl, (url, init) => pinnedFetch(url, init), { onUnreachable: () => (unreachable = true) });
     } catch {
       found = null;
+      unreachable = true;
     }
-    if (!found) return refused('We couldn’t find a sign-in at this address.');
+    if (!found) return refused(unreachable ? connectWords.refusals.unchecked() : 'We couldn’t find a sign-in at this address.');
     return { status: 'reached', actions: [], signIn: true, needsKey: false, tokenHost: new URL(found.tokenUrl).host, tokenElsewhere: !sameSite(found.authorizeUrl, found.tokenUrl) };
   }
   // Editing an App: the key it already has stands when none is typed, but only for the address it was saved with
@@ -287,10 +291,13 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
     data.serverUrl = serverUrl;
   }
 
+  /** Codes a super admin typed in: what was said about older ones ends with this save */
+  let typedCodes: UsedClient | null = null;
   if (entry.access === 'signin' && (moved || input.clientId)) {
     const prepared = await prepareSignIn(input.name ?? entry.name, serverUrl, { clientId: input.clientId ?? '', clientSecret: input.clientSecret ?? '', acceptInsecure: false, tokenHost: input.tokenHost });
     if (prepared.status !== 'ok') return refused(whyNot(prepared, input.name ?? entry.name, 'used'));
     data.authConfig = encryptApiKey(prepared.authConfig);
+    if (input.clientId) typedCodes = JSON.parse(prepared.authConfig) as UsedClient;
   }
 
   let raised = false;
@@ -322,10 +329,10 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
   const saved = await prisma.$transaction(async (tx) => {
     const updated = await tx.appCatalogEntry.update({ where: { id }, data });
     if (raised) await askAgain(tx, updated.key);
+    if (typedCodes) await forgetCodesEndedOf(updated.key, typedCodes, tx);
     return updated;
   });
-  // New codes were saved: what was said about the old ones is over
-  if (input.clientId && entry.key) await forgetCodesEnded(entry.key);
+  if (typedCodes) await forgetCodesEndedBefore(saved.key, typedCodes);
   return { status: 'saved', app: view(saved) };
 }
 
@@ -347,7 +354,7 @@ export async function removeApp(id: string): Promise<boolean> {
   if (!entry) return false;
   const paid = entry.access === 'universe' ? await prisma.appConnection.findMany({ where: { catalogKey: entry.key, source: 'universe' }, select: { id: true, ownerId: true } }) : [];
   if (!(await removeCatalogEntry(id))) return false;
-  if (entry.key) await forgetCodesEnded(entry.key);
+  if (entry.key) await forgetCodesEndedFor(entry.key);
   // A new App that later takes the same name is given afresh
   await prisma.addedAppGiven.deleteMany({ where: { entryKey: entry.key } });
   // The entry is gone first, so nothing new can be connected to it while the connections are taken away

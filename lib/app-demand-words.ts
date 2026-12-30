@@ -141,6 +141,19 @@ export const connectWords = {
   codesGoTo: (host: string) => `Universe sends them to ${host}.`,
   checkFailed: 'Could not check the link.',
   checkAgain: 'Check again',
+  today: (time: string) => `today, ${time}`,
+  /** Why a save was refused: the server says which (`reason`), the page says it in the reader's language. */
+  refusals: {
+    own_list: (app: string) => `${app} is already on your own list of App links.`,
+    not_public: () => 'That isn’t a public web address. Check it and try again.',
+    client_id: () => 'Add the Client ID that goes with this secret.',
+    unchecked: () => 'Could not check the link. Try again.',
+    no_sign_in: (app: string) => `We couldn’t find a sign-in at this address. Check it in ${app}’s help pages.`,
+    unusable: (app: string) => `The sign-in ${app} described can’t be used. Check the address.`,
+    no_return: () => 'Orbit’s own address isn’t set up for sign-ins, so nothing can be connected yet.',
+    changed: () => 'The sign-in at this address changed since it was checked. Check it again.',
+  },
+  loading: 'Loading the App',
   changeLink: 'Change the link',
   noLink: (app: string) => `No MCP link on that website. Paste the MCP link from ${app}’s help pages.`,
   noSignIn: (app: string) => `We couldn’t find a sign-in at this address. Check it in ${app}’s help pages.`,
@@ -149,7 +162,7 @@ export const connectWords = {
   insecure: 'This address isn’t secure. Others could read what is sent to it, including sign-ins.',
   useAnyway: 'Use it anyway',
   failed: 'Could not save. Try again.',
-  loadFailed: 'Could not load this App.',
+  loadFailed: 'We couldn’t load the App.',
   tryAgain: 'Try again',
   notFound: 'People don’t connect their own account to this App.',
   endedTitle: (app: string) => `${app} stopped accepting Universe’s codes`,
@@ -180,6 +193,9 @@ export const connectWords = {
   open_: 'Open',
   pasteThere: 'Paste these there',
   pasteThereLine: 'Universe’s name, logo and return address',
+  nameLine: (name: string) => `Name: ${name}`,
+  logoLine: (logo: string) => `Logo: ${logo}`,
+  returnLine: (address: string) => `Return address: ${address}`,
   copyAll: 'Copy all',
   copied: 'Copied',
   codes: (app: string) => `Paste back the two codes ${app} gives you`,
@@ -191,6 +207,110 @@ export const connectWords = {
   keepReadyMade: 'Keep using Composio for now',
   ends: (app: string) => `If ${app} ever ends those codes, Orbit tells you and links back here. Nobody has to remember a date.`,
 } as const;
+
+export type RefusalReason = keyof typeof connectWords.refusals;
+
+type Said<T> = T extends (...given: infer A) => string ? (...given: A) => string : T extends string ? string : { [K in keyof T]: Said<T[K]> };
+/** The page of one App in another language: the same things said. The words put into the chat with a Brick are not screen words. */
+export type ConnectWords = Said<Omit<typeof connectWords, 'askBrick'>>;
+
+/** Keeps a name, a host or a link in its own direction inside a right-to-left sentence. */
+const own = (value: string | number) => `\u2068${value}\u2069`;
+const arabicForms = new Intl.PluralRules('ar');
+/** A count with its noun as Arabic says it: one, two, a few (3 to 10), many (11 to 99), and the rest. */
+const counted = (n: number, forms: { one: string; two: string; few: string; many: string; other: string }): string => {
+  const form = arabicForms.select(n);
+  if (form === 'one') return forms.one;
+  if (form === 'two') return forms.two;
+  return `${n.toLocaleString('ar')} ${form === 'few' ? forms.few : form === 'many' ? forms.many : forms.other}`;
+};
+
+/** The page of one App in Arabic, shown right to left to a reader whose browser is in Arabic. */
+export const connectWordsAr: ConnectWords = {
+  open: 'كيف يربط الناس حساباتهم',
+  people: (n) => (n === 0 ? 'لم يربطه أحد بعد' : `عدد من يستخدمونه: ${n.toLocaleString('ar')}`),
+  newApp: 'تطبيق جديد، لم يُربط بعد',
+  working: 'يعمل',
+  notWorking: 'لا يعمل',
+  question: (app) => `كيف يربط الناس حساباتهم في ${own(app)}؟`,
+  same: (app) => `ما يفعله الناس واحد في الحالتين: يضغطون «ربط»، ثم يسجّلون الدخول إلى ${own(app)} مرة واحدة، وانتهى.`,
+  straight: (app) => `مباشرة إلى ${own(app)}`,
+  straightLine: (app) => `يستخدم رابط MCP الخاص بـ ${own(app)}. لا توجد شركة في الوسط.`,
+  costsNothing: 'لا يكلّف Universe شيئًا',
+  nothingToRenew: 'لا شيء عليك إعداده أو تجديده',
+  changes: 'يقرأ ويضيف ويعدّل',
+  reads: 'يقرأ فقط',
+  composio: 'عبر Composio',
+  composioLine: 'الشركة التي تربط معظم تطبيقاتنا. للتطبيقات التي ليس لها رابط MCP، أو حين يكون رابطها أقل جودة.',
+  eachUse: 'كل استخدام يكلّف Universe مبلغًا صغيرًا',
+  usesThisMonth: (n) =>
+    n === 0 ? 'لا استخدام هذا الشهر' : `${counted(n, { one: 'استخدام واحد', two: 'استخدامان', few: 'استخدامات', many: 'استخدامًا', other: 'استخدام' })} هذا الشهر`,
+  noFee: 'لا رسوم من Universe على من يستخدمونه',
+  checked: (when) => `تم الفحص ${when}`,
+  checking: 'جارٍ الفحص…',
+  keep: (n) =>
+    n === 0
+      ? 'هذا للربط الجديد، ويمكنك الرجوع في أي وقت.'
+      : `من ربطوه من قبل (${n.toLocaleString('ar')}) يبقون على ما هم عليه. هذا للجدد، ويمكنك الرجوع في أي وقت.`,
+  linkLabel: (app) => `موقع ${own(app)} أو رابط MCP الخاص به`,
+  useLink: 'افحصه واستخدمه',
+  found: (app) => `وجدنا هذا الرابط. تأكد أنه يخص ${own(app)}، ثم استخدمه.`,
+  useFound: 'استخدم هذا الرابط',
+  elsewhere: (host) => `صفحة تسجيل الدخول في موقع، وكل تسجيل دخول ينتهي في موقع آخر: ${own(host)}. لا تستخدمه إلا إذا كنت تثق بذلك.`,
+  codesFor: (link) => `هذه الرموز خاصة بـ ${own(link)}.`,
+  codesGoTo: (host) => `سيرسلها Universe إلى ${own(host)}.`,
+  checkFailed: 'تعذّر فحص الرابط.',
+  checkAgain: 'افحص مرة أخرى',
+  today: (time) => `اليوم، ${time}`,
+  refusals: {
+    own_list: (app) => `${own(app)} موجود من قبل في قائمة روابط التطبيقات الخاصة بك.`,
+    not_public: () => 'هذا ليس عنوان ويب عامًا. تحقق منه وحاول مرة أخرى.',
+    client_id: () => 'أضف Client ID الذي يخص هذا السر.',
+    unchecked: () => 'تعذّر فحص الرابط. حاول مرة أخرى.',
+    no_sign_in: (app) => `لم نجد تسجيل دخول في هذا العنوان. تحقق منه في صفحات المساعدة لدى ${own(app)}.`,
+    unusable: (app) => `لا يمكن استخدام تسجيل الدخول الذي وصفه ${own(app)}. تحقق من العنوان.`,
+    no_return: () => 'عنوان Orbit نفسه غير مُعدّ لتسجيل الدخول، لذا لا يمكن ربط أي شيء بعد.',
+    changed: () => 'تغيّر تسجيل الدخول في هذا العنوان منذ فحصه. افحصه مرة أخرى.',
+  },
+  loading: 'جارٍ تحميل التطبيق',
+  changeLink: 'غيّر الرابط',
+  noLink: (app) => `لا يوجد رابط MCP في هذا الموقع. الصق رابط MCP من صفحات المساعدة لدى ${own(app)}.`,
+  noSignIn: (app) => `لم نجد تسجيل دخول في هذا العنوان. تحقق منه في صفحات المساعدة لدى ${own(app)}.`,
+  takesKey: (app) => `رابط ${own(app)} يطلب مفتاحًا وليس تسجيل دخول. يمكن للناس إضافته من «إضافة تطبيق مخصص».`,
+  notPublic: 'هذا ليس عنوان ويب عامًا. تحقق منه وحاول مرة أخرى.',
+  insecure: 'هذا العنوان غير آمن. يمكن لغيرك قراءة ما يُرسل إليه، ومنه بيانات تسجيل الدخول.',
+  useAnyway: 'استخدمه رغم ذلك',
+  failed: 'تعذّر الحفظ. حاول مرة أخرى.',
+  loadFailed: 'تعذّر تحميل التطبيق.',
+  tryAgain: 'حاول مرة أخرى',
+  notFound: 'لا يربط الناس حساباتهم الخاصة بهذا التطبيق.',
+  endedTitle: (app) => `توقف ${own(app)} عن قبول رموز Universe`,
+  endedLine: (app) => `تفشل عمليات تسجيل الدخول الجديدة إلى ${own(app)} إلى أن تُضاف رموز جديدة.`,
+  registerTitle: (app) => `${own(app)} يطلب تسجيل Universe لديه أولًا`,
+  registerLine: 'بعض التطبيقات تطلب ذلك. تفعله مرة واحدة للجميع، ويبقى على الناس أن يضغطوا «ربط» فقط.',
+  brickTitle: (brick) => `يمكن لـ ${own(brick)} أن يفعل هذا معك`,
+  brickLine: (app) => `يفتح صفحة ${own(app)} ويملأ النموذج. أنت تسجّل الدخول وتضغط «Create».`,
+  brickStart: (brick) => `ابدأ مع ${own(brick)}`,
+  yourself: 'أو افعلها بنفسك',
+  openPage: (app) => `افتح صفحة المطوّرين لدى ${own(app)}`,
+  findPage: (app) => `تجد رابطها عادةً في صفحات المساعدة لدى ${own(app)}.`,
+  open_: 'افتح',
+  pasteThere: 'الصق هذه هناك',
+  pasteThereLine: 'اسم Universe وشعاره وعنوان الرجوع',
+  nameLine: (name) => `الاسم: ${name}`,
+  logoLine: (logo) => `الشعار: ${logo}`,
+  returnLine: (address) => `عنوان الرجوع: ${address}`,
+  copyAll: 'انسخ الكل',
+  copied: 'تم النسخ',
+  codes: (app) => `الصق هنا الرمزين اللذين يعطيك إياهما ${own(app)}`,
+  codesLine: (app) => `يسمّيهما ${own(app)}: Client ID و Client secret`,
+  paste: 'لصق',
+  clientId: 'Client ID',
+  clientSecret: 'Client secret',
+  save: 'حفظ',
+  keepReadyMade: 'أبقِ على Composio الآن',
+  ends: (app) => `إذا أنهى ${own(app)} هذه الرموز يومًا، يخبرك Orbit ويعيدك إلى هنا. لا يلزم أحدًا أن يتذكر تاريخًا.`,
+};
 
 /** The search over every App, used or not. */
 export const findWords = {

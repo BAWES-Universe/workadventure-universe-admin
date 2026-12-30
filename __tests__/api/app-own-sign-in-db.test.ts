@@ -9,7 +9,12 @@ const mockUser: { current: { id: string; email?: string | null; isGuest?: boolea
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test', superAdminEmails: () => ['boss@example.test'] }));
 const mockApp = jest.fn();
-jest.mock('@/lib/mcp/outbound-guard', () => ({ ...jest.requireActual('@/lib/mcp/outbound-guard'), pinnedFetch: (...args: unknown[]) => mockApp(...args) }));
+// The faked app's names do not resolve: a test that returns from its sign-in page says its token address may be asked
+const mockOutbound = { allow: false };
+jest.mock('@/lib/mcp/outbound-guard', () => {
+  const real = jest.requireActual('@/lib/mcp/outbound-guard');
+  return { ...real, pinnedFetch: (...args: unknown[]) => mockApp(...args), checkOutboundUrl: (...args: unknown[]) => (mockOutbound.allow ? Promise.resolve({ allowed: true }) : real.checkOutboundUrl(...args)) };
+});
 
 // Set by a test to do something between a notice being decided on and being written
 const mockBeforeNotice: { run: (() => Promise<unknown>) | null } = { run: null };
@@ -31,8 +36,11 @@ import { GET as appPage } from '@/app/api/me/apps/directory/[key]/route';
 import { GET as catalog } from '@/app/api/me/apps/catalog/route';
 import { offerableForBrick } from '@/lib/app-offerable';
 import { availableAsks, demandReport, recordAppAsk } from '@/lib/app-demand';
-import { tellCodesEnded } from '@/lib/app-codes-ended';
+import { forgetCodesEndedBefore, tellCodesEnded } from '@/lib/app-codes-ended';
 import { sealRegisterHelp } from '@/lib/app-register-help';
+import { readConnectPage } from '@/lib/app-connect-page';
+import { readOwnSignIn } from '@/lib/app-own-sign-in';
+import { ownSignIns } from '@/lib/app-own-sign-in-read';
 import { POST as registerHelp } from '@/app/api/me/apps/register-help/route';
 import { checkAppUse, createConnection, grantToBrick, listConnections } from '@/lib/app-connections';
 import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
@@ -41,8 +49,9 @@ import { listReadyMadeForPerson } from '@/lib/app-adapter/ready-made';
 import { GET as startSignIn } from '@/app/api/me/apps/[connectionId]/sign-in/route';
 import { GET as startBrickSignIn } from '@/app/api/bots/[id]/mcp-servers/[serverId]/oauth/start/route';
 import { createBrick } from '@/lib/brick-create';
-import { changeCatalogEntry, listCatalogForAdmin, removeCatalogEntry } from '@/lib/app-catalog';
+import { addCatalogEntry, catalogEntrySchema, changeCatalogEntry, listCatalogForAdmin, removeCatalogEntry } from '@/lib/app-catalog';
 import { beginConnectionSignIn } from '@/lib/app-connections';
+import { GET as signInReturn } from '@/app/api/oauth/mcp-callback/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -102,10 +111,15 @@ run('an App with its own sign-in, in a real database', () => {
   beforeEach(async () => {
     mockApp.mockReset();
     appAnswers();
+    // Ready-made Apps are on for every test, whatever the machine running it has in its environment
+    setAdapterForTests(adapter());
     await prisma.providerApp.create({ data: { key: KEY, name: `Attio ${tag}`, nameKey: `attio ${tag}`, slugKey: `attio${tag}`, blurb: 'Sales records', connect: 'key', authSchemes: ['API_KEY'], groups: ['other'], providerOrder: 1 } });
     forgetProviderRows();
   });
+  const fetchBefore = global.fetch;
   afterEach(async () => {
+    global.fetch = fetchBefore;
+    mockOutbound.allow = false;
     setAdapterForTests(undefined);
     mockUser.current = null;
     forgetOverrides();
@@ -198,6 +212,14 @@ run('an App with its own sign-in, in a real database', () => {
     expect(await check('https://10.0.0.1/mcp')).toEqual({ status: 'none', reason: 'not_public' });
     expect(await entry()).toBeNull();
 
+    // An address that cannot be asked just now is not said to have no sign-in
+    asBoss();
+    mockApp.mockImplementation(async () => Promise.reject(new Error('offline')));
+    const unasked = await checkAddress(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'POST', body: { address: ADDRESS } }), params({ key: KEY }));
+    expect(unasked.status).toBe(503);
+    expect(await turnOn()).toEqual({ status: 422, body: { reason: 'unchecked', message: 'Could not check the link. Try again.' } });
+    expect(await entry()).toBeNull();
+
     asSara();
     expect((await checkAddress(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'POST', body: { address: ADDRESS } }), params({ key: KEY }))).status).toBe(403);
   });
@@ -287,6 +309,9 @@ run('an App with its own sign-in, in a real database', () => {
     await tellCodesEnded(mine);
     expect(await told()).toEqual([expect.objectContaining({ title: `Attio ${tag} stopped accepting Universe’s codes`, href: `/admin/ai-providers/apps/${KEY}` })]);
     expect((await read()).codesEnded).toEqual({ developerUrl: null, help: expect.any(String) });
+    // Off: the codes are still kept, and the page still says they are its own; nothing is asked of anyone while it is off
+    await save({ on: false });
+    expect(await readConnectPage(KEY)).toMatchObject({ on: false, typedIn: true, codesEnded: null });
 
     // New codes: what was said about the old ones is over
     await save({ on: true, serverUrl: ADDRESS, clientId: `new-${tag}`, clientSecret: 'another' });
@@ -330,7 +355,12 @@ run('an App with its own sign-in, in a real database', () => {
     expect(await prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } })).toBe(1);
     asBoss();
     expect((await (await readSignIn(request(`/api/admin/apps-sign-in/${KEY}`), params({ key: KEY }))).json()).codesEnded).not.toBeNull();
-    await prisma.userNotice.deleteMany({ where: { userId: boss, kind: 'app-codes-ended' } });
+    // The clearing that comes after a save leaves what was already said about the codes just saved
+    const told = () => prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } });
+    await forgetCodesEndedBefore(KEY, newer);
+    expect(await told()).toBe(1);
+    await forgetCodesEndedBefore(KEY, { ...newer, clientId: 'newer-still' });
+    expect(await told()).toBe(0);
   });
 
   it('says nothing about codes Orbit registered itself', async () => {
@@ -379,12 +409,16 @@ run('an App with its own sign-in, in a real database', () => {
   });
 
   it('leaves a person who already connected the App on the connection they have', async () => {
-    setAdapterForTests(adapter());
+    const connectWithKey = jest.fn();
+    setAdapterForTests({ ...adapter(), connectWithKey } as unknown as ReadyMadeAdapter);
     const old = await createConnection(sara, { name: 'Attio', serverUrl: 'https://ready.example/mcp', authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: KEY, providerAccountId: `ca_${tag}`, connectKind: 'key' });
     await prisma.appConnection.update({ where: { id: old.id }, data: { providerConfirmedAt: new Date() } });
     await turnOn();
     expect((await page()).connectionId).toBe(old.id);
-    await connect().catch(() => undefined);
+    const before = await prisma.appConnection.findUniqueOrThrow({ where: { id: old.id } });
+    expect(await connect()).toEqual({ status: 200, body: expect.objectContaining({ id: old.id }) });
+    expect(connectWithKey).not.toHaveBeenCalled();
+    expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: old.id } })).toEqual(before);
     expect(await prisma.appConnection.count({ where: { ownerId: sara, catalogKey: KEY } })).toBe(0);
   });
 
@@ -464,6 +498,70 @@ run('an App with its own sign-in, in a real database', () => {
     expect((await turnOn()).status).toBe(200);
     expect(await entry()).toMatchObject({ ownSignInOn: true, authConfig: client });
     expect(mockApp.mock.calls.map(([url]) => url).filter((url: string) => url.endsWith('/register'))).toEqual([]);
+  });
+
+  it('keeps its client when turned on again, and takes what else the address says about its sign-in now', async () => {
+    await turnOn();
+    const stored = async () => JSON.parse(decryptApiKey((await entry())!.authConfig!)) as Record<string, unknown>;
+    const registered = await stored();
+    await prisma.appCatalogEntry.update({ where: { key: KEY }, data: { authConfig: encryptApiKey(JSON.stringify({ ...registered, scopes: 'old', scopesSupported: ['old'], issuer: 'https://old.example', revocationUrl: 'https://old.example/revoke' })) } });
+    await save({ on: false });
+    mockApp.mockClear();
+    expect((await turnOn()).status).toBe(200);
+    expect(await stored()).toEqual(registered);
+    expect(mockApp.mock.calls.map(([url]) => url).filter((url: string) => url.endsWith('/register'))).toEqual([]);
+  });
+
+  it('keeps a kept setup when it could not be checked', async () => {
+    await turnOn();
+    const issuer = 'https://id.parent.example/tenant';
+    const stored = async () => JSON.parse(decryptApiKey((await entry())!.authConfig!)) as Record<string, unknown>;
+    const kept = { ...(await stored()), issuer, revocationUrl: `https://auth.${tag}.example/revoke` };
+    await prisma.appCatalogEntry.update({ where: { key: KEY }, data: { authConfig: encryptApiKey(JSON.stringify(kept)) } });
+    await save({ on: false });
+    const answers = mockApp.getMockImplementation()!;
+    mockApp.mockImplementation(async (url: string, init?: unknown) => {
+      if (url.startsWith('https://id.parent.example/')) return new Response('', { status: 503 });
+      const response = await answers(url, init);
+      return url.endsWith('/.well-known/oauth-authorization-server') && response.ok ? new Response(JSON.stringify({ ...(await response.json()), issuer }), { headers: { 'content-type': 'application/json' } }) : response;
+    });
+    expect((await turnOn()).status).toBe(200);
+    expect(await entry()).toMatchObject({ ownSignInOn: true });
+    expect(await stored()).toEqual(kept);
+  });
+
+  it('does not write over codes saved while the address was being asked', async () => {
+    await turnOn();
+    await save({ on: false });
+    const newer = encryptApiKey(JSON.stringify({ ...JSON.parse(decryptApiKey((await entry())!.authConfig!)), clientId: 'saved-meanwhile' }));
+    const answers = mockApp.getMockImplementation()!;
+    mockApp.mockImplementation(async (url: string, init?: unknown) => {
+      await prisma.appCatalogEntry.update({ where: { key: KEY }, data: { authConfig: newer } });
+      return answers(url, init);
+    });
+    expect(await turnOn()).toEqual({ status: 422, body: expect.objectContaining({ code: 'changed' }) });
+    expect((await entry())!.authConfig).toBe(newer);
+  });
+
+  it('leaves what was said about codes when saving them again fails', async () => {
+    appAnswers({ register: false });
+    const codes = { clientId: `mine-${tag}`, clientSecret: 'very-secret' };
+    await save({ on: true, serverUrl: ADDRESS, ...codes });
+    await tellCodesEnded({ ...codes, tokenUrl: `https://auth.${tag}.example/token` });
+    const told = () => prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } });
+    expect(await told()).toBe(1);
+    // The database refuses the write of this App's row
+    const name = `refuse_${KEY.replace(/[^a-z0-9]/gi, '_')}`;
+    await prisma.$executeRawUnsafe(`CREATE FUNCTION "${name}"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`);
+    await prisma.$executeRawUnsafe(`CREATE TRIGGER "${name}" BEFORE UPDATE ON app_catalog_entries FOR EACH ROW WHEN (OLD.key = '${KEY}') EXECUTE FUNCTION "${name}"()`);
+    try {
+      expect((await save({ on: true, serverUrl: ADDRESS, ...codes })).status).toBe(500);
+    } finally {
+      await prisma.$executeRawUnsafe(`DROP TRIGGER "${name}" ON app_catalog_entries`);
+      await prisma.$executeRawUnsafe(`DROP FUNCTION "${name}"()`);
+    }
+    expect(await told()).toBe(1);
+    await prisma.userNotice.deleteMany({ where: { userId: boss, kind: 'app-codes-ended' } });
   });
 
   it('gives a new issuer or a new address for ending sign-ins to the next sign-in', async () => {
@@ -599,6 +697,161 @@ run('an App with its own sign-in, in a real database', () => {
     expect(after.config).toMatchObject({ clientId: 'first', clientSecret: 'first-secret', accessToken: 'token', refreshToken: 'refresh', next: { clientId: 'second', clientSecret: 'second-secret' } });
     // Writing the new setup and beginning the sign-in each move the count: a sign-in begun on the old setup cannot finish on the new one
     expect(after.row.signInGeneration).toBe(generation + 2);
+  });
+
+  /** Signed in with the App, then asked to sign in again after a super admin moved it. */
+  const signInAgain = async (id: string) => {
+    asSara();
+    const started = await (await startSignIn(request(`/api/me/apps/${id}/sign-in`), params({ connectionId: id }))).json();
+    return new URL(started.authorizeUrl);
+  };
+  const comeBack = async (authorize: URL) => {
+    mockOutbound.allow = true;
+    global.fetch = jest.fn(async () => json({ access_token: 'new-token', refresh_token: 'new-refresh', expires_in: 3600 })) as unknown as typeof fetch;
+    asSara();
+    return signInReturn(request(`/api/oauth/mcp-callback?code=abc&state=${encodeURIComponent(authorize.searchParams.get('state')!)}`));
+  };
+
+  it('keeps a sign-in that works at its own address until the one at the App’s new address is finished', async () => {
+    await turnOn();
+    const made = (await connect()).body.id!;
+    await signedIn(made);
+    const moved = `https://mcp2.${tag}.example/mcp`;
+    expect((await save({ on: true, serverUrl: moved })).status).toBe(200);
+
+    const first = await signInAgain(made);
+    expect(first.searchParams.get('resource')).toBe(moved);
+    // Left half way: the address and the tokens are the ones that work
+    const half = await kept(made);
+    expect(half.row.serverUrl).toBe(ADDRESS);
+    expect(half.config).toMatchObject({ accessToken: 'token', tokenUrl: 'https://a.example/t', next: { serverUrl: moved, tokenUrl: `https://auth.${tag}.example/token` } });
+
+    const back = await comeBack(await signInAgain(made));
+    expect(back.headers.get('location') ?? (await back.text())).toContain('success');
+    const done = await kept(made);
+    expect(done.row.serverUrl).toBe(moved);
+    expect(done.config).toMatchObject({ accessToken: 'new-token', tokenUrl: `https://auth.${tag}.example/token` });
+    expect(done.config).not.toHaveProperty('next');
+    expect(done.config).not.toHaveProperty('serverUrl');
+  });
+
+  it('moves a connection only to an address a super admin saved for its App', async () => {
+    await turnOn();
+    const made = (await connect()).body.id!;
+    await signedIn(made);
+    await save({ on: true, serverUrl: `https://mcp2.${tag}.example/mcp` });
+    const authorize = await signInAgain(made);
+    // The App moved again while the person was on its page: that sign-in is for an address it no longer has
+    await save({ on: true, serverUrl: `https://mcp3.${tag}.example/mcp` });
+    const back = await comeBack(authorize);
+    expect(back.headers.get('location') ?? (await back.text())).not.toContain('oauth=success');
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect((await kept(made)).row.serverUrl).toBe(ADDRESS);
+    expect((await kept(made)).config).toMatchObject({ accessToken: 'token' });
+  });
+
+  it('keeps a sign-in that works beside a new token address at the same server', async () => {
+    await turnOn();
+    const made = (await connect()).body.id!;
+    await signedIn(made);
+    const elsewhere = `https://auth2.${tag}.example`;
+    appAnswers({ base: elsewhere });
+    await save({ on: true, serverUrl: ADDRESS });
+    await signInAgain(made);
+    expect((await kept(made)).config).toMatchObject({ accessToken: 'token', tokenUrl: 'https://a.example/t', next: { tokenUrl: `${elsewhere}/token` } });
+  });
+
+  it.each(['back to its old address', 'on to a third address'])('can still be signed in again after the App moved %s and its own sign-in was turned off', async (where) => {
+    await turnOn();
+    const made = (await connect()).body.id!;
+    await signedIn(made);
+    await save({ on: true, serverUrl: `https://mcp2.${tag}.example/mcp` });
+    await signInAgain(made); // left half way
+    await save({ on: true, serverUrl: where.startsWith('back') ? ADDRESS : `https://mcp3.${tag}.example/mcp` });
+    await save({ on: false });
+    const back = await comeBack(await signInAgain(made));
+    expect(back.headers.get('location') ?? (await back.text())).toContain('oauth=success');
+  });
+
+  it('signs in a connection whose typed settings name a serverUrl of their own', async () => {
+    const own = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: `https://mine.${tag}.example/mcp`, authType: 'oauth', source: 'link', authConfig: encryptApiKey(JSON.stringify({ clientId: 'c', authorizeUrl: `https://mine.${tag}.example/a`, tokenUrl: `https://mine.${tag}.example/t`, serverUrl: `https://mine.${tag}.example/` })) } });
+    const authorize = await signInAgain(own.id);
+    expect(authorize.searchParams.get('resource')).toBe(own.serverUrl);
+    const back = await comeBack(authorize);
+    expect(back.headers.get('location') ?? (await back.text())).toContain('oauth=success');
+  });
+
+  it('keeps a choice saved while another save was still asking the address', async () => {
+    // The other super admin's save: off over a sign-in that is on, on where there was none, and off where there was none
+    for (const [before, after] of [[false, true], [true, false], [false, false]]) {
+      await prisma.appCatalogEntry.deleteMany({ where: { key: KEY } });
+      if (before) await turnOn();
+      appAnswers();
+      const answers = mockApp.getMockImplementation()!;
+      let other: (() => Promise<unknown>) | null = async () => {
+        // It lands while this one is still out at the App
+        if (after) await turnOn();
+        else await save({ on: false });
+      };
+      mockApp.mockImplementation(async (url: string, init?: unknown) => {
+        const now = other;
+        other = null;
+        await now?.();
+        return answers(url, init);
+      });
+      const slow = await save({ on: true, serverUrl: `https://mcp2.${tag}.example/mcp` });
+      expect(slow).toEqual({ status: 422, body: expect.objectContaining({ code: 'changed' }) });
+      expect(await entry()).toMatchObject({ serverUrl: before || after ? ADDRESS : '', ownSignInOn: after });
+    }
+    // The row an early off leaves behind reads as nothing saved, and the sign-in can be turned on over it
+    expect((await readOwnSignIn(KEY))).toMatchObject({ on: false, address: '', hasClient: false });
+    expect((await ownSignIns([KEY])).has(KEY)).toBe(false);
+    expect((await demandReport(30)).apps.map((app) => app.key)).not.toContain(KEY);
+    appAnswers();
+    expect((await turnOn()).body.on).toBe(true);
+  });
+
+  it('lets the key be added to our own list after an off saved before anything was set up', async () => {
+    const link = `https://own.${tag}.example/mcp`;
+    // The test's key has an underscore, which a key typed on our own list may not: it is set after the form's check
+    const add = () => addCatalogEntry({ ...catalogEntrySchema.parse({ key: 'own', name: `Own ${tag}`, blurb: 'Our own', serverUrl: link, authType: 'none' }), key: KEY });
+    // A first save is still asking the address: one that started after the off, and one that started before it
+    for (const offFirst of [true, false]) {
+      await prisma.appCatalogEntry.deleteMany({ where: { key: KEY } });
+      if (offFirst) await save({ on: false });
+      appAnswers();
+      const answers = mockApp.getMockImplementation()!;
+      let other: (() => Promise<unknown>) | null = async () => {
+        if (!offFirst) await save({ on: false });
+        expect(await add()).toMatchObject({ key: KEY, serverUrl: link });
+      };
+      mockApp.mockImplementation(async (url: string, init?: unknown) => {
+        const now = other;
+        other = null;
+        await now?.();
+        return answers(url, init);
+      });
+      expect(await turnOn()).toEqual({ status: 422, body: expect.objectContaining({ code: 'changed' }) });
+      expect((await listCatalogForAdmin()).filter((row) => row.key === KEY)).toHaveLength(1);
+      expect(await entry()).toMatchObject({ ownSignIn: false, serverUrl: link });
+    }
+    // An App that has, or had, its own sign-in keeps its key
+    await prisma.appCatalogEntry.deleteMany({ where: { key: KEY } });
+    appAnswers();
+    await turnOn();
+    await save({ on: false });
+    expect(await add()).toBe('taken');
+    expect(await entry()).toMatchObject({ ownSignIn: true, serverUrl: ADDRESS });
+  });
+
+  it('answers as if it did not exist while the ready-made Apps are off', async () => {
+    setAdapterForTests(null);
+    asBoss();
+    expect((await readSignIn(request(`/api/admin/apps-sign-in/${KEY}`), params({ key: KEY }))).status).toBe(404);
+    expect((await turnOn()).status).toBe(404);
+    expect((await checkAddress(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'POST', body: { address: ADDRESS } }), params({ key: KEY }))).status).toBe(404);
+    expect(mockApp).not.toHaveBeenCalled();
+    expect(await entry()).toBeNull();
   });
 
   it('sends a typed secret the way the App says it takes it', async () => {

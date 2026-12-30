@@ -2,7 +2,8 @@ import { managesConnection } from '@/lib/app-team-access';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { addClientAuth, normalizeExpiresIn, setupForSignIn } from '@/lib/mcp/oauth-token';
+import { addClientAuth, movingTo, normalizeExpiresIn, setupForSignIn } from '@/lib/mcp/oauth-token';
+import { movedSignInAddress } from '@/lib/app-own-sign-in';
 import { checkOutboundUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { issuerTokenAddress } from '@/lib/mcp/oauth-discovery';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
@@ -118,11 +119,11 @@ export async function GET(request: NextRequest) {
     const openerBase = getOpenerBase(redirectUrl);
 
     // Load the config that holds the OAuth provider settings: a person's connection (game #2001), or a bot's own server
-    let server: { id: string; authType: string; authConfig: string | null; serverUrl: string; signInGeneration: number } | null;
+    let server: { id: string; authType: string; authConfig: string | null; serverUrl: string; signInGeneration: number; catalogKey?: string | null } | null;
     if (connectionId) {
       const connection = await prisma.appConnection.findUnique({
         where: { id: connectionId },
-        select: { id: true, ownerId: true, universeId: true, authType: true, authConfig: true, serverUrl: true, signInGeneration: true },
+        select: { id: true, ownerId: true, universeId: true, authType: true, authConfig: true, serverUrl: true, signInGeneration: true, catalogKey: true },
       });
       // Only the person who owns it can sign it in, and a connection that is gone has nothing to sign in
       server = connection && connection.authType === 'oauth' && !!personId && (await managesConnection(personId, connection)) ? connection : null;
@@ -168,8 +169,11 @@ export async function GET(request: NextRequest) {
     // store a token bound to the URL the flow was started for against a row that now
     // names a different server, i.e. a connection that reports success and then 401s.
     // Refuse it and ask for a fresh authorization instead.
-    const tokenResource = resource ?? server.serverUrl ?? undefined;
-    if (resource && resource !== server.serverUrl) {
+    // An App that moved its address: the sign-in was made for the new one, and the row moves there with its tokens
+    const movedTo = await movedSignInAddress(server);
+    const signInServer = movedTo ?? server.serverUrl;
+    const tokenResource = resource ?? signInServer ?? undefined;
+    if (resource && resource !== signInServer) {
       console.error('[OAuthCallback] serverUrl changed while the authorization was in flight');
       if (redirectUrl) {
         return popupRedirect(openerBase, { oauth: 'error', message: 'server_url_changed' });
@@ -299,7 +303,7 @@ export async function GET(request: NextRequest) {
     //   authorization server: the new tokens are carried onto what the row holds now;
     // - the server URL, an endpoint or the client changed: these tokens are not that
     //   connection's, so nothing is written and the login reports the change.
-    const stored = await storeAuthorizedTokens(!!connectionId, server.id, server.serverUrl, server.authConfig!, updatedOAuthConfig, generation);
+    const stored = await storeAuthorizedTokens(!!connectionId, server.id, server.serverUrl, server.authConfig!, updatedOAuthConfig, generation, movedTo);
     if (stored === 'busy') {
       // Every attempt lost to another write that kept this connection's settings: nothing
       // changed that invalidates the login, the row was just being written at the time.
@@ -362,14 +366,15 @@ async function storeAuthorizedTokens(
   serverUrl: string,
   expectedAuthConfig: string,
   authorized: OAuthConfig,
-  generation: number
+  generation: number,
+  movedTo: string | null
 ): Promise<'stored' | 'changed' | 'busy' | 'superseded'> {
   let expected = expectedAuthConfig;
   let toStore = authorized;
   for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
     // Only while this is still the newest sign-in: the generation is part of the guard
     const where = { id: serverId, serverUrl, authConfig: expected, signInGeneration: generation };
-    const data = { authConfig: encryptApiKey(JSON.stringify(toStore)) };
+    const data = { authConfig: encryptApiKey(JSON.stringify(toStore)), ...(movedTo ? { serverUrl: movedTo } : {}) };
     const result = onConnection ? await prisma.appConnection.updateMany({ where, data }) : await prisma.botMcpServer.updateMany({ where, data });
     if (result.count === 1) return 'stored';
 
@@ -380,17 +385,22 @@ async function storeAuthorizedTokens(
     if (!row || row.authType !== 'oauth' || !row.authConfig || row.serverUrl !== serverUrl) return 'changed';
     // A newer sign-in began: this one's tokens are the older ones, whatever else the row holds
     if (row.signInGeneration !== generation) return 'superseded';
+    let kept: OAuthConfig & { next?: unknown };
     let current: OAuthConfig;
     try {
-      current = setupForSignIn(JSON.parse(decryptApiKey(row.authConfig)) as OAuthConfig);
+      kept = JSON.parse(decryptApiKey(row.authConfig)) as OAuthConfig;
+      current = setupForSignIn(kept);
     } catch {
       return 'changed';
     }
     const sameIssuer =
       (current.tokenUrl ?? null) === (authorized.tokenUrl ?? null) &&
       (current.authorizeUrl ?? null) === (authorized.authorizeUrl ?? null) &&
-      (current.clientId ?? null) === (authorized.clientId ?? null);
+      (current.clientId ?? null) === (authorized.clientId ?? null) &&
+      movingTo(kept) === movedTo;
     if (!sameIssuer) return 'changed';
+    // Said by the row from here on, not by its settings
+    if (movedTo) delete (current as { serverUrl?: string }).serverUrl;
 
     expected = row.authConfig;
     toStore = {

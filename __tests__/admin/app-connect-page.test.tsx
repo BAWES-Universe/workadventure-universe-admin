@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React, { Suspense } from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 /** "How should people's accounts connect?", one App's page, built to the approved pictures of 25 Dec. */
 
@@ -14,7 +14,7 @@ jest.mock('react', () => ({ ...jest.requireActual('react'), use: (value: unknown
 
 import AppConnectPage from '@/app/admin/ai-providers/apps/[key]/page';
 import { resolveRoute } from '@/app/admin/config/routes';
-import { connectWords } from '@/lib/app-demand-words';
+import { connectWords, connectWordsAr } from '@/lib/app-demand-words';
 
 const view = (over: Record<string, unknown> = {}) => ({
   available: true,
@@ -27,6 +27,8 @@ const view = (over: Record<string, unknown> = {}) => ({
   uses: 312,
   actions: 'changes',
   readyMadeOn: true,
+  readyMadeNeedsSetup: false,
+  typedIn: false,
   codesEnded: null,
   register: { name: 'Universe', logo: 'https://orbit.example/assets/icon-512x512.png', returnAddress: 'https://orbit.example/api/mcp/oauth/callback' },
   brick: { name: 'Scout', playUrl: 'https://play.example' },
@@ -109,7 +111,168 @@ describe('How an App’s accounts connect', () => {
     await click('connect-recheck');
     expect(await screen.findByTestId('connect-status')).toHaveTextContent(connectWords.working);
     expect(screen.queryByTestId('connect-unchecked')).toBeNull();
+    expect(screen.getByTestId('connect-straight')).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId('connect-link')).toHaveTextContent('mcp.linear.app/mcp');
     expect(sent('PUT')).toEqual([]);
+  });
+
+  it('turns the saved link on only with where sign-ins finish, saying first when that is another site', async () => {
+    serve({ page: view({ address: works.serverUrl }) });
+    await open();
+    await screen.findByTestId('connect-checked');
+    await click('connect-straight');
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: works.serverUrl, tokenHost: 'mcp.linear.app' }]]);
+  });
+
+  it('checks the saved link before turning it on when no check answered, and waits for a second tap when sign-ins finish elsewhere', async () => {
+    let checks = 0;
+    serve({ page: view({ address: works.serverUrl }), check: { ...works, tokenHost: 'codes.elsewhere.example', tokenElsewhere: true } });
+    const answers = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'POST' && ++checks === 1 ? Promise.reject(new Error('offline')) : answers(url, init)));
+    await open();
+    await screen.findByTestId('connect-unchecked');
+    await click('connect-straight');
+    expect(await screen.findByTestId('connect-elsewhere')).toHaveTextContent('codes.elsewhere.example');
+    expect(sent('PUT')).toEqual([]);
+    await click('connect-straight');
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: works.serverUrl, tokenHost: 'codes.elsewhere.example' }]]);
+  });
+
+  it('says “Not working” and why when a finished check of the saved link finds no sign-in', async () => {
+    serve({ page: view({ on: true, address: works.serverUrl }), check: { status: 'none', reason: 'no_sign_in' } });
+    await open();
+    expect(await screen.findByTestId('connect-status')).toHaveTextContent(connectWords.notWorking);
+    expect(screen.getByTestId('connect-problem')).toHaveTextContent(connectWords.noSignIn('Linear'));
+    expect(screen.queryByTestId('connect-unchecked')).toBeNull();
+  });
+
+  /** The page's server with every check after the first `answered` held back until it is let go. */
+  const holdChecks = (answered: number) => {
+    const held: (() => void)[] = [];
+    const answers = fetchMock.getMockImplementation()!;
+    let checks = 0;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) =>
+      init?.method === 'POST' && ++checks > answered ? new Promise((resolve) => held.push(() => resolve(answers(url, init)))) : answers(url, init));
+    return () =>
+      act(async () => {
+        held.splice(0).forEach((go) => go());
+      });
+  };
+
+  it('keeps Composio when it is picked while a new link is still being checked', async () => {
+    const other = 'https://mcp.linear.app/other';
+    serve({ page: view({ on: true, address: works.serverUrl }), check: { ...works, serverUrl: other } });
+    const letGo = holdChecks(1);
+    // The save of Composio stays under way too, so nothing is read again before the older check answers
+    const held = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'PUT' ? new Promise(() => {}) : held(url, init)));
+    await open();
+    await click('connect-change');
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: other } });
+    await click('connect-use');
+    await click('connect-composio');
+    await letGo();
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: false }]]);
+    expect(screen.queryByTestId('connect-error')).toBeNull();
+  });
+
+  it('drops a link waiting for “Use it anyway” when Composio is picked', async () => {
+    serve({ page: view(), put: (body) => (body.acceptInsecure ? { body: {} } : { status: 409, body: { code: 'insecure' } }) });
+    await open();
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: works.serverUrl } });
+    await click('connect-use');
+    expect(screen.getByTestId('connect-anyway')).toBeInTheDocument();
+    await click('connect-composio');
+    expect(screen.queryByTestId('connect-anyway')).toBeNull();
+    expect(screen.queryByTestId('connect-error')).toBeNull();
+    expect(sent('PUT')).toHaveLength(1);
+  });
+
+  it('does not say there is nothing to set up where a super admin has to', async () => {
+    const said = () => screen.queryAllByText(connectWords.nothingToRenew).length;
+    serve({ page: view({ address: works.serverUrl }) });
+    await open();
+    expect(said()).toBe(2);
+    cleanup();
+    serve({ page: view({ on: true, address: works.serverUrl, typedIn: true, readyMadeNeedsSetup: true }) });
+    await open();
+    expect(said()).toBe(0);
+  });
+
+  it('does not turn a saved link on when Composio is picked again while it is being checked', async () => {
+    serve({ page: view({ address: works.serverUrl }) });
+    let checks = 0;
+    const answers = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'POST' && ++checks === 1 ? Promise.reject(new Error('offline')) : answers(url, init)));
+    await open();
+    await screen.findByTestId('connect-unchecked');
+    const letTapGo = holdChecks(0);
+    await click('connect-straight');
+    await click('connect-composio');
+    await letTapGo();
+    expect(sent('PUT')).toEqual([]);
+    expect(screen.getByTestId('connect-composio')).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('still turns the saved link on when its card is tapped twice', async () => {
+    serve({ page: view({ address: works.serverUrl }) });
+    let checks = 0;
+    const answers = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'POST' && ++checks === 1 ? Promise.reject(new Error('offline')) : answers(url, init)));
+    await open();
+    await screen.findByTestId('connect-unchecked');
+    const letGo = holdChecks(0);
+    await click('connect-straight');
+    await click('connect-straight');
+    await letGo();
+    expect(sent('PUT')).toHaveLength(1);
+  });
+
+  it('still saves a first link when its card is tapped while the link is checked', async () => {
+    serve({ page: view() });
+    await open();
+    const letGo = holdChecks(0);
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'mcp.linear.app/mcp' } });
+    await click('connect-use');
+    await click('connect-straight');
+    await letGo();
+    expect(sent('PUT')).toHaveLength(1);
+  });
+
+  describe('for a reader whose browser is in Arabic', () => {
+    let language: jest.SpyInstance;
+    beforeEach(() => {
+      language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-KW');
+    });
+    afterEach(() => language.mockRestore());
+
+    it('is in Arabic, right to left, and checks an unanswered saved link again without saving', async () => {
+      let checks = 0;
+      serve({ page: view({ on: true, address: works.serverUrl }) });
+      const answers = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'POST' && ++checks === 1 ? Promise.reject(new Error('offline')) : answers(url, init)));
+      await open();
+      expect(screen.getByTestId('app-connect-page')).toHaveAttribute('dir', 'rtl');
+      expect(await screen.findByTestId('connect-unchecked')).toHaveTextContent(connectWordsAr.checkFailed);
+      await click('connect-recheck');
+      expect(await screen.findByTestId('connect-status')).toHaveTextContent(connectWordsAr.working);
+      expect(screen.getByTestId('connect-straight')).toHaveAttribute('aria-checked', 'true');
+      expect(sent('PUT')).toEqual([]);
+    });
+
+    it('says a finished check’s problem and a refused save in Arabic', async () => {
+      serve({ page: view({ on: true, address: works.serverUrl }), check: { status: 'none', reason: 'no_sign_in' } });
+      await open();
+      expect(await screen.findByTestId('connect-status')).toHaveTextContent(connectWordsAr.notWorking);
+      expect(screen.getByTestId('connect-problem')).toHaveTextContent(connectWordsAr.noSignIn('Linear'));
+      fetchMock.mockReset();
+      serve({ put: () => ({ status: 422, body: { reason: 'own_list', message: 'Linear is already on your own list of App links.' } }) });
+      cleanup();
+      await open();
+      fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'mcp.linear.app/mcp' } });
+      await click('connect-use');
+      expect(screen.getByTestId('connect-error')).toHaveTextContent(connectWordsAr.refusals.own_list('Linear'));
+    });
   });
 
   it('shows the link found for a typed website, and uses it only on the next tap', async () => {
@@ -220,6 +383,26 @@ describe('How an App’s accounts connect', () => {
     await click('connect-use');
     await click('connect-keep-composio');
     expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: false }]]);
+  });
+
+  it.each([false, true])('cannot go back to Composio while codes are being saved (own sign-in on: %s)', async (on) => {
+    serve({
+      page: view(on ? { on, address: works.serverUrl } : {}),
+      check: { ...works, status: 'register', serverUrl: 'https://mcp.pearlcrm.example/mcp', tokenHost: 'auth.pearlcrm.example', developerUrl: null, help: 'sealed-token' },
+    });
+    const answers = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'PUT' ? new Promise(() => {}) : answers(url, init)));
+    await open();
+    if (on) await click('connect-change');
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'https://mcp.pearlcrm.example/mcp' } });
+    await click('connect-use');
+    await click('connect-paste');
+    fireEvent.change(screen.getByTestId('connect-client-id'), { target: { value: 'the-id' } });
+    await click('connect-save-codes');
+    expect(screen.getByTestId('connect-keep-composio')).toBeDisabled();
+    await click('connect-keep-composio');
+    expect(sent('PUT')).toHaveLength(1);
+    expect(screen.getByTestId('connect-register')).toBeInTheDocument();
   });
 
   it('opens the steps when saving finds the App registers nobody, though its check said it would', async () => {

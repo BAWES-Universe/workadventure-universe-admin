@@ -105,20 +105,25 @@ export async function listCatalogForAdmin(): Promise<CatalogAdminView[]> {
 
 export async function addCatalogEntry(input: z.infer<typeof catalogEntrySchema>): Promise<CatalogAdminView | 'taken'> {
   try {
-    const entry = await prisma.appCatalogEntry.create({
-      data: {
-        key: input.key,
-        name: input.name,
-        blurb: input.blurb,
-        icon: input.icon,
-        serverUrl: input.serverUrl,
-        authType: input.authType,
-        authConfig: input.authConfig ? encryptApiKey(input.authConfig) : null,
-        headers: input.headers ?? undefined,
-        enabled: input.enabled,
-        sortOrder: input.sortOrder,
-      },
-    });
+    // A row of an App's own sign-in with no address is only an off choice saved before anything was set up: it is on no list, so it gives
+    // way to the entry. In one step, so that a first save still asking the address finds the key held and leaves the entry as it is
+    const [, entry] = await prisma.$transaction([
+      prisma.appCatalogEntry.deleteMany({ where: { key: input.key, ownSignIn: true, serverUrl: '' } }),
+      prisma.appCatalogEntry.create({
+        data: {
+          key: input.key,
+          name: input.name,
+          blurb: input.blurb,
+          icon: input.icon,
+          serverUrl: input.serverUrl,
+          authType: input.authType,
+          authConfig: input.authConfig ? encryptApiKey(input.authConfig) : null,
+          headers: input.headers ?? undefined,
+          enabled: input.enabled,
+          sortOrder: input.sortOrder,
+        },
+      }),
+    ]);
     return adminView(entry);
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return 'taken';

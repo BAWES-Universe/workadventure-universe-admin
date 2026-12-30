@@ -1,6 +1,6 @@
 'use client';
 
-import React, { use, useCallback, useEffect, useRef, useState } from 'react';
+import React, { use, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Bell, Check, CircleDollarSign, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -9,7 +9,7 @@ import { Radio } from '@/components/ui/choice';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { LoadError, LoadingRows } from '../../../components/ds';
 import styles from '../../../components/ds/ds.module.css';
-import { connectWords as words } from '@/lib/app-demand-words';
+import { connectWords, connectWordsAr, type ConnectWords, type RefusalReason } from '@/lib/app-demand-words';
 import type { ConnectCheck, ConnectPageView } from '@/lib/app-connect-page';
 
 type View = ConnectPageView & { brick: { name: string; playUrl: string } | null };
@@ -20,8 +20,16 @@ type Register = { serverUrl: string; developerUrl: string | null; help: string; 
 
 const shown = (address: string) => address.replace(/^https:\/\//i, '').replace(/\/$/, '');
 const hostOf = (address: string) => shown(address).split('/')[0];
-/** "today, 9:14 AM": when this page checked the address, in the reader's clock */
-const checkedWhen = (at: string) => `today, ${new Date(at).toLocaleTimeString('en', { hour: 'numeric', minute: '2-digit' })}`;
+const onLanguageChange = (changed: () => void) => {
+  window.addEventListener('languagechange', changed);
+  return () => window.removeEventListener('languagechange', changed);
+};
+
+/** The page's words in the reader's browser language: Arabic, right to left, or English. */
+function useWords(): { words: ConnectWords; lang: 'ar' | 'en'; dir: 'rtl' | 'ltr' } {
+  const arabic = useSyncExternalStore(onLanguageChange, () => navigator.language.startsWith('ar'), () => false);
+  return arabic ? { words: connectWordsAr, lang: 'ar', dir: 'rtl' } : { words: connectWords, lang: 'en', dir: 'ltr' };
+}
 
 async function call(path: string, init?: { method: string; body: unknown }): Promise<Response> {
   const { authenticatedFetch } = await import('@/lib/client-auth');
@@ -31,6 +39,9 @@ async function call(path: string, init?: { method: string; body: unknown }): Pro
 /** A super admin chooses, for one App, how new sign-ins connect: straight to the App's own MCP link, or through Composio. */
 export default function AppConnectPage({ params }: { params: Promise<{ key: string }> }) {
   const { key } = use(params);
+  const { words, lang, dir } = useWords();
+  /** "today, 9:14 AM": when this page checked the address, in the reader's clock */
+  const checkedWhen = (at: string) => words.today(new Date(at).toLocaleTimeString(lang, { hour: 'numeric', minute: '2-digit' }));
   const path = `/api/admin/apps-sign-in/${encodeURIComponent(key)}`;
   const replacePage = useReplacePage();
   const [view, setView] = useState<View | null>(null);
@@ -49,6 +60,8 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
   const addressBox = useRef<HTMLInputElement>(null);
   // Only the latest check may speak: an address changed meanwhile has its own
   const latestCheck = useRef(0);
+  // Only the latest choice may save: a check that was to be followed by a save drops it when something else was picked meanwhile
+  const latestChoice = useRef(0);
   /** The address `check` was asked about: an answer, or none, says nothing of any other */
   const [checkedAddress, setCheckedAddress] = useState<string | null>(null);
 
@@ -106,13 +119,14 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
         return false;
       }
       if (response.status === 422) {
-        const said = (await response.json().catch(() => null)) as { code?: string; developerUrl?: string | null; help?: string; message?: string } | null;
+        const said = (await response.json().catch(() => null)) as { code?: string; reason?: RefusalReason; developerUrl?: string | null; help?: string; message?: string } | null;
+        const why = said?.reason ? words.refusals[said.reason](view?.name ?? '') : (said?.message ?? words.failed);
         if (said?.code === 'changed') {
           // Looked at again now: what was shown is out of date, and the next save names where sign-ins finish today
-          setError(said.message ?? words.failed);
+          setError(why);
           setFound(null);
           await runCheck(String(body.serverUrl));
-        } else if (said?.code !== 'register' || !said.help) setError(said?.message ?? words.failed);
+        } else if (said?.code !== 'register' || !said.help) setError(why);
         else {
           // The save is what tried to register, so its answer opens the steps; the check only says where the codes will go
           const serverUrl = String(body.serverUrl);
@@ -147,8 +161,10 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
       await save({ on: true, serverUrl: found.serverUrl, tokenHost: found.tokenHost });
       return;
     }
+    const mine = ++latestChoice.current;
     const result = await runCheck(address);
-    if (!result) return setError(words.failed);
+    if (mine !== latestChoice.current) return;
+    if (!result) return setError(words.checkFailed);
     if (result.status === 'register') return setRegister({ serverUrl: result.serverUrl, developerUrl: result.developerUrl, help: result.help });
     if (result.status !== 'works') return;
     const looked = shown(result.serverUrl) !== shown(address);
@@ -162,8 +178,8 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
 
   if (failed || !view) {
     return (
-      <div className="grid gap-6" data-testid="app-connect-page">
-        {failed === 'missing' ? <p className="text-sm text-muted-foreground" data-testid="connect-missing">{words.notFound}</p> : failed ? <LoadError label="the App" retry={load} /> : <LoadingRows label="the App" rows={3} />}
+      <div className="grid gap-6" lang={lang} dir={dir} data-testid="app-connect-page">
+        {failed === 'missing' ? <p className="text-sm text-muted-foreground" data-testid="connect-missing">{words.notFound}</p> : failed ? <LoadError label="the App" said={words.loadFailed} again={words.tryAgain} retry={load} /> : <LoadingRows label="the App" said={words.loading} rows={3} />}
       </div>
     );
   }
@@ -188,14 +204,29 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
   const pickStraight = () => {
     if (saving || straightPicked) return;
     if (!view.address) return addressBox.current?.focus();
-    void save({ on: true, serverUrl: view.address });
+    // A tap that starts nothing must leave the save already on its way alone
+    if (checking) return;
+    const mine = ++latestChoice.current;
+    const turnOnAt = (at: { tokenHost: string }) => void save({ on: true, serverUrl: view.address, tokenHost: at.tokenHost });
+    // Turned on only with where sign-ins finish: from the check on screen, or one made now. One that finishes at another site is shown
+    // first and used by the next tap
+    if (check && check.status !== 'none' && check.serverUrl === view.address) return turnOnAt(check);
+    void runCheck(view.address).then((result) => {
+      if (mine === latestChoice.current && result && result.status !== 'none' && !result.tokenElsewhere) turnOnAt(result);
+    });
   };
   const pickReadyMade = () => {
-    if (!saving && straightPicked) void save({ on: false });
+    // Picked even when it already is: a check still under way must not turn the other on after it
+    latestChoice.current += 1;
+    if (saving) return;
+    // A link waiting for "Use it anyway" is the other choice: it goes with it
+    setInsecure(null);
+    setError(null);
+    if (straightPicked) void save({ on: false });
   };
 
   return (
-    <div className="grid min-w-0 gap-5" data-testid="app-connect-page">
+    <div className="grid min-w-0 gap-5" lang={lang} dir={dir} data-testid="app-connect-page">
       <header className="flex flex-wrap items-center gap-4">
         <AppPicture name={app} logo={view.logo} />
         <div className="grid min-w-0 flex-1 gap-0.5">
@@ -241,7 +272,8 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
             <Choice picked={straightPicked} title={words.straight(app)} line={words.straightLine(app)} onPick={pickStraight} disabled={saving} testId="connect-straight">
               <ul className="grid gap-2 text-sm">
                 <Fact>{words.costsNothing}</Fact>
-                <Fact>{words.nothingToRenew}</Fact>
+                {/* Not said of an App a super admin registers at and brings codes back from */}
+                {!view.typedIn && check?.status !== 'register' && <Fact>{words.nothingToRenew}</Fact>}
               </ul>
               <div className="grid gap-2 border-t pt-3">
                 {asking ? (
@@ -274,10 +306,13 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
                   </form>
                 ) : (
                   <>
-                    <p className="text-sm font-semibold [overflow-wrap:anywhere]" dir="ltr" data-testid="connect-link">{shown(view.address)}</p>
+                    <p className="text-sm font-semibold [overflow-wrap:anywhere]" data-testid="connect-link">
+                      <bdi dir="ltr">{shown(view.address)}</bdi>
+                    </p>
                     <p className="text-xs text-muted-foreground" data-testid="connect-checked">
                       {checking ? words.checking : check?.status === 'works' ? words.checked(checkedWhen(check.checkedAt)) : ''}
                     </p>
+                    {!view.on && check && check.status !== 'none' && check.tokenElsewhere && <p className="text-sm text-amber-400 [overflow-wrap:anywhere]" data-testid="connect-elsewhere">{words.elsewhere(check.tokenHost)}</p>}
                     <div>
                       <button type="button" className="min-h-11 text-sm font-semibold text-primary" onClick={() => setEditing(true)} data-testid="connect-change">
                         {words.changeLink}
@@ -298,7 +333,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
             <Choice picked={!straightPicked} title={words.composio} line={words.composioLine} onPick={pickReadyMade} disabled={saving} testId="connect-composio">
               <ul className="grid gap-2 text-sm">
                 <Fact icon={<CircleDollarSign size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-amber-400" />}>{words.eachUse}</Fact>
-                <Fact>{words.nothingToRenew}</Fact>
+                {!view.readyMadeNeedsSetup && <Fact>{words.nothingToRenew}</Fact>}
                 {view.actions && <Fact>{view.actions === 'changes' ? words.changes : words.reads}</Fact>}
               </ul>
               <div className="grid gap-1 border-t pt-3">
@@ -411,12 +446,13 @@ function RegisterFirst({ view, register, at, checking, problem, onCheckAgain, sa
   onKeep: () => void;
 }) {
   const app = view.name;
+  const { words } = useWords();
   const [copied, setCopied] = useState(false);
   const [pasting, setPasting] = useState(false);
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
   const given = view.register;
-  const all = [`Name: ${given.name}`, given.logo && `Logo: ${given.logo}`, given.returnAddress && `Return address: ${given.returnAddress}`].filter(Boolean).join('\n');
+  const all = [words.nameLine(given.name), given.logo && words.logoLine(given.logo), given.returnAddress && words.returnLine(given.returnAddress)].filter(Boolean).join('\n');
 
   const copy = async () => {
     try {
@@ -508,7 +544,7 @@ function RegisterFirst({ view, register, at, checking, problem, onCheckAgain, sa
         </div>
       )}
       <div>
-        <button type="button" className="min-h-11 text-sm font-semibold text-primary" onClick={onKeep} data-testid="connect-keep-composio">{words.keepReadyMade}</button>
+        <button type="button" className="min-h-11 text-sm font-semibold text-primary" onClick={onKeep} disabled={saving} data-testid="connect-keep-composio">{words.keepReadyMade}</button>
       </div>
     </section>
   );

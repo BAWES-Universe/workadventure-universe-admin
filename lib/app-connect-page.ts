@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { connectedState } from '@/lib/app-connections';
-import { codesEnded } from '@/lib/app-codes-ended';
+import { codesEnded, typedInByHand } from '@/lib/app-codes-ended';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { readOwnSignIn, type OwnSignInView } from '@/lib/app-own-sign-in';
 import { sealRegisterHelp, universeToRegister } from '@/lib/app-register-help';
@@ -29,6 +29,10 @@ export interface ConnectPageView extends OwnSignInView {
   actions: 'changes' | 'reads' | null;
   /** The ready-made way can be picked and is up. */
   readyMadeOn: boolean;
+  /** The ready-made way wants a one-time setup by a super admin first. */
+  readyMadeNeedsSetup: boolean;
+  /** The App's own sign-in runs on codes a super admin typed in. */
+  typedIn: boolean;
   /** The App stopped accepting the codes a super admin gave it: new ones are asked for here. */
   codesEnded: { developerUrl: string | null; help: string } | null;
   /** What an App that wants Universe to register first is given. */
@@ -60,8 +64,9 @@ async function readyMadeActions(key: string): Promise<'changes' | 'reads' | null
 export async function readConnectPage(key: string, now: Date = new Date()): Promise<ConnectPageView | null> {
   const [view, app] = await Promise.all([readOwnSignIn(key), resolveApp(key)]);
   if (!view || !app || !view.available) return null;
-  const [connected, uses, actions, kept] = await Promise.all([connectedPeople(key), usesThisMonth(key, now), readyMadeActions(key), prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, ownSignInOn: true }, select: { authConfig: true } })]);
-  const ended = await codesEnded(key, kept?.authConfig ?? null);
+  const [connected, uses, actions, kept] = await Promise.all([connectedPeople(key), usesThisMonth(key, now), readyMadeActions(key), prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true }, select: { authConfig: true } })]);
+  // Codes typed in are kept while the sign-in is off, and used again when it is turned on; that they ended is said only while it is on
+  const ended = view.on ? await codesEnded(key, kept?.authConfig ?? null) : null;
   return {
     ...view,
     logo: app.logoUrl ? logoPath(key) : null,
@@ -69,6 +74,8 @@ export async function readConnectPage(key: string, now: Date = new Date()): Prom
     uses,
     actions,
     readyMadeOn: adapterIsOn() && app.enabled,
+    readyMadeNeedsSetup: app.connect === 'setup',
+    typedIn: typedInByHand(kept?.authConfig ?? null),
     codesEnded: ended ? { ...ended, help: sealRegisterHelp(key, ended.developerUrl) } : null,
     register: universeToRegister(),
   };
@@ -104,8 +111,11 @@ function looksLikeALink(typed: string): boolean {
   }
 }
 
-/** Checks a website or MCP link for an App, without registering anything or saving anything. */
-export async function checkConnectAddress(key: string, typed: string, now: Date = new Date()): Promise<ConnectCheck | null> {
+/**
+ * Checks a website or MCP link for an App, without registering anything or saving anything. 'unavailable' when something it had to ask did
+ * not answer: then nothing is said about the address.
+ */
+export async function checkConnectAddress(key: string, typed: string, now: Date = new Date()): Promise<ConnectCheck | 'unavailable' | null> {
   const app = await resolveApp(key);
   if (!app) return null;
   let serverUrl = typed.trim();
@@ -121,17 +131,24 @@ export async function checkConnectAddress(key: string, typed: string, now: Date 
   }
   if (!createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'none' }).success) return { status: 'none', reason: 'not_public' };
 
-  let found = await signInOf(serverUrl, fetcher).catch(() => null);
+  let unreachable = false;
+  const signInAt = (address: string) =>
+    signInOf(address, fetcher, { onUnreachable: () => (unreachable = true) }).catch(() => {
+      unreachable = true;
+      return null;
+    });
+  let found = await signInAt(serverUrl);
   // A page of a website has a path too (/pricing): with no sign-in there, the site's link is looked for
   if (!found && !saved && !searched) {
     const link = await findMcpLink(serverUrl);
     if (link.status === 'found' && link.foundBy !== 'given') {
       if (link.auth === 'key') return { status: 'none', reason: 'takes_key' };
       serverUrl = link.serverUrl;
-      found = await signInOf(serverUrl, fetcher).catch(() => null);
+      unreachable = false;
+      found = await signInAt(serverUrl);
     }
   }
-  if (!found) return { status: 'none', reason: 'no_sign_in' };
+  if (!found) return unreachable ? 'unavailable' : { status: 'none', reason: 'no_sign_in' };
 
   const at = { serverUrl, tokenHost: new URL(found.tokenUrl).host, tokenElsewhere: !sameSite(found.authorizeUrl, found.tokenUrl), checkedAt: now.toISOString() };
   const kept = await prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, serverUrl, authConfig: { not: null } } });

@@ -1,4 +1,4 @@
-import { findSignIn, registerClient, type DiscoveryFetch, type FoundSignIn } from '@/lib/mcp/oauth-discovery';
+import { findSignIn, issuerTokenAddress, registerClient, type DiscoveryFetch, type FoundSignIn } from '@/lib/mcp/oauth-discovery';
 import { sameSite } from '@/lib/mcp/sites';
 
 /** The issuer an address names for its sign-in, and the page it names for developers. */
@@ -12,6 +12,13 @@ const at = (said: Record<string, unknown>): DiscoveryFetch => async (url) => {
   return new Response('', { status: 401 });
 };
 const find = (said: Record<string, unknown>) => findSignIn('https://mcp.acme.com/mcp', at(said));
+
+describe('an issuer’s own page', () => {
+  it('that arrives whole and says nothing counts as an answer, not as one that was cut off', async () => {
+    const empty: DiscoveryFetch = async () => json(null);
+    expect(await issuerTokenAddress('https://id.acme.com', 'https://acme.com/token', empty)).toBe('none');
+  });
+});
 
 describe('the name a sign-in gives itself', () => {
   it.each([
@@ -51,6 +58,51 @@ describe('the name a sign-in gives itself', () => {
 
   it('missing: nothing is kept', async () => {
     expect((await find({}))?.issuer).toBeNull();
+  });
+});
+
+describe('a sign-in that could not be asked', () => {
+  const unreached = async (fetcher: DiscoveryFetch) => {
+    let told = false;
+    const found = await findSignIn('https://mcp.acme.com/mcp', fetcher, { onUnreachable: () => (told = true) });
+    return { found, told };
+  };
+
+  it.each([500, 503, 429, 408])('is told apart from none when the answer is %s', async (status) => {
+    expect(await unreached(async () => new Response('', { status }))).toEqual({ found: null, told: true });
+  });
+
+  it('is told apart from none when nothing answers', async () => {
+    expect(await unreached(async () => Promise.reject(new Error('offline')))).toEqual({ found: null, told: true });
+  });
+
+  it('is told of a sign-in whose own page was not reached', async () => {
+    const own = at({ issuer: 'https://accounts.third.example' });
+    const { found, told } = await unreached(async (url, init) => (url.startsWith('https://accounts.third.example/') ? new Response('', { status: 503 }) : own(url, init)));
+    expect(found).toMatchObject({ issuer: null });
+    expect(told).toBe(true);
+  });
+
+  const stops = () => new Response(new ReadableStream({ pull: (control) => control.error(new TypeError('terminated')) }), { status: 200 });
+
+  it.each([
+    ['its own page', 'https://accounts.third.example/'],
+    ['the page that describes it', 'https://mcp.acme.com/.well-known/'],
+  ])('is told of an answer from %s that stops while it is read', async (_what, at_) => {
+    const own = at({ issuer: 'https://accounts.third.example' });
+    const { told } = await unreached(async (url, init) => (url.startsWith(at_) ? stops() : own(url, init)));
+    expect(told).toBe(true);
+  });
+
+  it('is not said of a page that arrives whole and is something else', async () => {
+    const own = at({ issuer: 'https://accounts.third.example' });
+    const { found, told } = await unreached(async (url, init) => (url.startsWith('https://accounts.third.example/') ? new Response('<html></html>', { status: 200 }) : own(url, init)));
+    expect(found).toMatchObject({ issuer: null });
+    expect(told).toBe(false);
+  });
+
+  it('is not said of an address that answers it has none', async () => {
+    expect(await unreached(async () => new Response('', { status: 404 }))).toEqual({ found: null, told: false });
   });
 });
 

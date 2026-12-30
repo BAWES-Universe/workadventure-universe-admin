@@ -30,10 +30,13 @@ function allHttps(serverUrl: string, authConfig: string | null): boolean {
 /** Whether an App can be given its own sign-in: one that needs a sign-in. GitHub signs in through Universe's own GitHub App, which has its own panel. */
 export const canSignInItsOwnWay = (app: { key: string; baseConnect: string }): boolean => app.key !== 'github' && app.baseConnect !== 'none';
 
+/** A row with no address is only an off choice made before anything was saved: that App never had its own sign-in. */
+const HAS_OR_HAD = { ownSignIn: true, serverUrl: { not: '' } };
+
 /** Of these App keys, the ones that have their own sign-in now, or had it (`on: false`). */
 export async function ownSignIns(keys: readonly string[]): Promise<Map<string, OwnSignIn>> {
   if (keys.length === 0) return new Map();
-  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, key: { in: [...keys] } }, select: { key: true, serverUrl: true, ownSignInOn: true, authConfig: true } });
+  const entries = await prisma.appCatalogEntry.findMany({ where: { ...HAS_OR_HAD, key: { in: [...keys] } }, select: { key: true, serverUrl: true, ownSignInOn: true, authConfig: true } });
   return new Map(entries.map((entry) => [entry.key, { on: entry.ownSignInOn, serverUrl: entry.serverUrl, secure: allHttps(entry.serverUrl, entry.authConfig) }]));
 }
 
@@ -45,12 +48,12 @@ export function ownSignInWords(own: OwnSignIn | undefined): { host: string; secu
 
 /** Whether this App key has (or had) its own sign-in. */
 export async function hasOwnSignIn(key: string): Promise<boolean> {
-  return (await prisma.appCatalogEntry.count({ where: { key, ownSignIn: true } })) > 0;
+  return (await prisma.appCatalogEntry.count({ where: { ...HAS_OR_HAD, key } })) > 0;
 }
 
 /** Every App that has its own sign-in, on or off. */
 export async function ownSignInAppKeys(): Promise<Set<string>> {
-  return new Set((await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true }, select: { key: true } })).map((entry) => entry.key));
+  return new Set((await prisma.appCatalogEntry.findMany({ where: HAS_OR_HAD, select: { key: true } })).map((entry) => entry.key));
 }
 
 /** Every App that has its own sign-in on now. */

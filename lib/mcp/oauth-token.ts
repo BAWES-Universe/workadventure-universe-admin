@@ -36,6 +36,8 @@ export interface McpOAuthConfig {
    * and takes them back until then.
    */
   next?: McpOAuthConfig | null;
+  /** Only inside `next`: the App moved its address, and the connection moves there when this sign-in succeeds. */
+  serverUrl?: string;
   /** An App's own sign-in: this connection was signed in once, and a changed setup has since taken its place. */
   signedInBefore?: boolean;
   [key: string]: unknown;
@@ -49,6 +51,9 @@ export interface ClientCredentials {
 
 /** What a new sign-in is made with: the setup waiting for it, when there is one. */
 export const setupForSignIn = <T extends { next?: unknown }>(config: T): T => (config.next && typeof config.next === 'object' ? (config.next as T) : config);
+
+/** The address a waiting setup moves its connection to. Only `next` says it: a `serverUrl` anywhere else in the settings is not one. */
+export const movingTo = (config: { next?: unknown }): string | null => (config.next as { serverUrl?: string } | null | undefined)?.serverUrl ?? null;
 
 /**
  * Says who the client is at a token address: the secret as a Basic header when the App takes only that (RFC 6749 2.3.1), else in the
