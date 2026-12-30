@@ -952,6 +952,13 @@ export async function reconcileRun(runId: string, ctx: Ctx): Promise<void> {
         await settleProvider({ ...run, state: 'failed' }, tx, asNumber(run.topMicros), 'estimated', now);
         console.error('[Instant] Released a run unconfirmed: the log could not be reached for', limits.unreachableWaitMinutes, 'minutes. Run', run.id);
       }
+      // A finished run whose person's side is already closed has only our own cost open. Once both its wait for the charge and the wait
+      // for an unreachable log are over, that cost is closed as the estimate: an outage must not keep it open for ever
+      const onlyOurCostOpen = (run.state === 'succeeded' || run.state === 'failed') && run.providerState === 'pending' && run.customerState !== 'held';
+      if (onlyOurCostOpen && waitedPast(run.sentAt ?? run.createdAt, limits.unreachableWaitMinutes) && (!run.checkAfter || now >= run.checkAfter)) {
+        await settleProvider(run, tx, asNumber(run.topMicros), 'estimated', now);
+        console.error('[Instant] Booked a run’s cost as the estimate: the log could not be reached. Run', run.id);
+      }
       return;
     }
     const line = looked.line;

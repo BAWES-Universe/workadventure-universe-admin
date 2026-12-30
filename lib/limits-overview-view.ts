@@ -53,7 +53,7 @@ export interface LimitsOverview {
 
 export const SHARED_NAME: Record<SharedKey, string> = { apps: 'Apps', computers: 'Computers', voice: 'Voice', gifts: 'Gifts and extra' };
 
-/** "61% used", "Not set", or "Stopped" for a limit of 0. Never says 100% while something is left. */
+/** "61% used", "Not set", or "Set to 0" for a limit of 0. Never says 100% while something is left. */
 export function sharedState(row: SharedLimit): { words: string; share: number | null } {
   if (row.limit === null) return { words: 'Not set', share: null };
   if (row.limit === 0) return { words: 'Set to 0', share: null };
