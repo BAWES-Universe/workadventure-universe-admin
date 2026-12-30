@@ -189,6 +189,8 @@ function hostOf(address: string): string {
 
 const ACCESS: AddedAccess[] = ['signin', 'own_key', 'universe'];
 
+const newRequestId = (): string => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+
 /** The sheet: `app` is null to add one. */
 export function AddedAppSheet({ open, app, onClose, onSaved }: { open: boolean; app: AddedAppView | null; onClose: () => void; onSaved: () => Promise<unknown> }) {
   // While a save or a removal is on its way the sheet stays: closed, it would look dropped when it may well happen
@@ -215,6 +217,9 @@ export function AddedAppSheet({ open, app, onClose, onSaved }: { open: boolean; 
 function Form({ app, busy, onClose, onSaved }: { app: AddedAppView | null; busy: React.RefObject<boolean>; onClose: () => void; onSaved: () => Promise<unknown> }) {
   const [serverUrl, setServerUrl] = useState(app?.serverUrl ?? '');
   const [name, setName] = useState(app?.name ?? '');
+  // The App as it was when this opened, and this Add's own id: a save never writes over a newer one, and Add sent twice makes one
+  const [revision] = useState(app?.revision);
+  const [requestId] = useState(newRequestId);
   const [company, setCompany] = useState(app?.company ?? '');
   const [blurb, setBlurb] = useState(app?.blurb ?? '');
   const [access, setAccess] = useState<AddedAccess>(app && app.access !== 'none' ? app.access : 'signin');
@@ -295,6 +300,8 @@ function Form({ app, busy, onClose, onSaved }: { app: AddedAppView | null; busy:
     if (response.ok) return true;
     const body = (await response.json().catch(() => null)) as { error?: string } | null;
     setError(body?.error ?? words.saveFailed);
+    // What is shown is no longer what is saved: the list is read again, so opening it next shows it as it is
+    if (response.status === 409) await onSaved();
     return false;
   };
 
@@ -324,7 +331,7 @@ function Form({ app, busy, onClose, onSaved }: { app: AddedAppView | null; busy:
       const done = await send(app ? `/api/admin/added-apps/${app.id}` : '/api/admin/added-apps', {
         method: app ? 'PATCH' : 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(app ? { ...shared, ...(recheck ? { recheck: true } : {}) } : { ...shared, access }),
+        body: JSON.stringify(app ? { ...shared, revision, ...(recheck ? { recheck: true } : {}) } : { ...shared, access, requestId }),
       });
       if (done) {
         await onSaved();

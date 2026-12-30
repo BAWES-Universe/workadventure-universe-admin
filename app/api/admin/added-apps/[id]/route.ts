@@ -13,7 +13,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     if (!parsed.success) return NextResponse.json({ error: 'Check what you typed and try again.' }, { status: 400 });
     const outcome = await changeApp((await params).id, parsed.data);
     if (outcome.status === 'saved') return NextResponse.json({ app: outcome.app });
-    return outcome.status === 'gone' ? gone() : NextResponse.json({ error: outcome.message }, { status: 422 });
+    return outcome.status === 'gone' ? gone() : NextResponse.json({ error: outcome.message }, { status: outcome.status === 'conflict' ? 409 : 422 });
   });
 }
 

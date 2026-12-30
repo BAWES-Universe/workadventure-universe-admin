@@ -4,7 +4,11 @@ ALTER TABLE "app_catalog_entries"
   ADD COLUMN "access" VARCHAR(12),
   ADD COLUMN "company" VARCHAR(120),
   ADD COLUMN "universe_key" TEXT,
-  ADD COLUMN "actions" JSONB;
+  ADD COLUMN "actions" JSONB,
+  ADD COLUMN "request_id" VARCHAR(64);
+
+-- One row for each tap of Add: the same Add sent again is answered with the App it made, never with a second one.
+CREATE UNIQUE INDEX "app_catalog_entries_request_id_key" ON "app_catalog_entries"("request_id");
 
 -- One row for each use of an App Universe pays for: a call id runs once, and the credit held for it is charged or given back.
 CREATE TABLE "added_app_uses" (
@@ -41,4 +45,7 @@ CREATE INDEX "added_app_given_entry_key_person_id_idx" ON "added_app_given"("ent
 
 -- A card for a paid call keeps the task it was asked in, so a restart of the bot server does not start the task over. Empty for every
 -- other card, and for the cards that were there before.
-ALTER TABLE "bot_action_requests" ADD COLUMN "task_key" VARCHAR(255);
+-- It also keeps the price the card showed, so the card says it again after a restart and the call never runs at a higher one.
+ALTER TABLE "bot_action_requests"
+  ADD COLUMN "task_key" VARCHAR(255),
+  ADD COLUMN "price_micros" INTEGER;

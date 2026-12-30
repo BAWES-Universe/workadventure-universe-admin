@@ -319,31 +319,33 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
 
       {app.key === GITHUB_APP_KEY && <GitHubAppPanel githubApp={githubApp} />}
 
-      <div className="grid gap-2" role="radiogroup" aria-label="Runs on" onKeyDown={moveBetweenRoutes}>
-        <h3 className="text-sm font-semibold">Runs on</h3>
-        {githubMade && (
-          <p className="text-xs leading-relaxed text-muted-foreground" data-testid="apps-github-runs-on-note">
-            {githubAppWords.runsOnOnly}
-          </p>
-        )}
-        {app.ownSignIn && (
-          <p className="text-xs leading-relaxed text-muted-foreground" data-testid="apps-sign-in-runs-on-note">
-            {signInWords.runsOnOnly(app.name)}
-          </p>
-        )}
-        <PickCard role="radio" tabIndex={route === 'composio' ? 0 : -1} picked={route === 'composio'} indicator={<Radio checked={route === 'composio'} />} title="Composio" onClick={() => setRoute('composio')} data-testid="apps-route-composio" />
-        <PickCard
-          role="radio"
-          tabIndex={route === 'universe' ? 0 : -1}
-          picked={route === 'universe'}
-          indicator={<Radio checked={route === 'universe'} />}
-          title="Universe"
-          description={githubMade ? githubAppWords.universeLine : app.own.ready ? (app.own.passedChecksOn ? `Our own version passed its checks on ${dayWords(app.own.passedChecksOn)}.` : undefined) : app.own.why.join(' ')}
-          disabled={universeOff}
-          onClick={() => setRoute('universe')}
-          data-testid="apps-route-universe"
-        />
-      </div>
+      {!app.added && (
+        <div className="grid gap-2" role="radiogroup" aria-label="Runs on" onKeyDown={moveBetweenRoutes}>
+          <h3 className="text-sm font-semibold">Runs on</h3>
+          {githubMade && (
+            <p className="text-xs leading-relaxed text-muted-foreground" data-testid="apps-github-runs-on-note">
+              {githubAppWords.runsOnOnly}
+            </p>
+          )}
+          {app.ownSignIn && (
+            <p className="text-xs leading-relaxed text-muted-foreground" data-testid="apps-sign-in-runs-on-note">
+              {signInWords.runsOnOnly(app.name)}
+            </p>
+          )}
+          <PickCard role="radio" tabIndex={route === 'composio' ? 0 : -1} picked={route === 'composio'} indicator={<Radio checked={route === 'composio'} />} title="Composio" onClick={() => setRoute('composio')} data-testid="apps-route-composio" />
+          <PickCard
+            role="radio"
+            tabIndex={route === 'universe' ? 0 : -1}
+            picked={route === 'universe'}
+            indicator={<Radio checked={route === 'universe'} />}
+            title="Universe"
+            description={githubMade ? githubAppWords.universeLine : app.own.ready ? (app.own.passedChecksOn ? `Our own version passed its checks on ${dayWords(app.own.passedChecksOn)}.` : undefined) : app.own.why.join(' ')}
+            disabled={universeOff}
+            onClick={() => setRoute('universe')}
+            data-testid="apps-route-universe"
+          />
+        </div>
+      )}
 
       {app.signsIn && (
         <Link href={`/admin/ai-providers/apps/${encodeURIComponent(app.key)}`} className="flex min-h-11 items-center justify-between gap-3 rounded-2xl border bg-card p-3 text-sm font-semibold" data-testid="apps-connect-link">
@@ -352,18 +354,20 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
         </Link>
       )}
 
-      <p className="rounded-2xl border bg-card p-3 text-sm leading-relaxed text-muted-foreground" data-testid="apps-sheet-note">
-        {app.ownSignIn ? (
-          signInWords.note(app.name)
-        ) : app.ownSignIn === false ? (
-          signInWords.backNote(app.name)
-        ) : (
-          <>
-            People see no change: same name, same price, same credit. New runs go to the one you pick, so what people pay stays with us.
-            {app.onOwnVersionAtMostMicros !== null && app.byRoute.composio.uses > 0 && <> The same {app.byRoute.composio.uses.toLocaleString('en')} uses would cost us at most {dollars(app.onOwnVersionAtMostMicros)} on our own version.</>} Runs already going finish where they started. You can move it back any time.
-          </>
-        )}
-      </p>
+      {!app.added && (
+        <p className="rounded-2xl border bg-card p-3 text-sm leading-relaxed text-muted-foreground" data-testid="apps-sheet-note">
+          {app.ownSignIn ? (
+            signInWords.note(app.name)
+          ) : app.ownSignIn === false ? (
+            signInWords.backNote(app.name)
+          ) : (
+            <>
+              People see no change: same name, same price, same credit. New runs go to the one you pick, so what people pay stays with us.
+              {app.onOwnVersionAtMostMicros !== null && app.byRoute.composio.uses > 0 && <> The same {app.byRoute.composio.uses.toLocaleString('en')} uses would cost us at most {dollars(app.onOwnVersionAtMostMicros)} on our own version.</>} Runs already going finish where they started. You can move it back any time.
+            </>
+          )}
+        </p>
+      )}
 
       {shown && (
         <p role="alert" className="text-sm text-destructive" data-testid="apps-sheet-error">
@@ -374,9 +378,11 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
         <Button variant="outline" className="h-11" onClick={onClose} disabled={saving}>
           Cancel
         </Button>
-        <Button className="h-11" onClick={save} disabled={saving || route === app.route} data-testid="apps-route-save">
-          Save
-        </Button>
+        {!app.added && (
+          <Button className="h-11" onClick={save} disabled={saving || route === app.route} data-testid="apps-route-save">
+            Save
+          </Button>
+        )}
       </div>
     </div>
   );

@@ -30,6 +30,8 @@ export interface AppRow {
   name: string;
   /** `instant` for an App that works without connecting anything (it takes the person's Instant Apps credit); `own` for an App on the person's own account. */
   kind: 'instant' | 'own';
+  /** An App added in Orbit with Universe's key: Universe runs it, so there is no "Runs on" to choose. */
+  added?: boolean;
   uses: number;
   people: number;
   /** What it cost us, in millionths of a dollar: the sum of the priced runs. Null when none of its runs has a price. */
@@ -94,6 +96,9 @@ export interface DemandReport {
 
 type Group = {
   key: string;
+  /** Uses of an App added in Orbit, and the name it had when used. */
+  added: boolean;
+  app_name: string | null;
   uses: bigint;
   people: number;
   cost: bigint | null;
@@ -126,7 +131,9 @@ async function appRow(key: string, name: string, group: Group | undefined): Prom
   return {
     key,
     name,
-    kind: group?.instant ? 'instant' : 'own',
+    // Nothing to connect, and a use takes the person's Instant Apps credit
+    kind: group?.instant || group?.added ? 'instant' : 'own',
+    ...(group?.added ? { added: true } : {}),
     uses: toNumber(group?.uses),
     people: group?.people ?? 0,
     costMicros: group && group.priced > 0 ? toNumber(group.cost) : null,
@@ -139,7 +146,7 @@ async function appRow(key: string, name: string, group: Group | undefined): Prom
       composio: { uses: composioUses, costMicros: group?.composio_cost == null ? null : toNumber(group.composio_cost), unpriced: group?.composio_unpriced ?? 0 },
       universe: { uses: toNumber(group?.universe_uses), costMicros: group?.universe_cost == null ? null : toNumber(group.universe_cost), unpriced: group?.universe_unpriced ?? 0 },
     },
-    route: state.route,
+    route: group?.added ? 'universe' : state.route,
     routeVersion: state.version,
     signsIn: !!listed && canSignInItsOwnWay(listed),
     ownSignIn: mine.get(key)?.on ?? null,
@@ -171,7 +178,9 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
       async (tx) => {
         // A free lookup is written with quantity 0: it is not a use, so it never counts here (the same rule as the Costs page)
         const byApp = await tx.$queryRaw<Group[]>(Prisma.sql`
-      SELECT e.detail->>'toolkit' AS key,
+      SELECT CASE WHEN e.route = 'added_app' THEN e.detail->>'entryKey' ELSE e.detail->>'toolkit' END AS key,
+        COALESCE(BOOL_OR(e.route = 'added_app'), FALSE) AS added,
+        MAX(CASE WHEN e.route = 'added_app' THEN e.detail->>'app' END) AS app_name,
         COALESCE(SUM(e.quantity), 0)::bigint AS uses,
         (COUNT(DISTINCT e.person_key))::int AS people,
         SUM(e.cost_micros)::bigint AS cost,
@@ -182,15 +191,15 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
         (COUNT(o.event_id) FILTER (WHERE o.outcome = 'failed'))::int AS failed,
         SUM(o.refunded_micros) FILTER (WHERE o.outcome = 'failed')::bigint AS refunded,
         (COUNT(o.event_id) FILTER (WHERE o.outcome = 'failed' AND o.refunded_micros IS NOT NULL))::int AS failed_refunded,
-        COALESCE(SUM(e.quantity) FILTER (WHERE COALESCE(e.detail->>'provider', 'composio') = 'composio'), 0)::bigint AS composio_uses,
-        SUM(e.cost_micros) FILTER (WHERE COALESCE(e.detail->>'provider', 'composio') = 'composio')::bigint AS composio_cost,
-        (COUNT(*) FILTER (WHERE COALESCE(e.detail->>'provider', 'composio') = 'composio' AND e.cost_micros IS NULL))::int AS composio_unpriced,
-        COALESCE(SUM(e.quantity) FILTER (WHERE e.detail->>'provider' = 'universe'), 0)::bigint AS universe_uses,
-        SUM(e.cost_micros) FILTER (WHERE e.detail->>'provider' = 'universe')::bigint AS universe_cost,
-        (COUNT(*) FILTER (WHERE e.detail->>'provider' = 'universe' AND e.cost_micros IS NULL))::int AS universe_unpriced
+        COALESCE(SUM(e.quantity) FILTER (WHERE e.route IS DISTINCT FROM 'added_app' AND COALESCE(e.detail->>'provider', 'composio') = 'composio'), 0)::bigint AS composio_uses,
+        SUM(e.cost_micros) FILTER (WHERE e.route IS DISTINCT FROM 'added_app' AND COALESCE(e.detail->>'provider', 'composio') = 'composio')::bigint AS composio_cost,
+        (COUNT(*) FILTER (WHERE e.route IS DISTINCT FROM 'added_app' AND COALESCE(e.detail->>'provider', 'composio') = 'composio' AND e.cost_micros IS NULL))::int AS composio_unpriced,
+        COALESCE(SUM(e.quantity) FILTER (WHERE (e.route = 'added_app' OR e.detail->>'provider' = 'universe')), 0)::bigint AS universe_uses,
+        SUM(e.cost_micros) FILTER (WHERE (e.route = 'added_app' OR e.detail->>'provider' = 'universe'))::bigint AS universe_cost,
+        (COUNT(*) FILTER (WHERE (e.route = 'added_app' OR e.detail->>'provider' = 'universe') AND e.cost_micros IS NULL))::int AS universe_unpriced
       FROM meter_events e LEFT JOIN app_use_outcomes o ON o.event_id = e.event_id
-      WHERE e.kind = 'app_use' AND e.quantity > 0 AND e.detail->>'toolkit' IS NOT NULL AND ${inRange}
-      GROUP BY e.detail->>'toolkit'`);
+      WHERE e.kind = 'app_use' AND e.quantity > 0 AND CASE WHEN e.route = 'added_app' THEN e.detail->>'entryKey' ELSE e.detail->>'toolkit' END IS NOT NULL AND ${inRange}
+      GROUP BY 1`);
         const all = await tx.$queryRaw<{ uses: bigint; people: number; cost: bigint; unpriced: number; estimated: number }[]>(Prisma.sql`
       SELECT COALESCE(SUM(e.quantity), 0)::bigint AS uses, (COUNT(DISTINCT e.person_key))::int AS people, COALESCE(SUM(e.cost_micros), 0)::bigint AS cost,
         (COUNT(*) FILTER (WHERE e.cost_micros IS NULL))::int AS unpriced, (COUNT(*) FILTER (WHERE e.cost_micros IS NOT NULL AND e.basis = 'estimated'))::int AS estimated
@@ -226,6 +235,7 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
   const signsInOwn = [...(await ownSignInAppKeys())];
   const names = await namesOf([...groups.map((group) => group.key), ...listed.map((app) => app.key), ...signsInOwn]);
   for (const app of listed) names.set(app.key, app.name);
+  for (const group of groups) if (group.added && group.app_name) names.set(group.key, group.app_name);
   const byKey = new Map(groups.map((group) => [group.key, group]));
   const keys = new Set<string>([...byKey.keys(), ...pickable.filter((app) => app.enabled).map((app) => app.key), ...signsInOwn]);
 

@@ -16,7 +16,20 @@ jest.mock('@/lib/mcp/outbound-guard', () => {
   return { ...real, pinnedFetch: (...args: unknown[]) => mockApp(...args), checkOutboundUrl: (...args: unknown[]) => (mockOutbound.allow ? Promise.resolve({ allowed: true }) : real.checkOutboundUrl(...args)) };
 });
 
+// The older list's sign-in App is found without any network
+jest.mock('@/lib/mcp/sign-in-of', () => {
+  const real = jest.requireActual('@/lib/mcp/sign-in-of');
+  return {
+    signInOf: (serverUrl: string, ...rest: unknown[]) => {
+      if (!serverUrl.startsWith('https://legacy-')) return real.signInOf(serverUrl, ...rest);
+      const { origin } = new URL(serverUrl);
+      return Promise.resolve({ authorizeUrl: `${origin}/authorize`, tokenUrl: `${origin}/token`, scopesSupported: null, authMethodsSupported: [], documentationUrl: null });
+    },
+  };
+});
+
 import { prisma } from '@/lib/db';
+import { demandReport } from '@/lib/app-demand';
 import { createInstantFunds, wireInstantFunds } from '@/lib/funding/instant-funds';
 import { pauseCapability, resumeCapability } from '@/lib/capability-pause';
 import { endRule, proposeRule } from '@/lib/spend-rules';
@@ -121,9 +134,25 @@ async function send(serverId: string, message: Record<string, unknown>, callId?:
   return { status: response.status, raw: body, message: body.body ? (JSON.parse(body.body) as { result: Record<string, unknown> }) : null };
 }
 
-/** Makes a song, saying the price its card showed, as the bot server does. */
-const callSong = (serverId: string, callId: string, extra: { priceMicros?: number; taskKey?: string } = { priceMicros: 400_000 }) =>
+/** Makes a song, saying the price its card showed, and sends nothing after: the answer is not said to be received. */
+const askSong = (serverId: string, callId: string, extra: { priceMicros?: number; taskKey?: string } = { priceMicros: 400_000 }) =>
   send(serverId, { jsonrpc: '2.0', id: callId, method: 'tools/call', params: { name: offeredName(appKey, 'make_song'), arguments: { prompt: 'rain' } } }, callId, extra);
+
+/** The bot server's word that it has the answer of a call. */
+const received = (serverId: string, callId: string) => send(serverId, { jsonrpc: '2.0', method: 'universe/received' }, callId);
+
+/** Makes a song as the bot server does: a paid answer that arrives is said to have arrived. */
+async function callSong(serverId: string, callId: string, extra: { priceMicros?: number; taskKey?: string } = { priceMicros: 400_000 }) {
+  const result = await askSong(serverId, callId, extra);
+  if (result.status === 200 && extra.priceMicros) await received(serverId, callId);
+  return result;
+}
+
+/** Changes the added App as a super admin who just opened it would. */
+async function change(body: Record<string, unknown>, id = appId) {
+  const row = await prisma.appCatalogEntry.findUniqueOrThrow({ where: { id }, select: { updatedAt: true } });
+  return changeAdded(request(`/api/admin/added-apps/${id}`, { method: 'PATCH', body: { revision: row.updatedAt.toISOString(), ...body } }), params({ id }));
+}
 const textOf = (result: { message: { result: Record<string, unknown> } | null }) => ((result.message?.result.content ?? []) as { text: string }[]).map((part) => part.text).join(' ');
 
 /** What the person's Instant Apps credit has been charged and what is still held. */
@@ -187,7 +216,7 @@ run('Apps added from Orbit, in a real database', () => {
 
   test('every action needs a price before it is saved, and the key is never read back', async () => {
     asBoss();
-    const body = { name: APP_NAME, company: 'Example Studio', blurb: 'Songs from a description', serverUrl: ADDRESS, access: 'universe', key: SECRET };
+    const body = { requestId: randomUUID(), name: APP_NAME, company: 'Example Studio', blurb: 'Songs from a description', serverUrl: ADDRESS, access: 'universe', key: SECRET };
     const half = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { ...body, prices: { make_song: 400_000 } } }));
     expect(half.status).toBe(422);
     const added = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { ...body, prices: { make_song: 400_000, list_songs: 0 } } }));
@@ -295,7 +324,7 @@ run('Apps added from Orbit, in a real database', () => {
   test('a price higher than their credit runs nothing', async () => {
     const grant = await prisma.botMcpServer.findFirstOrThrow({ where: { botId: brick, connection: { catalogKey: appKey } } });
     asBoss();
-    const raised = await changeAdded(request(`/api/admin/added-apps/${appId}`, { method: 'PATCH', body: { prices: { make_song: 100_000_000 } } }), params({ id: appId }));
+    const raised = await change({ prices: { make_song: 100_000_000 } });
     expect(raised.status).toBe(200);
     // A higher price asks again: the policy moved on, so a yes given before counts no more
     expect((await prisma.botMcpServer.findUniqueOrThrow({ where: { id: grant.id } })).policyRevision).toBeGreaterThan(grant.policyRevision);
@@ -306,7 +335,7 @@ run('Apps added from Orbit, in a real database', () => {
     expect(await money()).toEqual({ held: 0, charged: 400_000 });
     expect(await prisma.addedAppUse.count({ where: { callId: `poor-${tag}` } })).toBe(0);
     asBoss();
-    await changeAdded(request(`/api/admin/added-apps/${appId}`, { method: 'PATCH', body: { prices: { make_song: 400_000 } } }), params({ id: appId }));
+    await change({ prices: { make_song: 400_000 } });
   });
 
   test('a use cut off before it was settled is finished by the sweep', async () => {
@@ -314,7 +343,7 @@ run('Apps added from Orbit, in a real database', () => {
       const use = await prisma.addedAppUse.create({ data: { entryKey: appKey, personId: sara, botId: brick, callId: `${id}-${tag}`, tool: 'make_song', priceMicros: 100_000, state, taskKey: `${id}-${tag}` } });
       const { getInstantFunds } = await import('@/lib/instant/funds');
       await getInstantFunds().reserve({ key: `added:${use.id}`, personId: sara, amountMicros: 100_000, botId: brick, charge: { class: 'instant', route: 'added_app', provider: appKey } });
-      await prisma.$executeRawUnsafe(`UPDATE added_app_uses SET updated_at = now() - interval '${age} minutes' WHERE id = '${use.id}'`);
+      await prisma.$executeRawUnsafe(`UPDATE added_app_uses SET updated_at = (now() AT TIME ZONE 'utc') - interval '${age} minutes' WHERE id = '${use.id}'`);
       return use.id;
     };
     const before = await money();
@@ -330,7 +359,7 @@ run('Apps added from Orbit, in a real database', () => {
   const grantOf = () => prisma.botMcpServer.findFirstOrThrow({ where: { botId: brick, connection: { catalogKey: appKey } } });
   const setPrices = async (prices: Record<string, number>) => {
     asBoss();
-    expect((await changeAdded(request(`/api/admin/added-apps/${appId}`, { method: 'PATCH', body: { prices } }), params({ id: appId }))).status).toBe(200);
+    expect((await change({ prices })).status).toBe(200);
   };
   const recordOf = (callId: string) => prisma.addedAppUse.findFirst({ where: { callId } });
 
@@ -436,7 +465,7 @@ run('Apps added from Orbit, in a real database', () => {
     const good = await use(`behind-${tag}`);
     const { getInstantFunds } = await import('@/lib/instant/funds');
     await getInstantFunds().reserve({ key: `added:${good.id}`, personId: sara, amountMicros: 100_000, botId: brick, charge: { class: 'instant', route: 'added_app', provider: appKey } });
-    await prisma.$executeRawUnsafe(`UPDATE added_app_uses SET updated_at = now() - interval '1 minute' WHERE id = '${stuck.id}'`);
+    await prisma.$executeRawUnsafe(`UPDATE added_app_uses SET updated_at = (now() AT TIME ZONE 'utc') - interval '1 minute' WHERE id = '${stuck.id}'`);
     expect(await sweepAddedUses(new Date(), 1)).toEqual({ charged: 0, released: 0 });
     expect(await sweepAddedUses(new Date(), 1)).toEqual({ charged: 1, released: 0 });
     await prisma.addedAppUse.delete({ where: { id: stuck.id } });
@@ -463,7 +492,7 @@ run('Apps added from Orbit, in a real database', () => {
 
   test('an App with each person’s own key is connected with it', async () => {
     asBoss();
-    const added = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { name: `My image maker ${tag}`, blurb: 'Posters', serverUrl: ADDRESS, access: 'own_key' } }));
+    const added = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { requestId: randomUUID(), name: `My image maker ${tag}`, blurb: 'Posters', serverUrl: ADDRESS, access: 'own_key' } }));
     const own = (await added.json()).app;
     asSara();
     const none = await connect(request('/api/me/apps', { method: 'POST', body: { catalogKey: own.key } }));
@@ -501,9 +530,9 @@ run('Apps added from Orbit, in a real database', () => {
     const words = { error: 'Take the key out of the address and put it in Universe’s key.' };
     const checked = await checkAdded(request('/api/admin/added-apps/check', { method: 'POST', body: { serverUrl: inside, access: 'universe' } }));
     expect([checked.status, await checked.json()]).toEqual([422, words]);
-    const added = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { name: `Inside ${tag}`, blurb: 'Songs', serverUrl: inside, access: 'universe', prices: {} } }));
+    const added = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { requestId: randomUUID(), name: `Inside ${tag}`, blurb: 'Songs', serverUrl: inside, access: 'universe', prices: {} } }));
     expect([added.status, await added.json()]).toEqual([422, words]);
-    const changed = await changeAdded(request(`/api/admin/added-apps/${appId}`, { method: 'PATCH', body: { serverUrl: `${ADDRESS}#access_token=abc`, key: SECRET } }), params({ id: appId }));
+    const changed = await change({ serverUrl: `${ADDRESS}#access_token=abc`, key: SECRET });
     expect([changed.status, await changed.json()]).toEqual([422, words]);
   });
 
@@ -553,6 +582,110 @@ run('Apps added from Orbit, in a real database', () => {
       await disconnect(sara, made);
       await prisma.appCatalogEntry.delete({ where: { key } });
     }
+  });
+
+  test('charged only once the bot server has the answer: a stopped task or a lost reply costs nothing', async () => {
+    const grant = await grantOf();
+    asBoss();
+    await setPrices({ make_song: 10_000, list_songs: 0 });
+    const state = async (callId: string) => (await prisma.addedAppUse.findFirstOrThrow({ where: { botId: brick, callId } })).state;
+    const before = await money();
+
+    // The App answered, and nobody says the answer arrived
+    expect(textOf(await askSong(grant.id, `gone-${tag}`, { priceMicros: 10_000 }))).toContain('Here is your song');
+    expect(await state(`gone-${tag}`)).toBe('answered');
+    expect(await money()).toEqual({ held: before.held + 10_000, charged: before.charged });
+    await sweepAddedUses();
+    expect(await state(`gone-${tag}`)).toBe('answered');
+    await sweepAddedUses(new Date(Date.now() + 60 * 60_000));
+    expect(await state(`gone-${tag}`)).toBe('released');
+    // A word that comes too late charges nothing
+    await received(grant.id, `gone-${tag}`);
+    expect(await state(`gone-${tag}`)).toBe('released');
+    expect(await money()).toEqual(before);
+
+    // It arrives, and is said twice: charged once
+    await askSong(grant.id, `here-${tag}`, { priceMicros: 10_000 });
+    await received(grant.id, `here-${tag}`);
+    await received(grant.id, `here-${tag}`);
+    expect(await state(`here-${tag}`)).toBe('charged');
+    expect(await money()).toEqual({ held: before.held, charged: before.charged + 10_000 });
+    // And a word about a call that never ran is nothing
+    expect((await received(grant.id, `never-${tag}`)).status).toBe(200);
+    expect(await money()).toEqual({ held: before.held, charged: before.charged + 10_000 });
+  });
+
+  test('a paid use is in the report under its App, and in the total', async () => {
+    const report = await demandReport(30);
+    const row = report.apps.find((one) => one.key === appKey)!;
+    expect(row).toMatchObject({ name: APP_NAME, added: true, kind: 'instant', route: 'universe', costMicros: null, byRoute: { composio: { uses: 0 } } });
+    expect(row.uses).toBeGreaterThan(0);
+    expect(row.byRoute.universe.uses).toBe(row.uses);
+    expect(report.totals.uses).toBeGreaterThanOrEqual(row.uses);
+  });
+
+  test('a change made from an older look at the App is refused, so a saved price cut stays', async () => {
+    asBoss();
+    await setPrices({ make_song: 900_000, list_songs: 0 });
+    const opened = (await prisma.appCatalogEntry.findUniqueOrThrow({ where: { id: appId } })).updatedAt.toISOString();
+    const patch = (body: Record<string, unknown>) => changeAdded(request(`/api/admin/added-apps/${appId}`, { method: 'PATCH', body }), params({ id: appId }));
+    const price = async () => (await prisma.appCatalogEntry.findUniqueOrThrow({ where: { id: appId } })).actions as { name: string; priceMicros: number }[];
+
+    // Another window cuts the price while this one asks the App again
+    const answers = mockApp.getMockImplementation()!;
+    let cut = false;
+    mockApp.mockImplementation(async (url: string, init: { body?: string }) => {
+      if (!cut && init.body?.includes('tools/list')) {
+        cut = true;
+        await setPrices({ make_song: 400_000, list_songs: 0 });
+      }
+      return answers(url, init);
+    });
+    const revision = (await prisma.botMcpServer.findFirstOrThrow({ where: { botId: brick, connection: { catalogKey: appKey } } })).policyRevision;
+    const slow = await patch({ revision: opened, recheck: true, prices: { make_song: 900_000, list_songs: 0 } });
+    mockApp.mockImplementation(answers);
+    expect([cut, slow.status]).toEqual([true, 409]);
+    expect((await price()).find((one) => one.name === 'make_song')!.priceMicros).toBe(400_000);
+    expect((await prisma.botMcpServer.findFirstOrThrow({ where: { botId: brick, connection: { catalogKey: appKey } } })).policyRevision).toBe(revision);
+    // The same from a form opened before the cut, with nothing slow about it
+    expect((await patch({ revision: opened, blurb: 'Songs', prices: { make_song: 900_000, list_songs: 0 } })).status).toBe(409);
+    expect((await price()).find((one) => one.name === 'make_song')!.priceMicros).toBe(400_000);
+  });
+
+  test('Add sent again, or twice at once, makes one App and one of it on each Brick', async () => {
+    asBoss();
+    const add = (body: Record<string, unknown>) => addAdded(request('/api/admin/added-apps', { method: 'POST', body }));
+    const body = { requestId: randomUUID(), name: `Twice ${tag}`, blurb: 'Songs', serverUrl: ADDRESS, access: 'universe', key: SECRET, prices: { make_song: 10_000, list_songs: 0 } };
+    const both = await Promise.all([add(body), add(body)]);
+    const again = await add(body);
+    expect([...both, again].map((response) => response.status)).toEqual([201, 201, 201]);
+    const ids = await Promise.all([...both, again].map(async (response) => (await response.json()).app.id as string));
+    expect(new Set(ids).size).toBe(1);
+    expect(await prisma.appCatalogEntry.count({ where: { name: `Twice ${tag}` } })).toBe(1);
+    await served();
+    asBoss();
+    expect(await prisma.botMcpServer.count({ where: { botId: brick, name: `Twice ${tag}` } })).toBe(1);
+    // Something else typed before the second try is not taken for saved
+    expect((await add({ ...body, prices: { make_song: 20_000, list_songs: 0 } })).status).toBe(409);
+    expect((await add({ ...body, blurb: 'Posters' })).status).toBe(409);
+    await removeAdded(request(`/api/admin/added-apps/${ids[0]}`, { method: 'DELETE' }), params({ id: ids[0] }));
+  });
+
+  test('new codes for a sign-in from the older list are saved, and codes for an App with no sign-in are refused', async () => {
+    asBoss();
+    const address = `https://legacy-${tag}.example/mcp`;
+    const old = JSON.stringify({ clientId: 'old', authorizeUrl: `https://legacy-${tag}.example/authorize`, tokenUrl: `https://legacy-${tag}.example/token` });
+    const legacy = await prisma.appCatalogEntry.create({ data: { key: `legacy-${tag}`, name: `Legacy ${tag}`, blurb: 'Signs in', serverUrl: address, authType: 'oauth', authConfig: encryptApiKey(old) } });
+    expect((await change({ clientId: 'new', clientSecret: 'secret' }, legacy.id)).status).toBe(200);
+    const saved = await prisma.appCatalogEntry.findUniqueOrThrow({ where: { id: legacy.id } });
+    expect(JSON.parse(decryptApiKey(saved.authConfig!))).toMatchObject({ clientId: 'new', clientSecret: 'secret' });
+    expect(saved.access).toBe('signin');
+
+    const open = await prisma.appCatalogEntry.create({ data: { key: `open-${tag}`, name: `Open ${tag}`, blurb: 'No sign-in', serverUrl: ADDRESS, authType: 'none' } });
+    const refused = await change({ clientId: 'new' }, open.id);
+    expect(refused.status).toBe(422);
+    expect((await prisma.appCatalogEntry.findUniqueOrThrow({ where: { id: open.id } })).authConfig).toBeNull();
+    await prisma.appCatalogEntry.deleteMany({ where: { id: { in: [legacy.id, open.id] } } });
   });
 
   test('removing a paid App takes it from everyone', async () => {

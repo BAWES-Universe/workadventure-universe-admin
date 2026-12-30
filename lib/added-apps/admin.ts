@@ -8,6 +8,7 @@ import { headerProblem } from '@/lib/mcp/header-text';
 import { signInOf } from '@/lib/mcp/sign-in-of';
 import { forgetCodesEndedBefore, forgetCodesEndedFor, forgetCodesEndedOf, type UsedClient } from '@/lib/app-codes-ended';
 import { connectWords } from '@/lib/app-demand-words';
+import { addedWords } from '@/lib/added-apps/words';
 import { sameSite } from '@/lib/mcp/sites';
 import { prepareSignIn, type PreparedSignIn } from '@/lib/app-own-sign-in';
 import { disconnect } from '@/lib/app-connections';
@@ -48,6 +49,8 @@ export const addSchema = z
     clientSecret: z.string().trim().max(2_000).optional(),
     /** Where the super admin was shown that sign-ins finish: nothing is saved when the address now says another host. */
     tokenHost: z.string().max(260).optional(),
+    /** This Add's own id, made when the sheet opens: sent again, it is answered with the App it made and nothing more is made. */
+    requestId: z.string().trim().min(8).max(64),
   })
   .strict();
 
@@ -65,6 +68,8 @@ export const changeSchema = z
     tokenHost: z.string().max(260).optional(),
     /** Read what the App can do again (it gained or changed an action). */
     recheck: z.boolean().optional(),
+    /** The App as the super admin was shown it: a change to an App that has changed since is refused, never written over it. */
+    revision: z.string().max(40),
   })
   .strict();
 
@@ -90,9 +95,11 @@ export interface AddedAppView {
   access: AddedAccess | 'none';
   hasKey: boolean;
   actions: { name: string; title: string; description: string | null; priceMicros: number }[];
+  /** Goes with a change, so it is only ever made to the App as it was shown. */
+  revision: string;
 }
 
-export type SaveOutcome = { status: 'saved'; app: AddedAppView } | { status: 'refused'; message: string } | { status: 'gone' };
+export type SaveOutcome = { status: 'saved'; app: AddedAppView } | { status: 'refused' | 'conflict'; message: string } | { status: 'gone' };
 
 const refused = (message: string) => ({ status: 'refused' as const, message });
 
@@ -111,7 +118,24 @@ const view = (entry: AppCatalogEntry): AddedAppView => ({
   access: accessOf(entry),
   hasKey: !!entry.universeKey,
   actions: readActions(entry.actions).map((action) => ({ name: action.name, title: action.title, description: action.description, priceMicros: action.priceMicros })),
+  revision: entry.updatedAt.toISOString(),
 });
+
+const changed = { status: 'conflict' as const, message: addedWords.changed };
+
+/** What an Add that was already made is answered with: the App it made, when it asks for that same App; anything else is not saved, and says so. */
+function addedBefore(entry: AppCatalogEntry, input: z.infer<typeof addSchema>): SaveOutcome {
+  const codes = entry.authConfig ? (JSON.parse(decryptApiKey(entry.authConfig)) as { clientId?: unknown; clientSecret?: unknown }) : null;
+  const same =
+    entry.name === input.name &&
+    (entry.company ?? '') === (input.company ?? '') &&
+    entry.blurb === input.blurb &&
+    entry.serverUrl === input.serverUrl &&
+    entry.access === input.access &&
+    (input.access !== 'universe' || (readActions(entry.actions).every((action) => (input.prices ?? {})[action.name] === action.priceMicros) && (entry.universeKey ? decryptApiKey(entry.universeKey) : '') === (input.key ?? ''))) &&
+    (!input.clientId || (codes?.clientId === input.clientId && (codes.clientSecret ?? '') === (input.clientSecret ?? '')));
+  return same ? { status: 'saved', app: view(entry) } : { status: 'conflict', message: addedWords.addedAlready };
+}
 
 /** The Apps added from Orbit (an App's own sign-in, chosen from the directory, is not one: it has its own place on the page). */
 export async function listAddedApps(): Promise<AddedAppView[]> {
@@ -238,9 +262,12 @@ const keyFor = (name: string, attempt: number): string => {
 };
 
 export async function addApp(input: z.infer<typeof addSchema>): Promise<SaveOutcome> {
+  const before = await prisma.appCatalogEntry.findUnique({ where: { requestId: input.requestId } });
+  if (before) return addedBefore(before, input);
   const problem = addressProblem(input.serverUrl) ?? (input.access === 'universe' ? universeAddressProblem(input.serverUrl) : null);
   if (problem) return refused(problem);
   const data: Omit<Prisma.AppCatalogEntryCreateInput, 'key'> = {
+    requestId: input.requestId,
     name: input.name,
     company: input.company || null,
     blurb: input.blurb,
@@ -270,6 +297,9 @@ export async function addApp(input: z.infer<typeof addSchema>): Promise<SaveOutc
       return { status: 'saved', app: view(entry) };
     } catch (error) {
       if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) throw error;
+      // The same Add, sent twice at once: the other one made it
+      const made = await prisma.appCatalogEntry.findUnique({ where: { requestId: input.requestId } });
+      if (made) return addedBefore(made, input);
     }
   }
   return refused('There are too many Apps with this name. Give it another name.');
@@ -278,6 +308,10 @@ export async function addApp(input: z.infer<typeof addSchema>): Promise<SaveOutc
 export async function changeApp(id: string, input: z.infer<typeof changeSchema>): Promise<SaveOutcome> {
   const entry = await prisma.appCatalogEntry.findFirst({ where: { id, ownSignIn: false } });
   if (!entry) return { status: 'gone' };
+  if (entry.updatedAt.toISOString() !== input.revision) return changed;
+  // How people use it, as the page shows it: an entry from the older list says nothing and is read from how it signs in
+  const way = accessOf(entry);
+  if (input.clientId && way !== 'signin') return refused(addedWords.noSignIn);
   const data: Prisma.AppCatalogEntryUpdateInput = {
     ...(input.name ? { name: input.name } : {}),
     ...(input.company !== undefined ? { company: input.company || null } : {}),
@@ -293,14 +327,15 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
 
   /** Codes a super admin typed in: what was said about older ones ends with this save */
   let typedCodes: UsedClient | null = null;
-  if (entry.access === 'signin' && (moved || input.clientId)) {
+  if (way === 'signin' && (moved || input.clientId)) {
     const prepared = await prepareSignIn(input.name ?? entry.name, serverUrl, { clientId: input.clientId ?? '', clientSecret: input.clientSecret ?? '', acceptInsecure: false, tokenHost: input.tokenHost });
     if (prepared.status !== 'ok') return refused(whyNot(prepared, input.name ?? entry.name, 'used'));
     data.authConfig = encryptApiKey(prepared.authConfig);
+    data.authType = 'oauth';
+    data.access = 'signin';
     if (input.clientId) typedCodes = JSON.parse(prepared.authConfig) as UsedClient;
   }
 
-  let raised = false;
   if (entry.access === 'universe') {
     const before = readActions(entry.actions);
     const set = input.prices ?? Object.fromEntries(before.map((action) => [action.name, action.priceMicros]));
@@ -320,18 +355,23 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
       actions = before.map((action) => ({ ...action, priceMicros: set[action.name] ?? action.priceMicros }));
     }
     if (typeof actions === 'string') return refused(actions);
-    const was = new Map(before.map((action) => [action.name, action.priceMicros]));
-    // A higher price, or a new paid action, is something nobody said yes to yet
-    raised = actions.some((action) => action.priceMicros > (was.get(action.name) ?? 0));
     data.actions = json(actions);
   }
 
   const saved = await prisma.$transaction(async (tx) => {
+    // Asking the App took its time: the row is held and read again, so another save made meanwhile is never written over
+    await tx.$queryRaw`SELECT "id" FROM "app_catalog_entries" WHERE "id" = ${id} FOR UPDATE`;
+    const current = await tx.appCatalogEntry.findUnique({ where: { id } });
+    if (!current || current.updatedAt.getTime() !== entry.updatedAt.getTime()) return current ? ('changed' as const) : ('gone' as const);
     const updated = await tx.appCatalogEntry.update({ where: { id }, data });
-    if (raised) await askAgain(tx, updated.key);
+    // A higher price, or a new paid action, is something nobody said yes to yet
+    const was = new Map(readActions(current.actions).map((action) => [action.name, action.priceMicros]));
+    if (updated.access === 'universe' && readActions(updated.actions).some((action) => action.priceMicros > (was.get(action.name) ?? 0))) await askAgain(tx, updated.key);
     if (typedCodes) await forgetCodesEndedOf(updated.key, typedCodes, tx);
     return updated;
   });
+  if (saved === 'gone') return { status: 'gone' };
+  if (saved === 'changed') return changed;
   if (typedCodes) await forgetCodesEndedBefore(saved.key, typedCodes);
   return { status: 'saved', app: view(saved) };
 }

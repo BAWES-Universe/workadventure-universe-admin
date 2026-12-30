@@ -6,7 +6,7 @@ import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { linkReadyMade } from '@/lib/app-adapter/ready-made';
 import { linkGitHub } from '@/lib/github/link';
-import { linkAddedApp } from '@/lib/added-apps/link';
+import { confirmAddedUse, linkAddedApp, RECEIVED_METHOD } from '@/lib/added-apps/link';
 import { MAX_PRICE_MICROS } from '@/lib/added-apps/values';
 
 export const runtime = 'nodejs';
@@ -55,6 +55,12 @@ export async function POST(request: NextRequest) {
     const body = await readBody(request, bodySchema);
     if (body.response) return body.response;
     const { botId, serverId, requesterKey, forOwner, message, sessionId, callId, check, waitMs, priceMicros, taskKey } = body.data;
+    // The bot server has the answer of a paid call. It is about a use already made, so it is taken whatever the App or the Brick's use of it is now
+    if (message.method === RECEIVED_METHOD) {
+      if (!callId) return json(request, { error: 'That message is not one an app link takes here', code: 'refused' }, 400);
+      await confirmAddedUse(botId, callId);
+      return json(request, { status: 202, contentType: null, sessionId: null, body: '' });
+    }
     const verdict = await checkAppUse(botId, serverId, { requesterKey, forOwner });
     if (!verdict) return json(request, { allowed: false, reason: 'gone' }, 404);
     if (!verdict.allowed) return json(request, { allowed: false, reason: verdict.reason }, 403);

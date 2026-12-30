@@ -53,6 +53,9 @@ export const addedWords = {
   saving: 'Saving…',
   removing: 'Removing…',
   saveFailed: 'Could not save. Try again.',
+  changed: 'This App changed while it was open. Close this and open it again.',
+  addedAlready: 'This App was already added. Close this and change it from the list.',
+  noSignIn: 'This App has no sign-in, so a Client ID can’t be saved for it.',
   /** The last line of a row. */
   used: (access: AddedAccess | 'none', actions: readonly { priceMicros: number }[]): string => {
     if (access === 'signin') return 'They sign in on its page';

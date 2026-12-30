@@ -2307,6 +2307,8 @@ model AppCatalogEntry {
   // What a `universe` App can do and what each use costs the person: [{ name, title, description, priceMicros }]. An action that is not
   // here has no price and is never offered or run.
   actions     Json?
+  // The Add that made this entry (an App added on the Apps page), so the same Add sent twice makes one
+  requestId   String?  @unique @map("request_id") @db.VarChar(64)
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
@@ -2325,7 +2327,8 @@ model AddedAppUse {
   priceMicros  Int       @map("price_micros")
   // The task the use belongs to: the bot server's, or one of its own. Its receipt and a "for each task" rule are by this
   taskKey      String    @map("task_key") @db.VarChar(255)
-  // holding: the credit is being held. held: the call is out. worked: it worked and the charge is not yet in the books. charged, released, free: done
+  // holding: the credit is being held. held: the call is out. answered: it worked and the bot server has not said it has the answer. worked: it
+  // has, and the charge is not yet in the books. charged, released, free: done
   state        String    @db.VarChar(12)
   createdAt    DateTime  @default(now()) @map("created_at")
   updatedAt    DateTime  @updatedAt @map("updated_at")
@@ -3752,6 +3755,8 @@ model BotActionRequest {
   coversWorkflows Boolean   @default(false) @map("covers_workflows")
   // A paid App's call only: the task it was asked in, so the approved call counts in that task even after the bot server restarted.
   taskKey         String?   @map("task_key") @db.VarChar(255)
+  // A paid App's call only: what the card said one use costs, in millionths of a dollar.
+  priceMicros     Int?      @map("price_micros")
   status          String    @default("waiting") @db.VarChar(20)
   closedReason    String?   @map("closed_reason") @db.VarChar(20)
   // Goes up with every change; a tap carries the one it saw.

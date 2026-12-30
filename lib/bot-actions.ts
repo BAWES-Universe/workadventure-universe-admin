@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
+import { MAX_PRICE_MICROS } from '@/lib/added-apps/values';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getBrickLimits } from '@/lib/bot-limits';
@@ -135,6 +136,8 @@ export interface ActionView {
   coversWorkflows: boolean;
   /** A paid App's call only: the task it was asked in, which the approved call is counted under. */
   taskKey: string | null;
+  /** A paid App's call only: what its card said one use costs, in millionths of a dollar. */
+  priceMicros: number | null;
   reviewExpiresAt: Date;
   approvedAt: Date | null;
   startBy: Date | null;
@@ -165,6 +168,7 @@ function toView(row: RequestRow): ActionView {
     rememberScope: (row.rememberScope as RememberScope | null) ?? null,
     coversWorkflows: row.coversWorkflows,
     taskKey: row.taskKey,
+    priceMicros: row.priceMicros,
     reviewExpiresAt: row.reviewExpiresAt,
     approvedAt: row.approvedAt,
     startBy: row.startBy,
@@ -243,6 +247,8 @@ export const createRequestSchema = z
     coversWorkflows: z.boolean().optional(),
     /** A paid App's call only: the task it was asked in (`task_receipts.task_key`). Given back with the action. */
     taskKey: z.string().trim().min(1).max(255).optional(),
+    /** A paid App's call only: what its card says one use costs. Given back with the action. */
+    priceMicros: z.number().int().min(0).max(MAX_PRICE_MICROS).optional(),
     reviewMinutes: z.number().int().min(1).max(24 * 60).optional(),
   })
   .strict();
@@ -290,7 +296,8 @@ export async function createRequest(
       row.policyRevision === input.policyRevision &&
       canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null) &&
       row.coversWorkflows === (input.coversWorkflows === true) &&
-      row.taskKey === (input.taskKey ?? null);
+      row.taskKey === (input.taskKey ?? null) &&
+      row.priceMicros === (input.priceMicros ?? null);
     if (!same) {
       throw new BotActionError(409, 'proposal_key_reused', 'That key was used for a different action');
     }
@@ -324,7 +331,7 @@ export async function createRequest(
           conversationKey: input.conversationKey, connectionRef, toolName: input.toolName,
           heading: input.heading, toolFingerprint: input.toolFingerprint, policyRevision: input.policyRevision,
           arguments: encryptApiKey(encoded), argumentsDigest: digest,
-          coversWorkflows: input.coversWorkflows === true, reviewExpiresAt: new Date(now.getTime() + minutes(wait)),
+          coversWorkflows: input.coversWorkflows === true, taskKey: input.taskKey ?? null, priceMicros: input.priceMicros ?? null, reviewExpiresAt: new Date(now.getTime() + minutes(wait)),
         },
         include: { attempts: true },
       });
@@ -363,6 +370,8 @@ export async function createRequest(
         connectionRef,
         // Decided in the query, before the ten are taken: ten newer plain cards would otherwise hide the card that covers workflows, and a repeat would make a second one
         coversWorkflows: input.coversWorkflows === true,
+        // A card at another price is another card
+        priceMicros: input.priceMicros ?? null,
         status: 'waiting',
         reviewExpiresAt: { gt: now },
       },
@@ -393,6 +402,7 @@ export async function createRequest(
         rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
         coversWorkflows: input.coversWorkflows === true,
         taskKey: input.taskKey ?? null,
+        priceMicros: input.priceMicros ?? null,
         reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
       },
       include: { attempts: true },

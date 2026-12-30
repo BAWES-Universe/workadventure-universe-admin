@@ -19,6 +19,6 @@ export async function POST(request: NextRequest) {
     if (!parsed.success) return NextResponse.json({ error: 'Check what you typed and try again.' }, { status: 400 });
     const outcome = await addApp(parsed.data);
     if (outcome.status === 'saved') return NextResponse.json({ app: outcome.app }, { status: 201 });
-    return outcome.status === 'gone' ? NextResponse.json({ error: 'App not found' }, { status: 404 }) : NextResponse.json({ error: outcome.message }, { status: 422 });
+    return outcome.status === 'gone' ? NextResponse.json({ error: 'App not found' }, { status: 404 }) : NextResponse.json({ error: outcome.message }, { status: outcome.status === 'conflict' ? 409 : 422 });
   });
 }

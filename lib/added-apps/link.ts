@@ -18,13 +18,17 @@ import { dollars, offeredName, pricedDescription, pricedTitle, readActions, type
  * (POST /api/ready-made/link), and Orbit runs the action at the App's address with Universe's key, which never leaves Orbit.
  *
  * Money: a paid use holds its price from the person's Instant Apps credit before anything is sent, is charged only when the App answered
- * that it worked, and is given back otherwise. A call id runs once. A rule the person said in chat is checked inside the hold.
+ * that it worked AND the bot server said it has that answer (RECEIVED_METHOD), and is given back otherwise, also when that word never
+ * comes: a stopped task or a lost reply costs the person nothing. A call id runs once. A rule the person said in chat is checked inside the hold.
  * Never more than was shown: a paid call carries the price its card showed, and a higher price now sends and holds nothing.
  */
 
 export type AddedLinkOutcome = { status: 'done'; answer: LinkAnswer } | { status: 'gone' | 'not_owner' | 'already_asked' | 'refused' | 'paused' };
 
 const METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list', 'tools/call']);
+
+/** The bot server's word that it has a paid call's answer: only then is it charged. */
+export const RECEIVED_METHOD = 'universe/received';
 
 /** How long a call may run at the App when the bot server says nothing: inside its own wait of a minute, so a charge never outlives it. */
 const DEFAULT_CALL_MS = 55_000;
@@ -115,8 +119,8 @@ const whyNot = (error: unknown) => (error instanceof Error ? error.name : 'unkno
 /** Finishes uses that were cut off before they were charged or given back. Safe to run any number of times. */
 export async function sweepAddedUses(now: Date = new Date(), take = 50): Promise<{ charged: number; released: number }> {
   const open = await prisma.addedAppUse.findMany({
-    // `worked` only waits for the books; the others may still be running until the longest call has ended
-    where: { OR: [{ state: 'worked' }, { state: { in: ['holding', 'held'] }, updatedAt: { lt: new Date(now.getTime() - STALE_AFTER_MS) } }] },
+    // `worked` only waits for the books; the others may still be running, or waiting for the bot server's word, until the longest call has ended
+    where: { OR: [{ state: 'worked' }, { state: { in: ['holding', 'held', 'answered'] }, updatedAt: { lt: new Date(now.getTime() - STALE_AFTER_MS) } }] },
     orderBy: { updatedAt: 'asc' },
     take,
     select: useFields,
@@ -125,6 +129,11 @@ export async function sweepAddedUses(now: Date = new Date(), take = 50): Promise
   let released = 0;
   for (const use of open) {
     const worked = use.state === 'worked';
+    // Taken out of `answered` first, so a late word from the bot server cannot charge what is being given back
+    if (use.state === 'answered') {
+      if ((await prisma.addedAppUse.updateMany({ where: { id: use.id, state: 'answered' }, data: { state: 'held' } })).count === 0) continue;
+      use.state = 'held';
+    }
     const done = await (worked ? charge(use) : giveBack(use.id)).catch((error) => {
       console.error('[AddedApps] Could not finish a use:', whyNot(error));
       return false;
@@ -141,6 +150,16 @@ export async function sweepAddedUses(now: Date = new Date(), take = 50): Promise
     }
   }
   return { charged, released };
+}
+
+/** The bot server has the answer of this call: a use that worked is charged now. Saying it again, or too late, changes nothing. */
+export async function confirmAddedUse(botId: string, callId: string): Promise<void> {
+  const use = await prisma.addedAppUse.findUnique({ where: { botId_callId: { botId, callId } }, select: useFields });
+  if (!use) return;
+  const { count } = await prisma.addedAppUse.updateMany({ where: { id: use.id, state: 'answered' }, data: { state: 'worked' } });
+  if (count === 0) return;
+  // What is left undone, the sweep finishes
+  await charge({ ...use, state: 'worked' }).catch((error) => console.error('[AddedApps] A use is left for the sweep to finish:', whyNot(error)));
 }
 
 /** What a person's connection reaches: the entry as it is now. Null when the App was removed. */
@@ -277,8 +296,7 @@ async function callAction(input: AddedLinkInput, found: NonNullable<Awaited<Retu
     // What is left undone, the sweep finishes
     try {
       if (worked) {
-        await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: 'worked' } });
-        await charge({ ...use, state: 'worked' });
+        await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: 'answered' } });
       } else {
         await giveBack(use.id);
       }
