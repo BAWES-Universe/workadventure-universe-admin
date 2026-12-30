@@ -161,6 +161,33 @@ run('people met against a real database', () => {
     else await expect(running).rejects.toMatchObject({ code: 'player_not_found', status: 404 });
   });
 
+  it('a report that waited its turn leaves a newer meeting alone', async () => {
+    const third = await prisma.user.create({ data: { uuid: `met-c-${tag}`, email: `met-c-${tag}@example.test`, name: 'c' } });
+    // Pairs are taken in the other person's id order, so holding the first leaves the second free.
+    const [first, second] = [ids.b, third.id].sort();
+    const uuidOf = (id: string) => (id === ids.b ? uuids.b : third.uuid);
+    const meetingWith = (id: string) => {
+      const [user1Id, user2Id] = [ids.a, id].sort();
+      return prisma.personMet.findUnique({ where: { user1Id_user2Id: { user1Id, user2Id } } });
+    };
+    try {
+      let older: Promise<number> | undefined;
+      await prisma.$transaction(async (tx) => {
+        const [user1Id, user2Id] = [ids.a, first].sort();
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`people-met:${user1Id}:${user2Id}`}, 0))`;
+        older = recordMet(uuids.a, [uuidOf(first), uuidOf(second)], `${HALL}-older`);
+        older.catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        await expect(recordMet(uuids.a, [uuidOf(second)], `${HALL}-newer`)).resolves.toBe(1);
+      });
+      await expect(older!).resolves.toBe(2);
+      expect((await meetingWith(second))?.playUri).toBe(`${HALL}-newer`);
+      expect((await meetingWith(first))?.playUri).toBe(`${HALL}-older`);
+    } finally {
+      await prisma.user.delete({ where: { id: third.id } });
+    }
+  });
+
   it('sweeps meetings past their time and no others', async () => {
     await recordMet(uuids.a, [uuids.b], HALL);
     await forgetOldMet();

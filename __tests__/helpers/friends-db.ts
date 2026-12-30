@@ -66,6 +66,7 @@ function matchValue(actual: unknown, expected: unknown): boolean {
     if ('not' in e) return actual !== e.not;
     if ('gte' in e) return (actual as Date) >= (e.gte as Date);
     if ('lt' in e) return (actual as Date) < (e.lt as Date);
+    if ('lte' in e) return (actual as Date) <= (e.lte as Date);
   }
   return actual === expected;
 }
@@ -211,20 +212,20 @@ export const fakePrisma = {
     }),
   },
   personMet: {
-    findMany: jest.fn(async ({ where, orderBy, take }: { where: Where; orderBy?: { metAt: 'desc' }; take?: number }) => {
+    findMany: jest.fn(async ({ where, orderBy, skip = 0, take }: { where: Where; orderBy?: object; skip?: number; take?: number }) => {
       const rows = db.met.filter((m) => matches(m, where)).map((m) => ({ ...m }));
       if (orderBy) rows.sort((a, b) => b.metAt.getTime() - a.metAt.getTime());
-      return rows.slice(0, take ?? rows.length);
+      return rows.slice(skip, take === undefined ? undefined : skip + take);
     }),
-    upsert: jest.fn(async ({ where, create, update }: {
-      where: { user1Id_user2Id: { user1Id: string; user2Id: string } };
-      create: { user1Id: string; user2Id: string; playUri: string; metAt: Date };
-      update: { playUri: string; metAt: Date };
-    }) => {
-      const existing = db.met.find((m) => matches(m, where.user1Id_user2Id));
-      if (existing) Object.assign(existing, update);
-      else db.met.push({ ...create });
-      return existing ?? create;
+    createMany: jest.fn(async ({ data }: { data: { user1Id: string; user2Id: string; playUri: string; metAt: Date }[] }) => {
+      const fresh = data.filter((one) => !db.met.some((m) => m.user1Id === one.user1Id && m.user2Id === one.user2Id));
+      db.met.push(...fresh.map((one) => ({ ...one })));
+      return { count: fresh.length };
+    }),
+    updateMany: jest.fn(async ({ where, data }: { where: Where; data: { playUri: string; metAt: Date } }) => {
+      const rows = db.met.filter((m) => matches(m, where));
+      for (const row of rows) Object.assign(row, data);
+      return { count: rows.length };
     }),
     deleteMany: jest.fn(async ({ where }: { where: Where }) => {
       const before = db.met.length;
