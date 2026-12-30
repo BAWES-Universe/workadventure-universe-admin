@@ -1,6 +1,6 @@
 /**
- * Signatures made by the device's own PSS padding code (the C that runs on the board), checked by Orbit's reader. The
- * key in the examples exists for these examples alone.
+ * The signed examples the device side shared, checked by Orbit's reader: the same key form, padding and signed text on
+ * both sides. No board uses the key in them.
  */
 import { digestOf, isDeviceSecret, readPublicKey, signedBy, signedText, type Purpose } from '@/lib/brick-device/crypto';
 import examples from './brick-device-ps256-examples.json';
