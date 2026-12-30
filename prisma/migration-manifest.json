@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20270101110000_brick_friend_asks",
-    "count": 282,
+    "lastMigration": "20270105100000_brick_team_notes",
+    "count": 288,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -437,7 +437,11 @@
       "20261218160000_voice_decision",
       "20261222120000_bot_rows_without_email",
       "20261222120500_bot_memory_forgets_done",
+      "20261222170000_brick_people",
       "20261222170000_friend_request_reason",
+      "20261223060000_brick_instructions_note",
+      "20261223110000_brick_member_key",
+      "20261223110100_brick_member_key_validate",
       "20261223120000_decision_connections",
       "20261224090000_bot_file_upload_proven",
       "20261224120000_brick_item_held_no_usage",
@@ -457,8 +461,10 @@
       "20261227140400_nearby_shared_listed_file_index",
       "20261227145000_brick_run_told_event",
       "20261227150000_bot_file_removal_lists_end",
+      "20261229160000_brick_team_chat",
       "20270101090000_brick_connections",
-      "20270101110000_brick_friend_asks"
+      "20270101110000_brick_friend_asks",
+      "20270105100000_brick_team_notes"
     ]
   }
 }
