@@ -85,9 +85,7 @@ export default function DevicesPage() {
       )}
       {failed && <LoadError label="your devices" retry={() => void reload()} />}
       {!list && !failed && <LoadingRows label="your devices" />}
-      {list && list.devices.length === 0 && (
-        <EmptyCard kind="bot" title="No devices linked" text={list.canLink ? 'Scan the square on a device to link it.' : 'Linking a device isn’t available on this account yet.'} />
-      )}
+      {list && list.devices.length === 0 && <EmptyCard kind="bot" title="No devices linked" text="Scan the square on a device to link it." />}
       {list?.devices.map((device) => (
         <DeviceCard key={device.id} device={device} bricks={list.bricks} act={act} stale={failed} />
       ))}

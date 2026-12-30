@@ -92,13 +92,3 @@ it('keeps the switches held when a save and the read after it both fail', async 
   expect(onDevice('Cy').disabled).toBe(true);
   expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
 });
-
-it.each([
-  [true, 'Scan the square on a device to link it.'],
-  [false, 'Linking a device isn’t available on this account yet.'],
-])('says to scan only to someone who may link a device (%s)', async (canLink, text) => {
-  authenticatedFetch.mockResolvedValue(answer({ devices: [], bricks: [], canLink }));
-  render(<DevicesPage />);
-  await act(async () => undefined);
-  expect(screen.getByText(text)).toBeTruthy();
-});

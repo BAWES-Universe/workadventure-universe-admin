@@ -60,7 +60,10 @@ async function run({ ask, revision, input, started, caller, current, spend, why 
       return 'limit' as const;
     }
     // Reserving took time: a model removed or replaced meanwhile is not sent the words, and nothing sent costs nothing
-    if (current && !(await current())) return nothingSent('route_changed');
+    if (current) {
+      const same = await current().catch((error: unknown) => { throw nothingSent(error); });
+      if (!same) return nothingSent('route_changed');
+    }
     return expired() ? nothingSent('timeout') : null;
   }
 

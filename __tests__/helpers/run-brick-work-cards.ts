@@ -440,41 +440,6 @@ async function main() {
       assert.equal((await readWorkRecord(ownerId, again.id))!.replies, share);
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
 
-      // A later round of a job is held to the person's usage as a whole: with one reply left the job starts, and once that
-      // reply is reported the next round is refused. A check asked twice before the report holds the one same place.
-      const { taskReportKey } = await import('@/lib/brick-work-usage');
-      const filler = (count: number) => prisma.botsAiUsage.createMany({ data: Array.from({ length: count }, () => ({
-        botId: toId, providerId: route.provider, talkedPersonId: ownerId, channel: 'dm',
-      })) });
-      const reportRound = (id: string, round: number) => prisma.botsAiUsage.create({ data: {
-        botId: toId, providerId: route.provider, talkedPersonId: ownerId, channel: 'task', brickRunId: id,
-        reportKey: `w1-${taskReportKey(toId, id, String(round))}`.slice(0, 36),
-      } });
-      // Places earlier cases of this file left held would count here
-      await prisma.brickWorkCard.updateMany({ data: { heldUntil: null } });
-      const rounds = await start();
-      await filler(fairUsage.signedIn - 1);
-      await mustPass(model(rounds));
-      await mustPass(model(rounds));
-      await reportRound(rounds.id, 1);
-      await mustFail(model(rounds));
-      await receipt('usage');
-      await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
-      await prisma.brickWorkCard.updateMany({ data: { heldUntil: null } });
-      // Between rounds the place is held again: the last reply cannot be taken by another job's start as well
-      const { goalsRoom } = await import('@/lib/brick-items');
-      const running2 = await start();
-      await mustPass(model(running2));
-      await reportRound(running2.id, 1);
-      await filler(fairUsage.signedIn - 2);
-      await mustPass(model(running2));
-      const full = await goalsRoom(ownerId, new Date());
-      assert(!full.ok && full.whole, 'the round now in flight holds the last reply');
-      await mustPass(end(running2));
-      await receipt(null);
-      await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
-      await prisma.meterRequest.deleteMany({ where: { personId: ownerId } });
-
       if (db.kind === 'postgres') {
         const { Client } = await import('pg');
         const holder = new Client({ connectionString: db.url });

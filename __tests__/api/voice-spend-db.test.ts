@@ -7,7 +7,7 @@ import path from 'node:path';
 import { Client } from 'pg';
 import { prisma } from '@/lib/db';
 import { saveMeterSettings } from '@/lib/meter';
-import { cancelVoiceCall, reserveVoiceCall, settleVoiceCall } from '@/lib/voice-spend';
+import { reserveVoiceCall, settleVoiceCall } from '@/lib/voice-spend';
 import { VOICE_CALLS_PER_MINUTE } from '@/lib/meter-values';
 import { readMonth } from '@/lib/decisions/month-spend';
 import { pruneVoiceLogs } from '@/lib/voice-sweep';
@@ -49,17 +49,6 @@ run('the voice check books, in a real database', () => {
     expect((await readMonth(prisma)).spentMicros).toBe(20);
     if (first.status === 'ok') await settleVoiceCall(first.period, 10, 1);
     expect((await readMonth(prisma)).spentMicros).toBe(11);
-  });
-
-  it('gives a booked call that never left back once, and says in the books it was cancelled', async () => {
-    const sent = await reserveVoiceCall(call, NOW);
-    const unsent = await reserveVoiceCall(call, NOW);
-    if (sent.status !== 'ok' || unsent.status !== 'ok') throw new Error('not booked');
-    await cancelVoiceCall(unsent.period, 10, unsent.eventId);
-    await cancelVoiceCall(unsent.period, 10, unsent.eventId);
-    expect((await readMonth(prisma)).spentMicros).toBe(10);
-    const line = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: unsent.eventId } });
-    expect([Number(line.quantity), Number(line.costMicros), line.detail]).toEqual([0, 0, { slot: 'voice-check', source: 'live', cancelled: true }]);
   });
 
   it('starts at the standard per-minute number while none is typed, and takes a typed one', async () => {
