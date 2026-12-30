@@ -29,13 +29,22 @@ const bodySchema = z
     /** Words the Brick drafted with the person, only when they asked: cleaned and answered back as `wordsPreview`, never kept. */
     draftWords: z.string().max(1200).optional(),
     effect: z.enum(REPORT_EFFECTS),
-    /** What the bot server already knew, with no words in it: only these three, so no caller can put words here. */
+    /** What the bot server already knew, with no words in it: only these and no free text, so no caller can put words here. */
     context: z
       .object({
         ownKey: z.boolean().optional(),
         gameVersion: z.string().trim().regex(/^[A-Za-z0-9._+-]{1,40}$/).optional(),
         /** The model id the reply ran on. Kept only when it is one Universe knows (lib/brick-reports.ts). */
         model: z.string().trim().regex(/^[A-Za-z0-9._:/@+-]{1,255}$/).optional(),
+        /** For a reply cut off at its length limit: tokens used, the longest allowed, and how many were thinking when known. */
+        reply: z
+          .object({
+            used: z.number().int().positive().max(10_000_000),
+            limit: z.number().int().positive().max(10_000_000).optional(),
+            thinking: z.number().int().positive().max(10_000_000).optional(),
+          })
+          .strict()
+          .optional(),
       })
       .strict()
       .optional(),

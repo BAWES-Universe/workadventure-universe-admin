@@ -215,6 +215,10 @@ run('Brick reports', () => {
       expect(await kept({ ownKey: true, model: `known-model-${tag}` })).toEqual({ ownKey: true, model: `known-model-${tag}` });
       // A private name (their own server, a trained copy) is not stored at all
       expect(await kept({ ownKey: true, model: 'ft:sara-private-copy' })).toEqual({ ownKey: true });
+      // How a cut-off reply was used: counts only
+      const reply = { used: 8192, limit: 8192, thinking: 5900 };
+      expect(await kept({ ownKey: false, reply })).toEqual({ ownKey: false, reply });
+      expect((await send({ ...idea(brick, 'model'), ref: ref(), context: { reply: { used: 1, words: 'Blue Plover' } } })).status).toBe(400);
       // Not said whose key it ran on: treated as the owner's
       expect(await kept({ model: 'ft:sara-private-copy' })).toEqual({});
     } finally {

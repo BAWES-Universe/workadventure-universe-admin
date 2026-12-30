@@ -242,6 +242,8 @@ export interface NoteContext {
   ownKey?: boolean;
   gameVersion?: string;
   model?: string;
+  /** Counts of a reply cut off at its length limit. */
+  reply?: { used: number; limit?: number; thinking?: number };
 }
 
 /**
