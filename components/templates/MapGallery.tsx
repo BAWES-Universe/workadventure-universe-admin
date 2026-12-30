@@ -1,17 +1,15 @@
 'use client';
 
 /**
- * "Pick a map": every map a new room can start from, shown by what the room is for. Pick one to look at it, walk
- * through it, or use it. On a wide screen the look sits beside the maps; on a phone it rises from the bottom.
+ * The maps a new room can start from, shown by what the room is for. "New room" shows them as a grid to pick from;
+ * "Look closer" shows one large, with its details and a walk through it.
  */
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
-import { ChevronLeft, Lock, Map as MapIcon, MonitorSmartphone, PersonStanding, Ruler, Search } from 'lucide-react';
+import { useState, useSyncExternalStore } from 'react';
+import { Check, Eye, Link2, Lock, Map as MapIcon, MonitorSmartphone, PersonStanding, Ruler, Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
-import { usePageBack } from '@/app/admin/orbit-frame-context';
-import { LoadError, LoadingRows } from '@/app/admin/components/ds';
 import { cn } from '@/lib/utils';
 
 export interface GalleryMap {
@@ -125,50 +123,39 @@ function Look({ map, onUse, onTry }: { map: GalleryMap; onUse: (map: GalleryMap)
   );
 }
 
-export function MapGallery({
-  onBack,
-  onUse,
+const CARD =
+  'block h-full w-full overflow-hidden rounded-[18px] border-2 bg-card text-left outline-none transition-colors hover:border-foreground/25 focus-visible:ring-2 focus-visible:ring-ring';
+const PICKED = 'border-violet-400 hover:border-violet-400';
+
+/**
+ * Search, what the room is for, and every map with its picture. One is picked at a time, or "your own map" (`chosen`
+ * null). A purpose with no map is not offered.
+ */
+export function MapGrid({
+  maps,
+  chosen,
+  onChoose,
   onOwnMap,
   onTry,
 }: {
-  onBack: () => void;
-  onUse: (map: GalleryMap) => void;
+  maps: GalleryMap[];
+  chosen: string | null;
+  onChoose: (map: GalleryMap) => void;
   onOwnMap: () => void;
   onTry?: (map: GalleryMap) => void;
 }) {
-  const [maps, setMaps] = useState<GalleryMap[] | null>(null);
-  const [failed, setFailed] = useState(false);
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('all');
-  const [picked, setPicked] = useState<string | null>(null);
+  const [looking, setLooking] = useState<GalleryMap | null>(null);
   const wide = useWide();
-  const inShell = usePageBack('New room', onBack);
 
-  const load = useCallback(async () => {
-    setFailed(false);
-    try {
-      const response = await fetch('/api/templates/gallery');
-      if (!response.ok) throw new Error('Failed to load the maps');
-      const data = await response.json();
-      setMaps(data.maps || []);
-    } catch {
-      setFailed(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const categories = [...new Map((maps ?? []).map((map) => [map.category.slug, map.category.name]))];
+  const categories = [...new Map(maps.map((map) => [map.category.slug, map.category.name]))];
   const words = search.trim().toLowerCase();
-  const shown = (maps ?? []).filter(
+  const shown = maps.filter(
     (map) =>
       (category === 'all' || map.category.slug === category) &&
       (!words || [map.name, map.tagline, map.description, map.category.name].some((text) => text?.toLowerCase().includes(words))),
   );
-  // A wide screen always has one to look at; a phone only the one tapped.
-  const looking = shown.find((map) => map.id === picked) ?? (wide ? shown[0] : undefined);
   const chip = (slug: string, name: string) => (
     <Button
       key={slug}
@@ -183,91 +170,91 @@ export function MapGallery({
   );
 
   return (
-    <div className="space-y-5">
-      {!inShell && (
-        <Button type="button" variant="outline" className="h-11 gap-1 rounded-full pr-5" onClick={onBack}>
-          <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-          New room
-        </Button>
-      )}
-
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div className="grid gap-1">
-          <h1 className="text-3xl font-bold">Pick a map</h1>
-          <p className="text-muted-foreground">You can build on it and change it later.</p>
-        </div>
-        <div className="relative w-full sm:w-80">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative w-full sm:w-64">
           <Search className="absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
           <Input
             placeholder="Search maps"
             aria-label="Search maps"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
+            // Enter would send the whole form: the room is made only with its own button.
+            onKeyDown={(event) => event.key === 'Enter' && event.preventDefault()}
             className="h-11 rounded-full pl-11"
           />
         </div>
-      </div>
-
-      <div className="flex gap-2 overflow-x-auto pb-1 sm:flex-wrap" role="group" aria-label="What the room is for">
-        {chip('all', 'All')}
-        {categories.map(([slug, name]) => chip(slug, name))}
-        <Button type="button" variant="outline" className="h-11 shrink-0 rounded-full px-5" onClick={onOwnMap}>
-          Your own map
-        </Button>
-      </div>
-
-      {failed ? (
-        <LoadError label="the maps" retry={() => void load()} />
-      ) : !maps ? (
-        <LoadingRows label="the maps" rows={3} />
-      ) : (
-        <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(320px,32%)]">
-          {shown.length === 0 ? (
-            <p className="py-6 text-sm text-muted-foreground">No maps match. Try another word or another filter.</p>
-          ) : (
-            <ul className="grid grid-cols-2 gap-3 xl:grid-cols-3">
-              {shown.map((map) => (
-                <li key={map.id} className="min-w-0">
-                  <button
-                    type="button"
-                    aria-pressed={looking?.id === map.id}
-                    onClick={() => setPicked(map.id)}
-                    className={cn(
-                      'block h-full w-full overflow-hidden rounded-[18px] border-2 bg-card text-left outline-none transition-colors hover:border-foreground/25 focus-visible:ring-2 focus-visible:ring-ring',
-                      looking?.id === map.id && 'border-violet-400 hover:border-violet-400',
-                    )}
-                  >
-                    <MapPicture url={map.previewImageUrl} className="aspect-[16/10] w-full" />
-                    <span className="block p-3 sm:px-4">
-                      <span className="block text-sm font-bold [overflow-wrap:anywhere] sm:text-base">{map.name}</span>
-                      {map.tagline && (
-                        <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere] sm:text-sm">{map.tagline}</span>
-                      )}
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {wide && looking && (
-            <aside aria-label="Selected map" className="sticky top-4 overflow-hidden rounded-[18px] border bg-card">
-              <Look key={looking.id} map={looking} onUse={onUse} onTry={onTry} />
-            </aside>
-          )}
+        <div className="flex max-w-full gap-2 overflow-x-auto pb-1 sm:flex-wrap" role="group" aria-label="What the room is for">
+          {chip('all', 'All')}
+          {categories.map(([slug, name]) => chip(slug, name))}
         </div>
-      )}
+      </div>
 
-      <Sheet open={!wide && !!looking} onOpenChange={(open) => !open && setPicked(null)}>
+      {shown.length === 0 && <p className="py-2 text-sm text-muted-foreground">No maps match. Try another word or another filter.</p>}
+      <ul className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {shown.map((map) => (
+          <li key={map.id} className="relative min-w-0">
+            <button type="button" aria-pressed={chosen === map.id} onClick={() => onChoose(map)} className={cn(CARD, chosen === map.id && PICKED)}>
+              <MapPicture url={map.previewImageUrl} className="aspect-[16/10] w-full" />
+              <span className="block p-3 sm:px-4">
+                <span className="block text-sm font-bold [overflow-wrap:anywhere] sm:text-base">{map.name}</span>
+                {map.tagline && (
+                  <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere] sm:text-sm">{map.tagline}</span>
+                )}
+              </span>
+            </button>
+            {chosen === map.id && (
+              <>
+                <span className="pointer-events-none absolute right-2 top-2 grid h-7 w-7 place-items-center rounded-full bg-white text-black">
+                  <Check className="h-4 w-4" strokeWidth={3} aria-hidden="true" />
+                </span>
+                <button
+                  type="button"
+                  aria-label={`Look closer at ${map.name}`}
+                  onClick={() => setLooking(map)}
+                  className="absolute left-2 top-2 grid h-11 w-11 place-items-center rounded-full bg-black/60 text-white outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <Eye className="h-5 w-5" aria-hidden="true" />
+                </button>
+              </>
+            )}
+          </li>
+        ))}
+        <li className="min-w-0">
+          <button type="button" aria-pressed={chosen === null} onClick={onOwnMap} className={cn(CARD, 'border-dashed', chosen === null && PICKED)}>
+            <span className="grid aspect-[16/10] w-full place-items-center">
+              <Link2 className="h-7 w-7 text-muted-foreground" aria-hidden="true" />
+            </span>
+            <span className="block p-3 sm:px-4">
+              <span className="block text-sm font-bold sm:text-base">Your own map</span>
+              <span className="block text-xs text-muted-foreground sm:text-sm">Paste a map link</span>
+            </span>
+          </button>
+        </li>
+      </ul>
+
+      <Sheet open={!!looking} onOpenChange={(open) => !open && setLooking(null)}>
         {/* The sheet's close button sits over the picture, so it gets a plate of its own. */}
         <SheetContent
-          side="bottom"
-          className="max-h-[88dvh] overflow-y-auto rounded-t-3xl p-0 [&>button]:z-10 [&>button]:grid [&>button]:h-11 [&>button]:w-11 [&>button]:place-items-center [&>button]:rounded-full [&>button]:bg-black/60 [&>button]:text-white [&>button]:opacity-100"
+          side={wide ? 'right' : 'bottom'}
+          className={cn(
+            'overflow-y-auto p-0 [&>button]:z-10 [&>button]:grid [&>button]:h-11 [&>button]:w-11 [&>button]:place-items-center [&>button]:rounded-full [&>button]:bg-black/60 [&>button]:text-white [&>button]:opacity-100',
+            wide ? 'w-full sm:max-w-md' : 'max-h-[88dvh] rounded-t-3xl',
+          )}
           aria-describedby={undefined}
         >
-          {!wide && looking && (
+          {looking && (
             <>
               <SheetTitle className="sr-only">{looking.name}</SheetTitle>
-              <Look key={looking.id} map={looking} onUse={onUse} onTry={onTry} />
+              <Look
+                key={looking.id}
+                map={looking}
+                onUse={(map) => {
+                  setLooking(null);
+                  onChoose(map);
+                }}
+                onTry={onTry}
+              />
             </>
           )}
         </SheetContent>

@@ -56,12 +56,6 @@ export async function register() {
       console.error("[Drive] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
     try {
-      const { startBrickReportSweep } = await import("./lib/report-triage");
-      startBrickReportSweep();
-    } catch {
-      console.error("[Brick reports] Could not start the sweep.");
-    }
-    try {
       const { startDiscoverCaseAlerts } = await import("./lib/discover-case-alerts");
       startDiscoverCaseAlerts();
     } catch {

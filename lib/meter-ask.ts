@@ -3,8 +3,8 @@ import { askForMore, type AskedFor } from '@/lib/meter-requests';
 import { memberUsage } from '@/lib/meter-usage';
 
 type Standing = 'ask' | 'not_used_up' | 'unreadable';
-/** What runs out over time. Drive space is asked for from the Drive itself (app/api/bricks/drive/more). */
-type RunsOut = Exclude<AskedFor, 'storage'>;
+/** What runs out over time. Drive space is asked for from the Drive itself (app/api/bricks/drive/more), and the share goals and tasks use from a job's card. */
+type RunsOut = Exclude<AskedFor, 'storage' | 'tasks'>;
 
 function standing(usage: Awaited<ReturnType<typeof memberUsage>>, category: Exclude<RunsOut, 'replies'>): Standing {
   const part = usage[category];

@@ -354,7 +354,7 @@ export async function createWamFile(
     await db.$transaction(async tx => {
       // Include the row lock wait and reserve the final second for the database commit.
       const deadline = Date.now() + 9_000;
-      const current = await tx.room.update({ ...link, select: { mapUrl: true, isPublic: true } });
+      const current = await tx.room.update({ ...link, select: { mapUrl: true, isPublic: true, isPlace: true } });
       isPublic = current.isPublic;
       if (!await lockRoomParents(tx, room.worldId, universe, world)) throw new WamAddressChanged();
       // A move that was interrupted may have left the room's own map aside. It comes back instead of a new one.
@@ -380,7 +380,8 @@ export async function createWamFile(
         }
         confirmed = true;
       } else if (current.mapUrl) {
-        await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl, deadline);
+        const areas = current.isPlace ? (await import('./place-door')).placeAreas(current.mapUrl) : [];
+        await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl, deadline, areas);
         confirmed = true; // Created or already present (412).
       }
     }, { timeout: 10_000 });
@@ -403,13 +404,14 @@ async function putNewWam(
   externalMapUrl: string,
   apiToken: string,
   playUrl: string,
-  deadline: number
+  deadline: number,
+  areas: unknown[] = []
 ): Promise<void> {
   const wamFile: WAMFileFormat = {
     version: "2.0.0",
     mapUrl: externalMapUrl, // Points to external TMJ (e.g., GitHub Pages)
     entities: {},
-    areas: [],
+    areas,
     entityCollections: [
       {
         url: `${playUrl}/collections/FurnitureCollection.json`,
