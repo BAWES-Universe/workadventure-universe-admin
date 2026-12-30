@@ -148,7 +148,8 @@ export const definitionSchema = z
     operations: z.array(operationSchema).min(1).max(40),
     /**
      * The one request that proves a key works. It must be an operation of this definition that changes nothing, and the form
-     * says what it will do. `rejected` are the answers that mean "not this key"; any other answer means it was accepted.
+     * says what it will do. `rejected` are the client errors, beside 401 and 403, that mean "not this key"; a timeout, a busy answer or a server error is no answer
+     * about the key, whatever is listed here; any other answer means it was accepted.
      */
     check: z
       .object({
@@ -337,16 +338,19 @@ export function siteOf(host: string): string {
   return /^(co|com|org|net|gov|edu|ac)\.[a-z]{2}$/.test(tail) ? labels.slice(-3).join('.') : tail;
 }
 
+/** A timeout, a busy answer or a server's trouble says nothing about the key, whatever a setup declares. */
+export const isNoAnswerAboutTheKey = (status: number): boolean => status === 408 || status === 429 || status >= 500;
+
 /**
- * Whether an answer to `operationId` is one a setup a Brick wrote declared as "not this key" (its `check.rejected`). Only for that setup's one check operation,
- * and only a client refusal: a 4xx that is not "not found", "gone", "request timeout" or "too many requests", which say nothing about the key (a lookup's own
- * missing thing answers 404). A setup cannot make a server's trouble, a busy answer or a missing record stop its owner's good key.
+ * Whether a status a setup listed (`check.rejected`) can mean "not this key": only a client refusal that is not "not found", "gone", "request timeout" or
+ * "too many requests" (a lookup's own missing thing answers 404). A setup cannot make a server's trouble, a busy answer or a missing record count against a key.
  */
+const isListedRefusal = (rejected: number[], status: number): boolean => status >= 400 && status < 500 && status !== 404 && status !== 410 && !isNoAnswerAboutTheKey(status) && rejected.includes(status);
+
+/** Whether an answer to the check says the key is refused: 401 and 403 always, as on a call, and what the setup listed. */
+export const isCheckRefusal = (check: NonNullable<Definition['check']>, status: number): boolean => status === 401 || status === 403 || isListedRefusal(check.rejected, status);
+
+/** Whether an answer to `operationId` is one a setup a Brick wrote listed as "not this key". Only for that setup's one check operation. */
 export function isDeclaredRefusal(definition: Definition, operationId: string, status: number): boolean {
-  return (
-    definition.service === 'custom' &&
-    definition.check?.operation === operationId &&
-    status >= 400 && status < 500 && ![404, 408, 410, 429].includes(status) &&
-    definition.check.rejected.includes(status)
-  );
+  return definition.service === 'custom' && definition.check?.operation === operationId && isListedRefusal(definition.check.rejected, status);
 }

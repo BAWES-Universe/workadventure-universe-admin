@@ -6,7 +6,7 @@ import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { catalogDefinition } from '@/lib/app-direct/catalog';
 import { getDomain } from 'tldts';
 import { finishConnectionNotices } from '@/lib/tool-signin';
-import { definitionSchema, hashDefinition, hashFormDefinition, keyMode, normalizeOrigin, type Definition } from '@/lib/app-direct/definition';
+import { definitionSchema, hashDefinition, hashFormDefinition, isCheckRefusal, isNoAnswerAboutTheKey, keyMode, normalizeOrigin, type Definition } from '@/lib/app-direct/definition';
 import { GuardError, guardedRequest, type GuardDeps } from '@/lib/app-direct/guard';
 import { buildRequest, RequestError } from '@/lib/app-direct/request';
 import { lastFour, scrubSecret } from '@/lib/app-direct/scrub';
@@ -368,13 +368,17 @@ export async function submitKey(input: { requestId: string; ownerId: string; key
       if (error instanceof GuardError || error instanceof RequestError) throw new KeyFormError(502, 'unreachable', 'The service could not be reached');
       throw error;
     }
+    // No answer about the key comes first: an outage or a busy service stores nothing and uses no try, so it can be tried again
+    if (isNoAnswerAboutTheKey(status)) {
+      await release(false);
+      throw new KeyFormError(502, 'unreachable', 'The service could not be reached');
+    }
     // The service refused it: that is what the try was for
-    if (definition.check.rejected.includes(status)) {
+    if (isCheckRefusal(definition.check, status)) {
       await release(true);
       throw new KeyFormError(422, 'rejected', "The service didn't accept this key");
     }
     await release(false);
-    if (status >= 500) throw new KeyFormError(502, 'unreachable', 'The service could not be reached');
   }
 
   const encrypted = encryptApiKey(key);

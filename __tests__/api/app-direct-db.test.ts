@@ -651,6 +651,22 @@ run('key apps, in a real database', () => {
       expect(sent).toEqual([]);
     });
 
+    it('never counts an outage, a timeout or a busy answer against the key, whatever the setup lists', async () => {
+      const listed = { ...draft(), origin: 'https://api.outage.example', check: { operation: 'track', arguments: { id: 'check' }, rejected: [401, 404, 408, 429, 503] } };
+      const { id } = await openKeyForm({ ownerId: sara, draft: listed });
+      // More times than the form has tries: none of them is used up
+      for (const status of [503, 503, 503, 429, 408, 500]) {
+        await expect(submitKey({ requestId: id, ownerId: sara, key: TEST_KEY, checkNow: true }, service(status).deps)).rejects.toMatchObject({ status: 502, code: 'unreachable' });
+      }
+      expect((await readKeyForm(id, sara)).triesLeft).toBe(5);
+      expect(await prisma.appConnection.count({ where: { ownerId: sara, serverUrl: 'https://api.outage.example' } })).toBe(0);
+      // 401 and 403 are a refusal listed or not, as they are on a call; a listed "not found" is not one, as on a call
+      await expect(submitKey({ requestId: id, ownerId: sara, key: TEST_KEY, checkNow: true }, service(403).deps)).rejects.toMatchObject({ status: 422, code: 'rejected' });
+      expect((await readKeyForm(id, sara)).triesLeft).toBe(4);
+      const done = await submitKey({ requestId: id, ownerId: sara, key: TEST_KEY, checkNow: true }, service(404).deps);
+      expect(done.name).toBe('ShipLink');
+    });
+
     it('checks the key once, only when the owner taps for it: a refusal stores nothing and costs a try, an answer stores the key', async () => {
       const { id } = await openKeyForm({ ownerId: sara, draft: draft() });
       const refused = service(401);
