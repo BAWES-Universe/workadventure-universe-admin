@@ -122,6 +122,7 @@ function CaseList() {
             {row.reviewAt && <strong>{words.review} · {new Date(row.reviewAt).toLocaleString(lang)}</strong>}
             {row.reportedTitle && <p className="text-muted-foreground">{words.reportedAs} <bdi>{row.reportedTitle}</bdi></p>}
             {row.reason && row.reason !== 'review' && <p>{words[row.reason]}</p>}
+            {row.refused && <p>{words.refused[row.refused]}</p>}
             {row.text && <p dir="auto" className="whitespace-pre-wrap">{row.text}</p>}
             {row.reporterId && <p className="text-muted-foreground">{words.reporter} <bdi>{row.reporterId}</bdi></p>}
             <div className="flex flex-wrap gap-2">
@@ -131,12 +132,17 @@ function CaseList() {
                 </Button>
               )}
               {/* Beside a source that is still there, the holds from pages that are gone have their own Release (the source's hold stays) */}
-              {(!row.source || row.orphan !== null) && row.title !== null && (
-                <Button disabled={pending} onClick={() => request({ action: row.held ? 'release' : 'hold', row })}>
-                  {row.held ? words.release : words.hold}
+              {row.openPath && (
+                <Button asChild variant="outline">
+                  <a href={row.openPath} target="_blank" rel="noopener noreferrer">{words.open}</a>
                 </Button>
               )}
-              <Button variant="outline" disabled={pending} onClick={() => request({ action: 'close', row })}>{words.close}</Button>
+              {(!row.source || row.orphan !== null) && row.title !== null && (
+                <Button disabled={pending} onClick={() => request({ action: row.held || row.refused ? 'release' : 'hold', row })}>
+                  {row.refused ? words.approve : row.held ? words.release : words.hold}
+                </Button>
+              )}
+              <Button variant="outline" disabled={pending} onClick={() => request({ action: 'close', row })}>{row.refused ? words.keepOff : words.close}</Button>
             </div>
           </article>
         ))

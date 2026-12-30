@@ -5,6 +5,16 @@
 // Not the route's own name ("/af/[token]/..."): that is no pass, and an error's file names and its group keep it as it is
 const PRIVATE_FILE = /\/af\/(?!\[)[^/?#\s]+/g;
 
+function holdsVoiceRoute(value: unknown) {
+  return typeof value === 'string' && /\/api\/voice\/addressed(?:[/?#\s]|$)/.test(value);
+}
+
+/** The body, outgoing request and provider errors for a voice decision are private. Drop the complete event. */
+export function isVoiceEvent(event: object): boolean {
+  const e = event as { request?: { url?: unknown }; transaction?: unknown; contexts?: { nextjs?: { request_path?: unknown } } };
+  return [e.request?.url, e.transaction, e.contexts?.nextjs?.request_path].some(holdsVoiceRoute);
+}
+
 function holdsPrivateAddress(value: unknown): boolean {
   return typeof value === 'string' && /\/af\//.test(value);
 }
@@ -17,6 +27,10 @@ export function isPrivateFileTrace(context: { name?: string; attributes?: Record
 
 // Searches, private collections, profiles and reports arrive in request bodies.
 // Never take a trace of those requests or keep their data in fetch breadcrumbs.
+// A company key is typed into a decision model's Add sheet and posted to these
+const DECISION_ROUTE = /\/api\/admin\/decisions(?:[/?#\s]|$)/;
+const isDecisionRequest = (value: unknown) => typeof value === 'string' && DECISION_ROUTE.test(value);
+
 const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(?:cases|collections))(?:[/?#]|$)/;
 // A Brick's look at its computer (file names, searched words) is a request body too
 const LOOK_ROUTE = /\/api\/bots\/[^/?#]+\/computer-look(?:[/?#]|$)/;
@@ -31,6 +45,8 @@ const isUntraced = (value: unknown) => isDiscoverRequest(value) || isDeviceReque
 export function tracesSamplerAt(rate: number) {
   return (context: { name?: string; attributes?: Record<string, unknown>; normalizedRequest?: { url?: string }; inheritOrSampleWith: (fallback: number) => number }): number =>
     isPrivateFileTrace(context) || isUntraced(context.name) || isUntraced(context.normalizedRequest?.url)
+      || [context.name, context.normalizedRequest?.url, ...Object.values(context.attributes ?? {})].some(holdsVoiceRoute)
+      || [context.name, context.normalizedRequest?.url, ...Object.values(context.attributes ?? {})].some(isDecisionRequest)
       || Object.values(context.attributes ?? {}).some(isUntraced) ? 0 : context.inheritOrSampleWith(rate);
 }
 
@@ -88,7 +104,7 @@ function dropRequestAttributes(data: Record<string, unknown> | undefined) {
 
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;
-  const sensitiveRoute = (value: unknown) => isUntraced(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
+  const sensitiveRoute = (value: unknown) => isUntraced(value) || isDecisionRequest(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
   const contexts = (event as { contexts?: { nextjs?: { request_path?: unknown }; trace?: { data?: Record<string, unknown> } } }).contexts;
   // A trace (beforeSendTransaction) also names its route, and keeps a copy of the request on its spans
   const traced = contexts?.trace?.data;
