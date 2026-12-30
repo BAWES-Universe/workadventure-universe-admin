@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/bots/configuration/route';
+import { POST as CREATE } from '@/app/api/bots/route';
 import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
 import { prisma } from '@/lib/db';
 
@@ -92,5 +93,59 @@ describe('a new bot starts with "Show tool calls" on', () => {
     expect(response.status).toBe(200);
     expect(prisma.bot.create).not.toHaveBeenCalled();
     expect((prisma.bot.update as jest.Mock).mock.calls[0][0].data.behaviorConfig).not.toHaveProperty('showToolCalls');
+  });
+});
+
+describe('the other room bot saves and how much the bot says', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('the configuration save renames a bot that sends "any" back, and leaves what is saved', async () => {
+    (prisma.bot.update as jest.Mock).mockResolvedValue({ id: 'bot-1', name: 'Renamed' });
+    (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ behaviorConfig: { answerLength: 'any' } });
+    const response = await POST(
+      new NextRequest('http://localhost:3333/api/bots/configuration', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-admin-token' },
+        body: JSON.stringify({ botId: '00000000-0000-4000-8000-000000000001', name: 'Renamed', roomUrl: 'https://play.bawes.net/~/room/test', behaviorType: 'idle', behaviorConfig: { answerLength: 'any' } }),
+      })
+    );
+    expect(response.status).toBe(200);
+    expect((prisma.bot.update as jest.Mock).mock.calls[0][0].data).toMatchObject({ name: 'Renamed', behaviorConfig: { answerLength: 'any' } });
+  });
+
+  it('a create with "any" starts like one that does not say', async () => {
+    (prisma.room.findUnique as jest.Mock).mockResolvedValue({ id: '00000000-0000-4000-8000-000000000002', worldId: 'w1', world: { universeId: 'u1' } });
+    (prisma.bot.create as jest.Mock).mockResolvedValue({ id: 'bot-1', name: 'Test Bot' });
+    const response = await CREATE(
+      new NextRequest('http://localhost:3333/api/bots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-admin-token' },
+        body: JSON.stringify({ roomId: '00000000-0000-4000-8000-000000000002', name: 'Test Bot', behaviorType: 'idle', behaviorConfig: { answerLength: 'any' } }),
+      })
+    );
+    expect(response.status).toBe(201);
+    expect((prisma.bot.create as jest.Mock).mock.calls[0][0].data.behaviorConfig.answerLength).toBe('match');
+  });
+
+  it('the configuration save refuses any other answer and writes nothing', async () => {
+    const response = await create({ answerLength: 'loud' });
+    expect(response.status).toBe(400);
+    expect(prisma.bot.create).not.toHaveBeenCalled();
+    expect(prisma.bot.update).not.toHaveBeenCalled();
+  });
+
+  it('the create refuses any other answer and writes nothing', async () => {
+    const response = await CREATE(
+      new NextRequest('http://localhost:3333/api/bots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-admin-token' },
+        body: JSON.stringify({ roomId: 'room-123', name: 'Test Bot', behaviorType: 'idle', behaviorConfig: { answerLength: 'loud' } }),
+      })
+    );
+    expect(response.status).toBe(400);
+    expect((await response.json()).details[0].path).toEqual(['behaviorConfig', 'answerLength']);
+    expect(prisma.bot.create).not.toHaveBeenCalled();
   });
 });

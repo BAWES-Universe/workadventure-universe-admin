@@ -947,8 +947,14 @@ run('a key\'s refused replies, in a real database', () => {
       await held;
       return ok;
     });
+    // Calls left over from earlier tests would end the wait below at once, with the check not yet claimed
+    (probeChat as jest.Mock).mockClear();
     const refused = recordReply(key.providerId, { ok: false, status: 403 }, undefined, undefined, undefined, { sentModel: 'gpt-x' });
-    while (!(probeChat as jest.Mock).mock.calls.length) await new Promise((resolve) => setTimeout(resolve, 10));
+    const until = Date.now() + 3_000;
+    while (!(probeChat as jest.Mock).mock.calls.length && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 10));
+    // No check sent: let go of the held one before failing, so nothing is left open
+    if (!(probeChat as jest.Mock).mock.calls.length) release();
+    expect(probeChat).toHaveBeenCalled();
     await recordReply(key.providerId, { ok: true });
     release();
     await refused;

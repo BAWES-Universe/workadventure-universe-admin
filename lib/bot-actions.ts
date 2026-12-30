@@ -114,6 +114,8 @@ const minutes = (n: number) => n * 60_000;
 const seconds = (n: number) => n * 1000;
 
 export interface ActionView {
+  /** Present only for an active handoff. The chat and the App belong to different Bricks. */
+  work?: { toId: string; roomId: string; matrixUserId: string };
   id: string;
   botId: string;
   status: ActionStatus;
@@ -229,6 +231,7 @@ const CLOSE_TRIES = 4;
 export const createRequestSchema = z
   .object({
     proposalKey: z.string().trim().min(1).max(200),
+    work: z.object({ claim: z.string().min(1), roomId: z.string().min(1), toId: z.string().min(1) }).strict().optional(),
     requesterKey: z.string().trim().min(1).max(400),
     conversationKey: z.string().trim().min(1).max(400),
     connectionRef: z.string().trim().min(1).max(200).nullish(),
@@ -351,8 +354,9 @@ async function addOwnerCard(data: Prisma.BotActionRequestUncheckedCreateInput, r
 export async function createRequest(
   botId: string,
   input: CreateRequestInput,
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<{ action: ActionView; created: boolean }> {
+  const now = at ?? new Date();
   // A workflow change is asked about every time: an OK for it is never remembered
   if (input.rememberScope && input.coversWorkflows) {
     throw new BotActionError(400, 'remember_not_allowed', 'Remembering is not offered for changing a workflow');
@@ -365,8 +369,8 @@ export async function createRequest(
   const connectionRef = input.connectionRef ?? null;
   const digest = digestOf(input.toolName, connectionRef, input.arguments);
 
-  const existing = await prisma.botActionRequest.findUnique({ where: { botId_proposalKey: { botId, proposalKey: input.proposalKey } }, include: { attempts: true } });
-  const again = (row: NonNullable<typeof existing>) => {
+  // The same key again is the card already saved, and only with the same content
+  const again = (row: RequestRow) => {
     // The same card: what is asked, by whom, in which conversation, under which heading and policy, and what may be remembered
     const same =
       row.argumentsDigest === digest &&
@@ -384,6 +388,46 @@ export async function createRequest(
     }
     return { action: toView(row), created: false };
   };
+
+  // A handoff never creates an ordinary DM approval. Check the current target claim
+  // and store the immutable action in the same transaction that parks the work.
+  if (input.work || input.conversationKey.startsWith('work:')) {
+    const id = workIdOf(input.conversationKey);
+    const proof = input.work;
+    if (!id || !proof || input.rememberScope || !connectionRef) throw unavailableWork();
+    const { lockWorkForAction, waitForAction } = await import('./brick-work-cards');
+    const wait = (await getBrickLimits()).scheduledCardWait;
+    const saved = await prisma.$transaction(async (tx) => {
+      const work = await lockWorkForAction(tx, id, at);
+      if (!work || work.fromId !== botId || work.toId !== proof.toId || work.userId !== input.requesterKey || work.roomId !== proof.roomId) return null;
+      // The card was saved and its answer was lost on the way: the run's claim is gone, so it is given the saved card again
+      if (work.status === 'waiting') {
+        const parked = await tx.botActionRequest.findUnique({
+          where: { botId_proposalKey: { botId, proposalKey: input.conversationKey } }, include: { attempts: true },
+        });
+        if (!parked) return null;
+        const replay = again(parked);
+        return { ...replay, action: { ...replay.action, work: workRoute(work) } };
+      }
+      if (work.claim !== proof.claim || work.effects.length) return null;
+      const row = await tx.botActionRequest.create({
+        data: {
+          botId, proposalKey: input.conversationKey, requesterKey: input.requesterKey,
+          conversationKey: input.conversationKey, connectionRef, toolName: input.toolName,
+          heading: input.heading, toolFingerprint: input.toolFingerprint, policyRevision: input.policyRevision,
+          arguments: encryptApiKey(encoded), argumentsDigest: digest,
+          coversWorkflows: input.coversWorkflows === true, reviewExpiresAt: new Date(now.getTime() + minutes(wait)),
+        },
+        include: { attempts: true },
+      });
+      await waitForAction(tx, id, at ?? new Date());
+      return { action: { ...toView(row), work: workRoute(work) }, created: true };
+    });
+    if (!saved) throw unavailableWork();
+    return saved;
+  }
+
+  const existing = await prisma.botActionRequest.findUnique({ where: { botId_proposalKey: { botId, proposalKey: input.proposalKey } }, include: { attempts: true } });
   if (existing) return again(existing);
 
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { id: true } });
@@ -464,9 +508,22 @@ export async function createRequest(
 }
 
 /** The request as it stands. A card that waited too long, or an approval nobody started, is closed first. */
-export async function readRequest(botId: string, id: string, now: Date = new Date()): Promise<ActionView> {
+export async function readRequest(botId: string, id: string, at?: Date): Promise<ActionView> {
   const row = await load(prisma, botId, id);
-  await closeIfLapsed(prisma, row, now);
+  if (row.conversationKey.startsWith('work:')) {
+    const result = await prisma.$transaction(async (tx) => {
+      const work = await activeWork(tx, row, at);
+      if (!work) return null;
+      const now = at ?? new Date();
+      await closeIfLapsed(tx, row, now);
+      const current = await load(tx, botId, id);
+      if (current.status === 'running' && !current.attempts.some((a) => a.state === 'claimed' && a.leaseExpiresAt > now)) return null;
+      return { ...toView(current), work: workRoute(work) };
+    });
+    if (!result) throw unavailableWork();
+    return result;
+  }
+  await closeIfLapsed(prisma, row, at ?? new Date());
   return toView(await load(prisma, botId, id));
 }
 
@@ -503,7 +560,7 @@ export async function decide(
   botId: string,
   id: string,
   input: { actorKey: string; revision: number; decision: Decision; startWithinSeconds?: number; idleMinutes?: number; absoluteMinutes?: number },
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<DecideResult> {
   return prisma.$transaction(async (tx) => {
     const row = await load(tx, botId, id);
@@ -514,11 +571,15 @@ export async function decide(
       throw new BotActionError(400, 'remember_not_offered', 'This card does not offer to remember');
     }
 
+    // A work card is locked before its action, and the time is read after that wait: a deadline that passed meanwhile counts
+    const gone = row.conversationKey.startsWith('work:') && !(await activeWork(tx, row, at));
+    const now = at ?? new Date();
     if (await closeIfLapsed(tx, row, now)) return { outcome: 'expired' as const, action: toView(await load(tx, botId, id)) };
 
     const lost = async () => ({ outcome: 'already_decided' as const, action: toView(await load(tx, botId, id)) });
     if (row.status !== 'waiting' || row.revision !== input.revision) return lost();
 
+    if (gone) return lost();
     const declined = input.decision === 'decline';
     const won = await move(
       tx,
@@ -533,6 +594,9 @@ export async function decide(
     );
     if (!won) return lost();
 
+    if (declined && workIdOf(row.conversationKey)) {
+      await (await import('./brick-work-cards')).resolveWorkAction(tx, workIdOf(row.conversationKey)!, now, 'declined');
+    }
     let grantId: string | null = null;
     if (input.decision === 'approveAndRemember') {
       // A time the caller passes wins; otherwise the bot's own "Allow more" times (Approvals page), then the defaults.
@@ -643,8 +707,8 @@ export async function extendReview(
     const used = (await tx.botActionDecision.findMany({ where: { requestId: row.id, event: 'extend' } })).length;
     if (used >= MAX_EXTENSIONS) throw new BotActionError(409, 'no_more_time', 'This card cannot wait any longer');
 
-    // A card from a goal or task, or one that asks a shared App's owner, has the one wait a super admin set, here too
-    const more = TASK_KEY.test(row.conversationKey) || row.askedByKey ? (await getBrickLimits(tx)).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
+  // A card from a goal or task, or one that asks a shared App's owner, has the one wait a super admin set, here too
+  const more = TASK_KEY.test(row.conversationKey) || row.askedByKey || workIdOf(row.conversationKey) ? (await getBrickLimits(tx)).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
     const wait = new Date(now.getTime() + minutes(more));
     const until = wait > row.reviewExpiresAt ? wait : row.reviewExpiresAt;
     const won = await move(tx, row, ['waiting'], { reviewExpiresAt: until }, 'extend', input.actorKey, { reviewExpiresAt: { gt: now } });
@@ -685,7 +749,7 @@ export async function claim(
   botId: string,
   id: string,
   input: { leaseSeconds?: number } = {},
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<ClaimResult> {
   // The person who asked is checked again now, however long the card waited and whatever restarted since. Before the transaction:
   // a second connection taken inside it can leave the pool with none
@@ -693,11 +757,15 @@ export async function claim(
   const askEnded = !!held.askedByKey && !(held.connectionRef && (await askStands(botId, held.connectionRef, held.askedByKey, held.requesterKey)));
   const result: ClaimResult = await prisma.$transaction(async (tx) => {
     const row = await load(tx, botId, id);
+    // As in decide: the work card first, then the clock
+    const isWork = row.conversationKey.startsWith('work:');
+    const work = isWork ? await activeWork(tx, row, at) : null;
+    const now = at ?? new Date();
     if (await closeIfLapsed(tx, row, now)) return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     if (row.status !== 'approved') return { claimed: false as const, reason: row.status as ActionStatus, action: toView(row) };
     // A step of a goal or task starts only while that goal or task is going: paused, done or deleted (or its Brick switched off) since the
     // tap, nothing is sent. The card ends as cancelled, and the next check, once it is going again, asks afresh.
-    if (!(await taskIsGoing(tx, row))) {
+    if (isWork ? !work : !(await taskIsGoing(tx, row))) {
       await move(tx, row, ['approved'], { status: 'closed', closedReason: 'cancelled', finishedAt: now }, 'cancel', null);
       return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     }
@@ -726,6 +794,7 @@ export async function claim(
     }));
   if (!result.claimed || !held.askedByKey || (await stillAsked())) return result;
   return prisma.$transaction(async (tx) => {
+    const now = at ?? new Date();
     await tx.botActionAttempt.updateMany({ where: { id: result.attemptId, state: 'claimed' }, data: { state: 'notSent', finishedAt: now } });
     await move(tx, await load(tx, botId, id), ['running'], { status: 'closed', closedReason: 'cancelled', finishedAt: now }, 'cancel', null);
     return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
@@ -755,23 +824,35 @@ export async function finishAttempt(
   botId: string,
   id: string,
   input: z.infer<typeof finishSchema>,
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<ActionView> {
   return prisma.$transaction(async (tx) => {
-    const row = await load(tx, botId, id);
-    const attempt = row.attempts.find((a) => a.id === input.attemptId);
-    if (!attempt) throw new BotActionError(404, 'attempt_not_found', 'No such attempt');
-    if (row.status !== 'running' || attempt.state !== 'claimed') {
-      throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
-    }
+    const running = async () => {
+      const row = await load(tx, botId, id);
+      const attempt = row.attempts.find((a) => a.id === input.attemptId);
+      if (!attempt) throw new BotActionError(404, 'attempt_not_found', 'No such attempt');
+      if (row.status !== 'running' || attempt.state !== 'claimed') {
+        throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
+      }
+      return { row, attempt };
+    };
+    let { row, attempt } = await running();
 
+    // Lock work before its action, in the same order as Stop. Late provider results
+    // cannot resume a stopped job or replace a previously reported uncertain effect.
+    const workId = workIdOf(row.conversationKey);
+    const work = workId ? await activeWork(tx, row, at) : null;
+    // Read again after that wait: another report of this attempt may have been recorded meanwhile
+    if (workId) ({ row, attempt } = await running());
+    const now = at ?? new Date();
+    if (workId && (!work || attempt.leaseExpiresAt <= now)) return toView(row);
     const marked = await tx.botActionAttempt.updateMany({
       where: { id: attempt.id, state: 'claimed' },
       data: { state: input.outcome, finishedAt: now, providerRequestId: input.providerRequestId ?? null, outcomeClass: input.outcomeClass ?? null },
     });
     if (marked.count !== 1) throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
 
-    const lapsed = !row.startBy || row.startBy <= now;
+    const lapsed = !!workId || !row.startBy || row.startBy <= now;
     const next: Prisma.BotActionRequestUncheckedUpdateManyInput =
       input.outcome === 'succeeded'
         ? { status: 'done', finishedAt: now }
@@ -784,6 +865,10 @@ export async function finishAttempt(
               : { status: 'approved' };
     if (!(await move(tx, row, ['running'], next, input.outcome === 'notSent' ? 'unsent' : 'finish', null))) {
       throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
+    }
+    if (workId) {
+      const outcome = input.outcome === 'succeeded' ? 'done' : input.outcome === 'uncertain' ? 'uncertain' : 'failed';
+      await (await import('./brick-work-cards')).resolveWorkAction(tx, workId, now, outcome);
     }
     return toView(await load(tx, botId, id));
   });
@@ -1057,4 +1142,64 @@ export async function endAllGrants(botId: string, now: Date = new Date()): Promi
     data: { revokedAt: now, revokedReason: ENDED_BY_MANAGER },
   });
   return { ended: done.count };
+}
+
+
+/** A single saved App action belongs to the work card and cannot become a DM grant. */
+const workIdOf = (key: string) => /^work:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(key)?.[1];
+const unavailableWork = () => new BotActionError(404, 'not_found', 'No such action');
+const workRoute = ({ toId, roomId, matrixUserId }: { toId: string; roomId: string; matrixUserId: string }) => ({ toId, roomId, matrixUserId });
+
+async function activeWork(tx: Db, row: RequestRow, at?: Date) {
+  const id = workIdOf(row.conversationKey);
+  if (!id || row.proposalKey !== row.conversationKey) return null;
+  const work = await (await import('./brick-work-cards')).lockWorkForAction(tx, id, at);
+  return work?.status === 'waiting' && work.fromId === row.botId && work.userId === row.requesterKey ? work : null;
+}
+
+/** Caller holds the work lock. Never claim again if an external effect might have started. */
+export async function cancelWorkActions(tx: Db, id: string, now = new Date()): Promise<string[]> {
+  const where = { conversationKey: `work:${id}` };
+  await closeOpenCards(tx, where, 'cancelled', 'cancel', now);
+  const action = await tx.botActionRequest.findFirst({ where, select: { status: true } });
+  if (action?.status === 'done') return ['done'];
+  return action?.status === 'running' || action?.status === 'couldntConfirm' ? ['uncertain'] : [];
+}
+
+/** Also handles a lost tap response, a cancelled approval, or the death of the server that claimed the App. */
+export async function sweepWorkActions(tx: Db, now: Date): Promise<void> {
+  // As with run claims, workers share the backlog without locking healthy cards.
+  const waiting = await tx.$queryRaw<{ id: string; fromId: string }[]>`
+    SELECT c.id, c.from_id AS "fromId" FROM brick_work_cards c
+    LEFT JOIN bot_action_requests a ON a.bot_id = c.from_id AND a.proposal_key = 'work:' || c.id
+    WHERE c.status = 'waiting' AND (
+      a.id IS NULL OR a.status IN ('closed', 'failed', 'couldntConfirm', 'done')
+      OR (a.status = 'waiting' AND a.review_expires_at <= ${now})
+      OR (a.status = 'approved' AND a.start_by <= ${now})
+      OR (a.status = 'running' AND EXISTS (SELECT FROM bot_action_attempts b
+          WHERE b.request_id = a.id AND b.state = 'claimed' AND b.lease_expires_at <= ${now})))
+    ORDER BY c.updated_at, c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED`;
+  for (const { id, fromId } of waiting) {
+    const key = { botId: fromId, proposalKey: `work:${id}` };
+    const row = await tx.botActionRequest.findUnique({ where: { botId_proposalKey: key }, include: { attempts: true } });
+    // Confirm the status again. Another process may have extended the card.
+    if (row?.status === 'waiting' && row.reviewExpiresAt > now) continue;
+    if (row?.status === 'approved' && row.startBy && row.startBy > now) continue;
+    if (row?.status === 'running' && row.attempts.some((a) => a.state === 'claimed' && a.leaseExpiresAt > now)) continue;
+    const { lockWorkForAction, resolveWorkAction } = await import('./brick-work-cards');
+    if ((await lockWorkForAction(tx, id, now))?.status !== 'waiting') continue;
+    if (row?.status === 'waiting' || row?.status === 'approved') {
+      if (!(await closeIfLapsed(tx, row, now))) continue;
+    }
+    if (row?.status === 'running') {
+      const marked = await tx.botActionAttempt.updateMany({
+        where: { requestId: row.id, state: 'claimed', leaseExpiresAt: { lte: now } },
+        data: { state: 'uncertain', finishedAt: now, outcomeClass: 'lease_expired' },
+      });
+      if (!marked.count || !(await move(tx, row, ['running'], { status: 'couldntConfirm' }, 'finish', null))) continue;
+    }
+    // A step confirmed afterwards (reconcile) goes on like any other that succeeded
+    const outcome = row?.status === 'done' ? 'done' : row?.status === 'running' || row?.status === 'couldntConfirm' ? 'uncertain' : 'failed';
+    await resolveWorkAction(tx, id, now, outcome);
+  }
 }
