@@ -4,9 +4,17 @@ A small device (first: a board with a round screen) is linked to a person once, 
 Bricks live on it. The flow is a device authorization grant ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) with a
 key pair made on the device.
 
-**Only accounts named in `BRICK_DEVICE_TEST_ACCOUNTS` may link a device, and the setting is empty by default.** No real
-account may link one until the device's key storage is proven on the board (part 7 of the device link contract). The
-setting is removed with that step.
+A device has one of two kinds of key, and the key itself says which:
+
+- **`ES256`** (ECDSA P-256), kept by the device's software. For test accounts only. It proves itself with a changing
+  secret next to the key.
+- **`PS256`** (RSA 3072), sealed by the device's chip, one key for the device's whole life. Its link lasts: see
+  "A sealed key".
+
+**Who may link** is set by two lists, both empty by default, which means nobody. An account named in
+`BRICK_DEVICE_TEST_ACCOUNTS` may link either kind. Any other account may link only a `PS256` key whose SHA-256 is in
+`BRICK_DEVICE_SEALED_KEYS`. The lists are checked when the link's address is opened, at the press, and at each sign-in of
+a sealed device: a key taken off stops working within the hour, and the device keeps its link.
 
 ## The link
 
@@ -34,12 +42,12 @@ Orbit's sign-in client.**
 
 ## Device routes
 
-`POST /api/devices/gateway/{challenge,start,state,confirm,signin,device}`, called by the device gateway only, with
+`POST /api/devices/gateway/{challenge,start,state,confirm,signin,bye,device}`, called by the device gateway only, with
 `Authorization: Bearer <BRICK_DEVICE_GATEWAY_TOKEN>`. That token opens these routes and nothing else. Every body is JSON;
 `address` is the device's network address as the gateway saw it, for rate limits.
 
-The key is ECDSA P-256. `publicKey` is its SPKI DER in base64url. A signature is DER, base64url, over these lines joined
-with `\n`:
+`publicKey` is the key's SPKI DER in base64url. An `ES256` signature is DER, base64url, over these lines joined with
+`\n`:
 
 | Call      | Lines signed                                                                                            |
 | --------- | ------------------------------------------------------------------------------------------------------- |
@@ -64,9 +72,48 @@ unknown or the signature is wrong. Everything else leaves the link as it was:
 | `403`  | The gateway's own token is wrong or missing                                                      |
 | `429`  | Too many tries                                                                                   |
 
+## A sealed key
+
+The key is RSA with 3072 bits and the exponent 65537 (`publicKey` is 563 characters). A signature is RSASSA-PSS with
+SHA-256, MGF1 with SHA-256 and a salt of exactly 32 bytes, in base64url (512 characters). The signed lines start with
+their own first line and name the server: `universe-device:v2`, the purpose, the server name, then the values. The server
+name is the host the device connects to, in lower case without a port. The device takes it from its built-in address and
+Orbit from `BRICK_DEVICE_HOST`, never from a message. With `BRICK_DEVICE_HOST` empty, these devices get `503`.
+
+| Call      | Values signed                                                                 |
+| --------- | ----------------------------------------------------------------------------- |
+| `start`   | challenge, publicKey, model, firmwareVersion                                  |
+| `confirm` | deviceCode, answer (`link`/`refuse`), approval, digest of the link secret (empty for refuse) |
+| `signin`  | challenge, publicKey, firmwareVersion, digest of the link secret              |
+| `bye`     | challenge, publicKey, digest of the link secret of the link that is over      |
+
+**The link secret** is made by the device at the press on Link (`nextDigest` of `confirm` is its digest) and never
+changes while that link lasts. `signin` sends it as `secret`, with `nextDigest` an empty string.
+
+`signin` answers, checked in this order:
+
+| Case                                                     | Answer        | The device                     |
+| -------------------------------------------------------- | ------------- | ------------------------------ |
+| Wrong shape, or `BRICK_DEVICE_HOST` empty                | `400` / `503` | waits and tries again          |
+| Bad signature                                            | `401`         | keeps the link and tries again |
+| Too many tries, or the challenge is used or ran out      | `429` / `409` | as for `ES256`                 |
+| No such device, the link ended, or another link's secret | `410 Over`    | **forgets the link**           |
+| The key is not allowed                                   | `401`         | keeps the link and waits       |
+| Firmware too old                                         | `426`         | keeps the link and updates     |
+| All good                                                 | `200`         | is on                          |
+
+Only `410 Over` makes a sealed device forget. A wrong secret never ends or changes the current link.
+
+`bye` (`POST /api/devices/gateway/bye`, `{ publicKey, challenge, link, signature }`) is what a device sends after Unlink.
+`link` is the digest of the old link's secret. The link ends only if it is the current one. The answer is `{}` either way,
+also for a key Orbit has never seen.
+
+A sealed key may `start` while Orbit still has a link for it (a device that was wiped holds none to sign in with). The
+old link stays until the press on the device, which ends it and makes the new one in one step.
+
 ## The changing secret
 
-A second proof next to the key, so that a copied key is noticed. It finds a copy; it does not prevent one, and the first
+For `ES256` only. A second proof next to the key, so that a copied key is noticed. It finds a copy; it does not prevent one, and the first
 use of a copy is not stopped.
 
 - The device makes each secret itself: 32 random bytes in base64url (43 characters). A digest is the lowercase hex
@@ -127,4 +174,5 @@ Signed-in person, their own devices only: `GET /api/me/devices`, `PATCH|DELETE /
 
 ## Trying it without a board
 
-`scripts/device-test.mjs` acts as the device and the gateway against a test server with a test account.
+`scripts/device-test.mjs` acts as the device and the gateway against a test server with a test account. With `--sealed`
+it makes a `PS256` key and needs `BRICK_DEVICE_HOST` set to the server's value.
