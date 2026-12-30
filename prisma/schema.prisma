@@ -1841,6 +1841,15 @@ model AppConnection {
   // Set with a change of the sign-in state, cleared once the cards of every Brick that uses it follow: a fan-out that failed is tried again
   noticesPendingAt   DateTime? @map("notices_pending_at")
   connectedById      String?   @map("connected_by_id")
+  // The address (email or handle) the App itself reports for the signed-in account, for the person's own App only (lib/app-account.ts).
+  // Null = not read; '' = asked and the App gave none. Personal data: only its owner is ever sent it, and every write that puts another
+  // sign-in on the connection clears it and when it was asked. An Orbit from before these columns clears neither, so the address is
+  // shown only while accountSignIn is the fingerprint of the connection's sign-in.
+  accountAddress     String?   @map("account_address") @db.VarChar(320)
+  // When the App was last asked for it, so one that did not answer is not asked again at every use
+  accountCheckedAt   DateTime? @map("account_checked_at")
+  // Which sign-in the two above are about (lib/app-account.ts `signInOf`)
+  accountSignIn      String?   @map("account_sign_in") @db.VarChar(64)
   // A key app (game #2044): kind = direct. The definition is the data it runs from (one HTTPS origin, its operations, where the key goes),
   // the key is kept encrypted in its own column and is never copied to a grant, a screen or the bot server; only its last characters are shown.
   // source is always 'direct' for one, so it can never be lent (the database holds that line) and is never an app link: `serverUrl` holds its origin for lists only.
@@ -3711,7 +3720,7 @@ model AvatarSetAuditLog {
 
 // A bot action that waits for a tap, kept so the tap runs it once, survives a restart and never runs twice (#739).
 // Redis may carry notices about it but is never the record. Status: waiting | approved | running | done | failed |
-// couldntConfirm | closed (with closedReason: declined | superseded | expired | stale | cancelled | revoked). Every change
+// couldntConfirm | closed (with closedReason: declined | superseded | expired | stale | cancelled | revoked | signed_in_again). Every change
 // is a conditional update on the status and revision the caller saw, so one tap wins. The tap names only this row's id and
 // revision, never new content: `arguments` is what was shown and what runs.
 model BotActionRequest {

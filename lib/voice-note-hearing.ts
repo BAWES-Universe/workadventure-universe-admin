@@ -2,7 +2,7 @@ import { voiceKeyVersion } from '@/lib/voice-key-version';
 import type { VoiceProvider } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { borrowUniverseAi, followUniverseAi, homeOf, providersFor, voiceProfileSchema, type VoiceProfile } from '@/lib/bot-voice';
-import { readModels } from '@/lib/voice-providers';
+import { providerReady, readModels } from '@/lib/voice-providers';
 import { modelDoes } from '@/lib/voice-key-companies';
 import { lendModelId } from '@/lib/voice-keys';
 import { downFor } from '@/lib/voice-key-health';
@@ -42,7 +42,8 @@ export interface NoteHearing {
   reason: HearingReason | null;
   /** Who pays for hearing: the key's owner, Universe AI, or nobody when nothing hears. */
   payer: 'owner' | 'universe-ai' | null;
-  provider: { id: string; adapter: string; name: string; endpoint: string | null; region: string | null; apiKeyEncrypted: string; keyVersion?: string } | null;
+  /** A speech server that asks for no key has none: `keyless`, as when a turn asks for a provider's credentials. */
+  provider: { id: string; adapter: string; name: string; endpoint: string | null; region: string | null; apiKeyEncrypted: string | null; keyless?: true; keyVersion?: string } | null;
   /** The listening model to hear with, as the provider lists it (the bot server picks the file variant). */
   model: string | null;
   /** A language the maker fixed for the bot, or null to follow the person. */
@@ -62,7 +63,16 @@ export function readAdapters(value: string | null): Set<string> | null {
 
 const NOTHING = (reason: HearingReason): NoteHearing => ({ v: 1, route: 'none', reason, payer: null, provider: null, model: null, language: null });
 
-const served = (row: VoiceProvider) => ({ id: row.id, adapter: row.adapter, name: row.name, endpoint: row.endpoint, region: row.region, apiKeyEncrypted: row.apiKeyEncrypted!, ...(row.ownerId !== null ? { keyVersion: voiceKeyVersion(row) } : {}) });
+const served = (row: VoiceProvider) => ({
+  id: row.id,
+  adapter: row.adapter,
+  name: row.name,
+  endpoint: row.endpoint,
+  region: row.region,
+  apiKeyEncrypted: row.apiKeyEncrypted,
+  ...(row.apiKeyEncrypted ? {} : { keyless: true as const }),
+  ...(row.ownerId !== null ? { keyVersion: voiceKeyVersion(row) } : {}),
+});
 
 /** The first listening model a provider lists, or one it lists by this id. A talking model listens too. */
 const listeningModel = (row: VoiceProvider, id?: string) => {
@@ -70,9 +80,9 @@ const listeningModel = (row: VoiceProvider, id?: string) => {
   return id === undefined ? (models.find((model) => model.kind === 'recognition') ?? models[0]) : models.find((model) => model.id === id);
 };
 
-/** Whether a server provider can hear a file for Universe AI now: on, with a key, a listening model, and a file call. */
+/** Whether a server provider can hear a file for Universe AI now: on, with its key if it asks for one, a listening model, and a file call. */
 const universeAiCanHear = (row: VoiceProvider | undefined, adapters: Set<string>): row is VoiceProvider =>
-  Boolean(row && row.ownerId === null && row.enabled && row.recognition && row.apiKeyEncrypted && adapters.has(row.adapter));
+  Boolean(row && row.ownerId === null && row.enabled && row.recognition && providerReady(row) && adapters.has(row.adapter));
 
 /**
  * Universe AI's hearing: the server's default listening provider with its first listening model. `prefer` is a server provider a
@@ -86,7 +96,7 @@ export async function universeAiHearing(adapters: Set<string>, prefer?: { row: V
   }
   const rows = await prisma.voiceProvider.findMany({ where: { enabled: true, ownerId: null }, orderBy: [{ name: 'asc' }, { id: 'asc' }] });
   const row = rows.find((candidate) => candidate.defaultRecognition);
-  const model = row && row.apiKeyEncrypted && row.recognition ? listeningModel(row) : undefined;
+  const model = row && providerReady(row) && row.recognition ? listeningModel(row) : undefined;
   if (!row || !model) return NOTHING('universe-ai-off');
   if (!universeAiCanHear(row, adapters)) return NOTHING('no-file-hearer');
   return { v: 1, route: 'universe-ai', reason: null, payer: 'universe-ai', provider: served(row), model: model.id, language };
@@ -94,7 +104,7 @@ export async function universeAiHearing(adapters: Set<string>, prefer?: { row: V
 
 /** Whether an owner's key is set up to listen for this profile: on, with a key, listing the model named, and lent with it where it is lent. */
 function ownerKeyListens(profile: VoiceProfile, row: VoiceProvider, lent: string[] | null | undefined): boolean {
-  if (!row.enabled || !row.recognition || !row.apiKeyEncrypted) return false;
+  if (!row.enabled || !row.recognition || !providerReady(row)) return false;
   const model = listeningModel(row, profile.recognition.model);
   if (!model) return false;
   return !lent || lent.includes(lendModelId(model));

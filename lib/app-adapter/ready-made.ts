@@ -15,7 +15,7 @@ import { readComposioBilling } from '@/lib/composio-billing';
 import { truncateDetail, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
 import { linkJson } from '@/lib/app-adapter/link-json';
 import { answerCodeJobCall, boundAppAnswer, isCodeJobTool, sandboxRefusal, withCodeJobTools } from '@/lib/workbench/link';
-import { touchesSandbox } from '@/lib/workbench/values';
+import { touchesSandbox, TOOL_START } from '@/lib/workbench/values';
 import { getGitHubApp } from '@/lib/github/app';
 import { appCallIsPaused } from '@/lib/capability-pause';
 import { routeForRun, type RunRoute } from '@/lib/app-routes';
@@ -25,7 +25,10 @@ import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
 import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
-import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
+import { readAccountAfterSignIn } from '@/lib/app-account';
+import { endApprovalsForSignIn, endedSinceAllowed, ENDED_SINCE_WORDS } from '@/lib/bot-actions';
+import { inOneWrite } from '@/lib/in-one-write';
+import { actionsOfCall, notSentAnswer, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
 
 /**
  * Ready-made apps through the adapter (game #2001, step 8). Everything here answers "not there" while the adapter is off (no
@@ -228,8 +231,9 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
           if (existing.providerAccountId && existing.providerAccountId !== made.providerAccountId) replacedAccount = existing.providerAccountId;
           await tx.appConnection.update({
             where: { id: existing.id },
-            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
+            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key', accountAddress: null, accountCheckedAt: null },
           });
+          await endApprovalsForSignIn(tx, { connectionId: existing.id });
           return { status: 'done' as const, id: existing.id, created: false };
         }
         try {
@@ -244,6 +248,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
       { maxWait: 15_000, timeout: 90_000 },
     );
     if (replacedAccount) await adapter.dropConnectedAccount?.(replacedAccount);
+    if (outcome.status === 'done') readAccountAfterSignIn(outcome.id);
     return outcome;
   } catch (error) {
     // Nothing was saved, so the account just made is removed, unless the row names it after all (a commit can fail after it went
@@ -269,9 +274,13 @@ async function restartIfNotSignedIn(
   if (connectKind === 'none') {
     if (existing.providerConfirmedAt && !existing.signInLostAt) return { id: existing.id, redirectUrl: null, created: false };
     const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
-    await db.appConnection.update({
-      where: { id: existing.id },
-      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+    await inOneWrite(db, async (tx) => {
+      await tx.appConnection.update({
+        where: { id: existing.id },
+        data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind, accountAddress: null, accountCheckedAt: null },
+      });
+      // It had an account and now names none: what was approved for that account ends
+      if (existing.providerAccountId) await endApprovalsForSignIn(tx, { connectionId: existing.id });
     });
     return { id: existing.id, redirectUrl: null, created: false };
   }
@@ -285,9 +294,12 @@ async function restartIfNotSignedIn(
   // before this moment cannot mark the new sign-in lost.
   const start = await adapter.startConnect({ person: ownerId, toolkit: key, returnUrl, authConfigId });
   const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: start.providerAccountId } });
-  await db.appConnection.update({
-    where: { id: existing.id },
-    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+  await inOneWrite(db, async (tx) => {
+    await tx.appConnection.update({
+      where: { id: existing.id },
+      data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind, accountAddress: null, accountCheckedAt: null },
+    });
+    await endApprovalsForSignIn(tx, { connectionId: existing.id });
   });
   return { id: existing.id, redirectUrl: start.redirectUrl, created: false };
 }
@@ -394,7 +406,7 @@ const LINK_METHODS = new Set(['initialize', 'notifications/initialized', 'tools/
  * their own signed-in connection and Brick only. A `tools/call` is a use: it needs a call id and is written to the meter first, once
  * for each call id (this is also how the provider's code sandbox runs, as an action of the link). Nothing else is passed on.
  */
-export async function linkReadyMade(input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null }): Promise<ReadyMadeLinkOutcome> {
+export async function linkReadyMade(input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; sessionId: string | null; callId: string | null; allowedBy?: string[] }): Promise<ReadyMadeLinkOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -427,6 +439,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     // inside a batch, are refused on every link (a run sent that way has no deadline, no Limits and no cancel, and could reach the person's accounts).
     // Neither is counted here: a job is counted once, when it ends, and a refusal runs nothing.
     if (isCodeJobTool(params.name)) {
+      // Starting a job sends the person's code and reads out: the same last step as any call (asking after a job or stopping it sends nothing)
+      if (params.name === TOOL_START && (await endedSinceAllowed(input.botId, input.callId, input.allowedBy))) return { status: 'done', answer: notSentAnswer(input.message.id, ENDED_SINCE_WORDS) };
       const answer = await answerCodeJobCall({
         botId: input.botId,
         personId: input.ownerId,
@@ -437,7 +451,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
         callId: input.callId,
         messageId: input.message.id,
         read: async ({ tool, arguments: args, callId }) => {
-          const used = await runReadyMade({ botId: input.botId, connectionId: input.connectionId, ownerId: input.ownerId, tool, arguments: args, callId });
+          const used = await runReadyMade({ botId: input.botId, connectionId: input.connectionId, ownerId: input.ownerId, tool, arguments: args, callId, allowedBy: input.allowedBy });
           return used.status === 'done' ? { ok: used.ok, data: used.data } : null;
         },
       });
@@ -464,6 +478,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
         return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
       }
     }
+    // The last step before anything is counted or sent, after the account was read: a card (or an "allow more" the call names) ended since sends nothing
+    if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) return { status: 'done', answer: notSentAnswer(input.message.id, ENDED_SINCE_WORDS) };
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
     if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
@@ -585,7 +601,7 @@ async function notActionsOfApp(toolkit: string, tools: readonly string[]): Promi
  * not called again (an unclear outcome is looked up by the caller, never repeated). Paid by the universe: the cost is the super
  * admin's setting while it has one, else the built-in estimate (always `estimated`). Nothing is refused for the price.
  */
-export async function runReadyMade(input: { botId: string; connectionId: string; ownerId: string; tool: string; arguments: Record<string, unknown>; callId: string }): Promise<ReadyMadeUseOutcome> {
+export async function runReadyMade(input: { botId: string; connectionId: string; ownerId: string; tool: string; arguments: Record<string, unknown>; callId: string; allowedBy?: string[] }): Promise<ReadyMadeUseOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   // The team paused Apps: nothing is counted or sent
@@ -630,6 +646,9 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
     await signInNowNeeded(connection);
     return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
   }
+
+  // The last step before anything is counted or sent, after the account was read: a card (or an "allow more" the call names) ended since sends nothing
+  if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) return { status: 'done', ok: false, data: { error: ENDED_SINCE_WORDS } };
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };

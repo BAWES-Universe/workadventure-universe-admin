@@ -1,7 +1,9 @@
 import { createHash } from 'crypto';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { gitHubRequest, type FetchLike } from '@/lib/github/api';
+import { endApprovalsForSignIn } from '@/lib/bot-actions';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
+import { gitHubRequest, type FetchLike, GITHUB_WHO_MAX } from '@/lib/github/api';
 import { getGitHubApp, GITHUB_WEB, installUrl, type GitHubApp } from '@/lib/github/app';
 import { GITHUB_CATALOG_KEY, gitHubToken, gitHubTokenRefused, isGitHubConnection, readGitHubAuth, readWaitingRequests, type TokenOutcome } from '@/lib/github/connection';
 export { listRepoKeys } from '@/lib/github/connection';
@@ -465,7 +467,7 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
   if (!repo) return { status: 'bad_repo' };
   // Only a fine-grained key can be held to this repository: a classic key would let a Brick reach everything its account can
   if (!isOneRepoKey(key)) return { status: 'not_one_repo_key' };
-  const me = await gitHubRequest<{ login?: string }>(key, '/user', {}, fetchImpl).catch(() => null);
+  const me = await gitHubRequest<{ login?: string }>(key, '/user', { maxBytes: GITHUB_WHO_MAX }, fetchImpl).catch(() => null);
   if (!me) return { status: 'unavailable' };
   // GitHub down or busy is no word about the key: only a plain no (401, 403) says it does not take it
   if (me.status >= 500 || me.rateLimited) return { status: 'unavailable' };
@@ -489,15 +491,19 @@ export async function saveRepoKey(connectionId: string, rawRepo: unknown, key: s
     const held = await tx.$queryRaw<Array<{ one: number }>>`SELECT 1 AS one FROM "app_connections" WHERE "id" = ${connectionId} FOR NO KEY UPDATE`;
     // The connection went away (Disconnect) while GitHub was asked: nothing is kept
     if (held.length === 0) return 'gone' as const;
-    const already = await tx.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } }, select: { id: true } });
+    const already = await tx.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } }, select: { id: true, login: true } });
     if (!already && (await tx.gitHubRepoKey.count({ where: { connectionId } })) >= MAX_REPO_KEYS) return 'too_many' as const;
     await tx.gitHubRepoKey.upsert({
       where: { connectionId_repo: { connectionId, repo: repoKeyOf(kept) } },
       create: { connectionId, repo: repoKeyOf(kept), keyCipher, login },
       update: { keyCipher, login },
     });
+    // Another account now acts for this repository than a card asked about: what was approved for this App ends (lib/bot-actions.ts)
+    const row = already ? null : await tx.appConnection.findUnique({ where: { id: connectionId }, select: { authConfig: true } });
+    const before = already ? already.login : row ? readGitHubAuth(row)?.login : null;
+    if (before?.toLowerCase() !== login.toLowerCase()) await endApprovalsForSignIn(tx, { connectionId });
     return 'saved' as const;
-  });
+  }, BUSY_WAIT);
   if (outcome !== 'saved') return { status: outcome };
   return { status: 'saved', repo: kept, login: me.data.login };
 }
@@ -545,6 +551,25 @@ export const KEY_UNREADABLE_MESSAGE =
   "Universe can no longer read the key the owner saved for this repository, so nothing was sent to GitHub. The owner needs to save a new key for it, or remove it to use their GitHub sign-in (Apps, GitHub).";
 
 /**
+ * Forgets the key for a repository (with `keyCipher`, only while it is still that stored value). The repository goes back to the sign-in:
+ * when that is not the account the key belonged to, what was approved for this App ends in the same step (lib/bot-actions.ts).
+ */
+async function forgetRepoKey(connectionId: string, repo: string, keyCipher?: string): Promise<number> {
+  return prisma.$transaction(async (tx) => {
+    // In turn with a save of a key (saveRepoKey holds the same row)
+    await tx.$queryRaw`SELECT 1 AS one FROM "app_connections" WHERE "id" = ${connectionId} FOR NO KEY UPDATE`;
+    const [key] = await tx.$queryRaw<{ login: string | null }[]>`SELECT "login" FROM "github_repo_keys" WHERE "connection_id" = ${connectionId} AND "repo" = ${repo}`;
+    const gone = await tx.gitHubRepoKey.deleteMany({ where: { connectionId, repo, ...(keyCipher ? { keyCipher } : {}) } });
+    if (gone.count === 0) return 0;
+    const connection = await tx.appConnection.findUnique({ where: { id: connectionId }, select: { authConfig: true } });
+    const signIn = connection ? readGitHubAuth(connection)?.login : null;
+    // An account that is not known is taken as another one
+    if (!key?.login || key.login.toLowerCase() !== signIn?.toLowerCase()) await endApprovalsForSignIn(tx, { connectionId });
+    return gone.count;
+  }, BUSY_WAIT);
+}
+
+/**
  * Remove: the key for this repository is forgotten (only GitHub can delete the key itself). With `keyId` (from the card) only that very
  * key is: a newer key saved meanwhile (another tab, the Apps page) is kept, and the answer is `changed`. Without it (the Apps page list,
  * which names the repository) whatever key is saved there goes.
@@ -553,15 +578,13 @@ export async function dropRepoKey(connectionId: string, rawRepo: unknown, keyId?
   const repo = cleanRepo(rawRepo);
   if (!repo) return 'none';
   if (keyId === undefined) {
-    const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo) } });
-    return gone.count > 0 ? 'removed' : 'none';
+    return (await forgetRepoKey(connectionId, repoKeyOf(repo))) > 0 ? 'removed' : 'none';
   }
   const row = await prisma.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(repo) } }, select: { keyCipher: true } });
   if (!row) return 'none';
   if (keyIdOf(row.keyCipher) !== keyId) return 'changed';
   // By the very stored value: a key saved between the read and the delete is kept
-  const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo), keyCipher: row.keyCipher } });
-  if (gone.count > 0) return 'removed';
+  if ((await forgetRepoKey(connectionId, repoKeyOf(repo), row.keyCipher)) > 0) return 'removed';
   // Nothing deleted: another Remove got there first (no key is left), or a newer key took its place (it stays)
   const left = await prisma.gitHubRepoKey.findUnique({ where: { connectionId_repo: { connectionId, repo: repoKeyOf(repo) } }, select: { id: true } });
   return left ? 'changed' : 'none';
@@ -584,8 +607,7 @@ export async function repoKeyRefused(connectionId: string, rawRepo: unknown, ref
     if (now.key !== refusedKey) return 'replaced';
     cipher = now.cipher;
   }
-  const gone = await prisma.gitHubRepoKey.deleteMany({ where: { connectionId, repo: repoKeyOf(repo), keyCipher: cipher } });
-  if (gone.count > 0) return 'forgotten';
+  if ((await forgetRepoKey(connectionId, repoKeyOf(repo), cipher)) > 0) return 'forgotten';
   // Not there under that value: removed meanwhile, or another key took its place
   const after = await savedKey(connectionId, repo);
   return after.status === 'none' ? 'forgotten' : after.status === 'unreadable' ? 'unreadable' : 'replaced';

@@ -12,7 +12,7 @@ import { getVoiceLimits } from '@/lib/voice-limits';
 import { checkVoiceKeyLimits, readVoiceKeyLimits, savedVoiceKeyLimits, VOICE_KEY_LIMIT_NAMES, type VoiceKeyLimitValues } from '@/lib/voice-limit-values';
 import { healthOf, askForVoiceKeyTry, type VoiceKeyHealth } from '@/lib/voice-key-health';
 import { loadVoiceKeyLists } from '@/lib/voice-key-check';
-import { OWN_SPEECH_ENTRY, OWN_SPEECH_LABEL, OWN_SPEECH_NAME, checkOwnSpeechEndpoint, isOwnSpeechAdapter, loadOwnSpeechServer, ownSpeechEndpoint, ownSpeechKey, type OwnSpeechStep } from '@/lib/voice-own-server';
+import { OWN_SPEECH_ENTRY, OWN_SPEECH_LABEL, OWN_SPEECH_NAME, checkOwnSpeechEndpoint, isOwnSpeechAdapter, movedOwnSpeechAddress, ownSpeechEndpoint, ownSpeechKey, type OwnSpeechStep } from '@/lib/voice-own-server';
 
 /**
  * Personal voice keys (#749). A key is a VoiceProvider row with an `ownerId`; the rows with none are the server's own
@@ -414,14 +414,9 @@ async function movedAddress(row: VoiceProvider, address: string, newKey?: string
       throw new VoiceKeyRefused('This key can’t be read. Add the server again.', 409);
     }
   }
-  const loaded = await loadOwnSpeechServer(address, key);
-  if (!loaded.ok) throw new VoiceKeyRefused(loaded.message, loaded.reason === 'unreachable' ? 409 : 400);
-  const there = loaded.listed;
-  const missing = readModels(row.models).find((model) => !there.has(model.id));
-  if (missing) throw new VoiceKeyRefused(`That address doesn’t have ${missing.id}. If it is another server, add it as a new key.`);
-  const typed = ownSpeechEndpoint(address);
-  if (!typed.ok) throw new VoiceKeyRefused(typed.message);
-  return typed.endpoint;
+  const moved = await movedOwnSpeechAddress(address, key, readModels(row.models).map((model) => model.id));
+  if (!moved.ok) throw new VoiceKeyRefused(moved.message, moved.unreachable ? 409 : 400);
+  return moved.endpoint;
 }
 
 /** Changes only what is named. A model taken off the key is taken off every lend that named it; a lend left with none is pulled. */

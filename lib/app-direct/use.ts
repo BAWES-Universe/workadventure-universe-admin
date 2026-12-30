@@ -1,8 +1,10 @@
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { checkAppUse, type AppUseVerdict } from '@/lib/app-connections';
+import { endedSinceAllowed } from '@/lib/bot-actions';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
 import { reportKeyNoAnswer, reportKeyWorked, reportToolSignIn } from '@/lib/tool-signin';
 import { definitionSchema, hashDefinition, type Definition } from '@/lib/app-direct/definition';
 import { operationViews, headingOf, type KeyAppOperationView } from '@/lib/app-direct/describe';
@@ -49,6 +51,8 @@ export interface RunKeyApp {
   arguments: unknown;
   /** The definition version the person's approval was for. */
   definitionHash: string;
+  /** The remembered approvals that let this call through ("allow more"), when it came from no card. */
+  allowedBy?: string[];
 }
 
 export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = false): Promise<KeyAppOutcome> {
@@ -97,13 +101,18 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     const old = await tx.appKeyCall.findMany({ where: { createdAt: { lt: new Date(Date.now() - 2 * DAY_MS) } }, select: { id: true }, take: 100 });
     if (old.length > 0) await tx.appKeyCall.deleteMany({ where: { id: { in: old.map((entry) => entry.id) } } });
     return 'ok' as const;
-  });
+  }, BUSY_WAIT);
   if (taken === 'gone') return { status: 'refused', reason: 'gone' };
   if (taken === 'off') return { status: 'refused', reason: 'off' };
   if (taken === 'changed') return { status: 'changed' };
   // The key was replaced while this call was being set up: build it again once with the new key, never send the old one
   if (taken === 'stale') return again ? { status: 'refused', reason: 'gone' } : runKeyApp(input, deps, true);
   if (taken === 'again') return { status: 'already_asked' };
+  // The last step before the send, after the key was read: a card (or an "allow more" the call names) ended since (another key saved) sends nothing
+  if (await endedSinceAllowed(input.botId, input.callId, input.allowedBy)) {
+    await finish(input, 'failed', null);
+    return { status: 'refused', reason: 'gone' };
+  }
 
   // The books: one logical use, paid for by the person (their own key, their own bill at the service), never a cost to Universe
   await recordMeterEvent({

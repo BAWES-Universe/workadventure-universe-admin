@@ -48,8 +48,12 @@ jest.mock('@/lib/db', () => {
         user: mockUser,
         // The server's limits are read inside it: nothing saved, so the recommended ones
         appSetting: { findUnique: jest.fn(async () => null) },
-        // Holding the bot's row while its apps are counted
+        // Holding the bot's row while its apps are counted, and an app's row while it is saved
         $queryRaw: jest.fn(async () => []),
+        // A new key or address ends what was approved for the app (tested on a real database in app-approvals-races-db)
+        botActionRequest: { findMany: jest.fn(async () => []) },
+        botActionGrant: { updateMany: jest.fn(async () => ({ count: 0 })) },
+        botActionAttempt: { findMany: jest.fn(async () => []), updateMany: jest.fn(async () => ({ count: 0 })) },
       })),
       bot: mockBot,
       user: mockUser,

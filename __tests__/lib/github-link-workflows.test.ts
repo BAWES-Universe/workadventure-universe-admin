@@ -20,7 +20,11 @@ jest.mock('@/lib/db', () => ({
     gitHubRepoKey: { findUnique: jest.fn(async () => repoKey), deleteMany: jest.fn(async () => ({ count: 0 })), count: jest.fn(async () => 0) },
     bot: { findUnique: jest.fn(async () => ({ roomId: null, ownerId: 'o', name: 'Builder' })) },
     meterEvent: { deleteMany: jest.fn(async ({ where }: { where: { eventId: string } }) => ({ count: written.delete(where.eventId) ? 1 : 0 })) },
-    botActionAttempt: { findUnique: jest.fn(async ({ where }: { where: { id: string } }) => attempts.get(where.id) ?? null) },
+    botActionAttempt: {
+      findUnique: jest.fn(async ({ where }: { where: { id: string } }) => attempts.get(where.id) ?? null),
+      // No card here was ended by a new sign-in
+      findFirst: jest.fn(async () => null),
+    },
   },
 }));
 jest.mock('@/lib/github/connection', () => ({ GITHUB_SOURCE: 'github', gitHubToken: jest.fn(), gitHubTokenRefused: jest.fn() }));

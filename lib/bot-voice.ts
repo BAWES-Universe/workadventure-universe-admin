@@ -3,11 +3,12 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 import { lendAccess } from '@/lib/ai-key-lend';
-import { readModels, universeAiDefaults } from '@/lib/voice-providers';
+import { providerReady, readModels, universeAiDefaults } from '@/lib/voice-providers';
 import { discoverVoiceModels } from '@/lib/voice-discovery';
 import { fixedVoiceModel, modelDoes, talksLive, voicesTiedToModels } from '@/lib/voice-key-companies';
 import { lendModelId, readLendModels } from '@/lib/voice-keys';
 import { isOwnSpeechAdapter } from '@/lib/voice-own-server';
+import { offMatchFor, type OffMatch } from '@/lib/voice-off-matches';
 import { claimVoiceKeyTry, downFor, healthOf, tryIsDue } from '@/lib/voice-key-health';
 import { startOfMonth } from '@/lib/ai-keys';
 import { getVoiceLimits, servedVoiceLimits } from '@/lib/voice-limits';
@@ -37,14 +38,21 @@ const language = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('fixed'), code: z.string().trim().regex(/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/, 'language code looks wrong') }).strict(),
 ]);
 
+/**
+ * How much of an answer is said aloud (approved item 59). Left out unless someone changes it, and left out means as before: it
+ * says the answer up to the longest spoken reply and that the rest is in the chat. `aloud: "all"` reads every answer whole, in
+ * parts: only for a Brick that speaks on its owner's own voice key, since Universe AI doesn't pay for it (see ownKeyProblem).
+ */
+const aloud = z.literal('all');
+
 /** A finished profile: what a revision holds. */
 export const voiceProfileSchema = z
-  .object({ recognition: recognitionPart, speech: speechPart, expression: expression.default('natural'), language: language.default({ mode: 'follow' }) })
+  .object({ recognition: recognitionPart, speech: speechPart, expression: expression.default('natural'), language: language.default({ mode: 'follow' }), aloud: aloud.optional() })
   .strict();
 
 /** A draft: the same, with any part not chosen yet. */
 export const voiceDraftSchema = z
-  .object({ recognition: recognitionPart.partial().strict(), speech: speechPart.partial().strict(), expression, language })
+  .object({ recognition: recognitionPart.partial().strict(), speech: speechPart.partial().strict(), expression, language, aloud })
   .partial()
   .strict();
 
@@ -101,16 +109,28 @@ export function followUniverseAi(profile: VoiceProfile, providers: Map<string, V
  * key never borrows (the maker pays for that one), and nothing is borrowed when Universe AI has no usable default for the job, or
  * no starting voice to speak with: then the bot answers in text as before. `providers` must hold the server's defaults
  * (providersFor loads them).
+ *
+ * `match` is the voice picked for this Brick when its speaking company was turned off (item 63, lib/voice-match.ts): it speaks
+ * with that voice instead of the starting one, and answers in text when none matched (or the match was made for another company
+ * than Universe AI speaks with now). A company turned off before voices were matched has none, and borrows as above.
  */
-export function borrowUniverseAi(profile: VoiceProfile, providers: Map<string, VoiceProvider>): VoiceProfile {
+export function borrowUniverseAi(profile: VoiceProfile, providers: Map<string, VoiceProvider>, match?: OffMatch): VoiceProfile {
   const borrow = <P extends 'recognition' | 'speech'>(part: P): VoiceProfile[P] => {
     const choice = profile[part];
     const own = providers.get(choice.providerId);
     if (!own || own.ownerId !== null || own.enabled) return choice;
     const now = [...providers.values()].find((row) => row.ownerId === null && row.enabled && row[part] && (part === 'recognition' ? row.defaultRecognition : row.defaultSpeech));
-    const models = now?.apiKeyEncrypted ? readModels(now.models).filter((entry) => entry.kind === part) : [];
+    const models = now && providerReady(now) ? readModels(now.models).filter((entry) => entry.kind === part) : [];
     if (!now || !models.length) return choice;
     if (part === 'recognition') return { providerId: now.id, model: models[0].id } as VoiceProfile[P];
+    if (match) {
+      const voice = match.toProviderId === now.id ? match.voice : null;
+      if (!voice) return choice;
+      const own = fixedVoiceModel(now.adapter, voice.voiceId) ?? voice.model;
+      // The model it was matched on; when that one is gone, the starting model, unless this company ties voices to models
+      const listed = models.find((entry) => entry.id === own) ?? (voicesTiedToModels(now.adapter) ? undefined : models[0]);
+      return (listed ? { providerId: now.id, model: listed.id, voiceId: voice.voiceId, voiceName: voice.voiceName } : choice) as VoiceProfile[P];
+    }
     if (!now.defaultVoiceId) return choice;
     // The starting voice speaks with its own model when the company names it (Groq's Orpheus); a voice Rime lists is offered
     // as the starting voice only when it speaks the starting model (listServerVoices), and a new starting model drops it
@@ -125,9 +145,11 @@ export function borrowUniverseAi(profile: VoiceProfile, providers: Map<string, V
   return recognition === profile.recognition && speech === profile.speech ? profile : { ...profile, recognition, speech };
 }
 
-/** The first reason a finished profile can't be used with the providers as they are now, or null. */
-export function profileProblem(profile: VoiceProfile, providers: Map<string, VoiceProvider>, lent: Lends = new Map()): string | null {
-  for (const part of ['recognition', 'speech'] as const) {
+const BOTH_PARTS = ['recognition', 'speech'] as const;
+
+/** The first reason a finished profile can't be used with the providers as they are now, or null. `parts` are the ones checked. */
+export function profileProblem(profile: VoiceProfile, providers: Map<string, VoiceProvider>, lent: Lends = new Map(), parts: readonly (typeof BOTH_PARTS)[number][] = BOTH_PARTS): string | null {
+  for (const part of parts) {
     const choice = profile[part];
     const provider = providers.get(choice.providerId);
     const job = part === 'recognition' ? 'listening' : 'speaking';
@@ -359,9 +381,50 @@ async function lentKeysFor(botId: string, home: Home) {
   });
 }
 
+/** Why a profile that reads every answer whole is refused: Universe AI doesn't pay for it. */
+const NEEDS_OWN_KEY = '“All of it” needs your own voice key for speaking';
+
+/** NEEDS_OWN_KEY when the profile reads every answer whole and `speakerOwnerId` (who owns the key it speaks on) isn't the Brick's own person. */
+function ownKeyProblem(profile: { aloud?: VoiceProfile['aloud'] }, speakerOwnerId: string | null | undefined, home: Home): string | null {
+  return profile.aloud && (!speakerOwnerId || speakerOwnerId !== home.createdById) ? NEEDS_OWN_KEY : null;
+}
+
+/**
+ * The first reason a profile can't become the one the Brick speaks with, or null. A part its live revision already names (the
+ * same company and model, and for speaking the same voice) on a company a super admin has turned off is held to what the Brick
+ * speaks with meanwhile (borrowUniverseAi, with its matched voice), so its other settings can still be changed. When there is
+ * nothing to borrow (its match is text, or Universe AI has no usable default or starting voice) that part isn't checked: the
+ * Brick goes on answering in text. A part picked anew is held to the company it names.
+ */
+async function goingLiveProblem(botId: string, profile: VoiceProfile, providers: Map<string, VoiceProvider>, lent: Lends): Promise<string | null> {
+  const followed = followUniverseAi(profile, providers);
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } });
+  const revision = bot?.voiceRevision != null ? await prisma.botVoiceRevision.findUnique({ where: { botId_number: { botId, number: bot.voiceRevision } } }) : null;
+  const live = revision ? voiceProfileSchema.safeParse(revision.profile) : null;
+  if (!live?.success) return profileProblem(followed, providers, lent);
+  const sameListening = live.data.recognition.providerId === profile.recognition.providerId && live.data.recognition.model === profile.recognition.model;
+  const sameSpeaking = live.data.speech.providerId === profile.speech.providerId && live.data.speech.model === profile.speech.model && live.data.speech.voiceId === profile.speech.voiceId;
+  const speaker = providers.get(profile.speech.providerId);
+  const match = sameSpeaking && speaker && speaker.ownerId === null && !speaker.enabled ? await offMatchFor(speaker.id, botId) : undefined;
+  const meanwhile = borrowUniverseAi(followed, providers, match);
+  const checked = { ...followed, ...(sameListening ? { recognition: meanwhile.recognition } : {}), ...(sameSpeaking ? { speech: meanwhile.speech } : {}) };
+  const unchanged = { recognition: sameListening, speech: sameSpeaking };
+  const staysInText = (part: 'recognition' | 'speech') => {
+    const row = providers.get(followed[part].providerId);
+    return unchanged[part] && row?.ownerId === null && !row.enabled && meanwhile[part] === followed[part];
+  };
+  return profileProblem(checked, providers, lent, BOTH_PARTS.filter((part) => !staysInText(part)));
+}
+
 /** Saves the draft in place of the one there. It only has to be well formed: finishing it is for publishing. */
 export async function saveVoiceDraft(botId: string, profile: z.infer<typeof voiceDraftSchema>, userId: string) {
-  await homeOf(botId);
+  const home = await homeOf(botId);
+  // A draft that hasn't picked who speaks yet is checked when it is published
+  if (profile.aloud && profile.speech?.providerId) {
+    const speaker = await prisma.voiceProvider.findUnique({ where: { id: profile.speech.providerId }, select: { ownerId: true } });
+    const refused = ownKeyProblem(profile, speaker?.ownerId, home);
+    if (refused) throw new BotSettingsError(409, refused);
+  }
   await prisma.botVoiceDraft.upsert({
     where: { botId },
     create: { botId, profile: profile as Prisma.InputJsonValue, updatedById: userId },
@@ -382,8 +445,9 @@ export async function publishVoiceDraft(botId: string, note: string | null, user
     const issue = parsed.error.issues[0];
     throw new BotSettingsError(400, `The voice profile isn't finished: ${issue?.path.join('.') || 'profile'} is ${issue?.code === 'invalid_type' ? 'missing' : 'not valid'}`);
   }
-  const { providers, lent } = await providersFor(parsed.data, await homeOf(botId));
-  const problem = profileProblem(followUniverseAi(parsed.data, providers), providers, lent);
+  const home = await homeOf(botId);
+  const { providers, lent } = await providersFor(parsed.data, home);
+  const problem = (await goingLiveProblem(botId, parsed.data, providers, lent)) ?? ownKeyProblem(parsed.data, providers.get(parsed.data.speech.providerId)?.ownerId, home);
   if (problem) throw new BotSettingsError(409, problem);
   await prisma.$transaction(async (tx) => {
     const last = await tx.botVoiceRevision.findFirst({ where: { botId }, orderBy: { number: 'desc' }, select: { number: true } });
@@ -400,8 +464,9 @@ export async function rollBackVoice(botId: string, number: number) {
   if (!revision) throw new BotSettingsError(404, 'That revision doesn\'t exist');
   const parsed = voiceProfileSchema.safeParse(revision.profile);
   if (!parsed.success) throw new BotSettingsError(409, 'That revision can\'t be read');
-  const { providers, lent } = await providersFor(parsed.data, await homeOf(botId));
-  const problem = profileProblem(followUniverseAi(parsed.data, providers), providers, lent);
+  const home = await homeOf(botId);
+  const { providers, lent } = await providersFor(parsed.data, home);
+  const problem = (await goingLiveProblem(botId, parsed.data, providers, lent)) ?? ownKeyProblem(parsed.data, providers.get(parsed.data.speech.providerId)?.ownerId, home);
   if (problem) throw new BotSettingsError(409, problem);
   await prisma.bot.update({ where: { id: botId }, data: { voiceRevision: number } });
   return readBotVoice(botId);
@@ -431,6 +496,17 @@ const REASON_LINES: Record<Exclude<VoiceOffReason, 'key-down'>, string> = {
 
 /** The line a person is told when voice can't be turned on. */
 export const voiceReasonLine = (reason: Exclude<VoiceOffReason, 'key-down'>) => REASON_LINES[reason];
+
+/**
+ * The profile as the bot server is given it: `aloud` only while the Brick speaks on its owner's own key that works. When the key
+ * is Down (and this turn only tries it again), or a server provider speaks, it is left out and the Brick behaves as the default.
+ * `providers` holds a key only when this Brick may speak on it (providersFor).
+ */
+function readingAllOnlyOnOwnKey(profile: VoiceProfile, providers: Map<string, VoiceProvider>): VoiceProfile {
+  if (!profile.aloud) return profile;
+  const speaker = providers.get(profile.speech.providerId);
+  return speaker?.ownerId && !downFor(speaker, 'speech') ? profile : { ...profile, aloud: undefined };
+}
 
 /**
  * Whether the bot speaks right now and with what: voice is on for it, its universe allows voice bots, it has a published
@@ -467,7 +543,7 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
     reason,
     ...(await payersOf(profile)),
     revision,
-    profile,
+    profile: profile && readingAllOnlyOnOwnKey(profile, keys),
     // Only for "key-down": since when and why the key is down, for the line a person reads
     down: down ? { since: down.downSince, reason: down.downReason } : null,
     // The voice limits this bot's turns run under: the server's, with a lent key's own for the job it does (#783)
@@ -487,7 +563,9 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
   const { providers, lent } = await providersFor(parsed.data, brick ? { createdById: bot.ownerId, universeId: null } : { createdById: bot.createdById, universeId: room?.world.universeId ?? null });
   // A bot on Universe AI speaks with the models Universe AI uses now, not the ones it was turned on with, and a part on a
   // company a super admin turned off borrows what Universe AI uses now until it is on again
-  const profile = borrowUniverseAi(followUniverseAi(parsed.data, providers), providers);
+  const speaker = providers.get(parsed.data.speech.providerId);
+  const match = speaker && speaker.ownerId === null && !speaker.enabled ? await offMatchFor(speaker.id, botId) : undefined;
+  const profile = borrowUniverseAi(followUniverseAi(parsed.data, providers), providers, match);
   if (profileProblem(profile, providers, lent)) return result('provider', revision.number);
   if (!options.ignoreKeyHealth) {
     const ids = [...new Set([profile.recognition.providerId, profile.speech.providerId])];

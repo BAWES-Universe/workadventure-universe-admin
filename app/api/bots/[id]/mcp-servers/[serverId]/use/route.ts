@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { checkAppUse, useCheckSchema } from '@/lib/app-connections';
-import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
+import { allowedByGrants, json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
 
 export const runtime = 'nodejs';
 
@@ -10,6 +10,7 @@ export async function OPTIONS(request: NextRequest) {
 
 /**
  * POST /api/bots/:id/mcp-servers/:serverId/use { requesterKey?, forOwner?, callId?, heading?, tool?, argumentNames? }
+ * A call may name the "allow more" approvals that let it through in `x-allowed-by-grant`; one that has ended then refuses the use.
  * An empty body is the same as {}; a body that is not valid JSON is a 400, before anything about the app is looked at.
  * May this app be used right now, for this request? The bot server asks on EVERY use of an app (not once per chat or goal), so a
  * grant taken away, a disconnected app or a switch turned off stops it at once, also in a chat that is already open (game
@@ -33,7 +34,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const { id, serverId } = await params;
     const body = await readBody(request, useCheckSchema, true);
     if (body.response) return body.response;
-    const verdict = await checkAppUse(id, serverId, body.data);
+    const verdict = await checkAppUse(id, serverId, body.data, allowedByGrants(request));
     if (!verdict) return json(request, { allowed: false, reason: 'gone' }, 404);
     return json(request, {
       allowed: verdict.allowed,

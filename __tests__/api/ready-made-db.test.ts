@@ -949,6 +949,8 @@ run('ready-made apps through the adapter, in a real database', () => {
 
     it('holds a call back, and says so in plain words, when the limits cannot be checked in time: never a server error, never let through unchecked', async () => {
       const { adapter, serverId } = await connectedAndGranted();
+      // Confirmed before the books are made to fail: confirming a sign-in is a transaction too
+      await prisma.appConnection.updateMany({ where: { ownerId: sara, providerToolkit: KEY }, data: { providerConfirmedAt: new Date() } });
       const quiet = jest.spyOn(console, 'error').mockImplementation(() => undefined);
       const transaction = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('Transaction API error: timed out'));
       try {

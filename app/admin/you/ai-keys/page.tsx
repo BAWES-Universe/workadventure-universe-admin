@@ -27,6 +27,7 @@ import { RenameButton, RenameKey } from './rename-key';
 import { DOWN_PHRASE, StatusPill, isRefusing, names, sinceText, withNotWorking } from './key-text';
 import { RefusingActions, refusingText } from './refusing';
 import { VoiceKeyCard } from './voice-key-card';
+import { VoiceModelsSheet } from './voice-models-sheet';
 import { ChangeSpeechAddress } from './change-speech-address';
 import { repliesInText, type VoiceLent } from './voice-key-text';
 import { VoiceModelPicker } from '../../components/ds/voice-model-picker';
@@ -141,6 +142,8 @@ export default function AiKeysPage() {
   const [failure, setFailure] = useState<string | null>(null);
   const [lending, setLending] = useState<{ key: AnyKey; universeId?: string } | null>(null);
   const [editing, setEditing] = useState<AiKeySummary | null>(null);
+  // The voice key whose models sheet is open (#768)
+  const [modelsOf, setModelsOf] = useState<VoiceKeySummary | null>(null);
   // The own speech server whose address is being changed (game #1874)
   const [movingSpeech, setMovingSpeech] = useState<VoiceKeySummary | null>(null);
   const [pulling, setPulling] = useState<{ key: AnyKey; lent: AnyLent } | null>(null);
@@ -325,6 +328,7 @@ export default function AiKeysPage() {
           onCheck={() => void checkVoiceNow(key)}
           onLend={() => setLending({ key })}
           onEditModels={(universeId) => setLending({ key, universeId })}
+          onModels={() => setModelsOf(key)}
           onLimits={() => setVoiceLimitsFor(key.id)}
           onChangeAddress={() => setMovingSpeech(key)}
           onLoadModels={() => void loadVoiceModels(key)}
@@ -639,6 +643,15 @@ export default function AiKeysPage() {
           setEditing(null);
           retry();
           addToast({ description: `${key.name} now uses the new address`, variant: 'success', duration: 2500 });
+        }}
+      />
+
+      <VoiceModelsSheet
+        target={modelsOf}
+        onClose={() => setModelsOf(null)}
+        onSaved={(key) => {
+          setModelsOf(null);
+          updateVoice((list) => list.map((entry) => (entry.id === key.id ? key : entry)));
         }}
       />
 

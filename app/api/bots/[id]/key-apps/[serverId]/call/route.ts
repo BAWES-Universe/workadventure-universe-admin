@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
-import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
+import { allowedByGrants, json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
 import { runKeyApp } from '@/lib/app-direct/use';
 
 export const runtime = 'nodejs';
@@ -36,7 +36,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const { id, serverId } = await params;
     const body = await readBody(request, bodySchema);
     if (body.response) return body.response;
-    const outcome = await runKeyApp({ botId: id, serverId, ...body.data });
+    const outcome = await runKeyApp({ botId: id, serverId, ...body.data, allowedBy: allowedByGrants(request) });
     switch (outcome.status) {
       case 'done':
         return json(request, { ok: outcome.ok, httpStatus: outcome.httpStatus, data: outcome.data, truncated: outcome.truncated });

@@ -1,6 +1,7 @@
 import { AdapterError, type SetupField, type KeyField, type ProviderAppDetail, type AppLink, type ConnectStart, type InstantAdapter, type InstantCall, type InstantLog, type LinkAnswer, type ProviderAction, type ReadyMadeAdapter, type UseResult, type WorkbenchAdapter, type WorkbenchRun } from '@/lib/app-adapter/types';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 import { INSTANT_ACCOUNT, readInstantCharge } from '@/lib/instant/values';
+import { textUpTo } from '@/lib/bounded-body';
 
 /**
  * The real adapter, written from the provider's live docs (docs.composio.dev, read 12 Nov 2026), switched on by setting
@@ -177,6 +178,9 @@ export function readAppDetail(json: Record<string, unknown>): ProviderAppDetail 
   return { keyScheme, keyFields, oauthCallbackUrl, canSetUpOAuth: !!oauthMode, setupFields, guideUrl: guide };
 }
 
+/** The most read of an answer about who is signed in (lib/app-account.ts). */
+const WHO_ANSWER_MAX = 100_000;
+
 export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapter {
   const doFetch = options.fetchImpl ?? fetch;
   const base = options.baseUrl ?? BASE;
@@ -195,7 +199,7 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
   }
 
   /** `timeoutMs` bounds the whole call, every retry after a 429 included (30 seconds unless the caller has less time than that). */
-  async function call(path: string, body: Record<string, unknown> | null, timeoutMs = 30_000): Promise<Record<string, unknown>> {
+  async function call(path: string, body: Record<string, unknown> | null, timeoutMs = 30_000, maxBytes?: number): Promise<Record<string, unknown>> {
     const signal = AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, 30_000)));
     const response = await send(`${base}${path}`, () => ({
       method: body ? 'POST' : 'GET',
@@ -205,9 +209,18 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       // The key goes only to the provider's own address: an answer that sends us elsewhere fails instead of being followed
       redirect: 'error',
     }));
-    const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    const json = (await (maxBytes === undefined ? response.json() : jsonUpTo(response, maxBytes)).catch((error) => {
+      if (error instanceof AdapterError) throw error;
+      return null;
+    })) as Record<string, unknown> | null;
     if (!response.ok || !json) throw new AdapterError('provider', `Provider answered ${response.status}`, response.status);
     return json;
+  }
+
+  async function jsonUpTo(response: Response, max: number): Promise<unknown> {
+    const text = await textUpTo(response, max);
+    if (text === null) throw new AdapterError('provider', 'Provider answer was too long', response.status);
+    return JSON.parse(text);
   }
 
   const str = (value: unknown): string | null => (typeof value === 'string' && value ? value : null);
@@ -727,6 +740,13 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         sessionId: response.headers?.get?.('mcp-session-id') ?? null,
         body: await response.text(),
       };
+    },
+
+    async whoIs({ person, tool, arguments: args, providerAccountId }): Promise<UseResult> {
+      // Never without the account it is about: the provider would pick an account of its own, and name the wrong one
+      if (!providerAccountId) throw new AdapterError('provider', 'Asking who is signed in needs the connected account');
+      const json = await call(`/tools/execute/${encodeURIComponent(tool)}`, { user_id: person, connected_account_id: providerAccountId, arguments: args }, 30_000, WHO_ANSWER_MAX);
+      return { ok: json.successful === true, data: json.data ?? null, error: str(json.error), providerCallId: str(json.log_id) };
     },
 
     async use({ person, toolkit, tool, arguments: args, providerAccountId, noAccount }): Promise<UseResult> {

@@ -10,7 +10,7 @@ import { Planet } from '../../components/ds/planet-icon';
 import { ProviderLogo } from '../../components/ds/provider-logo';
 import { RenameButton, RenameKey } from './rename-key';
 import { StatusPill } from './key-text';
-import { VOICE_IF_DOWN, describeVoice, lentModelsLine, voiceBotLine, voiceDownText, type VoiceLent } from './voice-key-text';
+import { VOICE_IF_DOWN, describeVoice, keyModelsLine, lentModelsLine, voiceBotLine, voiceDownText, type VoiceLent } from './voice-key-text';
 
 /**
  * A voice key on the AI keys page (#749): the same card as a text key, for what a speech company's key is. What it paid for is
@@ -29,6 +29,7 @@ export function VoiceKeyCard({
   onLend,
   onEditModels,
   onPull,
+  onModels,
   onLimits,
   onChangeAddress,
   onLoadModels,
@@ -46,6 +47,8 @@ export function VoiceKeyCard({
   onLend: () => void;
   onEditModels: (universeId: string) => void;
   onPull: (lent: VoiceLent) => void;
+  /** Change which models are on the key (#768). */
+  onModels: () => void;
   onLimits: () => void;
   onChangeAddress: () => void;
   onLoadModels: () => void;
@@ -126,6 +129,20 @@ export function VoiceKeyCard({
           </div>
         ))}
       </div>
+      {key.models.length > 0 && (
+        <div className="grid gap-2" data-testid="ai-key-models">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Models</h3>
+          <div className="flex items-center gap-2 rounded-xl bg-foreground/[.04] py-1 pl-3 pr-1">
+            <span className="min-w-0 flex-1 text-[13px] [overflow-wrap:anywhere]">{keyModelsLine(key)}</span>
+            {/* A key keeps at least one model, so with one there is nothing to take off */}
+            {key.models.length > 1 && (
+              <Button variant="outline" className="h-11 shrink-0 px-4" onClick={onModels} data-testid="ai-key-models-change" aria-label={`Change the models on ${key.name}`}>
+                Change
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
       <div className="grid gap-2" data-testid="ai-key-limits">
         <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Limits</h3>
         <div className="flex items-center gap-2 rounded-xl bg-foreground/[.04] py-1 pl-3 pr-1">

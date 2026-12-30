@@ -14,7 +14,9 @@ import { PageHeader } from '../../../components/ds';
 import { ProviderLogo } from '../../../components/ds/provider-logo';
 import { VoiceModelPicker } from '../../../components/ds/voice-model-picker';
 import { lendModelId } from '@/lib/voice-lend-model';
-import { Answered, COMPANY_JOBS, FIELD_HINT, JOBS, ModelRows, Refused, callOrbit, type VoiceJob } from '../voice-shared';
+import { Answered, COMPANY_JOBS, FIELD_HINT, JOBS, ModelRows, Refused, callOrbit, logoOf, type VoiceJob } from '../voice-shared';
+import { OWN_SERVER_CARD, OWN_SPEECH_ADAPTER } from '@/lib/voice-own-constants';
+import { OwnServerSetup } from './own-server';
 
 /** One numbered part of step 2, as Add a key has them. */
 function Part({ n, title, children }: { n: number; title: string; children: React.ReactNode }) {
@@ -183,11 +185,17 @@ export default function NewVoiceProviderPage() {
       <PageHeader icon={<KeyRound size={30} aria-hidden="true" />} title="New voice provider">
         <p className="max-w-[60ch] text-[15px] text-muted-foreground">A speech company Universe AI can listen or speak with, on Universe’s own key.</p>
       </PageHeader>
-      {!info ? (
+      {adapter === OWN_SPEECH_ADAPTER ? (
+        <OwnServerSetup headingRef={heading} onChange={() => setAdapter(null)} Part={Part} />
+      ) : !info ? (
         <div className="grid w-full max-w-[720px] gap-4 rounded-3xl border border-foreground/10 bg-foreground/[.03] p-4" data-testid="step-pick">
           <div className="grid gap-0.5">
             <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Step 1 of 2</span>
             <h2 ref={heading} tabIndex={-1} className="text-lg font-semibold focus:outline-none">Pick a company</h2>
+          </div>
+          <div className="grid gap-2" role="radiogroup" aria-label="Your own server">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Your own server</h3>
+            <PickCard role="radio" picked={false} onClick={() => pick(OWN_SPEECH_ADAPTER, 'speech')} indicator={<ProviderLogo info={logoOf(OWN_SPEECH_ADAPTER)} />} trailing={<Radio checked={false} className="mt-0.5 self-start" />} title={OWN_SERVER_CARD} description="Paste its address. Universe checks it answers and finds its voices." className="items-start" />
           </div>
           {JOBS.map(({ job: each, word }) => (
             <div key={each} className="grid gap-2" role="radiogroup" aria-label={word}>

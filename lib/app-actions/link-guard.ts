@@ -75,6 +75,14 @@ export function refusalAnswer(id: unknown, text: string): LinkAnswer {
 }
 
 /**
+ * The same, marked `notSent` beside what the link "sent": the bot server records the call as not sent, not as one that may have run. Only
+ * Orbit writes beside the body, so nothing an App answers can carry it. A bot server that does not read it sees the refusal as before.
+ */
+export function notSentAnswer(id: unknown, text: string): LinkAnswer {
+  return { ...refusalAnswer(id, text), notSent: true };
+}
+
+/**
  * A value that names one of this App's actions: one the App's list (or the grant) holds, or one written the way its lists write them
  * (GMAIL_FETCH_EMAILS for Gmail, GOOGLE_CALENDAR_... for google_calendar), in any case. Only such a value is ever taken out.
  */

@@ -4,6 +4,8 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { VoiceProviderRefused, deleteVoiceProvider, updateVoiceProvider, updateVoiceProviderSchema, voiceProviderView } from '@/lib/voice-providers';
 import { forgetDiscovery } from '@/lib/voice-discovery';
+import { offMatchesToSave, refreshOffMatches, saveOffMatches } from '@/lib/voice-match';
+import { forgetOffMatches } from '@/lib/voice-off-matches';
 
 export const runtime = 'nodejs';
 
@@ -38,6 +40,9 @@ export async function GET(request: NextRequest, { params }: Context) {
  * PATCH /api/admin/voice-providers/:id - changes only what it names. `apiKey` sets a new key, `null` takes the key away;
  * `defaultRecognition` / `defaultSpeech` make it the default for listening / speaking and take that from the one that had it.
  * A default must be on, hold its key and do its job.
+ *
+ * Turning a speaking provider off (`enabled: false`) saves the closest voice for each Brick on it (lib/voice-match.ts); on
+ * again drops them.
  */
 export async function PATCH(request: NextRequest, { params }: Context) {
   const user = await getSessionUser(request);
@@ -47,7 +52,16 @@ export async function PATCH(request: NextRequest, { params }: Context) {
   if (!parsed.success) return NextResponse.json({ error: parsed.error.issues[0]?.message ?? 'Invalid request data' }, { status: 400 });
   try {
     const id = (await params).id;
-    const saved = await updateVoiceProvider(id, parsed.data);
+    // The companies' voice lists are read before the provider is held; the matches are saved and dropped while it is, with the
+    // change itself, so a late Enable never drops a newer Disable's matches
+    const matches = parsed.data.enabled === false ? await offMatchesToSave(id) : null;
+    const saved = await updateVoiceProvider(id, parsed.data, async (tx) => {
+      if (matches) await saveOffMatches(id, matches, user.id, tx);
+      if (parsed.data.enabled === true) await forgetOffMatches(id, tx);
+    });
+    // Universe AI speaks with another company now: the Bricks of the ones that are off are matched on it. The change is saved
+    // whether or not that works
+    if (parsed.data.defaultSpeech) await refreshOffMatches(user.id).catch((error) => console.warn('[VoiceProviders] Could not match again:', error instanceof Error ? error.message : 'unknown'));
     // A new key, company or job lists other models: its company is asked again on the next read
     if (parsed.data.apiKey !== undefined || parsed.data.adapter !== undefined || parsed.data.recognition !== undefined || parsed.data.speech !== undefined) forgetDiscovery(id);
     return NextResponse.json({ provider: voiceProviderView(saved) });
@@ -61,7 +75,9 @@ export async function DELETE(request: NextRequest, { params }: Context) {
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return denied();
   try {
-    await deleteVoiceProvider((await params).id);
+    const id = (await params).id;
+    await deleteVoiceProvider(id);
+    await forgetOffMatches(id);
     return NextResponse.json({ ok: true });
   } catch (error) {
     return failure(error, 'remove the provider');

@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { checkAppUse } from '@/lib/app-connections';
 import { prisma } from '@/lib/db';
-import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
+import { allowedByGrants, json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { linkReadyMade } from '@/lib/app-adapter/ready-made';
 import { linkGitHub } from '@/lib/github/link';
@@ -59,7 +59,7 @@ export async function POST(request: NextRequest) {
     const github = row.connection.source === 'github';
     if (check && (!github || message.method !== 'tools/call')) return refusedCheck();
     if (!github && !adapterIsOn()) return json(request, { error: 'Not found' }, 404);
-    const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null };
+    const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null, allowedBy: allowedByGrants(request) };
     const outcome = github ? await linkGitHub({ ...linkInput, serverId, ...(check ? { check: true } : {}) }) : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
     switch (outcome.status) {
       case 'done':

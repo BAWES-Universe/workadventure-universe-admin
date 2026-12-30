@@ -382,6 +382,15 @@ export async function holdOwnBrick(tx: Tx, botId: string, ownerId: string): Prom
   return found.length === 1;
 }
 
+/**
+ * Holds the Brick's row (shared) to the end of the transaction, for whatever takes an item and may then end its cards (`endTaskCards`). Taken BEFORE
+ * the item's own row: both deletes of a Brick (the owner's, lib/brick-delete.ts, and the one for good) take the Brick's row, then its cards, then
+ * its items, so without it each could hold what the other wants next. Shared, not only for its key: the owner's delete only updates the row.
+ */
+async function holdBrickRow(tx: Tx, botId: string): Promise<void> {
+  await tx.$queryRaw`SELECT 1 AS one FROM "bots" WHERE "id" = ${botId} FOR SHARE`;
+}
+
 /** Gives the checks a goal set the goal's own change (pause, resume, done, delete), in the same transaction. */
 async function moveChecks(tx: Tx, goalId: string, from: ItemState[], data: Prisma.BrickItemUpdateManyMutationInput, now: Date, recompute: boolean, onlyPausedBy?: string[]) {
   const checks = await tx.brickItem.findMany({ where: { parentId: goalId, state: { in: from }, ...(onlyPausedBy ? { pausedBy: { in: onlyPausedBy } } : {}) } });
@@ -557,6 +566,7 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
     // The person's lock comes first, before any row, the same order as setting one (createItem): so a change, a reopen and a new check
     // under the same goal can never wait on each other in a circle
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-items:${ownerId}`}))`;
+    await holdBrickRow(tx, viaBrickId);
     const row = await lockedItem(tx, { id: itemId, ownerId, botId: viaBrickId });
     if (!row || row.state === 'deleted') return { ok: false as const, status: 404 as const, error: 'Not found' };
     // An answer given from an older message must not land on a question asked since, or on a goal that stopped asking
@@ -1751,8 +1761,9 @@ export type RunFinished = { ok: true; item: ItemView; applied: boolean; failures
 export async function finishRun(runId: string, report: z.infer<typeof runReportSchema>, now: Date = new Date()): Promise<RunFinished> {
   const limits = await getBrickLimits();
   return prisma.$transaction(async (tx) => {
-    const found = await tx.brickItemRun.findUnique({ where: { id: runId }, select: { itemId: true } });
+    const found = await tx.brickItemRun.findUnique({ where: { id: runId }, select: { itemId: true, item: { select: { botId: true } } } });
     if (!found) return { ok: false as const, status: 404 as const, error: 'Run not found' };
+    await holdBrickRow(tx, found.item.botId);
     const item = await lockedItem(tx, { id: found.itemId });
     const run = await tx.brickItemRun.findUnique({ where: { id: runId } });
     if (!item || !run) return { ok: false as const, status: 404 as const, error: 'Run not found' };

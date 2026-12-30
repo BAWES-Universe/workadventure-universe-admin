@@ -24,12 +24,19 @@ A profile:
   "recognition": { "providerId": "…", "model": "…" },
   "speech": { "providerId": "…", "model": "…", "voiceId": "…", "voiceName": "…" },
   "expression": "restrained" | "natural" | "expressive",
-  "language": { "mode": "follow" } | { "mode": "fixed", "code": "ar-KW" }
+  "language": { "mode": "follow" } | { "mode": "fixed", "code": "ar-KW" },
+  "aloud": "all"
 }
 ```
 
 `voiceName` is optional. A draft may leave any part out. A published profile has `recognition` and `speech`; `expression`
 starts at `natural` and `language` at `follow`.
+
+`aloud` is how much of an answer is said. It is optional and has no default: left out, the bot says its answer up to the
+longest spoken reply, then that the rest is in the chat. `aloud: "all"`: every answer is read whole, in parts. Universe AI
+does not pay for that, so it is refused (409 on draft, publish and roll back) unless speaking is on the maker's (a Brick's
+owner's) own voice key, and `GET /voice/active` leaves it out while that key is down (the turn that only tries it again).
+The chat has every word either way. The game reads it from `GET /voice/active`.
 
 ## People with Manage bots for the bot
 

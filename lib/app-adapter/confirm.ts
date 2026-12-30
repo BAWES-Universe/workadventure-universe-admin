@@ -1,6 +1,8 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
+import { endApprovalsForSignIn } from '@/lib/bot-actions';
+import { inOneWrite } from '@/lib/in-one-write';
 
 /**
  * A ready-made app is connected when the provider says the person finished signing in, not when the sign-in was started: a person
@@ -23,9 +25,16 @@ export async function confirmReadyMade(
   }
   const now = new Date();
   // Only the sign-in this answer is about: a newer start in the meantime replaced the account id, and its answer is not this one
-  const marked = await db.appConnection.updateMany({
-    where: { id: connection.id, providerAccountId: connection.providerAccountId, providerConfirmedAt: null },
-    data: { providerConfirmedAt: now },
+  const confirm = (client: Prisma.TransactionClient | typeof prisma) =>
+    client.appConnection.updateMany({
+      where: { id: connection.id, providerAccountId: connection.providerAccountId, providerConfirmedAt: null },
+      data: { providerConfirmedAt: now },
+    });
+  // The new sign-in is the one in use from here: what was asked while it was still open at the provider ends (lib/bot-actions.ts)
+  const marked = await inOneWrite(db, async (tx) => {
+    const written = await confirm(tx);
+    if (written.count > 0) await endApprovalsForSignIn(tx, { connectionId: connection.id });
+    return written;
   });
   if (marked.count > 0) return now;
   // Nothing changed: an overlapping call may have confirmed this same sign-in a moment ago, which is as good as having done it

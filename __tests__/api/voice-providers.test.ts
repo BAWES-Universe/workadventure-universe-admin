@@ -19,6 +19,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(),
     $queryRaw: jest.fn(),
+    appSetting: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn(), deleteMany: jest.fn() },
     voiceProvider: { findMany: jest.fn(), findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn(), delete: jest.fn() },
   },
 }));
@@ -199,9 +200,10 @@ describe('super admin routes', () => {
   it('drop the default voice when the provider moves to another company, unless a new voice comes with it', async () => {
     db.findUnique.mockResolvedValue(row({ defaultSpeech: true, defaultVoiceId: 'nora', defaultVoiceName: 'Nora' }));
     db.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => row(data));
-    await call(patchAdmin, 'PATCH', { adapter: 'cartesia' });
+    // A default needs the new company's key with it
+    await call(patchAdmin, 'PATCH', { adapter: 'cartesia', apiKey: 'sk_car_new_key' });
     expect(db.update.mock.calls[0][0].data).toMatchObject({ adapter: 'cartesia', defaultVoiceId: null, defaultVoiceName: null });
-    await call(patchAdmin, 'PATCH', { adapter: 'cartesia', defaultVoiceId: 'c1', defaultVoiceName: 'Skylar' });
+    await call(patchAdmin, 'PATCH', { adapter: 'cartesia', apiKey: 'sk_car_new_key', defaultVoiceId: 'c1', defaultVoiceName: 'Skylar' });
     expect(db.update.mock.calls[1][0].data).toMatchObject({ adapter: 'cartesia', defaultVoiceId: 'c1', defaultVoiceName: 'Skylar' });
     // The same company, renamed: the voice stays
     await call(patchAdmin, 'PATCH', { adapter: 'elevenlabs', name: 'Eleven' });

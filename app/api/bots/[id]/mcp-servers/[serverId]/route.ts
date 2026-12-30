@@ -9,7 +9,9 @@ import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
 import { isAllowedServerUrl } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
-import { endApprovalsForServers } from '@/lib/bot-actions';
+import { endApprovalsForServers, endApprovalsForSignIn } from '@/lib/bot-actions';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
+import type { Prisma } from '@prisma/client';
 
 export const runtime = 'nodejs';
 
@@ -150,6 +152,39 @@ function mergeOAuthConfig(storedEncrypted: string, incomingRaw: string): string 
   }
   const merged = { ...existingParsed, ...incomingParsed };
   return encryptApiKey(JSON.stringify(merged));
+}
+
+type SignInParts = { serverUrl: string; authType: string; authConfig: string | null; headers: unknown };
+
+/** The extra headers as they are sent: names in any case, in any order; none and an empty list are the same. */
+function headersOf(stored: unknown): string {
+  const entries = stored && typeof stored === 'object' ? Object.entries(stored).map(([name, value]) => [name.toLowerCase(), String(value)]) : [];
+  return JSON.stringify(entries.sort(([a, x], [b, y]) => (a === b ? x.localeCompare(y) : a.localeCompare(b))));
+}
+
+/** What of a stored sign-in says who is signed in: the key or token itself; for a sign-in on a page, its tokens and where they come from. */
+function credentialOf(authType: string, stored: string | null): string {
+  if (!stored) return '';
+  try {
+    const plain = decryptApiKey(stored);
+    if (authType !== 'oauth') return plain;
+    const config = JSON.parse(plain);
+    return JSON.stringify([config.accessToken ?? null, config.refreshToken ?? null, config.authorizeUrl ?? null, config.tokenUrl ?? null]);
+  } catch {
+    return stored;
+  }
+}
+
+/**
+ * Whether a save gives the server another key or token, another address, another way of signing in or another extra header (some carry a
+ * key or name a workspace): it may then act as another account.
+ */
+function anotherSignIn(before: SignInParts, data: Record<string, unknown>): boolean {
+  const serverUrl = (data.serverUrl as string | undefined) ?? before.serverUrl;
+  const authType = (data.authType as string | undefined) ?? before.authType;
+  const authConfig = data.authConfig === undefined ? before.authConfig : (data.authConfig as string | null);
+  const headers = data.headers === undefined ? before.headers : data.headers;
+  return serverUrl !== before.serverUrl || authType !== before.authType || credentialOf(authType, authConfig) !== credentialOf(before.authType, before.authConfig) || headersOf(headers) !== headersOf(before.headers);
 }
 
 /**
@@ -417,6 +452,17 @@ export async function PATCH(
       }
     }
 
+    // Another key or token, another address, another way of signing in or a changed extra header may be another account than the one a card
+    // named: what was approved for this App ends in the step that saves it (lib/bot-actions.ts). A name or the scopes end nothing.
+    const save = <T,>(write: (tx: Prisma.TransactionClient) => Promise<T>, landed: (written: T) => boolean) =>
+      prisma.$transaction(async (tx) => {
+        // Held and read as it is now, so two saves at once are each compared with what they really replace
+        const [before = existing] = await tx.$queryRaw<SignInParts[]>`SELECT "server_url" AS "serverUrl", "auth_type" AS "authType", "auth_config" AS "authConfig", "headers" FROM "bot_mcp_servers" WHERE "id" = ${serverId} FOR NO KEY UPDATE`;
+        const written = await write(tx);
+        if (landed(written) && anotherSignIn(before, updateData)) await endApprovalsForSignIn(tx, { serverId });
+        return written;
+      }, BUSY_WAIT);
+
     let updated;
     if (mergedFrom !== null) {
       // The merge started from the stored config as it was read, tokens included. A token
@@ -427,10 +473,10 @@ export async function PATCH(
       let expected = mergedFrom;
       let saved = false;
       for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt += 1) {
-        const result = await prisma.botMcpServer.updateMany({
-          where: { id: serverId, authConfig: expected },
-          data: updateData,
-        });
+        const result = await save(
+          (tx) => tx.botMcpServer.updateMany({ where: { id: serverId, authConfig: expected }, data: updateData }),
+          (written) => written.count === 1,
+        );
         if (result.count === 1) {
           saved = true;
           break;
@@ -454,10 +500,10 @@ export async function PATCH(
         return NextResponse.json({ error: 'App not found' }, { status: 404, headers: corsHeaders(request) });
       }
     } else {
-      updated = await prisma.botMcpServer.update({
-        where: { id: serverId },
-        data: updateData,
-      });
+      updated = await save(
+        (tx) => tx.botMcpServer.update({ where: { id: serverId }, data: updateData }),
+        () => true,
+      );
     }
 
     // A new key or token is a new connection: remember who made it and clear a lost sign-in at once (game #1819). So is

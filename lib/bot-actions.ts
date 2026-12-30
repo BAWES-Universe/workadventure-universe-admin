@@ -1,7 +1,8 @@
 import crypto from 'crypto';
 import { z } from 'zod';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { findUserByIdentifier } from '@/lib/user-identifier';
@@ -43,7 +44,7 @@ export type ActionHeading = (typeof HEADINGS)[number];
 export const STATUSES = ['waiting', 'approved', 'running', 'done', 'failed', 'couldntConfirm', 'closed'] as const;
 export type ActionStatus = (typeof STATUSES)[number];
 
-export const CLOSED_REASONS = ['declined', 'superseded', 'expired', 'stale', 'cancelled', 'revoked'] as const;
+export const CLOSED_REASONS = ['declined', 'superseded', 'expired', 'stale', 'cancelled', 'revoked', 'signed_in_again'] as const;
 export type ClosedReason = (typeof CLOSED_REASONS)[number];
 
 export const DECISIONS = ['approve', 'approveAndRemember', 'decline'] as const;
@@ -177,6 +178,35 @@ async function load(db: Db, botId: string, id: string): Promise<RequestRow> {
   return row;
 }
 
+/* ---------------------------------- holding --------------------------------- */
+
+/*
+ * A card and a remembered approval name an App by the Brick's row for it (`connectionRef`). Whatever acts on one holds that row, shared, until
+ * its own write commits; whatever ends them holds it for itself first. So each waits for the other: nothing is saved, claimed or answered beside
+ * a new sign-in that is being written. Everyone takes the App's row BEFORE any card or approval, so two of them never wait for each other.
+ *
+ * Before the App's row comes the bot's own (FOR KEY SHARE, what the foreign key of a new card or approval asks for). A delete of the bot takes
+ * that row FOR UPDATE and only then reaches its cards and Apps (lib/bot-privacy.ts): asked for after the App's row or a card, the two would
+ * wait for each other. So whatever takes several of a bot's cards, attempts or approvals one after another (the sweep, a replacement, "ask
+ * again") takes it first too, though it writes no new row that names the bot: the delete takes them in an order of its own.
+ */
+
+async function holdApp(db: Db, botId: string, connectionRef: string | null): Promise<void> {
+  await db.$queryRaw`SELECT 1 AS one FROM "bots" WHERE "id" = ${botId} FOR KEY SHARE`;
+  if (connectionRef) await db.$queryRaw`SELECT 1 AS one FROM "bot_mcp_servers" WHERE "id" = ${connectionRef} AND "bot_id" = ${botId} FOR SHARE`;
+}
+
+/** The request as it is once its bot and App are held: read again, since an end of approvals that was waited for may have closed it. */
+async function loadHeld(db: Db, botId: string, id: string): Promise<RequestRow> {
+  await holdApp(db, botId, (await load(db, botId, id)).connectionRef);
+  return load(db, botId, id);
+}
+
+/** For an end of approvals: the Apps' rows, always in the same order. */
+async function holdToEnd(db: Db, rows: Prisma.Sql): Promise<void> {
+  await db.$queryRaw`SELECT 1 AS one FROM "bot_mcp_servers" WHERE ${rows} ORDER BY "id" FOR NO KEY UPDATE`;
+}
+
 /**
  * One conditional move: only if the row is still in one of `from` and still at the revision the caller saw. Returns
  * whether this call made the move; the decision log gets a row only for the winner.
@@ -199,18 +229,21 @@ async function move(
   return true;
 }
 
+/** Whatever closes several cards takes them in this order, so two closers never wait for each other. */
+const CARD_ORDER = { id: 'asc' } as const;
+
 /**
  * Closes every card that waits for a tap or was approved and not yet started, for `where`. A card that moved while it was being closed
  * (a tap, a start) no longer matches the revision it was read at: it is read again and closed at its new one, so nothing a person
  * said yes to before can still run once what it was for is over. A card that began running is left to finish its own record.
  */
-async function closeOpenCards(db: Db, where: Prisma.BotActionRequestWhereInput, closedReason: string, event: string, now: Date): Promise<number> {
+async function closeOpenCards(db: Db, where: Prisma.BotActionRequestWhereInput, closedReason: string, event: string, now: Date, actorKey: string | null = null): Promise<number> {
   let closed = 0;
   for (let attempt = 0; attempt < CLOSE_TRIES; attempt++) {
-    const open = await db.botActionRequest.findMany({ where: { ...where, status: { in: ['waiting', 'approved'] } }, select: { id: true, revision: true } });
+    const open = await db.botActionRequest.findMany({ where: { ...where, status: { in: ['waiting', 'approved'] } }, select: { id: true, revision: true }, orderBy: CARD_ORDER });
     if (open.length === 0) break;
     for (const row of open) {
-      if (await move(db, row, ['waiting', 'approved'], { status: 'closed', closedReason, finishedAt: now }, event, null)) closed += 1;
+      if (await move(db, row, ['waiting', 'approved'], { status: 'closed', closedReason, finishedAt: now }, event, actorKey)) closed += 1;
     }
   }
   return closed;
@@ -327,25 +360,29 @@ export async function createRequest(
   }
 
   try {
-    const row = await prisma.botActionRequest.create({
-      data: {
-        botId,
-        proposalKey: input.proposalKey,
-        requesterKey: input.requesterKey,
-        conversationKey: input.conversationKey,
-        connectionRef,
-        toolName: input.toolName,
-        heading: input.heading,
-        toolFingerprint: input.toolFingerprint,
-        policyRevision: input.policyRevision,
-        arguments: encryptApiKey(encoded),
-        argumentsDigest: digest,
-        rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
-        coversWorkflows: input.coversWorkflows === true,
-        reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
-      },
-      include: { attempts: true },
-    });
+    const row = await prisma.$transaction(async (tx) => {
+      // Not beside a new sign-in being saved: a card saved before it commits would be asked under the old one and run under the new
+      await holdApp(tx, botId, connectionRef);
+      return tx.botActionRequest.create({
+        data: {
+          botId,
+          proposalKey: input.proposalKey,
+          requesterKey: input.requesterKey,
+          conversationKey: input.conversationKey,
+          connectionRef,
+          toolName: input.toolName,
+          heading: input.heading,
+          toolFingerprint: input.toolFingerprint,
+          policyRevision: input.policyRevision,
+          arguments: encryptApiKey(encoded),
+          argumentsDigest: digest,
+          rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
+          coversWorkflows: input.coversWorkflows === true,
+          reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
+        },
+        include: { attempts: true },
+      });
+    }, BUSY_WAIT);
     return { action: toView(row), created: true };
   } catch (error) {
     // Two saves with the same key at once: the second finds the first
@@ -400,7 +437,7 @@ export async function decide(
   now: Date = new Date(),
 ): Promise<DecideResult> {
   return prisma.$transaction(async (tx) => {
-    const row = await load(tx, botId, id);
+    const row = await loadHeld(tx, botId, id);
     if (row.requesterKey !== input.actorKey) {
       throw new BotActionError(403, 'not_requester', 'Only the person who asked can answer');
     }
@@ -453,7 +490,7 @@ export async function decide(
       grantId = grant.id;
     }
     return { outcome: 'decided' as const, action: toView(await load(tx, botId, id)), grantId };
-  });
+  }, BUSY_WAIT);
 }
 
 /**
@@ -467,8 +504,10 @@ export async function supersedeWaiting(
 ): Promise<{ closed: string[] }> {
   const reason = input.reason ?? 'superseded';
   return prisma.$transaction(async (tx) => {
+    await holdApp(tx, botId, null);
     const rows = await tx.botActionRequest.findMany({
       where: { botId, requesterKey: input.requesterKey, conversationKey: input.conversationKey, status: { in: ['waiting', 'approved'] } },
+      orderBy: CARD_ORDER,
     });
     const closed: string[] = [];
     for (const row of rows) {
@@ -476,7 +515,7 @@ export async function supersedeWaiting(
       if (ok) closed.push(row.id);
     }
     return { closed };
-  });
+  }, BUSY_WAIT);
 }
 
 /** How many times a person can ask for more time on one card. Each gives another full wait. */
@@ -511,7 +550,7 @@ export async function cancelRequest(
     });
     if (!won) return lost();
     return { outcome: 'changed' as const, action: toView(await load(tx, botId, id)) };
-  });
+  }, BUSY_WAIT);
 }
 
 /**
@@ -544,7 +583,7 @@ export async function extendReview(
     const won = await move(tx, row, ['waiting'], { reviewExpiresAt: until }, 'extend', input.actorKey, { reviewExpiresAt: { gt: now } });
     if (!won) return lost();
     return { outcome: 'changed' as const, action: toView(await load(tx, botId, id)) };
-  });
+  }, BUSY_WAIT);
 }
 
 /** Whether a card that belongs to a goal or task (`task:{itemId}`) may still start something: a card of a chat always may. */
@@ -582,7 +621,7 @@ export async function claim(
   now: Date = new Date(),
 ): Promise<ClaimResult> {
   return prisma.$transaction(async (tx) => {
-    const row = await load(tx, botId, id);
+    const row = await loadHeld(tx, botId, id);
     if (await closeIfLapsed(tx, row, now)) return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     if (row.status !== 'approved') return { claimed: false as const, reason: row.status as ActionStatus, action: toView(row) };
     // A step of a goal or task starts only while that goal or task is going: paused, done or deleted (or its Brick switched off) since the
@@ -600,7 +639,7 @@ export async function claim(
       data: { requestId: id, attemptNo, idempotencyKey: id, leaseExpiresAt: new Date(now.getTime() + seconds(input.leaseSeconds ?? DEFAULTS.leaseSeconds)) },
     });
     return { claimed: true as const, action: toView(await load(tx, botId, id)), attemptId: attempt.id, attemptNo, idempotencyKey: id };
-  });
+  }, BUSY_WAIT);
 }
 
 export const finishSchema = z
@@ -629,7 +668,7 @@ export async function finishAttempt(
   now: Date = new Date(),
 ): Promise<ActionView> {
   return prisma.$transaction(async (tx) => {
-    const row = await load(tx, botId, id);
+    const row = await loadHeld(tx, botId, id);
     const attempt = row.attempts.find((a) => a.id === input.attemptId);
     if (!attempt) throw new BotActionError(404, 'attempt_not_found', 'No such attempt');
     if (row.status !== 'running' || attempt.state !== 'claimed') {
@@ -643,6 +682,8 @@ export async function finishAttempt(
     if (marked.count !== 1) throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
 
     const lapsed = !row.startBy || row.startBy <= now;
+    // What it was approved for ended while it ran (`endWhat`): not sent means not sent again
+    const ended = ENDED_WHILE_RUNNING.find((reason) => reason === attempt.outcomeClass);
     const next: Prisma.BotActionRequestUncheckedUpdateManyInput =
       input.outcome === 'succeeded'
         ? { status: 'done', finishedAt: now }
@@ -650,14 +691,14 @@ export async function finishAttempt(
           ? { status: 'failed', finishedAt: now }
           : input.outcome === 'uncertain'
             ? { status: 'couldntConfirm' }
-            : lapsed
-              ? { status: 'closed', closedReason: 'stale', finishedAt: now }
+            : ended || lapsed
+              ? { status: 'closed', closedReason: ended ?? 'stale', finishedAt: now }
               : { status: 'approved' };
     if (!(await move(tx, row, ['running'], next, input.outcome === 'notSent' ? 'unsent' : 'finish', null))) {
       throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
     }
     return toView(await load(tx, botId, id));
-  });
+  }, BUSY_WAIT);
 }
 
 /**
@@ -676,7 +717,7 @@ export async function reconcile(
     const ok = await move(tx, row, ['couldntConfirm'], { status: input.outcome === 'succeeded' ? 'done' : 'failed', finishedAt: now }, 'reconcile', null);
     if (!ok) throw new BotActionError(409, 'not_unconfirmed', 'This action is not waiting to be confirmed');
     return toView(await load(tx, botId, id));
-  });
+  }, BUSY_WAIT);
 }
 
 /**
@@ -687,29 +728,33 @@ export async function reconcile(
  */
 export async function sweep(botId: string, now: Date = new Date()): Promise<{ expired: number; stale: number; unconfirmed: number }> {
   return prisma.$transaction(async (tx) => {
+    await holdApp(tx, botId, null);
     const counts = { expired: 0, stale: 0, unconfirmed: 0 };
 
-    const waiting = await tx.botActionRequest.findMany({ where: { botId, status: 'waiting', reviewExpiresAt: { lte: now } } });
-    for (const row of waiting) if (await closeIfLapsed(tx, row, now)) counts.expired += 1;
-
-    const approved = await tx.botActionRequest.findMany({ where: { botId, status: 'approved', startBy: { lte: now } } });
-    for (const row of approved) if (await closeIfLapsed(tx, row, now)) counts.stale += 1;
+    // Both kinds in one pass: waiting ones and then approved ones would be two orders, not one
+    const lapsed = await tx.botActionRequest.findMany({
+      where: { botId, OR: [{ status: 'waiting', reviewExpiresAt: { lte: now } }, { status: 'approved', startBy: { lte: now } }] },
+      orderBy: CARD_ORDER,
+    });
+    for (const row of lapsed) if (await closeIfLapsed(tx, row, now)) counts[row.status === 'waiting' ? 'expired' : 'stale'] += 1;
 
     const running = await tx.botActionRequest.findMany({
       where: { botId, status: 'running', attempts: { some: { state: 'claimed', leaseExpiresAt: { lte: now } } } },
       include: { attempts: true },
+      orderBy: CARD_ORDER,
     });
     for (const row of running) {
       const attempt = row.attempts.find((a) => a.state === 'claimed');
       if (!attempt) continue;
-      const marked = await tx.botActionAttempt.updateMany({
-        where: { id: attempt.id, state: 'claimed', leaseExpiresAt: { lte: now } },
-        data: { state: 'uncertain', finishedAt: now, outcomeClass: 'lease_expired' },
-      });
+      const over = { id: attempt.id, state: 'claimed', leaseExpiresAt: { lte: now } };
+      const unsure = { state: 'uncertain', finishedAt: now };
+      // What an end of approvals marked it with (`endWhat`) stays; one nothing marked says its lease ran out. Each write reads the row as it is then
+      let marked = await tx.botActionAttempt.updateMany({ where: { ...over, outcomeClass: null }, data: { ...unsure, outcomeClass: 'lease_expired' } });
+      if (marked.count === 0) marked = await tx.botActionAttempt.updateMany({ where: over, data: unsure });
       if (marked.count === 1 && (await move(tx, row, ['running'], { status: 'couldntConfirm' }, 'finish', null))) counts.unconfirmed += 1;
     }
     return counts;
-  });
+  }, BUSY_WAIT);
 }
 
 /* ------------------------------ remembered approvals ------------------------------ */
@@ -738,22 +783,26 @@ export async function findGrant(
   now: Date = new Date(),
 ): Promise<{ grantId: string; scope: RememberScope } | null> {
   if (input.heading === 'deletesOrSends') return null;
-  const candidates = await prisma.botActionGrant.findMany({
-    where: {
-      botId,
-      requesterKey: input.requesterKey,
-      conversationKey: input.conversationKey,
-      connectionRef: input.connectionRef ?? null,
-      toolName: input.toolName,
-      heading: input.heading,
-      toolFingerprint: input.toolFingerprint,
-      policyRevision: input.policyRevision,
-      revokedAt: null,
-      idleExpiresAt: { gt: now },
-      absoluteExpiresAt: { gt: now },
-    },
-    orderBy: { createdAt: 'desc' },
-  });
+  const candidates = await prisma.$transaction(async (tx) => {
+    // A new sign-in being saved is waited for: no approval of the old one is answered beside it
+    await holdApp(tx, botId, input.connectionRef ?? null);
+    return tx.botActionGrant.findMany({
+      where: {
+        botId,
+        requesterKey: input.requesterKey,
+        conversationKey: input.conversationKey,
+        connectionRef: input.connectionRef ?? null,
+        toolName: input.toolName,
+        heading: input.heading,
+        toolFingerprint: input.toolFingerprint,
+        policyRevision: input.policyRevision,
+        revokedAt: null,
+        idleExpiresAt: { gt: now },
+        absoluteExpiresAt: { gt: now },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }, BUSY_WAIT);
   for (const grant of candidates) {
     const scope = rememberScopeSchema.safeParse(grant.scope);
     if (scope.success && argumentsFitScope(input.arguments, scope.data)) return { grantId: grant.id, scope: scope.data };
@@ -803,28 +852,56 @@ export const revokeSchema = z
 /**
  * End the asker's remembered approvals for this bot (in one conversation, or all of theirs) because they asked to be
  * asked again, signed out, the connection or policy changed, they lost permission, or they left. Requests still
- * waiting from them close too when they left or signed out.
+ * waiting from them close too when they left or signed out. The same order as `endWhat`, for the same reason: the Apps'
+ * rows are held, then cards are closed, then approvals revoked, so a tap made at the same moment leaves neither alive.
  */
 export async function revokeGrants(
   botId: string,
   input: z.infer<typeof revokeSchema>,
   now: Date = new Date(),
 ): Promise<{ revoked: number }> {
-  const done = await prisma.botActionGrant.updateMany({
-    where: { botId, requesterKey: input.requesterKey, ...(input.conversationKey ? { conversationKey: input.conversationKey } : {}), revokedAt: null },
-    data: { revokedAt: now, revokedReason: input.reason },
-  });
-  if (input.reason === 'left' || input.reason === 'signed_out') {
-    const waiting = await prisma.botActionRequest.findMany({
-      where: { botId, requesterKey: input.requesterKey, ...(input.conversationKey ? { conversationKey: input.conversationKey } : {}), status: { in: ['waiting', 'approved'] } },
-    });
-    for (const row of waiting) await move(prisma, row, ['waiting', 'approved'], { status: 'closed', closedReason: 'revoked', finishedAt: now }, 'revoke', input.requesterKey);
-  }
-  return { revoked: done.count };
+  const where = { botId, requesterKey: input.requesterKey, ...(input.conversationKey ? { conversationKey: input.conversationKey } : {}) };
+  return prisma.$transaction(async (tx) => {
+    await holdApp(tx, botId, null);
+    await holdToEnd(tx, Prisma.sql`"bot_id" = ${botId}`);
+    if (input.reason === 'left' || input.reason === 'signed_out') await closeOpenCards(tx, where, 'revoked', 'revoke', now, input.requesterKey);
+    const done = await tx.botActionGrant.updateMany({ where: { ...where, revokedAt: null }, data: { revokedAt: now, revokedReason: input.reason } });
+    return { revoked: done.count };
+  }, BUSY_WAIT);
 }
 
 /** Why a Brick's remembered approvals ended when its owner deleted it (game #1996). Not a reason the bot server sends. */
 export const ENDED_BY_DELETE = 'brick_deleted';
+
+/** Why a remembered approval ended when the app it was for was taken away from a Brick or disconnected (game #2001). */
+export const ENDED_BY_APP_REMOVED = 'app_removed';
+
+/** Why a remembered approval or a card ended when the App it is for was signed in again, or given another key. */
+export const ENDED_BY_SIGN_IN = 'signed_in_again';
+
+/** What a run that was already started is marked with (its attempt's `outcomeClass`, until it finishes) when what it was approved for ends. */
+const ENDED_WHILE_RUNNING = ['revoked', ENDED_BY_SIGN_IN] as const;
+
+/**
+ * Ends what `where` covers, inside the caller's transaction, the Apps' rows already held. Cards that wait or were approved and not started are
+ * closed FIRST and remembered approvals revoked after: a tap that got its card before it was closed has saved its "allow more" by then, so it
+ * is revoked too. A run already started keeps its own record, and is marked: the last step before a send refuses it (`endedSinceAllowed`), and if
+ * it was not sent it is not tried again (`finishAttempt`).
+ */
+async function endWhat(
+  db: Db,
+  where: { botId: string } | { connectionRef: { in: string[] } },
+  closedReason: (typeof ENDED_WHILE_RUNNING)[number],
+  grantReason: string,
+  now: Date,
+): Promise<{ grants: number; requests: number }> {
+  const requests = await closeOpenCards(db, where, closedReason, 'revoke', now);
+  const grants = await db.botActionGrant.updateMany({ where: { ...where, revokedAt: null }, data: { revokedAt: now, revokedReason: grantReason } });
+  // One at a time, in the cards' order, as the sweep takes them: in an order of the database's own the two could wait for each other
+  const running = await db.botActionAttempt.findMany({ where: { state: 'claimed', request: { ...where, status: 'running' } }, select: { id: true }, orderBy: { requestId: 'asc' } });
+  for (const { id } of running) await db.botActionAttempt.updateMany({ where: { id, state: 'claimed' }, data: { outcomeClass: closedReason } });
+  return { grants: grants.count, requests };
+}
 
 /**
  * Everything a bot was allowed ends now (game #1996, a Brick its owner deletes): every remembered approval of it is
@@ -833,12 +910,9 @@ export const ENDED_BY_DELETE = 'brick_deleted';
  * record, so an action whose outcome is not known is never sent a second time (see BotActionAttempt).
  */
 export async function endAllApprovals(db: Db, botId: string, now: Date = new Date()): Promise<{ grants: number; requests: number }> {
-  const grants = await db.botActionGrant.updateMany({ where: { botId, revokedAt: null }, data: { revokedAt: now, revokedReason: ENDED_BY_DELETE } });
-  return { grants: grants.count, requests: await closeOpenCards(db, { botId }, 'revoked', 'revoke', now) };
+  await holdToEnd(db, Prisma.sql`"bot_id" = ${botId}`);
+  return endWhat(db, { botId }, 'revoked', ENDED_BY_DELETE, now);
 }
-
-/** Why a remembered approval ended when the app it was for was taken away from a Brick or disconnected (game #2001). */
-export const ENDED_BY_APP_REMOVED = 'app_removed';
 
 /**
  * An app that a Brick used is taken away from it, or disconnected (game #2001): every remembered approval for it ends, and every
@@ -848,9 +922,53 @@ export const ENDED_BY_APP_REMOVED = 'app_removed';
  */
 export async function endApprovalsForServers(db: Db, serverIds: string[], now: Date = new Date()): Promise<{ grants: number; requests: number }> {
   if (serverIds.length === 0) return { grants: 0, requests: 0 };
-  const grants = await db.botActionGrant.updateMany({ where: { connectionRef: { in: serverIds }, revokedAt: null }, data: { revokedAt: now, revokedReason: ENDED_BY_APP_REMOVED } });
-  return { grants: grants.count, requests: await closeOpenCards(db, { connectionRef: { in: serverIds } }, 'revoked', 'revoke', now) };
+  await holdToEnd(db, Prisma.sql`"id" IN (${Prisma.join(serverIds)})`);
+  return endWhat(db, { connectionRef: { in: serverIds } }, 'revoked', ENDED_BY_APP_REMOVED, now);
 }
+
+/**
+ * An App is signed in again by a person, or given another key: it may be another account than the one a card named. Every remembered
+ * approval for it ends and every card for it that waits, or was approved and has not started, is closed, so nothing asked before runs
+ * after. Call it inside the transaction that saves the new sign-in. A renewal of the same sign-in (a refreshed token) is not one.
+ * `connectionId` covers every Brick that uses the connection; `serverId` is a Brick's own server.
+ */
+export async function endApprovalsForSignIn(db: Db, target: { connectionId: string } | { serverId: string }, now: Date = new Date()): Promise<void> {
+  const serverIds = 'serverId' in target ? [target.serverId] : (await db.botMcpServer.findMany({ where: { connectionId: target.connectionId }, select: { id: true } })).map((row) => row.id);
+  if (serverIds.length === 0) return;
+  await holdToEnd(db, Prisma.sql`"id" IN (${Prisma.join(serverIds)})`);
+  await endWhat(db, { connectionRef: { in: serverIds } }, ENDED_BY_SIGN_IN, ENDED_BY_SIGN_IN, now);
+}
+
+/**
+ * Whether what this call was let through by ended since (a new sign-in, another key, the App taken away, "ask again"). Asked at the last
+ * server step before a send, AFTER the credential it would use was read, so a sign-in saved later cannot be the one used.
+ * A call from a card: `callId` is the attempt's id, sometimes with more after a colon (one call reaching several Apps, or tried again).
+ * A call an "allow more" let through is looked at only when `allowedBy` names those approvals (the bot server's `x-allowed-by-grant`, which
+ * a later game change sends): every one of them must then still be alive. A call with neither a card nor a named approval is never ended.
+ */
+export async function endedSinceAllowed(botId: string, callId: string | null | undefined, allowedBy: string[] = []): Promise<boolean> {
+  const id = callId?.split(':')[0];
+  const attempt = id ? await prisma.botActionAttempt.findFirst({ where: { id, request: { botId } }, select: { request: { select: { connectionRef: true } } } }) : null;
+  const grantIds = [...new Set(allowedBy)];
+  if (!attempt && grantIds.length === 0) return false;
+  const grants = grantIds.length > 0 ? await prisma.botActionGrant.findMany({ where: { botId, id: { in: grantIds } }, select: { connectionRef: true } }) : [];
+  // In order, as `holdToEnd` takes them
+  const apps = [...new Set([attempt?.request.connectionRef, ...grants.map((grant) => grant.connectionRef)])].sort();
+  return prisma.$transaction(async (tx) => {
+    for (const app of apps) await holdApp(tx, botId, app ?? null);
+    if (grantIds.length > 0) {
+      const now = new Date();
+      const alive = await tx.botActionGrant.count({ where: { botId, id: { in: grantIds }, revokedAt: null, idleExpiresAt: { gt: now }, absoluteExpiresAt: { gt: now } } });
+      if (alive !== grantIds.length) return true;
+    }
+    // A card's call goes only while its attempt is still running and unmarked. One that is over (reported as unsure when the bot's patience
+    // ran out, swept after its lease, reported as not sent) is never marked by an end of approvals, so whatever is still held here does not go
+    return !!attempt && !(await tx.botActionAttempt.findFirst({ where: { id, state: 'claimed', OR: [{ outcomeClass: null }, { outcomeClass: { notIn: [...ENDED_WHILE_RUNNING] } }] }, select: { id: true } }));
+  }, BUSY_WAIT);
+}
+
+/** What the Brick is told when a send is refused for that. */
+export const ENDED_SINCE_WORDS = 'Nothing was sent: this App was signed in again, or changed, or the OK the person gave has ended. Ask them again.';
 
 /** One remembered approval that is still alive, as the bot's Approvals page lists it ("Allowed more right now"). */
 export interface ActiveGrantView {

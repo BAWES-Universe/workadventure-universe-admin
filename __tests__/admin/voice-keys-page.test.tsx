@@ -432,3 +432,40 @@ describe('the You card', () => {
     expect(screen.getAllByTestId('provider-logo')).toHaveLength(1);
   });
 });
+
+describe('taking a model off a lent voice key (#768)', () => {
+  const plugn = { universeId: 'u-2', universeName: 'Plugn', ownedByYou: false, models: ['speech:eleven_v3'], bots: [{ id: 'b2', name: 'Concierge', model: 'Eleven v3', voiceReplies: 64 }] };
+  const lentTwice = { ...voiceKey, lentTo: [...voiceKey.lentTo, plugn] };
+  const line = 'Plugn may only use Eleven v3, so saving pulls this key from Plugn. Concierge there replies in text.';
+
+  async function openSheet() {
+    answer({ voice: [lentTwice] });
+    render(<AiKeysPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change the models on My ElevenLabs' }));
+    return screen.findByRole('dialog');
+  }
+
+  it('shows the models on the key by job, and says before Save which universe loses the key', async () => {
+    const sheet = await openSheet();
+    expect(screen.getByTestId('ai-key-models').textContent).toContain('Listens: Scribe v1 · Speaks: Eleven Flash v2.5, Eleven v3');
+    expect(within(sheet).getByText('Models on My ElevenLabs')).toBeTruthy();
+    expect(within(sheet).queryByText(line)).toBeNull();
+    fireEvent.click(within(sheet).getByRole('checkbox', { name: /Eleven v3/ }));
+    expect(within(sheet).getByText(line)).toBeTruthy();
+    // A lend for all models is never named
+    expect(within(sheet).queryAllByTestId('models-pull-line')).toHaveLength(1);
+
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/me/voice-keys/vk-1', expect.objectContaining({ method: 'PATCH' })));
+    const sent = JSON.parse(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')![1].body);
+    expect(sent).toEqual({ models: models.slice(0, 2), takenOff: ['speech:eleven_v3'] });
+  });
+
+  it('changes nothing on Cancel, and never saves a key with no model', async () => {
+    const sheet = await openSheet();
+    for (const box of within(sheet).getAllByRole('checkbox')) fireEvent.click(box);
+    expect((within(sheet).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }));
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(0);
+  });
+});

@@ -7,6 +7,8 @@ import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
+import { endApprovalsForSignIn } from '@/lib/bot-actions';
+import { BUSY_WAIT } from '@/lib/transaction-wait';
 import { postToTokenEndpoint } from '@/lib/mcp/token-request';
 
 export const runtime = 'nodejs';
@@ -341,7 +343,12 @@ async function storeAuthorizedTokens(
     // Only while this is still the newest sign-in: the generation is part of the guard
     const where = { id: serverId, serverUrl, authConfig: expected, signInGeneration: generation };
     const data = { authConfig: encryptApiKey(JSON.stringify(toStore)) };
-    const result = onConnection ? await prisma.appConnection.updateMany({ where, data }) : await prisma.botMcpServer.updateMany({ where, data });
+    // A new sign-in may be another account: what was approved before it ends in the same write (lib/bot-actions.ts)
+    const result = await prisma.$transaction(async (tx) => {
+      const written = onConnection ? await tx.appConnection.updateMany({ where, data }) : await tx.botMcpServer.updateMany({ where, data });
+      if (written.count === 1) await endApprovalsForSignIn(tx, onConnection ? { connectionId: serverId } : { serverId });
+      return written;
+    }, BUSY_WAIT);
     if (result.count === 1) return 'stored';
 
     const select = { authType: true, authConfig: true, serverUrl: true, signInGeneration: true } as const;

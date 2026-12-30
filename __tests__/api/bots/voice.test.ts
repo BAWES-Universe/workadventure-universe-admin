@@ -264,6 +264,26 @@ describe('publishing', () => {
     expect(revisions[0].profile).toMatchObject({ expression: 'natural', language: { mode: 'follow' } });
   });
 
+  it('has no setting for where the words show, so the served profile holds none', async () => {
+    await saveAndPublish();
+    expect((await call(putVoice, 'PUT', { enabled: true })).status).toBe(200);
+    expect((await (await call(getActive, 'GET', undefined, asGame)).json()).profile).toEqual(FINISHED);
+    expect(revisions[0].profile).toEqual(FINISHED);
+  });
+
+  it('takes any voice in any language: a fixed language nothing lists is published and served', async () => {
+    const arabic = { ...FINISHED, language: { mode: 'fixed', code: 'ar-KW' } };
+    expect((await call(putDraft, 'PUT', arabic)).status).toBe(200);
+    expect((await call(publish, 'POST')).status).toBe(200);
+    expect((await call(putVoice, 'PUT', { enabled: true })).status).toBe(200);
+    expect(await (await call(getActive, 'GET', undefined, asGame)).json()).toMatchObject({ speaks: true, profile: arabic });
+    expect((await call(rollback, 'POST', { number: 1 })).status).toBe(200);
+  });
+
+  it.each([{ aloud: 'some' }, { aloud: 'short' }, { words: 'above' }, { words: 'chat' }])('refuses %o', async (change) => {
+    expect((await call(putDraft, 'PUT', { ...FINISHED, ...change })).status).toBe(400);
+  });
+
   it.each([
     ['a provider that doesn\'t exist', () => providers.splice(0, 1), 'The provider chosen for listening doesn\'t exist'],
     ['a provider that is off', () => (providers[0].enabled = false), 'Deepgram is off'],
@@ -360,6 +380,10 @@ describe('rolling back', () => {
     expect((await call(rollback, 'POST', { number: 0 })).status).toBe(400);
     expect((await call(rollback, 'POST', { number: 2_147_483_648 })).status).toBe(400);
     expect((await call(rollback, 'POST', { number: 1.5 })).status).toBe(400);
+    // The live version moves to another company, so going back to Deepgram picks it anew
+    providers.push(provider({ id: 'ears-2', name: 'Soniox' }));
+    await call(putDraft, 'PUT', { ...FINISHED, recognition: { providerId: 'ears-2', model: 'nova' } });
+    expect((await call(publish, 'POST')).status).toBe(200);
     providers[0].enabled = false;
     const response = await call(rollback, 'POST', { number: 1 });
     expect(response.status).toBe(409);
@@ -486,6 +510,70 @@ describe('a bot that speaks on a key its maker lent', () => {
     expect(JSON.stringify(body)).not.toContain('iv:tag:data');
     (lendAccess as jest.Mock).mockResolvedValue(null);
     expect((await (await call(getVoice, 'GET')).json()).lentKeys).toEqual([]);
+  });
+});
+
+describe('“All of it”: every answer read whole, only on the Brick\'s own person\'s speaking key', () => {
+  const NEEDS = '“All of it” needs your own voice key for speaking';
+  const ALL = { ...FINISHED, aloud: 'all' };
+  const key = (changes: Row = {}): Row => voice({ ownerId: 'u-maker', ...changes });
+  const lend = (): Row => ({ providerId: 'mouth', universeId: 'uni-1', models: null });
+  const active = async () => (await call(getActive, 'GET', undefined, asGame)).json();
+  const onOwnKey = () => {
+    providers = [provider(), key()];
+    lends = [lend()];
+  };
+  const turnOnReadingAll = async () => {
+    expect((await call(putDraft, 'PUT', ALL)).status).toBe(200);
+    expect((await call(publish, 'POST')).status).toBe(200);
+    expect((await call(putVoice, 'PUT', { enabled: true })).status).toBe(200);
+  };
+
+  it('is saved and served when speaking is on their key, though Universe AI listens', async () => {
+    onOwnKey();
+    await turnOnReadingAll();
+    expect(revisions[0].profile).toEqual(ALL);
+    expect(await active()).toMatchObject({ speaks: true, parts: { recognition: 'universe-ai', speech: 'owner' }, profile: ALL });
+  });
+
+  it.each([
+    ['Universe AI speaks', () => undefined],
+    ['only listening is on their key', () => { providers = [provider({ ownerId: 'u-maker' }), voice()]; lends = [{ providerId: 'ears', universeId: 'uni-1', models: null }]; }],
+    ['the speaking key is somebody else\'s', () => { providers = [provider(), key({ ownerId: 'u-other' })]; lends = [lend()]; }],
+  ])('is refused when %s', async (_name, arrange) => {
+    arrange();
+    const saved = await call(putDraft, 'PUT', ALL);
+    expect(saved.status).toBe(409);
+    expect((await saved.json()).error).toBe(NEEDS);
+    expect(draft).toBeNull();
+  });
+
+  it('is refused at publishing too, whatever the draft holds', async () => {
+    draft = { profile: ALL };
+    const response = await call(publish, 'POST');
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe(NEEDS);
+    expect(revisions).toHaveLength(0);
+  });
+
+  it('is not served once the key is pulled or deleted', async () => {
+    onOwnKey();
+    await turnOnReadingAll();
+    lends = [];
+    expect(await active()).toMatchObject({ speaks: false, profile: null });
+    providers = [provider()];
+    expect(await active()).toMatchObject({ speaks: false, profile: null });
+  });
+
+  it('is left out of the turn that only tries a key that is down, and is back when the key works', async () => {
+    onOwnKey();
+    await turnOnReadingAll();
+    Object.assign(providers[1], { downSince: new Date('2026-10-30T10:30:00Z'), downReason: 'credit', downPart: 'speech', healthCheckedAt: null });
+    const tried = await active();
+    expect(tried.speaks).toBe(true);
+    expect(tried.profile).not.toHaveProperty('aloud');
+    Object.assign(providers[1], { downSince: null, downReason: null, downPart: null });
+    expect((await active()).profile).toEqual(ALL);
   });
 });
 

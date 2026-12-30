@@ -27,6 +27,8 @@ export interface LinkAnswer {
   sessionId: string | null;
   /** The answer as the link sent it (JSON, or an event stream holding it). */
   body: string;
+  /** Set by Orbit alone, on a refusal it made itself: the call was not sent (lib/app-actions/link-guard.ts `notSentAnswer`). */
+  notSent?: true;
 }
 
 export interface UseResult {
@@ -217,6 +219,11 @@ export interface ReadyMadeAdapter {
   use(input: { person: string; toolkit: string; tool: string; arguments: Record<string, unknown>; providerAccountId: string | null; callId: string;
     /** An App that needs no sign-in has no account: the run is sent with no account named. Never set for any other App. */
     noAccount?: boolean }): Promise<UseResult>;
+  /**
+   * One App's own "who is signed in" action for one connected account (lib/app-account.ts). Not a use: the person asked for nothing, so
+   * it is not written to the meter. Optional: an adapter without it names no account.
+   */
+  whoIs?(input: { person: string; toolkit: string; tool: string; arguments: Record<string, unknown>; providerAccountId: string }): Promise<UseResult>;
   /**
    * Every action one App offers, as the provider lists them (every page), so Universe can sort them under the four headings
    * (lib/app-actions). Listing is not a use and costs nothing. Deprecated actions are kept and marked. Optional: an adapter without it

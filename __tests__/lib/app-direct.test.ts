@@ -366,6 +366,10 @@ describe('the strict outgoing guard', () => {
     ['::ffff:10.0.0.1', false],
     ['::ffff:93.184.216.34', true],
     ['64:ff9b::7f00:1', false],
+    ['64:ff9b:1::a00:1', false],
+    ['::a00:1', false],
+    ['0:0:0:0:0:0:a00:1', false],
+    ['0:0:0:0:ffff:0:a00:1', false],
     ['2002:7f00:1::', false],
     ['not an address', false],
   ])('%s is public: %s', (address, expected) => {
