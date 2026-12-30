@@ -1236,9 +1236,12 @@ describe('artifacts', () => {
       expect((await page(id)).byName).toBeNull();
     });
 
-    it('takes no name choice with a share any more', async () => {
+    it('ignores the name choice a 0.5.11 game window still sends with a share, and refuses it sent alone', async () => {
       const made = await makeApp();
-      expect((await sharing(made.artifact.id, { openScope: 'link', nameOnLink: true })).status).toBe(400);
+      const shared = await sharing(made.artifact.id, { openScope: 'link', nameOnLink: false });
+      expect(shared.status).toBe(200);
+      expect((await page(made.artifact.id)).byName).toBe('Owner');
+      expect(await sharing(made.artifact.id, { nameOnLink: false })).toMatchObject({ status: 422, body: { error: 'nothing_to_change' } });
     });
 
     it('says the same for what is not shared by link, what is switched off again, what is deleted and what is not there', async () => {
