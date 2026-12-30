@@ -263,7 +263,10 @@ run('the grants routes, on the real books', () => {
     expect((await call(postGift, '/x', { method: 'POST', body: { ...base, endsAt: new Date(Date.now() - 1000).toISOString() } })).status).toBe(400);
     const noNote = await call<any>(postGift, '/x', { method: 'POST', body: { ...base, settlement: 'to_bill' } });
     expect(noNote.status).toBe(400);
-    expect((await noNote.json()).error).toMatch(/say what was agreed/);
+    expect((await noNote.json()).error).toBe('Type the price in US dollars');
+    const noor = await person('Noor');
+    const two = await call<any>(postGift, '/x', { method: 'POST', body: { ...base, audience: { kind: 'people', userIds: [omar, noor] }, settlement: 'to_bill' } });
+    expect((await two.json()).error).toMatch(/say what was agreed/);
     expect((await call(postGift, '/x', { method: 'POST', body: { ...base, audience: { kind: 'all' }, shared: true } })).status).toBe(400);
     expect((await overview()).gifts).toEqual([]);
   });
@@ -271,13 +274,15 @@ run('the grants routes, on the real books', () => {
   it('marks credit to be billed as billed once, and never a gift', async () => {
     const omar = await person('Omar');
     const ends = new Date(Date.now() + 20 * 86_400_000).toISOString();
-    const mine = await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: ends, settlement: 'to_bill', note: 'Agreed on 15 Nov, invoice 12' } });
+    const mine = await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 5 * MILLION, shared: false, endsAt: ends, settlement: 'to_bill', priceCents: 1_999 } });
     const free = await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 1 * MILLION, shared: false, endsAt: ends, settlement: 'gift' } });
     const [mineId, freeId] = [(await mine.json()).id, (await free.json()).id];
     expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'billed' } }, ctx({ id: freeId }))).status).toBe(400);
     // Credit reaches a person when it is first needed, so before that there is nothing to mark
     expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'billed' } }, ctx({ id: mineId }))).status).toBe(400);
     await ensureIssued(omar);
+    // The credit that reached them carries the price they are billed, and a gift carries none
+    expect((await prisma.creditLot.findMany({ where: { personId: omar }, select: { settlement: true, priceCents: true }, orderBy: { settlement: 'asc' } }))).toEqual([{ settlement: 'free', priceCents: null }, { settlement: 'to_bill', priceCents: 1_999 }]);
     const first = await call<any>(patchGift, '/x', { method: 'PATCH', body: { action: 'billed' } }, ctx({ id: mineId }));
     expect(first.status).toBe(200);
     const again = await call<any>(patchGift, '/x', { method: 'PATCH', body: { action: 'billed' } }, ctx({ id: mineId }));
@@ -304,7 +309,7 @@ run('the grants routes, on the real books', () => {
     await saveMeterSettings({ rolloutBudgetMicros: 1_000_000 * MILLION }, admin.id);
     const omar = await person('Omar');
     const ends = () => new Date(Date.now() + 20 * 86_400_000).toISOString();
-    const owed = await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 3 * MILLION, shared: false, endsAt: ends(), settlement: 'to_bill', note: 'Agreed on 15 Nov' } })).json();
+    const owed = await (await call<any>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar] }, scope: 'apps', amountMicros: 3 * MILLION, shared: false, endsAt: ends(), settlement: 'to_bill', priceCents: 500, note: 'Agreed on 15 Nov' } })).json();
     await ensureIssued(omar);
     await call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id: owed.id }));
     await new Promise((resolve) => setTimeout(resolve, 20));

@@ -4,6 +4,7 @@
 // an exception, and "Give credit". Each shows the three-part preview before anything is saved, and each save is one request.
 
 import { useEffect, useRef, useState } from 'react';
+import { centsOfPrice } from '@/lib/bill-price';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/choice';
@@ -347,6 +348,7 @@ export function GiftSheet({ open, onClose, onSaved, person }: { open: boolean; o
   const [until, setUntil] = useState('');
   const [settlement, setSettlement] = useState<Settlement>('gift');
   const [note, setNote] = useState('');
+  const [price, setPrice] = useState('');
   const [saving, setSaving] = useState(false);
   // One key per gift the admin is giving: a double tap, or a second try after an answer that never came back, gives it once. It lasts
   // until the server has answered, and a gift with other figures gets a new key.
@@ -361,6 +363,7 @@ export function GiftSheet({ open, onClose, onSaved, person }: { open: boolean; o
     setUntil(dateInput(inDays(30)));
     setSettlement('gift');
     setNote('');
+    setPrice('');
     // The key of a save that got no answer is kept: the same gift given again after reopening is still given once
   }, [open, person]);
 
@@ -375,19 +378,21 @@ export function GiftSheet({ open, onClose, onSaved, person }: { open: boolean; o
   const endsAt = endsAtDate && !Number.isNaN(endsAtDate.getTime()) && endsAtDate.getTime() > Date.now() ? endsAtDate.toISOString() : null;
   const who = recipientsOf(audience);
   const micros = microsOfDollars(amount);
-  // Credit to be billed says what was agreed: the books refuse it without
-  const ready = !!who && micros !== null && !!endsAt && (settlement === 'gift' || note.trim() !== '');
+  // A bill for one person says its price, which they are told. A bill for more than one says what was agreed: we can't tell who pays
+  const onePerson = who?.kind === 'people' && who.userIds.length === 1;
+  const priceCents = onePerson ? centsOfPrice(price) : null;
+  const ready = !!who && micros !== null && !!endsAt && (settlement === 'gift' || (onePerson ? priceCents !== null : note.trim() !== ''));
   const request: PreviewRequest | null = who && micros !== null && endsAt ? { what: 'gift', audience: who, scope, amountMicros: micros, shared: shared === 'shared', endsAt, ...(audience.kind === 'universe' && audience.changing ? { joinerCap: Number(audience.joinerCap) } : {}) } : null;
   const { preview, loading } = usePreview(open && !picking ? request : null);
 
   async function save() {
     if (!request) return;
-    const sig = JSON.stringify({ request, settlement, note });
+    const sig = JSON.stringify({ request, settlement, note, price: settlement === 'to_bill' ? priceCents : null });
     if (!pending.current || pending.current.sig !== sig) pending.current = { key: crypto.randomUUID(), sig };
     setSaving(true);
     const { what: _what, ...body } = request as Extract<PreviewRequest, { what: 'gift' }>;
     void _what;
-    const result = await sendJson('/api/admin/grants/gifts', 'POST', { ...body, grantKey: pending.current.key, settlement, note: settlement === 'to_bill' && note.trim() ? note.trim() : null });
+    const result = await sendJson('/api/admin/grants/gifts', 'POST', { ...body, grantKey: pending.current.key, settlement, note: settlement === 'to_bill' && note.trim() ? note.trim() : null, priceCents: settlement === 'to_bill' ? priceCents : null });
     setSaving(false);
     // The key lasts while the books may have saved it without our hearing (no answer, or a server error, or a sign-in that failed
     // on the way back: the first try may have been saved before it); a clear answer (saved, or refused with a 4xx that says so), ends it.
@@ -489,6 +494,7 @@ export function GiftSheet({ open, onClose, onSaved, person }: { open: boolean; o
                 { value: 'to_bill', label: 'I’ll bill for it' },
               ]}
             />
+            {settlement === 'to_bill' && onePerson && <Input className="h-11" inputMode="decimal" aria-label="Price in US dollars" placeholder="Price in US dollars" value={price} onChange={(event) => setPrice(event.target.value)} />}
             {settlement === 'to_bill' && <Input className="h-11" aria-label="What was agreed" placeholder="What was agreed, and the invoice reference" maxLength={1000} value={note} onChange={(event) => setNote(event.target.value)} />}
             <p className="text-sm text-muted-foreground">{settlement === 'gift' ? 'A gift is never owed.' : 'Nothing is charged here. This records what you agreed with them outside Universe, and “Mark as billed” says it was billed.'}</p>
           </Group>

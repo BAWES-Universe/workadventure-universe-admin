@@ -238,7 +238,7 @@ export function defaultInput(request: Extract<PreviewRequest, { what: 'default' 
   return { categoryId: request.category, amount: request.amountMicros ?? 0, schedule: request.interval as Schedule, recipients: recipientOf(request.recipients), claimStartsAt: monthlyNext ? firstOfNextMonth(now) : now };
 }
 
-export async function giftInput(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; grantKey?: string }, now: Date): Promise<GrantInput> {
+export async function giftInput(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; priceCents?: number | null; grantKey?: string }, now: Date): Promise<GrantInput> {
   const endsAt = new Date(request.endsAt);
   if (Number.isNaN(endsAt.getTime()) || endsAt <= now) throw new GrantsRefused('A gift ends on a day in the future');
   if (endsAt.getTime() - now.getTime() > 366 * DAY) throw new GrantsRefused('A gift can end up to a year from now');
@@ -256,6 +256,7 @@ export async function giftInput(request: Extract<PreviewRequest, { what: 'gift' 
     lotExpiresAt: endsAt,
     settlement: request.settlement === 'to_bill' ? 'to_bill' : 'free',
     agreementNote: request.settlement === 'to_bill' ? (request.note ?? null) : null,
+    priceCents: request.settlement === 'to_bill' ? (request.priceCents ?? null) : null,
     ...(request.grantKey ? { requestKey: request.grantKey } : {}),
   };
   if (recipients.kind === 'universe' && recipients.mode === 'changing') {
@@ -525,7 +526,7 @@ export async function endException(id: string, issuer: Issuer, now: Date = new D
   return results.some((result) => result !== 'not_found') ? 'ended' : 'not_found';
 }
 
-export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; grantKey?: string }, issuer: Issuer, now: Date = new Date()): Promise<ProgramView> {
+export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; priceCents?: number | null; grantKey?: string }, issuer: Issuer, now: Date = new Date()): Promise<ProgramView> {
   // A gift of Instant Apps credit to people picked answers what they asked for, as extra usage answers an ask for computer time: in the
   // gift's own save, so both are kept or neither. The credit itself is written when first needed, so "End it now" can still take it back
   // (Read after the gift's own checks, so a request with nobody picked is refused in words)

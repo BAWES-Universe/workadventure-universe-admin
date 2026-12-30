@@ -323,14 +323,15 @@ describe('gifts', () => {
     expect(screen.queryByLabelText('What was agreed')).toBeNull();
     fireEvent.click(screen.getByRole('radio', { name: 'I’ll bill for it' }));
     fireEvent.change(screen.getByLabelText('What was agreed'), { target: { value: 'Agreed on 15 Nov' } });
+    fireEvent.change(screen.getByLabelText('Price in US dollars'), { target: { value: '12.50' } });
     const give = await screen.findByRole('button', { name: 'Give $5 each' });
     await waitFor(() => expect(give).not.toBeDisabled());
     fireEvent.click(give);
     await waitFor(() => expect(calls('POST', '/gifts')).toHaveLength(1));
-    expect(body(calls('POST', '/gifts')[0])).toMatchObject({ settlement: 'to_bill', note: 'Agreed on 15 Nov' });
+    expect(body(calls('POST', '/gifts')[0])).toMatchObject({ settlement: 'to_bill', note: 'Agreed on 15 Nov', priceCents: 1250 });
   });
 
-  it('needs the note before credit to be billed can be given', async () => {
+  it('needs the price before credit billed to one person can be given', async () => {
     render(<GrantsPage />);
     await pickOmar();
     fireEvent.change(await screen.findByLabelText('Gift amount'), { target: { value: '5' } });

@@ -43,6 +43,7 @@ const running = (over: object = {}): NonNullable<PersonUsage['extra']> => ({
   settlement: 'to_bill',
   billedAt: null,
   note: 'Agreed with Sara on 11 Nov',
+  priceCents: 2000,
   ...over,
 });
 
@@ -157,9 +158,12 @@ describe('giving extra usage', () => {
     fireEvent.click(screen.getByRole('radio', { name: 'I’ll bill for it' }));
     expect(screen.getByText('Nothing is charged here. It stays marked “To bill” on the Costs page until you mark it billed.')).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Note for the bill'), { target: { value: 'Agreed with Sara on 11 Nov' } });
+    // A bill says its price: nothing can be given until one is typed
+    expect(screen.getByTestId('extra-usage-confirm')).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Price in US dollars'), { target: { value: '20' } });
     fireEvent.click(screen.getByTestId('extra-usage-confirm'));
     await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));
-    expect(bodyOf('POST')).toMatchObject({ amount: 'five', settlement: 'to_bill', note: 'Agreed with Sara on 11 Nov' });
+    expect(bodyOf('POST')).toMatchObject({ amount: 'five', settlement: 'to_bill', note: 'Agreed with Sara on 11 Nov', priceCents: 2000 });
   });
 
   it('keeps the same key when an answer never came back, and makes a new one once the server has said no', async () => {
@@ -306,7 +310,7 @@ describe('extra usage that is running', () => {
     answer(usage({ extra: running() }));
     render(<ExtraUsage userId="sara" name="Sara" />);
     expect(await screen.findByText(`Extra usage until ${endsOn}`)).toBeTruthy();
-    expect(screen.getByText(/5 times the usual · given by Khalid today · to bill/)).toBeTruthy();
+    expect(screen.getByText(/5 times the usual · given by Khalid today · \$20 to bill/)).toBeTruthy();
     expect(screen.getByText('Agreed with Sara on 11 Nov')).toBeTruthy();
     for (const label of ['Change', 'End it now', 'Mark as billed']) expect(screen.getByRole('button', { name: label })).toBeTruthy();
     expect(screen.queryByTestId('extra-usage-give')).toBeNull();

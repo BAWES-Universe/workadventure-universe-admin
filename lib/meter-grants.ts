@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { GRANT_SETTLEMENTS, type GrantSettlement } from '@/lib/meter-values';
+import { isPriceCents } from '@/lib/bill-price';
 
 /**
  * Extra usage given to a member (game #1998, Brick 7). Recorded once under its key: a retry, a double tap or a second super
@@ -30,6 +31,8 @@ export interface GrantInput {
   givenById: string;
   /** What was agreed, for extra usage to be billed. */
   note?: string | null;
+  /** The price the admin typed, in US cents, for extra usage to be billed. The admin screens require it; a gift never has one. */
+  priceCents?: number | null;
 }
 
 export interface Grant {
@@ -44,6 +47,7 @@ export interface Grant {
   givenById: string;
   note: string | null;
   billedAt: Date | null;
+  priceCents: number | null;
 }
 
 export class GrantRefused extends Error {}
@@ -51,7 +55,7 @@ export class GrantRefused extends Error {}
 /** The key was already used, for figures that are not these (most likely changed since by another admin): something is saved under it. */
 export class GrantKeyUsed extends GrantRefused {}
 
-const view = (row: { id: string; grantKey: string; personId: string; settlement: string; multiplier: number | null; noLimit: boolean; startsAt: Date; endsAt: Date; givenById: string; note: string | null; billedAt: Date | null; cancelledAt?: Date | null }): Grant => ({
+const view = (row: { id: string; grantKey: string; personId: string; settlement: string; multiplier: number | null; noLimit: boolean; startsAt: Date; endsAt: Date; givenById: string; note: string | null; billedAt: Date | null; priceCents?: number | null; cancelledAt?: Date | null }): Grant => ({
   id: row.id,
   grantKey: row.grantKey,
   personId: row.personId,
@@ -63,6 +67,7 @@ const view = (row: { id: string; grantKey: string; personId: string; settlement:
   givenById: row.givenById,
   note: row.note,
   billedAt: row.billedAt,
+  priceCents: row.priceCents ?? null,
 });
 
 /**
@@ -78,6 +83,9 @@ export async function recordGrant(input: GrantInput, db: Pick<Prisma.Transaction
   if (!noLimit && (multiplier === null || !Number.isInteger(multiplier) || multiplier < 2)) throw new GrantRefused('multiplier must be a whole number, 2 or more (or no limit)');
   if (!(input.endsAt > input.startsAt)) throw new GrantRefused('Extra usage must end after it starts');
   if (input.note && input.note.length > 1000) throw new GrantRefused('note is too long (up to 1000 characters)');
+  const priceCents = input.priceCents ?? null;
+  if (priceCents !== null && input.settlement !== 'to_bill') throw new GrantRefused('A gift has no price');
+  if (priceCents !== null && !isPriceCents(priceCents)) throw new GrantRefused('The price must be in US dollars, above 0');
   const person = await db.user.findUnique({ where: { id: input.personId }, select: { id: true } });
   if (!person) throw new GrantRefused('That person does not exist');
 
@@ -93,6 +101,7 @@ export async function recordGrant(input: GrantInput, db: Pick<Prisma.Transaction
         endsAt: input.endsAt,
         givenById: input.givenById,
         note: input.note?.trim() ? input.note.trim() : null,
+        priceCents,
       },
     ],
     skipDuplicates: true,
@@ -105,7 +114,7 @@ export async function recordGrant(input: GrantInput, db: Pick<Prisma.Transaction
       row.multiplier === multiplier &&
       row.noLimit === noLimit &&
       // What was agreed with the person is part of extra usage to bill: the same key with other words is another agreement
-      (input.settlement !== 'to_bill' || (row.note ?? null) === (input.note?.trim() ? input.note.trim() : null));
+      (input.settlement !== 'to_bill' || ((row.note ?? null) === (input.note?.trim() ? input.note.trim() : null) && (row.priceCents ?? null) === priceCents));
     // The times are not compared: a retry of the same tap starts a moment later (and "30 days" ends a moment later), and it is
     // still the same grant. The first one stands.
     if (!same) throw new GrantKeyUsed('That key was used for a different grant. The first one stands.');
@@ -163,6 +172,7 @@ export interface GrantChange {
   noLimit?: boolean;
   endsAt?: Date;
   note?: string | null;
+  priceCents?: number;
 }
 
 /**
@@ -181,12 +191,15 @@ export async function changeGrant(grantKey: string, change: GrantChange, now: Da
   if (!(endsAt > now)) throw new GrantRefused('Extra usage must end in the future. To stop it now, use End it now.');
   if (!(endsAt > row.startsAt)) throw new GrantRefused('Extra usage must end after it starts');
   const note = change.note === undefined ? row.note : change.note?.trim() ? change.note.trim().slice(0, 1000) : null;
+  if (change.priceCents !== undefined && row.settlement !== 'to_bill') throw new GrantRefused('A gift has no price');
+  if (change.priceCents !== undefined && !isPriceCents(change.priceCents)) throw new GrantRefused('The price must be in US dollars, above 0');
   // Only what was changed is written, and only while the grant is still running and not billed: two admins at the same moment
   // cannot reopen an ended grant, change a billed one, or undo each other's other fields.
   const data: Prisma.MeterGrantUpdateManyMutationInput = {};
   if (change.multiplier !== undefined || change.noLimit !== undefined) Object.assign(data, { multiplier, noLimit });
   if (change.endsAt !== undefined) data.endsAt = endsAt;
   if (change.note !== undefined) data.note = note;
+  if (change.priceCents !== undefined) data.priceCents = change.priceCents;
   // Written only against the end that was read: an admin who ended it (or moved its end) while this one waited has it as they left it
   const { count } = await prisma.meterGrant.updateMany({ where: { grantKey, billedAt: null, cancelledAt: null, endsAt: { gt: now, equals: row.endsAt } }, data });
   if (count === 0) {

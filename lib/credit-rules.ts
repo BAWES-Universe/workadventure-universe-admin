@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { isPriceCents } from '@/lib/bill-price';
 import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
 import { envelopeIn } from '@/lib/meter-allowance';
@@ -66,6 +67,8 @@ export interface GrantInput {
   settlement?: Settlement;
   agreementNote?: string | null;
   agreementRef?: string | null;
+  /** The price the admin typed, in US cents: only for credit billed to one person. */
+  priceCents?: number | null;
   label?: string;
   /**
    * Makes the program once: a double tap, or a retry after a lost answer, sends the same key and finds the program the first call made
@@ -98,6 +101,7 @@ export interface RuleView {
   settlement: Settlement;
   agreementNote: string | null;
   agreementRef: string | null;
+  priceCents: number | null;
   createdById: string;
   createdAt: Date;
 }
@@ -155,6 +159,7 @@ interface Checked {
   settlement: Settlement;
   agreementNote: string | null;
   agreementRef: string | null;
+  priceCents: number | null;
   label: string;
 }
 
@@ -196,7 +201,11 @@ export function checkGrant(kind: ProgramKind, input: GrantInput, now: Date): Che
   if (!['free', 'to_bill'].includes(settlement)) throw new CreditRefused('settlement must be free or to_bill', 'settlement');
   if (settlement === 'to_bill' && kind !== 'gift') throw new CreditRefused('Only a gift can be billed', 'settlement');
   const agreementNote = input.agreementNote?.trim() ? input.agreementNote.trim().slice(0, 1000) : null;
-  if (settlement === 'to_bill' && !agreementNote) throw new CreditRefused('Credit to be billed must say what was agreed', 'settlement');
+  const priceCents = input.priceCents ?? null;
+  // A price is told to the person billed, so it is only kept when that is one person: for a group we can't tell who pays
+  if (priceCents !== null && !(settlement === 'to_bill' && recipient.kind === 'people' && recipient.userIds.length === 1)) throw new CreditRefused('Only a bill for one person has a price', 'settlement');
+  if (priceCents !== null && !isPriceCents(priceCents)) throw new CreditRefused('The price must be in US dollars, above 0', 'settlement');
+  if (settlement === 'to_bill' && !agreementNote && priceCents === null) throw new CreditRefused('Credit to be billed must say what was agreed, or its price', 'settlement');
   const joinerCap = input.joinerCap ?? null;
   const totalCapMicros = input.totalCapMicros ?? null;
   if (joinerCap !== null && (!Number.isSafeInteger(joinerCap) || joinerCap <= 0)) throw new CreditRefused('The cap on joiners must be a whole number above 0', 'caps');
@@ -222,6 +231,7 @@ export function checkGrant(kind: ProgramKind, input: GrantInput, now: Date): Che
     totalCapMicros,
     settlement,
     agreementNote,
+    priceCents,
     agreementRef: input.agreementRef?.trim() ? input.agreementRef.trim().slice(0, 120) : null,
     label: (input.label?.trim() || LABELS[kind]).slice(0, 120),
   };
@@ -304,6 +314,7 @@ function sameFigures(made: ProgramRow, checked: Checked): boolean {
     rule.schedule === checked.schedule &&
     rule.share === checked.share &&
     rule.settlement === checked.settlement &&
+    rule.priceCents === checked.priceCents &&
     rule.fundingAccountId === checked.fundingAccountId &&
     rule.joinerCap === checked.joinerCap &&
     rule.totalCapMicros === checked.totalCapMicros &&
@@ -344,6 +355,7 @@ function viewOf(program: { id: string; categoryId: string; kind: string; label: 
     lotExpiresInDays: facts.lotExpiresInDays,
     settlement: facts.settlement,
     agreementNote: rule.agreementNote,
+    priceCents: rule.priceCents,
     agreementRef: rule.agreementRef,
     createdById: rule.createdById,
     createdAt: rule.createdAt,
@@ -482,6 +494,7 @@ async function saveIn(tx: Tx, kind: ProgramKind, input: GrantInput & { programId
       lotExpiresAt: checked.lotExpiresAt,
       lotExpiresInDays: checked.lotExpiresInDays,
       settlement: checked.settlement,
+      priceCents: checked.priceCents,
     };
     const clashes = await clashesOf(tx, candidate, now, { exclude: programId });
     if (clashes.length > 0) {
@@ -538,6 +551,7 @@ async function saveIn(tx: Tx, kind: ProgramKind, input: GrantInput & { programId
         lotExpiresInDays: checked.lotExpiresInDays,
         settlement: checked.settlement,
         agreementNote: checked.agreementNote,
+        priceCents: checked.priceCents,
         agreementRef: checked.agreementRef,
         createdById: issuer.userId,
         createdAt: now,

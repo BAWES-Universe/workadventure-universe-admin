@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { runningBills } from '@/lib/bills';
 import { getMeterSettings, getMeterSettingsStrict } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
@@ -10,13 +11,14 @@ import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { creditUsage, type CreditEntry, type MoneyLine, type Unavailable } from '@/lib/credit-usage';
 
 /**
- * What a person sees about their usage (game #1999): one bar and plain words, never a count of replies and never a price.
+ * What a person sees about their usage (game #1999): one bar and plain words, never a count of replies. The one price shown is a bill's,
+ * as the admin typed it.
  *
  *  - Chat and voice: the Universe AI bar (the shipped fair usage, text and voice together, game #1159). It counts only what
  *    Universe AI paid for: a Brick on the person's own key uses none of it.
  *  - Computer time: this month's allowance, in the same plain words. Shown only to someone whose Brick uses a computer.
  *  - Storage: what their Bricks keep. There is no limit for now, and it says so.
- *  - Extra usage: one plain line while it runs. Nothing about how it was given or billed.
+ *  - Extra usage: one plain line while it runs. Nothing about how it was given; a billed one also has its own line with the price.
  *
  * Paying spec v3 adds real numbers beside those words (additive: every old field keeps its meaning, and every new one is optional for the
  * reader): replies as "18 of 30 available", Instant Apps in dollars, computer dollars, extra credit, and a version stamp so an older
@@ -65,6 +67,8 @@ export interface MemberUsage {
   computer: ComputerBar | null;
   storage: { bytes: number } | null;
   extra: { until: string } | null;
+  /** What they are billed for and still runs, with the price the admin typed. Never whether it was paid. */
+  bills?: { grantKey?: string; lotId?: string; until: string; price: string | null }[];
   /** One line for each finished task, newest first (paying spec 3, part O4): what it used and who paid. Empty when none, or when it could not be read. */
   activity: ActivityItem[];
   /** Instant Apps credit, in dollars. Missing (null) when nobody has been given any: no section. */
@@ -183,5 +187,10 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
     console.error('[Usage] Could not read Activity:', error instanceof Error ? error.message : 'unknown');
     return [];
   });
-  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity };
+  // Bills that cannot be read leave their lines out, never the page
+  const bills = await runningBills(personId, now).catch((error) => {
+    console.error('[Usage] Could not read the bills:', error instanceof Error ? error.message : 'unknown');
+    return [];
+  });
+  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, ...(bills.length ? { bills: bills.map(({ grantKey, lotId, until, price }) => ({ ...(grantKey ? { grantKey } : {}), ...(lotId ? { lotId } : {}), until, price })) } : {}), apps: money.apps, credit: money.credit, activity };
 }

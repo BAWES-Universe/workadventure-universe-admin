@@ -2,9 +2,10 @@
 
 // What one person uses, and how a super admin gives them extra usage (game #1999). Every member has the same default allowance, so
 // nothing is switched on per person (Khalid, 11 Nov). Amounts are multiples of the usual on purpose. A gift is never owed; "I'll bill
-// for it" only records what was agreed outside Universe, and the person sees one plain line and nothing about billing.
+// for it" takes the price the admin types: nothing is charged here, and the person is told the price once.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { centsOfPrice, priceText } from '@/lib/bill-price';
 import { Info, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -46,6 +47,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
   // A gift is never owed. "I'll bill for it" only marks it on the Costs page: nothing in Universe takes money, and the person sees no bill.
   const [bill, setBill] = useState<Billing>('gift');
   const [note, setNote] = useState('');
+  const [price, setPrice] = useState('');
   // One key per thing the admin asked for: a double tap, or a second try after an answer that never came back, gives the extra
   // usage once. It is kept until the server has answered (saved or refused), and a different request gets a new key.
   const pendingKey = useRef<{ key: string; sig: string; request: Record<string, unknown> } | null>(null);
@@ -84,6 +86,9 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
   // The end the sheet says: a date means the end of that day where the super admin is
   const ends = until === 'date' ? new Date(`${date}T23:59:59`) : inDays(Number(until));
   const endsOn = Number.isNaN(ends.getTime()) || ends.getTime() <= Date.now() ? null : day(ends.toISOString());
+  const priceCents = centsOfPrice(price);
+  // A bill needs its price. One saved before prices has none, and can still be changed without typing one
+  const priceMissing = bill === 'to_bill' && priceCents === null && !(changing && !price.trim() && !usage?.extra?.priceCents);
 
   function openSheet(change: boolean) {
     setChanging(change);
@@ -93,12 +98,14 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
       setDate(dateInput(new Date(usage.extra.endsAt)));
       setBill(usage.extra.settlement);
       setNote(usage.extra.note ?? '');
+      setPrice(usage.extra.priceCents ? String(usage.extra.priceCents / 100) : '');
     } else {
       setAmount('five');
       setUntil('30');
       setDate(dateInput(inDays(30)));
       setBill('gift');
       setNote('');
+      setPrice('');
     }
     setOpen(true);
   }
@@ -229,7 +236,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
               <strong className="text-sm font-semibold">Extra usage until {day(extra.endsAt)}</strong>
               <span className="text-xs text-muted-foreground">
                 {amountWords(extra)} · given by {extra.givenByName} {new Date(extra.startsAt).toDateString() === new Date().toDateString() ? 'today' : `on ${day(extra.startsAt)}`} ·{' '}
-                {extra.settlement === 'gift' ? 'a gift' : extra.billedAt ? `billed ${day(extra.billedAt)}` : 'to bill'}
+                {extra.settlement === 'gift' ? 'a gift' : `${extra.priceCents ? `${priceText(extra.priceCents)} ` : ''}${extra.billedAt ? `billed ${day(extra.billedAt)}` : 'to bill'}`}
               </span>
               {extra.note && extra.settlement === 'to_bill' && <span className="text-xs text-muted-foreground">{extra.note}</span>}
             </span>
@@ -293,6 +300,13 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
               {endsOn && <p className="text-sm text-muted-foreground">Ends on {endsOn}, then goes back to the usual by itself.</p>}
             </div>
 
+            {changing && bill === 'to_bill' && (
+              <div className="grid gap-2">
+                <h3 className="text-sm font-semibold">Price in US dollars</h3>
+                <Input className="h-11" inputMode="decimal" aria-label="Price in US dollars" value={price} onChange={(event) => setPrice(event.target.value)} />
+              </div>
+            )}
+
             {!changing && (
               <div className="grid gap-2" data-testid="extra-usage-billing">
                 <h3 id="extra-bill" className="text-sm font-semibold">
@@ -307,6 +321,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
                     { value: 'to_bill', label: 'I’ll bill for it' },
                   ]}
                 />
+                {bill === 'to_bill' && <Input className="h-11" inputMode="decimal" aria-label="Price in US dollars" placeholder="Price in US dollars" value={price} onChange={(event) => setPrice(event.target.value)} />}
                 {bill === 'to_bill' && <Input className="h-11" aria-label="Note for the bill" placeholder="What was agreed, if you like" maxLength={1000} value={note} onChange={(event) => setNote(event.target.value)} />}
                 <p className="text-sm text-muted-foreground">
                   {bill === 'gift' ? 'A gift is never owed.' : 'Nothing is charged here. It stays marked “To bill” on the Costs page until you mark it billed.'}
@@ -317,7 +332,10 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
             <p className="flex items-start gap-2 rounded-xl bg-foreground/[.04] px-3.5 py-2.5 text-sm">
               <Info size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-muted-foreground" />
               <span>
-                {name} sees one line on their Usage page: “You have extra usage until {endsOn ?? 'then'}.” Nothing about billing shows in Universe. It is listed on the Costs page with the dates.
+                {bill === 'to_bill'
+                  ? `${name} sees “Extra until ${endsOn ?? 'then'} · Billed” with the price on their Usage page, and their Brick says it once in their own chat.`
+                  : `${name} sees one line on their Usage page: “You have extra usage until ${endsOn ?? 'then'}.” Nothing about billing shows in Universe.`}{' '}
+                It is listed on the Costs page with the dates.
               </span>
             </p>
 
@@ -327,7 +345,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
               </Button>
               <Button
                 className="h-11 px-5"
-                disabled={!endsOn || saving}
+                disabled={!endsOn || priceMissing || saving}
                 data-testid="extra-usage-confirm"
                 onClick={() =>
                   guarded(async () => {
@@ -337,6 +355,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
                     if (amount !== amountOf(extra)) change.amount = amount;
                     if (!(until === 'date' && date === dateInput(new Date(extra.endsAt)))) change.endsAt = ends.toISOString();
                     if (extra.settlement === 'to_bill' && note !== (extra.note ?? '')) change.note = note;
+                    if (extra.settlement === 'to_bill' && priceCents !== null && priceCents !== extra.priceCents) change.priceCents = priceCents;
                     if (Object.keys(change).length === 2) {
                       setOpen(false);
                       return;
@@ -344,7 +363,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
                     if ((await send('PATCH', change)) === 'done') setOpen(false);
                     return;
                   }
-                  const sig = JSON.stringify({ amount, until, date: until === 'date' ? date : null, bill, note: bill === 'to_bill' ? note : null });
+                  const sig = JSON.stringify({ amount, until, date: until === 'date' ? date : null, bill, note: bill === 'to_bill' ? note : null, price: bill === 'to_bill' ? priceCents : null });
                   if (pendingKey.current && pendingKey.current.sig !== sig) {
                     // The last try got no answer and this is something else. That one may have been saved, so it is looked up (a read:
                     // nothing is given for it now) before anything else is given.
@@ -360,7 +379,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
                   }
                   if (pendingKey.current?.sig !== sig) {
                     const key = crypto.randomUUID();
-                    pendingKey.current = { key, sig, request: { grantKey: key, amount, endsAt: ends.toISOString(), settlement: bill, note: bill === 'to_bill' ? note : null } };
+                    pendingKey.current = { key, sig, request: { grantKey: key, amount, endsAt: ends.toISOString(), settlement: bill, note: bill === 'to_bill' ? note : null, priceCents: bill === 'to_bill' ? priceCents : null } };
                   }
                   const outcome = await send('POST', pendingKey.current.request);
                   if (outcome !== 'unsure') pendingKey.current = null;
