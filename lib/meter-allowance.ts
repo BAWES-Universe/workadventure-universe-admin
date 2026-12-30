@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
 import { allowanceNow, missingSettings, monthOf, type AllowanceState, type MeterSettings } from '@/lib/meter-values';
 import { checkSpend, exposureOf } from '@/lib/spend-rules';
-import { computerBase, computerCredit, computerCreditMayExist, computerDraws, issueComputerCredit } from '@/lib/computer-credit';
+import { computerBase, computerCredit, computerCreditLots, computerCreditMayExist, computerDraws, issueComputerCredit } from '@/lib/computer-credit';
 import type { Db } from '@/lib/credit-store';
 import { termsOf, type ChargeClass } from '@/lib/spend-rules-values';
 
@@ -261,18 +261,36 @@ async function poolIn(tx: Tx, now: Date, settings: MeterSettings): Promise<{ env
     paidByCredit.awaitingMicros += Math.min(pause.micros, pause.drawn);
     if (pause.personId) waitingOf(pause.personId).other += Math.max(0, pause.micros - pause.drawn);
   }
-  const available = new Map<string, number>();
-  const availableTo = async (personId: string): Promise<number> => {
-    if (!anyCredit) return 0;
-    const known = available.get(personId) ?? (await computerCredit(tx, personId, now)).availableMicros;
-    available.set(personId, known);
+  // Waiting room is set against credit lot by lot: a shared pot is one balance however many people may draw on it, so what is set against one
+  // person's room is not there for the next
+  const lotsFor = new Map<string, Awaited<ReturnType<typeof computerCreditLots>>>();
+  const unclaimed = new Map<string, number>();
+  const lotsOf = async (personId: string) => {
+    if (!anyCredit) return [];
+    const known = lotsFor.get(personId) ?? (await computerCreditLots(tx, personId, now));
+    lotsFor.set(personId, known);
+    for (const lot of known) if (!unclaimed.has(lot.id)) unclaimed.set(lot.id, lot.availableMicros);
     return known;
   };
+  const covered = new Map<string, number>();
+  const people = [...waiting.keys()].sort();
+  // Everyone's own credit first, so a shared pot is left for what their own does not pay
+  for (const shared of [false, true]) {
+    for (const personId of people) {
+      for (const lot of await lotsOf(personId)) {
+        if (lot.shared !== shared) continue;
+        const have = covered.get(personId) ?? 0;
+        const part = Math.min(waitingTotal(waiting, personId) - have, unclaimed.get(lot.id) ?? 0);
+        covered.set(personId, have + part);
+        unclaimed.set(lot.id, (unclaimed.get(lot.id) ?? 0) - part);
+      }
+    }
+  }
   for (const [personId, one] of waiting) {
-    const covered = Math.min(one.live + one.other, await availableTo(personId));
-    const live = Math.min(one.live, covered);
+    const paid = covered.get(personId) ?? 0;
+    const live = Math.min(one.live, paid);
     paidByCredit.heldMicros += live;
-    paidByCredit.awaitingMicros += covered - live;
+    paidByCredit.awaitingMicros += paid - live;
   }
 
   return {
@@ -292,9 +310,9 @@ async function poolIn(tx: Tx, now: Date, settings: MeterSettings): Promise<{ env
       lapsed: { count: lapsedCount, micros: lapsed, oldestLapsedAt },
     },
     spareCredit: async (personId) => {
-      const credit = await availableTo(personId);
-      const counted = waitingTotal(waiting, personId);
-      return { spare: Math.max(0, credit - counted), coversAll: credit > 0 && credit >= counted };
+      const spare = (await lotsOf(personId)).reduce((sum, lot) => sum + (unclaimed.get(lot.id) ?? 0), 0);
+      const paid = covered.get(personId) ?? 0;
+      return { spare, coversAll: spare + paid > 0 && paid >= waitingTotal(waiting, personId) };
     },
   };
 }

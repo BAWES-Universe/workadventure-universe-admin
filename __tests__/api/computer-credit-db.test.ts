@@ -231,6 +231,38 @@ run('credit for computers, on the real books', () => {
       expect(await free()).toBe(0);
     });
 
+    it('counts one shared pot once, however many people who share it are waiting', async () => {
+      const [maya, omar] = [await person('maya'), await person('omar')];
+      await full();
+      await createGiftFor(
+        { what: 'gift', audience: { kind: 'people', userIds: [maya.id, omar.id] }, scope: 'computers', amountMicros: 60_000, shared: true, endsAt: new Date(NOW.getTime() + 10 * DAY).toISOString() } as never,
+        issuer,
+        NOW,
+      );
+      // The pot is already there: nobody's step is the one that issues it
+      await ensureIssued(maya.id, NOW);
+      const both = await Promise.all([room(maya.id, 'pot-maya', 60_000), room(omar.id, 'pot-omar', 60_000)]);
+      expect(both.filter((one) => one.ok)).toHaveLength(1);
+      expect(both.find((one) => !one.ok)).toMatchObject({ reason: 'pool' });
+      expect((await poolStatusNow(NOW))!.paidByCreditMicros).toBe(60_000);
+      expect(await free()).toBe(0);
+    });
+
+    it('pays each waiting person from their own credit first, so the shared pot covers what is left', async () => {
+      const [rana, sami] = [await person('rana'), await person('sami')];
+      await full();
+      await gift([rana.id], 'computers', 60_000);
+      await createGiftFor(
+        { what: 'gift', audience: { kind: 'people', userIds: [rana.id, sami.id] }, scope: 'computers', amountMicros: 60_000, shared: true, endsAt: new Date(NOW.getTime() + 5 * DAY).toISOString() } as never,
+        issuer,
+        NOW,
+      );
+      expect(await room(rana.id, 'own-rana', 60_000)).toMatchObject({ ok: true });
+      expect(await room(sami.id, 'own-sami', 60_000)).toMatchObject({ ok: true });
+      expect((await poolStatusNow(NOW))!.paidByCreditMicros).toBe(120_000);
+      expect(await free()).toBe(0);
+    });
+
     it('checks the part credit does not cover as free use', async () => {
       const sara = await person('half');
       await gift([sara.id], 'computers', 30_000);
