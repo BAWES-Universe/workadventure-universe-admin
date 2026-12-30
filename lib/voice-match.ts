@@ -83,8 +83,8 @@ interface BrickOnIt {
 }
 
 /** Every Brick whose live voice speaks on this company, voice on or not (a deleted one too: put back, it is matched already). */
-async function bricksSpeakingOn(providerId: string): Promise<BrickOnIt[]> {
-  const rows = await prisma.$queryRaw<BrickOnIt[]>`
+async function bricksSpeakingOn(providerId: string, db: Prisma.TransactionClient = prisma): Promise<BrickOnIt[]> {
+  const rows = await db.$queryRaw<BrickOnIt[]>`
     SELECT b.id AS "botId", b.name AS name, (b.voice_enabled AND b.deleted_at IS NULL) AS "voiceOn", r.profile AS profile
     FROM bots b
     JOIN bot_voice_revisions r ON r.bot_id = b.id AND r.number = b.voice_revision
@@ -133,10 +133,21 @@ function wantOf(voice: MatchVoice | undefined, fixed: string | null): Want {
   return { language: fixed ?? voice?.languages[0] ?? null, ...(voice ? traitsOf(voice) : { gender: null, tone: [] }) };
 }
 
-/** Matches each wanted voice: Bricks that had one voice get one match, and different voices get different ones while there are enough. */
-function matchAll(wants: { key: string; want: Want }[], voices: MatchVoice[]): (MatchVoice | null)[] {
+/** What makes two Bricks share a match: the voice each had, and the language wanted. Alike descriptions don't. */
+const groupOf = (voiceId: string, want: Want) => `${voiceId}:${want.language}`;
+
+/**
+ * Matches each wanted voice: Bricks that had one voice get one match, and different voices get different ones while there are
+ * enough. `standing` are the matches already decided, which count the same way.
+ */
+function matchAll(wants: { key: string; want: Want }[], voices: MatchVoice[], standing: { key: string; voice: MatchVoice }[] = []): (MatchVoice | null)[] {
   const used = new Map<string, number>();
   const given = new Map<string, MatchVoice | null>();
+  for (const { key, voice } of standing) {
+    if (given.has(key)) continue;
+    used.set(voice.voiceId, (used.get(voice.voiceId) ?? 0) + 1);
+    given.set(key, voice);
+  }
   return wants.map(({ key, want }) => {
     if (!given.has(key)) {
       const voice = closestVoice(want, voices, used);
@@ -162,7 +173,7 @@ export async function planOffMatches(providerId: string): Promise<OffPlan> {
     const fixed = profile.language?.mode === 'fixed' ? languageCode(profile.language.code) : null;
     const want = wantOf(voice, fixed);
     const later = old.failure !== null && !old.noList && !fixed;
-    return { brick, from: { voiceId, name: profile.speech?.voiceName ?? voice?.name ?? voiceId }, key: `${voiceId}:${want.language}`, want, later };
+    return { brick, from: { voiceId, name: profile.speech?.voiceName ?? voice?.name ?? voiceId }, key: groupOf(voiceId, want), want, later };
   });
   const matches = matchAll(wants, next.voices);
   return {
@@ -226,16 +237,27 @@ async function matchAgain(providerId: string, to: VoiceProvider, userId: string 
     const open = Object.entries(saved.voices)
       .filter(([, entry]) => moved || entry.voice === undefined)
       .map(([botId, entry]) => {
-        const read = entry.oldVoiceId !== undefined && old !== null && (!old.failure || old.noList);
-        const want = read ? wantOf(old.voices.find((voice) => voice.voiceId === entry.oldVoiceId), null) : entry.want;
-        const waits = entry.oldVoiceId !== undefined && !read;
+        const known = entry.oldVoiceId !== undefined && old !== null && (!old.failure || old.noList);
+        const want = known ? wantOf(old.voices.find((voice) => voice.voiceId === entry.oldVoiceId), null) : entry.want;
+        const waits = entry.oldVoiceId !== undefined && !known;
         return { botId, waits, kept: { want, ...(waits ? { oldVoiceId: entry.oldVoiceId } : {}) } };
       });
     const voices: OffMatches['voices'] = { ...saved.voices };
     if (next.failure) {
       for (const { botId, kept } of open) voices[botId] = kept;
     } else {
-      const matches = matchAll(open.map(({ botId, kept }) => ({ key: JSON.stringify(kept.want) || botId, want: kept.want })), next.voices);
+      // The voice each Brick still has of its own; one that has since left this company is matched by itself
+      const own = new Map((await bricksSpeakingOn(providerId, tx)).map((brick) => [brick.botId, read(brick.profile).speech?.voiceId ?? '']));
+      const keyOf = (botId: string, wanted: Want) => {
+        const voiceId = own.get(botId);
+        return voiceId === undefined ? botId : groupOf(voiceId, wanted);
+      };
+      const rematched = new Set(open.map(({ botId }) => botId));
+      const standing = Object.entries(saved.voices).flatMap(([botId, entry]) => {
+        const voice = rematched.has(botId) ? undefined : next.voices.find((each) => each.voiceId === entry.voice?.voiceId);
+        return voice ? [{ key: keyOf(botId, entry.want), voice }] : [];
+      });
+      const matches = matchAll(open.map(({ botId, kept }) => ({ key: keyOf(botId, kept.want), want: kept.want })), next.voices, standing);
       open.forEach(({ botId, waits, kept }, index) => {
         voices[botId] = waits ? kept : { ...kept, voice: stored(matches[index]) };
       });

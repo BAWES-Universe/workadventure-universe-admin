@@ -57,6 +57,24 @@ describe('the House rules screen', () => {
     expect(sent()).toEqual([{ rings: 'members', friendRequests: null, findByName: 'off' }]);
   });
 
+  it('takes no change while a save is out, so its late answer replaces nothing', async () => {
+    await show(answer({}));
+    fireEvent.click(radio('Invites', 'Members only'));
+    let arrive!: (value: unknown) => void;
+    fetched.mockReturnValue(new Promise((resolve) => (arrive = resolve)));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    const request = radio('Friend requests', 'Members only');
+    const search = screen.getByRole('switch', { name: 'Hide people from name search' }) as HTMLButtonElement;
+    expect(request.disabled).toBe(true);
+    expect(search.disabled).toBe(true);
+    fireEvent.click(request);
+    fireEvent.click(search);
+    expect(request.checked).toBe(false);
+    arrive(json(answer({ rings: 'members' })));
+    await screen.findByText('Saved');
+    expect(radio('Friend requests', 'Members only').disabled).toBe(false);
+  });
+
   it('locks what a level above turns off, and says which', async () => {
     await show(answer({}, { rings: 'off', findByName: 'off' }));
     expect(radio('Invites', 'Members only').disabled).toBe(true);

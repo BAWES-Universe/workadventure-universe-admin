@@ -30,6 +30,8 @@ let bot: Row;
 let draft: Row | null;
 let revisions: Row[];
 let settings: Map<string, unknown>;
+/** Other Bricks speaking on a company, beside `bot`. */
+let others: Row[];
 /** Runs once, right after a transaction commits: another request arriving before this one carries on. */
 let afterCommit: (() => Promise<void>) | null;
 
@@ -51,7 +53,9 @@ const fakeDb = () => {
     // The Bricks whose live voice speaks on a company, and the row lock (which needs nothing here)
     $queryRaw: async (strings: TemplateStringsArray, providerId: string) => {
       const live = revisions.find((r) => r.number === bot.voiceRevision);
-      return strings[0].includes('FROM bots') && live?.profile.speech.providerId === providerId ? [{ botId: bot.id, name: 'Mais', voiceOn: true, profile: live.profile }] : [];
+      if (!strings[0].includes('FROM bots')) return [];
+      const mine = live?.profile.speech.providerId === providerId ? [{ botId: bot.id, name: 'Mais', voiceOn: true, profile: live.profile }] : [];
+      return [...mine, ...others.filter((other) => other.profile.speech.providerId === providerId)];
     },
     bot: {
       findUnique: async () => ({ ...bot, room: null, voiceDraft: draft, voiceRevisions: [...revisions].sort((a, b) => b.number - a.number) }),
@@ -148,6 +152,7 @@ beforeEach(() => {
   draft = null;
   revisions = [{ botId: 'brick-1', number: 1, profile: PROFILE, note: null, publishedById: 'u-sara', publishedAt: new Date() }];
   settings = new Map();
+  others = [];
   afterCommit = null;
   unreadable = new Set();
   listed.mockImplementation(async (id: string) => {
@@ -320,6 +325,44 @@ describe('the new company’s voices can’t be read', () => {
     await speaks();
     await settle();
     expect(await speaks()).toBe('third:wanda');
+  });
+});
+
+describe('two voices described alike, matched after a list couldn’t be read', () => {
+  const alike = [voice('jessica', 'Warm female'), voice('sarah', 'Warm female')];
+  const twoWomen = [voice('brooke', 'Warm woman'), voice('katie', 'Warm woman')];
+  const second = () => ({ botId: 'brick-2', name: 'Noor', voiceOn: true, profile: { ...PROFILE, speech: speech('eleven', 'sarah') } });
+  const given = () => {
+    const saved = settings.get('voice.offMatches.eleven') as Row;
+    return ['brick-1', 'brick-2'].map((id) => saved.voices[id].voice.voiceId).sort();
+  };
+  beforeEach(() => {
+    others = [second()];
+    listed.mockImplementation(async (id: string) => {
+      if (unreadable.has(id)) throw new VoiceListRefused('Couldn’t reach the company.', 502);
+      return id === 'eleven' ? alike : id === 'cart' ? twoWomen : LISTS[id];
+    });
+  });
+
+  it('keeps them on different voices', async () => {
+    unreadable.add('cart');
+    await patch('eleven', { enabled: false });
+    unreadable.clear();
+    waitOver();
+    await speaks();
+    await settle();
+    expect(given()).toEqual(['brooke', 'katie']);
+  });
+
+  it('keeps them apart when one was decided before the other', async () => {
+    revisions[0].profile = { ...PROFILE, language: { mode: 'fixed', code: 'en' } };
+    unreadable.add('eleven');
+    await patch('eleven', { enabled: false });
+    unreadable.clear();
+    waitOver();
+    await speaks();
+    await settle();
+    expect(given()).toEqual(['brooke', 'katie']);
   });
 });
 

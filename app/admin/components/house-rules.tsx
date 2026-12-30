@@ -70,7 +70,7 @@ interface Choice {
   locked: boolean;
 }
 
-function Choices({ name, title, choices, pick }: { name: string; title: string; choices: Choice[]; pick: (value: Option) => void }) {
+function Choices({ name, title, choices, pick, busy }: { name: string; title: string; choices: Choice[]; pick: (value: Option) => void; busy: boolean }) {
   return (
     <fieldset className="m-0 min-w-0 border-0 p-0">
       <legend className="mb-2 p-0 text-lg font-bold">{title}</legend>
@@ -90,7 +90,7 @@ function Choices({ name, title, choices, pick }: { name: string; title: string; 
               value={choice.value}
               className="sr-only"
               checked={choice.checked}
-              disabled={choice.locked}
+              disabled={choice.locked || busy}
               // A click also reaches the choice already marked, which a change never does.
               onClick={() => pick(choice.value)}
               onChange={() => {}}
@@ -225,8 +225,9 @@ export function HouseRulesScreen({ level }: { level: PlaceLevel }) {
 
     return (
       <>
-        <Choices name="invites" title={words.invites} choices={invites.choices} pick={invites.pick} />
-        <Choices name="friend-requests" title={words.friendRequests} choices={requests.choices} pick={requests.pick} />
+        {/* Nothing can be changed while a save is out: its answer replaces what the screen holds */}
+        <Choices name="invites" title={words.invites} choices={invites.choices} pick={invites.pick} busy={saving} />
+        <Choices name="friend-requests" title={words.friendRequests} choices={requests.choices} pick={requests.pick} busy={saving} />
         <div className="grid min-w-0 gap-2">
           <h2 className="text-lg font-bold">{words.privacy}</h2>
           <Settings label={words.privacy}>
@@ -235,7 +236,7 @@ export function HouseRulesScreen({ level }: { level: PlaceLevel }) {
               label={words.findByName}
               hint={searchSource ? words.setBy(searchSource.name) : words.findByNameNote}
               checked={!!searchSource || draft.findByName === 'off'}
-              disabled={!!searchSource}
+              disabled={!!searchSource || saving}
               onChange={(on) => change({ ...draft, findByName: on ? 'off' : undefined })}
             />
             <SettingSwitch
@@ -243,7 +244,7 @@ export function HouseRulesScreen({ level }: { level: PlaceLevel }) {
               label={words.hideRoomName[level]}
               hint={nameSource ? words.setBy(nameSource.name) : words.hideRoomNameNote(level, place.name, world)}
               checked={!!nameSource || !!draft.hideRoomName}
-              disabled={!!nameSource}
+              disabled={!!nameSource || saving}
               onChange={(on) => change({ ...draft, hideRoomName: on ? true : undefined })}
             />
           </Settings>
