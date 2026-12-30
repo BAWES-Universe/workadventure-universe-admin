@@ -68,3 +68,17 @@ export async function backfillPreviews(): Promise<void> {
     ORDER BY v.created_at DESC LIMIT 200 ON CONFLICT DO NOTHING`;
   await prisma.$executeRaw`UPDATE preview_jobs SET state='rest',lease=NULL,lease_until=NULL WHERE state='running' AND tries>=2 AND lease_until<=now()`;
 }
+
+// A newer draft delays capture without replacing a pinned release.
+export async function scheduleClips() {
+  await prisma.$executeRaw`
+    INSERT INTO preview_jobs(target,owner,kind,method,created_at)
+    SELECT v.id,coalesce(a.owner_id,a.id),'clip',${METHOD},v.created_at
+    FROM artifacts a JOIN artifact_versions newest ON newest.artifact_id=a.id AND newest.number=a.latest_version
+      JOIN artifact_versions v ON v.artifact_id=a.id AND v.number=CASE WHEN a.open_scope='chat'
+        OR (a.open_scope='link' AND a.follows_latest) THEN a.latest_version ELSE a.published_version END
+    WHERE a.kind='app' AND (a.open_scope IN ('link','public') OR (a.open_scope='chat' AND a.chat_kind='nearby' AND a.chat_ref IS NOT NULL)) AND newest.created_at<=now()-interval '60 seconds'
+      AND (a.expires_at IS NULL OR a.expires_at>now())
+      AND NOT EXISTS(SELECT 1 FROM preview_jobs j WHERE j.target=v.id AND j.method=${METHOD} AND j.kind='clip')
+    ORDER BY v.created_at DESC LIMIT 100 ON CONFLICT DO NOTHING`;
+}

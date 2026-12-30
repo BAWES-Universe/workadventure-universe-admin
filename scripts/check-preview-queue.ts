@@ -19,7 +19,7 @@ async function check() {
   await server.start();
   process.env.DATABASE_URL = `postgresql://postgres@127.0.0.1:${port}/postgres`;
   const { prisma } = await import('../lib/db');
-  const { backfillPreviews, claimPreview, finishPreview, enqueuePreview } = await import('../lib/preview-queue');
+  const { scheduleClips, backfillPreviews, claimPreview, finishPreview, enqueuePreview } = await import('../lib/preview-queue');
   try {
     await backfillPreviews();
     await backfillPreviews();
@@ -50,6 +50,30 @@ async function check() {
     await prisma.$executeRaw`DELETE FROM artifact_versions WHERE id='new'`;
     assert.equal(await prisma.previewJob.count({ where: { target: 'new' } }), 0);
     assert.equal((await prisma.$queryRaw<{ key: string }[]>`SELECT key FROM artifact_retired_files`).length, 3);
+    await db.exec(`
+      ALTER TABLE artifacts ADD COLUMN chat_kind text, ADD COLUMN chat_ref text, ADD COLUMN open_scope text DEFAULT 'me', ADD COLUMN kind text DEFAULT 'app',
+        ADD COLUMN latest_version int DEFAULT 2, ADD COLUMN published_version int DEFAULT 1, ADD COLUMN follows_latest boolean DEFAULT false;
+      ALTER TABLE artifact_versions ADD COLUMN number int;
+      UPDATE artifact_versions SET number=1 WHERE id='old3';
+      UPDATE artifact_versions SET number=2,created_at=now() WHERE id='old4';`);
+    await scheduleClips();
+    const scheduled = () => prisma.previewJob.count({ where: { target: { in: ['old3', 'old4'] }, kind: 'clip' } });
+    assert.equal(await scheduled(), 0);
+    await db.exec("UPDATE artifacts SET open_scope='link'");
+    await scheduleClips();
+    assert.equal(await scheduled(), 0);
+    await db.exec("UPDATE artifact_versions SET created_at=now()-interval '2 minutes' WHERE id='old4'");
+    await scheduleClips();
+    await scheduleClips();
+    assert.equal(await scheduled(), 1);
+    await db.exec("UPDATE artifacts SET open_scope='chat',chat_kind='dm',chat_ref='room'");
+    await scheduleClips();
+    assert.equal(await scheduled(), 1);
+    await db.exec("UPDATE artifacts SET chat_kind='nearby'");
+    await scheduleClips();
+    assert.equal(await scheduled(), 2);
+    assert.equal(await prisma.previewJob.count({ where: { target: 'old3', kind: 'clip' } }), 1);
+    console.log('PASS pinned clip, private and fresh versions skipped');
     console.log(
       'PASS 200 old versions, new save, two stills, one clip, owner exclusion, lease takeover, obsolete finish, two attempts, move and delete',
     );

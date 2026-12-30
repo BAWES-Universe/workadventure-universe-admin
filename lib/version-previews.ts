@@ -19,7 +19,8 @@ import {
   typeset,
   type Keys,
 } from './artifact-picture';
-import { backfillPreviews, claimPreview, enqueuePreview, finishPreview, type PreviewJob } from './preview-queue';
+import { takeClip } from './artifact-clip';
+import { scheduleClips, backfillPreviews, claimPreview, enqueuePreview, finishPreview, type PreviewJob } from './preview-queue';
 
 type Version = { id: string; fileKey: string; pictures: unknown; choice?: string; blank?: boolean; line?: string | null };
 export type Renditions = Record<string, Uint8Array>;
@@ -49,7 +50,9 @@ export async function pictureFields(row: Version, files: ArtifactFiles, restrict
     pictures: {
       card,
       clip,
-      ...(owner ? { link, choice: row.choice ?? 'auto', automatic: await url(map.card), moments: moments.every(Boolean) ? moments : [] } : {}),
+      ...(owner
+        ? { link, choice: row.choice ?? 'auto', automatic: await url(map.card), moments: moments.every(Boolean) ? moments : [] }
+        : {}),
     },
   };
 }
@@ -98,7 +101,7 @@ async function load(target: string) {
 }
 type Subject = NonNullable<Awaited<ReturnType<typeof load>>>;
 
-function guard({ row, artifact }: Subject) {
+function guard({ row, artifact }: Subject, clip = false) {
   return {
     id: row.id,
     fileKey: row.fileKey,
@@ -106,6 +109,14 @@ function guard({ row, artifact }: Subject) {
       ? {
           artifact: {
             openScope: artifact.openScope,
+            ...(clip
+              ? {
+                  latestVersion: artifact.latestVersion,
+                  followsLatest: artifact.followsLatest,
+                  chatKind: artifact.chatKind,
+                  chatRef: artifact.chatRef,
+                }
+              : {}),
             ownerId: artifact.ownerId,
             publishedVersion: artifact.publishedVersion,
             OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
@@ -125,7 +136,7 @@ async function persist(job: PreviewJob, subject: Subject, files: ArtifactFiles, 
   await prisma.$transaction(async (tx) => {
     const live = await tx.previewJob.count({ where: { ...job, state: 'running', leaseUntil: { gt: new Date() } } });
     if (!live) throw new Error('Expired lease');
-    const where = { ...guard(subject), pictures: { equals: subject.row.pictures as Prisma.InputJsonValue } };
+    const where = { ...guard(subject, job.kind === 'clip'), pictures: { equals: subject.row.pictures as Prisma.InputJsonValue } };
     const pictures = { ...keys(subject.row.pictures), ...added };
     const result = subject.artifact
       ? await tx.artifactVersion.updateMany({ where, data: { pictures, blank } })
@@ -165,6 +176,36 @@ export async function renderStill(service: string, subject: Subject, retry: bool
 async function work(job: PreviewJob, files: ArtifactFiles) {
   const subject = await load(job.target);
   if (!subject) return true;
+  if (job.kind === 'clip') {
+    const { artifact: app, row, kind } = subject;
+    if (!app || kind !== 'app' || !('play' in row)) return true;
+    const visible =
+      (app.openScope === 'chat' && app.chatKind === 'nearby' && app.chatRef !== null) || (app.openScope === 'link' && app.followsLatest)
+        ? app.latestVersion
+        : ['link', 'public'].includes(app.openScope)
+        ? app.publishedVersion
+        : null;
+    const settled =
+      visible === row.number &&
+      (await prisma.artifactVersion.count({
+        where: { artifactId: app.id, number: app.latestVersion, createdAt: { lte: new Date(Date.now() - 60_000) } },
+      }));
+    if (!settled) {
+      // A later scan can reconsider the version when shared and settled again.
+      await prisma.previewJob.deleteMany({ where: { ...job, state: 'running' } });
+      return true;
+    }
+    const { document, images } = await source(files, subject);
+    const recorded = await takeClip(document, images, row.play);
+    if (!recorded) return true;
+    const made: Renditions = { clip: recorded.clip };
+    recorded.moments.forEach((moment, index) => {
+      made['moment' + (index + 1) + 'card'] = moment.card;
+      made['moment' + (index + 1) + 'link'] = moment.link;
+    });
+    await persist(job, subject, files, made);
+    return true;
+  }
   const service = serviceAddress();
   if (!service) return false;
   const result = await renderStill(service, subject, job.tries > 1, files);
@@ -187,7 +228,11 @@ async function drain(kind: 'still' | 'clip') {
   }
 }
 
-const timers = globalThis as typeof globalThis & { universePreviews?: ReturnType<typeof setInterval>; previewWorkers?: number };
+const timers = globalThis as typeof globalThis & {
+  universePreviews?: ReturnType<typeof setInterval>;
+  previewWorkers?: number;
+  clipWorker?: boolean;
+};
 export function nudgePreviews() {
   if (!serviceAddress() || !timers.universePreviews) return;
   timers.previewWorkers ??= 0;
@@ -201,9 +246,21 @@ export function nudgePreviews() {
   }
 }
 export function startPreviews() {
-  if (timers.universePreviews || !serviceAddress()) return;
+  if (timers.universePreviews || (!serviceAddress() && !process.env.ARTIFACT_CLIPS_URL)) return;
   let backfillAt = 0;
+  let scanAt = 0;
   function tick() {
+    if (process.env.ARTIFACT_CLIPS_URL && !timers.clipWorker) {
+      timers.clipWorker = true;
+      const scan = Date.now() >= scanAt;
+      if (scan) scanAt = Date.now() + 15_000;
+      void (scan ? scheduleClips() : Promise.resolve())
+        .then(() => drain('clip'))
+        .catch(() => console.warn('[Previews] clip work deferred'))
+        .finally(() => {
+          timers.clipWorker = false;
+        });
+    }
     if (Date.now() >= backfillAt) {
       backfillAt = Date.now() + 60_000;
       void backfillPreviews()
