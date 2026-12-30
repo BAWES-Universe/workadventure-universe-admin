@@ -28,7 +28,7 @@ interface Segment {
 export function segmentsOf(view: ComputerMoney): Segment[] {
   const b = view.budget;
   const parts: Segment[] = [
-    { id: 'spent', label: 'Spent', micros: b.spentMicros, tone: 'bg-slate-600', note: 'Every cost recorded this month' },
+    { id: 'spent', label: 'Spent', micros: b.spentMicros, tone: 'bg-slate-600', note: (b.paidByCreditMicros ?? 0) > 0 ? 'Recorded this month, without what credit paid' : 'Every cost recorded this month' },
     { id: 'held', label: 'Held for active work', micros: b.heldMicros, tone: 'bg-sky-500', note: 'Room held for steps that have not happened yet' },
     { id: 'awaiting', label: 'Awaiting settlement', micros: b.awaitingMicros, tone: 'bg-amber-500', note: 'Holds that ran out and paused time not yet booked: no final figure yet' },
     { id: 'disks', label: 'Kept disks', micros: b.disksMicros, tone: 'bg-violet-500', note: 'What the disks we keep cost for a month' },
@@ -231,6 +231,14 @@ export function ComputersAndMoney({ saves = 0 }: { saves?: number } = {}) {
             <span className="font-semibold tabular-nums">{available === null ? 'Not set' : money(available.micros)}</span>
           </div>
         </div>
+        {(budget.paidByCreditMicros ?? 0) > 0 && (
+          <div className="flex justify-between gap-3 border-t border-border pt-2 text-xs" data-testid="money-paid-by-credit">
+            <span className="min-w-0">
+              <span className="font-medium">Paid by people’s credit</span> <span className="text-muted-foreground">Not counted in the budget</span>
+            </span>
+            <span className="shrink-0 font-semibold tabular-nums">{money(budget.paidByCreditMicros)}</span>
+          </div>
+        )}
         <p className="text-xs leading-snug text-muted-foreground">
           Budget resets {when(view.month.resetsAt)} your time (the month runs on UTC). An amount here never promises a free slot or a machine; the jobs below show the real blockers.
         </p>

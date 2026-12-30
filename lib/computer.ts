@@ -1993,7 +1993,7 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   // carry it makes no machine, and this job waits in line with its work saved, as for any other room the pool lacks
   const diskBytes = !row.providerRef ? provider.diskBytes?.() ?? null : null;
   if (diskBytes !== null && diskBytes > 0) {
-    const disk = await reserveDiskRoom({ botId: job.botId, jobId: job.id, bytes: diskBytes, attempt: now.getTime() }, now);
+    const disk = await reserveDiskRoom({ botId: job.botId, jobId: job.id, personId: job.personId, bytes: diskBytes, attempt: now.getTime() }, now);
     if (!disk.ok) {
       await releaseRoom({ key }, now);
       if (disk.reason === 'not_set') return 'not_set';

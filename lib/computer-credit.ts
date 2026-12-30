@@ -47,9 +47,22 @@ export async function computerBase(db: Pick<Db, 'grantRule' | 'user' | 'universe
   return winner.schedule === 'monthly' ? winner.amount : 0;
 }
 
+const computerLots = async (db: Db, personId: string, now: Date) => (await usableLots(db, personId, 'computers', now)).filter((lot) => drawableForComputers(lot.lot));
+
+/**
+ * The same credit lot by lot, for adding up several people: a shared pot is one lot that each of them reaches, so it must be counted by its
+ * id and not once a person. In the order they are best set against waiting room: the one that ends first leading.
+ */
+export async function computerCreditLots(db: Db, personId: string, now: Date): Promise<{ id: string; shared: boolean; availableMicros: number }[]> {
+  const ends = (at: Date | null) => at?.getTime() ?? Number.MAX_SAFE_INTEGER;
+  return (await computerLots(db, personId, now))
+    .sort((a, b) => ends(a.expiresAt) - ends(b.expiresAt) || a.id.localeCompare(b.id))
+    .map((lot) => ({ id: lot.id, shared: lot.lot.subjectKey.startsWith('pool:'), availableMicros: lot.balance.availableMicros }));
+}
+
 /** The credit a person can draw on for computers now. Issues nothing: see `issueComputerCredit`. */
 export async function computerCredit(db: Db, personId: string, now: Date): Promise<ComputerCredit> {
-  const lots = (await usableLots(db, personId, 'computers', now)).filter((lot) => drawableForComputers(lot.lot));
+  const lots = await computerLots(db, personId, now);
   let availableMicros = 0;
   let totalMicros = 0;
   for (const lot of lots) {

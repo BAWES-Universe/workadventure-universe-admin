@@ -73,7 +73,7 @@ export function appLimitRows(settings: Settings, report: AppUseReport | null): L
 
 export function computerSharedRows(settings: Settings): Limit[] {
   return [
-    row(settings, 'poolCeilingMicros', { label: 'Computers: monthly budget for everyone', hint: 'The most all computer work may cost in a month.', unit: 'dollars' }, { min: 0.01, max: 1_000_000_000 }),
+    row(settings, 'poolCeilingMicros', { label: 'Computers: monthly budget for everyone', hint: 'The most free computer use may cost in a month. Work paid by credit goes on past it.', unit: 'dollars' }, { min: 0.01, max: 1_000_000_000 }),
     row(settings, 'reserveMicros', { label: 'Computers: safety reserve', hint: 'Kept back from the budget, never given to new work.', unit: 'dollars' }, { min: 0, max: 1_000_000_000 }),
     row(settings, 'storageMicrosPerGbMonth', { label: 'Computers: price of a kept disk', hint: 'What one GB kept for a month costs.', unit: 'dollars' }, { min: 0, max: 1_000_000 }),
     row(settings, 'atOnceMember', { label: 'Computers: jobs at once for each person', hint: 'More than this wait in line.', unit: 'jobs' }, { min: 1, max: 100_000, whole: true }),

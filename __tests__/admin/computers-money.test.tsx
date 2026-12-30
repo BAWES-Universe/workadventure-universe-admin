@@ -15,7 +15,7 @@ const view = (over: Partial<ComputerMoney> = {}): ComputerMoney => ({
   checkedAt: '2026-12-04T18:00:00.000Z',
   month: { start: '2026-12-01T00:00:00.000Z', resetsAt: '2027-01-01T00:00:00.000Z' },
   settings: { allowanceMicros: 5_000_000, allowanceSetAt: '2026-12-04T15:50:00.000Z', allowanceSetBy: 'an admin', scheduled: null, budgetMicros: 10_000_000, reserveMicros: 500_000, storageMicrosPerGbMonth: 20_000, atOnceMember: 1, atOnceAll: 3, renewMinutes: 10, missing: [] },
-  budget: { budgetMicros: 10_000_000, spentMicros: 290_000, heldMicros: 220_000, awaitingMicros: 190_000, disksMicros: 1_200_000, reserveMicros: 500_000, availableMicros: 7_600_000, shortfallMicros: 0, setAsideMicros: 2_110_000, totalMicros: 2_400_000 },
+  budget: { budgetMicros: 10_000_000, spentMicros: 290_000, heldMicros: 220_000, awaitingMicros: 190_000, disksMicros: 1_200_000, reserveMicros: 500_000, availableMicros: 7_600_000, shortfallMicros: 0, setAsideMicros: 2_110_000, totalMicros: 2_400_000, paidByCreditMicros: 0 },
   work: { state: 'open', headline: 'New computer work can start now.', detail: '$7.60 is available under this month’s budget.' },
   jobs: { running: 1, withPerson: 0, waitingForSlot: 1, waitingForBudget: 3, waitingForAllowance: 0, pausedByMember: 1, pausedByMonthOrRule: 1, stoppedRecentlyByBudget: 1, stoppedRecentlyByAllowance: 0, stoppedRecentlyByRule: 0, slotsAll: 3, slotsMember: 1 },
   unpricedCalls: 7,

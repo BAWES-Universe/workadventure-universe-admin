@@ -57,6 +57,8 @@ const envelope = (over: Partial<Envelope> = {}): Envelope => ({
   keptStorageMicros: 1_200_000,
   reserveMicros: 500_000,
   totalMicros: 2_400_000,
+  paidByCredit: { spentMicros: 0, heldMicros: 0, awaitingMicros: 0 },
+  freeMicros: 2_400_000,
   unknownEvents: 7,
   chatMicros: 0,
   jobsRunning: 1,

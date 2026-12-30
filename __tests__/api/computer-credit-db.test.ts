@@ -23,7 +23,7 @@ import { giveBackReadiness } from '@/lib/computer-fault-ops';
 import { seedGiveBackLimits, clearGiveBackLimits } from '../helpers/give-back-limits';
 import { createBrick } from '@/lib/brick-create';
 import { getMeterSettings, saveMeterSettings } from '@/lib/meter';
-import { memberAllowance } from '@/lib/meter-allowance';
+import { currentEnvelope, memberAllowance, poolStatusNow, roomWouldFit } from '@/lib/meter-allowance';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { machineDoesSignIns } from '../helpers/working-signins';
 import { claimJob, finishJob, giveComputer, renewJob, startJob, stopJobFor, sweepComputers } from '@/lib/computer';
@@ -32,7 +32,7 @@ import { recordFaults } from '@/lib/computer-faults';
 import { afterLateEvidence } from '@/lib/computer-giveback';
 import * as calls from '@/lib/computer-calls';
 import { authorizeModelCall, settleModelCall } from '@/lib/computer-calls';
-import { reserveRoom } from '@/lib/meter-allowance';
+import { reserveDiskRoom, reserveRoom } from '@/lib/meter-allowance';
 import { computerCredit, giveBackComputerCredit } from '@/lib/computer-credit';
 import { createGiftFor, saveDefaultFor } from '@/lib/grants-admin';
 import { endGift } from '@/lib/grants-admin';
@@ -162,6 +162,159 @@ run('credit for computers, on the real books', () => {
     process.env.COMPUTER_PROVIDER = env;
     await prisma.user.deleteMany({ where: { id: { in: people } } });
     await prisma.$disconnect();
+  });
+
+  describe('when everyone’s free use is used up', () => {
+    /** A ceiling of 1: nothing with no credit behind it fits. */
+    const full = (over: Record<string, number | null> = {}) => setUp({ poolCeilingMicros: 1, ...over });
+    const free = async (at: Date = NOW) => (await currentEnvelope(at)).freeMicros;
+    const room = (personId: string, key: string, amountMicros: number, at: Date = NOW) => reserveRoom({ key: `${key}-${tag}`, personId, amountMicros, newJob: false }, at);
+    const billed = (userIds: string[], amountMicros: number) =>
+      createGiftFor(
+        { what: 'gift', audience: { kind: 'people', userIds }, scope: 'computers', amountMicros, shared: false, endsAt: new Date(NOW.getTime() + 10 * DAY).toISOString(), settlement: 'to_bill', note: 'PO 1' } as never,
+        issuer,
+        NOW,
+      );
+
+    for (const [name, give] of [
+      ['a gift', (id: string) => gift([id], 'computers', 1_000_000)],
+      ['billed credit', (id: string) => billed([id], 1_000_000)],
+    ] as const) {
+      it(`${name} takes a job through it, start to finish, and the free sum does not move`, async () => {
+        const sara = await running();
+        await full();
+        await give(sara.id);
+        const before = await free();
+        const { jobId, token } = await job(sara);
+        expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'running' });
+        expect(await free()).toBe(before);
+        expect(await renewJob(jobId, new Date(NOW.getTime() + 5 * 60_000))).toMatchObject({ ok: true });
+        expect(await call(token, 'a', 50_000, 30_000, new Date(NOW.getTime() + 6 * 60_000))).toMatchObject({ ok: true });
+        expect(await free(new Date(NOW.getTime() + 6 * 60_000))).toBe(before);
+        await finishJob(jobId, 'done', new Date(NOW.getTime() + 8 * 60_000));
+        const after = new Date(NOW.getTime() + 8 * 60_000);
+        expect(await free(after)).toBe(before);
+        // Everything Universe pays still shows, apart
+        const status = (await poolStatusNow(after))!;
+        expect(status.paidByCreditMicros).toBe(30_000 + 48_000);
+        expect(status.totalMicros).toBe(before + 30_000 + 48_000);
+      });
+    }
+
+    it('makes the computer first when the job’s own room is covered, although the disk is Universe’s', async () => {
+      const sara = await person('lina');
+      await giveComputer(sara.brickId, sara.id);
+      await full({ storageMicrosPerGbMonth: 1_000 });
+      const nobody = await reserveDiskRoom({ botId: sara.brickId, jobId: 'disk-a', personId: sara.id, bytes: 10_000_000_000 }, NOW);
+      expect(nobody).toEqual({ ok: false, reason: 'pool' });
+      await gift([sara.id], 'computers', 1_000_000);
+      const { jobId } = await job(sara);
+      expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'running' });
+      expect(await reserveDiskRoom({ botId: sara.brickId, jobId: 'disk-b', personId: sara.id, bytes: 10_000_000_000 }, NOW)).toEqual({ ok: true });
+      // A disk that is nobody's job is refused as before
+      expect(await reserveDiskRoom({ botId: sara.brickId, jobId: 'disk-c', bytes: 10_000_000_000 }, NOW)).toEqual({ ok: false, reason: 'pool' });
+    });
+
+    it('still stops a person who has only the included allowance, for the pool', async () => {
+      const sara = await person('nora');
+      await full();
+      expect(await room(sara.id, 'none', 10_000)).toEqual({ ok: false, reason: 'pool', full: false });
+    });
+
+    it('lets one of two steps through when the credit covers one, asked at the same moment', async () => {
+      const sara = await person('two');
+      await full();
+      await gift([sara.id], 'computers', 60_000);
+      const both = await Promise.all([room(sara.id, 'left', 60_000), room(sara.id, 'right', 60_000)]);
+      expect(both.filter((one) => one.ok)).toHaveLength(1);
+      expect(both.find((one) => !one.ok)).toMatchObject({ reason: 'pool' });
+      expect(await free()).toBe(0);
+    });
+
+    it('counts one shared pot once, however many people who share it are waiting', async () => {
+      const [maya, omar] = [await person('maya'), await person('omar')];
+      await full();
+      await createGiftFor(
+        { what: 'gift', audience: { kind: 'people', userIds: [maya.id, omar.id] }, scope: 'computers', amountMicros: 60_000, shared: true, endsAt: new Date(NOW.getTime() + 10 * DAY).toISOString() } as never,
+        issuer,
+        NOW,
+      );
+      // The pot is already there: nobody's step is the one that issues it
+      await ensureIssued(maya.id, NOW);
+      const both = await Promise.all([room(maya.id, 'pot-maya', 60_000), room(omar.id, 'pot-omar', 60_000)]);
+      expect(both.filter((one) => one.ok)).toHaveLength(1);
+      expect(both.find((one) => !one.ok)).toMatchObject({ reason: 'pool' });
+      expect((await poolStatusNow(NOW))!.paidByCreditMicros).toBe(60_000);
+      expect(await free()).toBe(0);
+    });
+
+    it('does not let a second person use up past their month on a shared pot the first one is waiting on', async () => {
+      const [ines, paul] = [await person('ines'), await person('paul')];
+      // Next to nothing in either month, and room in everyone's free use: only the pot pays
+      await setUp({ memberAllowanceMicros: 1 });
+      await createGiftFor(
+        { what: 'gift', audience: { kind: 'people', userIds: [ines.id, paul.id] }, scope: 'computers', amountMicros: 60_000, shared: true, endsAt: new Date(NOW.getTime() + 10 * DAY).toISOString() } as never,
+        issuer,
+        NOW,
+      );
+      await ensureIssued(ines.id, NOW);
+      expect(await room(ines.id, 'month-ines', 60_000)).toMatchObject({ ok: true });
+      expect(await room(paul.id, 'month-paul', 60_000)).toEqual({ ok: false, reason: 'allowance', leftMicros: 1 });
+    });
+
+    it('pays each waiting person from their own credit first, so the shared pot covers what is left', async () => {
+      const [rana, sami] = [await person('rana'), await person('sami')];
+      await full();
+      await gift([rana.id], 'computers', 60_000);
+      await createGiftFor(
+        { what: 'gift', audience: { kind: 'people', userIds: [rana.id, sami.id] }, scope: 'computers', amountMicros: 60_000, shared: true, endsAt: new Date(NOW.getTime() + 5 * DAY).toISOString() } as never,
+        issuer,
+        NOW,
+      );
+      expect(await room(rana.id, 'own-rana', 60_000)).toMatchObject({ ok: true });
+      expect(await room(sami.id, 'own-sami', 60_000)).toMatchObject({ ok: true });
+      expect((await poolStatusNow(NOW))!.paidByCreditMicros).toBe(120_000);
+      expect(await free()).toBe(0);
+    });
+
+    it('checks the part credit does not cover as free use', async () => {
+      const sara = await person('half');
+      await gift([sara.id], 'computers', 30_000);
+      await setUp({ poolCeilingMicros: 29_999 });
+      expect(await room(sara.id, 'over', 60_000)).toMatchObject({ ok: false, reason: 'pool' });
+      await setUp({ poolCeilingMicros: 30_000 });
+      expect(await room(sara.id, 'fits', 60_000)).toMatchObject({ ok: true });
+      expect(await free()).toBe(30_000);
+    });
+
+    it('says a job that waits for the pool fits once the person gets credit', async () => {
+      const sara = await person('wait');
+      await full();
+      expect(await roomWouldFit({ personId: sara.id, amountMicros: 60_000 }, NOW)).toMatchObject({ reason: 'pool' });
+      await gift([sara.id], 'computers', 1_000_000);
+      expect(await roomWouldFit({ personId: sara.id, amountMicros: 60_000 }, NOW)).toBeNull();
+    });
+
+    it('keeps paying from credit already given when the gift budget is full too, and refuses a new gift', async () => {
+      const sara = await person('budget');
+      await gift([sara.id], 'computers', 100_000);
+      await ensureIssued(sara.id, NOW);
+      await full({ rolloutBudgetMicros: 1 });
+      await expect(gift([sara.id], 'computers', 100_000)).rejects.toThrow();
+      expect(await room(sara.id, 'paid', 60_000)).toMatchObject({ ok: true });
+    });
+
+    it('does not move the free sum when the credit a job drew is put back for a fault of ours', async () => {
+      const sara = await running();
+      await gift([sara.id], 'computers', 1_000_000);
+      const { jobId, token } = await job(sara);
+      await call(token, 'a', 50_000, 30_000);
+      const before = await free();
+      await giveBackComputerCredit(jobId, NOW);
+      expect((await computerCredit(prisma as never, sara.id, NOW)).availableMicros).toBe(1_000_000);
+      // The job's room is still held: after the give-back the credit covers it as before
+      expect(await free()).toBe(before);
+    });
   });
 
   describe('a gift for computers', () => {
@@ -356,18 +509,19 @@ run('credit for computers, on the real books', () => {
     it('a job our own pool cut off mid-run stays `pool`, and its time, its calls and the credit they drew all go back once, which Activity reads as refunded (end to end)', async () => {
       const sara = await running();
       const { jobId, token } = await job(sara);
-      await gift([sara.id], 'computers', 1_000_000);
+      // Only as large as the two calls: a gift that covered the whole job would take it through a full pool
+      await gift([sara.id], 'computers', 50_000);
       await call(token, 'a', 50_000, 30_000);
       await call(token, 'b', 50_000, 20_000);
       await openReceipt({ botId: sara.brickId, personId: sara.id, taskKey: jobId, title: 'Pool report', category: 'computer' }, NOW);
-      expect((await computerCredit(prisma as never, sara.id, NOW)).availableMicros).toBe(950_000);
+      expect((await computerCredit(prisma as never, sara.id, NOW)).availableMicros).toBe(0);
       // Our pool has no room for the job to go on
-      await saveMeterSettings({ memberAllowanceMicros: BASE, poolCeilingMicros: 1, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
+      await saveMeterSettings({ memberAllowanceMicros: 10 * BASE, poolCeilingMicros: 1, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
       expect(await renewJob(jobId, new Date(NOW.getTime() + 5 * 60_000))).toEqual({ ok: false, reason: 'pool' });
       expect(await prisma.computerJob.findUniqueOrThrow({ where: { id: jobId } })).toMatchObject({ status: 'stopped', endedBy: 'pool' });
       expect(await prisma.computerGiveBackDecision.findUnique({ where: { jobId } })).toMatchObject({ state: 'given', basis: 'orbit_fault', reason: 'pool_cut_off' });
       // The credit the calls drew (and the minutes it ran) is whole again; the calls are written against nobody
-      expect((await computerCredit(prisma as never, sara.id, NOW)).availableMicros).toBe(1_000_000);
+      expect((await computerCredit(prisma as never, sara.id, NOW)).availableMicros).toBe(50_000);
       const holds = await prisma.creditHold.findMany({ where: { jobKey: jobId } });
       expect(await prisma.creditRefund.count({ where: { holdId: { in: holds.map((hold) => hold.id) } } })).toBe(holds.length);
       for (const event of await prisma.meterEvent.findMany({ where: { jobId, kind: 'model_call' } })) expect(event).toMatchObject({ personKey: 'unknown', personId: null });
@@ -379,7 +533,7 @@ run('credit for computers, on the real books', () => {
       expect(line).toMatchObject({ outcome: 'stopped', outcomeText: 'Stopped: our computers were busy, and its time was given back', returnedMicros: 50_000 });
       await sweepComputers(new Date(NOW.getTime() + 30 * 60_000));
       await giveBackComputerCredit(jobId, NOW);
-      expect((await computerCredit(prisma as never, sara.id, NOW)).availableMicros).toBe(1_000_000);
+      expect((await computerCredit(prisma as never, sara.id, NOW)).availableMicros).toBe(50_000);
       expect(await prisma.creditRefund.count({ where: { holdId: { in: holds.map((hold) => hold.id) } } })).toBe(holds.length);
     });
 
@@ -454,7 +608,8 @@ run('credit for computers, on the real books', () => {
       const { purgeBrick } = jest.requireActual('@/lib/brick-purge');
       const sara = await running();
       const { jobId, token } = await job(sara);
-      await gift([sara.id], 'computers', 1_000_000);
+      // Only as large as the calls: a gift that covered the whole job would take it through a full pool
+      await gift([sara.id], 'computers', 30_000);
       await call(token, 'a', 50_000, 30_000);
       (creditSpend.refundHold as jest.Mock).mockImplementation(async () => {
         throw new Error('books unreachable');
@@ -463,7 +618,7 @@ run('credit for computers, on the real books', () => {
       const at = new Date(NOW.getTime() + 5 * 60_000);
       const later = new Date(NOW.getTime() + 60 * 60_000);
       try {
-        await saveMeterSettings({ memberAllowanceMicros: BASE, poolCeilingMicros: 1, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
+        await saveMeterSettings({ memberAllowanceMicros: 10 * BASE, poolCeilingMicros: 1, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
         expect(await renewJob(jobId, at)).toEqual({ ok: false, reason: 'pool' });
         await prisma.bot.update({ where: { id: sara.brickId }, data: { deletedAt: at, goneAt: at, enabled: false, enabledBeforeDelete: true } });
         expect(await purgeBrick(sara.brickId, later)).toBe('purged');
@@ -474,7 +629,7 @@ run('credit for computers, on the real books', () => {
       const owed = await prisma.computerRefundObligation.findFirstOrThrow({ where: { jobId } });
       expect(owed).toMatchObject({ personId: sara.id, state: 'owed' });
       await sweepComputers(new Date(later.getTime() + 3 * 60 * 60_000));
-      expect((await computerCredit(prisma as never, sara.id, NOW)).availableMicros).toBe(1_000_000);
+      expect((await computerCredit(prisma as never, sara.id, NOW)).availableMicros).toBe(30_000);
       expect(await prisma.computerRefundObligation.findUniqueOrThrow({ where: { id: owed.id } })).toMatchObject({ state: 'acknowledged' });
     });
 
@@ -1524,13 +1679,14 @@ run('credit for computers, on the real books', () => {
     it('a job our own pool cut off is reported as failed with the refund still owed on it, until the books acknowledge it; an acknowledged one carries none', async () => {
       const sara = await running();
       const { jobId, token } = await job(sara);
-      await gift([sara.id], 'computers', 1_000_000);
+      // Only as large as the calls: a gift that covered the whole job would take it through a full pool
+      await gift([sara.id], 'computers', 50_000);
       await call(token, 'a', 50_000, 30_000);
       await call(token, 'b', 50_000, 20_000);
       (creditSpend.refundHold as jest.Mock).mockReset().mockImplementation(async () => {
         throw new Error('books unreachable');
       });
-      await saveMeterSettings({ memberAllowanceMicros: BASE, poolCeilingMicros: 1, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
+      await saveMeterSettings({ memberAllowanceMicros: 10 * BASE, poolCeilingMicros: 1, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10 }, 'admin');
       const mute = quiet();
       try {
         expect(await renewJob(jobId, at(5))).toEqual({ ok: false, reason: 'pool' });
