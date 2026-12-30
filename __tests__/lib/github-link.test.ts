@@ -1,5 +1,5 @@
 /**
- * A GitHub tool call sent twice runs once (game #2041), but a call that never ran because GitHub could not be reached may be sent again.
+ * Every claimed GitHub tool call runs at most once (game #2041). A missing token is handled before claiming a call.
  * "Once" is kept in the meter (a database row), so it holds across Orbit servers and restarts.
  */
 const written = new Set<string>();
@@ -10,15 +10,14 @@ jest.mock('@/lib/meter', () => ({
     return { recorded, conflict: false };
   }),
 }));
+jest.mock('@/lib/app-use-accounting', () => ({ recordAppOutcome: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     appConnection: { findFirst: jest.fn(async () => ({ id: 'c' })), findUnique: jest.fn(async () => null) },
     // No key for one repository unless a test saves one
     gitHubRepoKey: { findUnique: jest.fn(async () => null), deleteMany: jest.fn(async () => ({ count: 0 })), count: jest.fn(async () => 0) },
     bot: { findUnique: jest.fn(async () => ({ roomId: null, ownerId: 'o', name: 'Nudge' })) },
-    meterEvent: {
-      deleteMany: jest.fn(async ({ where }: { where: { eventId: string } }) => ({ count: written.delete(where.eventId) ? 1 : 0 })),
-    },
+    meterEvent: { findUnique: jest.fn(async ({ where }: { where: { eventId: string } }) => written.has(where.eventId) ? { id: where.eventId } : null) },
   },
 }));
 jest.mock('@/lib/github/connection', () => ({
@@ -52,6 +51,15 @@ import { prisma } from '@/lib/db';
 import { encryptApiKey } from '@/lib/encryption';
 import { recordMeterEvent } from '@/lib/meter';
 import { linkGitHub } from '@/lib/github/link';
+import { recordAppOutcome } from '@/lib/app-use-accounting';
+
+beforeEach(() => {
+  jest.mocked(recordAppOutcome).mockClear();
+});
+
+const outcomeFor = (callId: string, outcome: 'ok' | 'failed' | 'unknown') => ({
+  eventId: `github:b:${callId}`, appKey: 'github', provider: 'own', providerCallId: null, outcome,
+});
 
 const READ = { name: 'github_read_file', arguments: { repo: 'acme/tools', path: 'README.md' } };
 const OPEN_ISSUE = { name: 'github_create_issue', arguments: { repo: 'acme/tools', title: 'Broken' } };
@@ -80,25 +88,54 @@ describe('a GitHub tool call', () => {
     const github = answers(201);
     jest.mocked(gitHubToken).mockResolvedValueOnce({ status: 'unavailable' });
     expect(await call('call-1', github, OPEN_ISSUE)).toEqual({ status: 'unavailable' });
+    expect(written.size).toBe(0);
+    expect(recordAppOutcome).not.toHaveBeenCalled();
     jest.mocked(gitHubToken).mockResolvedValue({ status: 'ok', token: 'ghu_x', login: 'sara' });
     expect((await call('call-1', github, OPEN_ISSUE)).status).toBe('done');
     expect(await call('call-1', github, OPEN_ISSUE)).toEqual({ status: 'already_asked' });
     expect(github).toHaveBeenCalledTimes(1);
-    // Written as no use and no money, paid by the person, and not on the route Composio's calls are counted by
+    // The person's own route never consumes a quick-connect allowance.
     expect(recordMeterEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ eventId: 'github:b:call-1', kind: 'app_use', route: 'github', quantity: 0, costMicros: 0, payerKind: 'person', payerPersonId: 'o' }),
+      expect.objectContaining({
+        eventId: 'github:b:call-1', kind: 'app_use', route: 'github', quantity: 0, costMicros: 0, payerKind: 'person', payerPersonId: 'o',
+        detail: expect.objectContaining({ provider: 'own', toolkit: 'github', tool: OPEN_ISSUE.name, connectionId: 'c' }),
+      }),
     );
+    expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+    expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('call-1', 'ok'));
+  });
+
+  it('keeps the credential owner and separates the zero connector fee from unknown external charges', async () => {
+    jest.mocked(gitHubToken).mockResolvedValue({ status: 'ok', token: 'ghu_x', login: 'sara' });
+    await call('fee', answers(201), OPEN_ISSUE);
+    const owner = { kind: 'person', personId: 'o' };
+    expect(recordMeterEvent).toHaveBeenCalledWith(expect.objectContaining({
+      eventId: 'github:b:fee',
+      detail: expect.objectContaining({
+        credential: owner,
+        fees: expect.objectContaining({
+          connector: { payer: { kind: 'none' }, micros: 0, basis: 'measured' },
+          app: { payer: owner, micros: null, basis: 'paid_by_other' },
+          provider: { payer: { kind: 'unknown' }, micros: null, basis: 'unknown' },
+          model: expect.objectContaining({ micros: null, basis: 'unknown', source: 'model_call' }),
+        }),
+      }),
+    }));
   });
 
   it('keeps nothing while the owner must sign in again, so the same call works once they have', async () => {
-    const github = jest.fn(async () => new Response(JSON.stringify({ content: Buffer.from('hi').toString('base64'), encoding: 'base64', size: 2 }), { status: 200 })) as unknown as typeof fetch;
+    const github = jest.fn(async () => new Response(JSON.stringify({ type: 'file', content: Buffer.from('hi').toString('base64'), encoding: 'base64', size: 2 }), { status: 200 })) as unknown as typeof fetch;
     jest.mocked(gitHubToken).mockResolvedValueOnce({ status: 'reconnect', reason: 'GitHub asked for a new sign-in' });
     const asked = await call('call-2', github);
     expect(asked.status).toBe('done');
     expect(JSON.stringify(asked)).toContain('sign in again');
     expect(written.has('github:b:call-2')).toBe(false);
+    expect(recordAppOutcome).not.toHaveBeenCalled();
     jest.mocked(gitHubToken).mockResolvedValue({ status: 'ok', token: 'ghu_x', login: 'sara' });
     expect((await call('call-2', github)).status).toBe('done');
+    expect(await call('call-2', github)).toEqual({ status: 'already_asked' });
+    expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+    expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('call-2', 'ok'));
     expect(github).toHaveBeenCalledTimes(1);
   });
 
@@ -107,19 +144,24 @@ describe('a GitHub tool call', () => {
     jest.mocked(gitHubToken).mockResolvedValue({ status: 'ok', token: 'ghu_old', login: 'sara' });
     await call('call-3', github);
     expect(gitHubTokenRefused).toHaveBeenCalledWith('c', 'ghu_old');
+    expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('call-3', 'failed'));
   });
 
   describe('that failed', () => {
     beforeEach(() => jest.mocked(gitHubToken).mockResolvedValue({ status: 'ok', token: 'ghu_x', login: 'sara' }));
 
-    it('may be asked again when GitHub turned the change down, so nothing was made', async () => {
+    it('keeps a confirmed refusal and allows a fresh request with its own ID', async () => {
       const github = answers(422, 201);
       const first = await call('call-4', github, OPEN_ISSUE);
       expect(JSON.stringify(first)).toContain('isError\\":true');
-      expect(written.has('github:b:call-4')).toBe(false);
-      const again = await call('call-4', github, OPEN_ISSUE);
-      expect(JSON.stringify(again)).toContain('issues/7');
+      expect(written.has('github:b:call-4')).toBe(true);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('call-4', 'failed'));
       expect(await call('call-4', github, OPEN_ISSUE)).toEqual({ status: 'already_asked' });
+      expect(github).toHaveBeenCalledTimes(1);
+      const again = await call('call-4-fresh', github, OPEN_ISSUE);
+      expect(JSON.stringify(again)).toContain('issues/7');
+      expect(recordAppOutcome).toHaveBeenLastCalledWith(outcomeFor('call-4-fresh', 'ok'));
+      expect(recordAppOutcome).toHaveBeenCalledTimes(2);
       expect(github).toHaveBeenCalledTimes(2);
     });
 
@@ -129,17 +171,178 @@ describe('a GitHub tool call', () => {
         const first = await call(callId, github, OPEN_ISSUE);
         expect(JSON.stringify(first)).toMatch(/check on GitHub before asking for it again/i);
         expect(await call(callId, github, OPEN_ISSUE)).toEqual({ status: 'already_asked' });
+        expect(recordAppOutcome).toHaveBeenLastCalledWith(outcomeFor(callId, 'unknown'));
         expect(github).toHaveBeenCalledTimes(1);
       }
     });
 
-    it('may always be asked again when it only looked, answered or not', async () => {
-      const github = answers(new Error('socket hang up'), 500, 200);
-      for (let attempt = 0; attempt < 2; attempt++) expect(JSON.stringify(await call('call-7', github))).toContain('isError\\":true');
-      expect(written.has('github:b:call-7')).toBe(false);
-      for (let attempt = 0; attempt < 2; attempt++) expect(JSON.stringify(await call('call-7', github))).toContain('isError\\":false');
-      expect(written.has('github:b:call-7')).toBe(false);
-      expect(github).toHaveBeenCalledTimes(4);
+    it.each([
+      [new Error('socket hang up'), 'could not be reached'],
+      [new Error('request timed out'), 'could not be reached'],
+      [500, '500:'],
+      [503, '503:'],
+      [408, '408:'],
+      [499, '499:'],
+      [302, '302:'],
+    ] as const)('keeps a read pending after %p and returns the read error without retrying', async (reply, words) => {
+      const github = answers(reply);
+      const first = await call('read', github);
+      if (first.status !== 'done') throw new Error('Expected a read error');
+      const result = JSON.parse(first.answer.body).result;
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain(words);
+      expect(result.content[0].text).not.toContain('Check on GitHub');
+      expect(written.has('github:b:read')).toBe(true);
+      expect(await call('read', github)).toEqual({ status: 'already_asked' });
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('read', 'unknown'));
+      expect(github).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([403, 404, 422, 429])('records a confirmed read refusal (%i) without repeating it', async (status) => {
+      const github = answers(status);
+      const first = await call('refused', github);
+      if (first.status !== 'done') throw new Error('Expected a refusal');
+      expect(JSON.parse(first.answer.body).result.isError).toBe(true);
+      expect(await call('refused', github)).toEqual({ status: 'already_asked' });
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('refused', 'failed'));
+      expect(github).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { name: 'github_ci_status', args: { ref: 'main' }, replies: [new Response('{}', { status: 401 }), new Response('{"statuses":[null]}')] },
+      { name: 'github_get_issue', args: { number: 7 }, replies: [new Response('{"number":7,"labels":[],"comments":31}'), new Response('[{}]'), new Response('{}', { status: 401 })] },
+    ])('forgets the token but leaves $name pending after a malformed parallel reply', async ({ name, args, replies }) => {
+      const github = jest.fn();
+      for (const reply of replies) github.mockResolvedValueOnce(reply);
+      jest.mocked(gitHubTokenRefused).mockClear();
+      const tool = { name, arguments: { repo: 'acme/tools', ...args } };
+      const response = await call('parallel', github, tool);
+      if (response.status !== 'done') throw new Error('Expected a refusal');
+      expect(JSON.parse(response.answer.body).result.isError).toBe(true);
+      expect(gitHubTokenRefused).toHaveBeenCalledWith('c', 'ghu_x');
+      expect(await call('parallel', github, tool)).toEqual({ status: 'already_asked' });
+      expect(github).toHaveBeenCalledTimes(replies.length);
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('parallel', 'unknown'));
+    });
+
+    it.each([
+      {
+        name: 'github_get_pull_request', args: { number: 7 },
+        first: { number: 7, head: { ref: 'feature' }, base: { ref: 'main' } },
+        partial: { number: 7, head: 'feature', base: 'main', files: 'not read' },
+      },
+      {
+        name: 'github_get_issue', args: { number: 7 },
+        first: { number: 7, labels: [], comments: 31 }, lastPage: [{ body: 'Latest comment' }],
+        partial: { number: 7, labels: [], comments: [{ body: 'Latest comment' }], commentsUnavailable: true },
+      },
+      {
+        name: 'github_ci_status', args: { ref: 'main' },
+        first: { check_runs: [{ id: 42, name: 'Build' }] },
+        partial: { checks: [{ jobId: 42, name: 'Build' }], statuses: [], statusesUnavailable: true },
+      },
+    ])('returns available $name data and keeps an incomplete read pending', async ({ name, args, first, lastPage, partial }) => {
+      const github = jest.fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify(first)))
+        .mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
+      if (lastPage) github.mockResolvedValueOnce(new Response(JSON.stringify(lastPage)));
+      const tool = { name, arguments: { repo: 'acme/tools', ...args } };
+      const response = await call('partial', github, tool);
+      if (response.status !== 'done') throw new Error('Expected a partial read');
+      const result = JSON.parse(response.answer.body).result;
+      expect(result.isError).toBe(false);
+      expect(JSON.parse(result.content[0].text)).toEqual(partial);
+      expect(await call('partial', github, tool)).toEqual({ status: 'already_asked' });
+      expect(github).toHaveBeenCalledTimes(lastPage ? 3 : 2);
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('partial', 'unknown'));
+    });
+
+    it.each([
+      { name: 'github_get_pull_request', args: { number: 7 }, replies: [{ number: 7, head: { ref: 'f' }, base: { ref: 'main' } }, []] },
+      { name: 'github_get_issue', args: { number: 7 }, replies: [{ number: 7, labels: [], comments: 0 }] },
+      { name: 'github_ci_status', args: { ref: 'main' }, replies: [{ check_runs: [] }, { statuses: [], state: 'pending' }] },
+    ])('confirms a complete $name read with an empty list', async ({ name, args, replies }) => {
+      const github = jest.fn();
+      for (const reply of replies) github.mockResolvedValueOnce(new Response(JSON.stringify(reply)));
+      await call('complete', github, { name, arguments: { repo: 'acme/tools', ...args } });
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('complete', 'ok'));
+    });
+
+    it.each([
+      ['github_create_issue', { title: 'Broken' }, 201, 'not JSON'],
+      ['github_create_issue', { title: 'Broken' }, 201, '{}'],
+      ['github_create_issue', { title: 'Broken' }, 201, '{"number":-1,"html_url":"https://github.com/acme/tools/issues/7"}'],
+      ['github_create_issue', { title: 'Broken' }, 201, '{"number":7,"html_url":"https://github.com/acme/other/issues/7"}'],
+      ['github_update_issue', { number: 7, state: 'open' }, 200, '{"number":9,"state":"open","html_url":"https://github.com/acme/tools/issues/9"}'],
+      ['github_create_repo', { name: 'sample' }, 201, '{}'],
+      ['github_fork_repo', {}, 202, '{}'],
+      ['github_create_pull_request', { head: 'feature', base: 'main', title: 'Fix' }, 201, '{}'],
+      ['github_comment', { number: 7, body: 'Details' }, 201, '{}'],
+      ['github_merge_pull_request', { number: 7 }, 200, '{"merged":false}'],
+      ['github_merge_pull_request', { number: 7 }, 200, '{"merged":true}'],
+      ['github_run_workflow', { workflow: 'build.yml', branch: 'main' }, 200, '{}'],
+      ['github_rerun_ci', { run_id: 42 }, 201, 'invalid'],
+      ['github_get_repo', {}, 200, '{}'],
+      ['github_read_file', { path: 'README.md' }, 200, '{}'],
+      ['github_read_file', { path: 'README.md' }, 200, '{"type":"file","encoding":"base64","content":"!"}'],
+      ['github_list_ci_runs', {}, 200, '{}'],
+      ['github_get_issue', { number: 7 }, 200, '{"number":7,"labels":[null],"comments":0}'],
+      ['github_list_issues', {}, 200, '[{"number":7,"labels":[null]}]'],
+      ['github_list_issues', {}, 200, '[{"number":7,"labels":[{"name":12}]}]'],
+      ['github_get_issue', { number: 7 }, 200, '{"number":7,"labels":[],"comments":0,"user":{"login":false}}'],
+      ['github_get_pull_request', { number: 7 }, 200, '{"number":7,"head":{"ref":"feature"},"base":{"ref":"main"},"user":{}}'],
+    ] as const)('leaves an unreadable or incomplete %s reply pending (%#) without repeating it', async (name, args, status, body) => {
+      const github = jest.fn(async () => new Response(body, { status })) as unknown as typeof fetch & jest.Mock;
+      const tool = { name, arguments: { repo: 'acme/tools', ...args } };
+      const response = await call('incomplete', github, tool);
+      if (response.status !== 'done') throw new Error('Expected a tool reply');
+      expect(JSON.parse(response.answer.body).result.isError).toBe(true);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('incomplete', 'unknown'));
+      expect(await call('incomplete', github, tool)).toEqual({ status: 'already_asked' });
+      expect(github).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([false, true])('leaves an invalid tree entry pending before writing files (folder lookup %p)', async (folder) => {
+      const responses = [{ object: { sha: 'parent' } }, { tree: { sha: 'root' } }, ...(folder ? [{ tree: [], truncated: true }] : []), { tree: [null] }];
+      const github = jest.fn(async () => new Response(JSON.stringify(responses.shift()), { status: 200 })) as unknown as typeof fetch & jest.Mock;
+      const tool = { name: 'github_write_files', arguments: { repo: 'acme/tools', branch: 'main', message: 'Edit', files: [{ path: 'a.txt', content: 'test' }] } };
+      const response = await call('bad-tree', github, tool);
+      if (response.status !== 'done') throw new Error('Expected a tool reply');
+      expect(JSON.parse(response.answer.body).result.isError).toBe(true);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('bad-tree', 'unknown'));
+      expect(github.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+    });
+
+    it('accepts empty and named labels and a deleted author', async () => {
+      const issues = [{ number: 7, labels: [], user: null }, { number: 8, labels: [{ name: 'bug' }], user: { login: 'example' } }];
+      const response = await call('labels', async () => new Response(JSON.stringify(issues)), { name: 'github_list_issues', arguments: { repo: 'acme/tools' } });
+      if (response.status !== 'done') throw new Error('Expected a tool reply');
+      expect(JSON.parse(JSON.parse(response.answer.body).result.content[0].text)).toEqual([{ number: 7, labels: [] }, { number: 8, labels: ['bug'], by: 'example' }]);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('labels', 'ok'));
+    });
+
+    it.each([
+      ['github_create_pull_request', { head: 'feature', base: 'main', title: 'Fix' }, 'https://github.com/acme/tools/pull/7'],
+      ['github_comment', { number: 7, body: 'Details' }, 'https://github.com/acme/tools/pull/7#issuecomment-123'],
+    ] as const)('confirms the returned page for %s', async (name, args, url) => {
+      const github = async () => new Response(JSON.stringify({ number: 7, html_url: url }), { status: 201 });
+      await call('confirmed', github, { name, arguments: { repo: 'acme/tools', ...args } });
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('confirmed', 'ok'));
+    });
+
+    it('runs concurrent duplicates once and records just one outcome', async () => {
+      const github = answers(201);
+      const results = await Promise.all([call('race', github, OPEN_ISSUE), call('race', github, OPEN_ISSUE)]);
+      expect(results.map((result) => result.status).sort()).toEqual(['already_asked', 'done']);
+      expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('race', 'ok'));
+      expect(github).toHaveBeenCalledTimes(1);
     });
   });
 });
@@ -200,6 +403,7 @@ describe('what the Brick may do with each GitHub action (second guard after the 
     expect(body.result.content[0].text).toContain('Merge a pull request is off for Nudge in GitHub');
     expect(github).not.toHaveBeenCalled();
     expect(written.has('github:b:off-1')).toBe(false);
+    expect(recordAppOutcome).not.toHaveBeenCalled();
   });
 
   it('runs an action that asks first once the call comes (the gate asked)', async () => {
@@ -234,7 +438,8 @@ describe('what the Brick may do with each GitHub action (second guard after the 
       expect(result.content[0].text).toContain('making it is Make a branch, which asks first. Nothing was committed. Use Make a branch first');
       // Only the branch was looked up: no tree, commit or branch was written
       expect(github.mock.calls.every(([, init]) => ((init as RequestInit | undefined)?.method ?? 'GET') === 'GET')).toBe(true);
-      expect(written.has('github:b:wb-1')).toBe(false);
+      expect(written.has('github:b:wb-1')).toBe(true);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('wb-1', 'failed'));
     });
 
     it('says it is off when Make a branch is Off', async () => {
@@ -248,9 +453,9 @@ describe('what the Brick may do with each GitHub action (second guard after the 
         if (url.endsWith('/git/ref/heads/new-one')) return new Response(JSON.stringify({ object: { sha: 'p' } }), { status: 200 });
         if (url.endsWith('/git/commits/p')) return new Response(JSON.stringify({ tree: { sha: 't' } }), { status: 200 });
         if (url.includes('/git/trees/t')) return new Response(JSON.stringify({ tree: [] }), { status: 200 });
-        if (url.endsWith('/git/trees')) return new Response(JSON.stringify({ sha: 't2' }), { status: 201 });
-        if (url.endsWith('/git/commits')) return new Response(JSON.stringify({ sha: 'c2' }), { status: 201 });
-        if (url.endsWith('/git/refs/heads/new-one') && init?.method === 'PATCH') return new Response(JSON.stringify({}), { status: 200 });
+        if (url.endsWith('/git/trees')) return new Response(JSON.stringify({ sha: 'a'.repeat(40) }), { status: 201 });
+        if (url.endsWith('/git/commits')) return new Response(JSON.stringify({ sha: 'c'.repeat(40) }), { status: 201 });
+        if (url.endsWith('/git/refs/heads/new-one') && init?.method === 'PATCH') return new Response(JSON.stringify({ ref: 'refs/heads/new-one', object: { sha: 'c'.repeat(40) } }), { status: 200 });
         return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
       }) as unknown as typeof fetch & jest.Mock;
       const result = text(await commit('wb-3', github));
@@ -275,8 +480,8 @@ describe('what the Brick may do with each GitHub action (second guard after the 
       expect(text(outcome)).toContain('Use Run a workflow');
       expect(github).toHaveBeenCalledTimes(1);
       expect(github.mock.calls[0][1]).toEqual(expect.objectContaining({ method: 'GET' }));
-      // Nothing changed: the call may be asked again
-      expect(written.has('github:b:re-1')).toBe(false);
+      expect(written.has('github:b:re-1')).toBe(true);
+      expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('re-1', 'failed'));
     });
 
     it('says it is off when Run a workflow is Off', async () => {
@@ -314,7 +519,7 @@ describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)
   const denied = () => jest.fn(async () => new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 })) as unknown as typeof fetch;
   const resultOf = (outcome: Awaited<ReturnType<typeof call>>) => JSON.parse((outcome as { answer: { body: string } }).answer.body).result;
 
-  it('gives the Brick plain words and the person a card (in the result’s _meta), and nothing is kept so it can be asked again', async () => {
+  it('gives the Brick plain words, gives the person a card and keeps the refusal', async () => {
     const card = { repo: 'acme/tools', account: 'acme', accountType: 'Organization', case: 'not_let_in', yours: false, partly: true };
     jest.mocked(accessCase).mockResolvedValueOnce({ kind: 'card', card } as never);
     const result = resultOf(await call('deny-1', denied(), OPEN_ISSUE));
@@ -322,7 +527,8 @@ describe('a call GitHub said no to on a repository (permission card, 7 Dec 2026)
     expect(result._meta).toEqual({ 'universe/github_access': card });
     expect(result.content[0].text).toContain('GitHub said no to opening the issue (403');
     expect(result.content[0].text).toContain('Universe is not let into acme/tools yet');
-    expect(written.has('github:b:deny-1')).toBe(false);
+    expect(written.has('github:b:deny-1')).toBe(true);
+    expect(recordAppOutcome).toHaveBeenCalledWith(outcomeFor('deny-1', 'failed'));
     expect(accessCase).toHaveBeenLastCalledWith(expect.objectContaining({ repo: 'acme/tools', token: 'ghu_x', usedRepoKey: false, status: 403 }), expect.anything());
   });
 

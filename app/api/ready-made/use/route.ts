@@ -59,6 +59,9 @@ export async function POST(request: NextRequest) {
         return json(request, { error: 'Apps are paused for a while', code: 'paused' }, 503);
       case 'already_asked':
         return json(request, { error: 'This call was already made', code: 'already_asked' }, 409);
+      case 'unknown':
+        if ('batchData' in outcome) return json(request, { code: 'unknown', data: outcome.batchData });
+        return json(request, { error: 'The App may have run. Check before trying again.', code: 'unknown' }, 502);
       default:
         return json(request, { error: 'The app could not be reached', code: 'unavailable' }, 502);
     }

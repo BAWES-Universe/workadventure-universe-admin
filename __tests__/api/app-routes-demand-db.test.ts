@@ -51,7 +51,7 @@ const fake = () =>
     connectionStatus: jest.fn(async (): Promise<'active' | 'pending' | 'failed'> => 'active'),
     appLink: jest.fn(async () => ({ url: `https://mcp.example/${tag}/mcp` })),
     callLink: jest.fn(async (): Promise<LinkAnswer> => ({ status: 200, contentType: 'application/json', sessionId: 'mcp-1', body: '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}' })),
-    use: jest.fn(async () => ({ ok: true, data: { from: 'composio' }, error: null, providerCallId: 'log_1' })),
+    use: jest.fn(async () => ({ ok: true, data: { from: 'composio' }, error: null, providerCallId: randomUUID() })),
   }) satisfies ReadyMadeAdapter;
 
 const TOP = 120;
@@ -168,7 +168,7 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
       let release: () => void = () => undefined;
       adapter.use.mockImplementationOnce(async () => {
         await new Promise<void>((resolve) => (release = resolve));
-        return { ok: true, data: { from: 'composio' }, error: null, providerCallId: 'slow' };
+        return { ok: true, data: { from: 'composio' }, error: null, providerCallId: randomUUID() };
       });
       const going = useIt(serverId, 'going');
       for (let i = 0; i < 100 && adapter.use.mock.calls.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -292,10 +292,21 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
       const event = await prisma.meterEvent.findFirstOrThrow({ where: { eventId: `app:${saraBrick}:link-1` } });
       expect((event.detail as { provider: string }).provider).toBe('universe');
       expect(Number(event.costMicros)).toBe(TOP);
+      own.use.mockResolvedValueOnce({ ok: false, data: null, error: 'partial', providerCallId: null });
+      const tools = [{ tool_slug: 'GMAIL_FETCH_EMAILS', arguments: {} }];
+      await send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'composio_multi_execute_tool', arguments: { tools } } }, 'lower-batch');
+      const where = { eventId: `app:${saraBrick}:lower-batch` };
+      expect(await prisma.appUseOutcome.findUnique({ where })).toMatchObject({ outcome: 'unknown' });
+      expect(await prisma.appUseResolution.findUnique({ where })).toBeNull();
+      // Rendering can fail after the action has run. Its evidence must survive.
+      own.use.mockResolvedValueOnce({ ok: true, data: BigInt(9), error: null, providerCallId: null });
+      const unrenderable = await send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } }, 'bad-format');
+      expect(unrenderable.status).toBe(502);
+      expect(await prisma.appUseResolution.findUnique({ where: { eventId: `app:${saraBrick}:bad-format` } })).toMatchObject({ action: 'settle' });
     });
   });
 
-  it('records a failed run when a progress message comes before the error in a stream, for a text request id', async () => {
+  it('keeps a stream with an ambiguous server error pending for a text request id', async () => {
     const { adapter, serverId } = await connectedAndGranted();
     adapter.callLink.mockImplementationOnce(async () => ({
       status: 200,
@@ -308,11 +319,15 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
       request('/api/ready-made/link', { method: 'POST', token: SERVICE_TOKEN, body: { botId: saraBrick, serverId, requesterKey: `sara-${tag}`, callId: 'link-text-id', message: { jsonrpc: '2.0', id: 'mail-1', method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } } } }),
     );
     expect(response.status).toBe(200);
-    expect(await prisma.appUseOutcome.findUniqueOrThrow({ where: { eventId: `app:${saraBrick}:link-text-id` } })).toMatchObject({ outcome: 'failed' });
+    const eventId = `app:${saraBrick}:link-text-id`;
+    expect(await prisma.appUseOutcome.findUniqueOrThrow({ where: { eventId } })).toMatchObject({ outcome: 'unknown' });
+    expect(await prisma.appUseResolution.findUnique({ where: { eventId } })).toBeNull();
+    asBoss();
+    expect(await row()).toMatchObject({ ended: 0, failed: 0 });
   });
 
   describe('Apps: use and demand (test 16)', () => {
-    const event = (id: string, who: string, over: { quantity?: number; cost?: number | null; toolkit?: string; at?: Date; provider?: string } = {}) =>
+    const event = (id: string, who: string, over: { quantity?: number; cost?: number | null; toolkit?: string; at?: Date; provider?: string; receipt?: boolean } = {}) =>
       recordMeterEvent({
         eventId: `demand-${tag}-${id}`,
         kind: 'app_use',
@@ -331,8 +346,44 @@ run('where an App runs, and Apps: use and demand, in a real database', () => {
         costMicros: over.cost === undefined ? 500 : over.cost,
         basis: 'estimated',
         sourceRef: null,
-        detail: { toolkit: over.toolkit ?? KEY, provider: over.provider ?? 'composio' },
+        detail: { toolkit: over.toolkit ?? KEY, provider: over.provider ?? 'composio', ...(over.receipt ? { fees: {} } : {}) },
       });
+
+    it.each(['settle', 'release'])('treats a receipt-only %s as pending after a new match', async (action) => {
+      setAdapterForTests(fake());
+      await list();
+      asBoss();
+      const providerCallId = `receipt-${tag}-${action}`;
+      const eventId = `demand-${tag}-first`;
+      await event('first', sara, { receipt: true });
+      const observation = { eventId, appKey: KEY, provider: 'composio', outcome: 'unknown', providerCallId };
+      await prisma.appUseOutcome.create({ data: observation });
+      try {
+        await prisma.appUseResolution.create({ data: { eventId, action, evidence: 'receipt' } });
+        expect(await row()).toMatchObject({ ended: 1, failed: action === 'release' ? 1 : 0 });
+        await event('second', omar, { receipt: true });
+        await prisma.appUseOutcome.create({ data: { ...observation, eventId: `demand-${tag}-second` } });
+        expect(await row()).toMatchObject({ uses: 2, ended: 0, failed: 0 });
+      } finally {
+        await prisma.appUseResolution.deleteMany({ where: { eventId } });
+      }
+    });
+
+    it('keeps saved replies pending in demand until accounting confirms their disposition', async () => {
+      setAdapterForTests(fake());
+      await list();
+      asBoss();
+      await event('pending', sara, { receipt: true });
+      const eventId = `demand-${tag}-pending`;
+      await prisma.appUseOutcome.create({ data: { eventId, appKey: KEY, provider: 'composio', outcome: 'failed' } });
+      expect(await row()).toMatchObject({ ended: 0, failed: 0 });
+      try {
+        await prisma.appUseResolution.create({ data: { eventId, action: 'release', evidence: 'reply' } });
+        expect(await row()).toMatchObject({ ended: 1, failed: 1 });
+      } finally {
+        await prisma.appUseResolution.deleteMany({ where: { eventId } });
+      }
+    });
 
     it('counts uses, people, cost and failures exactly as the ledger has them, leaving free lookups and old days out', async () => {
       // The adapter is stated, never left to the environment: with Apps on, the picker lists the Apps and the use rows carry their names

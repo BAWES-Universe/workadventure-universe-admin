@@ -14,12 +14,13 @@ jest.mock('@/lib/meter', () => ({
 /** The cards' claimed attempts, by attempt id (what the bot server sends as the call id). */
 const attempts = new Map<string, unknown>();
 let repoKey: { keyCipher: string } | null = null;
+jest.mock('@/lib/app-use-accounting', () => ({ recordAppOutcome: jest.fn() }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     appConnection: { findFirst: jest.fn(async () => ({ id: 'c' })), findUnique: jest.fn(async () => null) },
     gitHubRepoKey: { findUnique: jest.fn(async () => repoKey), deleteMany: jest.fn(async () => ({ count: 0 })), count: jest.fn(async () => 0) },
     bot: { findUnique: jest.fn(async () => ({ roomId: null, ownerId: 'o', name: 'Builder' })) },
-    meterEvent: { deleteMany: jest.fn(async ({ where }: { where: { eventId: string } }) => ({ count: written.delete(where.eventId) ? 1 : 0 })) },
+    meterEvent: { findUnique: jest.fn(async ({ where }: { where: { eventId: string } }) => written.has(where.eventId) ? { id: where.eventId } : null) },
     botActionAttempt: { findUnique: jest.fn(async ({ where }: { where: { id: string } }) => attempts.get(where.id) ?? null) },
   },
 }));
@@ -45,6 +46,7 @@ import { gitHubToken } from '@/lib/github/connection';
 import { prisma } from '@/lib/db';
 import { encryptApiKey } from '@/lib/encryption';
 import { digestOf } from '@/lib/bot-actions';
+import { recordAppOutcome } from '@/lib/app-use-accounting';
 import { approvedCall, linkGitHub, WORKFLOW_CHECK_META_KEY } from '@/lib/github/link';
 import { setMergeWaitForTests, WORKFLOW_WORDS } from '@/lib/github/workflow-change';
 
@@ -67,10 +69,10 @@ const gitHub = (pr: 'changes' | 'same' | 'unsure' = 'same') =>
     if (url.endsWith('/git/ref/heads/main')) return json(200, { object: { sha: 'p' } });
     if (url.endsWith('/git/commits/p')) return json(200, { tree: { sha: 't' } });
     if (url.includes('/git/trees/t')) return json(200, { tree: [] });
-    if (url.endsWith('/git/trees') && method === 'POST') return json(201, { sha: 't2' });
-    if (url.endsWith('/git/commits') && method === 'POST') return json(201, { sha: 'c2' });
-    if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') return json(200, {});
-    if (url.endsWith('/git/refs') && method === 'POST') return json(201, { ref: 'refs/heads/feature' });
+    if (url.endsWith('/git/trees') && method === 'POST') return json(201, { sha: 'a'.repeat(40) });
+    if (url.endsWith('/git/commits') && method === 'POST') return json(201, { sha: 'c'.repeat(40) });
+    if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') return json(200, { ref: 'refs/heads/main', object: { sha: 'c'.repeat(40) } });
+    if (url.endsWith('/git/refs') && method === 'POST') return json(201, { ref: 'refs/heads/feature', object: { sha: 'p' } });
     if (url.endsWith('/pulls/7')) return json(200, { head: { sha: HEAD_SHA }, base: { ref: 'dev', sha: BASE_SHA }, merge_commit_sha: pr === 'unsure' ? null : MERGED, mergeable: pr === 'unsure' ? null : true });
     if (url.endsWith('/git/ref/heads/dev')) return json(200, { object: { sha: BASE_SHA } });
     // The pull request's own side: its merge base with the base tip (the same root as the head here)
@@ -85,7 +87,7 @@ const gitHub = (pr: 'changes' | 'same' | 'unsure' = 'same') =>
       if (tree[1] === '1'.repeat(40) || tree[1] === '2'.repeat(40)) return json(200, { sha: tree[1], truncated: false, tree: [{ path: '.github', mode: '040000', type: 'tree', sha: github }] });
       if (tree[1] === '3'.repeat(40) || tree[1] === '4'.repeat(40)) return json(200, { sha: tree[1], truncated: false, tree: [{ path: 'workflows', mode: '040000', type: 'tree', sha: tree[1] === '3'.repeat(40) ? '5'.repeat(40) : '6'.repeat(40) }] });
     }
-    if (url.endsWith('/pulls/7/merge') && method === 'PUT') return json(200, { merged: true, sha: 'm' });
+    if (url.endsWith('/pulls/7/merge') && method === 'PUT') return json(200, { merged: true, sha: MERGED });
     return json(404, { message: 'Not Found' });
   }) as unknown as typeof fetch & jest.Mock;
 
@@ -117,6 +119,7 @@ function card(id: string, params: { name: string; arguments: Record<string, unkn
 beforeEach(() => {
   setMergeWaitForTests(async () => undefined);
   written.clear();
+  jest.mocked(recordAppOutcome).mockClear();
   choices.clear();
   attempts.clear();
   repoKey = null;
@@ -146,9 +149,10 @@ describe('the stricter of the two choices wins', () => {
             ? WORKFLOW_WORDS.off('Builder')
             : 'Change workflow files asks first for Builder in GitHub, and this changes a workflow, so nothing was changed. Ask for it again: the person gets a card for it.',
         );
-        // Nothing was sent, and the call is let go so it can be asked again
+        // The guard stopped the write. The attempt keeps its ID.
         expect(sent(github)).toHaveLength(0);
-        expect(written.has(`github:b:m-${own}-${workflows}`)).toBe(false);
+        expect(written.has(`github:b:m-${own}-${workflows}`)).toBe(true);
+        expect(recordAppOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: `github:b:m-${own}-${workflows}`, outcome: 'failed' }));
       });
     }
   }
@@ -158,6 +162,8 @@ describe('the stricter of the two choices wins', () => {
     choices.set('github_change_workflows', 'rightAway');
     const github = gitHub();
     expect(resultOf(await call('own-off', github, WORKFLOW_COMMIT)).content[0].text).toContain('is off for Builder in GitHub');
+    expect(written.size).toBe(0);
+    expect(recordAppOutcome).not.toHaveBeenCalled();
     expect(sent(github)).toHaveLength(0);
   });
 
@@ -199,29 +205,45 @@ describe('a merge', () => {
     expect(JSON.parse(String((merge[1] as RequestInit).body))).toEqual({ merge_method: 'merge', sha: HEAD_SHA });
   });
 
-  it('lets the same call be tried again when GitHub turned the sign-in away while it was checked (nothing was sent)', async () => {
+  it('can finish the read-only workflow check after reconnecting', async () => {
     choices.set('github_change_workflows', 'off');
     const refused = jest.fn(async () => json(401, { message: 'Bad credentials' })) as unknown as typeof fetch & jest.Mock;
     const first = resultOf(await call('merge-401', refused, MERGE));
     expect(first.isError).toBe(true);
     expect(sent(refused)).toHaveLength(0);
-    // Reconnected: the same call id runs, it is not "already asked"
     const github = gitHub('same');
+    expect(written.size).toBe(0);
+    expect(recordAppOutcome).not.toHaveBeenCalled();
     expect(resultOf(await call('merge-401', github, MERGE)).isError).toBe(false);
+    expect(await call('merge-401', github, MERGE)).toEqual({ status: 'already_asked' });
     expect(sent(github).some(([url]) => String(url).endsWith('/merge'))).toBe(true);
   });
 
-  it('runs an approved workflow merge once after a sign-in GitHub turned away was put right, with the same card', async () => {
+  it('checks the original approval again after reconnecting and dispatches once even with concurrent retries', async () => {
     card('m-401', MERGE);
     const refused = jest.fn(async () => json(401, { message: 'Bad credentials' })) as unknown as typeof fetch & jest.Mock;
     expect(resultOf(await call('m-401', refused, MERGE)).isError).toBe(true);
     const github = gitHub('changes');
-    expect(resultOf(await call('m-401', github, MERGE)).isError).toBe(false);
-    expect(await call('m-401', github, MERGE)).toEqual({ status: 'already_asked' });
+    expect(recordAppOutcome).not.toHaveBeenCalled();
+    expect(resultOf(await call('m-unapproved', github, MERGE)).isError).toBe(true);
+    expect(sent(github)).toHaveLength(0);
+    const results = await Promise.all([call('m-401', github, MERGE), call('m-401', github, MERGE)]);
+    expect(results.map((result) => result.status).sort()).toEqual(['already_asked', 'done']);
+    expect(recordAppOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: 'github:b:m-401', outcome: 'ok' }));
     expect(sent(github).filter(([url]) => String(url).endsWith('/merge'))).toHaveLength(1);
   });
 
-  it('does not merge when the base it was judged on moved before the merge (GitHub can’t pin the base), and lets the call be asked again', async () => {
+  it('cannot use an expired approval after the previously inconclusive check completes', async () => {
+    card('waiting', MERGE);
+    expect(resultOf(await call('waiting', gitHub('unsure'), MERGE)).isError).toBe(true);
+    expect(written.size).toBe(0);
+    card('waiting', MERGE, { lease: -1 });
+    const github = gitHub('changes');
+    expect(resultOf(await call('waiting', github, MERGE)).isError).toBe(true);
+    expect(sent(github)).toHaveLength(0);
+  });
+
+  it('requires a fresh request when the base moves before the merge', async () => {
     const plain = gitHub('same');
     let baseReads = 0;
     const github = jest.fn(async (url: string, init?: RequestInit) => {
@@ -235,7 +257,9 @@ describe('a merge', () => {
     expect(moved.content[0].text).toBe(WORKFLOW_WORDS.moved);
     expect(sent(github)).toHaveLength(0);
     const again = gitHub('same');
-    expect(resultOf(await call('merge-moved', again, MERGE)).isError).toBe(false);
+    expect(await call('merge-moved', again, MERGE)).toEqual({ status: 'already_asked' });
+    expect(again).not.toHaveBeenCalled();
+    expect(resultOf(await call('merge-moved-fresh', again, MERGE)).isError).toBe(false);
     expect(sent(again).filter(([url]) => String(url).endsWith('/merge'))).toHaveLength(1);
   });
 
@@ -257,6 +281,18 @@ describe('a merge', () => {
 
 describe('a new branch', () => {
   const BRANCH = { name: 'github_create_branch', arguments: { repo: 'acme/tools', branch: 'feature' } };
+  it('keeps a write pending if GitHub acknowledges a different branch tip', async () => {
+    const plain = gitHub('same');
+    const github = jest.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/git/refs') && init?.method === 'POST') return json(201, { ref: 'refs/heads/feature', object: { sha: 'f'.repeat(40) } });
+      return plain(url, init);
+    }) as unknown as typeof fetch & jest.Mock;
+    expect(resultOf(await call('bad-tip', github, BRANCH)).isError).toBe(true);
+    expect(recordAppOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: 'github:b:bad-tip', outcome: 'unknown' }));
+    expect(await call('bad-tip', github, BRANCH)).toEqual({ status: 'already_asked' });
+    expect(sent(github)).toHaveLength(1);
+  });
+
   it('is not made when the default branch it was compared with moved before it is made', async () => {
     const plain = gitHub('same');
     let tipReads = 0;
@@ -271,7 +307,9 @@ describe('a new branch', () => {
     expect(resultOf(await call('branch-moved', github, BRANCH)).content[0].text).toBe(WORKFLOW_WORDS.moved);
     expect(sent(github)).toHaveLength(0);
     const again = gitHub('same');
-    expect(resultOf(await call('branch-moved', again, BRANCH)).isError).toBe(false);
+    expect(await call('branch-moved', again, BRANCH)).toEqual({ status: 'already_asked' });
+    expect(again).not.toHaveBeenCalled();
+    expect(resultOf(await call('branch-moved-fresh', again, BRANCH)).isError).toBe(false);
     expect(sent(again).filter(([url]) => String(url).endsWith('/git/refs'))).toHaveLength(1);
   });
 });
@@ -387,7 +425,7 @@ describe('the card that said yes', () => {
 });
 
 describe('a card lookup that fails', () => {
-  it('lets the call go (nothing was sent), so the same call can be asked again once the database is back', async () => {
+  it('can check the same still-valid card after a transient lookup failure, then dispatches once', async () => {
     card('db-down', WORKFLOW_COMMIT);
     (prisma.botActionAttempt.findUnique as jest.Mock).mockImplementationOnce(async () => {
       throw new Error('database unavailable');
@@ -395,7 +433,12 @@ describe('a card lookup that fails', () => {
     const github = gitHub();
     await expect(call('db-down', github, WORKFLOW_COMMIT)).rejects.toThrow('database unavailable');
     expect(sent(github)).toHaveLength(0);
+    expect(written.size).toBe(0);
+    expect(recordAppOutcome).not.toHaveBeenCalled();
     expect(resultOf(await call('db-down', github, WORKFLOW_COMMIT)).isError).toBe(false);
+    expect(await call('db-down', github, WORKFLOW_COMMIT)).toEqual({ status: 'already_asked' });
+    expect(recordAppOutcome).toHaveBeenCalledTimes(1);
+    expect(recordAppOutcome).toHaveBeenCalledWith(expect.objectContaining({ eventId: 'github:b:db-down', outcome: 'ok' }));
   });
 });
 
@@ -406,6 +449,7 @@ describe('check mode (the gate, before its card)', () => {
     const github = gitHub();
     expect(await metaOf(github, WORKFLOW_COMMIT)).toEqual({ ask: true });
     expect(await metaOf(github, CODE_COMMIT)).toEqual({ ask: false });
+    expect(recordAppOutcome).not.toHaveBeenCalled();
     expect(sent(github)).toHaveLength(0);
     expect(written.size).toBe(0);
   });

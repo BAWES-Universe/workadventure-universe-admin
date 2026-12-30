@@ -11,6 +11,7 @@ import { endApprovalsForServers } from '@/lib/bot-actions';
 import { ownsBrick } from '@/lib/brick';
 import { addNotice } from '@/lib/notices';
 import { botUniverseId, recordUse } from '@/lib/app-uses';
+import { reserveOwnAppUse } from '@/lib/app-use-accounting';
 import { isAppLendable } from '@/lib/app-lendable';
 import { getManagedConnection, managesConnection } from '@/lib/app-team-access';
 import { findUserByIdentifier } from '@/lib/user-identifier';
@@ -91,6 +92,8 @@ export interface AppUseVerdict {
   viaConnection: boolean;
   /** True when the app was made through the ready-made adapter: its use is paid by the universe, not the person (the meter's payer). */
   readyMade?: boolean;
+  /** This tool call has a new meter line. Its outcome goes back under the same bot, server and call id. */
+  ownUse?: true;
   /** Who pays for this use: a person's own app lent to a universe is the lender's; a universe's own app is counted for that universe. */
   paidBy?: { kind: 'person'; personId: string } | { kind: 'universe'; universeId: string };
   /** Set when this is someone else asking a Brick for a job its owner shared (game #2006): the names of the fields that may come back, null for the whole answer. */
@@ -109,15 +112,20 @@ export const useCheckSchema = z
     requesterKey: z.string().trim().min(1).max(400).optional(),
     /** The Brick is working for its owner on its own, such as a goal they set (game #2002): no one else is asking. */
     forOwner: z.boolean().optional(),
-    /** Required for a lent or a universe's own app (a use without it is refused as `incomplete`): the bot server's id for this call, so "uses a day" counts a retry once. */
+    /** Stable for a single tool execution, also required for a lent or universe app's daily count. */
     callId: z.string().trim().min(1).max(200).optional(),
+    /** Unique to this permission request. A lost reply can be withdrawn before dispatch. */
+    attemptId: z.string().uuid().optional(),
     /** Required for a lent app (a use without it is refused as `incomplete`): which heading the tool falls under, so what the lender allowed is held at every use. */
     heading: z.enum(HEADINGS).optional(),
-    /** Someone else asking a Brick for a job its owner shared (game #2006): the tool by its name in the app, and the names (never the values) of the inputs the ask carries. Both are required, else the ask is refused as `incomplete`. */
+    /** Executions name their tool. Shared jobs also send the input names, never their values. */
     tool: z.string().trim().min(1).max(255).optional(),
     argumentNames: z.array(z.string().max(200)).max(100).optional(),
   })
   .strict();
+
+type UseLend = { id: string; connectionId: string; universeId: string; lentById: string | null; usesPerDay: number | null };
+class DuplicateOwnUse extends Error {}
 
 /**
  * May this app be used right now, for this request? Called by the bot server on EVERY use of an app, not once per chat, so a
@@ -138,9 +146,58 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     include: { connection: true, bot: { select: { roomId: true, ownerId: true, deletedAt: true } } },
   });
   if (!row) return null;
-  if (!row.connectionId) return { allowed: row.enabled, ...(row.enabled ? {} : { reason: 'off' as const }), viaConnection: false };
-  const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection: true });
   const connection = row.connection;
+  const viaConnection = !!row.connectionId;
+  const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection });
+  // Only a named tool on an MCP link has its own execution here. Listings and the separate ready-made, GitHub,
+  // key and shared-job paths never open a second meter line.
+  const own = !!input.tool && (!viaConnection || (connection?.kind === 'mcp' && (connection.source === 'link' || connection.source === 'listed')));
+  const allow = async (verdict: AppUseVerdict, room?: { universeId: string; lend?: UseLend }): Promise<AppUseVerdict> => {
+    if (!own && !room) return verdict;
+    const { callId, tool } = input;
+    if (!callId) return refuse('incomplete');
+    const reserve = async (tx?: Prisma.TransactionClient) => {
+      const paidBy = verdict.paidBy;
+      const reserved = await reserveOwnAppUse({
+        botId, serverId, callId, tool, attemptId: input.attemptId,
+        brick: row.bot.roomId === null,
+        connectionId: row.connectionId,
+        credentialOwnerId: connection ? connection.connectedById ?? connection.ownerId : row.connectedById,
+        payerPersonId: paidBy ? (paidBy.kind === 'person' ? paidBy.personId : null) : row.bot.ownerId,
+        payerUniverseId: paidBy?.kind === 'universe' ? paidBy.universeId : null,
+      }, tx);
+      if (!reserved) throw new DuplicateOwnUse();
+    };
+    try {
+      if (room && connection) {
+        const { universeId, lend } = room;
+        const outcome = await recordUse({ connectionId: connection.id, universeId, botId, callId, limit: lend?.usesPerDay ?? null, serverId, lend: !!lend }, own ? reserve : undefined);
+        if (outcome === 'gone' || outcome === 'off') return refuse(outcome);
+        if (outcome === 'limit_reached') {
+          if (lend) await tellLenderOfLimit(lend, connection.name);
+          return refuse('limit_reached');
+        }
+        if (own && outcome === 'again') return refuse('already_asked');
+      } else if (own) await reserve();
+      return own ? { ...verdict, ownUse: true } : verdict;
+    } catch (error) {
+      if (error instanceof DuplicateOwnUse) return refuse('already_asked');
+      // Database errors can contain part of the request. Log only which operation failed.
+      console.error('[AppConnection] Could not reserve the App call. Execution refused.');
+      return refuse('busy');
+    }
+  };
+
+  if (!viaConnection) {
+    if (!row.enabled) return refuse('off');
+    if (row.bot.deletedAt !== null) return refuse('gone');
+    if (own && row.bot.roomId !== null) {
+      const universeId = await botUniverseId(botId);
+      if (!universeId) return refuse('gone');
+      return allow({ allowed: true, viaConnection, paidBy: { kind: 'universe', universeId } });
+    }
+    return allow({ allowed: true, viaConnection });
+  }
   if (!connection) return refuse('gone');
   // The team paused Apps: a use (it has a call id) is refused before anything is counted or sent. Listing what an App can do is not a use.
   if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
@@ -156,10 +213,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     if (connection.universeId) {
       if (connection.universeId !== universeId) return refuse('gone');
       if (!row.enabled) return refuse('off');
-      const recorded = await recordUse({ connectionId: connection.id, universeId, botId, callId: input.callId, limit: null, serverId: row.id });
-      if (recorded === 'gone') return refuse('gone');
-      if (recorded === 'off') return refuse('off');
-      return { allowed: true, viaConnection: true, paidBy: { kind: 'universe', universeId } };
+      return allow({ allowed: true, viaConnection, paidBy: { kind: 'universe', universeId } }, { universeId });
     }
     const lend = await prisma.appLend.findUnique({ where: { connectionId_universeId: { connectionId: connection.id, universeId } } });
     if (!lend || !connection.ownerId) return refuse('gone');
@@ -170,15 +224,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
     if (!input.heading) return refuse('incomplete');
     const things = Array.isArray(lend.things) ? (lend.things as unknown[]) : null;
     if (things && !things.includes(input.heading)) return refuse('not_lent');
-    const outcome = await recordUse({ connectionId: connection.id, universeId, botId, callId: input.callId, limit: lend.usesPerDay, serverId: row.id, lend: true });
-    // Taken back while this check was waiting: nothing is recorded, and nothing is let through
-    if (outcome === 'gone') return refuse('gone');
-    if (outcome === 'off') return refuse('off');
-    if (outcome === 'limit_reached') {
-      await tellLenderOfLimit(lend, connection.name);
-      return refuse('limit_reached');
-    }
-    return { allowed: true, viaConnection: true, paidBy: { kind: 'person', personId: lend.lentById ?? connection.ownerId } };
+    return allow({ allowed: true, viaConnection, paidBy: { kind: 'person', personId: lend.lentById } }, { universeId, lend });
   }
 
   if (!connection.ownerId || !ownsBrick(row.bot, connection.ownerId)) return refuse('gone');
@@ -187,9 +233,9 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   // off here and nothing is sent to it or paid for, whatever a bot server that does not read `ownCopyServerId` asks
   if (connection.source === 'ready_made' && ownCopyOf(await ownGrantsOf(botId, (own) => connectedState(own).connected), { key: connection.providerToolkit, name: connection.name })) return refuse('off');
   const allowed: AppUseVerdict = { allowed: true, viaConnection: true, ...(connection.source === 'ready_made' || connection.source === 'github' ? { readyMade: true } : {}) };
-  if (input.forOwner === true) return allowed;
+  if (input.forOwner === true) return allow(allowed);
   const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey) : null;
-  if (asker && !asker.isGuest && asker.id === connection.ownerId) return allowed;
+  if (asker && !asker.isGuest && asker.id === connection.ownerId) return allow(allowed);
   // Someone else (or nobody we can name): only a job the owner chose to share, and only inside what they picked (game #2006). A
   // grant with no share, and an app signed in as the person, stay "not the owner's use", exactly as before.
   if (!isAppShareable(connection)) return refuse('not_owner');
@@ -201,7 +247,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
 }
 
 /** The lender is told once a day that today's uses ran out, with what they need to change the limit. Never throws. */
-async function tellLenderOfLimit(lend: { id: string; connectionId: string; universeId: string; lentById: string | null; usesPerDay: number | null }, appName: string): Promise<void> {
+async function tellLenderOfLimit(lend: UseLend, appName: string): Promise<void> {
   if (!lend.lentById) return;
   try {
     const universe = await prisma.universe.findUnique({ where: { id: lend.universeId }, select: { name: true } });

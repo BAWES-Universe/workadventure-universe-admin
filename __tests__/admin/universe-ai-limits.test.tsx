@@ -15,8 +15,9 @@ import { SERVER_LIMITS_RECOMMENDED } from '@/lib/bot-limit-values';
 import { VOICE_LIMITS_RECOMMENDED } from '@/lib/voice-limit-values';
 
 // What /api/admin/instant says for two of its limits: money held in millionths of a dollar, shares in hundredths of a percent
-const instant: { on?: boolean; goodwillMaxMicros?: number | null; markupBps?: number | null; maxRunsPerQuestion?: number | null } = {};
+const instant: { on?: boolean; goodwillMaxMicros?: number | null; markupBps?: number | null; maxRunsPerQuestion?: number | null; ceiling?: boolean; collisions?: { days: number; recent: number; total: number } } = {};
 const instantViews = () => ({
+  ...(instant.ceiling ? { exposureCeilingMicros: { value: 200_000_000, range: { min: 0, max: 1_000_000_000_000 }, recommended: null, label: 'Most Instant may owe the provider in a month', hint: 'Held and charged.', unit: 'micros', required: true } } : {}),
   goodwillMaxMicros: { value: instant.goodwillMaxMicros ?? null, range: { min: 0, max: 1_000_000_000 }, recommended: null, label: 'Most one give-back may be', hint: 'Empty: nothing is given back for “Didn’t work”.', unit: 'micros', required: false },
   markupBps: { value: instant.markupBps ?? null, range: { min: 0, max: 100_000 }, recommended: null, label: 'Added to Composio’s charge for what the person pays', hint: 'In hundredths of a percent.', unit: 'bps', required: false },
   maxRunsPerQuestion: { value: instant.maxRunsPerQuestion === undefined ? 8 : instant.maxRunsPerQuestion, range: { min: 1, max: 1000 }, recommended: null, label: 'Most research runs for one question', hint: 'Empty: no bound per question.', unit: 'count', required: false },
@@ -33,7 +34,7 @@ function answer(limits = SERVER_LIMITS_RECOMMENDED, voice = VOICE_LIMITS_RECOMME
     // Instant Apps' limits (spec v3 O2) come from their own route
     if (url === '/api/admin/instant') {
       if (init?.method === 'PATCH') Object.assign(instant, JSON.parse(String(init.body)));
-      return Promise.resolve({ ok: instant.on !== false, status: instant.on !== false ? 200 : 404, json: () => Promise.resolve({ limits: instantViews() }) });
+      return Promise.resolve({ ok: instant.on !== false, status: instant.on !== false ? 200 : 404, json: () => Promise.resolve({ limits: instantViews(), exposure: { usedMicros: 50_000_000 }, ...(instant.collisions ? { receiptCollisions: instant.collisions } : {}) }) });
     }
     // The voice limits (#792) are read and saved on their own route
     if (url === '/api/admin/voice-limits') {
@@ -275,6 +276,25 @@ describe('Universe AI limits', () => {
     await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => url === '/api/admin/meter-settings' && init?.method === 'PATCH')).toBe(true));
     const patch = fetchMock.mock.calls.find(([url, init]) => url === '/api/admin/meter-settings' && init?.method === 'PATCH')!;
     expect(JSON.parse(String(patch[1].body))).toEqual({ memberAllowanceMicros: 7_500_000 });
+  });
+
+  it('shows how many provider receipts matched two calls under the Instant ceiling, from the answer the admin route gives (D12 Add 2)', async () => {
+    instant.ceiling = true;
+    instant.collisions = { days: 30, recent: 2, total: 5 };
+    answer();
+    render(<UniverseAiLimits />);
+    const row = await screen.findByTestId('limit-exposureCeilingMicros');
+    await waitFor(() => expect(row.textContent).toContain('2 receipts matched two calls in the last 30 days (5 in all). Admins are alerted at the first one each day, with one summary of the rest.'));
+    expect(row.textContent).toContain('Used $50.00 of $200.00 this month');
+  });
+
+  it('says nothing about receipts when the admin route does not give a count', async () => {
+    instant.ceiling = true;
+    answer();
+    render(<UniverseAiLimits />);
+    const row = await screen.findByTestId('limit-exposureCeilingMicros');
+    await waitFor(() => expect(row.textContent).toContain('Used $50.00 of $200.00 this month'));
+    expect(row.textContent).not.toContain('matched two calls');
   });
 
   it('lets a 0 typed into Other be saved where the limit’s own range starts at 0, and not an empty one', async () => {

@@ -1,4 +1,5 @@
 import { AdapterError, type SetupField, type KeyField, type ProviderAppDetail, type AppLink, type ConnectStart, type InstantAdapter, type InstantCall, type InstantLog, type LinkAnswer, type ProviderAction, type ReadyMadeAdapter, type UseResult, type WorkbenchAdapter, type WorkbenchRun } from '@/lib/app-adapter/types';
+import { receiptId } from '@/lib/app-adapter/link-json';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 import { INSTANT_ACCOUNT, readInstantCharge } from '@/lib/instant/values';
 
@@ -18,8 +19,8 @@ import { INSTANT_ACCOUNT, readInstantCharge } from '@/lib/instant/values';
  *    GET /auth_configs?toolkit_slug&is_composio_managed, or made with POST /auth_configs { toolkit: { slug } } (its default is
  *    Composio-managed auth), so nobody registers anything with Google or others and nothing needs setting up.
  *
- * The key is sent on every call to a person's app link too (it answers 401 without it), by Orbit alone (callLink). A 429 is asked again
- * after the wait the provider names (its limit is 2,000 calls a minute for the account).
+ * The key is sent on every call to a person's app link too (it answers 401 without it), by Orbit alone (callLink).
+ * Tool execution is single-attempt, even after a 429. Reads can wait and try again.
  *
  * INSTANT: an Instant tool runs on the provider's own accounts and is charged to OUR prepaid balance, and the provider's session has
  * no dollar cap. So every session made here says `instant: false` out loud (a session that says nothing lets Instant run the day
@@ -61,7 +62,7 @@ export interface ComposioOptions {
   checkFileUrl?: (url: string) => Promise<boolean>;
 }
 
-/** The provider allows 2,000 calls a minute for the whole account: a refused call is asked again after the wait it names, a few times. */
+/** Bound the retries and wait for requests that may be repeated after a rate limit. */
 const RETRIES = 3;
 const MAX_WAIT_MS = 5_000;
 
@@ -184,11 +185,10 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const linkHosts = new Set([new URL(base).hostname]);
 
-  /** Sends one request, and again after the provider's own wait when it says too many (429). */
-  async function send(url: string, init: () => RequestInit): Promise<Response> {
+  async function send(url: string, init: () => RequestInit, retryRateLimit = true): Promise<Response> {
     for (let attempt = 0; ; attempt += 1) {
       const response = await doFetch(url, init());
-      if (response.status !== 429 || attempt >= RETRIES) return response;
+      if (!retryRateLimit || response.status !== 429 || attempt >= RETRIES) return response;
       const asked = Number(response.headers?.get?.('retry-after'));
       await sleep(Math.min(MAX_WAIT_MS, Number.isFinite(asked) && asked > 0 ? asked * 1000 : 1_000 * (attempt + 1)));
     }
@@ -720,7 +720,7 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         body: JSON.stringify(message),
         signal: AbortSignal.timeout(30_000),
         redirect: 'error',
-      }));
+      }), message.method !== 'tools/call');
       return {
         status: response.status,
         contentType: response.headers?.get?.('content-type') ?? null,
@@ -733,12 +733,26 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
       void toolkit;
       // An App that needs no sign-in has no account to name; any other run without one is refused (the provider would pick an account of its own)
       if (!providerAccountId && !noAccount) throw new AdapterError('provider', 'A tool run needs the connected account it is for');
-      const json = await call(`/tools/execute/${encodeURIComponent(tool)}`, {
-        user_id: person,
-        ...(providerAccountId ? { connected_account_id: providerAccountId } : {}),
-        arguments: args,
+      // No provider idempotency guarantee. A lost answer may still mean the action took effect.
+      const response = await doFetch(`${base}/tools/execute/${encodeURIComponent(tool)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': options.apiKey },
+        body: JSON.stringify({
+          user_id: person,
+          ...(providerAccountId ? { connected_account_id: providerAccountId } : {}),
+          arguments: args,
+        }),
+        signal: AbortSignal.timeout(30_000),
+        redirect: 'error',
       });
-      return { ok: json.successful === true, data: json.data ?? null, error: str(json.error), providerCallId: str(json.log_id) };
+      const json: unknown = await response.json().catch(() => null);
+      const providerCallId = isObject(json) ? receiptId(json.log_id) : null;
+      if (!response.ok && !providerCallId) throw new AdapterError('provider', `Provider answered ${response.status}`, response.status);
+      if (response.status !== 200 || !isObject(json) || typeof json.successful !== 'boolean'
+          || (json.successful && json.error != null && json.error !== '')) {
+        return { ok: false, data: null, error: null, providerCallId, unknown: true };
+      }
+      return { ok: json.successful, data: json.data ?? null, error: str(json.error), providerCallId };
     },
 
     /**

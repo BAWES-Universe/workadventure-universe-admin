@@ -133,6 +133,37 @@ main().catch((error) => {
 });
 ```
 
+## App receipts, sharing and usage (ships with the Apps changes)
+
+`20261229100000_app_use_receipts` adds a nullable receipt ID and its lookup index on `app_use_outcomes` plus an independent table for final settlements and releases. The migration rolls back on a five-second lock timeout. Confirm rollback before resolving a failed migration as rolled back and retrying it. Historical failures remain unchanged.
+
+
+**The 5 s lock timeout of the App accounting migrations.** `20261229100000_app_use_receipts` adds a column and an index on `app_use_outcomes` and `20261229102000_instant_meter_corrections` adds a table with a foreign key to `meter_events`, the table every reply, App use and computer minute writes to; that key takes a SHARE ROW EXCLUSIVE lock on it, so a long transaction there would make the deploy wait with no end while every new meter write queued behind it. Each runs in one transaction that begins with `SET LOCAL lock_timeout = '5s'` (as `20261217090000_daily_publishing` and `20261217100000_brick_usage_requests` do). When one cannot get its lock in 5 s the deploy fails before it changes anything: run `prisma migrate resolve --rolled-back 20261229102000_instant_meter_corrections` (or `20261229100000_app_use_receipts`), then deploy again in a quieter moment. `20261229101000_app_use_withdrawals` and `20261229103000_app_use_collisions` each create one table that points at nothing and need no limit (`20261229103000_app_use_collisions` also adds an index on its own new table). `__tests__/migrations/app-accounting-lock-limit.test.ts` keeps this true.
+
+
+**The index of `20261229100000_app_use_receipts` blocks writes to `app_use_outcomes` while it builds.** It is one row per App run, and the build is not concurrent, because it sits in the same transaction as the column. Measured on a copy with 200,000 outcome rows: 0.14 s. Count the rows before the deploy (`SELECT count(*) FROM app_use_outcomes`); at that size, or ten times it, the writes that wait are App outcome writes only, for a second or two. A table that is far larger than that (a count in the tens of millions) is the one case for building the index `CONCURRENTLY` in a migration of its own with no `BEGIN`, as `20261119090001_page_order_intents_wish_index` does; none is expected.
+
+
+**Two calls that share one provider receipt stay held for the rest of their month, and nobody is told.** When a second call stores a receipt that another call already holds, neither can be tied to the provider's log any more, so a release that rested only on that log is withdrawn and both holds keep the member's room until the month ends (the sum is by the use's own month). It is safe and bounded and no money moves, but nothing shows it. To see them: `SELECT provider_call_id, count(*) FROM app_use_outcomes WHERE provider_call_id IS NOT NULL GROUP BY 1 HAVING count(*) > 1`. The per-person "Chat and voice" cost in the admin still includes released App holds on purpose: it shows what was spent, not the member's room.
+
+
+**Cost of the spending check.** The check that runs under the global `app-use:cap` lock on every paid App call now also looks up each hold's resolution. Measured on a copy with 1,000,000 meter lines, 200,000 of them App holds in one month and 200,000 outcomes (plans use the indexes; no sequential scan): about 0.9 s a check against about 0.1 s before the change, and it grows with the number of App holds in the month. The checks run one at a time, so at that size paid App calls would be admitted about one a second. The cost is one indexed lookup per hold, so it grows in step with the month's holds; I did not measure smaller months. Measure the month's count (`SELECT count(*) FROM meter_events WHERE kind = 'app_use' AND route = 'app' AND occurred_at >= date_trunc('month', now())`) before the cutover.
+
+
+`20261229101000_app_use_withdrawals` adds a table of withdrawn permission request IDs. When a Brick receives no permission reply and sends nothing to the App, the withdrawal either releases that exact reservation or prevents its late arrival. Other attempts keep their own outcomes. Preserve the table on rollback.
+
+
+`20261229102000_instant_meter_corrections` adds complete, dated Instant corrections and the `current_meter_events` view. The base event retains its original price and fee snapshot. Reports, receipts and spend totals read the latest correction at the original use date.
+
+
+**App accounting requires a coordinated cutover.** Apply the four migrations `20261229100000_app_use_receipts`, `20261229101000_app_use_withdrawals`, `20261229102000_instant_meter_corrections` and `20261229103000_app_use_collisions` before deploying the new Orbit. Drain App traffic, in-flight jobs and live meter readers and writers before replacing Orbit. Replace every Orbit instance, then game, before resuming traffic. Verify the new readers use provider exposure for the monthly ceiling, apply releases to member allowances, and reject a repeated own-connection call ID. A game server must receive an explicit reservation for a direct call.
+
+
+**A provider receipt that matched two calls is counted, shown and alerted.** A provider receipt id should name one call, so a shared one points to a provider or matching fault. Each observation that finds one is kept as its own row in `app_use_collisions` (`20261229103000_app_use_collisions`), never as an edit of an existing row. The earlier call whose release rested on that receipt alone goes back on hold and its person is shown one dated line in Usage, in plain words, with no notification: "Given back, now being checked again. Nothing more is taken from you while we check." Nothing is taken from them for the time it takes. The technical reason is only on the admin screen: the count is on the Instant ceiling row of the Limits page. Admins are alerted once at the first collision of a UTC day (Sentry, area `apps`, step `receipt_collision`) and sent one summary of the rest of that day once it is over (step `receipt_collision_summary`), both from the Instant sweep and retried until Sentry confirms. To list every one: `SELECT event_id, provider, recorded_at, alerted_at FROM app_use_collisions ORDER BY recorded_at DESC`.
+
+
+After the first new reservation or correction, older binaries are unsafe against live data. They ignore provider exposure and member releases and can authorize a duplicate dispatch. Keep both services on compatible builds and roll forward for code repairs. Use an isolated offline copy for older diagnostic binaries. Keep them off live reports, meter reads, settlement writers and job queues even while App traffic is drained. They read original Instant costs without later corrections. Retain all four migrations and the complete history. Before resuming, restore compatible versions, check pending receipts and shared job dispositions, and repeat the three checks above. Never replay an uncertain execution.
+
 ## Superseded: `20261119135000_app_key_holds` (NOT shipped)
 
 The standalone #1013 branch (commit `13cec427`) added a table `app_key_holds`: one row per try on a key form, expiring by itself. The release does not use it.
@@ -647,6 +678,10 @@ the statements it sends keep working against the new columns, which are all null
 271. `20261227140400_nearby_shared_listed_file_index`
 272. `20261227145000_brick_run_told_event`
 273. `20261227150000_bot_file_removal_lists_end`
+274. `20261229100000_app_use_receipts`
+275. `20261229101000_app_use_withdrawals`
+276. `20261229102000_instant_meter_corrections`
+277. `20261229103000_app_use_collisions`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.

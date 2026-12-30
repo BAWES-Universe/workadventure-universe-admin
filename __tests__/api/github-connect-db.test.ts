@@ -353,13 +353,13 @@ run('Connect GitHub for Bricks, in a real database', () => {
     const ran = await (await send({ jsonrpc: '2.0', id: '2', method: 'tools/call', params: { name: 'github_whoami', arguments: {} } }, 'call-1')).json();
     expect(JSON.parse(JSON.parse(ran.body).result.content[0].text)).toMatchObject({ login: 'sara-gh' });
     expect((calls[0].init.headers as Record<string, string>).Authorization).toBe('Bearer ghu_first');
-    // A look changes nothing, so the same call may run again; a change runs once
-    expect((await send({ jsonrpc: '2.0', id: '2', method: 'tools/call', params: { name: 'github_whoami', arguments: {} } }, 'call-1')).status).toBe(200);
+    // Every call that was sent is recorded once, a look too: the same call id never reaches GitHub or the books a second time
+    expect((await send({ jsonrpc: '2.0', id: '2', method: 'tools/call', params: { name: 'github_whoami', arguments: {} } }, 'call-1')).status).toBe(409);
     const openIssue = { jsonrpc: '2.0', id: '4', method: 'tools/call', params: { name: 'github_create_issue', arguments: { repo: 'acme/tools', title: 'Broken' } } };
     expect((await send(openIssue, 'call-3')).status).toBe(200);
     expect((await send(openIssue, 'call-3')).status).toBe(409);
     expect(calls.filter((call) => call.key.startsWith('POST')).length).toBe(1);
-    expect(await prisma.meterEvent.count({ where: { eventId: { startsWith: `github:${saraBrick}:` } } })).toBe(1);
+    expect(await prisma.meterEvent.count({ where: { eventId: { startsWith: `github:${saraBrick}:` } } })).toBe(2);
     // Only its owner's Brick, and only tools it has
     expect((await send({ jsonrpc: '2.0', id: '3', method: 'tools/call', params: { name: 'something_else', arguments: {} } }, 'call-2')).status).toBe(400);
   });

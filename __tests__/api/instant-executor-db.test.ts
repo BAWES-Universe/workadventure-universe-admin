@@ -7,6 +7,22 @@ import type { Prisma } from '@prisma/client';
 import { NextRequest } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 
+async function currentEvent(runId: string) {
+  const eventId = `instant:${runId}`;
+  const original = await prisma.meterEvent.findUnique({ where: { eventId } });
+  if (!original) return null;
+  const rows = await prisma.$queryRaw<{ detail: Prisma.JsonValue; costMicros: bigint | null; basis: string }[]>`
+    SELECT detail, cost_micros AS "costMicros", basis FROM current_meter_events WHERE event_id = ${eventId}`;
+  expect(rows).toHaveLength(1);
+  return { ...original, ...rows[0] };
+}
+
+async function requiredEvent(runId: string) {
+  const event = await currentEvent(runId);
+  if (!event) throw new Error('Expected an Instant event');
+  return event;
+}
+
 const mockSession: { current: { id: string } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockSession.current) }));
 jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn(), captureException: jest.fn(), addBreadcrumb: jest.fn(), withScope: jest.fn() }));
@@ -21,6 +37,10 @@ import { customerAmountOf, instantReportingGaps, instantRunsUnsettled, reportIns
 import { denyInstantOnSessions } from '@/lib/instant/sessions';
 import { admitInstantTool, instantCallFeeMicros } from '@/lib/instant/values';
 import { instantRulesAndReceipts } from '@/lib/instant/rules-and-receipts';
+import { costsReport } from '@/lib/meter-costs';
+import { personUsage } from '@/lib/meter-person';
+import { currentEnvelope } from '@/lib/meter-allowance';
+import { demandReport } from '@/lib/app-demand';
 import { proposeRule } from '@/lib/spend-rules';
 import { activityFor, closeReceipt, openReceipt, settleCheckingReceipts } from '@/lib/task-receipts';
 import { dollars } from '@/lib/task-receipt-words';
@@ -340,7 +360,7 @@ run('the bounded Instant executor, in a real database', () => {
       await prisma.$executeRawUnsafe(`ALTER TABLE meter_events ADD CONSTRAINT instant_event_refused CHECK (event_id NOT LIKE 'instant:%') NOT VALID`);
       return () => prisma.$executeRawUnsafe('ALTER TABLE meter_events DROP CONSTRAINT IF EXISTS instant_event_refused');
     }
-    const eventOf = async (runId: string) => prisma.meterEvent.findUnique({ where: { eventId: `instant:${runId}` } });
+    const eventOf = async (runId: string) => currentEvent(runId);
     const customerOf = (event: { detail: unknown } | null) => (event?.detail as { customerMicros?: number | null } | null)?.customerMicros;
 
     it('a run settled while its usage event was refused gets the event from the sweep, with its own day, person and amounts; mending it again changes nothing and asks nobody for anything', async () => {
@@ -403,7 +423,10 @@ run('the bounded Instant executor, in a real database', () => {
       expect(Number((await eventOf(row.id))?.costMicros)).toBe(7_000 + FEE);
       expect(await instantReportingGaps()).toMatchObject({ missing: 0, wrong: 0 });
       // An event written the old way (the worked-out amount) is found and corrected, and keeps what it said
-      await prisma.meterEvent.update({ where: { eventId: `instant:${row.id}` }, data: { detail: { ...((await eventOf(row.id))?.detail as object), customerMicros: 7_700 } } });
+      const confirmed = await requiredEvent(row.id);
+      await prisma.instantMeterCorrection.create({ data: {
+        eventId: confirmed.eventId, costMicros: confirmed.costMicros!, basis: confirmed.basis, detail: { ...(confirmed.detail as object), customerMicros: 7_700 },
+      } });
       expect(await instantReportingGaps()).toMatchObject({ missing: 0, wrong: 1 });
       const calls = [f.funds.reserve.mock.calls.length, f.funds.settle.mock.calls.length, f.funds.release.mock.calls.length, p.instant.run.mock.calls.length];
       const swept = await sweepInstant({ funds: f.funds, adapter: p.adapter });
@@ -416,6 +439,48 @@ run('the bounded Instant executor, in a real database', () => {
       expect(await eventOf(row.id)).toEqual(fixed);
       expect([f.funds.reserve.mock.calls.length, f.funds.settle.mock.calls.length, f.funds.release.mock.calls.length, p.instant.run.mock.calls.length]).toEqual(calls);
       expect(await prisma.meterEvent.count({ where: { personId: sara } })).toBe(1);
+    });
+
+    it('appends complete snapshots for late costs and receipts without rewriting the first use, even when times go backwards', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const eventId = `instant:${row.id}`;
+      const original = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId } });
+      const first = await requiredEvent(row.id);
+      expect(original.detail).toMatchObject({ fees: { app: { micros: null } } });
+      expect(first.detail).toMatchObject({ fees: { app: { micros: Number(row.customerMicros) } } });
+      const now = original.occurredAt;
+      const totals = async () => {
+        const instant = (await costsReport(now, now, now)).goes.find((line) => line.key === 'instant');
+        const demand = (await demandReport(1, now)).totals;
+        return { instant: instant?.ourMicros, uses: instant?.uses, demand: demand.costMicros, count: demand.uses,
+          member: (await personUsage(sara, now)).chatWeekMicros, envelope: (await currentEnvelope(now)).chatMicros };
+      };
+      const initial = await totals();
+      const start = await prisma.instantMeterCorrection.count({ where: { eventId } });
+      for (let n = 0; n < 7; n++) {
+        const cost = BigInt(9000 + Math.min(n, 5));
+        await prisma.instantRun.update({ where: { id: row.id }, data: { providerMicros: cost, providerLogId: `new-log-${n}` } });
+        expect(await instantReportingGaps()).toMatchObject({ wrong: 1 });
+        const now = new Date(1_000_000 - n);
+        expect((await Promise.all([reportInstantRun(row, now), reportInstantRun(row, now)])).sort()).toEqual(['corrected', 'same']);
+        const current = await requiredEvent(row.id);
+        expect(current.costMicros).toBe(cost);
+        expect(current.detail).toMatchObject({ providerCallId: `new-log-${n}`, fees: { provider: { micros: Number(cost) } } });
+        expect(current.occurredAt).toEqual(original.occurredAt);
+      }
+      const history = await prisma.instantMeterCorrection.findMany({ where: { eventId }, orderBy: { id: 'asc' } });
+      const delta = 9005 - Number(first.costMicros);
+      expect(await totals()).toEqual({ instant: Number(initial.instant) + delta, uses: initial.uses,
+        demand: initial.demand + delta, count: initial.count, member: initial.member + delta, envelope: initial.envelope + delta });
+      expect(history).toHaveLength(start + 7);
+      expect(history[0].detail).toEqual(first.detail);
+      expect(history[start].detail).toMatchObject({ providerCallId: 'new-log-0', fees: { provider: { micros: 9000 } } });
+      expect(await prisma.meterEvent.findUniqueOrThrow({ where: { eventId } })).toEqual(original);
+      expect(await instantReportingGaps()).toMatchObject({ wrong: 0, missing: 0 });
     });
 
     it('a wrong provider amount or basis on the event is corrected from the run as well, and a hold the books have not answered yet reads as pending without being a gap', async () => {
@@ -456,7 +521,10 @@ run('the bounded Instant executor, in a real database', () => {
           locked();
           await gate;
           await tx.instantRun.update({ where: { id: row.id }, data: { customerState: 'charged', customerMicros: BigInt(6_000) } });
-          await tx.meterEvent.update({ where: { eventId: `instant:${row.id}` }, data: { detail: { ...((await eventOf(row.id))?.detail as object), customerMicros: 6_000 } } });
+          const pending = await requiredEvent(row.id);
+          await tx.instantMeterCorrection.create({ data: {
+            eventId: pending.eventId, costMicros: pending.costMicros!, basis: pending.basis, detail: { ...(pending.detail as object), customerMicros: 6_000 },
+          } });
         },
         { timeout: 20_000 },
       );
@@ -1993,48 +2061,48 @@ run('the bounded Instant executor, in a real database', () => {
       await runInstant(ask({ callId: key }), { adapter: p.adapter, funds: f.funds });
       const id = await runIdOf(key);
       expect((await runOf(id)).customerState).toBe('held');
-      const before = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${id}` } });
+      const before = await requiredEvent(id);
       expect((before.detail as { customerMicros: number | null }).customerMicros).toBeNull();
       // The sweep says it again, and the books confirm
       await reconcileRun(id, { funds: f.funds, adapter: p.adapter, now: new Date() });
-      const after = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${id}` } });
+      const after = await requiredEvent(id);
       expect((after.detail as { customerMicros: number }).customerMicros).toBe(Number((await runOf(id)).customerMicros));
       expect(Number((await runOf(id)).customerMicros)).toBeGreaterThan(0);
     });
-    it('a meter event update that fails does not leave a run charged without its customer charge in the event: the run stays held, and the next sweep writes both', async () => {
+    it('a meter correction that fails does not leave a run charged without its customer charge in the event: the run stays held, and the next sweep writes both', async () => {
       await setLimits();
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
       const key = callId();
       await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION instant_update_refused() RETURNS trigger AS $$ BEGIN IF NEW.event_id LIKE 'instant:%' AND (NEW.detail::jsonb ? 'customerMicros') THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`);
-      await prisma.$executeRawUnsafe('CREATE TRIGGER instant_update_refused BEFORE UPDATE ON meter_events FOR EACH ROW EXECUTE FUNCTION instant_update_refused()');
+      await prisma.$executeRawUnsafe('CREATE TRIGGER instant_update_refused BEFORE INSERT ON instant_meter_corrections FOR EACH ROW EXECUTE FUNCTION instant_update_refused()');
       const quiet = jest.spyOn(console, 'error').mockImplementation(() => undefined);
       let id = '';
       try {
         await runInstant(ask({ callId: key }), { adapter: p.adapter, funds: f.funds }).catch(() => undefined);
         id = await runIdOf(key);
         expect((await runOf(id)).customerState).toBe('held');
-        expect(((await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${id}` } })).detail as { customerMicros?: number | null }).customerMicros ?? null).toBeNull();
+        expect(((await requiredEvent(id)).detail as { customerMicros?: number | null }).customerMicros ?? null).toBeNull();
       } finally {
         quiet.mockRestore();
-        await prisma.$executeRawUnsafe('DROP TRIGGER instant_update_refused ON meter_events');
+        await prisma.$executeRawUnsafe('DROP TRIGGER instant_update_refused ON instant_meter_corrections');
         await prisma.$executeRawUnsafe('DROP FUNCTION instant_update_refused()');
       }
       await reconcileRun(id, { funds: f.funds, adapter: p.adapter, now: new Date() });
       expect((await runOf(id)).customerState).toBe('charged');
-      const event = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${id}` } });
+      const event = await requiredEvent(id);
       expect((event.detail as { customerMicros: number }).customerMicros).toBe(Number((await runOf(id)).customerMicros));
     });
   });
 
   describe('charging a run and telling the meter event, in one step', () => {
-    it('a meter event that cannot be updated leaves the run held, and the next sweep charges it and writes the amount', async () => {
+    it('a meter correction that cannot be recorded leaves the run held, and the next sweep charges it and writes the amount', async () => {
       await setLimits();
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
       const key = callId();
       await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION instant_test_refuse_event_update() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'cannot update the event for the test'; END $$ LANGUAGE plpgsql`);
-      await prisma.$executeRawUnsafe(`CREATE TRIGGER instant_test_refuse_event_update BEFORE UPDATE ON meter_events FOR EACH ROW WHEN (NEW.event_id LIKE 'instant:%') EXECUTE FUNCTION instant_test_refuse_event_update()`);
+      await prisma.$executeRawUnsafe(`CREATE TRIGGER instant_test_refuse_event_update BEFORE INSERT ON instant_meter_corrections FOR EACH ROW WHEN (NEW.event_id LIKE 'instant:%') EXECUTE FUNCTION instant_test_refuse_event_update()`);
       const silenced = jest.spyOn(console, 'error').mockImplementation(() => undefined);
       let id = '';
       try {
@@ -2044,7 +2112,7 @@ run('the bounded Instant executor, in a real database', () => {
         expect((await runOf(id)).customerState).toBe('held');
       } finally {
         silenced.mockRestore();
-        await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS instant_test_refuse_event_update ON meter_events');
+        await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS instant_test_refuse_event_update ON instant_meter_corrections');
         await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS instant_test_refuse_event_update()');
       }
       // The books answer again with the same amount, and both are written
@@ -2052,7 +2120,7 @@ run('the bounded Instant executor, in a real database', () => {
       const run = await runOf(id);
       expect(run.customerState).toBe('charged');
       expect(Number(run.customerMicros)).toBeGreaterThan(0);
-      const event = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${id}` } });
+      const event = await requiredEvent(id);
       expect((event.detail as { customerMicros: number }).customerMicros).toBe(Number(run.customerMicros));
     });
   });
@@ -2101,7 +2169,7 @@ run('the bounded Instant executor, in a real database', () => {
       lock.release();
       await writing;
       expect((await repaired).written).toBeGreaterThanOrEqual(1);
-      const event = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${id}` } });
+      const event = await requiredEvent(id);
       expect(event).toMatchObject({ basis: 'measured', costMicros: BigInt(4_000) });
     });
 
@@ -2244,7 +2312,7 @@ run('the bounded Instant executor, in a real database', () => {
       expect(await prisma.meterEvent.count({ where: { eventId: `instant:${ids[1]}` } })).toBe(0);
       // The repair writes the missing one from the run's own rows (no matter how far the clock has moved on)
       await repairInstantReporting({ now: settled });
-      const [written, repaired] = await Promise.all(ids.map((id) => prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${id}` } })));
+      const [written, repaired] = await Promise.all(ids.map((id) => requiredEvent(id)));
       // Both are on the day (and in the month) the run finished
       expect(written.occurredAt).toEqual(finished);
       expect(repaired.occurredAt).toEqual(finished);
@@ -2285,13 +2353,13 @@ run('the bounded Instant executor, in a real database', () => {
         }
       })();
       expect(await runOf(id)).toMatchObject({ customerState: 'charged' });
-      const event = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${id}` } });
+      const event = await requiredEvent(id);
       expect((event.detail as { customerMicros: number }).customerMicros).toBe(Number((await runOf(id)).customerMicros));
     });
   });
 
   describe('one writer of a run’s meter event', () => {
-    const eventOf = async (runId: string) => prisma.meterEvent.findUnique({ where: { eventId: `instant:${runId}` } });
+    const eventOf = async (runId: string) => currentEvent(runId);
     const customerOf = (event: { detail: unknown } | null) => (event?.detail as { customerMicros?: number | null } | null)?.customerMicros;
     it('finishing a run twice (the books asked again, a sweep after the run’s own pass) writes one event with the charge once', async () => {
       await setLimits();
@@ -2341,7 +2409,7 @@ run('the bounded Instant executor, in a real database', () => {
   });
 
   describe('an Instant run nobody could confirm, and one whose charge the books have not acknowledged: what the event and the receipt say (GPT O2a)', () => {
-    const eventOf = (runId: string) => prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `instant:${runId}` } });
+    const eventOf = (runId: string) => requiredEvent(runId);
     const quietErrors = () => jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const itemTitled = async (title: string) => (await activityFor(sara)).find((item) => item.title === title)!;
     /** A run that went out, could not be asked about for the whole long wait, and was let go unconfirmed; `releaseOk` says whether the books acknowledge giving the hold back. */
@@ -3845,7 +3913,7 @@ run('the bounded Instant executor, in a real database', () => {
       const outcome = await runInstant(ask({ callId: id, taskKey: 'task-f' }), { adapter: p.adapter, funds: f.funds });
       expect(outcome).toMatchObject({ status: 'failed', reason: 'provider_failed' });
       const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
-      const event = await prisma.meterEvent.findFirstOrThrow({ where: { eventId: `instant:${row.id}` } });
+      const event = await requiredEvent(row.id);
       expect(event.detail).toMatchObject({ instant: true, taskKey: 'task-f', customerMicros: 0 });
       expect(Number(event.costMicros)).toBe(4_000 + FEE);
     });
@@ -3857,7 +3925,7 @@ run('the bounded Instant executor, in a real database', () => {
       p.script.runs.push({ kind: 'rejected', status: 403, code: 'ManagedCredential_NotEnabled' });
       expect(await runInstant(ask({ taskKey: 'task-j' }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'failed' });
       const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
-      const event = await prisma.meterEvent.findFirstOrThrow({ where: { eventId: `instant:${row.id}` } });
+      const event = await requiredEvent(row.id);
       expect(event.detail).toMatchObject({ instant: true, taskKey: 'task-j', customerMicros: 0 });
     });
 
@@ -4175,7 +4243,7 @@ run('the bounded Instant executor, in a real database', () => {
       await reconcileRun(rowId, { funds: f.funds, adapter: p.adapter, now: at });
       return { id, rowId, at, row: await runOf(rowId) };
     }
-    const eventOf = (runId: string) => prisma.meterEvent.findUnique({ where: { eventId: `instant:${runId}` } });
+    const eventOf = (runId: string) => currentEvent(runId);
 
     it('a release the books did not acknowledge is tried again by the next sweep, and the credit comes back once', async () => {
       const p = fakeProvider();

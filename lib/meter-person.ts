@@ -56,7 +56,10 @@ export async function personUsage(personId: string, now: Date = new Date(), view
   const snapshot = await prisma.$transaction(
     async (tx) => {
       const [chat, computer, bricks, kept, open, apps, extra, allowance] = await Promise.all([
-        tx.meterEvent.aggregate({ where: { personKey, pool: 'chat', payerKind: 'universe', occurredAt: { gte: new Date(now.getTime() - WEEK), lte: now } }, _sum: { costMicros: true } }),
+        tx.$queryRaw<{ cost: bigint | null }[]>`
+          SELECT SUM(cost_micros)::bigint AS cost FROM current_meter_events
+          WHERE person_key = ${personKey} AND pool = 'chat' AND payer_kind = 'universe'
+            AND occurred_at >= ${new Date(now.getTime() - WEEK)} AND occurred_at <= ${now}`,
         tx.meterEvent.aggregate({ where: { personKey, pool: 'computer', payerKind: 'universe', occurredAt: { gte: month.start, lt: month.end } }, _sum: { costMicros: true } }),
         tx.bot.count({ where: { ownerId: personId, deletedAt: null } }),
         tx.$queryRaw<{ bytes: bigint | null }[]>(Prisma.sql`
@@ -99,7 +102,7 @@ export async function personUsage(personId: string, now: Date = new Date(), view
   // Unlimited comes from the running grant itself, so it is true even while no allowance is set
   const noLimit = !!(extra?.noLimit || allowance?.unlimited);
   return {
-    chatWeekMicros: Number(chat._sum.costMicros ?? 0),
+    chatWeekMicros: Number(chat[0]?.cost ?? 0),
     bricks,
     computerMonthMicros: Number(computer._sum.costMicros ?? 0),
     allowanceMicros: base === null || !allowance ? null : noLimit ? null : allowance.baseMicros * (extra?.multiplier ?? 1) + allowance.creditTotalMicros,

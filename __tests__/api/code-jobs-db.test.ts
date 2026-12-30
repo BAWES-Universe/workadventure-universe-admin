@@ -1128,7 +1128,7 @@ run('code jobs for Apps, in a real database', () => {
         connectionStatus: jest.fn(async () => 'active' as const),
         appLink: jest.fn(),
         callLink: jest.fn(async () => provider200({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'CRM_THING' }, { name: 'COMPOSIO_REMOTE_WORKBENCH' }, { name: 'composio_remote_bash_tool' }, { name: 'COMPOSIO_SEARCH_TOOLS' }] } })),
-        use: jest.fn(async () => ({ ok: true, data: { rows: [1] }, error: null, providerCallId: 'log' })),
+        use: jest.fn(async () => ({ ok: true, data: { rows: [1] }, error: null, providerCallId: randomUUID() })),
       } as unknown as ReadyMadeAdapter & { callLink: jest.Mock; use: jest.Mock };
       setAdapterForTests(bridge);
     });
