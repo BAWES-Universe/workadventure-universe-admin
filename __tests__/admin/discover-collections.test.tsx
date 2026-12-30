@@ -64,6 +64,9 @@ it('requires an explicit version choice before replacing a moved listing', async
   render(<DiscoverCollections />);
   fireEvent.click(await screen.findByText('Review replacement'));
   expect(changes).toEqual([]);
+  // What is about to be used is named and can be opened
+  expect(screen.getByText('Version 2')).toBeTruthy();
+  expect(screen.getByText('Open this version').getAttribute('href')).toBe('/a/quiz/v/2');
   fireEvent.click(screen.getByText('Use this version'));
   await waitFor(() => expect(changes).toEqual([{ action: 'replace', id: 'arcade', kind: 'artifact', subjectId: 'quiz', version: 2, listingId: 'listing-a', epoch: 3 }]));
 });
@@ -91,4 +94,13 @@ it('asks for a new review when the listing under a reviewed replacement changes 
     unmount();
   }
   expect(changes.filter(change => (change as { action: string }).action === 'replace')).toEqual([]);
+});
+
+it('names a template replacement\u2019s version without a page to open', async () => {
+  fetcher.mockImplementation(async (_url, options) =>
+    ok(JSON.parse(options.body).action === 'mine' ? { collections: [{ ...row, entries: [{ ...second, reviewReplacement: true }] }] } : { items: [] }));
+  render(<DiscoverCollections />);
+  fireEvent.click(await screen.findByText('Review replacement'));
+  expect(screen.getByText('Version 1')).toBeTruthy();
+  expect(screen.queryByText('Open this version')).toBeNull();
 });

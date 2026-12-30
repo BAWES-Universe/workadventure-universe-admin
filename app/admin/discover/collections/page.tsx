@@ -73,7 +73,15 @@ function Shelf({ row, items, words: w, send }: { row: Row; items: Item[]; words:
               {item.makerName && <> · <bdi>{item.makerName}</bdi></>}
             </strong>
             {item.reviewReplacement && !item.unavailable && (review === reviewKey(item)
-              ? <button className={button} onClick={() => apply('replace', reviewed(item))}>{w.use}</button>
+              ? <>
+                  <span className="text-sm">{w.version} {item.version}</span>
+                  {/* A template has no page of its own to open: it is looked at in the game before it is used */}
+                  {item.kind === 'artifact' && (
+                    <a className="text-sm underline" target="_blank" rel="noopener noreferrer"
+                      href={`/a/${encodeURIComponent(item.subjectId)}/v/${item.version}`}>{w.preview}</a>
+                  )}
+                  <button className={button} onClick={() => apply('replace', reviewed(item))}>{w.use}</button>
+                </>
               : <button className={button} onClick={() => setReview(reviewKey(item))}>{w.review}</button>)}
             <button className={button} disabled={!i} onClick={() => move(i, i - 1)}>{w.up}</button>
             <button className={button} disabled={i === row.entries.length - 1} onClick={() => move(i, i + 1)}>{w.down}</button>
