@@ -5,6 +5,12 @@ import { useRouter } from 'next/navigation';
 import type { OrbitView } from '@/lib/orbit-bridge';
 import type { ResolvedRoute } from './config/routes';
 
+/** A view inside a page that Back leaves first: its name, and what leaves it. */
+export interface PageBack {
+  label: string;
+  go: () => void;
+}
+
 /**
  * What the shell knows about Orbit's window and the page it shows, for the bars and the pages that need it.
  */
@@ -23,12 +29,12 @@ export interface OrbitFrameState {
   backLabel: string | null;
   /** Show another page in this page's place: Back then skips this one (a finished form, a deleted thing, a page you may not see). */
   replacePage: (path: string) => void;
+  /** A page with a view inside it takes over Back while that view is open. */
+  setPageBack?: (back: PageBack | null) => void;
   /** Close Orbit (through the game's own API). */
   closeOrbit: () => void;
   menuOpen: boolean;
   setMenuOpen: (open: boolean) => void;
-  /** A view inside a page (such as "Pick a map") takes Back for itself while it shows. */
-  setOwnBack?: (back: { label: string; go: () => void } | null) => void;
 }
 
 const OrbitFrameContext = createContext<OrbitFrameState | null>(null);
@@ -44,24 +50,6 @@ export function useOrbitFrame(): OrbitFrameState {
 }
 
 /**
- * While this component shows, the frame's Back says `label` and runs `go` instead of leaving the page. False outside
- * the shell (a test), where the view draws its own button.
- */
-export function useOwnBack(label: string, go: () => void): boolean {
-  const setOwnBack = useContext(OrbitFrameContext)?.setOwnBack;
-  const latest = useRef(go);
-  useEffect(() => {
-    latest.current = go;
-  });
-  useEffect(() => {
-    if (!setOwnBack) return;
-    setOwnBack({ label, go: () => latest.current() });
-    return () => setOwnBack(null);
-  }, [setOwnBack, label]);
-  return !!setOwnBack;
-}
-
-/**
  * Leave this page for another in its place, so Back never returns to it: after a form is saved, a thing is deleted, or
  * a page turns out not to be yours to see. Outside the shell (a test), a plain replace.
  */
@@ -70,4 +58,18 @@ export function useReplacePage(): (path: string) => void {
   const router = useRouter();
   const replacePage = frame?.replacePage;
   return useCallback((path: string) => (replacePage ? replacePage(path) : router.replace(path)), [replacePage, router]);
+}
+
+/** While this view is shown, the bar's Back leaves it and says where to. False outside the shell, where the view draws its own. */
+export function usePageBack(label: string, go: () => void): boolean {
+  const set = useContext(OrbitFrameContext)?.setPageBack;
+  const latest = useRef(go);
+  useEffect(() => {
+    latest.current = go;
+  });
+  useEffect(() => {
+    set?.({ label, go: () => latest.current() });
+    return () => set?.(null);
+  }, [set, label]);
+  return !!set;
 }

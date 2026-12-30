@@ -10,7 +10,7 @@ import { ChevronLeft, Lock, Map as MapIcon, MonitorSmartphone, PersonStanding, R
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
-import { useOwnBack } from '@/app/admin/orbit-frame-context';
+import { usePageBack } from '@/app/admin/orbit-frame-context';
 import { LoadError, LoadingRows } from '@/app/admin/components/ds';
 import { cn } from '@/lib/utils';
 
@@ -142,7 +142,7 @@ export function MapGallery({
   const [category, setCategory] = useState('all');
   const [picked, setPicked] = useState<string | null>(null);
   const wide = useWide();
-  const inShell = useOwnBack('New room', onBack);
+  const inShell = usePageBack('New room', onBack);
 
   const load = useCallback(async () => {
     setFailed(false);
