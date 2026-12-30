@@ -8,13 +8,14 @@ import { AiKeysCard } from '../components/ai-keys-card';
 import { ActivitySection, PassportSection } from '../components/passport';
 import { ProfileCard } from '../components/profile-card';
 import { ArtifactsSection } from '../components/your-artifacts';
+import { YourDevices } from '../components/your-devices';
 import styles from './you.module.css';
 
 /** Your latest activity on You; View all opens the rest. */
 const ACTIVITY_SHOWN = 3;
 
 /**
- * You: your profile as others see it (edited in place), how your AI keys are doing, your passport, and your latest
+ * You: your profile as others see it (edited in place), how your AI keys are doing, your devices, your passport, and your latest
  * activity with View all (Appearance, Sharing and Sign out live in the Orbit menu). Get started, your stars, universes
  * and memberships are on Orbit; finding new places is Space's job.
  */
@@ -55,6 +56,7 @@ function You() {
         }
       />
       <AiKeysCard />
+      <YourDevices />
       <ArtifactsSection limit={3} />
       <PassportSection small />
       <ActivitySection limit={ACTIVITY_SHOWN} />
