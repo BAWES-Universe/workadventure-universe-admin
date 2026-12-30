@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { NextRequest } from 'next/server';
-import { resolveRequestedScopes } from '@/lib/mcp/oauth-token';
+import { OFFLINE_ACCESS_SCOPE, resolveRequestedScopes } from '@/lib/mcp/oauth-token';
 import { encryptApiKey } from '@/lib/encryption';
 import { ownOrigin } from '@/lib/origin-policy';
 import { getOAuthCallbackUrl, getOAuthCallbackBase, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
@@ -22,6 +22,9 @@ export interface OAuthStartInput {
 }
 
 export type OAuthStartResult = { ok: true; authorizeUrl: string } | { ok: false; status: number; error: string };
+
+/** Microsoft's sign-in gives a refresh token for `offline_access` by itself, and `prompt=consent` there stops people who are not admins */
+const CONSENT_PROMPT_BLOCKS = new Set(['login.microsoftonline.com', 'login.microsoftonline.us', 'login.partner.microsoftonline.cn']);
 
 export function startOAuth(input: OAuthStartInput): OAuthStartResult {
   const { request, oauthConfig, serverUrl, fallbackPath, state } = input;
@@ -99,7 +102,14 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
   authorizeUrl.searchParams.set('client_id', oauthConfig.clientId);
   authorizeUrl.searchParams.set('redirect_uri', `${callbackBase}/api/oauth/mcp-callback`);
   // `offline_access` asks for a refresh token and is only ever requested from a server that advertises it (#187)
-  authorizeUrl.searchParams.set('scope', resolveRequestedScopes(oauthConfig.scopes, oauthConfig.scopesSupported) || '');
+  const scope = resolveRequestedScopes(oauthConfig.scopes, oauthConfig.scopesSupported) || '';
+  authorizeUrl.searchParams.set('scope', scope);
+  // OpenID Connect Core §11: `offline_access` is asked for with `prompt=consent`. A server that holds to it (Buffer documents the
+  // pair) otherwise drops the scope and gives no refresh token, so the sign-in ends with its first access token. A prompt the
+  // app's own authorize address already carries is left as it is.
+  if (scope.split(' ').includes(OFFLINE_ACCESS_SCOPE) && !authorizeUrl.searchParams.has('prompt') && !CONSENT_PROMPT_BLOCKS.has(authorizeUrl.hostname)) {
+    authorizeUrl.searchParams.set('prompt', 'consent');
+  }
   authorizeUrl.searchParams.set('state', stateToken);
   authorizeUrl.searchParams.set('code_challenge', codeChallenge);
   authorizeUrl.searchParams.set('code_challenge_method', 'S256');
