@@ -64,7 +64,15 @@ export async function teamRoom(botId: string): Promise<TeamRoom | null> {
  */
 export async function keepTeamRoom(botId: string, roomId: string, replaces: string | null = null): Promise<{ roomId: string } | null> {
   if (!(await prisma.bot.findFirst({ where: { id: botId, ...alive }, select: { id: true } }))) return null;
-  if (replaces) await prisma.brickTeamChat.updateMany({ where: { botId, roomId: replaces }, data: { roomId, createdAt: new Date() } });
+  if (replaces) {
+    try {
+      await prisma.brickTeamChat.updateMany({ where: { botId, roomId: replaces }, data: { roomId, createdAt: new Date() } });
+    } catch (error) {
+      // The new room is already another Brick's: refused, and both keep what they had
+      if ((error as { code?: unknown })?.code === 'P2002') return null;
+      throw error;
+    }
+  }
   await prisma.brickTeamChat.createMany({ data: [{ botId, roomId }], skipDuplicates: true });
   const kept = await prisma.brickTeamChat.findUnique({ where: { botId }, select: { roomId: true } });
   return kept ? { roomId: kept.roomId } : null;

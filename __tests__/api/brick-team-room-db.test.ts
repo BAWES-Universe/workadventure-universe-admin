@@ -167,6 +167,17 @@ run('the team chat of a shared Brick, in a real database', () => {
     expect((await teamRoom(botId))!.roomId).toBe(`!second-${tag}:chat.test`);
   });
 
+  it('refuses to swap in a room another Brick keeps, and both Bricks keep their own', async () => {
+    const botId = await newBrick('Keeps one');
+    const other = await newBrick('Keeps two');
+    await keepTeamRoom(botId, `!one-${tag}:chat.test`);
+    await keepTeamRoom(other, `!two-${tag}:chat.test`);
+    expect(await keepTeamRoom(botId, `!two-${tag}:chat.test`, `!one-${tag}:chat.test`)).toBeNull();
+    expect((await keepRoute(service('PUT', `/api/bots/${botId}/team-chat`, { roomId: `!two-${tag}:chat.test`, replaces: `!one-${tag}:chat.test` }), ids(botId))).status).toBe(404);
+    expect((await teamRoom(botId))!.roomId).toBe(`!one-${tag}:chat.test`);
+    expect((await teamRoom(other))!.roomId).toBe(`!two-${tag}:chat.test`);
+  });
+
   it('answers the bot server only with its token, and keeps only a room id', async () => {
     const botId = await newBrick('Routes');
     await join(botId, omar, 'uses');
