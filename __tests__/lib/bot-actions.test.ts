@@ -202,6 +202,16 @@ describe('saving a request', () => {
     await failsWith(createRequest(BOT, input(), at(2)), 409, 'proposal_key_reused');
     expect((await waiting({ proposalKey: 'free' })).taskKey).toBeNull();
   });
+
+  it('keeps the price a card said, and never answers for another price', async () => {
+    const { action } = await createRequest(BOT, input({ priceMicros: 400_000 }), T0);
+    expect(action.priceMicros).toBe(400_000);
+    expect((await readRequest(BOT, action.id, at(1))).priceMicros).toBe(400_000);
+    expect((await createRequest(BOT, input({ priceMicros: 400_000 }), at(2))).created).toBe(false);
+    await failsWith(createRequest(BOT, input({ priceMicros: 500_000 }), at(2)), 409, 'proposal_key_reused');
+    await failsWith(createRequest(BOT, input(), at(2)), 409, 'proposal_key_reused');
+    expect((await waiting({ proposalKey: 'free' })).priceMicros).toBeNull();
+  });
 });
 
 describe('a tap', () => {
