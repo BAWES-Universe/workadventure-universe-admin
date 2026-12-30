@@ -353,7 +353,7 @@ run('Discover gallery and private stars', () => {
     try {
       for (const card of await shown()) expect(card).toMatchObject({ makerName: 'A Universe member', makerHandle: null });
       expect(await ids('Sara' + token)).toEqual([]);
-      await prisma.$executeRaw`INSERT INTO discover_makers VALUES (${sara.id}, ${'Lina' + token}, ${'lina' + token}, TRUE)`;
+      await prisma.$executeRaw`INSERT INTO discover_makers (user_id, name, handle, enabled) VALUES (${sara.id}, ${'Lina' + token}, ${'lina' + token}, TRUE)`;
       for (const card of await shown()) expect(card).toMatchObject({ makerName: 'Lina' + token, makerHandle: 'lina' + token });
       expect(await ids('Lina' + token)).toEqual([a.id, t.id].sort());
       expect(await ids('Sara' + token)).toEqual([]);
