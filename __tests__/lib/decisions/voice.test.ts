@@ -95,6 +95,21 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
       expect(ask).not.toHaveBeenCalled();
     });
 
+    it('costs nothing when the route cannot be read again after the call was booked', async () => {
+      const { promote, decide, spend, store } = setup();
+      await promote();
+      const settle = jest.fn(async (_actual: number | null, _unsent?: boolean) => {});
+      spend.mockImplementation(async () => {
+        jest.spyOn(store, 'getSlot').mockRejectedValue(new Error('database down'));
+        return settle;
+      });
+      const sent = jest.fn();
+      const ask: AskVoice = async (_r, _i, _s, beforeSend) => ((await beforeSend(5)) ?? (sent(), .95));
+      expect(await decide(ask)).toMatchObject({ outcome: 'review', reason: 'unavailable' });
+      expect(sent).not.toHaveBeenCalled();
+      expect(settle.mock.calls).toEqual([[0, true]]);
+    });
+
     it('settles each sent call to what the company charged', async () => {
       const { promote, decide, spend } = setup();
       await promote();
