@@ -221,7 +221,7 @@ ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = now
 
 A database that applied the earlier 246 (dev and local ones) keeps working: `migrate deploy` does not run an applied file again, and 252 finds the index there. `migrate dev` on such a local database offers a reset because the file changed; this avoids it: `UPDATE "_prisma_migrations" SET "checksum" = 'ac621af6b735a2d1015e13c37207f74b0e59a68766da63b3a8674d2c4917a801' WHERE "migration_name" = '20261217080000_check_item_actions';`
 
-**Migration 256** (`20261224090000_bot_file_upload_proven`) adds one column with a constant default to `bot_files` (no table rewrite; the ACCESS EXCLUSIVE lock it takes, under the same 5 s lock timeout, is held until the whole file is done, so reads and writes of `bot_files` wait), then sets it for the rows of files people sent in a nearby chat that have a stored file (a bucket and an id; a row that only keeps a link gets no mark); recover as above. It also creates the table `bot_file_removal_queue` (no existing table is touched by that part), with when each removal was first handed to the bot server and when it confirmed it: from the handout on, no new reference to that stored file is taken, also after it is confirmed: that row stays, holding a bucket, a random file id and a Brick id, and nothing about a person. **Running beside an older Orbit, or after a rollback:** an older Orbit hands the bot server every row of `bot_file_removals` at once, so no file removal that may have to wait is written there. This Orbit writes all of its removals to the new table, which an older Orbit does not read, and still hands out and finishes what is left in the old one. While only an older Orbit is running, the removals in the new table wait; they go on after rolling forward. An older Orbit does not set the new column, so a file sent nearby through it while both run is kept when its sender deletes it.
+**Migration 258** (`20261224090000_bot_file_upload_proven`) adds one column with a constant default to `bot_files` (no table rewrite; the ACCESS EXCLUSIVE lock it takes, under the same 5 s lock timeout, is held until the whole file is done, so reads and writes of `bot_files` wait), then sets it for the rows of files people sent in a nearby chat that have a stored file (a bucket and an id; a row that only keeps a link gets no mark); recover as above. It also creates the table `bot_file_removal_queue` (no existing table is touched by that part), with when each removal was first handed to the bot server and when it confirmed it: from the handout on, no new reference to that stored file is taken, also after it is confirmed: that row stays, holding a bucket, a random file id and a Brick id, and nothing about a person. **Running beside an older Orbit, or after a rollback:** an older Orbit hands the bot server every row of `bot_file_removals` at once, so no file removal that may have to wait is written there. This Orbit writes all of its removals to the new table, which an older Orbit does not read, and still hands out and finishes what is left in the old one. While only an older Orbit is running, the removals in the new table wait; they go on after rolling forward. An older Orbit does not set the new column, so a file sent nearby through it while both run is kept when its sender deletes it.
 
 **Start the bot servers only once no older Orbit is running.** Stop them before this Orbit deploys. An older Orbit does not look at the new table, so while it still takes requests it can add a file row or a nearby-list entry for a file this Orbit has handed out, and that entry then opens nothing. While no bot server asks, nothing is handed out; Bricks are away for that time. The same holds after a rollback for a file already removed: an older Orbit can still take an entry for it, which opens nothing. It answers as for any other, so Nearby Shared tells the person it was saved; rolling forward does not bring the file back.
 
@@ -261,7 +261,7 @@ WHERE split_part(split_part("link", '#', 1), '?', 1) ~* '[/\\][0-9a-f]{8}-[0-9a-
 GROUP BY 1 ORDER BY 2 DESC;
 ```
 
-**Migration 262, `20261224200000_key_refusal_runs`** adds three columns to `bots_ai_providers` and ten to `voice_providers`, each with a constant default or nullable, so no row is rewritten. Both statements take an ACCESS EXCLUSIVE lock under the same 5 s lock timeout, and the file runs as one transaction, so the lock on `bots_ai_providers` is held until the one on `voice_providers` is done too. If either cannot be taken in 5 s, run `prisma migrate resolve --rolled-back 20261224200000_key_refusal_runs` and deploy again. An Orbit from before it ignores the columns, so a call that works on it does not end a run of refusals this one counted. Once the last old container has stopped, after a rolling deploy as after a rollback and roll-forward, run `UPDATE bots_ai_providers SET refused_in_a_row = 0, check_claim = NULL; UPDATE voice_providers SET refused_recognition = 0, refused_speech = 0, check_claim = NULL;` once. A voice key that is Down for both its jobs reads to an older Orbit as the whole key Down (`down_part` is null; only `down_each_since`, which it does not read, tells them apart), so it holds the key back and needs nothing before a rollback.
+**Migration 264, `20261224200000_key_refusal_runs`** adds three columns to `bots_ai_providers` and ten to `voice_providers`, each with a constant default or nullable, so no row is rewritten. Both statements take an ACCESS EXCLUSIVE lock under the same 5 s lock timeout, and the file runs as one transaction, so the lock on `bots_ai_providers` is held until the one on `voice_providers` is done too. If either cannot be taken in 5 s, run `prisma migrate resolve --rolled-back 20261224200000_key_refusal_runs` and deploy again. An Orbit from before it ignores the columns, so a call that works on it does not end a run of refusals this one counted. Once the last old container has stopped, after a rolling deploy as after a rollback and roll-forward, run `UPDATE bots_ai_providers SET refused_in_a_row = 0, check_claim = NULL; UPDATE voice_providers SET refused_recognition = 0, refused_speech = 0, check_claim = NULL;` once. A voice key that is Down for both its jobs reads to an older Orbit as the whole key Down (`down_part` is null; only `down_each_since`, which it does not read, tells them apart), so it holds the key back and needs nothing before a rollback.
 
 **What covers a copy made while its parent is being deleted (old and new Orbit side by side).** A copy that an older Orbit inserts without a `copy_ancestors` list is refused by the `BEFORE INSERT` trigger `artifacts_copy_needs_source` when its source page is gone (error 23503) and, when the source still exists, locks the source `FOR SHARE`, so a delete of the source waits for it or is waited for. The `AFTER DELETE` trigger `artifacts_keep_copy_ancestors` then repairs the list of every heir that is present. A hold on a page's work follows the copy through that list; when a copy in the middle of a chain has no Discover item of its own, deleting it still passes every hold that reaches it on under its own id (so a copy that is committed later, naming it as its parent, still meets the hold). Limit that remains: a copy that an older Orbit commits **after** its parent AND the whole chain above it is gone (the insert is refused by the first trigger) never exists, so nothing is left to hold; a copy committed before the delete is found by the delete. Nothing else is open.
 
@@ -631,25 +631,27 @@ the statements it sends keep working against the new columns, which are all null
 253. `20261222120000_bot_rows_without_email`
 254. `20261222120500_bot_memory_forgets_done`
 255. `20261222170000_friend_request_reason`
-256. `20261224090000_bot_file_upload_proven`
-257. `20261224120000_brick_item_held_no_usage`
-258. `20261224160000_artifact_work_identity`
-259. `20261224160050_daily_publication_work_index`
-260. `20261224160100_artifact_version_work_index`
-261. `20261224170000_player_blocks`
-262. `20261224200000_key_refusal_runs`
-263. `20261225220000_artifact_card_pictures`
-264. `20261226160000_held_friend_request_reason`
-265. `20261226160100_held_friend_request_ignored`
-266. `20261226200000_player_block_order`
-267. `20261227140000_bot_file_removal_turns`
-268. `20261227140100_bot_files_file_id_index`
-269. `20261227140200_bot_files_url_file_index`
-270. `20261227140300_nearby_shared_link_file_index`
-271. `20261227140400_nearby_shared_listed_file_index`
-272. `20261227145000_brick_run_told_event`
-273. `20261227150000_bot_file_removal_lists_end`
-274. `20261227200000_brick_work_cards`
+256. `20261223110000_app_own_sign_in`
+257. `20261223130000_added_apps`
+258. `20261224090000_bot_file_upload_proven`
+259. `20261224120000_brick_item_held_no_usage`
+260. `20261224160000_artifact_work_identity`
+261. `20261224160050_daily_publication_work_index`
+262. `20261224160100_artifact_version_work_index`
+263. `20261224170000_player_blocks`
+264. `20261224200000_key_refusal_runs`
+265. `20261225220000_artifact_card_pictures`
+266. `20261226160000_held_friend_request_reason`
+267. `20261226160100_held_friend_request_ignored`
+268. `20261226200000_player_block_order`
+269. `20261227140000_bot_file_removal_turns`
+270. `20261227140100_bot_files_file_id_index`
+271. `20261227140200_bot_files_url_file_index`
+272. `20261227140300_nearby_shared_link_file_index`
+273. `20261227140400_nearby_shared_listed_file_index`
+274. `20261227145000_brick_run_told_event`
+275. `20261227150000_bot_file_removal_lists_end`
+276. `20261227200000_brick_work_cards`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { BotSettingsError } from '@/lib/bot-access-settings';
+import { offeredName, readActions } from '@/lib/added-apps/values';
 
 /**
  * What a bot may do with each tool of an MCP server (#738). Tools sit under four headings by what they do; each
@@ -198,7 +199,7 @@ const SERVER_SELECT = {
   toolsCut: true,
   toolsSeen: true,
   appActionsVersion: true,
-  connection: { select: { source: true, providerToolkit: true } },
+  connection: { select: { source: true, providerToolkit: true, catalogKey: true } },
 } as const;
 
 type ServerRow = Prisma.BotMcpServerGetPayload<{ select: typeof SERVER_SELECT }>;
@@ -249,7 +250,7 @@ async function loadServer(db: Prisma.TransactionClient | typeof prisma, botId: s
 async function describe(db: Prisma.TransactionClient, serverId: string): Promise<ServerToolsJson> {
   const server = await db.botMcpServer.findUniqueOrThrow({ where: { id: serverId }, select: SERVER_SELECT });
   const rows = await db.botMcpTool.findMany({ where: { serverId }, select: TOOL_SELECT, orderBy: [{ name: 'asc' }] });
-  const tools = rows.map(toToolJson);
+  const tools = await paidAsksFirst(db, server, rows.map(toToolJson));
   return {
     serverId,
     kind: kindOf(server),
@@ -260,6 +261,19 @@ async function describe(db: Prisma.TransactionClient, serverId: string): Promise
     truncated: server.toolsCut,
     totalSeen: server.toolsCut ? server.toolsSeen : null,
   };
+}
+
+/**
+ * A paid action of an App Universe pays for (lib/added-apps) asks first whatever its heading is set to, unless the heading is Off: it
+ * spends the person's credit, so it is never run just because actions like it may.
+ */
+async function paidAsksFirst(db: Prisma.TransactionClient, server: ServerRow, tools: ToolJson[]): Promise<ToolJson[]> {
+  if (server.connection?.source !== 'universe' || !server.connection.catalogKey) return tools;
+  const key = server.connection.catalogKey;
+  const entry = await db.appCatalogEntry.findUnique({ where: { key }, select: { actions: true } });
+  const paid = new Set(readActions(entry?.actions).flatMap((action) => (action.priceMicros > 0 ? [offeredName(key, action.name)] : [])));
+  const settings = settingsOf(server);
+  return tools.map((tool) => (paid.has(tool.name) ? { ...tool, setting: settings[tool.heading ?? 'deletesOrSends'] === 'off' ? 'off' : 'asksFirst' } : tool));
 }
 
 /** A server and its tools read outside a write: one snapshot, so a grant brought over in between is never half seen. */

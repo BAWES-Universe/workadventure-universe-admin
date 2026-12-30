@@ -4,6 +4,7 @@ import { adapterIsOn } from '@/lib/app-adapter';
 import { resolveAppNow } from '@/lib/provider-apps/resolve';
 import { connectKindOf, connectReadyMade, connectReadyMadeWithKey, listReadyMadeForPerson } from '@/lib/app-adapter/ready-made';
 import { safeReturnUrl } from '@/lib/app-adapter/return-url';
+import { connectOwnSignIn } from '@/lib/app-own-sign-in';
 import { appsRoute, preflight } from '@/lib/me-apps-route';
 
 export const runtime = 'nodejs';
@@ -33,6 +34,8 @@ export async function GET(request: NextRequest) {
  *  - key: the person's own key goes in `fields` ({ [name]: value }, the names from the App's page). They go straight to the App and are never
  *    kept, logged or sent back. Answers { id }. Without them: 400 { error: 'invalid_fields', fields: [names] }; not accepted: 422 { error: 'key_refused' }.
  *  - setup: 409 { error: 'needs_setup' } (the person can ask for it on the App's page).
+ * An App a super admin gave its own sign-in answers { id, redirectUrl } for that page instead, whatever its `connect`, unless the person
+ * already connected it the ready-made way (lib/app-own-sign-in.ts).
  * An App that changed how it connects while its key was being sent (a read of the list of Apps saved in between): 409 needs_setup if it needs a
  * setup now, else 409 { error: 'app_changed' } (read the App's page again; nothing was sent). 404 only for an App that is gone.
  */
@@ -41,6 +44,12 @@ export async function POST(request: NextRequest) {
   return appsRoute(request, METHODS, 'connecting a ready-made app', async (user, respond) => {
     const body = (await request.json().catch(() => null)) as { key?: unknown; returnUrl?: unknown; fields?: unknown } | null;
     if (!body || typeof body.key !== 'string' || !body.key) return respond({ error: 'Invalid input data' }, 400);
+    // The App's own sign-in, when a super admin chose it. A key being sent is the answer to the ready-made form, and goes that way
+    if (body.fields === undefined) {
+      const own = await connectOwnSignIn(request, user.id, body.key, safeReturnUrl(request, body.returnUrl));
+      if (own && 'failed' in own) return respond({ error: own.failed }, own.status);
+      if (own) return respond({ id: own.id, ...(own.redirectUrl ? { redirectUrl: own.redirectUrl } : {}) }, own.created ? 201 : 200);
+    }
     const kind = await connectKindOf(body.key);
     if (!kind) return respond({ error: NOT_FOUND }, 404);
     if (kind === 'setup') return respond({ error: 'needs_setup', message: 'This App needs a one-time setup first. You can ask for it.' }, 409);

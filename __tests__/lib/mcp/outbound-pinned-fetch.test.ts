@@ -121,6 +121,14 @@ describe('pinnedFetch', () => {
     }
   });
 
+  it('answers the socket on the next tick, as a real look-up does', async () => {
+    const answer = jest.fn();
+    pinnedLookup([{ address: '93.184.216.34', family: 4 }])('later.example.com', { all: false }, answer);
+    expect(answer).not.toHaveBeenCalled();
+    await new Promise((resolve) => process.nextTick(resolve));
+    expect(answer).toHaveBeenCalledWith(null, '93.184.216.34', 4);
+  });
+
   it('sends nothing when any address of the name is not allowed', async () => {
     lookupMock.mockResolvedValue([
       { address: '93.184.216.34', family: 4 },
