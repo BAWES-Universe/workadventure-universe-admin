@@ -300,7 +300,7 @@ async function restartIfNotSignedIn(
  * month's free calls and the plan's credit are taken off at the account level (lib/composio-billing.ts), not here. A price a super
  * admin saved (`appUseMicros`) replaces the list price of each paid step.
  */
-async function meterUse(input: { botId: string; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null }) {
+export async function meterUse(input: { botId: string; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null }) {
   const [settings, app, billing] = await Promise.all([getMeterSettings(), resolveApp(input.toolkit), readComposioBilling()]);
   const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app, input.connectKind ?? null), zdrOn: billing.zdrOn, direct: input.direct === true });
   // How the connection was made decides this, not what the App's kind is now (it can change at the provider); an older connection that recorded none follows the App
@@ -358,7 +358,7 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
  * How a run ended, written once beside its meter line (the books are never edited). Never a reason a run fails: if it cannot be
  * written the run's answer still goes back, and the demand page simply has no outcome for it.
  */
-async function recordOutcome(eventId: string, appKey: string, provider: 'composio' | 'universe', ok: boolean): Promise<void> {
+export async function recordOutcome(eventId: string, appKey: string, provider: 'composio' | 'universe', ok: boolean): Promise<void> {
   try {
     await prisma.appUseOutcome.createMany({ data: [{ eventId, appKey, provider, outcome: ok ? 'ok' : 'failed' }], skipDuplicates: true });
   } catch (error) {

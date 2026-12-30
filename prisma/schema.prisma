@@ -8,6 +8,7 @@ datasource db {
 
 // Users
 model User {
+  teamSignIns BrickTeamSignIn[]
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
@@ -1317,6 +1318,7 @@ model BrickTeamNote {
 
 // A destination belongs to exactly one Brick. Provider grants are attached separately.
 model BrickTeamApp {
+  signIn     BrickTeamSignIn?
   id         String  @id @default(uuid())
   botId      String  @map("bot_id")
   key        String
@@ -1337,6 +1339,7 @@ model BrickTeamApp {
 
 // requestId is the originating turn. revision is the exact card, including the account and time a runner approved.
 model BrickTeamPost {
+  publishingAt  DateTime? @map("publishing_at")
   id            String    @id @default(uuid())
   botId         String    @map("bot_id")
   appId         String    @map("app_id")
@@ -5767,4 +5770,26 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+model BrickTeamSignIn {
+  appId             String       @id @map("app_id")
+  startedById       String       @map("started_by_id")
+  person            String       @unique
+  providerAccountId String       @unique @map("provider_account_id")
+  kind              String
+  externalId        String?      @map("external_id")
+  confirmedAt       DateTime?    @map("confirmed_at")
+  app               BrickTeamApp @relation(fields: [appId], references: [id], onDelete: Cascade)
+  startedBy         User         @relation(fields: [startedById], references: [id], onDelete: Cascade)
+
+  @@index([startedById])
+  @@map("brick_team_signins")
+}
+
+model BrickTeamRetirement {
+  providerAccountId String   @id @map("provider_account_id")
+  endedAt           DateTime @default(now()) @map("ended_at")
+
+  @@map("brick_team_retirements")
 }

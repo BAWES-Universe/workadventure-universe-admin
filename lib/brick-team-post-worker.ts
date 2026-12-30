@@ -1,3 +1,4 @@
+import { retireTeamSignIns } from '@/lib/brick-team-signins';
 import { prisma } from '@/lib/db';
 import { heldBrick } from '@/lib/brick-members';
 import { teamPart } from '@/lib/brick-team-access';
@@ -85,7 +86,7 @@ export function startTeamPosts() {
   const timer = setInterval(() => {
     if (running) return;
     running = true;
-    void runTeamPosts().catch(() => console.error('[Brick] Could not read planned team posts')).finally(() => { running = false; });
+    void runTeamPosts().then(() => retireTeamSignIns()).catch(() => console.error('[Brick] Could not read planned team posts')).finally(() => { running = false; });
   }, 5_000);
   timer.unref?.();
   timers[slot] = timer;

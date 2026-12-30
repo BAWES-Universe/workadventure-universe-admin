@@ -77,7 +77,8 @@ async function changeCard(tx: Tx, ctx: TeamContext, input: Exclude<z.infer<typeo
   const { botId, userId, part } = ctx;
   const post = await tx.brickTeamPost.findFirst({ where: { id: input.id, botId }, include: { app: true } });
   if (!post) throw new BrickPeopleError('not_found');
-  if (post.revision !== input.revision || !['approved', 'pending', 'paused'].includes(post.status)) throw new BrickPeopleError('changed');
+  const preparing = input.action === 'stop' && post.status === 'sending' && !post.publishingAt;
+  if (post.revision !== input.revision || (!preparing && !['approved', 'pending', 'paused'].includes(post.status))) throw new BrickPeopleError('changed');
   if (part !== 'runs' && (post.authorId !== userId || (input.action !== 'edit' && input.action !== 'stop'))) {
     throw new BrickPeopleError('not_allowed');
   }
@@ -129,6 +130,7 @@ export function teamPosts(botId: string, actor: TeamActor, body?: unknown) {
     const posts = rows.map((row) => ({
       id: row.id, revision: row.revision, text: row.text, imageUrl: null, imageEventId: row.roomId === roomId ? row.imageEventId : null,
       scheduledAt: row.scheduledAt?.toISOString() ?? null, appId: row.appId, app: row.app.name, account: row.account,
+      canStop: row.status === 'sending' && !row.publishingAt && (ctx.part === 'runs' || ctx.userId === row.authorId),
       status: row.status, by: row.author?.name ?? '', at: row.createdAt.toISOString(), approvedBy: row.approver?.name ?? null,
       approvedAt: row.approvedAt?.toISOString() ?? null, mine: row.authorId === ctx.userId,
     }));

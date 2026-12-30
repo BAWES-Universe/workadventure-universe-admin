@@ -18,11 +18,13 @@ export async function pauseTeamPosts(tx: Prisma.TransactionClient, botId: string
 export async function releaseTeamMember(tx: Prisma.TransactionClient, botId: string, userId: string | string[]) {
   const people = Array.isArray(userId) ? userId : [userId];
   if (people.length === 0) return;
+  // End unfinished sign-ins too. A removed runner's later return cannot bind the account.
+  await tx.brickTeamSignIn.deleteMany({ where: { app: { botId }, startedById: { in: people } } });
   const apps = await tx.brickTeamApp.findMany({ where: { botId, signerId: { in: people } }, select: { id: true } });
   if (apps.length) {
     await tx.brickTeamApp.updateMany({
       where: { botId, signerId: { in: people } },
-      data: { signerId: null, generation: { increment: 1 } },
+      data: { signerId: null, account: '', generation: { increment: 1 } },
     });
     for (const { id } of apps) await pauseTeamPosts(tx, botId, { appId: id });
   }
