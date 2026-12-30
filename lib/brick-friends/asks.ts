@@ -169,7 +169,7 @@ const timesChanged = { timesChanged: true } as const;
 
 // Friendship and both kinds of Block are read in the same snapshot as the record.
 // An End keeps history, but does not entitle an ex-friend to keep polling.
-const friendFilter = (me: string) => ({
+export const friendFilter = (me: string) => ({
   isGuest: false, OR: [
     { friendships1: { some: { user2Id: me, status: 'accepted' } } },
     { friendships2: { some: { user1Id: me, status: 'accepted' } } },

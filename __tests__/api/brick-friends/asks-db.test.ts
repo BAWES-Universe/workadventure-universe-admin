@@ -296,4 +296,17 @@ db('a single ask between two people', () => {
     expect(await offer('Lin')).toEqual({ offerId: null });
     expect(await offer('Saleh')).toMatchObject({ friendName: 'Dana Saleh', offerId: expect.any(String) });
   });
+
+  it.each(['mine', 'theirs'] as const)('offers only friends whom a name can reach (%s Block)', async direction => {
+    const { a, b } = await friends();
+    const c = await person('Dana Saleh', 'Pip');
+    await prisma.friendship.create({ data: { ...orderedPair(a.id, c.id), status: 'accepted', requestedById: a.id, acceptedAt: new Date() } });
+    await prisma.user.update({ where: { id: b.id }, data: { name: 'Dana Karim' } });
+    const [blockerId, blockedId] = direction === 'mine' ? [a.id, b.id] : [b.id, a.id];
+    await prisma.playerBlock.create({ data: { blockerId, blockedId } });
+    const offer = (friendName: string) => run({ action: 'offer', botId: a.brick, ownerUuid: a.uuid, matrixUserId: a.matrixChatId!,
+      roomId: 'private', eventId: 'e-' + friendName, friendName, question });
+    expect(await offer('Karim')).toEqual({ offerId: null });
+    expect(await offer('Dana')).toMatchObject({ friendName: 'Dana Saleh', offerId: expect.any(String) });
+  });
 });

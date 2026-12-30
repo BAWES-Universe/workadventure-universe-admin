@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { cleanReason, FriendsError } from '@/lib/friends';
 import { assertFriends, FRIEND_WAIT_MS, lockPair, validBrick } from './connections';
-import { closed, lockAsk, preview, side, statusOf, verifyBricks, type Tx } from './asks';
+import { closed, friendFilter, lockAsk, preview, side, statusOf, verifyBricks, type Tx } from './asks';
 import { freeTimes, period, zoneOf, type FreeTimes } from './free-calendar';
 import { mentionsTime, privateTopic } from './private';
 import { listMyMemory, rememberingOf } from '@/lib/bot-memory-person';
@@ -42,10 +42,7 @@ async function offer(tx: Tx, input: Extract<Operation, { action: 'offer' }>) {
   const me = await tx.user.findFirst({ where: { uuid: ownerUuid, matrixChatId: matrixUserId, isGuest: false }, select: { id: true } });
   if (!me) return none;
   const friends = await tx.user.findMany({
-    where: { isGuest: false, OR: [
-      { friendships1: { some: { user2Id: me.id, status: 'accepted' } } },
-      { friendships2: { some: { user1Id: me.id, status: 'accepted' } } },
-    ] },
+    where: friendFilter(me.id),
     select: { id: true, name: true, defaultBrick: { select: { botId: true } } },
   });
   const people = named(friends, input.friendName);
@@ -53,7 +50,13 @@ async function offer(tx: Tx, input: Extract<Operation, { action: 'offer' }>) {
   if (people.length !== 1) return people.length ? { ...none, matches: people.map(p => p.name).slice(0, 5) } : none;
   const friend = people[0];
   const pair = await lockPair(tx, me.id, friend.id);
-  await assertFriends(tx, me.id, friend.id);
+  // The friendship may have changed while this waited for the pair lock: answer as for an unknown name.
+  try {
+    await assertFriends(tx, me.id, friend.id);
+  } catch (error) {
+    if (error instanceof FriendsError) return none;
+    throw error;
+  }
   await validBrick(tx, me.id, botId);
   const conn = await tx.brickConnection.findFirst({ where: { ...pair, endedAt: null, acceptedAt: { not: null } } });
   const target = conn ? side(conn, me.id).theirs : friend.defaultBrick?.botId;
