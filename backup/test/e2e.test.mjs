@@ -601,21 +601,25 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       assert.equal(await rows('passed_back', 'SELECT count(*) FROM people WHERE id = 5'), '0');
     });
 
-    await t.test('a folder emptied between its two readings is not a good copy', async (t) => {
+    await t.test('a folder emptied during either of its readings is not a good copy', async (t) => {
       const bin = await mkdtemp('/tmp/job-test-bin-');
       t.after(() => rm(bin, { recursive: true, force: true }));
-      const fake = ['#!/bin/sh', 'case "$*" in *"dir,name-x,good"*) [ -n "$EMPTY" ] && rm "$EMPTY"/file-[1-9]*;; esac', 'exec "$REAL" "$@"'];
+      const fake = ['#!/bin/sh', 'case "$*" in *"dir,name-x,$WHEN"*) [ -n "$EMPTY" ] && rm "$EMPTY"/file-[1-9]*;; esac', 'exec "$REAL" "$@"'];
       await writeFile(join(bin, 'restic'), `${fake.join('\n')}\n`, { mode: 0o755 });
       const stuff = join(dir, 'emptied');
       for (let n = 0; n < 12; n++) await put(join(stuff, `file-${n}`), `${n}`);
       const REAL = (await run('sh', ['-c', 'command -v restic'])).trim();
       const own = { ...common, BACKUP_NAME: 'emptied', BACKUP_DIR_X: stuff, BACKUP_STATE_DIR: join(dir, 'state-emptied'), RESTIC_REPOSITORY: join(dir, 'repository-emptied') };
       assert.equal((await backupOnce({}, own)).ok, true);
-      const report = await backupOnce({ PATH: `${bin}:${process.env.PATH}`, REAL, EMPTY: stuff }, own);
-      assert.match(item(report, 'dir', 'x').error, /emptied while it was copied: 1 of 12/);
-      // The restore picks the whole one
-      await restore(['dir', 'x', join(dir, 'emptied-back')], {}, own);
-      assert.equal((await files(join(dir, 'emptied-back'))).length, 12);
+      // `held` is the first reading, `good` the second
+      for (const WHEN of ['good', 'held']) {
+        for (let n = 1; n < 12; n++) await put(join(stuff, `file-${n}`), `${n}`);
+        const report = await backupOnce({ PATH: `${bin}:${process.env.PATH}`, REAL, WHEN, EMPTY: stuff }, own);
+        assert.match(item(report, 'dir', 'x').error, /emptied while it was copied: 1 of 12 files were saved/);
+        // The restore picks the whole one
+        await restore(['dir', 'x', join(dir, `emptied-back-${WHEN}`)], {}, own);
+        assert.equal((await files(join(dir, `emptied-back-${WHEN}`))).length, 12);
+      }
     });
 
     await t.test('a stopped run leaves no readable copy behind', async () => {

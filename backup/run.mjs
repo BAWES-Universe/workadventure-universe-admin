@@ -61,13 +61,14 @@ async function redis(config, source, settings, { whole }) {
 async function folder(config, source, settings, { whole }) {
   const takenAt = new Date().toISOString();
   const count = (await folderFiles(source.value)).length;
+  // Counted before anything is read, so that a loss during either reading shows against it
+  const regular = (await folderFiles(source.value, ['-type', 'f'])).length;
   const why = judge(await snapshots(config.name, 'dir', source.name), count, settings);
   const copy = { kind: 'dir', name: source.name, count, takenAt };
   // Held first: a folder that could not all be read ends here, and is never what a restore picks
   const result = await keepFolder(config.name, { ...copy, state: 'held' }, source.value);
   // Only read to the end is it a good copy. Unchanged files are not read or stored again
   if (!why) {
-    const regular = (await folderFiles(source.value, ['-type', 'f'])).length;
     // Something could not be read, or the folder was emptied while it was copied: what was stored under `good` is not one
     const partial = async (error) => {
       await setAside(config.name, 'dir', source.name, takenAt);
