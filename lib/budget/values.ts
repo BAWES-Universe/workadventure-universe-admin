@@ -126,7 +126,7 @@ export function recovered(outlook: Outlook, settings: WarnSettings, now: Date, r
 /**
  * Whether what is left has grown enough to end a warning: money was added, a billing block was lifted or a limit was raised, and there is
  * real room above the urgent line. The next fall is then a new warning and is said again. A pace that only slowed never does this. Asked for
- * an urgent warning, and for a first one that `recovered` cannot close because some use has no price.
+ * an urgent warning, and for a first one that is past its line again.
  */
 export function toppedUp(outlook: Outlook, settings: WarnSettings, before: { room?: number | null; blocked?: boolean }, after: { room?: number | null; blocked?: boolean }): boolean {
   // A row that could not be read says nothing: not that a block was lifted, nor that anything was added

@@ -128,6 +128,21 @@ run('the Budget page and its warnings', () => {
     expect((await prisma.budgetWarning.findFirstOrThrow()).closedAt).not.toBeNull();
   });
 
+  it('ends a first warning on a top-up that lands just above the line, and says the next shortage again', async () => {
+    // $25 at $5 a day is about 5 days. A top-up to $40 is about 8: past the line, but not by the margin a slower pace would need
+    await reading(at(-3), 40);
+    await check(now);
+    expect(await openWarnings()).toEqual(['machines:soon']);
+    expect(await say(now)).toHaveLength(1);
+    left = 40;
+    await check(at(0.1));
+    expect(await openWarnings()).toEqual([]);
+    left = 25;
+    await check(at(0.2));
+    expect(await openWarnings()).toEqual(['machines:soon']);
+    expect((await say(at(0.2)))[0]).toContain('Computer machines: about');
+  });
+
   it('says nothing and closes nothing when the balance cannot be read, and never calls it zero', async () => {
     await reading(at(-3), 40);
     await check(now);
