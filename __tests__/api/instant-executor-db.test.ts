@@ -3926,6 +3926,34 @@ run('the bounded Instant executor, in a real database', () => {
       expect((await getInstantPause()).paused).toBe(false);
     });
 
+    it('a long outage after a day-old run was let go still closes our cost as the estimate, and takes nothing from the person', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      p.script.runs.push({ kind: 'unclear', why: 'server', status: 500 });
+      await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      const row = await prisma.instantRun.findFirstOrThrow({ where: { personId: sara } });
+      const at = new Date(Date.now() - 25 * 60 * MIN);
+      await age(row.id, at);
+      p.script.byUser.set(row.providerUserId, [{ ...p.line(row.providerUserId, 'success', null), atMs: at.getTime() }]);
+      await sweepInstant({ funds: f.funds, adapter: p.adapter });
+      expect(await runOf(row.id)).toMatchObject({ state: 'succeeded', providerState: 'pending', customerState: 'released' });
+      // From here on the log cannot be asked at all
+      p.instant.findLogs.mockImplementation((async () => {
+        throw new Error('down');
+      }) as never);
+      p.instant.log.mockImplementation((async () => {
+        throw new Error('down');
+      }) as never);
+      // The wait for the charge is not over yet
+      await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + MIN) });
+      expect(await runOf(row.id)).toMatchObject({ providerState: 'pending' });
+      await reconcileRun(row.id, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + 48 * 60 * MIN) });
+      expect(await runOf(row.id)).toMatchObject({ providerState: 'settled', providerBasis: 'estimated', providerMicros: row.topMicros, customerState: 'released', customerMicros: BigInt(0) });
+      expect(f.left()).toBe(1_000_000);
+      expect((await getInstantPause()).paused).toBe(false);
+    });
+
     it('a run that turns a day old while its log is being read is let go before its cost can pause Instant', async () => {
       await setLimits();
       const p = fakeProvider();
