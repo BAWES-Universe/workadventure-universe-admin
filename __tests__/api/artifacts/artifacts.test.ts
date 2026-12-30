@@ -1176,7 +1176,7 @@ describe('artifacts', () => {
       const view = await page(id);
       expect(view).toMatchObject({ title: 'Quests board', kind: 'app', makerName: 'Scout', version: 2, content: null });
       expect(view.url).toContain(db.versions.find((v) => v.artifactId === id && v.number === 2)!.fileKey);
-      expect(Object.keys(view).sort()).toEqual(['byName', 'content', 'kind', 'makerName', 'title', 'url', 'version']);
+      expect(Object.keys(view).sort()).toEqual(['byName', 'content', 'kind', 'line', 'makerName', 'pictureId', 'title', 'url', 'version']);
     });
 
     it('names nobody on the link until its owner has been offered the choice, as every page that existed has not', async () => {
