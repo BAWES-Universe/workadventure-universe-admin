@@ -6,8 +6,8 @@ import { LoadError, LoadingRows } from './ds';
 import type { ComputerMoney } from '@/lib/computer-money';
 
 /**
- * "Computers and money", read only (design v5.1, stage 1). It shows; it saves nothing, reserves nothing and starts nothing. Where the
- * server does not have it switched on, the route answers 404 and this renders nothing, so the Limits page is exactly as it was.
+ * "Computers and money", read only (design v5.1, stage 1). It shows; it saves nothing, reserves nothing and starts nothing. For anyone
+ * but a super admin the route gives no answer and this renders nothing.
  */
 
 export const money = (micros: number): string => `$${(micros / 1_000_000).toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -108,7 +108,7 @@ export function ComputersAndMoney() {
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch('/api/admin/computer-money', { cache: 'no-store' });
-      // Not switched on here: nothing is shown and nothing about the page changes
+      // Not for this person, or not served here: nothing is shown and nothing about the page changes
       if (response.status === 404 || response.status === 403) return setState('off');
       if (!response.ok) throw new Error('load');
       const body: unknown = await response.json();
