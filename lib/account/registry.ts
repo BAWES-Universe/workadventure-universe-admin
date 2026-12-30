@@ -215,7 +215,12 @@ export const ACCOUNT_DATA: Record<Prisma.ModelName, Entry> = {
   BotVoiceDraft: { parts: [acted('updatedById')] },
   BotVoiceRevision: { parts: [acted('publishedById')] },
   BrickReportProblem: nothing('Counted problems, no person.'),
-  BrickReportNote: { parts: [{ mine: (p) => ({ personKey: { in: p.refs.map((r) => reportPersonHash(`person:${r}`)) } }), erase: () => ({ words: '', wordsAt: null }) }], omit: ['personKey'] },
+  BrickReportNote: {
+    // The note stays as a count without the person: their words and what stood for them are emptied, as "Take it back" does
+    parts: [{ mine: (p) => ({ personKey: { in: p.refs.map((r) => reportPersonHash(`person:${r}`)) } }), erase: () => ({ words: '', wordsAt: null, context: Prisma.JsonNull, personKey: null, ownerHash: null, eventKey: null }) }],
+    omit: ['personKey', 'ownerHash', 'eventKey', 'eventLease'],
+  },
+  BrickReportNotice: nothing('That a fix notice went out once, under a one-way code.'),
 
   // ---------------------------------------------------------------- chats and memory with Bricks
   BotsConversation: { parts: [{ mine: (p) => ({ OR: [{ userId: p.userId }, { userUuid: { in: p.refs }, userId: null }] }), erase: 'step' }], names_nobody: ['userName'] },
