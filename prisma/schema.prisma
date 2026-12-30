@@ -5780,3 +5780,116 @@ model BrickDeviceLimit {
   @@index([windowStart])
   @@map("brick_device_limits")
 }
+
+// A one-hop request from the owner's DM. One row is the job, the two-message
+// record and its delivery outbox. jobKey survives a retry and content deletion.
+// pairKey is occupied only while open. A database trigger removes every trace
+// on Brick purge without adding fields to Bot or User.
+model BrickWorkCard {
+  id               String    @id @default(uuid())
+  jobKey           String    @unique @map("job_key")
+  pairKey          String?   @unique @map("pair_key")
+  ownerId          String    @map("owner_id")
+  fromId           String    @map("from_id")
+  toId             String    @map("to_id")
+  toName           String    @map("to_name")
+  roomId           String    @map("room_id")
+  matrixUserId     String    @map("matrix_user_id")
+  ask              String
+  files            Json      @default("[]")
+  fromRoute        Json?     @map("from_route")
+  answer           String?
+  toRoute          Json?     @map("to_route")
+  // Accounting provenance only. Late usage must match a real admitted attempt.
+  admitted         Json      @default("{}")
+  effects          String[]  @default([])
+  status           String    @default("queued")
+  reason           String?
+  attempts         Int       @default(0)
+  // Tries are counted from here: the attempt at which an approved App step let the job go on
+  resumedAfter     Int       @default(0) @map("resumed_after")
+  claim            String?
+  leaseUntil       DateTime? @map("lease_until")
+  // The place an admitted run keeps in the owner's shared AI share, which ending the job does not free
+  heldUntil        DateTime? @map("held_until")
+  endedAt          DateTime? @map("ended_at")
+  deliveredAt      DateTime? @map("delivered_at")
+  deliveredEventId String?   @map("delivered_event_id")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  @@index([ownerId, fromId])
+  @@index([fromId])
+  @@index([toId])
+  @@index([status, leaseUntil, updatedAt])
+  @@index([deliveredAt, endedAt])
+  @@map("brick_work_cards")
+}
+
+// Cards a Brick delete found held by another transaction; the claim poll removes them (sweepOrphans).
+model BrickWorkCardLeftover {
+  id        BigInt   @id @default(autoincrement())
+  cardId    String   @map("card_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([cardId])
+  @@map("brick_work_card_leftovers")
+}
+
+// Discover galleries. A maker handle survives opting out. No avatar or personal
+// details are copied. The migration removes a person's rows on account deletion.
+model DiscoverMaker {
+  userId   String  @id @map("user_id")
+  handle   String  @unique @db.VarChar(39)
+  name     String  @db.VarChar(100)
+  bio      String  @default("") @db.VarChar(280)
+  enabled  Boolean @default(false)
+
+  @@map("discover_makers")
+}
+
+// A handle an account gave up (changed, or deleted with the account). Only that account can claim it again. No foreign key on purpose.
+model DiscoverHandleReservation {
+  handle    String   @id @db.VarChar(39)
+  userId    String   @map("user_id")
+  retiredAt DateTime @default(now()) @map("retired_at")
+
+  @@index([userId, retiredAt])
+  @@map("discover_handle_reservations")
+}
+
+model DiscoverCollection {
+  id        String   @id @default(uuid())
+  ownerId   String   @map("owner_id")
+  title     String   @db.VarChar(120)
+  intro     String   @default("") @db.VarChar(280)
+  state     String   @default("private") @db.VarChar(20)
+  curated   Boolean  @default(false)
+  pinned    Boolean  @default(false)
+  // Check subject = id + revision. Every edit, withdrawal and replacement
+  // invalidates the previous decision, even if the same text comes back.
+  revision  Int      @default(1)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  entries   DiscoverCollectionEntry[]
+
+  @@index([ownerId, curated])
+  @@index([state, pinned, updatedAt])
+  @@map("discover_collections")
+}
+
+// Save opaque references only. Never keep a copy of someone else's content.
+// The listing and its epoch identify the exact selection across D13 rollback.
+model DiscoverCollectionEntry {
+  collectionId String  @map("collection_id")
+  kind         String  @db.VarChar(20)
+  subjectId    String  @map("subject_id")
+  position     Int
+  version      Int
+  listingId    String? @map("listing_id")
+  epoch        Int?
+  collection   DiscoverCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@id([collectionId, kind, subjectId])
+  @@unique([collectionId, position])
+  @@map("discover_collection_entries")
+}

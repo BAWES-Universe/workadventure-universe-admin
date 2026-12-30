@@ -1,5 +1,7 @@
 -- Linking a small handheld device to a person's Bricks (device link contract v2.2, step 2): Orbit's records.
--- Nothing is read or changed in what is already there; every table is new.
+-- Nothing is read or changed in what is already there; every table is new. The foreign keys and the trigger lock
+-- "users" and "bots" for a moment: a transaction that holds one of them stops the deploy after 5 s.
+SET lock_timeout = '5s';
 
 -- CreateTable
 CREATE TABLE "brick_devices" (
@@ -181,3 +183,5 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER "brick_leaves_devices"
     AFTER UPDATE OF "deleted_at", "owner_id" ON "bots"
     FOR EACH ROW EXECUTE FUNCTION "brick_leaves_devices"();
+
+RESET lock_timeout;
