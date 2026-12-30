@@ -203,9 +203,10 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
 
   const pickStraight = () => {
     if (saving || straightPicked) return;
-    const mine = ++latestChoice.current;
     if (!view.address) return addressBox.current?.focus();
+    // A tap that starts nothing must leave the save already on its way alone
     if (checking) return;
+    const mine = ++latestChoice.current;
     const turnOnAt = (at: { tokenHost: string }) => void save({ on: true, serverUrl: view.address, tokenHost: at.tokenHost });
     // Turned on only with where sign-ins finish: from the check on screen, or one made now. One that finishes at another site is shown
     // first and used by the next tap

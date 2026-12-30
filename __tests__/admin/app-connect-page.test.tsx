@@ -186,6 +186,31 @@ describe('How an App’s accounts connect', () => {
     expect(screen.getByTestId('connect-composio')).toHaveAttribute('aria-checked', 'true');
   });
 
+  it('still turns the saved link on when its card is tapped twice', async () => {
+    serve({ page: view({ address: works.serverUrl }) });
+    let checks = 0;
+    const answers = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'POST' && ++checks === 1 ? Promise.reject(new Error('offline')) : answers(url, init)));
+    await open();
+    await screen.findByTestId('connect-unchecked');
+    const letGo = holdChecks(0);
+    await click('connect-straight');
+    await click('connect-straight');
+    await letGo();
+    expect(sent('PUT')).toHaveLength(1);
+  });
+
+  it('still saves a first link when its card is tapped while the link is checked', async () => {
+    serve({ page: view() });
+    await open();
+    const letGo = holdChecks(0);
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'mcp.linear.app/mcp' } });
+    await click('connect-use');
+    await click('connect-straight');
+    await letGo();
+    expect(sent('PUT')).toHaveLength(1);
+  });
+
   describe('for a reader whose browser is in Arabic', () => {
     let language: jest.SpyInstance;
     beforeEach(() => {
