@@ -27,7 +27,6 @@ const bodySchema = z
     failure: z.enum(REPORT_FAILURES),
     retried: z.boolean(),
     code: z.string().optional(),
-    /** What can't wait, when the Brick says so: saved work lost, something private seen, a wrong charge, done without a yes. */
     /** Words the Brick drafted with the person, only when they asked: cleaned and answered back as `wordsPreview`, never kept. */
     draftWords: z.string().max(1200).optional(),
     effect: z.enum(REPORT_EFFECTS),

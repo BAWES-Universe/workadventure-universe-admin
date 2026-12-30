@@ -24,7 +24,7 @@ export const newestVersion = (rows: ProblemRow[]): string | null => rows.find((r
 function Sheet({ ar, title, children, open, onOpenChange }: { ar: boolean; title: string; children: React.ReactNode; open: boolean; onOpenChange: (open: boolean) => void }) {
   const dir = ar ? 'rtl' : 'ltr';
   return (
-    <FormSheet open={open} onOpenChange={onOpenChange} title={<span dir={dir} className="block">{title}</span>} description={<span className="sr-only">{title}</span>} className="overflow-y-auto">
+    <FormSheet open={open} onOpenChange={onOpenChange} title={<span dir={dir} className="block text-lg">{title}</span>} description={<span>{title}</span>} className="overflow-y-auto [&>p]:sr-only">
       <div dir={dir} lang={ar ? 'ar-SA' : 'en-US'} className={styles.sheet}>{children}</div>
     </FormSheet>
   );
@@ -60,7 +60,9 @@ function FilterBody({ rows, view, newest, ar, apply, done }: FilterProps & { don
   const closed = view.tab === 'closed';
   const count = (change: Partial<Filters>) => rows.filter((row) => keeps(row, { ...draft, ...change })).length;
   const n = (value: number) => figure(value, ar);
-  const parts = [...new Set(rows.map((row) => row.area))];
+  // The parts with the most first, and by name where they have as many
+  const held = (area: string) => rows.filter((row) => row.area === area).length;
+  const parts = [...new Set(rows.map((row) => row.area))].sort((a, b) => held(b) - held(a) || areaName(a, ar).localeCompare(areaName(b, ar), ar ? 'ar' : 'en'));
   const seconds = closed ? CLOSE_WAYS.filter((way) => rows.some((row) => row.state === way)) : KINDS.filter((kind) => rows.some((row) => row.kind === kind));
   const second = closed ? draft.way : draft.kind;
   const pickSecond = (value: CloseWay | ReportKind | null): Partial<Filters> => (closed ? { way: value as CloseWay | null } : { kind: value as ReportKind | null });
@@ -74,7 +76,7 @@ function FilterBody({ rows, view, newest, ar, apply, done }: FilterProps & { don
       <fieldset>
         <legend>{closed ? t.closedSection : t.kind}</legend>
         <Chip on={!second} onClick={() => setDraft({ ...draft, ...pickSecond(null) })}>{t.all} {n(count(pickSecond(null)))}</Chip>
-        {seconds.map((value) => <Chip key={value} on={second === value} onClick={() => setDraft({ ...draft, ...pickSecond(value) })} testid={`filter-kind-${value}`}>{wayLabel(value, ar)} {n(count(pickSecond(value)))}</Chip>)}
+        {seconds.filter((value) => second === value || count(pickSecond(value)) > 0).map((value) => <Chip key={value} on={second === value} onClick={() => setDraft({ ...draft, ...pickSecond(value) })} testid={`filter-kind-${value}`}>{wayLabel(value, ar)} {n(count(pickSecond(value)))}</Chip>)}
       </fieldset>
       <fieldset>
         <legend>{t.version}</legend>
