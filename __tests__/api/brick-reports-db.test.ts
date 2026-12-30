@@ -439,14 +439,23 @@ run('Brick reports', () => {
     if (next.sent) keep(await problemOf(next.id));
   });
 
-  it('refuses a note from a Brick that is not there, a room bot or a deleted Brick', async () => {
+  it('refuses a note from a Brick that is not there or was deleted, and takes one from a map Brick nobody owns', async () => {
     expect((await send(note(randomUUID(), 'gone'))).json).toEqual({ sent: false, reason: 'unknown_brick' });
     const universe = await prisma.universe.create({ data: { slug: `r-${tag}`, name: 'Report test', ownerId: sara } });
     try {
       const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });
       const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
-      const roomBot = await prisma.bot.create({ data: { roomId: room.id, name: 'Room bot', createdById: sara, behaviorConfig: {} } });
-      expect((await send(note(roomBot.id, 'room'))).json).toEqual({ sent: false, reason: 'unknown_brick' });
+      const make = async (name: string) => (await prisma.bot.create({ data: { roomId: room.id, name, createdById: sara, behaviorConfig: {} } })).id;
+      const [first, second] = [await make('Room bot'), await make('Second room bot')];
+      bricks.add(first);
+      bricks.add(second);
+      expect((await send(note(first, 'room'))).json.sent).toBe(true);
+      expect((await send(note(second, 'room'))).json.sent).toBe(true);
+      // Two Bricks, but nobody owns them: the problem's priority counts them as one
+      const problemId = await problemOf((await prisma.brickReportNote.findFirstOrThrow({ where: { botId: first }, select: { id: true } })).id);
+      const detail = await reportProblem(problemId);
+      expect(detail).toMatchObject({ bricks: 2, times: 2 });
+      expect(detail?.reasons).toContainEqual({ label: '2 Bricks', points: 3 });
     } finally {
       await prisma.universe.delete({ where: { id: universe.id } });
     }

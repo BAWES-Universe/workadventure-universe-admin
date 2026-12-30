@@ -276,9 +276,9 @@ const KEPT_SELECT = {
  * kept the first time, with its key, and keeps nothing new. Draft words come back cleaned (`wordsPreview`) and are not kept.
  */
 export async function recordReportNote(input: NoteInput, now: Date = new Date()): Promise<NoteOutcome> {
-  // Only a Brick sends notes: a room bot has no owner, and a deleted Brick is off
-  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { id: true, ownerId: true, deletedAt: true } });
-  if (!bot || !bot.ownerId || bot.deletedAt) return { sent: false, reason: 'unknown_brick' };
+  // Any Brick sends notes, also a map's own that no person owns (approved 30 Dec 2026). A deleted one is off
+  const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { id: true, deletedAt: true } });
+  if (!bot || bot.deletedAt) return { sent: false, reason: 'unknown_brick' };
   const { operation, appNames } = await checkedOperation(input.operation, input.appConnectionId);
   const note: SentNote = {
     kind: input.kind,
@@ -607,7 +607,8 @@ async function countedProblems(where: Prisma.Sql, now: Date): Promise<CountRow[]
   return prisma.$queryRaw<CountRow[]>(Prisma.sql`
     SELECT p.id, p.kind, p.area, p.operation, p.title, p.state, p.came_back, p.first_seen_at, p.last_seen_at,
       ((COUNT(DISTINCT n.bot_id)) + (CASE WHEN BOOL_OR(n.bot_id IS NULL) THEN 1 ELSE 0 END))::int AS bricks,
-      (COUNT(DISTINCT COALESCE(b.owner_id, n.bot_id, '')))::int AS owners,
+      -- Map Bricks that nobody owns count as one owner between them: placing many never pushes a problem up
+      (COUNT(DISTINCT CASE WHEN b.id IS NOT NULL AND b.owner_id IS NULL THEN 'unowned' ELSE COALESCE(b.owner_id, n.bot_id, '') END))::int AS owners,
       (COUNT(DISTINCT n.person_key))::int AS people,
       (COUNT(DISTINCT n.person_key) FILTER (WHERE n.person_key LIKE 'g:%'))::int AS guests,
       (COUNT(*))::int AS times,
