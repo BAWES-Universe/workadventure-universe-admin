@@ -65,11 +65,11 @@ jest.mock('@/lib/voice-note-hearing', () => {
       if (run) await run();
       return actual.universeAiHearing(adapters);
     },
-    botHearing: async (id: string, adapters: Set<string>) => {
+    botHearing: async (id: string, adapters: Set<string>, options?: { noStandIn?: boolean }) => {
       if (hearingDown.delete(id)) throw new Error('database away');
       if (atEveryHearing) await atEveryHearing();
       const key = ownerKeyBots.get(id);
-      if (!key) return actual.botHearing(id, adapters);
+      if (!key) return actual.botHearing(id, adapters, options);
       const row = await jest.requireActual('@/lib/db').prisma.voiceProvider.findUniqueOrThrow({ where: { id: key } });
       return { v: 1, route: 'owner-key', reason: null, payer: 'owner', provider: { id: row.id, adapter: row.adapter, name: row.name, endpoint: null, region: null, apiKeyEncrypted: 'x' }, model: 'stt', language: null };
     },
@@ -207,6 +207,22 @@ run('voice notes for every bot, in a real database', () => {
       };
       expect(await answeredWords({})).toEqual({ transcript: 'what was said', answer: 'the answer' });
       expect(await answeredWords({ deviceId: 'device-1', clientTurnId: `dev:device-1:seat:${randomUUID()}` })).toEqual({ transcript: '', answer: 'the answer' });
+    });
+
+    it('a device turn is not handed to Universe AI when the owner’s choice changes before it is heard', async () => {
+      const spoken = await newBot('Device listener');
+      const user = `strict-${randomUUID()}`;
+      const device = turnOf(await reserveFor(spoken, user, { deviceId: 'device-2', clientTurnId: `dev:device-2:seat:${randomUUID()}` }));
+      const note = turnOf(await reserveFor(spoken, user));
+      expect([device.payer, note.payer]).toEqual(['universe-ai', 'universe-ai']);
+      // Now the Brick names a listening key that is gone
+      const profile = { recognition: { providerId: `gone-${tag}`, model: 'stt-rt-v3' }, speech: { providerId: `gone-${tag}`, model: 'v4', voiceId: 'nora' }, expression: 'natural', language: { mode: 'follow' } };
+      await prisma.botVoiceRevision.create({ data: { botId: spoken, number: 1, profile } });
+      await prisma.bot.update({ where: { id: spoken }, data: { voiceRevision: 1 } });
+
+      expect(await leaseVoiceNoteStage(device.id, { stage: 'hearing', adapters: ADAPTERS })).toEqual({ granted: false, reason: 'no-hearing' });
+      // A chat note is still heard by Universe AI in its place, as before
+      expect(await leaseVoiceNoteStage(note.id, { stage: 'hearing', adapters: ADAPTERS })).toMatchObject({ granted: true });
     });
 
     it('counts a person\'s Universe AI note minutes and the bot\'s day, and says when it carries on', async () => {

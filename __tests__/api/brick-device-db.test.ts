@@ -628,23 +628,45 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       expect(await claimSpeech({ turnId, claim: CLAIM, seconds: 0, payer: 'universe-ai' })).toBe(false);
       expect(await claimSpeech({ turnId, claim: CLAIM, seconds: 20, payer: 'nobody' })).toBe(false);
       expect(await claim(turnId, 'short')).toBe(false);
-      expect(await claim(turnId)).toBe(true);
+      // The middle of a month, so that the minutes after the claim are in the same one whenever this runs
+      const at = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 15, 12));
+      expect(await claimSpeech({ turnId, claim: CLAIM, seconds: 20, payer: 'universe-ai' }, at)).toBe(true);
       // The Brick goes: the count does not go with it
       await prisma.bot.delete({ where: { id: own } });
 
       const held = (at: Date) => prisma.$transaction((tx) => speechReserved(tx, { personKey: `person:${owner.id}`, replySeconds: 30, now: at }));
       // For the first minutes the voice reply's own hold covers it; after that the claim itself does
-      expect((await held(new Date())).mine).toBe(0);
-      const later = new Date(Date.now() + 11 * 60_000);
+      expect((await held(new Date(at.getTime() + 60_000))).mine).toBe(0);
+      const later = new Date(at.getTime() + 11 * 60_000);
       expect((await held(later)).mine).toBe(20);
 
-      await tidyDeviceRows(new Date(Date.now() + 61 * 60_000));
-      await tidyDeviceRows(new Date(Date.now() + 62 * 60_000));
+      const sweep = Math.max(Date.now(), at.getTime());
+      await tidyDeviceRows(new Date(sweep + 61 * 60_000));
+      await tidyDeviceRows(new Date(sweep + 62 * 60_000));
       const events = await prisma.meterEvent.findMany({ where: { personId: owner.id, kind: 'speech' } });
       expect(events).toHaveLength(1);
       expect(Number(events[0].quantity)).toBe(20);
       expect((await held(later)).mine).toBe(0);
       expect(await prisma.brickDeviceTurn.count({ where: { deviceId } })).toBe(0);
+    });
+
+    it('a claim and the voice reply taken right after it are counted once, with no gap when the reply’s hold ends', async () => {
+      const { owner, own, deviceId, seat, token } = await talking('salwa');
+      const turn = spoken();
+      await ticketFor(token, seat, turn);
+      const turnId = turnIdOf(deviceId, seat, turn);
+      const { uuid } = await prisma.user.findUniqueOrThrow({ where: { id: owner.id }, select: { uuid: true } });
+      // In the bot server's order: the claim, then the voice reply
+      const at = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 15, 12));
+      expect(await claimSpeech({ turnId, claim: CLAIM, seconds: 20, payer: 'universe-ai' }, at)).toBe(true);
+      expect(await checkVoiceAllowance(own, { userId: uuid, isGuest: false, turnId }, new Date(at.getTime() + 1_000))).toMatchObject({ allowed: true });
+      const reply = (await prisma.voiceReplyUse.findFirstOrThrow({ where: { botId: own, turnId } })).seconds!;
+      const held = async (after: number) => (await prisma.$transaction((tx) => speechReserved(tx, { personKey: `person:${owner.id}`, replySeconds: 30, now: new Date(at.getTime() + after) }))).mine;
+
+      expect(await held(5 * 60_000)).toBe(reply);
+      // From ten minutes after the claim the claim itself counts, while the reply's hold still has its last second
+      expect(await held(10 * 60_000)).toBe(reply + 20);
+      expect(await held(10 * 60_000 + 2_000)).toBe(20);
     });
 
     it('sound that was claimed and certainly not made leaves nothing in the books', async () => {
@@ -827,6 +849,20 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       await tidyDeviceRows(new Date(Date.now() + 59 * 60_000));
       expect(await prisma.brickDeviceTurn.count({ where: { deviceId } })).toBe(1);
       await tidyDeviceRows(new Date(Date.now() + 61 * 60_000));
+      expect(await prisma.brickDeviceTurn.count({ where: { deviceId } })).toBe(0);
+    });
+
+    it('a turn asked for again is kept from then, so a ticket that is still good is never swept away', async () => {
+      const { deviceId, seat, token } = await talking('lujain');
+      const turn = spoken();
+      const started = Date.now();
+      await ticketFor(token, seat, turn);
+      const late = new Date(started + 59 * 60_000 + 50_000);
+      const again = await ask(token, seat, turn, {}, late);
+      if (!again.ok || !('ticket' in again)) throw new Error('no ticket');
+      await tidyDeviceRows(new Date(started + 60 * 60_000 + 5_000));
+      expect(await redeemTicket(again.ticket, new Date(started + 60 * 60_000 + 10_000))).not.toBeNull();
+      await tidyDeviceRows(new Date(late.getTime() + 61 * 60_000));
       expect(await prisma.brickDeviceTurn.count({ where: { deviceId } })).toBe(0);
     });
   });
