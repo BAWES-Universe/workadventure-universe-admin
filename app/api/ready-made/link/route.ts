@@ -37,8 +37,7 @@ const bodySchema = z
  * POST /api/ready-made/link - one message to a person's own app link of a ready-made app, sent by Orbit. The link answers 401
  * without the provider key, and that key never leaves Orbit: the bot server and the Brick never hold it, so every message goes
  * through here. Same checks as /api/ready-made/use (the use check first, their own signed-in app and Brick only); a tools/call is
- * counted like a use. Answers { status, contentType, sessionId, body } with what the link sent, plus `dispatch: 'refused'` when
- * Orbit stopped a call itself and nothing was sent (game #2250). 404 while the adapter is off.
+ * counted like a use. Answers { status, contentType, sessionId, body } with what the link sent. 404 while the adapter is off.
  * A person's GitHub (game #2041) comes here too: Orbit answers it itself with the person's own token, adapter or not.
  * Auth: BOT_SERVICE_TOKEN.
  */
@@ -63,12 +62,8 @@ export async function POST(request: NextRequest) {
     const linkInput = { botId, connectionId: row.connectionId, ownerId: row.connection.ownerId, message, callId: callId ?? null };
     const outcome = github ? await linkGitHub({ ...linkInput, serverId, ...(check ? { check: true } : {}) }) : await linkReadyMade({ ...linkInput, sessionId: sessionId ?? null });
     switch (outcome.status) {
-      case 'done': {
-        // Built from named fields only: `dispatch` is Orbit's own word that nothing was sent, so nothing an App or its link
-        // puts beside its answer can ever pass for it
-        const { status, contentType, sessionId: linkSession, body } = outcome.answer;
-        return json(request, { status, contentType, sessionId: linkSession, body, ...(outcome.dispatch ? { dispatch: outcome.dispatch } : {}) });
-      }
+      case 'done':
+        return json(request, outcome.answer);
       case 'off':
       case 'gone':
         return json(request, { error: 'Not found' }, 404);

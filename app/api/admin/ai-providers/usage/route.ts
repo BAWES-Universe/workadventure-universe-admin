@@ -115,9 +115,6 @@ export async function GET(request: NextRequest) {
     const totals = emptyCostTotals();
 
     usage.forEach((entry) => {
-      // A row whose key was removed has no provider to list under (the relation filter above already leaves it out)
-      const { providerId, provider } = entry;
-      if (!providerId || !provider) return;
       stats.totalCalls += entry.apiCalls;
       stats.totalTokens += entry.tokensUsed;
       addCostRow(totals, entry);
@@ -129,11 +126,11 @@ export async function GET(request: NextRequest) {
       }
 
       // By provider
-      if (!stats.byProvider[providerId]) {
-        stats.byProvider[providerId] = {
-          providerId,
-          providerName: provider.name,
-          providerType: provider.type,
+      if (!stats.byProvider[entry.providerId]) {
+        stats.byProvider[entry.providerId] = {
+          providerId: entry.providerId,
+          providerName: entry.provider.name,
+          providerType: entry.provider.type,
           calls: 0,
           tokens: 0,
           ...emptyCostTotals(),
@@ -141,14 +138,14 @@ export async function GET(request: NextRequest) {
           errors: 0,
         };
       }
-      stats.byProvider[providerId].calls += entry.apiCalls;
-      stats.byProvider[providerId].tokens += entry.tokensUsed;
-      addCostRow(stats.byProvider[providerId], entry);
+      stats.byProvider[entry.providerId].calls += entry.apiCalls;
+      stats.byProvider[entry.providerId].tokens += entry.tokensUsed;
+      addCostRow(stats.byProvider[entry.providerId], entry);
       if (entry.durationSeconds) {
-        stats.byProvider[providerId].duration += entry.durationSeconds;
+        stats.byProvider[entry.providerId].duration += entry.durationSeconds;
       }
       if (entry.error) {
-        stats.byProvider[providerId].errors++;
+        stats.byProvider[entry.providerId].errors++;
       }
 
       // By bot

@@ -208,12 +208,11 @@ export const readSchema = z.object({ ...botCall, version: versionNumber.nullish(
 
 export const inChatSchema = z.object({ ...botCall, everyoneHere }).strict();
 
-/** `seen`: the proof an earlier opening by link answered with, so a page taken back since can say so. */
-export const openSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish(), seen: z.string().max(100).nullish() }).strict();
+export const openSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
 
 export const viewerOnlySchema = z.object({ viewer: viewerSchema }).strict();
 
-export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional() }).strict();
+export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional(), nameOnLink: z.boolean().optional() }).strict();
 
 /**
  * The IANA zone of the person's browser, for the daily record, as the Game sends it. A header and not part of the body, so an

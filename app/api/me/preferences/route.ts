@@ -76,30 +76,6 @@ export async function PUT(request: NextRequest) {
     const jsonValue = value as Prisma.InputJsonValue;
     const shown = { key: true, value: true, updatedAt: true } as const;
     let changed = false;
-    if (key === LANGUAGE_KEY && 'languageRevision' in body) {
-      // null means "not created yet". Older games omit the revision and keep their existing contract.
-      const expected = body.languageRevision;
-      if (expected !== null && (typeof expected !== 'string' || !Number.isFinite(Date.parse(expected))
-        || new Date(expected).toISOString() !== expected)) {
-        return respond(request, { error: 'invalid_language_revision' }, 400);
-      }
-      const where = { userId: user.id, key };
-      const read = async () => (await prisma.userPreference.findMany({ where, select: shown }))[0];
-      const conflict = (row: { updatedAt: Date } | undefined) =>
-        respond(request, { error: 'language_conflict', languageRevision: row?.updatedAt.toISOString() ?? null }, 409);
-      const before = await read();
-      if ((before?.updatedAt.toISOString() ?? null) !== expected) return conflict(before);
-      // Advance even if the value is unchanged. A delayed save must lose to a return to the original language,
-      // including two choices made within the same millisecond. Never take a timestamp from the player's clock.
-      const updatedAt = new Date(Math.max(Date.now(), (before?.updatedAt.getTime() ?? 0) + 1));
-      const data = { value: jsonValue, updatedAt };
-      const write = before
-        ? await prisma.userPreference.updateMany({ where: { ...where, updatedAt: before.updatedAt }, data })
-        : await prisma.userPreference.createMany({ data: { ...where, ...data }, skipDuplicates: true });
-      if (!write.count) return conflict(await read());
-      if (before?.value !== value) void showOwnersScreens(user.id);
-      return respond(request, { key, value, updatedAt });
-    }
     if (key === LANGUAGE_KEY) {
       const had = (await prisma.userPreference.findMany({ where: { userId: user.id, key }, select: { key: true } })).length > 0;
       if (had) {

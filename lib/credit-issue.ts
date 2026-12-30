@@ -183,8 +183,7 @@ async function settledWithoutLocks(personId: string, plans: readonly Plan[], now
     if (!plan) continue;
     const lot = await prisma.creditLot.findUnique({ where: { slotKey_subjectKey_periodKey: { slotKey: plan.slotKey, subjectKey: subjectKeyFor(rule, personId), periodKey: plan.periodKey } }, select: { id: true } });
     if (lot) continue;
-    // Billed credit is outside the budget: an old "left out" record never keeps it back
-    if (rule.fundingAccountId !== PLATFORM_ACCOUNT_ID || rule.settlement === 'to_bill') return null;
+    if (rule.fundingAccountId !== PLATFORM_ACCOUNT_ID) return null;
     const left = await prisma.creditIssueSkip.findUnique({ where: { personId_programId_monthKey: { personId, programId: rule.programId, monthKey: monthKeyOf(now) } }, select: { reason: true } });
     if (left?.reason !== 'over_budget') return null;
     if (room === undefined) room = await platformRoom(now);
@@ -222,12 +221,9 @@ async function issueOne(tx: Tx, rule: RuleFacts, personId: string, now: Date, se
   }
   const account = await getFundingAccount(rule.fundingAccountId, tx);
   if (!account || account.status !== 'active') return { skipped: 'account_inactive' };
-  // The free-credit budget is for what Universe gives: credit to be billed goes through when it is full, or not set
-  if (rule.settlement !== 'to_bill') {
-    const budget = budgetOf(account, settings);
-    if (budget === null) return { skipped: 'not_set' };
-    if ((await issuedInMonth(tx, account.id, now)) + plan.amountMicros > budget) return { skipped: 'over_budget' };
-  }
+  const budget = budgetOf(account, settings);
+  if (budget === null) return { skipped: 'not_set' };
+  if ((await issuedInMonth(tx, account.id, now)) + plan.amountMicros > budget) return { skipped: 'over_budget' };
   if (rule.totalCapMicros !== null) {
     const given = await tx.creditLot.aggregate({ where: { programId: rule.programId }, _sum: { amountMicros: true } });
     if (asNumber(given._sum.amountMicros) + plan.amountMicros > rule.totalCapMicros) return { skipped: 'cap' };

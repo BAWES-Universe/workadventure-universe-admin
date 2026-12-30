@@ -231,7 +231,7 @@ export const giftPill = (gift: Pick<GiftView, 'settlement' | 'billedAt'>): strin
  * "Most credit issued" and "What it can cost us" are three different numbers and stay three rows. A dollar of credit is not a dollar
  * of provider cost, and a group with nothing capping it says plainly that there is no lifetime maximum.
  */
-export function previewRows(request: PreviewRequest, numbers: PreviewNumbers | null, billed = false): PreviewRow[] {
+export function previewRows(request: PreviewRequest, numbers: PreviewNumbers | null): PreviewRow[] {
   if (request.what === 'default' && request.interval === 'none') {
     return [['Who gets what', ['Nobody gets ' + CATEGORY_NAME[request.category] + ' credit from the default. Exceptions and gifts still apply. Credit already given stays until it’s used or ends.']]];
   }
@@ -286,8 +286,7 @@ export function previewRows(request: PreviewRequest, numbers: PreviewNumbers | n
   const endsOn = localDay(request.endsAt) ?? n.endsOn;
   rows.push(['Most credit issued', [{ b: `${usd(total)} in total` }, endsOn ? `, ending ${endsOn}. Used before their own credit, because it ends sooner.` : '.']]);
   rows.push(cost);
-  // Credit to be billed is outside the free-credit budget, so there is nothing to say about it here
-  const funding = billed ? null : fundingRow(n);
+  const funding = fundingRow(n);
   if (funding) rows.push(funding);
   for (const line of n.already) rows.push(['Already has', [line]]);
   return rows;

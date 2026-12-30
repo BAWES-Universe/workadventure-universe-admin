@@ -1964,8 +1964,7 @@ export async function markTold(runId: string, eventId?: string): Promise<{ ok: t
   if (!run) return { ok: false, status: 404, error: 'Run not found' };
   // Where the message went is kept on the run, apart from `deliveredEventId`: that one is what the check last said, and a failure is not that.
   // A call that names no message proves no message: the bot server also makes it for a person it could never say this to
-  // Only a run that failed has anything to tell. It keeps its message even when its row of failures has started over since
-  if (eventId) await prisma.brickItemRun.updateMany({ where: { id: runId, state: 'failed', toldEventId: null }, data: { toldEventId: eventId } });
+  if (eventId) await prisma.brickItemRun.updateMany({ where: { id: runId, toldEventId: null }, data: { toldEventId: eventId } });
   // Only the run that was asked to tell, and only while its row of failures is still the item's: a late confirmation from a row that has
   // since started over (a run worked, or the item was reopened) matches nothing and marks nothing
   const { count } = await prisma.brickItem.updateMany({ where: { id: run.itemId, tellRunId: runId, failureTold: false }, data: { failureTold: true, tellRunId: null } });

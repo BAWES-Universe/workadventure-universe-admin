@@ -10,8 +10,7 @@ import { windowStart } from './reply-limits';
 import { goalsRoom, MAX_TRIES } from './brick-items';
 import { cancelWorkActions, sweepWorkActions } from './bot-actions';
 import { privatePeers, privateStarter, workOwner } from './brick-work-access';
-import { FORGET_NOTE_KEPT_MS } from './bot-memory-person';
-import { storedPlayerId } from './player-id';
+import { FORGET_NOTE_KEPT_MS, idsOfAccount } from './bot-memory-person';
 import type { WorkCommand, WorkFile, WorkNotice, WorkRoute, WorkRun } from './brick-work-contract';
 
 type Tx = Prisma.TransactionClient;
@@ -318,7 +317,12 @@ async function forgottenSinceAsked(tx: Tx, row: Card, owner: { uuid: string; ema
   if (Date.now() - row.createdAt.getTime() >= FORGET_NOTE_KEPT_MS) return true;
   const since = new Date(row.createdAt.getTime() - FORGET_CLOCK_MARGIN_MS);
   const botId = { in: [row.fromId, row.toId] };
-  const theirs = [...new Set([owner.uuid, storedPlayerId(owner.uuid), ...(owner.email ? [owner.email] : [])])];
+  // Every id either Brick may keep this account under, and the address an earlier bot server filed Forgets by
+  const theirs = [...new Set([
+    ...(await idsOfAccount(tx, row.fromId, row.ownerId)),
+    ...(await idsOfAccount(tx, row.toId, row.ownerId)),
+    ...(owner.email ? [owner.email] : []),
+  ])];
   const whole = { botId, OR: [{ userUuid: { in: theirs } }, { userUuid: null }] };
   return !!(
     (await tx.botMemoryForget.findFirst({ where: { ...whole, createdAt: { gte: since } }, select: { id: true } })) ??

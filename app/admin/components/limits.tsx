@@ -7,7 +7,9 @@ import { Input } from '@/components/ui/input';
 import { PickCard, Radio } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from './form-sheet';
+import { PeopleLimits } from './people-limits';
 import { ComputersAndMoney } from './computers-money';
+import { FileLimitsPanel } from './file-limits';
 import { LoadError, LoadingRows, SectionHeader, SettingSwitch, Settings } from './ds';
 import {
   ARTIFACT_LIMITS_RECOMMENDED,
@@ -95,6 +97,7 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
     <button
       type="button"
       onClick={onOpen}
+      id={limit.id === 'goalsShare' ? 'goals-share' : undefined}
       data-testid={`limit-${limit.id}`}
       className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-foreground/20"
     >
@@ -1886,6 +1889,7 @@ export function UniverseAiLimits() {
         <LoadingRows label="the limits" rows={3} />
       ) : (
         <>
+          <PeopleLimits key={limits.bricks.goalsShare} share={limits.bricks.goalsShare} />
           <LimitGroup
             title="Replies on Universe AI"
             note="People with their own key set these on their key. A Brick’s editors can lower them for one Brick."
@@ -1908,6 +1912,7 @@ export function UniverseAiLimits() {
             />
           </Settings>
           <LimitGroup title="Files in chats, for all Bricks" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
+          <FileLimitsPanel />
           <LimitGroup title="Fair usage" limits={fairUsageLimits(limits.fairUsage)} onChange={(id, value) => save({ fairUsage: { [id]: value } })} />
           {allowanceFailed && <LoadError label="the computer allowance" retry={loadAllowance} />}
           {/* Read only, and only where the server has it switched on (404 otherwise: nothing renders) */}
