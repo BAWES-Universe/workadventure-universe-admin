@@ -56,8 +56,8 @@ export async function GET(
     // apiKeyEncrypted is already encrypted (or null if not needed)
     // Bot server will decrypt using ENCRYPTION_KEY
     return NextResponse.json(providerPayload(provider));
-  } catch (error: any) {
-    if (error.message === 'Unauthorized: Invalid service token') {
+  } catch (error) {
+    if ((error as Error).message === 'Unauthorized: Invalid service token') {
       return NextResponse.json(
         { error: 'Unauthorized' },
         { status: 401 }

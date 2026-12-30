@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { deleteWithHiddenBotData } from '@/lib/bot-privacy';
+import { deleteWithBotData } from '@/lib/bot-privacy';
 import { canManageThisBot } from '@/lib/bot-permissions';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { validateAccessToken } from '@/lib/oidc';
@@ -159,7 +159,7 @@ export async function GET(
 
     if (!bot) {
       const response = NextResponse.json(
-        { error: 'Bot not found' },
+        { error: 'Brick not found' },
         { status: 404 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -191,7 +191,7 @@ export async function GET(
       if (!hasPermission) {
         // The same answer as for a bot that does not exist, so a stranger learns nothing about it
         const response = NextResponse.json(
-          { error: 'Bot not found' },
+          { error: 'Brick not found' },
           { status: 404 }
         );
         Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -264,7 +264,7 @@ export async function DELETE(
 
     if (!bot) {
       const response = NextResponse.json(
-        { error: 'Bot not found' },
+        { error: 'Brick not found' },
         { status: 404 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -290,7 +290,7 @@ export async function DELETE(
       const hasPermission = await canManageThisBot(userId, null, bot, { creatorPasses: false });
       if (!hasPermission) {
         const response = NextResponse.json(
-          { error: 'You do not have permission to delete bots in this room' },
+          { error: 'You do not have permission to delete Bricks in this room' },
           { status: 403 }
         );
         Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -301,7 +301,14 @@ export async function DELETE(
     }
 
     // Delete bot
-    await deleteWithHiddenBotData({ id: botId }, () => prisma.bot.delete({ where: { id: botId } }));
+    await deleteWithBotData({ id: botId }, async (tx) => {
+      // Asked again with the bot's row locked: the role may have been taken away, or the bot moved, since the check above
+      if (!isAdminToken && userId) {
+        const current = await tx.bot.findUnique({ where: { id: botId }, select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true } });
+        if (current && !(await canManageThisBot(userId, null, current, { creatorPasses: false, db: tx }))) throw new Error('Forbidden');
+      }
+      return tx.bot.delete({ where: { id: botId } });
+    });
 
     // Its tools' sign-in cards on Orbit home go with it (game #1819)
     await syncToolSignInNotices(botId);
@@ -317,6 +324,17 @@ export async function DELETE(
       const response = NextResponse.json(
         { error: 'Unauthorized' },
         { status: 401 }
+      );
+      Object.entries(corsHeaders(request)).forEach(([key, value]) => {
+        response.headers.set(key, value);
+      });
+      return response;
+    }
+    // The check asked again inside the delete said no: nothing was deleted
+    if (error instanceof Error && error.message === 'Forbidden') {
+      const response = NextResponse.json(
+        { error: 'You do not have permission to delete Bricks in this room' },
+        { status: 403 }
       );
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
         response.headers.set(key, value);

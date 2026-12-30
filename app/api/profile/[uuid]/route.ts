@@ -19,7 +19,7 @@ async function getProfileData(request: NextRequest, uuid: string, limit: number)
     return null;
   }
   
-  const visitCard = await (prisma as any).visitCard.findUnique({
+  const visitCard = await prisma.visitCard.findUnique({
     where: { userId: user.id },
     select: { bio: true, links: true },
   });

@@ -59,7 +59,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     if (answer.ok) return brickJson(request, { home: answer.home, keyNote: answer.keyNote });
     if (answer.reason === 'not_found') return brickJson(request, { error: 'Brick not found' }, 404);
     if (answer.reason === 'no_room') return brickJson(request, { error: 'Room not found' }, 404);
-    return brickJson(request, { error: 'You cannot manage bots in this room' }, 403);
+    return brickJson(request, { error: 'You cannot manage Bricks in this room' }, 403);
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bricks' } });
     console.error('Error giving a Brick a home:', error);

@@ -14,6 +14,7 @@ const opening = {
 
 /** Every property is a scalar with a closed set of values, a number, or an id. Zod strips unlisted input keys. */
 export const artifactEventSchema = z.discriminatedUnion('name', [
+  z.object({ name: z.literal('discover_activity'), ...app, kind: z.enum(['artifact', 'brick_template']), action: z.enum(['impression', 'open', 'star', 'made']) }),
   z.object({ name: z.literal('artifact_made'), ...app, kind: z.enum(ARTIFACT_KINDS), made_by: z.enum(['brick', 'person', 'copy']), scope: z.enum(OPEN_SCOPES) }),
   z.object({ name: z.literal('artifact_version'), ...app }),
   z.object({ name: z.literal('artifact_opened'), ...opening }),

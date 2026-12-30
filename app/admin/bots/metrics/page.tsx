@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import type { BotsMetric } from '@prisma/client';
 import { useRouter } from 'next/navigation';
 import AuthLink from '@/app/admin/auth-link';
 import { Button } from '@/components/ui/button';
@@ -23,7 +24,7 @@ interface GroupedResponse {
   responseId: string | null;
   timestamp: Date | string;
   botId: string;
-  metadata: any;
+  metadata: BotsMetric['metadata'];
   metrics: {
     responseTime?: number;
     repetitionScore?: number;
@@ -86,7 +87,7 @@ export default function MetricsBrowsePage() {
   useEffect(() => {
     if (filters.timeRange !== 'custom') {
       const now = new Date();
-      let startDate = new Date();
+      const startDate = new Date();
       
       switch (filters.timeRange) {
         case '1h':
@@ -215,7 +216,7 @@ export default function MetricsBrowsePage() {
       <PageHeader
         kind="bot"
         title="Metrics"
-        context={<span>How bots answered: speed, quality and repetition, one row per response.</span>}
+        context={<span>How Bricks answered: speed, quality and repetition, one row per response.</span>}
         stats={
           summary ? (
             <Figures>
@@ -234,8 +235,8 @@ export default function MetricsBrowsePage() {
       <FilterRow label="Filter metrics">
         <ApplyFilter
           id="botId"
-          label="Bot ID"
-          placeholder="Bot ID"
+          label="Brick ID"
+          placeholder="Brick ID"
           value={botIdInput}
           onChange={setBotIdInput}
           onApply={() => setFilters({ ...filters, botId: botIdInput, page: 1 })}
@@ -299,7 +300,7 @@ export default function MetricsBrowsePage() {
             No responses in this range.
           </p>
         ) : (
-          <EmptyCard kind="bot" title="No metrics yet." text="Metrics appear here once bots start answering players." />
+          <EmptyCard kind="bot" title="No metrics yet." text="Metrics appear here once Bricks start answering players." />
         ))
       ) : (
             <>
@@ -452,7 +453,7 @@ export default function MetricsBrowsePage() {
                           {isExpanded && (
                             <div className="space-y-2 pt-2 border-t">
                               <div>
-                                <div className="text-xs text-muted-foreground mb-1">Bot ID</div>
+                                <div className="text-xs text-muted-foreground mb-1">Brick ID</div>
                                 <AuthLink
                                   href={`/admin/bots/${response.botId}`}
                                   className="text-primary hover:underline font-mono text-xs"
