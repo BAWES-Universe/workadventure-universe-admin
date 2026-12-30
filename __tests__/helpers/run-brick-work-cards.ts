@@ -529,24 +529,24 @@ async function main() {
       // Only the share for goals and tasks is used up: the ask is for that, so a chat reply does not close it
       assert.equal((await readWorkRecord(ownerId, next.id))!.usedUp?.limit, 'tasks');
       if (db.kind === 'postgres') {
-        // Room coming back while the ask is being written takes it back: the ask waits on its lock here and the window ends meanwhile
+        // The window ends while the ask is being written, with no row changed: the ask waits on its lock here as time passes
         const { Client } = await import('pg');
+        const { FAIR_USAGE_WINDOW_HOURS } = await import('@/lib/bot-limit-values');
         const holder = new Client({ connectionString: db.url });
         await holder.connect();
-        const key = 'ua:person:' + ownerId;
-        const { startedAt } = await prisma.replyWindow.findUniqueOrThrow({ where: { key } });
+        const { startedAt } = await prisma.replyWindow.findUniqueOrThrow({ where: { key: 'ua:person:' + ownerId } });
         try {
           await holder.query('BEGIN');
           await holder.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`meter_request:${ownerId}:tasks`]);
-          const asked = askMoreForWork(ownerId, next.id);
+          let time = new Date();
+          const asked = askMoreForWork(ownerId, next.id, () => time);
           await new Promise(resolve => setTimeout(resolve, 1000));
-          await prisma.replyWindow.update({ where: { key }, data: { startedAt: new Date(0) } });
+          time = new Date(startedAt.getTime() + FAIR_USAGE_WINDOW_HOURS * 3_600_000 + 1);
           await holder.query('COMMIT');
           assert.equal(await asked, false, 'there is nothing left to ask for');
           assert.deepEqual(await askOpen('tasks'), []);
         } finally {
           await holder.end();
-          await prisma.replyWindow.update({ where: { key }, data: { startedAt } });
         }
       }
       assert.equal(await askMoreForWork(ownerId, next.id), true);

@@ -470,13 +470,15 @@ export async function readWorkRecord(ownerId: string, id: string, now: Date = ne
  * "Ask for more" on a job that stopped for want of replies: only where more would help, and for what is used up now. The
  * ask is made through the Brick whose chat the card is in. Null: no such job; false: there is nothing to ask for.
  */
-export async function askMoreForWork(ownerId: string, id: string, now: Date = new Date()): Promise<boolean | null> {
+export async function askMoreForWork(ownerId: string, id: string, clock: () => Date = () => new Date()): Promise<boolean | null> {
+  const now = clock();
   const record = await readWorkRecord(ownerId, id, now);
   if (!record) return null;
   if (!record.usedUp?.canAsk) return false;
   const { request, created } = await askForMore(ownerId, now, record.usedUp.limit, record.fromId);
   // Room came back while this was being written: take back only the ask this call made, and only while it is unanswered
-  if (created && !await usedUpNow(ownerId, now)) {
+  // The time is read again: the window may have ended while the ask waited to be written
+  if (created && !await usedUpNow(ownerId, clock())) {
     await prisma.meterRequest.deleteMany({ where: { id: request.id, answeredAt: null } });
     return false;
   }
