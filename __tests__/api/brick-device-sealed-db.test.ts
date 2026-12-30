@@ -209,6 +209,32 @@ run('a device with a sealed key, in a real database', () => {
     expect(await titles(owner.id)).toEqual(['A device was linked']);
   });
 
+  it('refuses a copy of a link used with another device’s key, and a copy of a link that has ended', async () => {
+    const owner = await testPerson('dima');
+    const [device, other] = [sealed(), sealed(1)];
+    const { deviceId } = await link(owner, device);
+    const copy = device.secret;
+
+    // Another device, never linked and then linked itself, holding the copy
+    expect(await other.signIn(copy)).toMatchObject({ ok: false, status: 410 });
+    expect(await record(other.publicKey)).toBeNull();
+    await link(owner, other);
+    const held = [await record(device.publicKey), await record(other.publicKey)];
+    expect(await other.signIn(copy)).toMatchObject({ ok: false, status: 410 });
+    // Under the first device's name, signed with the other key
+    const nonce = await device.challenge();
+    const signature = other.signed('signin', [nonce, device.publicKey, '0.9.24', digestOf(copy)]);
+    expect(await signIn({ ...device.request(nonce, copy), signature })).toMatchObject({ ok: false, status: 401 });
+    // Nor does the copy unlink anything from there
+    expect(await other.unlink(copy)).toEqual({ ok: true });
+    expect([await record(device.publicKey), await record(other.publicKey)]).toEqual(held);
+
+    // The link ends: the copy is over, on its own device too
+    expect(await device.signIn(copy)).toMatchObject({ ok: true });
+    await disconnectDevice(owner.id, deviceId);
+    expect(await device.signIn(copy)).toMatchObject({ ok: false, status: 410 });
+  });
+
   it('answers in the order of the table', async () => {
     const owner = await testPerson('eman');
     const device = sealed();
