@@ -49,7 +49,7 @@ with `\n`:
 
 `device` takes `{ token }` and answers `{ name, linkNumber, seats }`: what a connected device shows now.
 
-`approval` comes from `state` and stands for what the screen shows. A token lasts an hour and carries the device's link
+`approval` comes from `state` and stands for what the screen shows. If a picked Brick stops being the owner's before the press, the link ends for the device and the phone alike. A token lasts an hour and carries the device's link
 number; it stops working when that number goes up (disconnect, a new link, a Brick leaving the device or its owner).
 A refused token is not the end of the link: the device signs in again, and only a refused sign-in means it is over.
 
