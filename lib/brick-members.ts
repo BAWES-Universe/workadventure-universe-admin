@@ -61,7 +61,7 @@ const STATUS: Record<BrickPeopleCode, number> = { not_found: 404, not_allowed: 4
 const WORDS: Record<BrickPeopleCode, string> = {
   not_found: 'Brick not found',
   not_allowed: 'Only someone who runs this Brick can do that',
-  holder: 'Only they can change their own place in this Brick',
+  holder: 'Only they can change their own part for this Brick',
   needs_successor: 'Pick who runs it next, or remove the Brick for everyone',
   has_computer: 'This Brick has a computer with your sign-ins and files on it, so it can’t be handed on yet',
   unknown_person: 'You can only add friends and people in your universes',
