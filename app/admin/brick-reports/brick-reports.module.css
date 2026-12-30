@@ -49,8 +49,6 @@
 .block pre, .block code { overflow-wrap: anywhere; white-space: pre-wrap; direction: ltr; }
 .block a { text-decoration: underline; }
 .block summary { cursor: pointer; }
-.back { display: inline-flex; align-items: center; gap: 4px; justify-self: start; min-height: 32px; margin: 0 0 4px; font-size: 13px; color: hsl(var(--muted-foreground)); }
-@media (pointer: coarse) { .back { min-height: 44px; } }
 .pair { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; }
 .why dt, .why dd { margin: 0; }
 .why dt { color: hsl(var(--muted-foreground)); }

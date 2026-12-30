@@ -413,7 +413,7 @@ describe('what the reports share', () => {
     expect(share.textContent).toContain('Tried again2 of 3');
     const differ = screen.getByTestId('brick-report-differ');
     expect(differ.textContent).toContain('Model2 model-a · 1 owner’s own');
-    expect(differ.textContent).toContain('Paid by2 Universe AI · 1 Own key');
+    expect(differ.textContent).toContain('Paid by2 Universe AI · 1 own key');
     expect(differ.textContent).toContain('Version2 on v0.5.9 · 1 on v0.5.8');
   });
 });
@@ -471,7 +471,7 @@ describe('one report', () => {
     expect(text).toContain('The reply reached the longest length allowed, so the page wasn’t finished.');
     expect(text).toContain('The person’s workNothing saved');
     expect(text).toContain('Thinking used 72% of the 8,192 tokens allowed. Universe set this limit.');
-    expect(text).toContain('Thinking 5900Writing 2292');
+    expect(text).toContain('Thinking 5,900Writing 2,292');
     expect(text).toContain('Modelmodel-a');
     expect(text).toContain('Paid byUniverse AI');
     expect(text).toContain('Stopped becauseLength limit');

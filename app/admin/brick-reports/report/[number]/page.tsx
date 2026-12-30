@@ -3,14 +3,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
-import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { EmptyCard, LoadError, LoadingRows } from '../../../components/ds';
 import { reportHeadline, reportSentence } from '@/lib/report-words';
 import { isCutOff, personsWork } from '@/lib/report-facts';
 import type { ProblemDetail } from '@/lib/brick-reports';
 import { hourOf, useArabic, wordsOf } from '../../CaseSummary';
-import { figure, screenWords } from '../../brick-reports-words';
+import { screenWords } from '../../brick-reports-words';
 import { agentText, factLines, replySentence, technicalLines, type Report } from '../../report-lines';
 import styles from '../../brick-reports.module.css';
 
@@ -20,6 +20,8 @@ const SO_NOT_FINISHED: Record<string, [string, string]> = {
   change_artifact_cut_off: ['The reply reached the longest length allowed, so the change wasn’t finished.', 'بلغ الرد أقصى طول مسموح، فلم يكتمل التعديل.'],
   make_file_cut_off: ['The reply reached the longest length allowed, so the file wasn’t finished.', 'بلغ الرد أقصى طول مسموح، فلم يكتمل الملف.'],
 };
+
+const tokens = (n: number, ar: boolean) => n.toLocaleString(ar ? 'ar-SA' : 'en-GB');
 
 /** One report, opened by the number on its receipt. Product-only, like the problem it belongs to. */
 export default function BrickReportByNumberPage() {
@@ -75,7 +77,6 @@ export default function BrickReportByNumberPage() {
   const whole = reply ? Math.max(reply.used, reply.thinking ?? 0) : 0;
   return (
     <div {...frame} data-testid="brick-report-one">
-      <Link href="/admin/brick-reports" className={styles.back}><ChevronLeft aria-hidden className="h-4 w-4 rtl:rotate-180" />{t.brickReports}</Link>
       <section className={styles.block}>
         <div className={styles.meta}>
           <b><bdi dir="ltr">{report.reference}</bdi></b>
@@ -90,7 +91,7 @@ export default function BrickReportByNumberPage() {
         <strong>{t.howTheReplyWasUsed}</strong>
         {reply.thinking ? <>
           <div className={styles.bar} aria-hidden><i style={{ width: (reply.thinking / whole) * 100 + '%' }} /><i style={{ width: (1 - reply.thinking / whole) * 100 + '%' }} /></div>
-          <div className={styles.key}><span><i />{t.thinking} {figure(reply.thinking, ar)}</span><span><i />{t.writing} {figure(whole - reply.thinking, ar)}</span></div>
+          <div className={styles.key}><span><i />{t.thinking} {tokens(reply.thinking, ar)}</span><span><i />{t.writing} {tokens(whole - reply.thinking, ar)}</span></div>
         </> : null}
         {used && <p className={styles.note}>{used}</p>}
       </section>}

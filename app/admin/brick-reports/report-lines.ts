@@ -82,7 +82,8 @@ export function sharedLine(shared: Shared, ar: boolean): Line {
 
 export function differingLine({ key, values, unknown }: Differing, ar: boolean): Line {
   const t = screenWords(ar);
-  const one = ({ value, n }: Count) => (key === 'version' ? t.onVersion(n, value) : `${figure(n, ar)} ${valueWords(key, value, ar)}`);
+  // In the middle of a count, "own key" takes no capital
+  const one = ({ value, n }: Count) => (key === 'version' ? t.onVersion(n, value) : `${figure(n, ar)} ${key === 'paid' && value === 'own' ? t.ownKeyCount : valueWords(key, value, ar)}`);
   const parts = values.map(one);
   if (unknown) parts.push(t.notKnown(unknown));
   return [key === 'model' ? t.model : key === 'paid' ? t.paidBy : t.version, parts.join(' · ')];

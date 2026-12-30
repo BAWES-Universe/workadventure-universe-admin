@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import { issuePreview } from '@/lib/report-codes';
 import { reportHeadline, reportSentence } from '@/lib/report-words';
 import { compareReports } from '@/lib/report-facts';
@@ -140,7 +140,6 @@ export default function BrickReportPage() {
   const { share, differ } = compareReports(problem.occurrences, problem.code);
   return (
     <div lang={ar ? 'ar-SA' : 'en-US'} dir={ar ? 'rtl' : 'ltr'} className="grid min-w-0 gap-1" data-testid="brick-report-page">
-      <Link href="/admin/brick-reports" className={styles.back}><ChevronLeft aria-hidden className="h-4 w-4 rtl:rotate-180" />{t.brickReports}</Link>
       <section className={styles.block}>
         <div className={styles.meta}>
           <b>{states(ar)[problem.state]}</b>
