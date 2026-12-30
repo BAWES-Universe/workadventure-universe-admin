@@ -2,7 +2,7 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, Safe } from './errors.mjs';
-import { enoughSpace, judge, roomFor, SMALL } from './guard.mjs';
+import { dropped, enoughSpace, judge, roomFor, SMALL } from './guard.mjs';
 import { withTempDir } from './lifecycle.mjs';
 import { linesOf, writeList } from './lists.mjs';
 import { databaseBytes, dump, keyList, restoreTest } from './postgres.mjs';
@@ -67,11 +67,14 @@ async function folder(config, source, settings, { whole }) {
   const result = await keepFolder(config.name, { ...copy, state: 'held' }, source.value);
   // Only read to the end is it a good copy. Unchanged files are not read or stored again
   if (!why) {
-    await keepFolder(config.name, { ...copy, state: 'good' }, source.value).catch(async (error) => {
-      // Something could not be read this time: what was stored under `good` is not one
+    const regular = (await folderFiles(source.value, ['-type', 'f'])).length;
+    // Something could not be read, or the folder was emptied while it was copied: what was stored under `good` is not one
+    const partial = async (error) => {
       await setAside(config.name, 'dir', source.name, takenAt);
       throw error;
-    });
+    };
+    const saved = await keepFolder(config.name, { ...copy, state: 'good' }, source.value).catch(partial);
+    if (dropped(regular, saved.files, settings.dropPercent)) await partial(new Safe(`the folder was emptied while it was copied: ${saved.files} of ${regular} files were saved`));
     // The archive is made on the work space: at most the files themselves and a header for each
     await roomFor(result.bytes + 1024 * result.files);
     await withTempDir((dir) => keepWholeFolder(whole, source.name, takenAt, source.value, dir, { count, percent: settings.dropPercent }));
@@ -154,7 +157,8 @@ export async function fullBackup(config, settings, { defaults, only, previous = 
   items.push(...lists);
   if (only) {
     const redone = new Set(chosen.map(sourceKey));
-    items.unshift(...previous.filter((item) => itemKey(item) && !redone.has(itemKey(item))));
+    // `carried`: from an earlier run, so it says nothing about how fresh anything is now
+    items.unshift(...previous.filter((item) => itemKey(item) && !redone.has(itemKey(item))).map((item) => ({ ...item, carried: true })));
   }
   const check = await attempt({ kind: 'check', name: 'repository' }, async () => (await checkRepository(), {}));
   items.push(check);

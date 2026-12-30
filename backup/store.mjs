@@ -257,10 +257,10 @@ const findUnder = (path, rules, file) => run('find', ['.', '-mindepth', '1', ...
  * The names of a folder's files, relative to the folder. A name is not always valid UTF-8, so each is one character a
  * byte (latin1): `Buffer.from(name, 'latin1')` gives the name on disk back.
  */
-export async function folderFiles(path) {
+export async function folderFiles(path, rules = ['!', '-type', 'd']) {
   return withTempDir(async (dir) => {
     const file = join(dir, 'files');
-    await findUnder(path, ['!', '-type', 'd'], file);
+    await findUnder(path, rules, file);
     return (await readFile(file, 'latin1')).split('\0').filter(Boolean).map((name) => name.slice(2)).sort();
   });
 }

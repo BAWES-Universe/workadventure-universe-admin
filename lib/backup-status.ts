@@ -61,6 +61,8 @@ export interface BackupItem {
   held?: boolean;
   /** For a held item: when the held copy or list was taken. A later report that carries it on keeps the same time. */
   at?: string;
+  /** Carried on from an earlier run by one that only tried again what had failed. */
+  carried?: boolean;
   error?: string;
 }
 
@@ -158,6 +160,7 @@ function readItem(value: unknown): BackupItem | null {
   if (typeof value.of === 'string') item.of = value.of.slice(0, 20);
   if (value.held === true) item.held = true;
   if (isTime(value.at)) item.at = value.at;
+  if (value.carried === true) item.carried = true;
   if (typeof value.error === 'string') item.error = value.error.slice(0, 500);
   return item;
 }
@@ -181,9 +184,9 @@ export async function saveReport({ source, type, ...run }: BackupReport): Promis
     const row = await tx.appSetting.findUnique({ where: { key } });
     const next: Stored = { ...(isRecord(row?.value) ? (row.value as Stored) : {}), [type]: run };
     if (type === 'full' && run.ok) next.lastGoodFullAt = run.finishedAt;
-    // A full run takes the lists too
+    // A full run takes the lists too. A list carried on from an earlier run is as old as that run
     const lists = run.items.filter((item) => item.kind === 'deletions');
-    if (type === 'deletions' ? run.ok : lists.length > 0 && lists.every((item) => item.ok)) next.lastGoodDeletionsAt = run.finishedAt;
+    if (type === 'deletions' ? run.ok : lists.length > 0 && lists.every((item) => item.ok && !item.carried)) next.lastGoodDeletionsAt = run.finishedAt;
     const value = next as unknown as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key }, create: { key, value }, update: { value } });
   });

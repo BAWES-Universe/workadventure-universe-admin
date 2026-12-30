@@ -353,11 +353,26 @@ const HANDED_TO_THE_APP = {
   },
 };
 
+// The keys that take a row along, or stop its removal, when the row it points to is removed
+const HOLDING_KEYS = `
+  SELECT json_build_object('child', cn.nspname || '.' || c.relname, 'parent', pn.nspname || '.' || p.relname, 'columns',
+    (SELECT json_agg(json_build_array(ca.attname, pa.attname)) FROM unnest(k.conkey, k.confkey) AS u(child, parent)
+      JOIN pg_attribute ca ON ca.attrelid = k.conrelid AND ca.attnum = u.child
+      JOIN pg_attribute pa ON pa.attrelid = k.confrelid AND pa.attnum = u.parent))
+  FROM pg_constraint k
+  JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace
+  JOIN pg_class p ON p.oid = k.confrelid JOIN pg_namespace pn ON pn.oid = p.relnamespace
+  WHERE k.contype = 'f' AND k.confdeltype NOT IN ('n', 'd') AND k.conrelid <> k.confrelid`;
+
 /**
  * Removes from a restored database every row that is not in a newer list: it was deleted after the dump was taken.
  * All in one transaction. Nothing is removed, and `refused` is true, when a table of some size would be emptied or
  * more than `maxShare` percent of all rows would go: that looks like a list of an emptied database. `force` overrides.
  * `notCovered` names tables that have no unique key, or whose key is not there in the restored database.
+ *
+ * A row the list still has may point, in this older copy, to one that is gone since: a universe passed to a new owner
+ * after the dump. Removing the old owner would take it along. So a row is kept back, and counted in `keptBack`, while
+ * anything that stays depends on it. `lost` names tables where listed rows would go all the same: nothing is removed.
  */
 export async function reapplyDeletions(address, listFile, name, { maxShare, force = false }) {
   return withTempDir(async (dir) => {
@@ -379,9 +394,18 @@ export async function reapplyDeletions(address, listFile, name, { maxShare, forc
     const counts = [];
     const deletes = [];
     const notCovered = [];
-    for (const table of childrenFirst(tables)) {
+    const keys = (await ask(address, HOLDING_KEYS)).map((line) => JSON.parse(line));
+    const order = childrenFirst(tables);
+    const covered = new Map(
+      order.filter((table) => table.key.length && table.key.every((column) => present.has(`${table.schema}.${table.name}.${column}`))).map((table) => [`${table.schema}.${table.name}`, table]),
+    );
+    const listed = (table) => `EXISTS (SELECT 1 FROM kept_${tables.indexOf(table)} WHERE kept_key = ${keyExpression(table)})`;
+    const stillThere = [];
+    const left = [];
+    const done = new Set();
+    for (const table of order) {
       const full = `${table.schema}.${table.name}`;
-      if (table.key.length === 0 || !table.key.every((column) => present.has(`${full}.${column}`))) {
+      if (!covered.has(full)) {
         notCovered.push(full);
         continue;
       }
@@ -391,9 +415,24 @@ export async function reapplyDeletions(address, listFile, name, { maxShare, forc
       load.push(`CREATE TEMP TABLE ${temp} (kept_key text) ON COMMIT DROP;`, `\\copy ${temp} FROM '${file(index)}'`, `CREATE INDEX ON ${temp} (kept_key);`, `ANALYZE ${temp};`);
       const gone = `NOT EXISTS (SELECT 1 FROM ${temp} WHERE ${temp}.kept_key = ${keyExpression(table)})`;
       counts.push(`SELECT ${literal(full)} || '|' || (SELECT count(*) FROM ${tableName(table)}) || '|' || (SELECT count(*) FROM ${tableName(table)} WHERE ${gone});`);
+      // A child already gone through holds with every row it has left; one still to come only with its listed rows
+      const holding = keys
+        .filter((key) => key.parent === full && covered.has(key.child))
+        .map((key) => {
+          const child = covered.get(key.child);
+          const same = key.columns.map(([mine, theirs]) => `${tableName(child)}.${quote(mine)} = ${tableName(table)}.${quote(theirs)}`);
+          const stays = done.has(key.child) && !HANDED_TO_THE_APP[key.child] ? [] : [listed(child)];
+          return ` AND NOT EXISTS (SELECT 1 FROM ${tableName(child)} WHERE ${[...same, ...stays].join(' AND ')})`;
+        });
+      const going = `${gone}${holding.join('')}`;
       const handed = HANDED_TO_THE_APP[full];
-      if (handed?.needs.every((column) => present.has(`${full}.${column}`))) deletes.push(...handed.sql(gone).map((sql) => `${sql};`));
-      else deletes.push(`DELETE FROM ${tableName(table)} WHERE ${gone};`);
+      if (handed?.needs.every((column) => present.has(`${full}.${column}`))) deletes.push(...handed.sql(going).map((sql) => `${sql};`));
+      else {
+        deletes.push(`DELETE FROM ${tableName(table)} WHERE ${going};`);
+        left.push(`SELECT 'left|' || ${literal(full)} || '|' || count(*) FROM ${tableName(table)} WHERE ${gone};`);
+      }
+      stillThere.push(`SELECT 'listed|' || ${literal(full)} || '|' || count(*) FROM ${tableName(table)} WHERE ${listed(table)};`);
+      done.add(full);
     }
     const script = async (statements, end) => {
       const path = join(dir, 'apply.sql');
@@ -409,7 +448,19 @@ export async function reapplyDeletions(address, listFile, name, { maxShare, forc
     const gone = found.reduce((sum, row) => sum + row.gone, 0);
     const emptied = found.some((row) => row.total >= SMALL && row.gone === row.total);
     const refused = !force && (emptied || (total >= SMALL && (gone / total) * 100 > maxShare));
-    if (!refused) await script(deletes, 'COMMIT;');
-    return { removed, refused, notCovered: notCovered.sort() };
+    if (refused) return { removed, refused, keptBack: {}, lost: [], notCovered: notCovered.sort() };
+
+    // Tried and undone first: what it would keep back, and whether any listed row would be taken along
+    const tried = (await script([...stillThere, ...deletes, ...stillThere, ...left], 'ROLLBACK;')).map((line) => line.split('|'));
+    const listedCounts = tried.filter(([kind]) => kind === 'listed');
+    const half = listedCounts.length / 2;
+    const lost = listedCounts.slice(0, half).filter(([, , before], at) => listedCounts[half + at][2] !== before).map(([, table]) => table);
+    const keptBack = Object.fromEntries(tried.filter(([kind, , count]) => kind === 'left' && Number(count) > 0).map(([, table, count]) => [table, Number(count)]));
+    if (!lost.length) await script(deletes, 'COMMIT;');
+    for (const [table, count] of Object.entries(keptBack)) {
+      if (removed[table] > count) removed[table] -= count;
+      else delete removed[table];
+    }
+    return { removed, refused, keptBack, lost, notCovered: notCovered.sort() };
   });
 }

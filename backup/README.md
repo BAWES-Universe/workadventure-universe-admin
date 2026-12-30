@@ -173,7 +173,9 @@ node restore.mjs database <name> env:TARGET_DATABASE_URL --locked --until 2026-1
 
 **Before anyone uses what you restored:**
 
-1. Wait for the restore to say what it removed again. If it says `STOPPED`, deletions have not been redone yet.
+1. Wait for the restore to say what it removed again. If it says `STOPPED`, deletions have not been redone yet. If it
+   says `NOT REMOVED`, sort out what it names by hand: in the old copy something that still exists depends on it, a
+   universe whose old owner has left, say.
 2. If this Orbit has account deletion, run its `scripts/reapply-erasures.sh`, so that accounts erased since the copy
    are erased again.
 3. Read the list below: what it names comes back and has to be redone by hand.

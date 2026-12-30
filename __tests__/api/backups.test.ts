@@ -112,6 +112,17 @@ describe('reports', () => {
     ]);
   });
 
+  it('does not call a list fresh when a retry only carried it on', async () => {
+    const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+    const list = { kind: 'deletions', of: 'postgres', name: 'app', ok: true };
+    const redis = { kind: 'redis', name: 'rooms', ok: true };
+    await send(report({ finishedAt: hoursAgo(4), items: [list, redis] }));
+    await send(report({ items: [{ ...list, carried: true }, redis] }));
+    expect((await read()).sources[0]).toMatchObject({ deletionListOverdue: true });
+    await send(report({ items: [list, redis] }));
+    expect((await read()).sources[0]).toMatchObject({ deletionListOverdue: false });
+  });
+
   it('turns down what is not a report', async () => {
     for (const body of [null, {}, report({ source: '../x' }), report({ type: 'other' }), report({ finishedAt: 'yesterday' }), report({ items: [{ kind: 1 }] })]) {
       expect((await send(body)).status).toBe(400);

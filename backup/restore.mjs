@@ -131,9 +131,18 @@ async function database() {
     // A restore is not finished until what people deleted is deleted again
     const list = join(dir, 'keys');
     if (!(await listAfter('postgres', copy, list))) return console.log('Nothing is known to have been deleted since that copy.');
-    const { removed, refused, notCovered } = await reapplyDeletions(target, list, name, { maxShare: settings.dropPercent, force });
+    const { removed, refused, keptBack, lost, notCovered } = await reapplyDeletions(target, list, name, { maxShare: settings.dropPercent, force });
     if (refused) return refuse(`the list would remove this much of what was just restored, so nothing was removed: ${JSON.stringify(removed)}`);
+    if (lost.length) {
+      console.log(`STOPPED: removing what was deleted would take along rows that still exist (${lost.join(', ')}), so nothing was removed.`);
+      process.exitCode = 1;
+      return;
+    }
     console.log(`Deleted since that copy, removed again: ${JSON.stringify(removed)}`);
+    if (Object.keys(keptBack).length) {
+      console.log(`NOT REMOVED, although deleted since: ${JSON.stringify(keptBack)}. In this copy something that still exists depends on them (what was passed to a new owner since, say). Sort these out by hand.`);
+      process.exitCode = 1;
+    }
     if (notCovered.length) console.log(`Not covered (no unique key): ${notCovered.join(', ')}`);
   });
 }
