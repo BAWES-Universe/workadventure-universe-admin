@@ -8,8 +8,8 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     universe: { findUnique: jest.fn() },
     world: { findUnique: jest.fn() },
-    room: { findUnique: jest.fn() },
-    worldMember: { findFirst: jest.fn() },
+    room: { findUnique: jest.fn(), findMany: jest.fn() },
+    worldMember: { findFirst: jest.fn(), findMany: jest.fn() },
     roomAccess: { count: jest.fn(), findMany: jest.fn(), findFirst: jest.fn(), groupBy: jest.fn() },
     $queryRaw: jest.fn(),
   },
@@ -48,6 +48,8 @@ beforeEach(() => {
     return SESSIONS[name] ?? null;
   });
   db.roomAccess.count.mockResolvedValue(3);
+  // No room here is open to chosen roles only
+  db.room.findMany.mockResolvedValue([]);
   // The database's count per UTC hour for TIMES, in no particular order (COUNT(*) comes back as a bigint).
   (db.$queryRaw as unknown as jest.Mock).mockResolvedValue([
     { hour: 9, count: BigInt(1) },
@@ -93,6 +95,30 @@ describe.each([
       { hour: 16, count: 2 },
       { hour: 9, count: 1 },
     ]);
+  });
+});
+
+describe('a room open to chosen roles only', () => {
+  const finance = { id: 'finance', isPublic: false, enterRoleIds: ['r-accountant'], world: { id: 'w-HQ', universe: { ownerId: 'u-owner' } } };
+  beforeEach(() => {
+    db.room.findMany.mockResolvedValue([finance]);
+    db.worldMember.findMany.mockResolvedValue([]);
+  });
+
+  it('has no visit page for somebody it keeps out', async () => {
+    const response = await roomAnalytics(req('/api/admin/analytics/rooms/finance', 'alice'), params('finance'));
+    expect(response.status).toBe(404);
+    expect(db.roomAccess.findMany).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['worlds', worldAnalytics, 'worldId'],
+    ['universes', universeAnalytics, 'universeId'],
+  ] as const)('is left out of the %s list of recent visits', async (kind, GET, scope) => {
+    await GET(req(`/api/admin/analytics/${kind}/x`, 'alice'), params('x'));
+    expect(db.roomAccess.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { [scope]: 'x', roomId: { notIn: ['finance'] } }, take: 50 }),
+    );
   });
 });
 

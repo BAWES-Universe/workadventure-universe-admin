@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { hiddenSystemOwnerId, notSystemUniverse } from '@/lib/system-user';
+import { lockedRooms } from '@/lib/room-entry';
 
 // GET /api/admin/rooms/previous - Get previous location for current user (visited within 1 hour before current location)
 export async function GET(request: NextRequest) {
@@ -84,7 +85,7 @@ export async function GET(request: NextRequest) {
       orderBy: { accessedAt: 'desc' },
     });
 
-    if (!previousAccess || !previousAccess.room) {
+    if (!previousAccess?.room || (await lockedRooms(sessionUser, { id: previousAccess.room.id })).size > 0) {
       return NextResponse.json({ room: null });
     }
 

@@ -10,7 +10,7 @@ import { getSessionUser } from '@/lib/auth-session';
 jest.mock('@/lib/db', () => {
   const prisma = {
     bot: { findUnique: jest.fn(), update: jest.fn() },
-    room: { findUnique: jest.fn() },
+    room: { findUnique: jest.fn(), findMany: jest.fn(async () => []) },
     user: { findFirst: jest.fn(), findUnique: jest.fn(), create: jest.fn() },
     // The save holds the bot's row while it writes it
     $queryRaw: jest.fn(async () => []),

@@ -2,6 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { lockedRooms, roomsOpenByRole } from '@/lib/room-entry';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { universesOfBrick } from '@/lib/brick-visit';
 import { notExpired } from '@/lib/moderation';
@@ -46,8 +47,8 @@ function slugsOf(roomUrl: string | null | undefined): { universe: string; world:
  * The rooms `userId` may enter that match, best first; null when there is no such Brick. A ban on an IP address is not
  * seen here, because no address is sent: entry itself still refuses it.
  *
- * "May enter" is the game's own rule: canSeeRoom (public, or theirs, or a world they belong to) and no ban covering
- * the world. Who somebody is counts only once they have signed in: `userId` is whatever the game was sent, and a
+ * "May enter" is the game's own rule: canSeeRoom (public, or theirs, or a world they belong to; a room open to chosen
+ * roles only asks for one of those roles, of a room editor too) and no ban covering the world. Who somebody is counts only once they have signed in: `userId` is whatever the game was sent, and a
  * member's id is not a secret. So without `signedIn`, as for a guest or an unknown person, only public rooms are
  * given; a ban on the account found still counts. Looked in: the universe of the Brick's room (or of
  * where it walks or lives right now), and the universes the person owns or belongs to a world of. Never every universe
@@ -110,7 +111,11 @@ export async function findPlaces(
     : [];
   // What canSeeRoom and the bans say, asked of the database too: a room the person may not enter never takes a place
   // under the limit from one they may
+  const locked = viewer
+    ? await lockedRooms(viewer, { world: { universe: { OR: scope } } }, { editorsPass: false })
+    : new Set<string>();
   const mayEnter: Prisma.RoomWhereInput[] = [
+    ...(locked.size ? [{ id: { notIn: [...locked] } }] : []),
     ...(viewer?.isSuperAdmin
       ? []
       : [{ OR: [{ isPublic: true, world: { isPublic: true, universe: { isPublic: true } } }, ...mine] }]),
@@ -142,6 +147,7 @@ export async function findPlaces(
         slug: true,
         description: true,
         isPublic: true,
+        enterRoleIds: true,
         mapUrl: true,
         templateMap: { select: { previewImageUrl: true, mapUrl: true } },
         world: {
@@ -170,11 +176,12 @@ export async function findPlaces(
     rooms = [...new Map([...ranked.flat(), ...rooms].map((room) => [room.id, room])).values()];
   }
 
+  const openByRole = await roomsOpenByRole(viewer?.id, rooms);
   const found = rooms.filter((room) => {
     const { universe } = room.world;
     if (!one && universe.slug === 'default' && room.world.slug === 'default' && room.slug === 'default') return false;
     if (!one && hidden && universe.ownerId === hidden) return false;
-    if (!canSeeRoom(room, viewer, memberWorldIds) || banned(room.world)) return false;
+    if (!canSeeRoom(room, viewer, memberWorldIds, openByRole) || banned(room.world)) return false;
     const text = [room.name, room.world.name, universe.name, room.description ?? ''].join(' ').toLocaleLowerCase();
     return one !== undefined || words.every((word) => text.includes(word));
   });

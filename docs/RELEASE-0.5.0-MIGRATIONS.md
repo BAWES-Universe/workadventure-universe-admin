@@ -629,25 +629,28 @@ the statements it sends keep working against the new columns, which are all null
 253. `20261222120000_bot_rows_without_email`
 254. `20261222120500_bot_memory_forgets_done`
 255. `20261222170000_friend_request_reason`
-256. `20261224090000_bot_file_upload_proven`
-257. `20261224120000_brick_item_held_no_usage`
-258. `20261224160000_artifact_work_identity`
-259. `20261224160050_daily_publication_work_index`
-260. `20261224160100_artifact_version_work_index`
-261. `20261224170000_player_blocks`
-262. `20261224200000_key_refusal_runs`
-263. `20261225220000_artifact_card_pictures`
-264. `20261226160000_held_friend_request_reason`
-265. `20261226160100_held_friend_request_ignored`
-266. `20261226200000_player_block_order`
-267. `20261227140000_bot_file_removal_turns`
-268. `20261227140100_bot_files_file_id_index`
-269. `20261227140200_bot_files_url_file_index`
-270. `20261227140300_nearby_shared_link_file_index`
-271. `20261227140400_nearby_shared_listed_file_index`
-272. `20261227145000_brick_run_told_event`
-273. `20261227150000_bot_file_removal_lists_end`
+256. `20261223120000_room_enter_roles`
+257. `20261224090000_bot_file_upload_proven`
+258. `20261224120000_brick_item_held_no_usage`
+259. `20261224160000_artifact_work_identity`
+260. `20261224160050_daily_publication_work_index`
+261. `20261224160100_artifact_version_work_index`
+262. `20261224170000_player_blocks`
+263. `20261224200000_key_refusal_runs`
+264. `20261225220000_artifact_card_pictures`
+265. `20261226160000_held_friend_request_reason`
+266. `20261226160100_held_friend_request_ignored`
+267. `20261226200000_player_block_order`
+268. `20261227140000_bot_file_removal_turns`
+269. `20261227140100_bot_files_file_id_index`
+270. `20261227140200_bot_files_url_file_index`
+271. `20261227140300_nearby_shared_link_file_index`
+272. `20261227140400_nearby_shared_listed_file_index`
+273. `20261227145000_brick_run_told_event`
+274. `20261227150000_bot_file_removal_lists_end`
 <!-- migrations:end -->
+
+**"Who can enter" (256) and an older Orbit: rolling back reopens those rooms.** `20261223120000_room_enter_roles` adds `rooms.enter_role_ids`. An Orbit from before it does not read the column, so there a room opened to chosen roles only is a plain private room again: every member of its world can see and enter it, place a Brick in it and be told its address. That holds after a rollback, and during a rolling deploy for requests the old container still answers (about two minutes with one container). Nothing is lost: the choice stays saved and applies again on the new Orbit. Before rolling back, list the rooms that would open with `SELECT id, name, slug FROM rooms WHERE is_public = false AND cardinality(enter_role_ids) > 0;` and roll forward instead if any of them must stay closed. Choose roles only once the new Orbit is the only one serving.
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.
 

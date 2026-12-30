@@ -4,7 +4,8 @@
  */
 import { NextRequest } from 'next/server';
 
-jest.mock('@/lib/db', () => ({ prisma: { roomAccess: { findFirst: jest.fn() } } }));
+// No room here is open to chosen roles only
+jest.mock('@/lib/db', () => ({ prisma: { roomAccess: { findFirst: jest.fn() }, room: { findMany: jest.fn(async () => []) } } }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/system-user', () => ({ hiddenSystemOwnerId: jest.fn(async () => null), notSystemUniverse: jest.fn() }));
 

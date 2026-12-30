@@ -5,6 +5,7 @@ import { hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
 import { accessForMany, allows, invitationReach, worldsAllowing } from '@/lib/role-access';
 import { memberCan } from '@/lib/member-can';
 import { orderedPair } from '@/lib/friends';
+import { lockedRooms } from '@/lib/room-entry';
 
 // GET /api/admin/users/[id]/worlds - Get list of worlds current user can invite this user to, and the universes they can
 // invite this user to (the invite sheet's): Invite and remove people somewhere in it, and the person is not in it yet
@@ -84,7 +85,7 @@ export async function GET(
 // What the sheet says about an invitation still waiting: who sent it, when, and what it would give.
 const waiting = { id: true, universeId: true, worldId: true, invitedAt: true, roleIds: true, allWorlds: true, worldIds: true, invitedBy: { select: { id: true, name: true } } } as const;
 
-async function invitableUniverses(viewer: { id: string }, personId: string, hidden: string | null) {
+async function invitableUniverses(viewer: { id: string; isSuperAdmin?: boolean }, personId: string, hidden: string | null) {
   if (viewer.id === personId) return { universes: [], taken: [], friend: false };
   const candidates = await prisma.universe.findMany({
     where: {
@@ -173,12 +174,18 @@ async function invitableUniverses(viewer: { id: string }, personId: string, hidd
         where: { universeId: { in: invitable.map((universe) => universe.id) }, userId: personId },
         orderBy: { accessedAt: 'desc' },
         distinct: ['universeId'],
-        select: { universeId: true, accessedAt: true, room: { select: { name: true } }, world: { select: { name: true } } },
+        select: { universeId: true, accessedAt: true, room: { select: { id: true, name: true } }, world: { select: { name: true } } },
       })
     : [];
+  // Where they were is not said for a room open to chosen roles only that keeps the inviter out
+  const roomIds = visits.flatMap((visit) => (visit.room ? [visit.room.id] : []));
+  const locked = roomIds.length > 0 ? await lockedRooms(viewer, { id: { in: roomIds } }) : new Set<string>();
   const universes = invitable.map((universe) => {
     const visit = visits.find((row) => row.universeId === universe.id);
-    return { ...universe, visit: visit ? { at: visit.accessedAt.toISOString(), room: visit.room, world: visit.world } : null };
+    if (!visit) return { ...universe, visit: null };
+    const closed = !!visit.room && locked.has(visit.room.id);
+    const room = visit.room && !closed ? { name: visit.room.name } : null;
+    return { ...universe, visit: { at: visit.accessedAt.toISOString(), room, world: closed ? null : visit.world } };
   });
   return { universes, taken, friend: friendship?.status === 'accepted' };
 }

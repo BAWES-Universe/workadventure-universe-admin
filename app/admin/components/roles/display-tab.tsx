@@ -150,7 +150,7 @@ export function DisplayTab({
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {role.name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Everyone who has it loses it, and anything it opened closes to them. This can’t be undone. Their other roles stay.
+              Everyone who has it loses it, and anything it opened closes to them. Anyone inside a room that closes to them leaves it now. This can’t be undone. Their other roles stay.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

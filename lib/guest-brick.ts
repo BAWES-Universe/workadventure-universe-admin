@@ -84,8 +84,8 @@ export async function placeFor(roomUrl: unknown): Promise<GuestPlace> {
   if (!universe || !canSeeUniverse(universe, null, false)) return none;
   const inWorld = await prisma.world.findFirst({ where: { universeId: universe.id, slug: parsed.world }, select: { id: true, name: true, description: true, isPublic: true } });
   const world = inWorld && canSeeWorld({ ...inWorld, universe }, null, new Set()) ? inWorld : null;
-  const inRoom = world ? await prisma.room.findFirst({ where: { worldId: world.id, slug: parsed.room }, select: { name: true, description: true, isPublic: true } }) : null;
-  const room = world && inRoom && canSeeRoom({ isPublic: inRoom.isPublic, world: { ...world, universe } }, null, new Set()) ? inRoom : null;
+  const inRoom = world ? await prisma.room.findFirst({ where: { worldId: world.id, slug: parsed.room }, select: { id: true, name: true, description: true, isPublic: true, enterRoleIds: true } }) : null;
+  const room = world && inRoom && canSeeRoom({ ...inRoom, world: { ...world, universe } }, null, new Set(), new Set()) ? inRoom : null;
   const place = {
     universeKey: universe.id,
     universe: { name: universe.name, description: universe.description },

@@ -4,7 +4,14 @@
  */
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/access-scope', () => ({ memberWorldIdsOf: jest.fn() }));
-jest.mock('@/lib/db', () => ({ prisma: { room: { findFirst: jest.fn() }, ban: { findFirst: jest.fn() } } }));
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    room: { findFirst: jest.fn() },
+    ban: { findFirst: jest.fn() },
+    worldMember: { findMany: jest.fn() },
+    role: { findMany: jest.fn() },
+  },
+}));
 
 import { NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
@@ -23,6 +30,7 @@ const room = ({ isPublic = true, mapUrl = null as string | null, preview = 'http
   id: 'r1',
   name: 'Diwaniya',
   isPublic,
+  enterRoleIds: [] as string[],
   mapUrl,
   templateMap: { previewImageUrl: preview, mapUrl: 'https://maps.example/a.tmj' },
   world: {
@@ -69,6 +77,20 @@ it('answers a guest about a public room without reading who they are', async () 
   expect((await answer(ask())).body.status).toBe('open');
   expect(getSessionUser).not.toHaveBeenCalled();
   expect(memberWorldIdsOf).not.toHaveBeenCalled();
+});
+
+it('gives a room open to chosen roles only to a member who has one', async () => {
+  findRoom.mockResolvedValue({ ...room({ isPublic: false }), enterRoleIds: ['role-staff'] });
+  (memberWorldIdsOf as jest.Mock).mockResolvedValue(new Set(['w1']));
+  (prisma.role.findMany as jest.Mock).mockResolvedValue([{ id: 'role-staff', universeId: 'v1', key: 'staff', permissions: null }]);
+  const member = (tags: string[]) =>
+    (prisma.worldMember.findMany as jest.Mock).mockResolvedValue([{ userId: me.id, worldId: 'w1', tags, world: { universeId: 'v1' } }]);
+
+  member([]);
+  expect((await answer(ask(PATH, signedIn))).body).toEqual({ status: 'unavailable' });
+  member(['staff']);
+  expect((await answer(ask(PATH, signedIn))).body.status).toBe('open');
+  expect(findRoom.mock.calls[0][0].select.enterRoleIds).toBe(true);
 });
 
 it('answers a private room exactly as a missing one', async () => {

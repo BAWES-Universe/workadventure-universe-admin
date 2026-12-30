@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import type { SessionUser } from '@/lib/auth-session';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { roomsOpenByRole } from '@/lib/room-entry';
 import { parsePlayUri } from '@/lib/utils';
 import { HIDE_LOCATION_KEY, SHARING_KEYS, shareRoomFromRows } from '@/lib/people-settings';
 
@@ -188,6 +189,7 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
       name: true,
       slug: true,
       isPublic: true,
+      enterRoleIds: true,
       world: {
         select: {
           id: true,
@@ -200,7 +202,8 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
     },
   });
   const memberWorldIds = await memberWorldIdsOf(viewer.id, [...new Set(rooms.map((room) => room.world.id))]);
-  const visibleRooms = rooms.filter((room) => canSeeRoom(room, viewer, memberWorldIds));
+  const openByRole = await roomsOpenByRole(viewer.id, rooms);
+  const visibleRooms = rooms.filter((room) => canSeeRoom(room, viewer, memberWorldIds, openByRole));
 
   // The people in those rooms, by name, minus anyone who doesn't share their room with you (you always see yourself).
   const uuids = new Set<string>();

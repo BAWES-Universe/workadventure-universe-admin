@@ -4,6 +4,8 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { roomsOpenByRole } from '@/lib/room-entry';
+import { flag } from '@/lib/permissions';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId } from '@/lib/system-user';
 
 const ROOM_SELECT = {
@@ -13,6 +15,7 @@ const ROOM_SELECT = {
   description: true,
   mapUrl: true,
   isPublic: true,
+  enterRoleIds: true,
   world: {
     select: {
       id: true,
@@ -32,6 +35,7 @@ type RecentRoomRecord = {
   description: string | null;
   mapUrl: string | null;
   isPublic: boolean;
+  enterRoleIds: string[];
   world: {
     id: string;
     name: string;
@@ -100,12 +104,22 @@ export async function GET(request: NextRequest) {
     const whose = viewer
       ? Prisma.sql`AND (ra.user_id = ${viewer.id}${viewer.uuid ? Prisma.sql` OR ra.user_uuid = ${viewer.uuid}` : Prisma.empty})`
       : Prisma.empty;
+    // A private room open to chosen roles only asks for one of them (or Admin, or Administrator), as in lib/room-entry.ts
     const visible =
       viewer && !viewer.isSuperAdmin
         ? Prisma.sql`AND (
-            (r.is_public AND w.is_public AND u.is_public)
-            OR u.owner_id = ${viewer.id}
-            OR EXISTS (SELECT 1 FROM world_members wm WHERE wm.world_id = w.id AND wm.user_id = ${viewer.id})
+            u.owner_id = ${viewer.id}
+            OR CASE WHEN NOT r.is_public AND COALESCE(cardinality(r.enter_role_ids), 0) > 0 THEN
+              EXISTS (
+                SELECT 1 FROM world_members wm
+                LEFT JOIN roles ro ON ro.universe_id = u.id AND ro.key = ANY(wm.tags)
+                WHERE wm.world_id = w.id AND wm.user_id = ${viewer.id}
+                  AND ('admin' = ANY(wm.tags) OR ro.id = ANY(r.enter_role_ids) OR (ro.permissions & ${flag('ADMINISTRATOR')}::bigint) <> 0)
+              )
+            ELSE
+              (r.is_public AND w.is_public AND u.is_public)
+              OR EXISTS (SELECT 1 FROM world_members wm WHERE wm.world_id = w.id AND wm.user_id = ${viewer.id})
+            END
           )`
         : Prisma.empty;
     const latest = await prisma.$queryRaw<Array<{ room_id: string; last_at: Date }>>`
@@ -127,6 +141,7 @@ export async function GET(request: NextRequest) {
       ? await prisma.room.findMany({ where: { id: { in: latest.map((row) => row.room_id) } }, select: ROOM_SELECT })
       : [];
     const byId = new Map(records.map((record) => [record.id, record as RecentRoomRecord]));
+    const openByRole = await roomsOpenByRole(viewer?.id, records as RecentRoomRecord[]);
 
     for (const row of latest) {
       const room = byId.get(row.room_id);
@@ -134,7 +149,7 @@ export async function GET(request: NextRequest) {
       // The query applied these already; kept as a guard should the two ever drift apart.
       if (isStartRoom(room) || (hidden && room.world.universe.ownerId === hidden)) continue;
       if (excludeRoomId && room.id === excludeRoomId) continue;
-      if (!isAdminToken && !canSeeRoom(room, viewer, memberWorldIds)) continue;
+      if (!isAdminToken && !canSeeRoom(room, viewer, memberWorldIds, openByRole)) continue;
       recent.push({
         roomId: room.id,
         roomName: room.name,

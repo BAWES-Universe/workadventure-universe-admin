@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { canManageBots } from '@/lib/bot-permissions';
+import { isLockedOut } from '@/lib/room-entry';
 import { checkKeyForOthers } from '@/lib/ai-key-pay';
 import { ownsBrick } from '@/lib/brick';
 import { listBricks, type BrickCard } from '@/lib/brick-default';
@@ -61,7 +62,9 @@ export async function placeBrick(input: { brickId: string; ownerId: string; room
   if (!brick || !ownsBrick(brick, input.ownerId)) return { ok: false, reason: 'not_found' };
   const place = await placeOfRoomUrl(input.roomUrl);
   if (!place) return { ok: false, reason: 'no_room' };
-  if (!(await canManageBots(input.ownerId, place.roomId))) return { ok: false, reason: 'no_access' };
+  if (!(await canManageBots(input.ownerId, place.roomId)) || (await isLockedOut(input.ownerId, place.roomId))) {
+    return { ok: false, reason: 'no_access' };
+  }
   // The Brick's row is held while the home is written, as deleting it does: a Brick deleted a moment ago gets no home that
   // Undo would bring back. It stands in one place only, so a live visit of it ends here: placing it is the later word.
   const placed = await prisma.$transaction(async (tx) => {
@@ -94,7 +97,9 @@ export async function homeOfBrick(brickId: string, ownerId: string): Promise<Hom
     await prisma.brickHome.deleteMany({ where: { botId: brickId, roomId: home.roomId, placedById: home.placedById, updatedAt: home.updatedAt } });
     return null;
   }
-  return homeCardOf(home.roomId);
+  const card = await homeCardOf(home.roomId);
+  // The home is kept while the room is closed to them, without saying what it is called now
+  return card && (await isLockedOut(home.placedById, home.roomId)) ? { ...card, roomName: 'A private room' } : card;
 }
 
 export type TakeOutAnswer = 'taken_out' | 'not_found';
@@ -123,7 +128,7 @@ export async function takeOutBrick(brickId: string, actorId: string): Promise<Ta
  */
 export async function moveBrick(brickId: string, actorId: string, behavior: HomeBehavior): Promise<boolean> {
   const home = await prisma.brickHome.findUnique({ where: { botId: brickId }, select: { roomId: true } });
-  if (!home || !(await canManageBots(actorId, home.roomId))) return false;
+  if (!home || !(await canManageBots(actorId, home.roomId)) || (await isLockedOut(actorId, home.roomId))) return false;
   // The home's row is held while its settings are read, merged and written, so two edits of different keys both stay; and
   // only the room the manager was checked in is written, so a Brick its owner has moved since is left as it is
   return prisma.$transaction(async (tx) => {
@@ -170,7 +175,7 @@ export interface RoomBricks {
  */
 export async function bricksOfRoom(roomUrl: string, viewerId: string): Promise<RoomBricks | null> {
   const place = await placeOfRoomUrl(roomUrl);
-  if (!place || !(await canManageBots(viewerId, place.roomId))) return null;
+  if (!place || !(await canManageBots(viewerId, place.roomId)) || (await isLockedOut(viewerId, place.roomId))) return null;
   await dropHomesWithoutAccess(place.roomId);
   const homes = await prisma.brickHome.findMany({
     where: { roomId: place.roomId, bot: { enabled: true, deletedAt: null } },
@@ -246,9 +251,10 @@ export async function homedBricksForRoom(roomUrl: string) {
   const place = await placeOfRoomUrl(roomUrl);
   if (!place) return [];
   await dropHomesWithoutAccess(place.roomId);
-  return prisma.brickHome.findMany({
+  const homes = await prisma.brickHome.findMany({
     where: { roomId: place.roomId, bot: { enabled: true, deletedAt: null, roomId: null } },
     select: {
+      placedById: true,
       behaviorType: true,
       behaviorConfig: true,
       placedBy: { select: { uuid: true, name: true } },
@@ -260,4 +266,10 @@ export async function homedBricksForRoom(roomUrl: string) {
       },
     },
   });
+  // A Brick whose person the room is closed to stays theirs to place there again, but is not in it meanwhile
+  const out = new Map<string, boolean>();
+  for (const { placedById } of homes) {
+    if (!out.has(placedById)) out.set(placedById, await isLockedOut(placedById, place.roomId));
+  }
+  return homes.filter((home) => !out.get(home.placedById)).map(({ placedById: _placedById, ...home }) => home);
 }
