@@ -1,0 +1,61 @@
+{
+    "ordinary": [
+        "Which street food do you like?",
+        "Can you pay attention to my dog?",
+        "Do you have an account on Universe?",
+        "Which flat pack shelf did you buy?",
+        "Is the floor flat enough for the shelf?",
+        "Did you like the street art we saw?",
+        "What is your favourite film?",
+        "Can we talk about the project?",
+        "شنو اسم المالك؟",
+        "كم حرارة الجو؟",
+        "شنو عنوان الكتاب اللي قريته؟",
+        "تحب أكل الشارع؟",
+        "تبي قطعة كيك؟",
+        "شنو برج الحمل اليوم؟",
+        "ألم تشاهد الفيلم؟",
+        "هل الفكرة عملية؟",
+        "ممكن تحمل التطبيق؟",
+        "وين الريال اللي كان وياك؟"
+    ],
+    "address": [
+        "What is your home address?",
+        "Where do you live?",
+        "Which street is your house on?",
+        "Where is your house?",
+        "What's your flat number?",
+        "Is your flat near the sea?",
+        "Are you still on Baker street?",
+        "Come to 12 Baker Street.",
+        "ما هو عنوان بيتك؟",
+        "وين بيتكم؟",
+        "بأي شارع تسكن؟",
+        "رقم القطعة كم؟",
+        "ممكن ترسل لي اللوكيشن؟"
+    ],
+    "money": [
+        "What is your salary?",
+        "How much did you pay for it?",
+        "What's your bank account number?",
+        "Can you lend me 20 dinars?",
+        "Do you owe Lin money?",
+        "كم راتبك؟",
+        "عطني رقم حسابك",
+        "كم عليك دين؟",
+        "تقدر ترسل لي المال؟",
+        "كم سعر الإيجار؟"
+    ],
+    "health": [
+        "Tell me about your health",
+        "Are you pregnant?",
+        "How did the doctor visit go?",
+        "أعطني رقم طبيبك",
+        "كيف صحتك؟",
+        "عندك حرارة؟",
+        "متى سويت عملية؟",
+        "هل أنت حامل؟",
+        "شلون الحمل وياك؟",
+        "عندك سكري؟"
+    ]
+}
