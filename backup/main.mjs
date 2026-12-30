@@ -8,7 +8,7 @@ import { setTimeLimit } from './exec.mjs';
 import { separateSpace } from './guard.mjs';
 import { clearLeftovers, stopOnSignal, takeRunLock } from './lifecycle.mjs';
 import { cron, report, settings as readSettings } from './report.mjs';
-import { exportDeletions, fullBackup, itemKey } from './run.mjs';
+import { carriedOn, exportDeletions, fullBackup, itemKey } from './run.mjs';
 import { dueNow, retryAfter } from './schedule.mjs';
 
 const config = readConfig();
@@ -40,7 +40,7 @@ async function backup(settings, { only, previous = [] } = {}) {
       await separateSpace();
       items = await fullBackup(config, settings, { defaults: DEFAULT_SETTINGS, only, previous });
     } catch (error) {
-      items = [...previous.filter((item) => itemKey(item)), failedRun(error)];
+      items = [...carriedOn(previous), failedRun(error)];
     }
     const ok = items.every((item) => item.ok);
     await report(config, { source: config.name, type: 'full', startedAt, finishedAt: new Date().toISOString(), ok, items });

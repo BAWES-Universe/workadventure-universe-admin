@@ -342,14 +342,19 @@ export function childrenFirst(tables) {
 }
 
 // Orbit deletes a Brick through its own purge, which also blanks the Brick's name where records are kept and removes
-// its computer and saved files. So a deleted Brick that an old dump brings back is handed to that purge again.
+// its computer and saved files. So a deleted Brick that an old dump brings back is handed to that purge again. It waits
+// there as Orbit leaves one: off, with the switch it had kept aside. The database refuses anything else.
 const HANDED_TO_THE_APP = {
   'public.bots': {
     needs: ['deleted_at', 'gone_at', 'room_id'],
-    sql: (where) => [
-      `UPDATE "public"."bots" SET "deleted_at" = coalesce("deleted_at", now()), "gone_at" = now() WHERE "room_id" IS NULL AND ${where}`,
-      `DELETE FROM "public"."bots" WHERE "room_id" IS NOT NULL AND ${where}`,
-    ],
+    sql: (where, has) => {
+      // A dump from before these columns has no switch to keep
+      const off = has('enabled') && has('enabled_before_delete') ? ', "enabled_before_delete" = coalesce("enabled_before_delete", "enabled"), "enabled" = false' : '';
+      return [
+        `UPDATE "public"."bots" SET "deleted_at" = coalesce("deleted_at", now()), "gone_at" = now()${off} WHERE "room_id" IS NULL AND ${where}`,
+        `DELETE FROM "public"."bots" WHERE "room_id" IS NOT NULL AND ${where}`,
+      ];
+    },
   },
 };
 
@@ -426,7 +431,7 @@ export async function reapplyDeletions(address, listFile, name, { maxShare, forc
         });
       const going = `${gone}${holding.join('')}`;
       const handed = HANDED_TO_THE_APP[full];
-      if (handed?.needs.every((column) => present.has(`${full}.${column}`))) deletes.push(...handed.sql(going).map((sql) => `${sql};`));
+      if (handed?.needs.every((column) => present.has(`${full}.${column}`))) deletes.push(...handed.sql(going, (column) => present.has(`${full}.${column}`)).map((sql) => `${sql};`));
       else {
         deletes.push(`DELETE FROM ${tableName(table)} WHERE ${going};`);
         left.push(`SELECT 'left|' || ${literal(full)} || '|' || count(*) FROM ${tableName(table)} WHERE ${gone};`);

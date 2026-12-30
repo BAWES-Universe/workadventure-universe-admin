@@ -18,7 +18,7 @@ import { readList, writeList } from '../lists.mjs';
 import { dump, givingWay, pgEnv, restoreTest, scratchServer } from '../postgres.mjs';
 import { redisTarget } from '../redis.mjs';
 import { dueNow, retryAfter } from '../schedule.mjs';
-import { folderStamp, keepFile, keepFolder, openRepository, prune, setAside, snapshots, wholeRemote } from '../store.mjs';
+import { folderStamp, keepFile, keepFolder, markGood, openRepository, prune, snapshots, wholeRemote } from '../store.mjs';
 
 const app = join(dirname(fileURLToPath(import.meta.url)), '..');
 const major = Number(process.env.TEST_PG_MAJOR || 16);
@@ -30,7 +30,10 @@ const SCHEMA = `
   CREATE TABLE "Tricky Table" ("when" timestamptz, "a\\b" text, PRIMARY KEY ("when", "a\\b"));
   CREATE TABLE unique_only (code text UNIQUE, note text);
   CREATE TABLE no_key (line text);
-  CREATE TABLE bots (id int PRIMARY KEY, room_id int, deleted_at timestamp, gone_at timestamp);
+  CREATE TABLE bots (id int PRIMARY KEY, room_id int, deleted_at timestamp, gone_at timestamp,
+    enabled boolean NOT NULL DEFAULT true, enabled_before_delete boolean,
+    CONSTRAINT bots_deleted_brick CHECK ((deleted_at IS NULL AND gone_at IS NULL AND enabled_before_delete IS NULL)
+      OR (deleted_at IS NOT NULL AND gone_at IS NOT NULL AND enabled_before_delete IS NOT NULL AND room_id IS NULL AND enabled = false)));
   CREATE TABLE events (id int PRIMARY KEY, kept_key text);
   INSERT INTO users VALUES (1,'kept'), (2,'leaves'), (3,'kept too');
   INSERT INTO posts VALUES (10,1,'kept'), (11,2,'deleted'), (12,1,'deleted');
@@ -38,7 +41,9 @@ const SCHEMA = `
   INSERT INTO "Tricky Table" VALUES ('2026-01-01 10:00+03', E'x\\ty\\nz\\\\'), ('2026-01-02 10:00+03', 'gone');
   INSERT INTO unique_only VALUES ('a','kept'), ('b','deleted');
   INSERT INTO no_key VALUES ('a');
-  INSERT INTO bots VALUES (1, NULL, NULL, NULL), (2, NULL, NULL, NULL), (3, 7, NULL, NULL);
+  INSERT INTO bots (id, room_id) VALUES (1, NULL), (2, NULL), (3, 7);
+  INSERT INTO bots (id, enabled) VALUES (4, false);
+  INSERT INTO bots VALUES (5, NULL, '2026-01-01', '2026-01-08', false, true);
   INSERT INTO events SELECT n, 'x' FROM generate_series(1, 40) n;
 `;
 
@@ -47,7 +52,7 @@ const DELETE_SOME = `
   DELETE FROM users WHERE id = 2;
   DELETE FROM "Tricky Table" WHERE "a\\b" = 'gone';
   DELETE FROM unique_only WHERE code = 'b';
-  DELETE FROM bots WHERE id IN (2, 3);
+  DELETE FROM bots WHERE id IN (2, 3, 4, 5);
   DELETE FROM events WHERE id = 40;
   INSERT INTO users VALUES (4, 'joined later');
 `;
@@ -179,7 +184,8 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       assert.equal(await rows('restored', "SELECT string_agg(code, ',') FROM unique_only"), 'a');
       assert.equal(await rows('restored', 'SELECT count(*) FROM events'), '39');
       // A deleted Brick is left for Orbit's purge, marked as gone; a room's bot is simply removed
-      assert.equal(await rows('restored', "SELECT string_agg(id::text || ':' || (gone_at IS NOT NULL), ',' ORDER BY id) FROM bots"), '1:false,2:true');
+      // Each waits switched off, with the switch it had kept for Undo
+      assert.equal(await rows('restored', "SELECT string_agg(concat_ws(':', id, gone_at IS NOT NULL, enabled, enabled_before_delete), ',' ORDER BY id) FROM bots"), '1:f:t,2:t:f:t,4:t:f:f,5:t:f:t');
       assert.match(out, /Not covered \(no unique key\): public\.no_key/);
     });
 
@@ -267,14 +273,14 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
         assert.ok(left.some((s) => s.state === 'held'));
         assert.ok(left.length < 6);
 
-        // A folder copy that turned out partial still says `good`, and must not take a real one's place
+        // A folder copy nobody has looked into is held, and does not take a good one's place
         const folder = join(dir, 'kept-folder');
         await put(join(folder, 'a'), 'a');
-        for (const daysAgo of [2, 1]) await keepFolder('host', { kind: 'dir', name: 'app', state: 'good', count: daysAgo, takenAt: at(daysAgo) }, folder);
-        const [, partial] = await snapshots('host', 'dir', 'app');
-        await setAside('host', 'dir', 'app', new Date(partial.time).toISOString());
+        const first = await keepFolder('host', { kind: 'dir', name: 'app', state: 'held', count: 2, takenAt: at(2) }, folder);
+        await markGood(first.id);
+        await keepFolder('host', { kind: 'dir', name: 'app', state: 'held', count: 1, takenAt: at(1) }, folder);
         await prune('host', { keepDaily: 1, keepWeekly: 0, keepMonthly: 0, minimumDays: 0, repackGigabytes: 1 }, [{ kind: 'dir', name: 'app' }], {});
-        assert.deepEqual((await snapshots('host', 'dir', 'app')).map((s) => [s.count, s.state]), [[2, 'good']]);
+        assert.deepEqual((await snapshots('host', 'dir', 'app')).map((s) => [s.count, s.state]), [[2, 'good'], [1, 'held']]);
       } finally {
         if (previous.repository === undefined) delete process.env.RESTIC_REPOSITORY;
         else process.env.RESTIC_REPOSITORY = previous.repository;
@@ -385,17 +391,18 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       // Outside the work space, which may not run programs
       const bin = await mkdtemp('/tmp/job-test-bin-');
       t.after(() => rm(bin, { recursive: true, force: true }));
-      // restic ends with 3 when it could not read everything; as root a test cannot make a file unreadable
+      // restic ends with 3 when it could not read everything; as root a test cannot make a file unreadable. The other
+      // case is a run that stops right where the copy would be marked good
       const fake = [
         '#!/bin/sh',
-        'for a in "$@"; do [ "$a" = "$PARTIAL" ] && folder=1; case "$a" in *,"$PASS",*) pass=1;; esac; done',
-        '[ "$folder$pass" = 11 ] && { "$REAL" "$@"; exit 3; }',
+        'for a in "$@"; do [ "$a" = "$PARTIAL" ] && folder=1; [ "$a" = tag ] && tag=1; done',
+        '[ "$PASS$folder" = backup1 ] && { "$REAL" "$@"; exit 3; }',
+        '[ "$PASS$tag" = tag1 ] && exit 1',
         'exec "$REAL" "$@"',
       ];
       await writeFile(join(bin, 'restic'), `${fake.join('\n')}\n`, { mode: 0o755 });
       const REAL = (await run('sh', ['-c', 'command -v restic'])).trim();
-      // Failing on the first read, and only on the second
-      for (const PASS of ['held', 'good']) {
+      for (const PASS of ['backup', 'tag']) {
         const own = { ...common, BACKUP_NAME: `partial-${PASS}`, BACKUP_DIR_X: maps, BACKUP_STATE_DIR: join(dir, `state-partial-${PASS}`), RESTIC_REPOSITORY: join(dir, `repository-partial-${PASS}`) };
         const report = await backupOnce({ PATH: `${bin}:${process.env.PATH}`, PARTIAL: maps, PASS, REAL }, own);
         assert.equal(item(report, 'dir', 'x').ok, false);
@@ -601,25 +608,59 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       assert.equal(await rows('passed_back', 'SELECT count(*) FROM people WHERE id = 5'), '0');
     });
 
-    await t.test('a folder emptied during either of its readings is not a good copy', async (t) => {
+    await t.test('a folder emptied while it is copied never takes the whole copy\'s place', async (t) => {
       const bin = await mkdtemp('/tmp/job-test-bin-');
       t.after(() => rm(bin, { recursive: true, force: true }));
-      const fake = ['#!/bin/sh', 'case "$*" in *"dir,name-x,$WHEN"*) [ -n "$EMPTY" ] && rm "$EMPTY"/file-[1-9]*;; esac', 'exec "$REAL" "$@"'];
+      const empty = '[ -n "$EMPTY" ] && rm -f "$EMPTY"/file-[1-9]*';
+      const fake = [
+        '#!/bin/sh',
+        'cmd=; for a in "$@"; do case "$a" in backup|ls|tag) cmd=$a; break;; esac; done',
+        'case "$*" in *"dir,name-x,"*) folder=1;; esac',
+        `[ "$WHEN" = reading ] && [ "$cmd$folder" = backup1 ] && { ${empty}; }`,
+        `[ "$WHEN" = read ] && [ "$cmd" = ls ] && { ${empty}; }`,
+        `[ "$WHEN" = stopped ] && [ "$cmd" = tag ] && { ${empty}; exit 1; }`,
+        'exec "$REAL" "$@"',
+      ];
       await writeFile(join(bin, 'restic'), `${fake.join('\n')}\n`, { mode: 0o755 });
       const stuff = join(dir, 'emptied');
       for (let n = 0; n < 12; n++) await put(join(stuff, `file-${n}`), `${n}`);
       const REAL = (await run('sh', ['-c', 'command -v restic'])).trim();
       const own = { ...common, BACKUP_NAME: 'emptied', BACKUP_DIR_X: stuff, BACKUP_STATE_DIR: join(dir, 'state-emptied'), RESTIC_REPOSITORY: join(dir, 'repository-emptied') };
       assert.equal((await backupOnce({}, own)).ok, true);
-      // `held` is the first reading, `good` the second
-      for (const WHEN of ['good', 'held']) {
+      // `reading`: before the files are read. `read`: after, when the copy holds them all. `stopped`: the run ends just
+      // before the copy is marked good
+      for (const WHEN of ['reading', 'read', 'stopped']) {
         for (let n = 1; n < 12; n++) await put(join(stuff, `file-${n}`), `${n}`);
         const report = await backupOnce({ PATH: `${bin}:${process.env.PATH}`, REAL, WHEN, EMPTY: stuff }, own);
-        assert.match(item(report, 'dir', 'x').error, /emptied while it was copied: 1 of 12 files were saved/);
-        // The restore picks the whole one
+        assert.equal(item(report, 'dir', 'x').ok, false);
+        if (WHEN === 'reading') assert.match(item(report, 'dir', 'x').error, /emptied while it was copied: 1 of 12 files were saved/);
         await restore(['dir', 'x', join(dir, `emptied-back-${WHEN}`)], {}, own);
         assert.equal((await files(join(dir, `emptied-back-${WHEN}`))).length, 12);
       }
+    });
+
+    await t.test('a retry that cannot open the repository passes on what it had as carried', async () => {
+      const stateDir = join(dir, 'state-retry');
+      const own = { ...common, BACKUP_NAME: 'retry', BACKUP_DIR_X: maps, BACKUP_STATE_DIR: stateDir, RESTIC_REPOSITORY: join(dir, 'repository-retry') };
+      assert.equal((await backupOnce({}, own)).ok, true);
+      const items = reports.at(-1).items;
+      // The repository has been seen, and is gone: it can no longer be opened, and no new one is made in its place
+      await rm(own.RESTIC_REPOSITORY, { recursive: true });
+      const now = new Date().toISOString();
+      await writeFile(join(stateDir, 'state.json'), JSON.stringify({ ranAt: now, hourAt: now, items, retry: { attempt: 1, at: now, keys: ['dir:x'] } }));
+      const before = reports.length;
+      const service = spawn('node', [join(app, 'main.mjs')], { env: { ...process.env, ...own }, stdio: 'ignore' });
+      try {
+        for (let waited = 0; reports.length === before && waited < 600; waited++) await new Promise((done) => setTimeout(done, 100));
+      } finally {
+        service.kill();
+        await once(service, 'exit');
+      }
+      assert.ok(reports.length > before, 'the retry reported nothing');
+      const report = reports.at(-1);
+      assert.equal(report.ok, false);
+      const list = report.items.find((i) => i.kind === 'deletions');
+      assert.equal(list.carried, true);
     });
 
     await t.test('a stopped run leaves no readable copy behind', async () => {

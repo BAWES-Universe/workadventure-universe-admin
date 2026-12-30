@@ -135,14 +135,14 @@ host's server backups do not hold object storage.
 
 The job only tidies what it is still told to back up. The copies of a source taken out of the variables stay until
 they are removed by hand, in the container. Its kinds are `db` and `keys-postgres` for a database, `redis` for Redis,
-`dir`, `keys-dir` and `aside-dir` for a folder, and `keys-bucket` for a bucket.
+`dir` and `keys-dir` for a folder, and `keys-bucket` for a bucket.
 
 ```sh
 # For each kind: look, then remove what is listed
 restic snapshots --host "$BACKUP_NAME" --tag <kind>,name-<name>
 restic forget <the ids listed> && restic prune --max-unused 0
 
-# The whole copies, for each kind but aside-dir. The lock keeps those younger than 30 days: run it again later
+# The whole copies, for each kind. The lock keeps those younger than 30 days: run it again later
 export RCLONE_CONFIG_SEALED_TYPE=crypt RCLONE_CONFIG_SEALED_PASSWORD="$(rclone obscure "$RESTIC_PASSWORD")"
 RCLONE_CONFIG_SEALED_REMOTE="$BACKUP_FILES_DEST/$BACKUP_NAME/locked" rclone purge sealed:<kind>/<name>
 

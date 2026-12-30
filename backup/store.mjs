@@ -2,7 +2,8 @@
 // deduplicated by restic). Buckets are mirrored file by file through rclone's encryption.
 //
 // Every restic copy is tagged `good` or `held`. Only good ones count towards what is kept. A database copy is good
-// only after it has been restored and counted; any copy of a source that suddenly has far less is held.
+// only after it has been restored and counted, a folder copy only after what it holds has been counted; any copy of a
+// source that suddenly has far less is held.
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -48,27 +49,32 @@ export async function keepFile(host, copy, file) {
 
 export async function keepFolder(host, copy, path) {
   const summary = summaryOf(await restic(['backup', '--json', '--host', host, ...labels(copy), path]));
-  return { files: summary?.total_files_processed, bytes: summary?.total_bytes_processed };
+  return { id: summary?.snapshot_id, files: summary?.total_files_processed, bytes: summary?.total_bytes_processed };
 }
 
-/**
- * Notes that the good copy made at `takenAt` turned out partial. A locked destination lets nothing be removed or
- * renamed, so the copy stays and this note beside it keeps it from counting.
- */
-export const setAside = (host, kind, name, takenAt) =>
-  restic(['backup', '--json', '--host', host, '--tag', `aside-${kind},name-${name}`, '--time', stamp(takenAt), '--stdin', '--stdin-filename', `${name}.aside`], { input: takenAt });
+/** How many files, links and the like a folder copy holds: everything in it but the directories. */
+export async function filesIn(id) {
+  return withTempDir(async (dir) => {
+    const file = join(dir, 'held');
+    await restic(['ls', '--json', id], { stdoutFile: file });
+    let count = 0;
+    for await (const line of linesOf(file)) {
+      if (!line) continue;
+      const entry = JSON.parse(line);
+      if ((entry.struct_type ?? entry.message_type) === 'node' && entry.type !== 'dir') count += 1;
+    }
+    return count;
+  });
+}
+
+/** From held to good in one step, so that a copy nobody has looked into is never taken for a good one. */
+export const markGood = (id) => restic(['tag', '--add', 'good', '--remove', 'held', id]);
 
 /** Oldest first. `state` left out means good and held alike. */
 export async function snapshots(host, kind, name, state) {
-  const tagged = async (tags) => JSON.parse(await restic(['snapshots', '--json', '--host', host, '--tag', tags])) ?? [];
-  const list = await tagged(`${kind},name-${name}`);
-  const aside = new Set(kind === 'dir' ? (await tagged(`aside-${kind},name-${name}`)).map((s) => s.time) : []);
+  const list = JSON.parse(await restic(['snapshots', '--json', '--host', host, '--tag', `${kind},name-${name}`])) ?? [];
   return list
-    .map((s) => {
-      // Tagged good, then noted as partial: it counts as held, and clean-up removes it
-      const partial = s.tags.includes('good') && aside.has(s.time);
-      return { ...s, partial, state: s.tags.includes('good') && !partial ? 'good' : 'held', count: Number(s.tags.find((tag) => tag.startsWith('count-'))?.slice(6)) };
-    })
+    .map((s) => ({ ...s, state: s.tags.includes('good') ? 'good' : 'held', count: Number(s.tags.find((tag) => tag.startsWith('count-'))?.slice(6)) }))
     .filter((s) => !state || s.state === state)
     .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
 }
@@ -87,19 +93,6 @@ export const keptDays = (s) => Math.max(s.keepDaily, s.keepWeekly * 7, s.keepMon
 const KINDS = { postgres: ['db', 'keys-postgres'], redis: ['redis'], dir: ['dir', 'keys-dir'], bucket: ['keys-bucket'] };
 
 /**
- * The rules go by the tags, and a partial copy still says `good`: it is removed before they run. False while a locked
- * destination will not let it go, and then nothing of that folder is removed.
- */
-async function removePartial(host, name) {
-  const partial = async () => (await snapshots(host, 'dir', name)).filter((s) => s.partial);
-  const found = await partial();
-  if (!found.length) return true;
-  // Looked at again rather than trusted: a refused removal need not end in an error
-  await restic(['forget', ...found.map((s) => s.id)]).catch(() => {});
-  return (await partial()).length === 0;
-}
-
-/**
  * Removes old copies of the sources given, which must be those with nothing wrong tonight. The newest good copy of each
  * is never removed, whatever the settings, and nothing younger than `minimumDays`.
  */
@@ -114,10 +107,8 @@ export async function prune(host, settings, sources, { sealed, whole }, now = ne
   const age = (kind, name) => whole && ageWhole(whole, kind, name, before(settings.wholeDays)).catch((error) => failed.push(error));
   for (const source of sources) {
     for (const kind of KINDS[source.kind]) {
-      if (kind === 'dir' && !(await removePartial(host, source.name))) continue;
       await forget(`${kind},name-${source.name},good`, kind.startsWith('keys') ? ['--keep-hourly', '48', ...keep] : keep);
       await forget(`${kind},name-${source.name},held`, aside);
-      if (kind === 'dir') await forget(`aside-${kind},name-${source.name}`, ['--keep-last', '1', '--keep-within', `${keptDays(settings)}d`]);
       await age(kind, source.name);
     }
     if (source.kind === 'bucket') await ageReplaced(host, source.name, sealed, before(keptDays(settings)));
@@ -257,10 +248,10 @@ const findUnder = (path, rules, file) => run('find', ['.', '-mindepth', '1', ...
  * The names of a folder's files, relative to the folder. A name is not always valid UTF-8, so each is one character a
  * byte (latin1): `Buffer.from(name, 'latin1')` gives the name on disk back.
  */
-export async function folderFiles(path, rules = ['!', '-type', 'd']) {
+export async function folderFiles(path) {
   return withTempDir(async (dir) => {
     const file = join(dir, 'files');
-    await findUnder(path, rules, file);
+    await findUnder(path, ['!', '-type', 'd'], file);
     return (await readFile(file, 'latin1')).split('\0').filter(Boolean).map((name) => name.slice(2)).sort();
   });
 }

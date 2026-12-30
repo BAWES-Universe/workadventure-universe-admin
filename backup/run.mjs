@@ -7,7 +7,7 @@ import { withTempDir } from './lifecycle.mjs';
 import { linesOf, writeList } from './lists.mjs';
 import { databaseBytes, dump, keyList, restoreTest } from './postgres.mjs';
 import { redisCopy } from './redis.mjs';
-import { bucketFiles, checkRepository, folderFiles, keepFile, keepFolder, keepWhole, keepWholeFolder, lockHolds, mirrorBucket, openRepository, prune, sealedRemote, setAside, snapshots, takeFile, wholeRemote } from './store.mjs';
+import { bucketFiles, checkRepository, filesIn, folderFiles, keepFile, keepFolder, keepWhole, keepWholeFolder, lockHolds, markGood, mirrorBucket, openRepository, prune, sealedRemote, snapshots, takeFile, wholeRemote } from './store.mjs';
 
 async function attempt(item, work) {
   try {
@@ -60,22 +60,15 @@ async function redis(config, source, settings, { whole }) {
 
 async function folder(config, source, settings, { whole }) {
   const takenAt = new Date().toISOString();
+  // Counted once, before anything is read: what the copy holds is measured against this
   const count = (await folderFiles(source.value)).length;
-  // Counted before anything is read, so that a loss during either reading shows against it
-  const regular = (await folderFiles(source.value, ['-type', 'f'])).length;
   const why = judge(await snapshots(config.name, 'dir', source.name), count, settings);
-  const copy = { kind: 'dir', name: source.name, count, takenAt };
-  // Held first: a folder that could not all be read ends here, and is never what a restore picks
-  const result = await keepFolder(config.name, { ...copy, state: 'held' }, source.value);
-  // Only read to the end is it a good copy. Unchanged files are not read or stored again
+  // Held until it has been looked into: whatever stops the run before then leaves it that way
+  const { id, ...result } = await keepFolder(config.name, { kind: 'dir', name: source.name, state: 'held', count, takenAt }, source.value);
   if (!why) {
-    // Something could not be read, or the folder was emptied while it was copied: what was stored under `good` is not one
-    const partial = async (error) => {
-      await setAside(config.name, 'dir', source.name, takenAt);
-      throw error;
-    };
-    const saved = await keepFolder(config.name, { ...copy, state: 'good' }, source.value).catch(partial);
-    if (dropped(regular, saved.files, settings.dropPercent)) await partial(new Safe(`the folder was emptied while it was copied: ${saved.files} of ${regular} files were saved`));
+    const saved = await filesIn(id);
+    if (dropped(count, saved, settings.dropPercent)) throw new Safe(`the folder was emptied while it was copied: ${saved} of ${count} files were saved`);
+    await markGood(id);
     // The archive is made on the work space: at most the files themselves and a header for each
     await roomFor(result.bytes + 1024 * result.files);
     await withTempDir((dir) => keepWholeFolder(whole, source.name, takenAt, source.value, dir, { count, percent: settings.dropPercent }));
@@ -136,6 +129,13 @@ export const sourceKey = (source) => `${source.kind}:${source.name}`;
 export const itemKey = (item) => (item.kind === 'deletions' ? `${item.of}:${item.name}` : COPY[item.kind] ? `${item.kind}:${item.name}` : null);
 
 /**
+ * What the last run found, for the sources this one did not redo. `carried`: it says nothing about how fresh anything
+ * is now.
+ */
+export const carriedOn = (previous, redone = new Set()) =>
+  previous.filter((item) => itemKey(item) && !redone.has(itemKey(item))).map((item) => ({ ...item, carried: true }));
+
+/**
  * `settings` null means Orbit's were never read: the copies are made with the recommended limits and nothing is
  * removed. `only` (source keys) redoes just those; `previous` is the last run's items, which the rest keep.
  */
@@ -156,11 +156,7 @@ export async function fullBackup(config, settings, { defaults, only, previous = 
     item.at = lists.find((list) => list.of === 'bucket' && list.name === item.name && list.held)?.at ?? item.at;
   }
   items.push(...lists);
-  if (only) {
-    const redone = new Set(chosen.map(sourceKey));
-    // `carried`: from an earlier run, so it says nothing about how fresh anything is now
-    items.unshift(...previous.filter((item) => itemKey(item) && !redone.has(itemKey(item))).map((item) => ({ ...item, carried: true })));
-  }
+  if (only) items.unshift(...carriedOn(previous, new Set(chosen.map(sourceKey))));
   const check = await attempt({ kind: 'check', name: 'repository' }, async () => (await checkRepository(), {}));
   items.push(check);
   // Only a remote can be locked; a plain folder as a destination has nothing to ask
