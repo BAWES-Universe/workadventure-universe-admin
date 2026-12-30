@@ -82,7 +82,7 @@ export function defaultChangeLine(
   job: VoiceJob,
   modelChanged: boolean,
 ): string {
-  const start = job === 'recognition' ? 'Bots that turn voice on from now listen with it.' : 'Bots that turn voice on from now start with it.';
+  const start = job === 'recognition' ? 'Bricks that turn voice on from now listen with it.' : 'Bricks that turn voice on from now start with it.';
   const lines = [start];
   const here = picked ? picked.bots[job] : 0;
   if (picked && here > 0 && modelChanged) {
@@ -161,7 +161,7 @@ export function OffJobRows({ jobs }: { jobs: OffJob[] }) {
   );
 }
 
-export const bots = (value: number) => `${value.toLocaleString('en')} ${value === 1 ? 'bot' : 'bots'}`;
+export const bots = (value: number) => `${value.toLocaleString('en')} ${value === 1 ? 'Brick' : 'Bricks'}`;
 
 /** How many bots with voice on use a provider, for either job; one that does both counts once. */
 export const botsOn = (provider: Pick<ServerVoiceProvider, 'bots'>) => provider.bots.total;

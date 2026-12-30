@@ -17,7 +17,7 @@ jest.mock('@/lib/db', () => ({
 jest.mock('@/lib/computer-provider', () => ({ getComputerProvider: () => ({ kind: 'real', exec: (...args: unknown[]) => (jest.requireMock('@/lib/computer-provider') as { exec: (...a: unknown[]) => unknown }).exec(...args) }), exec: jest.fn() }));
 
 import { prisma } from '@/lib/db';
-import { QUIET_WRITE_MS, holdScreenWrites, untilScreenWritten, homeStatusFile, homeStatusOf, homeWriteCommand, resetScreenHomeForTests, showAfterHandsChanged, showJobOnScreen, showOnScreen, type HomeJob } from '@/lib/computer-screen-home';
+import { QUIET_WRITE_MS, holdScreenWrites, readBesideJob, untilLooked, untilScreenWritten, homeStatusFile, homeStatusOf, homeWriteCommand, resetScreenHomeForTests, showAfterHandsChanged, showJobOnScreen, showOnScreen, type HomeJob } from '@/lib/computer-screen-home';
 
 const job = (over: Partial<HomeJob> = {}): HomeJob => ({ title: 'Blender live view', status: 'running', stepDone: 2, stepTotal: 6, stepLabel: 'Installing Blender 4.5', waitingFor: null, startedAt: new Date('2026-12-05T10:00:00Z'), ...over });
 const mockDb = prisma as unknown as { brickComputer: { findUnique: jest.Mock }; bot: { findUnique: jest.Mock }; computerJob: { findFirst: jest.Mock; findUnique: jest.Mock } };
@@ -50,6 +50,20 @@ describe('the status the Home page shows', () => {
     expect(homeStatusOf({ name: 'Brick', holding: null, last: job({ status: 'done' }), now: NOW })).toMatchObject({ state: 'done', title: 'Blender live view', step: null, since: null });
     for (const status of ['failed', 'stopped']) expect(homeStatusOf({ name: 'Brick', holding: null, last: job({ status }), now: NOW })).toMatchObject({ state: 'ready', title: null });
     expect(homeStatusOf({ name: null, holding: null, last: null, now: NOW })).toMatchObject({ state: 'ready', name: null, title: null });
+  });
+
+  it('is in Arabic when the owner plays in Arabic: the page is told, and what Orbit itself writes is Arabic', () => {
+    for (const language of ['ar-SA', 'ar']) {
+      expect(homeStatusOf({ name: 'Brick', holding: job(), last: null, now: NOW, language })).toMatchObject({ lang: 'ar', step: 'Installing Blender 4.5 · الخطوة 2 من 6' });
+      expect(homeStatusOf({ name: 'Brick', holding: job({ status: 'waiting', waitingFor: 'signin' }), last: null, now: NOW, language })).toMatchObject({ lang: 'ar', step: 'بانتظار أن تسجّل الدخول' });
+      expect(homeStatusOf({ name: 'Brick', holding: job({ status: 'waiting', waitingFor: null }), last: null, now: NOW, language })).toMatchObject({ step: 'بانتظارك' });
+      expect(homeStatusOf({ name: 'Brick', holding: null, last: null, now: NOW, language })).toMatchObject({ lang: 'ar', state: 'ready' });
+    }
+    for (const language of ['en-US', 'fr-FR', 'arn', undefined, null, 3]) {
+      const status = homeStatusOf({ name: 'Brick', holding: job(), last: null, now: NOW, language });
+      expect(status).not.toHaveProperty('lang');
+      expect(status.step).toBe('Installing Blender 4.5 · step 2 of 6');
+    }
   });
 
   it('keeps every text short, on one line, and free of control characters', () => {
@@ -89,6 +103,22 @@ describe('the command that writes it on the machine', () => {
     expect(existsSync(`${file}.new`)).toBe(false);
   });
 
+  it('gives a computer with no font for Arabic the English page, and one that has the font the Arabic page', () => {
+    const facts = { name: 'Brick', holding: job({ status: 'waiting', waitingFor: 'signin' }), last: null, now: NOW };
+    const arabic = homeStatusOf({ ...facts, language: 'ar-SA' });
+    const english = homeStatusOf(facts);
+    const file = join(home, '.universe', 'screen', 'now.js');
+    expect(run(homeWriteCommand(arabic, english, 'false'), home).status).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe(homeStatusFile(english));
+    expect(readFileSync(file, 'utf8')).toContain('Waiting for you to sign in');
+    expect(run(homeWriteCommand(arabic, english, 'true'), home).status).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe(homeStatusFile(arabic));
+    // The check the computer runs looks for a font file or asks fontconfig; an English page has nothing to check
+    expect(homeWriteCommand(arabic, english)).toContain('fc-list :lang=ar');
+    expect(homeWriteCommand(english)).not.toContain('fc-list');
+    expect(run(homeWriteCommand(arabic, english), home).status).toBe(0);
+  });
+
   it('replaces the file each time it is written', () => {
     run(homeWriteCommand(homeStatusOf({ name: 'Brick', holding: job(), last: null, now: NOW })), home);
     run(homeWriteCommand(homeStatusOf({ name: 'Brick', holding: null, last: job({ status: 'done' }), now: NOW })), home);
@@ -119,6 +149,12 @@ describe('when it is written', () => {
     expect(mockExec.mock.calls[0][0]).toBe('ref-1');
     expect(mockExec.mock.calls[0][1]).toContain('now.js');
     expect(mockExec.mock.calls[0][2]).not.toHaveProperty('user');
+  });
+
+  it('writes it in the owner’s saved language', async () => {
+    mockDb.bot.findUnique.mockResolvedValue({ name: 'Research Brick', owner: { preferences: [{ value: 'ar-SA' }] } });
+    expect(await showOnScreen('bot-1')).toBe(true);
+    expect(Buffer.from(/printf %s '([^']+)'/.exec(mockExec.mock.calls[0][1])![1], 'base64').toString()).toContain('"lang":"ar"');
   });
 
   it('leaves a machine that is not awake alone (a command would wake it), and one this server does not hold', async () => {
@@ -392,6 +428,31 @@ describe('when it is written', () => {
     let done = false;
     void untilScreenWritten('bot-1', 1_000).then(() => { done = true; });
     await jest.advanceTimersByTimeAsync(1_000);
+    expect(done).toBe(true);
+  });
+
+  it('tells a read that was waited for too long that it may not send anything any more', async () => {
+    let allowed: (() => boolean) | undefined;
+    void readBesideJob('bot-1', (stillOn) => {
+      allowed = stillOn;
+      return new Promise(() => undefined);
+    });
+    expect(allowed?.()).toBe(true);
+    const waited = untilLooked('bot-1', 1_000);
+    await jest.advanceTimersByTimeAsync(1_010);
+    await waited;
+    expect(allowed?.()).toBe(false);
+  });
+
+  it('has one limit for a read and a write that both never end', async () => {
+    let done = false;
+    await untilScreenWritten('bot-1');
+    void readBesideJob('bot-1', () => new Promise(() => undefined));
+    mockExec.mockImplementationOnce(() => new Promise(() => undefined));
+    void showOnScreen('bot-1');
+    await jest.advanceTimersByTimeAsync(0);
+    void untilScreenWritten('bot-1', 1_000).then(() => { done = true; });
+    await jest.advanceTimersByTimeAsync(1_010);
     expect(done).toBe(true);
   });
 

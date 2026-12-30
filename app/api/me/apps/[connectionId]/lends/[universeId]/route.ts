@@ -19,7 +19,7 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     const parsed = lendChangeSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return respond({ error: 'Invalid input data' }, 400);
     const lend = await changeLend(user.id, connectionId, universeId, parsed.data);
-    if (lend === 'no_access') return respond({ error: 'You can no longer manage bots there, so you can only take this back' }, 403);
+    if (lend === 'no_access') return respond({ error: 'You can no longer manage Bricks there, so you can only take this back' }, 403);
     if (!lend) return respond({ error: NOT_FOUND }, 404);
     return respond({ universeId: lend.universeId, things: lend.things, usesPerDay: lend.usesPerDay });
   });
