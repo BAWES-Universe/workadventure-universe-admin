@@ -60,6 +60,8 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
   const addressBox = useRef<HTMLInputElement>(null);
   // Only the latest check may speak: an address changed meanwhile has its own
   const latestCheck = useRef(0);
+  // Only the latest choice may save: a check that was to be followed by a save drops it when something else was picked meanwhile
+  const latestChoice = useRef(0);
   /** The address `check` was asked about: an answer, or none, says nothing of any other */
   const [checkedAddress, setCheckedAddress] = useState<string | null>(null);
 
@@ -159,7 +161,9 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
       await save({ on: true, serverUrl: found.serverUrl, tokenHost: found.tokenHost });
       return;
     }
+    const mine = ++latestChoice.current;
     const result = await runCheck(address);
+    if (mine !== latestChoice.current) return;
     if (!result) return setError(words.checkFailed);
     if (result.status === 'register') return setRegister({ serverUrl: result.serverUrl, developerUrl: result.developerUrl, help: result.help });
     if (result.status !== 'works') return;
@@ -199,6 +203,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
 
   const pickStraight = () => {
     if (saving || straightPicked) return;
+    const mine = ++latestChoice.current;
     if (!view.address) return addressBox.current?.focus();
     if (checking) return;
     const turnOnAt = (at: { tokenHost: string }) => void save({ on: true, serverUrl: view.address, tokenHost: at.tokenHost });
@@ -206,10 +211,12 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
     // first and used by the next tap
     if (check && check.status !== 'none' && check.serverUrl === view.address) return turnOnAt(check);
     void runCheck(view.address).then((result) => {
-      if (result && result.status !== 'none' && !result.tokenElsewhere) turnOnAt(result);
+      if (mine === latestChoice.current && result && result.status !== 'none' && !result.tokenElsewhere) turnOnAt(result);
     });
   };
   const pickReadyMade = () => {
+    // Picked even when it already is: a check still under way must not turn the other on after it
+    latestChoice.current += 1;
     if (!saving && straightPicked) void save({ on: false });
   };
 

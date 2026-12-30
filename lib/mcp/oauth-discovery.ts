@@ -72,9 +72,9 @@ async function follow(fetcher: DiscoveryFetch, url: string, init: Init): Promise
 /** The most read of any one answer about a sign-in. A server that sends more is read no further and its answer counts as none. */
 const MOST_BYTES = 512 * 1024;
 
-/** An answer as JSON, read a piece at a time and given up past `MOST_BYTES`, whatever length it claimed or left out. */
 const TOO_LARGE = 'The answer is larger than a sign-in description';
 
+/** An answer as JSON, read a piece at a time and given up past `MOST_BYTES`, whatever length it claimed or left out. */
 async function readJson(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) return response.json();

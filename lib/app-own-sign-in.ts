@@ -185,7 +185,7 @@ function signsInAt(authConfig: string | null, found: { authorizeUrl: string; tok
   }
 }
 
-/** A kept setup with what the address says about its sign-in now, the client as it was, ready to be stored. Null when nothing differs. */
+/** A kept setup with what the address says about its sign-in now, the client as it was, as it is written before encrypting. Null when nothing differs. */
 function withWhatItSaysNow(authConfig: string, found: FoundSignIn): string | null {
   const kept = JSON.parse(decryptApiKey(authConfig)) as McpOAuthConfig;
   const rest: McpOAuthConfig = { ...kept };

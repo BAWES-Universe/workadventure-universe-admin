@@ -144,6 +144,48 @@ describe('How an App’s accounts connect', () => {
     expect(screen.queryByTestId('connect-unchecked')).toBeNull();
   });
 
+  /** The page's server with every check after the first `answered` held back until it is let go. */
+  const holdChecks = (answered: number) => {
+    const held: (() => void)[] = [];
+    const answers = fetchMock.getMockImplementation()!;
+    let checks = 0;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) =>
+      init?.method === 'POST' && ++checks > answered ? new Promise((resolve) => held.push(() => resolve(answers(url, init)))) : answers(url, init));
+    return () =>
+      act(async () => {
+        held.splice(0).forEach((go) => go());
+      });
+  };
+
+  it('keeps Composio when it is picked while a new link is still being checked', async () => {
+    serve({ page: view({ on: true, address: works.serverUrl }) });
+    const letGo = holdChecks(1);
+    await open();
+    await click('connect-change');
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'mcp.linear.app/other' } });
+    await click('connect-use');
+    await click('connect-composio');
+    await letGo();
+    expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: false }]]);
+    expect(screen.getByTestId('connect-composio')).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByTestId('connect-error')).toBeNull();
+  });
+
+  it('does not turn a saved link on when Composio is picked again while it is being checked', async () => {
+    serve({ page: view({ address: works.serverUrl }) });
+    let checks = 0;
+    const answers = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'POST' && ++checks === 1 ? Promise.reject(new Error('offline')) : answers(url, init)));
+    await open();
+    await screen.findByTestId('connect-unchecked');
+    const letTapGo = holdChecks(0);
+    await click('connect-straight');
+    await click('connect-composio');
+    await letTapGo();
+    expect(sent('PUT')).toEqual([]);
+    expect(screen.getByTestId('connect-composio')).toHaveAttribute('aria-checked', 'true');
+  });
+
   describe('for a reader whose browser is in Arabic', () => {
     let language: jest.SpyInstance;
     beforeEach(() => {
