@@ -5,6 +5,14 @@
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 
+import { connectKindFor } from '@/lib/provider-apps/connect-kind';
+
+// Real, and named so a test can change the owner's settings while a call is on its way
+jest.mock('@/lib/provider-apps/connect-kind', () => {
+  const real = jest.requireActual('@/lib/provider-apps/connect-kind');
+  return { ...real, connectKindFor: jest.fn(real.connectKindFor) };
+});
+
 const mockUser: { current: { id: string; email?: string | null; isGuest?: boolean } | null } = { current: null };
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test' }));
@@ -29,6 +37,7 @@ import { saveComposioBilling } from '@/lib/composio-billing';
 import { createBrick } from '@/lib/brick-create';
 import { forgetGitHubApp, saveGitHubApp } from '@/lib/github/app';
 import { encryptApiKey } from '@/lib/encryption';
+import { runReadyMade } from '@/lib/app-adapter/ready-made';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -436,6 +445,37 @@ run('ready-made apps through the adapter, in a real database', () => {
     const ownVerdict = await (await checkUse(request(`/api/bots/${saraBrick}/mcp-servers/${(ownGrant as { id: string }).id}/use`, { method: 'POST', token: SERVICE_TOKEN, body: { requesterKey: `sara-${tag}` } }), params({ id: saraBrick, serverId: (ownGrant as { id: string }).id }))).json();
     expect(ownVerdict.allowed).toBe(true);
     expect(ownVerdict.readyMade).toBeUndefined();
+  });
+
+  it('on a map Brick, someone shut out while the call was being set up sends nothing and counts nothing', async () => {
+    const { adapter, connectionId } = await connectedAndGranted();
+    const universe = await prisma.universe.create({ data: { ownerId: sara, slug: `u-${tag}`, name: 'Demo' } });
+    try {
+      const world = await prisma.world.create({ data: { universeId: universe.id, name: 'Demo', slug: `w-${tag}` } });
+      const room = await prisma.room.create({ data: { worldId: world.id, slug: `r-${tag}`, name: 'Desk' } });
+      const bot = await prisma.bot.create({ data: { name: 'Greeter', roomId: room.id, createdById: sara, behaviorConfig: {} } });
+      await prisma.botMcpServer.create({ data: { botId: bot.id, connectionId, name: 'Gmail', serverUrl: '', authType: 'none', connectedById: sara, audience: 'everyone' } });
+      const run = (stillAllowed: () => Promise<boolean>) => runReadyMade({ botId: bot.id, connectionId, ownerId: sara, tool: 'GMAIL_FETCH_EMAILS', arguments: {}, callId: randomUUID(), others: false, stillAllowed });
+      expect(await run(async () => false)).toEqual({ status: 'not_owner' });
+      expect(adapter.use).not.toHaveBeenCalled();
+      expect(await prisma.meterEvent.count({ where: { botId: bot.id } })).toBe(0);
+      expect((await run(async () => true)).status).toBe('done');
+      expect(adapter.use).toHaveBeenCalledTimes(1);
+      // Switched off while the call was on its way: it does not leave, and nothing is counted
+      const real = jest.requireActual('@/lib/provider-apps/connect-kind') as typeof import('@/lib/provider-apps/connect-kind');
+      jest.mocked(connectKindFor).mockImplementationOnce(async (connection) => {
+        await prisma.botMcpServer.updateMany({ where: { botId: bot.id }, data: { lookUpSetting: 'off', makeSetting: 'off', changeSetting: 'off', deleteSendSetting: 'off' } });
+        return real.connectKindFor(connection);
+      });
+      const late = await run(async () => true);
+      expect(late).toMatchObject({ status: 'done', ok: false });
+      expect((late as { data: { off: string[] } }).data.off).toEqual(['GMAIL_FETCH_EMAILS']);
+      expect(adapter.use).toHaveBeenCalledTimes(1);
+      expect(await prisma.meterEvent.count({ where: { botId: bot.id } })).toBe(1);
+    } finally {
+      await prisma.meterEvent.deleteMany({ where: { personId: sara } });
+      await prisma.universe.delete({ where: { id: universe.id } });
+    }
   });
 
   it('writes the meter before the provider is called, once for each call id, paid by the universe, at the provider’s list price while no price is saved', async () => {

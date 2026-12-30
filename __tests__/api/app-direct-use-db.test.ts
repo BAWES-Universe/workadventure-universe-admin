@@ -59,6 +59,7 @@ import { GuardError } from '@/lib/app-direct/guard';
 import { KEY_NO_ANSWER_HOLDS_MS } from '@/lib/app-same';
 import { openKeyForm, submitKey, readKeyForm } from '@/lib/app-direct/connect';
 import { runKeyApp, keyAppsOf } from '@/lib/app-direct/use';
+import { createPageJob, readPageJob } from '@/lib/app-direct/pay';
 import { ensureKeyAppTools } from '@/lib/app-direct/policy';
 import { GET as listKeyApps } from '@/app/api/bots/[id]/key-apps/route';
 import { POST as callKeyApp } from '@/app/api/bots/[id]/key-apps/[serverId]/call/route';
@@ -619,6 +620,57 @@ run('using a key app, in a real database', () => {
     const id = await connectGateway();
     await expect(prisma.botMcpServer.create({ data: { botId: roomBot, connectionId: id, name: 'Tap', serverUrl: '', authType: 'none', connectedById: sara } })).rejects.toThrow();
     await expect(prisma.botMcpServer.create({ data: { botId: omarBrick, connectionId: id, name: 'Tap', serverUrl: '', authType: 'none', connectedById: sara } })).rejects.toThrow();
+  });
+
+  it('keeps the owner’s Off and Asks first on a key App shared on a map Brick, whoever the bot server says may run it', async () => {
+    const id = await connectGateway(omar);
+    const grant = await prisma.botMcpServer.create({
+      data: { botId: roomBot, connectionId: id, name: 'Till', serverUrl: '', authType: 'none', connectedById: omar, audience: 'everyone', lookUpSetting: 'asksFirst' },
+    });
+    const { definitionHash } = await prisma.appConnection.findUniqueOrThrow({ where: { id } });
+    mockSend.current = () => ({ status: 200 });
+    const as = (who: string) => call(roomBot, grant.id, definitionHash!, { requesterKey: `${who}-${tag}` });
+    const refused = await as('sara');
+    expect([refused.status, await refused.json()]).toEqual([403, { allowed: false, reason: 'not_owner' }]);
+    expect((await as('omar')).status).toBe(200);
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'rightAway' } });
+    expect((await as('sara')).status).toBe(200);
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'off' } });
+    const off = await as('omar');
+    expect([off.status, await off.json()]).toEqual([403, { allowed: false, reason: 'off' }]);
+
+    // An Off saved while a call is being set up holds for that call: it is read again under the grant's lock
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'rightAway' } });
+    let sent = 0;
+    mockSend.current = () => ((sent += 1), { status: 200 });
+    let calling: ReturnType<typeof as> | undefined;
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'off' } });
+        calling = as('sara');
+        await new Promise((done) => setTimeout(done, 1_000));
+      },
+      { timeout: 10_000 },
+    );
+    const late = await calling!;
+    expect([late.status, await late.json(), sent]).toEqual([403, { allowed: false, reason: 'off' }, 0]);
+
+    // Narrowed right after the use check, before the grant is read: nothing is sent for someone no longer let in
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'rightAway' } });
+    sent = 0;
+    mockAfterCheck.current = async () => {
+      await prisma.botMcpServer.update({ where: { id: grant.id }, data: { audience: 'onlyMe' } });
+    };
+    const narrowed = await as('sara');
+    expect([narrowed.status, sent]).toEqual([403, 0]);
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { audience: 'everyone' } });
+
+    // Money is set up only from the owner's own Brick, never through a share, even by the owner
+    await prisma.botMcpServer.update({ where: { id: grant.id }, data: { lookUpSetting: 'rightAway' } });
+    const artifactId = randomUUID();
+    expect(await createPageJob({ botId: roomBot, serverId: grant.id, requesterKey: `omar-${tag}`, artifactId, amount: 5, currency: 'KWD' })).toEqual({ status: 'refused', reason: 'not_owner' });
+    expect(await readPageJob({ botId: roomBot, serverId: grant.id, artifactId })).toEqual({ status: 'not_found' });
+    expect((await keyAppsOf(roomBot))[0].payments).toBe(false);
   });
 
   it('calls straight through the library the same way, with no network in the check', async () => {

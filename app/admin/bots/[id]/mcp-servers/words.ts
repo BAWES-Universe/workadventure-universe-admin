@@ -1,0 +1,46 @@
+const english = {
+  title: 'Apps', add: 'Add a custom App', search: 'Search Apps', directory: 'All Apps', more: 'Show more',
+  list: 'On this Brick', scope: 'Custom Apps you add here belong to this Brick only.',
+  browse: 'Browse the live list. Your personal sign-ins stay private.', empty: 'No Apps found.',
+  failed: 'Couldn’t load Apps.', retry: 'Try again', loading: 'Loading…', name: 'Name', actions: 'Actions',
+  url: 'MCP server URL', link: 'Paste the link from the App. Continue to check how it signs in.',
+  proceed: 'Continue', checking: 'Checking…', signIn: 'Sign in', oauth: 'Sign-in page', key: 'Key or token', none: 'No sign-in',
+  signInHow: 'How does it sign in?', found: 'Found a sign-in page', token: 'Key', sent: 'Send as',
+  clientId: 'Client ID', secret: 'Client secret', authorize: 'Sign-in URL', tokenUrl: 'Token URL', scopes: 'Scopes (optional)',
+  advanced: 'More options', addHeader: 'Add header', field: 'Header name', value: 'Value', forget: 'Remove header',
+  replaceHeaders: 'Replace headers', replace: 'Replace sign-in details', keep: 'Saved details stay private. To use another address, add a new App.',
+  warn: 'Replacing headers removes all previous headers when saved.',
+  edit: 'Edit', remove: 'Remove', save: 'Save', create: 'Add App', enabled: 'Enabled', cancel: 'Cancel',
+  off: 'Disabled', test: 'Test', notTested: 'Not tested', tested: 'Test passed', partial: 'Some actions found',
+  lost: 'Sign in again', noAnswer: 'App didn’t respond', stale: 'Check the sign-in', testing: 'Testing…', failedTest: 'Test failed',
+  removeTitle: 'Remove App from this Brick?', removeBody: 'This Brick will lose access. Other Bricks are unchanged.',
+  invalid: 'Check the address and sign-in details.', conflict: 'Review the existing App before adding another.',
+  full: 'This Brick has reached its App limit.', bad: 'Couldn’t complete this action. Try again.',
+  blocked: 'Allow pop-ups to open the sign-in page.', unavailable: 'This Brick is unavailable.',
+  directoryFailed: 'Couldn’t load the directory.', discovered: 'Use this App’s sign-in page.',
+};
+type Words = typeof english;
+const arabic: Words = {
+  title: 'التطبيقات', add: 'إضافة تطبيق مخصص', search: 'البحث عن تطبيقات', directory: 'كل التطبيقات', more: 'عرض المزيد',
+  list: 'تطبيقات هذا Brick', scope: 'التطبيقات المخصصة التي تضيفها هنا تخص هذا Brick وحده.',
+  browse: 'تصفّح القائمة المباشرة. تظل حساباتك الشخصية خاصة.', empty: 'لم نعثُر على تطبيقات.',
+  failed: 'تعذّر تحميل التطبيقات.', retry: 'أعد المحاولة', loading: 'جارٍ التحميل…', name: 'الاسم', actions: 'الإجراءات',
+  url: 'عنوان خادم MCP', link: 'ألصق الرابط من التطبيق، ثم تابع للتحقق من طريقة تسجيل الدخول.',
+  proceed: 'متابعة', checking: 'جارٍ التحقق…', signIn: 'تسجيل الدخول', oauth: 'صفحة تسجيل الدخول', key: 'مفتاح أو رمز', none: 'بلا تسجيل دخول',
+  signInHow: 'كيف يتم تسجيل الدخول؟', found: 'عثرنا على صفحة تسجيل دخول', token: 'المفتاح', sent: 'أرسل بصيغة',
+  clientId: 'معرّف العميل', secret: 'سر العميل', authorize: 'رابط تسجيل الدخول', tokenUrl: 'رابط الرمز', scopes: 'نطاقات الوصول (اختياري)',
+  advanced: 'خيارات إضافية', addHeader: 'إضافة ترويسة', field: 'اسم الترويسة', value: 'القيمة', forget: 'حذف الترويسة',
+  replaceHeaders: 'استبدال الترويسات', replace: 'تغيير بيانات الدخول', keep: 'تبقى بياناتك المحفوظة خاصة. لاستخدام رابط آخر، أضف تطبيقًا جديدًا.',
+  warn: 'يؤدي استبدال الترويسات إلى حذف جميع الترويسات السابقة عند الحفظ.',
+  edit: 'تعديل', remove: 'إزالة', save: 'حفظ', create: 'إضافة التطبيق', enabled: 'مفعّل', cancel: 'إلغاء',
+  off: 'معطّل', test: 'اختبار', notTested: 'لم يُختبر', tested: 'نجح الاختبار', partial: 'عُثر على بعض الإجراءات',
+  lost: 'أعد تسجيل الدخول', noAnswer: 'لم يستجب التطبيق', stale: 'تحقق من تسجيل الدخول', testing: 'جارٍ الاختبار…', failedTest: 'فشل الاختبار',
+  removeTitle: 'إزالة التطبيق من هذا Brick؟', removeBody: 'لن يتمكن هذا Brick من استخدام التطبيق. لن تتأثر Bricks الأخرى.',
+  invalid: 'تحقق من الرابط وبيانات تسجيل الدخول.', conflict: 'راجع التطبيق الحالي قبل إضافة تطبيق آخر.',
+  full: 'بلغ هذا Brick الحد الأقصى للتطبيقات.', bad: 'تعذّر إتمام الإجراء. أعد المحاولة.',
+  blocked: 'اسمح بالنوافذ المنبثقة لفتح صفحة تسجيل الدخول.', unavailable: 'هذا Brick غير متاح.',
+  directoryFailed: 'تعذّر تحميل قائمة التطبيقات.', discovered: 'استخدم صفحة تسجيل الدخول الخاصة بهذا التطبيق.',
+};
+
+export const words = { 'en-US': english, 'ar-SA': arabic };
+export type Language = keyof typeof words;
