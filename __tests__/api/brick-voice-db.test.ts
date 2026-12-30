@@ -197,6 +197,35 @@ run('a Brick changes its voice when its owner asks', () => {
     }
   });
 
+  it('does not turn voice on when the voice it checked has been taken away again', async () => {
+    const lina = await person('voice-noor');
+    const made = await makeBrick(lina.id, { name: 'Pixel' });
+    const setRevision = (voiceRevision: number | null) => prisma.bot.update({ where: { id: made.id }, data: { voiceRevision } });
+    await changeItself(made.id, { userId: lina.uuid, voice: { voiceId: 'v-soft' } });
+    await setRevision(null);
+    // A first voice lands as the check reads the Brick, and "talk like before" takes it away before the switch is written
+    const readBot = prisma.bot.findUnique.bind(prisma.bot);
+    const readRevision = prisma.botVoiceRevision.findUnique.bind(prisma.botVoiceRevision);
+    const bots = jest.spyOn(prisma.bot, 'findUnique').mockImplementation(((args: Parameters<typeof readBot>[0]) =>
+      (async () => {
+        if (args.select?.voiceEnabled) await setRevision(1);
+        return readBot(args);
+      })()) as never);
+    const revisions = jest.spyOn(prisma.botVoiceRevision, 'findUnique').mockImplementation(((args: Parameters<typeof readRevision>[0]) =>
+      (async () => {
+        const found = await readRevision(args);
+        await setRevision(null);
+        return found;
+      })()) as never);
+    try {
+      await expect(setBotVoiceEnabled(made.id, true)).rejects.toMatchObject({ status: 409 });
+    } finally {
+      bots.mockRestore();
+      revisions.mockRestore();
+    }
+    expect(await row(made.id)).toEqual({ voiceEnabled: false, voiceRevision: null });
+  });
+
   it('never starts speech with a first voice, and gives way to the server’s settings changing or being saved', async () => {
     const amal = await person('voice-amal');
     const made = await makeBrick(amal.id, { name: 'Pixel' });

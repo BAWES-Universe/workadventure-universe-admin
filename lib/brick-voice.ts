@@ -139,6 +139,16 @@ async function voicesFor(profile: VoiceProfile, ownerId: string): Promise<(Stock
   return (await listStockVoices(provider, job)).filter((voice) => !voice.models || voice.models.includes(model)).map((voice) => ({ ...voice, model }));
 }
 
+/**
+ * The speaking part with another voice. A Brick that talks live names one model for hearing and speaking, and it keeps that
+ * name here: `followUniverseAi` moves both together, and changing only one would take them apart.
+ */
+export function withVoice(profile: VoiceProfile, listed: { voiceId: string; name: string; model: string }): VoiceProfile['speech'] {
+  const { recognition, speech } = profile;
+  const paired = recognition.providerId === speech.providerId && recognition.model === speech.model;
+  return { providerId: speech.providerId, model: paired ? speech.model : listed.model, voiceId: listed.voiceId, voiceName: listed.name.slice(0, 255) };
+}
+
 const listRefused = (error: VoiceListRefused): VoiceRefusal => ({ ok: false, status: error.status === 502 ? 502 : 409, error: error.message });
 
 /** Words people use for a voice, and the words companies describe it with. */
@@ -181,7 +191,9 @@ export function voicesMatching<V extends { voiceId: string; name: string; descri
   // A company that lists no language for a voice says nothing against it
   const speaking = others.filter((voice) => voice.languages.some((code) => wanted.includes(code)));
   const pool = !wanted.length ? others : speaking.length ? speaking : others.filter((voice) => voice.languages.length === 0);
-  const from = pool.length ? pool : others;
+  // The voice it has speaks the language asked for and no other does: none is offered, not one that doesn't. With no voice
+  // listing it at all, or nothing asked, every voice stays open to them
+  const from = pool.length || (asked && listed) ? pool : others;
   const wished = wordsOf(ask.wish ?? '').filter((word) => !EMPTY_WORDS.has(word)).map((word) => SAME_WORDS[word] ?? [word]);
   const scored = from.map((voice, order) => {
     const said = new Set(wordsOf(`${voice.name} ${voice.description}`));
@@ -315,7 +327,7 @@ export async function planVoice(brickId: string, ownerId: string, ask: VoiceAsk)
     }
     if (changing) {
       if (!listed) return { ok: false, status: 400, error: 'That is not one of its voices. Read the voices again.' };
-      speech = { providerId: speech.providerId, model: listed.model, voiceId: listed.voiceId, voiceName: listed.name.slice(0, 255) };
+      speech = withVoice(profile, listed);
     }
   }
   const language: VoiceProfile['language'] = ask.language === undefined ? profile.language : ask.language === 'follow' ? { mode: 'follow' } : { mode: 'fixed', code: ask.language };

@@ -4,7 +4,7 @@
  */
 import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/bots/[id]/self/voices/route';
-import { VOICES_OFFERED, voiceAskSchema, voicesMatching, voicesToOffer } from '@/lib/brick-voice';
+import { VOICES_OFFERED, voiceAskSchema, voicesMatching, voicesToOffer, withVoice } from '@/lib/brick-voice';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { changeItself } from '@/lib/brick-self';
 import { prisma } from '@/lib/db';
@@ -62,6 +62,24 @@ it('keeps to the language asked for, says when none lists it, and leaves out the
   expect(none.language).toBe(false);
   expect(ids(none)).toEqual(['dan']);
   expect(ids(voicesMatching(VOICES, { language: 'en', current: 'adam' }))).not.toContain('adam');
+});
+
+it('offers no voice of another language when only the one it has speaks the language asked for', () => {
+  const two = [
+    { voiceId: 'mine', name: 'Mine', description: '', languages: ['ar'] },
+    { voiceId: 'other', name: 'Other', description: '', languages: ['en'] },
+  ];
+  expect(voicesMatching(two, { language: 'ar', current: 'mine' })).toEqual({ voices: [], language: true });
+  // Nothing asked: their other voice stays open to them, whatever it speaks
+  expect(ids(voicesMatching(two, { current: 'mine', preferred: ['ar'] }))).toEqual(['other']);
+});
+
+it('keeps hearing and speaking on one talking model when only the voice changes', () => {
+  const live = { recognition: { providerId: 'ai', model: 'talk-1' }, speech: { providerId: 'ai', model: 'talk-1', voiceId: 'a' } };
+  const listed = { voiceId: 'b', name: 'Bee', model: 'talk-2' };
+  expect(withVoice(live as never, listed)).toEqual({ providerId: 'ai', model: 'talk-1', voiceId: 'b', voiceName: 'Bee' });
+  const apart = { recognition: { providerId: 'ears', model: 'hear-1' }, speech: { providerId: 'ai', model: 'say-1', voiceId: 'a' } };
+  expect(withVoice(apart as never, { ...listed, model: 'say-2' }).model).toBe('say-2');
 });
 
 it(`offers at most ${VOICES_OFFERED}`, () => {

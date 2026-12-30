@@ -428,17 +428,18 @@ export async function rollBackVoice(botId: string, number: number) {
  */
 export async function setBotVoiceEnabled(botId: string, enabled: boolean, revision?: number) {
   await homeOf(botId);
-  const checked = enabled ? await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } }) : null;
+  let checked: number | null = null;
   if (enabled) {
     // A key that is Down for now doesn't stop voice being turned on: the bot replies in text until the key answers again
     const state = await effectiveBotVoice(botId, { ignoreSwitch: true, ignoreKeyHealth: true });
     if (state.reason && state.reason !== 'key-down') throw new BotSettingsError(409, voiceReasonLine(state.reason));
+    checked = state.revision;
   }
   await prisma.$transaction(async (tx) => {
     // What was checked is what is turned on: a voice changed or taken away in the same moment means looking again
     if (enabled) {
       const held = await holdVoice(tx, botId);
-      if (held.voice_revision !== checked?.voiceRevision || (revision !== undefined && held.voice_revision !== revision)) throw new BotSettingsError(409, VOICE_CHANGED_MEANWHILE);
+      if (held.voice_revision !== checked || (revision !== undefined && held.voice_revision !== revision)) throw new BotSettingsError(409, VOICE_CHANGED_MEANWHILE);
     }
     await tx.bot.update({ where: { id: botId }, data: { voiceEnabled: enabled }, select: { id: true } });
   });
