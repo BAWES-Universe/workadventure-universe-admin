@@ -179,37 +179,7 @@ export interface ProviderAppDetail {
   guideUrl: string | null;
 }
 
-/** One kind of event an App can report, as the provider lists it (POST events: lib/app-events). */
-export interface TriggerType {
-  slug: string;
-  /** The provider's own words for it ("New Message Received"). */
-  name: string;
-  /** The provider is told by the App as it happens (`webhook`), rather than looking for it on a schedule of its own. */
-  atOnce: boolean;
-  /** It needs something typed before it can be made (a repository, a channel): not offered. */
-  needsSettings: boolean;
-}
-
-/** What waking a Brick needs of the provider. Optional on the adapter: without it no App can report anything at once. */
-export interface TriggerAdapter {
-  /** Every event type of one App. Throws when they cannot be read. */
-  types(toolkit: string): Promise<TriggerType[]>;
-  /** Subscribes one connected account to one event, asked for as it happens. `atOnce` false when the provider could only look on a schedule. */
-  create(input: { event: string; person: string; providerAccountId: string }): Promise<{ triggerId: string; atOnce: boolean }>;
-  /** Ends a subscription. One that is already gone counts as ended. */
-  remove(triggerId: string): Promise<void>;
-  /**
-   * The provider sends every event of this project to one address, signed with one secret. Makes that address ours when the
-   * project has none and answers its id and the secret; throws rather than taking over an address that is somewhere else.
-   * `held` is what we kept last time: the provider shows a secret only once, so for an address we do not hold one for it
-   * makes a new one.
-   */
-  signingSecret(url: string, held: { id: string | null; secret: string } | null, until?: number): Promise<{ id: string; secret: string }>;
-}
-
 export interface ReadyMadeAdapter {
-  /** Events that can wake a Brick. */
-  triggers?: TriggerAdapter;
   /** Every App the provider lists, as it sends them (every page). Throws when any page cannot be read, so a cut list is never taken for all of them. Reading costs nothing. */
   providerApps?(): Promise<unknown[]>;
   /** How one App signs in (its key fields, the callback address of a sign-in setup). Null when the provider has no such App. */
@@ -225,8 +195,10 @@ export interface ReadyMadeAdapter {
   authConfigIsOn?(authConfigId: string): Promise<boolean>;
   /** Removes a sign-in setup made a moment ago (a save that failed after it was made). Never throws. */
   dropAuthConfig?(authConfigId: string): Promise<void>;
-  /** Removes a person's account at the provider that nothing uses (a key connection that was not saved, or one replaced by a new key). Never throws. */
-  dropConnectedAccount?(providerAccountId: string): Promise<void>;
+  /** Removes a person's account at the provider and says whether it is gone (also when it already was). A refusal throws with its status. */
+  endConnectedAccount?(providerAccountId: string): Promise<boolean>;
+  /** Every account one person has at one App, with when each was made (ms; null when not told). */
+  listAccounts?(input: { person: string; toolkit: string }): Promise<{ id: string; createdAt: number | null }[]>;
   /** The code jobs' side of the provider (the bounded Workbench). Absent on an adapter that cannot run them. */
   workbench?: WorkbenchAdapter;
   /** The Instant executor's side of the provider. Absent on an adapter that cannot run Instant. */

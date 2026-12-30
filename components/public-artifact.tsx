@@ -1,10 +1,11 @@
-import { artifactKindLabel } from '@/lib/artifact-labels';
+import { artifactCredit, artifactKindLabel } from '@/lib/artifact-labels';
 import { markdownDocument } from '@/lib/artifact-public';
 import { heldPageDocument, sharedPageLeftScript } from '@/lib/shared-page-policy';
 import { ArtifactPageFrame } from '@/components/artifact-frame';
 import type { PublicView } from '@/lib/artifact-service';
 import { PublicArtifactRender, type PublicOpening } from '@/components/public-artifact-render';
 import { PagePaymentsBridge } from '@/components/page-payments-bridge';
+import { PageAiBridge } from '@/components/page-ai-bridge';
 import { DocumentFrame } from '@/components/document-frame';
 import { DownloadPill } from '@/components/artifact-download';
 import { hasTable } from '@/lib/artifact-download';
@@ -74,7 +75,7 @@ function ArtifactFrame({ view, className, held = false, again }: { view: PublicV
 }
 
 /** The artifact's header and its locked box, the same as the game's window: view only. */
-export function ArtifactBox({ view, again }: { view: PublicView; again?: () => void }) {
+export function ArtifactBox({ view, mine = false, again }: { view: PublicView; mine?: boolean; again?: () => void }) {
   const kind = artifactKindLabel(view.kind);
   return (
     <>
@@ -84,7 +85,7 @@ export function ArtifactBox({ view, again }: { view: PublicView; again?: () => v
         </span>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-[17px] font-semibold leading-snug [font-family:var(--font-space-grotesk),system-ui,sans-serif]">{view.title}</h1>
-          <p className="truncate text-[13px] text-[#b3acc7]">By {view.makerName}</p>
+          <p className="break-words text-[13px] text-[#b3acc7]">By {mine ? `you with ${view.makerName}` : artifactCredit(view)}</p>
         </div>
       </header>
       {/* On paper the box is just the document: no border, corners, clipping or tint, so nothing of the document can be cut */}
@@ -96,19 +97,26 @@ export function ArtifactBox({ view, again }: { view: PublicView; again?: () => v
 }
 
 /**
- * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with only the small "Made with Universe"
- * badge floating in the bottom right corner. The name, maker and version header stays in the game's window.
+ * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with only small pills floating in the
+ * bottom right corner: who it is by, when the owner lets the link show their name, and the "Made with Universe" badge. The
+ * title and version header stays in the game's window.
  */
-export function PublicArtifact({ view, universeUrl, artifactId, opening }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening }) {
+export function PublicArtifact({ view, universeUrl, artifactId, opening, ai = false }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening; ai?: boolean }) {
   return (
-    <main data-shared-page className="fixed inset-0 bg-[#0A0814] print:relative print:inset-auto" data-testid="publicArtifact">
+    <main data-shared-page className={`fixed inset-0 bg-[#0A0814] print:relative print:inset-auto ${ai ? 'flex flex-col print:block' : ''}`} data-testid="publicArtifact">
       {/* In the page before the frame is, see the script's own note */}
       {view.content === null && view.url ? <script dangerouslySetInnerHTML={{ __html: sharedPageLeftScript(view.url) }} /> : null}
-      <ArtifactFrame view={view} className="block size-full border-0" />
+      <ArtifactFrame view={view} className={`block size-full border-0 ${ai ? 'min-h-0 flex-1' : ''}`} />
       {artifactId && opening ? <PublicArtifactRender artifactId={artifactId} opening={opening} markdown={view.content !== null} /> : null}
       {artifactId && view.url !== null ? <PagePaymentsBridge artifactId={artifactId} version={view.version} /> : null}
+      {ai && artifactId && view.url !== null ? <PageAiBridge artifactId={artifactId} /> : null}
       {/* Never on paper: the pills sit over the page only on screen */}
-      <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 flex items-center gap-2 print:hidden">
+      <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center justify-end gap-2 print:hidden">
+        {view.byName ? (
+          <span data-testid="publicArtifactBy" className="inline-flex min-h-7 max-w-full items-center rounded-full border border-white/12 bg-[#0A0814]/72 px-[11px] py-1 [overflow-wrap:anywhere] text-[11.5px] font-semibold leading-tight text-[#b3acc7] shadow-[0_4px_14px_rgba(0,0,0,.35)] backdrop-blur-[6px] [font-family:var(--font-inter),system-ui,sans-serif]">
+            By {artifactCredit(view)}
+          </span>
+        ) : null}
         {view.content !== null ? <DownloadPill title={view.title} markdown={view.content} hasTables={hasTable(view.content)} /> : null}
         <MadeWithUniverse href={universeUrl} floating />
       </div>

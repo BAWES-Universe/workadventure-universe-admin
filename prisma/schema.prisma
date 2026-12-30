@@ -9,7 +9,6 @@ datasource db {
 // Users
 model User {
   id           String   @id @default(uuid())
-  brickWakePause BrickWakePause?
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
   email        String?  @unique
@@ -25,6 +24,7 @@ model User {
   // Relations
   ownedUniverses    Universe[]        @relation("UniverseOwner")
   passedUniverses   Universe[]        @relation("UniversePreviousOwner")
+  addedEmojis       UniverseEmoji[]   @relation("UniverseEmojiAddedBy")
   worldMemberships  WorldMember[]
   bans              Ban[]             @relation("BannedUser")
   bannedBy          Ban[]             @relation("BannedBy")
@@ -79,6 +79,7 @@ model User {
   appConnections    AppConnection[] @relation("AppConnectionOwner")
   appKeyRequests    AppKeyRequest[] @relation("AppKeyRequestOwner")
   appPageJobs       AppPageJob[]    @relation("AppPageJobOwner")
+  pageAiJobs        PageAiJob[]     @relation("PageAiJobOwner")
   appConnectionsMade AppConnection[] @relation("AppConnectionConnectedBy")
   appLendsMade      AppLend[]       @relation("AppLendLentBy")
   appSharesMade     AppShare[]      @relation("AppShareBy")
@@ -105,10 +106,14 @@ model User {
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
+  // The address the sign-in service gave at their last sign-in, and whether it says it checked it. `email` above can also
+  // be set by other paths, so only these two decide who an invitation by email is for.
+  signInEmail         String?  @map("sign_in_email")
+  signInEmailVerified Boolean  @default(false) @map("sign_in_email_verified")
+  emailInvitationsSent    EmailInvitation[] @relation("EmailInviter")
+  emailInvitationsClaimed EmailInvitation[] @relation("EmailClaimer")
 
   @@map("users")
-  // Drive space given to this person above the server's amount, in GB. Null: the server's.
-  driveGb Int? @map("drive_gb")
 }
 
 // Per-user Orbit preferences (intro seen, dismissed guidance, declined invitations).
@@ -274,6 +279,7 @@ model Artifact {
   versions ArtifactVersion[]
   passes   ArtifactPass[]
   pageJobs AppPageJob[]
+  aiJob    PageAiJob?
   discover DiscoverItem?
 
   @@index([ownerId, updatedAt])
@@ -524,6 +530,7 @@ model Universe {
   roles      Role[]
   members    UniverseMember[]
   membershipInvitations MembershipInvitation[]
+  emailInvitations EmailInvitation[]
   aiKeyLends AiKeyLend[]
   appConnections AppConnection[]
   appLends AppLend[]
@@ -531,6 +538,7 @@ model Universe {
   libraryItems  LibraryItem[]
   libraryShelves LibraryShelf[]
   ownershipOffer OwnershipOffer?
+  emojis        UniverseEmoji[]
 
   @@map("universes")
 }
@@ -674,6 +682,28 @@ model WorldMember {
   @@index([worldId])
   @@index([userId])
   @@map("world_members")
+}
+
+// A universe's own emojis. Members add them (the ADD_EMOJIS permission); guests use them too. The picture is re-encoded
+// by Orbit before it is stored, in the bucket artifacts live in. When a row goes (removed, or with its universe) the
+// database lists its file in artifact_retired_files, and the sweep takes it out of the bucket. lib/emoji-service.ts
+// keeps every rule.
+model UniverseEmoji {
+  id         String   @id @default(uuid())
+  universeId String   @map("universe_id")
+  name       String   @db.VarChar(32)
+  animated   Boolean  @default(false)
+  fileKey    String   @map("file_key") @db.VarChar(255)
+  sizeBytes  Int      @map("size_bytes")
+  addedById  String?  @map("added_by_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  universe Universe @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  addedBy  User?    @relation("UniverseEmojiAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@unique([universeId, name])
+  @@index([addedById])
+  @@map("universe_emojis")
 }
 
 // Roles (#314). One list per universe, Discord style. Each role's permissions are one number, its bits fixed in
@@ -967,6 +997,63 @@ model VisitCard {
   @@map("visit_cards")
 }
 
+// Invitations to a universe sent to an email address (people with or without an account).
+model EmailInvitation {
+  id              String    @id @default(uuid())
+  universeId      String    @map("universe_id")
+  email           String // trimmed, lower case
+  invitedByUserId String    @map("invited_by_user_id")
+  roleIds         String[]  @default([]) @map("role_ids")
+  allWorlds       Boolean   @default(false) @map("all_worlds")
+  worldIds        String[]  @default([]) @map("world_ids")
+  message         String?
+  status          String    @default("pending") // pending, accepted, rejected, cancelled (expired is read from expiresAt)
+  tokenHash       String    @unique @map("token_hash") // sha256 of the link's token; the token itself is never stored
+  createdAt       DateTime  @default(now()) @map("created_at")
+  sentAt          DateTime  @default(now()) @map("sent_at")
+  expiresAt       DateTime  @map("expires_at")
+  claimedByUserId String?   @map("claimed_by_user_id") // who opened it signed in with that address
+  respondedAt     DateTime? @map("responded_at")
+  deliveryFailedAt  DateTime? @map("delivery_failed_at")
+  providerMessageId String?   @map("provider_message_id")
+  reportedAt      DateTime? @map("reported_at")
+  reportReason    String?   @map("report_reason")
+
+  universe  Universe @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  invitedBy User     @relation("EmailInviter", fields: [invitedByUserId], references: [id], onDelete: Cascade)
+  claimedBy User?    @relation("EmailClaimer", fields: [claimedByUserId], references: [id], onDelete: SetNull)
+
+  // One waiting invitation per address and universe: a partial unique index, in the migration only
+  @@index([universeId, status])
+  @@index([email])
+  @@index([claimedByUserId])
+  @@index([providerMessageId])
+  @@map("email_invitations")
+}
+
+// Every invitation email asked for, for the sending limits. No address, only its hash.
+model EmailSend {
+  id         String   @id @default(uuid())
+  inviterId  String   @map("inviter_id")
+  universeId String   @map("universe_id")
+  emailHash  String   @map("email_hash")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([inviterId, createdAt])
+  @@index([universeId, createdAt])
+  @@index([emailHash, createdAt])
+  @@map("email_sends")
+}
+
+// Addresses that asked not to be emailed invitations. Only the hash is kept.
+model EmailOptOut {
+  emailHash String   @id @map("email_hash")
+  source    String // link, report, complaint
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("email_opt_outs")
+}
+
 // Membership Invitations
 model MembershipInvitation {
   id            String   @id @default(uuid())
@@ -1210,7 +1297,6 @@ model Bot {
   // When this Brick first delivered the line about working while its owner chats. Independent of devices and computer replacement.
   sideBySideToldAt DateTime? @map("side_by_side_told_at")
 
-  driveTrash    DriveTrash[]
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
   @@index([ownerId])
@@ -1455,8 +1541,6 @@ model BrickItem {
   checks BrickItem[]    @relation("BrickItemChecks")
   runs   BrickItemRun[]
   records BrickCheckRecord[]
-  // Set when this watch is on an App (brick_wakes)
-  wake    BrickWake?
 
   @@index([ownerId, state])
   @@index([botId])
@@ -1525,109 +1609,6 @@ model BrickItemRun {
 
   // An extra occurrence for just the references the person asked to hear about again.
   itemReminder Boolean @default(false) @map("item_reminder")
-  // For a watch on an App: what this run was woken by (lib/brick-wake-run.ts). Never anything the App sent.
-  wake         Json?
-}
-
-// A watch on an App (approved item 44): the BrickItem says the job, this says which App, what wakes it and the owner's
-// most a day. With no `event` the App can't say at once, so the item runs on its own cadence.
-model BrickWake {
-  itemId    String  @id @map("item_id")
-  // The Brick's grant of the App (bot_mcp_servers). Gone = the App was taken off the Brick
-  serverId  String  @map("server_id")
-  appName   String  @map("app_name") @db.VarChar(255)
-  event     String? @db.VarChar(255)
-  eventName String? @map("event_name") @db.VarChar(255)
-  maxPerDay Int?    @map("max_per_day")
-  // Its short name in the list of what wakes the Brick ("Refund emails"), what the Brick then does ("Writes a reply"), and
-  // the App's picture, as they were when it was set up
-  title     String? @db.VarChar(80)
-  does      String? @db.VarChar(160)
-  logo      String? @db.VarChar(255)
-  // Since when App use has been used up for this watch; cleared when there is room again
-  noRoomSince DateTime? @map("no_room_since")
-  // The provider's id for the subscription (shared by every watch of one account on one event) and the account it was made
-  // on; empty while nothing can wake it
-  triggerId    String?   @map("trigger_id") @db.VarChar(255)
-  accountId    String?   @map("account_id") @db.VarChar(255)
-  // The provider was asked to end that subscription and its id is not cleared yet: it may name nothing
-  ending       Boolean   @default(false)
-  // The earliest verified event no run has looked at yet
-  arrivedAt    DateTime? @map("arrived_at")
-  // Since when the App could not tell us, and when it was back: said once, by the run that looks again
-  awaySince    DateTime? @map("away_since")
-  awayUntil    DateTime? @map("away_until")
-  /// The sign-in ran out during that time: its owner had to sign in again, so the look after is told to them whatever it finds.
-  awaySignIn   Boolean   @default(false) @map("away_sign_in")
-  // The day's most is used up (or the App use Limits stopped it): nothing wakes it until then
-  restingUntil DateTime? @map("resting_until")
-  // There was a time it was on and could not hear (the day's paid events used up, the provider would not subscribe it, or an
-  // event could not be taken): it looks once when it can again
-  unheard      Boolean   @default(false)
-  // arrivedAt stands for a catch-up look: nothing is known to have arrived, and the run is not told that something did
-  catchUp      Boolean   @default(false) @map("catch_up")
-  // Many at once are read together: what arrives before this time waits for it and is looked at in one go. It starts at each
-  // look and is never pushed back; `windowStep` says how long the next one is (lib/brick-wake-run.ts GROUP_MINUTES)
-  windowUntil  DateTime? @map("window_until")
-  windowStep   Int       @default(0) @map("window_step")
-  createdAt    DateTime  @default(now()) @map("created_at")
-
-  item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
-
-  @@index([serverId])
-  @@index([triggerId])
-  @@map("brick_wakes")
-}
-
-// The one line a month that says App use is used up and watches stopped hearing (one for each owner). Room again removes
-// it, so the next time it is used up is said anew
-model BrickWakePause {
-  ownerId    String    @id @map("owner_id")
-  monthStart DateTime  @map("month_start")
-  noticeAt   DateTime  @map("notice_at")
-  toldAt     DateTime? @map("told_at")
-
-  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
-
-  @@map("brick_wake_pauses")
-}
-
-// Every App event taken, by the sender's own message id, so one sent twice does nothing. Kept a day: an older copy is
-// already refused by its signed time, and a day is what the most paid events of a watch are counted over.
-model AppEventReceipt {
-  id         String   @id @db.VarChar(255)
-  receivedAt DateTime @default(now()) @map("received_at")
-  // The watch it was charged for as App use; empty when nothing was charged
-  itemId     String?  @map("item_id")
-
-  @@index([receivedAt])
-  @@index([itemId, receivedAt])
-  @@map("app_event_receipts")
-}
-
-// The one call to the provider under way for an account (a subscription being made or ended), so no database connection is
-// held while it is made. A mark older than the longest call was left by a process that stopped, and is taken over
-model AppAccountCall {
-  accountId String   @id @map("account_id") @db.VarChar(255)
-  // making | ending
-  kind      String   @db.VarChar(8)
-  itemId    String?  @map("item_id")
-  token     String   @db.VarChar(36)
-  startedAt DateTime @default(now()) @map("started_at")
-
-  @@index([itemId])
-  @@map("app_account_calls")
-}
-
-// A subscription on an account its owner has since signed in again over, that the provider would not end: tried again until it does
-model AppTriggerRemoval {
-  triggerId String   @id @map("trigger_id") @db.VarChar(255)
-  accountId String   @map("account_id") @db.VarChar(255)
-  triedAt   DateTime @map("tried_at")
-  // Asks that failed: past a few it is told to the team, once, and asked once a day
-  tries     Int      @default(0)
-
-  @@map("app_trigger_removals")
 }
 
 // What a check has already raised with its person, one row per thing (mock "tell once" 6 Dec, step 2): the source's own stable id for it,
@@ -1891,6 +1872,8 @@ model AppConnection {
   // A ready-made app made through the adapter (source = ready_made, OFF until Khalid says): which app, and the adapter's id for this person's sign-in
   providerToolkit    String? @map("provider_toolkit") @db.VarChar(60)
   providerAccountId  String? @map("provider_account_id") @db.VarChar(255)
+  // The public address of the server that made that account (lib/app-account-removal.ts); null on rows from before it was kept
+  accountMadeBy      String? @map("account_made_by") @db.VarChar(255)
   // How it was connected when it was made: none | signIn | key | setup. The App's kind can change at the provider; what a use is priced at
   // and whether it counts toward the monthly ceiling follow how THIS connection was made. Null on older rows (the App's kind then).
   connectKind        String? @map("connect_kind") @db.VarChar(10)
@@ -1948,6 +1931,58 @@ model AppConnection {
   @@index([ownerId])
   @@index([universeId])
   @@map("app_connections")
+}
+
+// A connected account at the App company that no connection names any more, waiting to be removed there (lib/app-account-removal.ts).
+// Written by a trigger on app_connections in the same step that lets go of it; the row goes once the company says the account is gone.
+// `madeBy` is the public address of the server that made the account (only that one removes it). `stopped` is set when it is not
+// tried again: `needs_person` (the company says the request is wrong) or `other_server`.
+model AppAccountRemoval {
+  providerAccountId String    @id @map("provider_account_id") @db.VarChar(255)
+  madeBy            String?   @map("made_by") @db.VarChar(255)
+  // Whose connection to which App it was, when a connection named it: it is removed only while that person is not part-way through connecting it
+  ownerId           String?   @map("owner_id")
+  toolkit           String?   @db.VarChar(255)
+  attempts          Int       @default(0)
+  nextTryAt         DateTime  @default(now()) @map("next_try_at")
+  lastError         String?   @map("last_error") @db.VarChar(200)
+  stopped           String?   @db.VarChar(20)
+  reportedAt        DateTime? @map("reported_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+
+  @@index([nextTryAt])
+  @@map("app_account_removals")
+}
+
+// A connection went: the person's accounts at that App are still to be looked through for sign-ins no connection names (those made
+// inside a chat). Written by the same trigger; the row goes once they were looked through.
+model AppAccountSearch {
+  ownerId    String    @map("owner_id")
+  toolkit    String    @db.VarChar(255)
+  attempts   Int       @default(0)
+  nextTryAt  DateTime  @default(now()) @map("next_try_at")
+  // Not cut short: it names every account a person still has to check
+  lastError  String?   @map("last_error")
+  stopped    String?   @db.VarChar(20)
+  reportedAt DateTime? @map("reported_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  @@id([ownerId, toolkit])
+  @@index([nextTryAt])
+  @@map("app_account_searches")
+}
+
+// A time this server passed a chat's sign-in step to the App company: an account made at that moment, which no connection names, was
+// made by it.
+model AppChatSignIn {
+  id      String   @id @default(uuid())
+  ownerId String   @map("owner_id")
+  toolkit String   @db.VarChar(255)
+  madeBy  String   @map("made_by") @db.VarChar(255)
+  at      DateTime @default(now())
+
+  @@index([ownerId, toolkit])
+  @@map("app_chat_sign_ins")
 }
 
 // A key for one GitHub repository (Brick permission card, mock approved 7 Dec 2026): a token the person made on GitHub for just this
@@ -3425,8 +3460,6 @@ model BotFile {
   // How long a song, voice note or video is, and how many pages a document has, when known
   lengthSeconds Int?  @map("length_seconds")
   pages     Int?
-  // The content's fingerprint, when the bot server read it: how two copies of one file are told apart from two files
-  sha256    String?   @db.VarChar(64)
   // The chat it came in: nearby | dm, and the id the bot server uses for it
   chatKind  String    @map("chat_kind") @db.VarChar(20)
   chatRef   String    @map("chat_ref") @db.VarChar(255)
@@ -3798,6 +3831,8 @@ model BotActionRequest {
   requesterKey    String    @map("requester_key") @db.VarChar(400)
   conversationKey String    @map("conversation_key") @db.VarChar(400)
   connectionRef   String?   @map("connection_ref") @db.VarChar(200)
+  // The connection the card was for, filled in by the database when the Brick's row for it goes (a disconnect clears the card's words)
+  appConnectionId String?   @map("app_connection_id")
   toolName        String    @map("tool_name") @db.VarChar(255)
   // makesNew | changesThings | deletesOrSends | looksUp: the heading the tool was confirmed under
   heading         String    @db.VarChar(20)
@@ -3830,6 +3865,7 @@ model BotActionRequest {
   @@unique([botId, proposalKey])
   @@index([botId, conversationKey, status])
   @@index([status, reviewExpiresAt])
+  @@index([appConnectionId])
   @@map("bot_action_requests")
 }
 
@@ -4069,8 +4105,6 @@ model BrickComputer {
   restoredFrom  DateTime? @map("restored_from")
   // What was on the computer's home folder when the last job ended (names, sizes, days; newest first), for the Files list. Null until a job has ended.
   filesList     Json?     @map("files_list")
-  // Its owner pressed Clear for building leftovers while it was off: they go the next time it is on (it is never turned on for this)
-  clearLeftoversAt DateTime? @map("clear_leftovers_at")
   // Set while a rest is claimed and not finished, empty once it is done: a rest a stopped server left half way is told apart from a finished one
   restClaimedAt DateTime? @map("rest_claimed_at")
   // Set while the browser is being cleared after a job: a job that starts meanwhile waits for it, so it is never cleared under it
@@ -4125,15 +4159,6 @@ model BrickComputer {
   returnedAt    DateTime? @map("returned_at")
   returnMs      Int?      @map("return_ms")
   olderCopyUsed Boolean   @default(false) @map("older_copy_used")
-  /// Whose own sign-ins (made with "Open browser") are kept in a root-only file on this machine, and put back for their jobs (lib/computer-owner-signins). Null: none are kept.
-  signInsKeptFor String?  @map("signins_kept_for")
-  /// The last time kept sign-ins were thrown away (the owner's "Forget sign-ins", or a save that did not reach the machine): a save or a load that was under way then does not count.
-  signInsForgottenAt DateTime? @map("signins_forgotten_at")
-  /// The machine still has to delete what was thrown away (`file`: the kept cookies; `all`: the owner forgot them, so the running and parked browsers too). Null: nothing is left to delete.
-  signInsDeleteDue String? @map("signins_delete_due") @db.VarChar(8)
-  /// The browser was asked to show a phone page for its owner (lib/computer-phone): set before the command, cleared once it is off again.
-  phonePageOn   Boolean   @default(false) @map("phone_page_on")
-  phonePageSeq  Int       @default(0) @map("phone_page_seq")
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
 
@@ -4320,8 +4345,6 @@ model ComputerJob {
   pricedUntil    DateTime? @map("priced_until")
   createdAt      DateTime  @default(now()) @map("created_at")
   startedAt      DateTime? @map("started_at")
-  /// When counting began for the running stretch (the readiness write; cleared at each claim). Unlike `started_at` it holds no wake or browser restore time.
-  countedFrom    DateTime? @map("counted_from")
   endedAt        DateTime? @map("ended_at")
   // When the sweep last tried a job that waits in line, so Bricks that stay blocked go behind the ones not tried yet
   lastTriedAt    DateTime? @map("last_tried_at")
@@ -4371,8 +4394,6 @@ model ComputerJob {
   restartKind       String?   @map("restart_kind") @db.VarChar(10)
   restartWhat       String?   @map("restart_what") @db.VarChar(150)
   restartWhere      String?   @map("restart_where") @db.VarChar(150)
-  /// A browser session (route `browser`, the owner's own "Open browser"): the last moment they typed, clicked or pointed on the screen, for the idle close. Set as they get the browser.
-  browserUsedAt     DateTime? @map("browser_used_at")
 
   // Brick tells the person how a job went, in their chat with it (the report back). Each ending is said once: `endToldAt` is empty until it was
   // said, and set at once for the endings that are never said (the person's own Stop, turned off, deleted). Each time the job waits for its person
@@ -4496,8 +4517,6 @@ model ComputerJobPause {
   roomKey   String?   @map("room_key") @db.VarChar(255)
   seconds   Int       @default(0)
   startedAt DateTime? @map("started_at")
-  /// The job's `counted_from` at this pause: when the stretch before it began to be counted.
-  countedFrom DateTime? @map("counted_from")
   at        DateTime
   /// A `machine` pause priced only the seconds the machine was proved awake: the moment of that proof. The room and the books price the time over a window that ends here, not at `at`; null = priced to `at`.
   pricedUntil DateTime? @map("priced_until")
@@ -5544,8 +5563,6 @@ model FileReviewItem {
   // What the Brick found in it, in a few lines (capped in code), and how many problems
   note       String?  @db.VarChar(600)
   findings   Int      @default(0)
-  // Each problem found in this file, with where it is: [{ text, page?, tab?, onComputer? }] (bounds in `lib/file-reviews.ts`). The finished card links each one to its page
-  problems   Json     @default("[]")
   reviewedAt DateTime? @map("reviewed_at")
 
   review FileReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
@@ -5744,25 +5761,60 @@ model DiscoverCase {
   @@map("discover_cases")
 }
 
-// A file a person deleted from a Brick's Files, kept 30 days (the Drive's "Deleted files"). The Brick no longer has it: the
-// row in bot_files is gone, and `row` holds what is needed to put it back. The stored file goes when this does.
-model DriveTrash {
-  id        String   @id
-  ownerId   String   @map("owner_id")
-  botId     String   @map("bot_id")
-  name      String   @db.VarChar(255)
-  kind      String   @db.VarChar(20)
-  sizeBytes Int?     @map("size_bytes")
-  bucket    String?  @db.VarChar(255)
-  fileId    String?  @map("file_id") @db.VarChar(255)
-  row       Json
-  deletedAt DateTime @default(now()) @map("deleted_at")
+/// The one AI job of a page (item 45). The maker's Brick writes what is asked, the maker says yes to exactly that
+/// (`approvedHash`), picks what it runs on and how many uses a day. The page sends only the values of the named fields.
+model PageAiJob {
+  id              String    @id @default(uuid())
+  artifactId      String    @unique @map("artifact_id")
+  ownerId         String    @map("owner_id")
+  // What is asked: the fixed instruction, the fields the page sends ([{ name, label }]) and what it gets back
+  instruction     String    @db.VarChar(500)
+  sends           Json
+  returns         String    @db.VarChar(80)
+  askedHash       String    @map("asked_hash") @db.VarChar(64)
+  // The page's latest version when this job was written: an older published page keeps the job the maker allowed before
+  askedVersion    Int       @map("asked_version")
+  // The jobs the maker allowed, one per page version they were written for: [{ version, hash, instruction, sends, returns }]
+  allowed         Json      @default("[]")
+  // The hash of the job the maker allowed; anything else waits for a new yes. Null: never allowed, or stopped.
+  approvedHash    String?   @map("approved_hash") @db.VarChar(64)
+  // "universe-ai", or the id of one of the maker's own keys. Set with the approval.
+  runsOn          String?   @map("runs_on") @db.VarChar(50)
+  // The maker's own numbers, chosen at approval: there is no number in code
+  usesPerDay      Int?      @map("uses_per_day")
+  usesPerVisitor  Int?      @map("uses_per_visitor")
+  // How often one visitor may try in a day, tries that gave nothing included
+  triesPerVisitor Int?      @map("tries_per_visitor")
+  // The longest answer in tokens the maker chose; null follows the reply limit of what it runs on
+  answerTokens    Int?      @map("answer_tokens")
+  stoppedAt       DateTime? @map("stopped_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
 
-  bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
+  owner    User        @relation("PageAiJobOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  artifact Artifact    @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  uses     PageAiUse[]
 
-  @@index([ownerId, deletedAt])
-  @@index([deletedAt])
-  @@map("drive_trash")
+  @@index([ownerId])
+  @@map("page_ai_jobs")
+}
+
+/// One try at a page's AI job: who (an account id or a hash, never a name or address) and on which day. Never what was typed or answered.
+/// Deleted once its day has passed (lib/page-ai/sweep.ts).
+model PageAiUse {
+  id         String   @id @default(uuid())
+  jobId      String   @map("job_id")
+  visitorKey String   @map("visitor_key") @db.VarChar(80)
+  day        DateTime @db.Date
+  // A use against the maker's numbers. False: the provider clearly refused it or it never went out, so it only counts as a try
+  counted    Boolean  @default(true)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  job PageAiJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId, day, visitorKey])
+  @@index([day])
+  @@map("page_ai_uses")
 }
 
 // A one-hop request from the owner's DM. One row is the job, the two-message

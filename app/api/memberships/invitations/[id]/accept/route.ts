@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
+import { acceptOpened } from '@/lib/email-invitee';
 import { joinUniverse, roleIdsForTags } from '@/lib/universe-members';
 
 // POST /api/memberships/invitations/[id]/accept - Accept invitation
@@ -25,7 +26,7 @@ export async function POST(
     });
 
     if (!invitation) {
-      return NextResponse.json({ error: 'Invitation not found' }, { status: 404 });
+      return (await acceptOpened(id, sessionUser.id)) ?? NextResponse.json({ error: 'Invitation not found' }, { status: 404 });
     }
 
     // Check if invitation belongs to current user

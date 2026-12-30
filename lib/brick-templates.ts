@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { Prisma, type BrickTemplate, type BrickTemplateVersion } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { ownsBrick } from '@/lib/brick';
+import { INSTRUCTIONS_MAX, ownsBrick } from '@/lib/brick';
 import { readCadence, type Cadence } from '@/lib/brick-item-time';
 import { addressOf, blocksSharing, exampleRefusal, findInText, sameWayIn, type Finding } from '@/lib/brick-template-secrets';
 import { discoverStatus, reachFromHold, reconcileDiscover, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
@@ -190,8 +190,7 @@ async function ownAddresses(botId: string, ownerId: string, db: Prisma.Transacti
 /** The routines of this Brick its maker may add to a template: their own, coming back by themselves, not set by a goal. */
 export async function routineChoices(botId: string, ownerId: string, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<RoutineChoice[]> {
   const rows = await db.brickItem.findMany({
-    // A watch on an App never goes into a template: it is on its maker's own App
-    where: { botId, ownerId, parentId: null, setBy: 'you', kind: { in: [...ROUTINE_KINDS] }, state: { in: ['on', 'paused'] }, wake: { is: null } },
+    where: { botId, ownerId, parentId: null, setBy: 'you', kind: { in: [...ROUTINE_KINDS] }, state: { in: ['on', 'paused'] } },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   });
   const choices: RoutineChoice[] = [];
@@ -211,12 +210,21 @@ type Db = Prisma.TransactionClient | typeof prisma;
  * The look: exactly what would be shared for this Brick with these choices, and what the secret check found in it. Only for
  * the Brick's owner. Writes nothing.
  */
-export async function lookAtTemplate(botId: string, ownerId: string, choices: ShareChoices, db: Db = prisma): Promise<{ ok: true; look: TemplateLook } | Refused> {
+export async function lookAtTemplate(
+  botId: string,
+  ownerId: string,
+  choices: ShareChoices,
+  db: Db = prisma,
+  /** For the maker's own page, which only reads: it still shows what there is, and sharing it is what gets refused. */
+  options: { reading?: boolean } = {},
+): Promise<{ ok: true; look: TemplateLook } | Refused> {
   const bot = await db.bot.findUnique({
     where: { id: botId },
     select: { roomId: true, ownerId: true, deletedAt: true, name: true, description: true, characterTextureId: true, chatInstructions: true, hello: true },
   });
   if (!bot || !ownsBrick(bot, ownerId)) return { ok: false, status: 404, error: 'Brick not found' };
+  // A template is a new copy of the instructions, so the limit holds for it too
+  if (!options.reading && (bot.chatInstructions?.trim().length ?? 0) > INSTRUCTIONS_MAX) return { ok: false, status: 422, error: `Instructions can be at most ${INSTRUCTIONS_MAX.toLocaleString('en-US')} characters` };
 
   const optional = new Set(choices.optionalNeeds);
   // A link that may not be shared is left out of what would be shared, said as found, and holds sharing back
@@ -318,7 +326,7 @@ export async function readMakerTemplate(botId: string, ownerId: string): Promise
   const version = template ? await prisma.brickTemplateVersion.findUnique({ where: { templateId_number: { templateId: template.id, number: template.currentVersion } } }) : null;
   const choices = savedChoices(template, version);
   const looked = template && version
-    ? await lookAtTemplate(botId, ownerId, { leaveOutLook: choices.leaveOutLook, firstThing: choices.firstThing, optionalNeeds: choices.optionalNeeds, examples: choices.examples ?? {}, routines: choices.routines.filter(Boolean), audience: template.audience as TemplateAudience })
+    ? await lookAtTemplate(botId, ownerId, { leaveOutLook: choices.leaveOutLook, firstThing: choices.firstThing, optionalNeeds: choices.optionalNeeds, examples: choices.examples ?? {}, routines: choices.routines.filter(Boolean), audience: template.audience as TemplateAudience }, prisma, { reading: true })
     : null;
   // A routine the maker removed since is not part of "latest": the look is read again without it
   let latest: TemplateLook | null = null;
@@ -347,7 +355,7 @@ export async function readMakerTemplate(botId: string, ownerId: string): Promise
 async function withoutGoneRoutines(botId: string, ownerId: string, template: BrickTemplate, choices: ReturnType<typeof savedChoices>): Promise<{ look: TemplateLook | null; routines: string[] }> {
   const still = new Set((await routineChoices(botId, ownerId)).map((choice) => choice.id));
   const routines = choices.routines.filter((id) => still.has(id));
-  const answer = await lookAtTemplate(botId, ownerId, { leaveOutLook: choices.leaveOutLook, firstThing: choices.firstThing, optionalNeeds: choices.optionalNeeds, examples: choices.examples ?? {}, routines, audience: template.audience as TemplateAudience });
+  const answer = await lookAtTemplate(botId, ownerId, { leaveOutLook: choices.leaveOutLook, firstThing: choices.firstThing, optionalNeeds: choices.optionalNeeds, examples: choices.examples ?? {}, routines, audience: template.audience as TemplateAudience }, prisma, { reading: true });
   return { look: answer.ok ? answer.look : null, routines };
 }
 
@@ -389,6 +397,8 @@ export async function shareTemplate(botId: string, ownerId: string, request: z.i
     await tx.brickTemplate.update({
       where: { id: existing.id },
       data: {
+        // Whoever holds the Brick shares it: after a hand-over the new holder is its maker from their first share
+        makerId: ownerId,
         audience: choices.audience,
         choices: saved,
         currentVersion: next,

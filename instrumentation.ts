@@ -32,6 +32,13 @@ export async function register() {
     } catch (error) {
       console.error("[CodeJob] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // Stored sign-ins of disconnected Apps that the App company has not removed yet are tried again by this timer.
+    try {
+      const { startAppAccountRemovalSweep } = await import("./lib/app-account-removal");
+      startAppAccountRemovalSweep();
+    } catch (error) {
+      console.error("[Apps] Could not start the sign-in removal sweep:", error instanceof Error ? error.message : "unknown");
+    }
     // What a Discover hold, release or an older Orbit running beside this one left half done is finished by this timer, so no listing waits for
     // somebody to read the check queue. A failure here never takes the server down.
     try {
@@ -39,13 +46,6 @@ export async function register() {
       startDiscoverSweep();
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
-    }
-    // Deleted files whose 30 days passed leave by this timer. A failure here never takes the server down.
-    try {
-      const { startDriveSweep } = await import("./lib/drive-trash");
-      startDriveSweep();
-    } catch (error) {
-      console.error("[Drive] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
     try {
       const { startDiscoverCaseAlerts } = await import("./lib/discover-case-alerts");
@@ -60,6 +60,13 @@ export async function register() {
       startLibrarySweep();
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
+    // Who used a page's AI is kept for that day's limits only. A failure here never takes the server down.
+    try {
+      const { startPageAiSweep } = await import("./lib/page-ai/sweep");
+      startPageAiSweep();
+    } catch (error) {
+      console.error("[PageAi] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
     // The notes of Forgets a bot server reported go once they are an hour old, also when no later report comes
     try {

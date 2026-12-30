@@ -133,6 +133,12 @@ export default function InvitationPage() {
     setError(null);
     try {
       const response = await authenticatedFetch(`/api/memberships/invitations/${invitation.id}/accept`, { method: 'POST' });
+      if (response.status === 410) {
+        // Expired or no longer valid: the server's words say which, and what to do
+        const refused = await response.json().catch(() => ({}));
+        setError(typeof refused?.error === 'string' ? refused.error : `Couldn’t accept the invitation to ${world.name}.`);
+        return;
+      }
       if (!response.ok) throw new Error('accept failed');
       const answer = await response.json().catch(() => ({}));
       setNotGiven(Array.isArray(answer?.rolesNotGiven) ? answer.rolesNotGiven : []);
@@ -347,7 +353,9 @@ function Answered({ invitation }: { invitation: InvitationDetail }) {
       ? 'You already accepted this invitation.'
       : invitation.status === 'rejected'
         ? 'You already declined this invitation.'
-        : 'This invitation was withdrawn.';
+        : invitation.status === 'expired'
+          ? 'This invitation has expired. Ask for a new one.'
+          : 'This invitation was withdrawn.';
   return (
     <section className="space-y-3 rounded-[18px] border bg-card p-5" data-testid="invitation-answered">
       <p className="text-[15px] font-semibold">{text}</p>

@@ -6,6 +6,7 @@ import { measurePublicPage } from '@/lib/artifact-analytics/public';
 import { artifactKindName } from '@/lib/artifact-labels';
 import { ArtifactError } from '@/lib/artifacts';
 import { openByLink, type PublicView } from '@/lib/artifact-service';
+import { hasPageAi } from '@/lib/page-ai';
 import { getPlayOrigin } from '@/lib/origin-policy';
 
 /** Never kept: the moment the owner switches the link off, this address stops showing it. */
@@ -56,5 +57,6 @@ export default async function PublicArtifactPage({ params }: { params: Promise<{
   const opening = await measurePublicPage(id, typeof found === 'object' ? found.version : found);
   if (found === 'gone') return <LinkNotAvailable universeUrl={universeUrl} />;
   if (found === 'broken') return <LinkNotAvailable universeUrl={universeUrl} tryAgain />;
-  return <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} opening={opening} />;
+  // Only a page with an AI job gets the line and the bridge for it: every other page is drawn as before
+  return <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} opening={opening} ai={await hasPageAi(id)} />;
 }

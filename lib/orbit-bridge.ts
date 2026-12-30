@@ -15,7 +15,7 @@ import { z } from 'zod';
 export const ORBIT_BRIDGE_VERSION = 1 as const;
 
 /** What this Orbit can do over the bridge (sent in `orbit-bridge-ready`). */
-export const ORBIT_BRIDGE_CAPABILITIES = ['navigate', 'event', 'view'] as const;
+export const ORBIT_BRIDGE_CAPABILITIES = ['navigate', 'event', 'view', 'email-invitation'] as const;
 
 /** Pages the game may ask for. Anything else lands on Orbit's home. */
 export const ORBIT_NAVIGATE_INTENTS = ['new-universe', 'world-members', 'visit-card', 'user-profile'] as const;
@@ -188,6 +188,16 @@ export interface OrbitHistoryStep {
   version: typeof ORBIT_BRIDGE_VERSION;
   roomRevision: string;
   step: number;
+}
+
+/**
+ * Orbit looked up the emailed invitation the game opened it on, and shows the answer (needs "email-invitation"). Until
+ * then the game keeps the link, and opens it again after a reconnect. Never carries the link's token.
+ */
+export interface OrbitEmailInvitationSettled {
+  type: 'orbit-email-invitation-settled';
+  version: typeof ORBIT_BRIDGE_VERSION;
+  roomRevision: string;
 }
 
 export interface OrbitBridgeAck {
