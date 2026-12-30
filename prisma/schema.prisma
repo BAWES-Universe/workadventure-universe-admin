@@ -41,6 +41,8 @@ model User {
   following         Follow[]          @relation("Following")
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
+  brickConnections1 BrickConnection[] @relation("BrickConnectionUser1")
+  brickConnections2 BrickConnection[] @relation("BrickConnectionUser2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
   playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
   blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
@@ -1192,6 +1194,8 @@ model Bot {
   voiceReplyUses VoiceReplyUse[]
   voiceListenUses VoiceListenUse[]
   defaultBrickOf  DefaultBrick?
+  friendConnections1 BrickConnection[] @relation("BrickConnectionBrick1")
+  friendConnections2 BrickConnection[] @relation("BrickConnectionBrick2")
   visit           BrickVisit?
   metBy           BrickMet[]
   computer        BrickComputer?
@@ -5763,4 +5767,38 @@ model DecisionReceipt {
 
   @@unique([subjectRef, fingerprint, slot])
   @@map("decision_receipts")
+}
+
+// One row per invitation, kept after End so the pair still has its record. Only a live
+// invitation or connection holds the pair's unique key. The recipient's suggested
+// Brick is provisional until acceptance. A refusal is private until the usual deadline.
+model BrickConnection {
+  id            String    @id @default(uuid())
+  user1Id       String    @map("user1_id")
+  user2Id       String    @map("user2_id")
+  requestedById String    @map("requested_by_id")
+  brick1Id      String?   @map("brick1_id")
+  brick2Id      String?   @map("brick2_id")
+  share1        String    @default("ask")
+  share2        String    @default("ask")
+  firstQuestion String    @map("first_question") @db.VarChar(300)
+  requestKey    String    @map("request_key")
+  liveKey       String?   @unique @map("live_key")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  expiresAt     DateTime  @map("expires_at")
+  acceptedAt    DateTime? @map("accepted_at")
+  refusedAt     DateTime? @map("refused_at")
+  endedAt       DateTime? @map("ended_at")
+
+  user1  User @relation("BrickConnectionUser1", fields: [user1Id], references: [id], onDelete: Cascade)
+  user2  User @relation("BrickConnectionUser2", fields: [user2Id], references: [id], onDelete: Cascade)
+  brick1 Bot? @relation("BrickConnectionBrick1", fields: [brick1Id], references: [id], onDelete: Cascade)
+  brick2 Bot? @relation("BrickConnectionBrick2", fields: [brick2Id], references: [id], onDelete: Cascade)
+
+  @@unique([requestedById, requestKey])
+  @@index([user1Id])
+  @@index([user2Id])
+  @@index([brick1Id])
+  @@index([brick2Id])
+  @@map("brick_connections")
 }
