@@ -107,6 +107,17 @@ describe('/api/friends met, link and message-first', () => {
     expect((await get(metList, '/met', { userUuid: 'uuid-g' })).status).toBe(403);
   });
 
+  it('still finds someone behind more newer friends than one read holds', async () => {
+    await meet('a', ['b']);
+    db.met[0].metAt = new Date(Date.now() - 60 * 60 * 1000);
+    for (let i = 0; i < 205; i++) {
+      addUser(`friend-${i}`, `Friend ${i}`);
+      db.friendships.push({ id: `old-${i}`, user1Id: 'a', user2Id: `friend-${i}`, status: 'accepted', requestedById: 'a', createdAt: new Date(), acceptedAt: new Date() });
+      db.met.push({ user1Id: 'a', user2Id: `friend-${i}`, playUri: LIBRARY, metAt: new Date() });
+    }
+    expect((await addScreen('a')).people.map((person: { uuid: string }) => person.uuid)).toEqual(['uuid-b']);
+  });
+
   it(`forgets a meeting after ${MET_KEEP_DAYS} days`, async () => {
     await meet('a', ['b']);
     db.met[0].metAt = new Date(Date.now() - (MET_KEEP_DAYS + 1) * 24 * 60 * 60 * 1000);

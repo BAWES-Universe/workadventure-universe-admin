@@ -60,15 +60,11 @@ export interface MetPerson {
   relationship: Relationship;
 }
 
+// How many meetings are read at a time while filling the list.
+const MET_PAGE = 200;
+
 /** The people `me` has met and isn't friends with yet, newest first. Only `me` ever gets this list. */
 export async function listMet(me: Account): Promise<MetPerson[]> {
-  const rows = await prisma.personMet.findMany({
-    where: { metAt: { gte: metCutoff() }, OR: [{ user1Id: me.id }, { user2Id: me.id }] },
-    select: { user1Id: true, user2Id: true, playUri: true, metAt: true },
-    orderBy: { metAt: 'desc' },
-    take: MET_LIST_LIMIT * 4,
-  });
-  if (rows.length === 0) return [];
   const friendships = await prisma.friendship.findMany({
     where: { OR: [{ user1Id: me.id }, { user2Id: me.id }] },
     select: { user1Id: true, user2Id: true, status: true, requestedById: true },
@@ -82,18 +78,36 @@ export async function listMet(me: Account): Promise<MetPerson[]> {
     const standing = relationshipFor(me.id, rowFor.get(otherId));
     return standing !== 'friends' && heldFor.has(otherId) ? 'request_sent' : standing;
   };
-  const met = rows
-    .map((row) => ({ ...row, otherId: row.user1Id === me.id ? row.user2Id : row.user1Id }))
-    .filter((row) => {
-      const relationship = shownFor(row.otherId);
-      return !hidden.has(row.otherId) && (relationship === 'none' || relationship === 'request_sent' || relationship === 'request_received');
+  const since = metCutoff();
+  const listed: { otherId: string; playUri: string; metAt: Date }[] = [];
+  const byId = new Map<string, { id: string; uuid: string; name: string | null }>();
+  // Page by page, so friends and hidden people met more recently never crowd out the people to list.
+  for (let skip = 0; listed.length < MET_LIST_LIMIT; skip += MET_PAGE) {
+    const rows = await prisma.personMet.findMany({
+      where: { metAt: { gte: since }, OR: [{ user1Id: me.id }, { user2Id: me.id }] },
+      select: { user1Id: true, user2Id: true, playUri: true, metAt: true },
+      orderBy: [{ metAt: 'desc' }, { user1Id: 'asc' }, { user2Id: 'asc' }],
+      skip,
+      take: MET_PAGE,
     });
-  const users = await prisma.user.findMany({
-    where: { id: { in: met.map((row) => row.otherId) }, isGuest: false },
-    select: { id: true, uuid: true, name: true },
-  });
-  const byId = new Map(users.map((user) => [user.id, user]));
-  const listed = met.filter((row) => byId.has(row.otherId)).slice(0, MET_LIST_LIMIT);
+    const met = rows
+      .map((row) => ({ ...row, otherId: row.user1Id === me.id ? row.user2Id : row.user1Id }))
+      .filter((row) => {
+        const relationship = shownFor(row.otherId);
+        // A meeting recorded between two pages moves the rest down, so one can be read twice.
+        return !byId.has(row.otherId) && !hidden.has(row.otherId) && (relationship === 'none' || relationship === 'request_sent' || relationship === 'request_received');
+      });
+    if (met.length > 0) {
+      const users = await prisma.user.findMany({
+        where: { id: { in: met.map((row) => row.otherId) }, isGuest: false },
+        select: { id: true, uuid: true, name: true },
+      });
+      for (const user of users) byId.set(user.id, user);
+      listed.push(...met.filter((row) => byId.has(row.otherId)).slice(0, MET_LIST_LIMIT - listed.length));
+    }
+    if (rows.length < MET_PAGE) break;
+  }
+  if (listed.length === 0) return [];
   const places = await placeNames([...new Set(listed.map((row) => row.playUri))].slice(0, MAX_PLACES));
   // Never fails the list: someone without a Woka here is drawn with the game's default one.
   const wokas = await wokaTexturesForMany(listed.map((row) => row.otherId)).catch(() => new Map<string, WokaLayers>());
