@@ -5,9 +5,15 @@
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from './db';
 import { calledBy, ownWorld } from './first-place';
-import { reserveRoomAddress } from './room-wam';
+import { reserveRoomAddress, RoomAddressError } from './room-wam';
 
 export const PLACE_ROOM_SLUG = 'my-place';
+/** Where it goes when somebody's own room, or a saved map, already has that address. */
+const PLACE_ROOM_SLUGS = [PLACE_ROOM_SLUG, `${PLACE_ROOM_SLUG}-2`, `${PLACE_ROOM_SLUG}-3`];
+const addressTaken = (error: unknown) =>
+  error instanceof RoomAddressError ? error.status === 409 : (error as { code?: string } | null)?.code === 'P2002';
+/** Accounts already reported: one still due is tried again on every visit, and is reported once per server run. */
+const reported = new Set<string>();
 /** The map a place starts on. */
 const PLACE_TEMPLATE = { template: 'knowledge-room', map: 'quiet-observatory' };
 /** The tag the game reads to know a player is standing in their own place. */
@@ -28,7 +34,8 @@ export async function makeYourPlace(user: { id: string; name?: string | null }):
     prisma.room.findFirst({ where: { isPlace: true, world: { universe: { ownerId: user.id } } }, select: { id: true } });
   const report = (error: unknown) => {
     console.warn('Could not make a place for a new account:', error);
-    Sentry.captureException(error);
+    if (!reported.has(user.id)) Sentry.captureException(error);
+    reported.add(user.id);
   };
   try {
     const map = await prisma.roomTemplateMap.findFirst({
@@ -39,19 +46,29 @@ export async function makeYourPlace(user: { id: string; name?: string | null }):
     if (await mine()) return await settled(user.id);
     const world = await ownWorld(user, prisma, { ownedOnly: true });
     const called = calledBy(user.name);
-    await reserveRoomAddress(prisma, world.universe.slug, world.slug, PLACE_ROOM_SLUG, (tx) =>
-      tx.room.create({
-        data: {
-          worldId: world.id,
-          slug: PLACE_ROOM_SLUG,
-          name: called ? `${called}'s place` : 'My place',
-          mapUrl: map.mapUrl,
-          templateMapId: map.id,
-          isPublic: false,
-          isPlace: true,
-        },
-      }),
-    );
+    const make = (slug: string) =>
+      reserveRoomAddress(prisma, world.universe.slug, world.slug, slug, (tx) =>
+        tx.room.create({
+          data: {
+            worldId: world.id,
+            slug,
+            name: called ? `${called}'s place` : 'My place',
+            mapUrl: map.mapUrl,
+            templateMapId: map.id,
+            isPublic: false,
+            isPlace: true,
+          },
+        }),
+      );
+    for (const slug of PLACE_ROOM_SLUGS) {
+      try {
+        await make(slug);
+        break;
+      } catch (error) {
+        // Another request may have made the place meanwhile: never a second one.
+        if (!addressTaken(error) || slug === PLACE_ROOM_SLUGS.at(-1) || (await mine())) throw error;
+      }
+    }
     await settled(user.id);
   } catch (error) {
     // Asked for twice at once, the other request made it first: nothing went wrong.

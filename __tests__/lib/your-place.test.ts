@@ -16,6 +16,11 @@ jest.mock('@/lib/first-place', () => ({
   calledBy: (name?: string | null) => name?.split(' ')[0] || null,
 }));
 jest.mock('@/lib/room-wam', () => ({
+  RoomAddressError: class extends Error {
+    constructor(public status: number, message: string) {
+      super(message);
+    }
+  },
   reserveRoomAddress: (_db: unknown, _u: string, _w: string, _r: string, save: (tx: unknown) => unknown) =>
     save({ room: { create: (...a: unknown[]) => createRoom(...a) } }),
 }));
@@ -65,6 +70,23 @@ describe('your place', () => {
     await makeYourPlace({ id: 'u1' });
     expect(captureException).not.toHaveBeenCalled();
     expect(updateUser).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { placeDue: false } });
+  });
+
+  it('takes the next address when its own is already used', async () => {
+    createRoom.mockRejectedValueOnce(Object.assign(new Error('taken'), { code: 'P2002' }));
+    await makeYourPlace({ id: 'u2' });
+    expect(createRoom.mock.calls.map(([call]) => call.data.slug)).toEqual(['my-place', 'my-place-2']);
+    expect(captureException).not.toHaveBeenCalled();
+    expect(updateUser).toHaveBeenCalledWith({ where: { id: 'u2' }, data: { placeDue: false } });
+  });
+
+  it('reports an account that keeps failing once, and keeps trying', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    ownWorld.mockRejectedValue(new Error('down'));
+    await makeYourPlace({ id: 'u3' });
+    await makeYourPlace({ id: 'u3' });
+    expect(ownWorld).toHaveBeenCalledTimes(2);
+    expect(captureException).toHaveBeenCalledTimes(1);
   });
 
   it('is not due again once made', async () => {
