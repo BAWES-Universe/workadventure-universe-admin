@@ -174,7 +174,7 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261227150000_bot_file_removal_lists_end",
+    "lastMigration": "20261230050000_computer_job_step_background",
     "count": 277,
     "migrations": [
       "20251205145742_init",
@@ -432,7 +432,6 @@
       "20261217120000_discover_collections",
       "20261217130000_discover_decision_receipts",
       "20261217131000_decision_spend",
-      "20261217140000_computer_job_step_background",
       "20261222120000_bot_rows_without_email",
       "20261222120500_bot_memory_forgets_done",
       "20261222170000_friend_request_reason",
@@ -453,7 +452,8 @@
       "20261227140300_nearby_shared_link_file_index",
       "20261227140400_nearby_shared_listed_file_index",
       "20261227145000_brick_run_told_event",
-      "20261227150000_bot_file_removal_lists_end"
+      "20261227150000_bot_file_removal_lists_end",
+      "20261230050000_computer_job_step_background"
     ]
   }
 }

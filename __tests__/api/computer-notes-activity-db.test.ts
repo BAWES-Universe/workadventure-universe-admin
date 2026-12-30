@@ -448,6 +448,22 @@ run('notes to a running job, Activity, and Brick’s door (computers full plan, 
       expect(none.ok && none.job).not.toHaveProperty('backgroundAt');
     });
 
+    it('answers the step it reported with the time of the report, from the same job row, even when that step has no line yet (game #2170): a late or missed Activity line never pairs a new time with the previous step', async () => {
+      const { sara, jobId, epoch } = await running('a-background-step');
+      await reportProgressAs(jobId, { stepDone: 1, label: 'Opening the site', background: false }, { epoch });
+      // The step line for the next report never arrives (its own write failed or is late): only the job row moved
+      await prisma.computerJob.update({ where: { id: jobId }, data: { stepLabel: 'Working on the computer', stepBackground: true, stepReportedAt: new Date() } });
+      const activity = await jobActivity(sara.brickId, sara.id, jobId);
+      expect(activity.ok && activity.steps.map((step) => step.label)).toEqual(['Opening the site']);
+      expect(activity.ok && activity.job).toMatchObject({ background: true, backgroundStep: 'Working on the computer' });
+      expect(activity.ok && activity.job.backgroundAt).toBeInstanceOf(Date);
+      // A job whose runner said nothing has none of the three
+      const other = await running('a-background-step-none');
+      await reportProgressAs(other.jobId, { stepDone: 1, label: 'Opening the site' }, { epoch: other.epoch });
+      const none = await jobActivity(other.sara.brickId, other.sara.id, other.jobId);
+      expect(none.ok && none.job).not.toHaveProperty('backgroundStep');
+    });
+
     it('a job that is over takes no new step, and keeps the ones it has', async () => {
       const { jobId, epoch } = await running('a-over');
       await reportProgressAs(jobId, { stepDone: 1, label: 'Step one' }, { epoch });
