@@ -1,7 +1,7 @@
 import sharp from 'sharp';
 import { prisma } from './db';
 import { artifactFiles } from './artifact-storage';
-import { bytesOf, encoded, escapeHtml, houseFonts, selected, serviceAddress, takePicture, typeset } from './artifact-picture';
+import { bytesOf, encoded, escapeHtml, houseFonts, selected, serviceAddress, takePicture } from './artifact-picture';
 import { openByLink, type PublicView } from './artifact-service';
 import { discoverDetail } from './discover-browse';
 import bricks from './preview-bricks.json';
@@ -76,26 +76,32 @@ export async function templatePicture(id: string, version: number, card: boolean
 }
 
 export async function coverImage(subjects: CoverSubject[], title: string) {
-  const service = serviceAddress();
-  if (!service) return image(await fallback(title));
   const tiles = await Promise.all(
-    subjects.slice(0, 4).map(async (item) => {
-      const bytes =
-        item.kind === 'brick_template'
-          ? await templatePicture(item.subjectId, item.version, true)
-          : await publicPicture(item.subjectId, item.version, 'card', 5000);
-      return bytes ? `<img src="data:image/webp;base64,${Buffer.from(bytes).toString('base64')}">` : '';
-    }),
+    subjects
+      .slice(0, 4)
+      .map((item) =>
+        (item.kind === 'brick_template'
+          ? templatePicture(item.subjectId, item.version, true)
+          : publicPicture(item.subjectId, item.version, 'card', 5000)
+        ).catch(() => null)
+      )
   );
-  const shown = tiles.filter(Boolean);
-  const html = shown.length
-    ? `<style>body{margin:0;height:100vh;display:grid;gap:4px;background:#eeeaf4;grid-template-columns:repeat(${
-        shown.length > 1 ? 2 : 1
-      },1fr);grid-template-rows:repeat(${shown.length > 2 ? 2 : 1},1fr)}
-    img{width:100%;height:100%;object-fit:cover;min-height:0;min-width:0}</style>${shown.join('')}`
-    : typeset(title);
-  const bytes = await takePicture(service, html, [], 'page', 'link')
-    .then((b) => encoded(b, 'link'))
-    .catch(() => fallback(title));
-  return image(bytes);
+  // Use the remaining authorized tiles when a member is unavailable. No browser needed to arrange them.
+  const shown = tiles.flatMap((bytes) => (bytes ? [bytes] : []));
+  if (!shown.length) return image(await fallback(title));
+  const overlays = await Promise.all(
+    shown.map(async (bytes, i) => {
+      const wide = shown.length === 1 || (shown.length === 3 && i === 2);
+      const input = await sharp(bytes)
+        .resize(wide ? 1200 : 598, shown.length > 2 ? 313 : 630)
+        .png()
+        .toBuffer();
+      return { input, left: i % 2 === 1 ? 602 : 0, top: i >= 2 ? 317 : 0 };
+    })
+  );
+  const output = await sharp({ create: { ...COVER_SIZE, channels: 3, background: '#eeeaf4' } })
+    .composite(overlays)
+    .png()
+    .toBuffer();
+  return image(await encoded(output, 'link'));
 }

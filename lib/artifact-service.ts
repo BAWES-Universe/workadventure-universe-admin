@@ -1436,22 +1436,30 @@ async function moveFiles(
   const moves = versions.map((version) => {
     const fileKey = newFileKey(artifact.id, version.number, kind);
     const media = mediaOf(version).map((file) => ({ ...file, key: mediaKeyFor(fileKey, file.name) }));
-    const copies = [{ from: version.fileKey, to: fileKey }, ...mediaOf(version).map((file) => ({ from: file.key, to: mediaKeyFor(fileKey, file.name) }))];
+    const copies: {from:string;to:string; missing?:()=>void}[] = [{ from: version.fileKey, to: fileKey }, ...mediaOf(version).map((file) => ({ from: file.key, to: mediaKeyFor(fileKey, file.name) }))];
     const pictures: Record<string,string> = {};
     for (const [slot,from] of Object.entries(pictureKeys(version.pictures))) {
       const to = previewKey(fileKey,slot);
-      copies.push({from,to});
+      copies.push({from,to,missing:()=>{delete pictures[slot]}});
       pictures[slot]=to;
     }
     return { id: version.id, from: version.fileKey, fileKey, media, copies, pictures, before: version.pictures };
   });
   const copies = moves.flatMap((move) => move.copies);
+  const incomplete: string[] = [];
   // Every line of the step below was written, so only its own end is left
   let written = false;
   try {
     for (let start = 0; start < copies.length; start += MOVE_AT_ONCE) {
       // Every copy of a batch settles before anything is cleared: one that lands after the clean-up would stay for good
-      const done = await Promise.allSettled(copies.slice(start, start + MOVE_AT_ONCE).map((copy) => files.copy(copy.from, copy.to)));
+      const done = await Promise.allSettled(copies.slice(start, start + MOVE_AT_ONCE).map(async (copy) => {
+        try { await files.copy(copy.from, copy.to); }
+        catch (error) {
+          if (!copy.missing) throw error;
+          copy.missing();
+          incomplete.push(copy.to);
+        }
+      }));
       const failed = done.find((result): result is PromiseRejectedResult => result.status === 'rejected');
       if (failed) throw failed.reason;
     }
@@ -1484,7 +1492,7 @@ async function moveFiles(
         if (pointed.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
       }
       // The pictures taken at the old addresses go with them
-      const old = [...copies.map((copy) => copy.from), ...moves.map((move) => pictureKeyFor(move.from))];
+      const old = [...incomplete, ...copies.map((copy) => copy.from), ...moves.map((move) => pictureKeyFor(move.from))];
       await tx.artifactRetiredFile.createMany({ data: old.map((key) => ({ key })), skipDuplicates: true });
       written = true;
     }, { timeout: moveStepMs(moves.length) });
