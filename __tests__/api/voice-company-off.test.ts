@@ -354,6 +354,20 @@ describe('two voices described alike, matched after a list couldn’t be read', 
     expect(given()).toEqual(['brooke', 'katie']);
   });
 
+  it('spends no voice on a Brick that is still waiting', async () => {
+    const fixed = { ...PROFILE, language: { mode: 'fixed', code: 'en' } };
+    revisions[0].profile = fixed;
+    others = [
+      { botId: 'brick-2', name: 'Noor', voiceOn: true, profile: { ...PROFILE, speech: speech('eleven', 'sarah') } },
+      { botId: 'brick-3', name: 'Omar', voiceOn: true, profile: { ...fixed, speech: speech('eleven', 'george') } },
+    ];
+    unreadable.add('eleven');
+    await patch('eleven', { enabled: false });
+    const saved = settings.get('voice.offMatches.eleven') as Row;
+    expect(['brick-1', 'brick-3'].map((id) => saved.voices[id].voice.voiceId).sort()).toEqual(['brooke', 'katie']);
+    expect(saved.voices['brick-2'].voice).toBeUndefined();
+  });
+
   it('keeps them apart when one was decided before the other', async () => {
     revisions[0].profile = { ...PROFILE, language: { mode: 'fixed', code: 'en' } };
     unreadable.add('eleven');

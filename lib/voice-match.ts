@@ -175,12 +175,15 @@ export async function planOffMatches(providerId: string): Promise<OffPlan> {
     const later = old.failure !== null && !old.noList && !fixed;
     return { brick, from: { voiceId, name: profile.speech?.voiceName ?? voice?.name ?? voiceId }, key: groupOf(voiceId, want), want, later };
   });
-  const matches = matchAll(wants, next.voices);
+  // A Brick that waits is given nothing yet, so it takes no voice from the others
+  const matched = wants.filter(({ later }) => !later);
+  const matches = matchAll(matched, next.voices);
+  const matchOf = new Map(matched.map(({ brick }, index) => [brick.botId, matches[index]]));
   return {
     to: shown,
     failure: next.failure,
     oldFailure: wants.some(({ later }) => later) ? old.failure : null,
-    bricks: wants.map(({ brick, from, want, later }, index) => ({ botId: brick.botId, name: brick.name, voiceOn: brick.voiceOn, from, want, match: later ? null : (matches[index]?.voiceId ?? null), later })),
+    bricks: wants.map(({ brick, from, want, later }) => ({ botId: brick.botId, name: brick.name, voiceOn: brick.voiceOn, from, want, match: matchOf.get(brick.botId)?.voiceId ?? null, later })),
     voices: next.voices.map((voice) => ({ ...voice, gender: genderOf(voice.gender, voice.description) ?? undefined, tone: toneOf(voice.description)[0] ?? '' })),
   };
 }
@@ -254,13 +257,14 @@ async function matchAgain(providerId: string, to: VoiceProvider, userId: string 
       };
       const rematched = new Set(open.map(({ botId }) => botId));
       const standing = Object.entries(saved.voices).flatMap(([botId, entry]) => {
-        const voice = rematched.has(botId) ? undefined : next.voices.find((each) => each.voiceId === entry.voice?.voiceId);
+        const voice = rematched.has(botId) || !own.has(botId) ? undefined : next.voices.find((each) => each.voiceId === entry.voice?.voiceId);
         return voice ? [{ key: keyOf(botId, entry.want), voice }] : [];
       });
-      const matches = matchAll(open.map(({ botId, kept }) => ({ key: keyOf(botId, kept.want), want: kept.want })), next.voices, standing);
-      open.forEach(({ botId, waits, kept }, index) => {
-        voices[botId] = waits ? kept : { ...kept, voice: stored(matches[index]) };
-      });
+      // A Brick that waits takes no voice, and one that has left the company chooses after those still on it
+      const ready = open.filter(({ waits }) => !waits).sort((a, b) => Number(!own.has(a.botId)) - Number(!own.has(b.botId)));
+      const matches = matchAll(ready.map(({ botId, kept }) => ({ key: keyOf(botId, kept.want), want: kept.want })), next.voices, standing);
+      const matchOf = new Map(ready.map(({ botId }, index) => [botId, matches[index]]));
+      for (const { botId, waits, kept } of open) voices[botId] = waits ? kept : { ...kept, voice: stored(matchOf.get(botId)) };
     }
     const value = { toProviderId: to.id, voices };
     await writeOffMatches(providerId, hasUndecided(value) ? { ...value, triedAt: new Date().toISOString() } : value, userId, tx);
