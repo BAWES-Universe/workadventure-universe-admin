@@ -11,6 +11,8 @@ export function artifactKindLabel(kind: ArtifactKind): { badge: string; color: s
       return { badge: 'DOC', color: '#0f766e' };
     case 'svg':
       return { badge: 'SVG', color: '#be185d' };
+    case 'music':
+      return { badge: 'MUSIC', color: '#c2571a' };
   }
 }
 
@@ -25,5 +27,7 @@ export function artifactKindName(kind: ArtifactKind): string {
       return 'Document';
     case 'svg':
       return 'Drawing';
+    case 'music':
+      return 'Music';
   }
 }

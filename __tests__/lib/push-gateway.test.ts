@@ -1,4 +1,4 @@
-import { handleGatewayNotification, isDirectMessage, isOurBot, messageLine, OWN_INITIATIVE_KEY, pushText, readNotification } from '@/lib/push-gateway';
+import { CALL_ASK_KEY, handleGatewayNotification, isDirectMessage, isOurBot, messageLine, OWN_INITIATIVE_KEY, pushText, readNotification } from '@/lib/push-gateway';
 import { sendPush } from '@/lib/push';
 import { getActivity } from '@/lib/push-activity';
 import { DEFAULT_PUSH_SETTINGS, getPushSettings } from '@/lib/push-settings';
@@ -298,5 +298,31 @@ describe('a direct message notification', () => {
     expect(isDirectMessage(notification, { sound: 'default' })).toBe(true);
     expect(isDirectMessage(notification, {})).toBe(false);
     expect(isDirectMessage({ ...notification, type: 'm.room.encrypted' }, { sound: 'default' })).toBe(true);
+  });
+});
+
+describe('what a locked phone shows when a Brick in a call waits for an OK (game #2004)', () => {
+  const said = (ask: unknown) =>
+    readNotification(post({ sender: '@bot_nova:chat', sender_display_name: 'Melody', content: { msgtype: 'm.text', body: 'I have written it.', [CALL_ASK_KEY]: ask } }))!;
+  const card = 'Gmail: Send Email · to Fahad, Running 15 minutes late';
+
+  it('says who needs the OK, for what, and that the call stays on', () => {
+    expect(pushText(said(card), true, 'Melody', true)).toEqual({
+      title: 'Melody needs your OK',
+      body: 'Gmail: Send Email · to Fahad, Running 15 minutes late. The call stays on while you look.',
+    });
+  });
+
+  it('cuts what is asked, never the last sentence', () => {
+    const { body } = pushText(said('a'.repeat(300)), true, 'Melody', true);
+    expect(body.length).toBeLessThanOrEqual(120);
+    expect(body.endsWith('… The call stays on while you look.')).toBe(true);
+  });
+
+  it('keeps the ordinary notification for a person who sends the key, with message text off, or with nothing to name', () => {
+    expect(pushText(said(card), true, 'Sam', false)).toEqual({ title: 'Sam', body: 'I have written it.' });
+    expect(pushText(said(card), false, 'Melody', true)).toEqual({ title: 'Melody', body: 'New message from Melody' });
+    expect(pushText(said(''), true, 'Melody', true)).toEqual({ title: 'Melody', body: 'I have written it.' });
+    expect(pushText(said(7), true, 'Melody', true)).toEqual({ title: 'Melody', body: 'I have written it.' });
   });
 });

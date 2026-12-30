@@ -39,6 +39,7 @@ const BADGE: Record<string, [string, string]> = {
   page: ['PAGE', '#2563eb'],
   markdown: ['DOC', '#0f766e'],
   svg: ['SVG', '#be185d'],
+  music: ['MUSIC', '#c2571a'],
 };
 
 /** What to ask a bot for, a different one each visit, so people see the range (everyday things, not only work). */

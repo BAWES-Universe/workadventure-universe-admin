@@ -36,6 +36,9 @@ export const db = {
   }[],
   visits: [] as { userId: string; worldId: string; worldName: string; accessedAt: Date }[],
   rooms: [] as { universe: string; universeName: string; world: string; worldName: string; slug: string; name: string }[],
+  met: [] as { user1Id: string; user2Id: string; playUri: string; metAt: Date }[],
+  links: [] as { userId: string; code: string }[],
+  visitCards: [] as { userId: string }[],
   reset() {
     this.playerBlocks.length = 0;
     this.held.length = 0;
@@ -46,6 +49,9 @@ export const db = {
     this.preferences.length = 0;
     this.members.length = 0;
     this.visits.length = 0;
+    this.met.length = 0;
+    this.links.length = 0;
+    this.visitCards.length = 0;
   },
 };
 
@@ -60,6 +66,7 @@ function matchValue(actual: unknown, expected: unknown): boolean {
     if ('not' in e) return actual !== e.not;
     if ('gte' in e) return (actual as Date) >= (e.gte as Date);
     if ('lt' in e) return (actual as Date) < (e.lt as Date);
+    if ('lte' in e) return (actual as Date) <= (e.lte as Date);
   }
   return actual === expected;
 }
@@ -186,6 +193,11 @@ export const fakePrisma = {
       Object.assign(row, data);
       return { ...row };
     }),
+    createMany: jest.fn(async ({ data }: { data: Omit<FakeFriendship, 'id' | 'createdAt'>[] }) => {
+      const fresh = data.filter((one) => !db.friendships.some((f) => f.user1Id === one.user1Id && f.user2Id === one.user2Id));
+      for (const one of fresh) db.friendships.push({ id: `f${++nextId}`, createdAt: new Date(Date.now() + nextId), ...one });
+      return { count: fresh.length };
+    }),
     updateMany: jest.fn(async ({ where, data }: { where: Where; data: Partial<FakeFriendship> }) => {
       const rows = db.friendships.filter((f) => matches(f, where));
       for (const row of rows) Object.assign(row, data);
@@ -198,6 +210,45 @@ export const fakePrisma = {
       db.friendships.push(...keep);
       return { count: before - keep.length };
     }),
+  },
+  personMet: {
+    findMany: jest.fn(async ({ where, orderBy, skip = 0, take }: { where: Where; orderBy?: object; skip?: number; take?: number }) => {
+      const rows = db.met.filter((m) => matches(m, where)).map((m) => ({ ...m }));
+      if (orderBy) rows.sort((a, b) => b.metAt.getTime() - a.metAt.getTime());
+      return rows.slice(skip, take === undefined ? undefined : skip + take);
+    }),
+    createMany: jest.fn(async ({ data }: { data: { user1Id: string; user2Id: string; playUri: string; metAt: Date }[] }) => {
+      const fresh = data.filter((one) => !db.met.some((m) => m.user1Id === one.user1Id && m.user2Id === one.user2Id));
+      db.met.push(...fresh.map((one) => ({ ...one })));
+      return { count: fresh.length };
+    }),
+    updateMany: jest.fn(async ({ where, data }: { where: Where; data: { playUri: string; metAt: Date } }) => {
+      const rows = db.met.filter((m) => matches(m, where));
+      for (const row of rows) Object.assign(row, data);
+      return { count: rows.length };
+    }),
+    deleteMany: jest.fn(async ({ where }: { where: Where }) => {
+      const before = db.met.length;
+      const keep = db.met.filter((m) => !matches(m, where));
+      db.met.length = 0;
+      db.met.push(...keep);
+      return { count: before - keep.length };
+    }),
+  },
+  friendLink: {
+    findUnique: jest.fn(async ({ where }: { where: { userId?: string; code?: string } }) => {
+      const row = db.links.find((l) => (where.userId !== undefined ? l.userId === where.userId : l.code === where.code));
+      return row ? { ...row } : null;
+    }),
+    create: jest.fn(async ({ data }: { data: { userId: string; code: string } }) => {
+      db.links.push({ ...data });
+      return { ...data };
+    }),
+  },
+  visitCard: {
+    findMany: jest.fn(async ({ where }: { where: Where }) => db.visitCards.filter((card) => matches(card, where))),
+    findUnique: jest.fn(async ({ where }: { where: { userId: string } }) =>
+      db.visitCards.find((card) => card.userId === where.userId) ?? null),
   },
   playerBlock: {
     findFirst: jest.fn(async ({ where }: { where: Where }) => db.playerBlocks.find((b) => matches(b, where)) ?? null),
@@ -243,7 +294,10 @@ export const fakePrisma = {
     }),
     deleteMany: jest.fn(async ({ where }: { where: Where }) => remove(db.held, where)),
   },
+  // Only the locks are sent raw: one fake database has nothing to take turns with.
   $executeRaw: jest.fn(async () => 0),
+  $queryRaw: jest.fn(async (_sql: TemplateStringsArray, ids: { values: string[] }) =>
+    db.users.filter((u) => ids.values.includes(u.id)).map((u) => ({ id: u.id }))),
   $transaction: jest.fn(async (writes: Promise<unknown>[] | ((db: unknown) => Promise<unknown>)): Promise<unknown> =>
     typeof writes === 'function' ? writes(fakePrisma) : Promise.all(writes)),
 };
