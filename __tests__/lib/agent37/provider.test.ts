@@ -517,7 +517,7 @@ describe('the Agent37 provider', () => {
       await p.create('bot-1');
       const saved = await p.saveFiles('m1');
       expect(saved.bytes).toBe(1234);
-      expect(store).toHaveBeenCalledWith('bot-1', expect.anything());
+      expect(store).toHaveBeenCalledWith('bot-1', expect.anything(), expect.any(Date));
       expect(w.calls).toContain('archive:https://m1.agent37.app');
     });
 

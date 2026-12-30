@@ -3,7 +3,7 @@
  * and their own Brick only; the bot server's calls are for its token only and never take a person's word for who is the owner. Who
  * may do what and when is tested against a real database in computer-db.test.ts.
  */
-import { NextRequest } from 'next/server';
+import { NextRequest, after } from 'next/server';
 import { GET as view, POST as give, DELETE as turnOff } from '@/app/api/bricks/[id]/computer/route';
 import { POST as stop } from '@/app/api/bricks/[id]/computer/stop/route';
 import { POST as takeOverRoute } from '@/app/api/bricks/[id]/computer/take-over/route';
@@ -26,6 +26,7 @@ import * as spend from '@/lib/spend-rules';
 import * as profiles from '@/lib/computer-browser-profile';
 import { START_REFUSALS, startStateOf } from '@/lib/computer-values';
 
+jest.mock('next/server', () => ({ ...jest.requireActual('next/server'), after: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: { user: { findUnique: jest.fn() } } }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/usage-person', () => ({ resolveUsagePerson: jest.fn() }));
@@ -784,6 +785,20 @@ describe('the bot server’s calls', () => {
     expect(lib.recordFinishIntent).not.toHaveBeenCalled();
   });
 
+  it('starts what follows the end of a job at once and hands `after` the running work, so a runner that has hung up does not stop it', async () => {
+    lib.getJob.mockResolvedValue(job as never);
+    lib.finishJobUnder.mockResolvedValue({ job: { id: JOB } } as never);
+    await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'done', run: 'r1' } }), jobParams);
+    const later = lib.finishJobUnder.mock.calls[0][9]!;
+    let ran = false;
+    const waited = later(async () => {
+      ran = true;
+    });
+    expect(ran).toBe(true);
+    expect(after).toHaveBeenCalledWith(expect.any(Promise));
+    expect(waited).toBeUndefined();
+  });
+
   it('names the run on every renew, finish and stop (R2b-2): the run is passed on whole, a renewal from a replaced run is answered as the library answers it, and a run that is not a run is refused', async () => {
     lib.getJob.mockResolvedValue(job as never);
     lib.renewJob.mockResolvedValue({ ok: false, reason: 'stale', run: 'superseded' });
@@ -797,7 +812,7 @@ describe('the bot server’s calls', () => {
     const late = await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'done', run: 'r1' } }), jobParams);
     expect(late.status).toBe(200);
     expect(await late.json()).toMatchObject({ ok: false, reason: 'stale', run: 'superseded' });
-    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'done', expect.any(Date), undefined, undefined, undefined, 'r1', undefined);
+    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'done', expect.any(Date), undefined, undefined, undefined, 'r1', undefined, expect.any(Function));
   });
 
   it('claims a job by the epoch it last saw (GPT round 5): an owner gets its epoch, a worker that saw an older one is told `superseded` with the epoch to claim again from; a kept intent, a cutoff or an over job take no ownership; a claim names a number', async () => {
@@ -850,7 +865,7 @@ describe('the bot server’s calls', () => {
     expect(await (await jobAction(asBot('/x', { body: { action: 'handover', waitingFor: 'signin', epoch: 3 } }), jobParams)).json()).toEqual({ job: { id: JOB } });
     lib.finishJobUnder.mockResolvedValue({ job: { id: JOB }, stale: false } as never);
     await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'done', run: 'r1', epoch: 3 } }), jobParams);
-    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'done', expect.any(Date), undefined, undefined, undefined, 'r1', 3);
+    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'done', expect.any(Date), undefined, undefined, undefined, 'r1', 3, expect.any(Function));
     lib.recordFinishIntent.mockResolvedValue({ ok: false, reason: 'stale', run: 'superseded' } as never);
     await jobAction(asBot('/x', { body: { action: 'finish-intent', outcome: 'done', epoch: 3 } }), jobParams);
     expect(lib.recordFinishIntent).toHaveBeenLastCalledWith(JOB, expect.objectContaining({ epoch: 3 }));
@@ -890,19 +905,19 @@ describe('the bot server’s calls', () => {
     await jobAction(asBot('/x', { body: { action: 'handover', waitingFor: 'details', ready: { what: 'Your details', where: 'visa-portal.example' } } }), jobParams);
     expect(lib.requestHandoverAs).toHaveBeenCalledWith(JOB, 'details', expect.any(Date), { what: 'Your details', where: 'visa-portal.example' }, { epoch: undefined, generation: undefined, responseId: undefined });
     await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'done' } }), jobParams);
-    expect(lib.finishJobUnder).toHaveBeenCalledWith(JOB, undefined, 'done', expect.any(Date), undefined, undefined, undefined, undefined, undefined);
+    expect(lib.finishJobUnder).toHaveBeenCalledWith(JOB, undefined, 'done', expect.any(Date), undefined, undefined, undefined, undefined, undefined, expect.any(Function));
     // A failure carries the computer's own sentence about why, kept cleaned for the message that tells the person
     await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'failed', why: 'The site kept showing an error' } }), jobParams);
-    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'failed', expect.any(Date), 'The site kept showing an error', undefined, undefined, undefined, undefined);
+    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'failed', expect.any(Date), 'The site kept showing an error', undefined, undefined, undefined, undefined, expect.any(Function));
     // Who a failure is down to travels with it (only `ours` is given back); a word it does not know is refused
     await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'failed', cause: 'ours' } }), jobParams);
-    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'failed', expect.any(Date), undefined, 'ours', undefined, undefined, undefined);
+    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'failed', expect.any(Date), undefined, 'ours', undefined, undefined, undefined, expect.any(Function));
     // ...with the turns the runner judged failed: Orbit decides from the relay's rows for them (the cause is only a hint)
     await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'failed', cause: 'ours', turns: [3, 4, 5] } }), jobParams);
-    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'failed', expect.any(Date), undefined, 'ours', [3, 4, 5], undefined, undefined);
+    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'failed', expect.any(Date), undefined, 'ours', [3, 4, 5], undefined, undefined, expect.any(Function));
     // ...and the run those turns were numbered in (a restart makes a new run that numbers turns again), up to 40 characters
     await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'failed', cause: 'ours', turns: [1, 2, 3], run: 'mi8x3k2a1b2c3d4e' } }), jobParams);
-    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'failed', expect.any(Date), undefined, 'ours', [1, 2, 3], 'mi8x3k2a1b2c3d4e', undefined);
+    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, undefined, 'failed', expect.any(Date), undefined, 'ours', [1, 2, 3], 'mi8x3k2a1b2c3d4e', undefined, expect.any(Function));
     for (const run of ['x'.repeat(41), '', 'has space', 5]) {
       expect((await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'failed', cause: 'ours', turns: [1], run } }), jobParams)).status).toBe(400);
     }
@@ -965,7 +980,7 @@ describe('the bot server’s calls', () => {
     const stale = await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'done', generation: 1 } }), jobParams);
     expect(stale.status).toBe(200);
     expect(await stale.json()).toEqual({ ok: false, reason: 'stale', job: { id: JOB } });
-    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, 1, 'done', expect.any(Date), undefined, undefined, undefined, undefined, undefined);
+    expect(lib.finishJobUnder).toHaveBeenLastCalledWith(JOB, 1, 'done', expect.any(Date), undefined, undefined, undefined, undefined, undefined, expect.any(Function));
     expect((await jobAction(asBot('/x', { body: { action: 'finish', outcome: 'done', generation: -1 } }), jobParams)).status).toBe(400);
   });
 
