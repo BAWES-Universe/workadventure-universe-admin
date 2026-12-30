@@ -69,6 +69,8 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/you/activity', title: 'Your activity', parent: '/admin/you' },
   { pattern: '/admin/you/artifacts', title: 'Your artifacts', parent: '/admin/you' },
   { pattern: '/admin/you/artifacts/[id]', title: 'Artifact', parent: '/admin/you/artifacts' },
+  { pattern: '/admin/devices', title: 'Your devices', parent: '/admin/you' },
+  { pattern: '/admin/devices/link', title: 'Link a device', parent: '/admin/devices' },
   { pattern: '/admin/you/ai-keys', title: 'AI keys', parent: '/admin/you' },
   { pattern: '/admin/you/ai-keys/new', title: 'Add a key', parent: '/admin/you/ai-keys' },
 
