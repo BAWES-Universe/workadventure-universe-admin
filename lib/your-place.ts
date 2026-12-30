@@ -47,8 +47,8 @@ export async function makeYourPlace(user: { id: string; name?: string | null }):
     const world = await ownWorld(user, prisma, { ownedOnly: true });
     const called = calledBy(user.name);
     const make = (slug: string) =>
-      reserveRoomAddress(prisma, world.universe.slug, world.slug, slug, (tx) =>
-        tx.room.create({
+      reserveRoomAddress(prisma, world.universe.slug, world.slug, slug, async (tx) => {
+        const room = await tx.room.create({
           data: {
             worldId: world.id,
             slug,
@@ -58,8 +58,11 @@ export async function makeYourPlace(user: { id: string; name?: string | null }):
             isPublic: false,
             isPlace: true,
           },
-        }),
-      );
+        });
+        // With the room or not at all: a place made and still "due" would come back after being deleted.
+        await tx.user.update({ where: { id: user.id }, data: { placeDue: false } });
+        return room;
+      });
     for (const slug of PLACE_ROOM_SLUGS) {
       try {
         await make(slug);
@@ -69,7 +72,6 @@ export async function makeYourPlace(user: { id: string; name?: string | null }):
         if (!addressTaken(error) || slug === PLACE_ROOM_SLUGS.at(-1) || (await mine())) throw error;
       }
     }
-    await settled(user.id);
   } catch (error) {
     // Asked for twice at once, the other request made it first: nothing went wrong.
     if (await mine().then(Boolean, () => false)) await settled(user.id).catch(report);

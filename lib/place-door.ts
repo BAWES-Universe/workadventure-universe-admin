@@ -9,6 +9,9 @@ const DOOR_AT = { x: 917, y: 672, width: 55, height: 32 };
 export function placeAreas(mapUrl: string): unknown[] {
   const headquarters = startRoomPath();
   if (!headquarters || !mapUrl.includes(PLACE_MAP_FOLDER)) return [];
+  // A full start address is opened as written, the way the root redirect opens it: it may be on another host.
+  const configured = (process.env.START_ROOM_URL ?? '').trim();
+  const exit = /^https?:\/\//i.test(configured) ? configured : `/${headquarters}`;
   return [
     {
       id: crypto.randomUUID(),
@@ -19,7 +22,7 @@ export function placeAreas(mapUrl: string): unknown[] {
         {
           id: crypto.randomUUID(),
           type: 'exit',
-          url: `/${headquarters}`,
+          url: exit,
           areaName: '',
           door: { style: 'butterfly', size: 's', label: 'Headquarters' },
         },

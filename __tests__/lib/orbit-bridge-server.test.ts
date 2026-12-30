@@ -61,6 +61,17 @@ describe('resolveNavigateIntent', () => {
     await expect(resolveNavigateIntent(member, 'room-members', { roomPath: '/~/map.wam' })).resolves.toBe('/admin');
   });
 
+  it('finds a world whose names the address has percent-encoded, however long', async () => {
+    const findWorld = prisma.world.findFirst as unknown as jest.Mock;
+    findWorld.mockResolvedValue({ id: worldId });
+    canManage.mockResolvedValue(true);
+    const long = 'é'.repeat(100);
+    const roomPath = `/@/caf%C3%A9/${encodeURIComponent(long)}/my-place`;
+    await expect(resolveNavigateIntent(member, 'room-members', { roomPath })).resolves.toBe(`/admin/worlds/${worldId}?tab=members`);
+    expect(findWorld).toHaveBeenLastCalledWith({ where: { slug: long, universe: { slug: 'café' } }, select: { id: true } });
+    await expect(resolveNavigateIntent(member, 'room-members', { roomPath: '/@/%E0%A4%A/main/x' })).resolves.toBe('/admin');
+  });
+
   it('sends bad parameters home without asking the database', async () => {
     await expect(resolveNavigateIntent(member, 'world-members', { worldId: '../users' })).resolves.toBe('/admin');
     await expect(resolveNavigateIntent(member, 'world-members', undefined)).resolves.toBe('/admin');

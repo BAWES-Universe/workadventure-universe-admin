@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { canManageWorldMembers, isPrivileged, viewerUserId, type Viewer } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
-import { ORBIT_HOME_PATH, isKnownIntent } from '@/lib/orbit-bridge';
+import { MAX_PARAM, ORBIT_HOME_PATH, isKnownIntent } from '@/lib/orbit-bridge';
 
 const worldMembersParams = z.object({ worldId: z.string().uuid() });
-// The game knows the room it is in by its address, not its world's id.
-const roomMembersParams = z.object({ roomPath: z.string().regex(/^\/@\/[^/]+\/[^/]+(\/[^/]*)?$/).max(256) });
+// The game knows the room it is in by its address, not its world's id. Three names of 100 letters each, percent-encoded.
+const roomMembersParams = z.object({ roomPath: z.string().regex(/^\/@\/[^/]+\/[^/]+(\/[^/]*)?$/).max(MAX_PARAM) });
 // A person is named by the game's id for them (the user's uuid, which can be an email address) or, when the game
 // only knows them from a chat (a DM with someone who is away), by their exact Matrix id.
 const userProfileParams = z.union([
@@ -45,7 +45,14 @@ export async function resolveNavigateIntent(
       // "Invite people" on somebody's own place: the members of the world the room is in.
       const parsed = roomMembersParams.safeParse(params ?? {});
       if (!parsed.success) return ORBIT_HOME_PATH;
-      const [, , universe, slug] = parsed.data.roomPath.split('/');
+      // The address has the names percent-encoded; the database has them as written.
+      let universe: string;
+      let slug: string;
+      try {
+        [, , universe, slug] = parsed.data.roomPath.split('/').map(decodeURIComponent);
+      } catch {
+        return ORBIT_HOME_PATH;
+      }
       const world = await prisma.world.findFirst({
         where: { slug, universe: { slug: universe } },
         select: { id: true },

@@ -22,7 +22,7 @@ jest.mock('@/lib/room-wam', () => ({
     }
   },
   reserveRoomAddress: (_db: unknown, _u: string, _w: string, _r: string, save: (tx: unknown) => unknown) =>
-    save({ room: { create: (...a: unknown[]) => createRoom(...a) } }),
+    save({ room: { create: (...a: unknown[]) => createRoom(...a) }, user: { update: (...a: unknown[]) => updateUser(...a) } }),
 }));
 jest.mock('@/lib/system-user', () => ({ startRoomPath: () => '@/bawes/hq/lobby' }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
@@ -92,6 +92,13 @@ describe('your place', () => {
   it('is not due again once made', async () => {
     await makeYourPlace({ id: 'u1' });
     expect(updateUser).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { placeDue: false } });
+  });
+
+  it('opens a full start address as written, as the front page does', () => {
+    process.env.START_ROOM_URL = 'https://play-b.example/@/bawes/hq/lobby';
+    const [door] = placeAreas(MAP.mapUrl) as { properties: { url: string }[] }[];
+    delete process.env.START_ROOM_URL;
+    expect(door.properties[0].url).toBe('https://play-b.example/@/bawes/hq/lobby');
   });
 
   it('starts with a door to Headquarters, on the map it was measured on', () => {
