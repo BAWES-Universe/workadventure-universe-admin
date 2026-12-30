@@ -1,3 +1,4 @@
+import { listedMedia, type ListingMedia, type PublicMedia } from './listing-previews';
 import { Prisma, type DiscoverCollectionEntry } from '@prisma/client';
 import { canOpen, linkFollowsLatest, seesPublishedOnly } from '@/lib/artifacts';
 import { discoverListingSql, type ItemRef } from '@/lib/discover';
@@ -6,7 +7,7 @@ import type { Tx, Viewer } from '@/lib/discover-gallery';
 
 export type Ref = { kind: ItemRef['kind']; subjectId: string };
 export type Choice = Pick<DiscoverCollectionEntry, 'kind' | 'subjectId' | 'listingId' | 'epoch' | 'version'>;
-export type Selection = Choice & {
+export type Selection = Choice & PublicMedia & {
   ownerId: string | null;
   title: string;
   artifactKind: string | null;
@@ -26,7 +27,7 @@ export function choice({ kind, subjectId, version, listingId, epoch }: Selection
 /** Only public fields. Neither the Orbit identity nor a reference to a running Brick leaves this boundary. */
 export function entry(item: Selection, reviewReplacement = false) {
   const { kind, subjectId, version, title, listingId, epoch, artifactKind, makerName, makerHandle, brickName } = item;
-  return { kind, subjectId, version, title, listingId, epoch, artifactKind, makerName, makerHandle, brickName, reviewReplacement, unavailable: false };
+  return { ...(item.pictures ? {pictures:item.pictures} : {}), ...(item.line ? {line:item.line} : {}), kind, subjectId, version, title, listingId, epoch, artifactKind, makerName, makerHandle, brickName, reviewReplacement, unavailable: false };
 }
 
 /** A signed-in viewer's own stars go with a list, so the game asks nothing more for each card. A guest gets none. */
@@ -52,7 +53,7 @@ export async function withStars<T extends { kind: string; subjectId: string }>(t
 export function missing(item: Choice, reviewReplacement: boolean) {
   return {
     kind: item.kind, subjectId: item.subjectId, version: item.version, title: '', listingId: null, epoch: null,
-    artifactKind: null, makerName: null, makerHandle: null, brickName: null, reviewReplacement, unavailable: true,
+    artifactKind: null, makerName: null, makerHandle: null, brickName: null, pictures: undefined, reviewReplacement, unavailable: true,
   };
 }
 
@@ -68,20 +69,22 @@ export async function listed(tx: Tx, request: { refs: Choice[] | Ref[] } | { mak
     i.brick_template_id = ANY(${request.refs.filter(r => r.kind === 'brick_template').map(r => r.subjectId)}::text[]))`
     : 'maker' in request ? Prisma.sql`AND COALESCE(a.owner_id, t.maker_id) = ${request.maker}` : Prisma.empty;
   const person = personFields(Prisma.sql`d."ownerId"`, Prisma.sql`d.named`, true);
-  return tx.$queryRaw<Selection[]>`
-    SELECT d.kind, d."subjectId", d."listingId", d.epoch, d.version, d.title, d."artifactKind", d."ownerId",
+  const rows = await tx.$queryRaw<(Selection & ListingMedia)[]>`
+    SELECT d."mediaKeys", d.pick, d."blankTitle", d.introduction, d.kind, d."subjectId", d."listingId", d.epoch, d.version, d.title, d."artifactKind", d."ownerId",
            ${person.name} AS "makerName", ${person.handle} AS "makerHandle",
            CASE WHEN d.kind = 'brick_template' THEN d.title ELSE d.brick END AS "brickName", d.named
       FROM (
         SELECT CASE WHEN a.id IS NOT NULL THEN 'artifact' ELSE 'brick_template' END AS kind,
                COALESCE(a.id, t.id) AS "subjectId", COALESCE(a.owner_id, t.maker_id) AS "ownerId",
                l.id AS "listingId", l.epoch, l.version_number AS version, l.shown_title AS title,
+               pv.pictures AS "mediaKeys", pv.choice AS pick, pv.blank AS "blankTitle", pv.line AS introduction,
                a.kind AS "artifactKind", a.maker_name AS brick, (a.id IS NULL OR a.name_on_link IS TRUE) AS named, l.listed_at
           ${discoverListingSql(now)}
           ${where}
       ) d
       JOIN users u ON u.id = d."ownerId" AND NOT u.is_guest
       ORDER BY d.listed_at DESC, d."listingId" DESC`;
+  return rows.map(listedMedia);
 }
 
 /** Private saves never confer access. Re-evaluate even a retained row, from the
