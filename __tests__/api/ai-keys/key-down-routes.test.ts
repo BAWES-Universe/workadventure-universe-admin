@@ -15,7 +15,7 @@ import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { requireServiceToken } from '@/lib/service-tokens';
 
 jest.mock('@/lib/db', () => ({
-  prisma: { bot: { findUnique: jest.fn(), updateMany: jest.fn() }, botsAiProvider: { findUnique: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn() }, aiKeyLend: { findUnique: jest.fn(async () => null) }, $transaction: jest.fn(async (run: unknown) => Promise.all(run as unknown[])) },
+  prisma: { bot: { findUnique: jest.fn(), updateMany: jest.fn() }, botsAiProvider: { findUnique: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn() }, aiKeyLend: { findUnique: jest.fn(async () => null) }, brickMember: { findFirst: jest.fn(async () => null) }, $transaction: jest.fn(async (run: unknown) => Promise.all(run as unknown[])) },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));

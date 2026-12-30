@@ -74,6 +74,8 @@ const client: Row = {
     findUnique: async ({ where }: Row) => (where.key === 'bot-limits' && db.limits ? { key: 'bot-limits', value: db.limits } : null),
   },
   user: {
+    // How much Drive room a person was given: none typed
+    findUnique: async () => null,
     findFirst: async ({ where }: Row) => db.users.find((user) => where.OR.some((cond: Row) => cond.uuid === user.uuid || cond.email === user.email)) ?? null,
   },
   botFileCounter: {
@@ -131,6 +133,8 @@ const client: Row = {
       return { count: data.length };
     },
   },
+  // Deleted files in their 30 days: none here
+  driveTrash: { findMany: async () => [] },
   // No Brick of these tests is purged
   brickPurge: { count: async () => 0 },
   nearbySharedItem: {
