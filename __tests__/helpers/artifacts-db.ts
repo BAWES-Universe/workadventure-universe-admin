@@ -67,7 +67,7 @@ export function addUser(id: string, extra: Row = {}) {
   return user;
 }
 
-export function addBot(id: string, name = 'Scout') {
+export function addBot(id: string, name = 'Brick') {
   db.bots.push({ id, name });
 }
 

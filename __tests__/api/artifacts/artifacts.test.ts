@@ -71,7 +71,7 @@ describe('artifacts', () => {
     addUser('owner');
     addUser('friend');
     addUser('stranger');
-    addBot('bot1', 'Scout');
+    addBot('bot1', 'Brick');
     (checkBotAccess as jest.Mock).mockReset().mockResolvedValue({ allowed: true, code: 'allowed', reason: null });
     (loadBotPrivacy as jest.Mock).mockReset().mockResolvedValue({ universeHides: false, choice: 'follow', hidden: false });
   });
@@ -102,7 +102,7 @@ describe('artifacts', () => {
   describe('make', () => {
     it('keeps the artifact under the person who asked, with the bot as its maker and version 1 in the bucket', async () => {
       const made = await makeApp();
-      expect(made.artifact).toMatchObject({ title: 'Quests board', kind: 'app', makerBotId: 'bot1', makerName: 'Scout', owner: { name: 'Owner' }, version: 1, openScope: 'chat', changeScope: 'owner', chatKind: 'nearby', expiresAt: null });
+      expect(made.artifact).toMatchObject({ title: 'Quests board', kind: 'app', makerBotId: 'bot1', makerName: 'Brick', owner: { name: 'Owner' }, version: 1, openScope: 'chat', changeScope: 'owner', chatKind: 'nearby', expiresAt: null });
       expect(made.version).toMatchObject({ number: 1, summary: 'First version', askedByName: 'owner', sizeBytes: Buffer.byteLength(APP) });
       expect(made.hidden).toBe(false);
       expect(db.files.get(bucketKeys()[0])).toBe(APP);
@@ -142,9 +142,9 @@ describe('artifacts', () => {
     });
 
     it('refuses someone the bot does not allow, and stores nothing', async () => {
-      (checkBotAccess as jest.Mock).mockResolvedValue({ allowed: false, code: 'not_allowed', reason: "Scout's owner limits who can chat with it." });
+      (checkBotAccess as jest.Mock).mockResolvedValue({ allowed: false, code: 'not_allowed', reason: "Brick's owner limits who can chat with it." });
       const res = await call(make, { botId: 'bot1', person: person('stranger'), chat: NEARBY, title: 'T', kind: 'app', content: APP });
-      expect(res).toMatchObject({ status: 403, body: { error: 'not_allowed', message: "Scout's owner limits who can chat with it." } });
+      expect(res).toMatchObject({ status: 403, body: { error: 'not_allowed', message: "Brick's owner limits who can chat with it." } });
       expect(db.artifacts).toHaveLength(0);
       expect(bucketKeys()).toHaveLength(0);
     });
@@ -940,7 +940,7 @@ describe('artifacts', () => {
         const made = await makeApp();
         const copied = await call(copy, { viewer: viewer(person('friend')) }, { id: made.artifact.id, ...asGame });
         const copyId = copied.body.artifact.id;
-        // The copy is the friend's, made from Scout's artifact: Scout finds it, another bot only when pointed at
+        // The copy is the friend's, made from Brick's artifact: Brick finds it, another bot only when pointed at
         const asOwner = { botId: 'bot1', person: person('friend'), chat: DM };
         expect((await call(read, asOwner, { id: copyId })).status).toBe(200);
         expect((await call(change, { ...asOwner, content: '<p>mine</p>' }, { id: copyId })).status).toBe(200);
@@ -1014,7 +1014,7 @@ describe('artifacts', () => {
       legacyLink(made.artifact.id);
       const res = await call(copy, { viewer: viewer(person('stranger'), false) }, { id: made.artifact.id, ...asGame });
       expect(res.status).toBe(200);
-      expect(res.body.artifact).toMatchObject({ title: 'Quests board', owner: { name: 'Stranger' }, version: 1, makerName: 'Scout', chatKind: null, copiedFromId: made.artifact.id, openScope: 'chat', changeScope: 'owner' });
+      expect(res.body.artifact).toMatchObject({ title: 'Quests board', owner: { name: 'Stranger' }, version: 1, makerName: 'Brick', chatKind: null, copiedFromId: made.artifact.id, openScope: 'chat', changeScope: 'owner' });
       expect(res.body.you.owner).toBe(true);
       const copyId = res.body.artifact.id;
       expect(copyId).not.toBe(made.artifact.id);
@@ -1174,7 +1174,7 @@ describe('artifacts', () => {
       await call(change, { botId: 'bot1', person: person('owner'), chat: NEARBY, content: '<p>2</p>' }, { id });
       await sharing(id, { openScope: 'link' });
       const view = await page(id);
-      expect(view).toMatchObject({ title: 'Quests board', kind: 'app', makerName: 'Scout', version: 2, content: null });
+      expect(view).toMatchObject({ title: 'Quests board', kind: 'app', makerName: 'Brick', version: 2, content: null });
       expect(view.url).toContain(db.versions.find((v) => v.artifactId === id && v.number === 2)!.fileKey);
       expect(Object.keys(view).sort()).toEqual(['byName', 'content', 'kind', 'makerName', 'title', 'url', 'version']);
     });
