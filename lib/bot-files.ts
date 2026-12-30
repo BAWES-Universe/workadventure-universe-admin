@@ -353,6 +353,7 @@ export interface AddInput extends BotCall {
   pages?: number | null;
   /** The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender. */
   uploadProven?: boolean | null;
+  fromEncryptedChat?: boolean;
   /**
    * Everyone else who was in the bubble or meeting room when it was put in the chat (game #1993), by the ids the bot
    * server names people by. Left out or empty: nobody else was there. The person themselves is always counted.
@@ -428,6 +429,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
           fileId: 'fileId' in store ? store.fileId : null,
           url: 'url' in store ? store.url : null,
           uploadProven,
+          fromEncryptedChat: input.fromEncryptedChat === true,
           line: cleanLine(input.line, MAX_FILE_LINE_LENGTH),
           ...(madeWith ? { madeWith, madePrompt: cleanPrompt(input.madePrompt, limitsOf(ctx).text) } : {}),
           lengthSeconds: input.lengthSeconds ?? null,

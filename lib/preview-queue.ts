@@ -22,7 +22,7 @@ export async function enqueuePreview(
 
 // Serialize the short capacity decision, never the render. READ COMMITTED sees the prior claimant's
 // lease after acquiring the advisory lock. A second process may then take the second still immediately.
-export function claimPreview(kind: Kind): Promise<PreviewJob | null> {
+export function claimPreview(kind: Kind, target?: string): Promise<PreviewJob | null> {
   return prisma.$transaction(
     async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('universe-preview-capacity'))`;
@@ -30,6 +30,7 @@ export function claimPreview(kind: Kind): Promise<PreviewJob | null> {
       WITH next AS (
         SELECT target FROM preview_jobs j
         WHERE j.kind=${kind} AND j.method=${METHOD} AND j.tries<2 AND j.not_before<=now()
+          AND ((${target ?? null}::text IS NULL AND j.target NOT LIKE 'file-preview:%') OR j.target=${target ?? null})
           AND (j.state='waiting' OR (j.state='running' AND j.lease_until<=now()))
           AND (SELECT count(*) FROM preview_jobs WHERE kind=j.kind AND state='running' AND lease_until>now()) < ${kind === 'still' ? 2 : 1}
           AND NOT EXISTS (SELECT 1 FROM preview_jobs WHERE owner=j.owner AND state='running' AND lease_until>now())

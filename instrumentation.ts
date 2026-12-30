@@ -40,6 +40,12 @@ export async function register() {
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    try {
+      const { startFilePreviewSweep } = await import("./lib/file-preview");
+      startFilePreviewSweep();
+    } catch {
+      console.error("[Drive] Could not start the file preview sweep");
+    }
     // Deleted files whose 30 days passed leave by this timer. A failure here never takes the server down.
     try {
       const { startDriveSweep } = await import("./lib/drive-trash");
