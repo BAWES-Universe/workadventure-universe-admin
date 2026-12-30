@@ -238,6 +238,20 @@ async function main() {
       await mustPass({ ...end(retry), route: askRoute });
       await receipt(null);
 
+      // The notice is taken after the run, on its own. If that fails, the run just leased is still handed out, and only once.
+      const fed = await send(ask());
+      assert('id' in fed);
+      const transaction = prisma.$transaction;
+      Object.assign(prisma, { $transaction: (work: { name?: string }, ...rest: unknown[]) =>
+        work.name === 'takeNotice' ? Promise.reject(new Error('timed out')) : Reflect.apply(transaction, prisma, [work, ...rest]) });
+      let during;
+      try { during = await poll(); } finally { Object.assign(prisma, { $transaction: transaction }); }
+      assert.equal(during.run?.id, fed.id);
+      assert.equal(during.notice, null);
+      assert.equal((await poll()).run, null, 'handed out once');
+      await mustPass({ op: 'end', id: during.run!.id, claim: during.run!.claim, toId, reason: 'no_answer' });
+      await receipt('no_answer');
+
       // The durable OK is shown in the originating chat. Only the helper acts.
       process.env.ENCRYPTION_KEY = 'cd'.repeat(32);
       const { createRequest, decide, claim, finishAttempt } = await import('@/lib/bot-actions');

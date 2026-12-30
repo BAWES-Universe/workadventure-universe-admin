@@ -379,7 +379,12 @@ export async function workCardCommand(input: WorkCommand) {
         await sweepOrphans(tx);
       });
       const run = await prisma.$transaction(takeRun);
-      const notice = await prisma.$transaction(takeNotice);
+      // The run above is already leased and counted, so a notice that cannot be taken must not lose it. It is offered again.
+      const notice = await prisma.$transaction(takeNotice).catch((error: unknown) => {
+        console.warn('[BrickWork] Outcome could not be taken');
+        Sentry.captureException(error, { tags: { area: 'brick-work', reason: 'notice_failed' } });
+        return null;
+      });
       return { ok: true, run, notice };
     }
     case 'deliver': case 'delivered': return prisma.$transaction(tx => receipt(tx, input));
