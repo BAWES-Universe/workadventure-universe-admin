@@ -332,6 +332,8 @@ Two things to know once it is live: disconnecting one App marks every check that
 
 **Deleting a room bot (migration `20261227150000_bot_file_removal_lists_end`).** Deleting a room bot, or a room, world or universe with bots, now lists the files people sent those bots in direct chats, in the same queue and under the same rules as everything above. The one difference: a list of what was shared nearby holds such a file for 30 days at most. The migration adds that one empty column, `lists_hold_until`, under a 5 s lock limit. An Orbit from before it ignores the column, so beside it or after a rollback to it such a file waits for as long as a list names it. If the deploy fails on the lock limit, run `prisma migrate resolve --rolled-back 20261227150000_bot_file_removal_lists_end` and deploy again.
 
+**Migration 274, `20261229180000_push_sends`** creates one new table, `push_sends` (when a notification that goes out at most once in a while last reached someone). No existing row is touched. Its foreign key to `users` takes a SHARE ROW EXCLUSIVE lock on `users` while it is added, under the same 5 s lock timeout: if it cannot be taken, run `prisma migrate resolve --rolled-back 20261229180000_push_sends` and deploy again. An Orbit from before it ignores the table.
+
 ## One owner for each obligation (old and new versions side by side)
 
 While 0.5.0 rolls out, the old version and the new one run together on one database. An obligation (money that must be given back, a receipt that must
@@ -647,6 +649,7 @@ the statements it sends keep working against the new columns, which are all null
 271. `20261227140400_nearby_shared_listed_file_index`
 272. `20261227145000_brick_run_told_event`
 273. `20261227150000_bot_file_removal_lists_end`
+274. `20261229180000_push_sends`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.

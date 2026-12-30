@@ -94,7 +94,12 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
           return device.id;
         } catch (error) {
           if (error instanceof WebPushError && (error.statusCode === 404 || error.statusCode === 410)) {
-            await prisma.pushDevice.deleteMany({ where: { id: device.id } });
+            // Tidying only: a failure here must not lose what the other devices took.
+            try {
+              await prisma.pushDevice.deleteMany({ where: { id: device.id } });
+            } catch (cleanup) {
+              console.error('[Push] Could not remove a gone device:', cleanup instanceof Error ? cleanup.message : 'unknown');
+            }
           } else {
             console.error('[Push] Send failed:', error instanceof WebPushError ? error.statusCode : error instanceof Error ? error.message : 'unknown');
           }
@@ -104,7 +109,13 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
     );
     const delivered = results.filter((id): id is string => id !== null);
     if (delivered.length > 0) {
-      await prisma.pushDevice.updateMany({ where: { id: { in: delivered } }, data: { lastNotifiedAt: now } });
+      // Bookkeeping only: the devices have it already, so a failure here must not read as "nothing was sent". A browser
+      // that moved to another account meanwhile is left alone.
+      try {
+        await prisma.pushDevice.updateMany({ where: { id: { in: delivered }, userId }, data: { lastNotifiedAt: now } });
+      } catch (error) {
+        console.error('[Push] Could not note the delivery:', error instanceof Error ? error.message : 'unknown');
+      }
     }
     return delivered.length;
   } catch (error) {
