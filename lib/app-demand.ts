@@ -7,6 +7,8 @@ import { namesOf } from '@/lib/provider-apps/resolve';
 import { readRoute, type AppRouteName } from '@/lib/app-routes';
 import { ownVersionFor, whyNotReady } from '@/lib/app-routes/own-versions';
 import { instantReportingGaps, instantRunsUnsettled } from '@/lib/instant/report';
+import { canSignInItsOwnWay, ownSignInAppKeys, ownSignIns } from '@/lib/app-own-sign-in-read';
+import { resolveApp } from '@/lib/provider-apps/resolve';
 
 /**
  * "Apps: use and demand" (spec "Paying for Apps", section 22): which Apps people use, how many people, what each costs us, how
@@ -45,6 +47,10 @@ export interface AppRow {
   byRoute: Record<AppRouteName, { uses: number; costMicros: number | null; unpriced: number }>;
   route: AppRouteName;
   routeVersion: number;
+  /** The App signs people in, so how their accounts connect can be chosen (its own page). */
+  signsIn: boolean;
+  /** Its own sign-in: `true` while new sign-ins use it, `false` when it was picked once and then taken back, `null` when it never was. */
+  ownSignIn: boolean | null;
   routeChangedAt: string | null;
   /** Our own version: whether the App can move to it, why not when it cannot, when it passed its checks, and its top price per tool run. */
   own: { ready: boolean; why: string[]; passedChecksOn: string | null; topPriceMicros: number | null };
@@ -109,6 +115,43 @@ type Group = {
 function completenessOf(input: { unpriced: number; estimated: number; notCounted: number; mismatched: number }): CostCompleteness {
   const state = input.unpriced > 0 || input.notCounted > 0 ? 'incomplete' : input.mismatched > 0 ? 'correcting' : input.estimated > 0 ? 'estimated' : 'measured';
   return { state, ...input };
+}
+
+/** One App's row of the report: its figures for these days (none when it was not used), and what it runs on. */
+async function appRow(key: string, name: string, group: Group | undefined): Promise<AppRow> {
+  const [state, listed, mine] = await Promise.all([readRoute(key), resolveApp(key), ownSignIns([key])]);
+  const own = ownVersionFor(key);
+  const why = whyNotReady(key);
+  const composioUses = toNumber(group?.composio_uses);
+  return {
+    key,
+    name,
+    kind: group?.instant ? 'instant' : 'own',
+    uses: toNumber(group?.uses),
+    people: group?.people ?? 0,
+    costMicros: group && group.priced > 0 ? toNumber(group.cost) : null,
+    unpriced: group?.unpriced ?? 0,
+    ended: group?.ended ?? 0,
+    failed: group?.failed ?? 0,
+    refundedMicros: group && group.failed > 0 && group.failed_refunded === group.failed ? toNumber(group.refunded) : null,
+    allFailedRefunded: !!group && group.failed > 0 && group.failed_refunded === group.failed,
+    byRoute: {
+      composio: { uses: composioUses, costMicros: group?.composio_cost == null ? null : toNumber(group.composio_cost), unpriced: group?.composio_unpriced ?? 0 },
+      universe: { uses: toNumber(group?.universe_uses), costMicros: group?.universe_cost == null ? null : toNumber(group.universe_cost), unpriced: group?.universe_unpriced ?? 0 },
+    },
+    route: state.route,
+    routeVersion: state.version,
+    signsIn: !!listed && canSignInItsOwnWay(listed),
+    ownSignIn: mine.get(key)?.on ?? null,
+    routeChangedAt: state.changedAt ? state.changedAt.toISOString() : null,
+    own: { ready: why.length === 0, why, passedChecksOn: own?.passedChecksOn ?? null, topPriceMicros: own?.topPriceMicros ?? null },
+    onOwnVersionAtMostMicros: own && own.topPriceMicros !== null ? composioUses * own.topPriceMicros : null,
+  };
+}
+
+/** Rows for Apps looked up by name, used or not (the page shows the figures it already has for one that was used). */
+export async function appRowsOf(apps: readonly { key: string; name: string }[]): Promise<AppRow[]> {
+  return Promise.all(apps.map((app) => appRow(app.key, app.name, undefined)));
 }
 
 /** The report for the last `days` whole UTC days up to now (today counts). */
@@ -179,41 +222,15 @@ export async function demandReport(days: number = DEMAND_DEFAULT_DAYS, now: Date
 
   // Every App the provider lists is an App people can pick (about two thousand): the page shows the ones used in these days and the ones a
   // super admin changed, never the whole list (an App nobody used has nothing to say here). Names come from the cached list by key.
-  const names = await namesOf([...groups.map((group) => group.key), ...listed.map((app) => app.key)]);
+  // An App a super admin gave its own sign-in stays on the page too, used or not, also after it is turned off again
+  const signsInOwn = [...(await ownSignInAppKeys())];
+  const names = await namesOf([...groups.map((group) => group.key), ...listed.map((app) => app.key), ...signsInOwn]);
   for (const app of listed) names.set(app.key, app.name);
   const byKey = new Map(groups.map((group) => [group.key, group]));
-  const keys = new Set<string>([...byKey.keys(), ...pickable.filter((app) => app.enabled).map((app) => app.key)]);
+  const keys = new Set<string>([...byKey.keys(), ...pickable.filter((app) => app.enabled).map((app) => app.key), ...signsInOwn]);
 
   const apps: AppRow[] = [];
-  for (const key of keys) {
-    const group = byKey.get(key);
-    const state = await readRoute(key);
-    const own = ownVersionFor(key);
-    const why = whyNotReady(key);
-    const composioUses = toNumber(group?.composio_uses);
-    apps.push({
-      key,
-      name: names.get(key) ?? key,
-      kind: group?.instant ? 'instant' : 'own',
-      uses: toNumber(group?.uses),
-      people: group?.people ?? 0,
-      costMicros: group && group.priced > 0 ? toNumber(group.cost) : null,
-      unpriced: group?.unpriced ?? 0,
-      ended: group?.ended ?? 0,
-      failed: group?.failed ?? 0,
-      refundedMicros: group && group.failed > 0 && group.failed_refunded === group.failed ? toNumber(group.refunded) : null,
-      allFailedRefunded: !!group && group.failed > 0 && group.failed_refunded === group.failed,
-      byRoute: {
-        composio: { uses: composioUses, costMicros: group?.composio_cost == null ? null : toNumber(group.composio_cost), unpriced: group?.composio_unpriced ?? 0 },
-        universe: { uses: toNumber(group?.universe_uses), costMicros: group?.universe_cost == null ? null : toNumber(group.universe_cost), unpriced: group?.universe_unpriced ?? 0 },
-      },
-      route: state.route,
-      routeVersion: state.version,
-      routeChangedAt: state.changedAt ? state.changedAt.toISOString() : null,
-      own: { ready: why.length === 0, why, passedChecksOn: own?.passedChecksOn ?? null, topPriceMicros: own?.topPriceMicros ?? null },
-      onOwnVersionAtMostMicros: own && own.topPriceMicros !== null ? composioUses * own.topPriceMicros : null,
-    });
-  }
+  for (const key of keys) apps.push(await appRow(key, names.get(key) ?? key, byKey.get(key)));
   // Most costly to us first; an App with no priced runs after those that have, then the most used, then by name
   apps.sort((a, b) => (b.costMicros ?? -1) - (a.costMicros ?? -1) || b.uses - a.uses || a.name.localeCompare(b.name));
 
@@ -320,19 +337,25 @@ export async function recordAppAsk(input: { name: unknown; personKey: string }, 
 const slugOf = (key: string) => key.replace(/[^a-z0-9]+/g, '');
 
 /**
+ * Of the entries that are on, the ones a person can use now. An entry that is an App's own sign-in (its row stays off in the list) is used
+ * through that App: only while the provider is on and the App was not turned off.
+ */
+const usableEntries = <T extends { key: string; enabled: boolean }>(entries: T[], on: boolean, off: ReadonlySet<string>): T[] => entries.filter((entry) => entry.enabled || (on && !off.has(entry.key)));
+
+/**
  * The names (as ask keys) and keys (without marks) of the Apps a person can use now, for the demand page: an App of the provider's list that is
  * on, a ready-made App a super admin added by hand, and an entry of the super admin's list that is on. Only while the provider is: with it off
  * it cannot be used, so asking for one still counts.
  */
 export async function availableAsks(ready: { name: string; key: string; enabled: boolean }[]): Promise<{ keys: string[]; slugs: string[] }> {
   const [entries, listed, overrides] = await Promise.all([
-    prisma.appCatalogEntry.findMany({ where: { enabled: true }, select: { key: true, name: true } }),
+    prisma.appCatalogEntry.findMany({ where: { OR: [{ enabled: true }, { ownSignInOn: true }] }, select: { key: true, name: true, enabled: true } }),
     // The provider's list counts only while the provider is on (with it off nothing of it can be used)
     adapterIsOn() ? prisma.providerApp.findMany({ select: { key: true, nameKey: true, slugKey: true } }) : Promise.resolve([]),
     readOverrides(),
   ]);
   const off = new Set([...overrides].filter(([, override]) => override.enabled === false).map(([key]) => key));
-  const there = [...ready.filter((app) => app.enabled), ...entries];
+  const there = [...ready.filter((app) => app.enabled), ...usableEntries(entries, adapterIsOn(), off)];
   return {
     keys: [...listed.filter((app) => !off.has(app.key)).map((app) => app.nameKey), ...there.map((app) => askKey(app.name))],
     slugs: [...listed.filter((app) => !off.has(app.key)).map((app) => app.slugKey), ...there.map((app) => slugOf(app.key))],
@@ -342,15 +365,15 @@ export async function availableAsks(ready: { name: string; key: string; enabled:
 /** Whether an App of that name or key is already on a list a person can use: one indexed look at the cached list, never the whole of it. */
 async function appExists(key: string): Promise<boolean> {
   const on = adapterIsOn();
-  const [overrides, entries] = await Promise.all([readOverrides(), prisma.appCatalogEntry.findMany({ where: { enabled: true }, select: { key: true, name: true } })]);
+  const [overrides, entries] = await Promise.all([readOverrides(), prisma.appCatalogEntry.findMany({ where: { OR: [{ enabled: true }, { ownSignInOn: true }] }, select: { key: true, name: true, enabled: true } })]);
+  const off = new Set([...overrides].filter(([, override]) => override.enabled === false).map(([appKey]) => appKey));
   const slug = slugOf(key);
   // The provider's list and what a super admin added by hand count only while the provider is on (with it off they cannot be used)
   if (on) {
-    const off = [...overrides].filter(([, override]) => override.enabled === false).map(([appKey]) => appKey);
-    const listed = await prisma.providerApp.findFirst({ where: { OR: [{ nameKey: key }, ...(slug ? [{ slugKey: slug }] : [])], key: { notIn: off } }, select: { key: true } });
+    const listed = await prisma.providerApp.findFirst({ where: { OR: [{ nameKey: key }, ...(slug ? [{ slugKey: slug }] : [])], key: { notIn: [...off] } }, select: { key: true } });
     if (listed) return true;
   }
   // An App a super admin added by hand, and the entries of their own list
-  const byHand = [...(on ? (await readReadyMadeApps()).filter((app) => app.enabled) : []), ...entries];
+  const byHand = [...(on ? (await readReadyMadeApps()).filter((app) => app.enabled) : []), ...usableEntries(entries, on, off)];
   return byHand.some((app) => askKey(app.name) === key || slugOf(app.key) === slug);
 }

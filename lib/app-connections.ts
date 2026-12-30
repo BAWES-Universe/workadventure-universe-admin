@@ -24,6 +24,8 @@ import { GITHUB_ROW_KEY, GITHUB_SOURCE, revokeGitHub } from '@/lib/github/connec
 import { logoPath } from '@/lib/provider-apps/directory';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
+import { hasOwnSignIn, ownSignInAppKeys } from '@/lib/app-own-sign-in-read';
+import { resolveOnApp } from '@/lib/provider-apps/resolve';
 import { ownCopyOf, ownGrantsOf } from '@/lib/app-same';
 
 /**
@@ -142,8 +144,12 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   const refuse = (reason: AppUseRefusal): AppUseVerdict => ({ allowed: false, reason, viaConnection: true });
   const connection = row.connection;
   if (!connection) return refuse('gone');
+  // An App made with its own sign-in (lib/app-own-sign-in.ts) is the same App as the ready-made one: the team's pause and the App being
+  // switched off stop it too
+  const ownSignInApp = connection.source === 'listed' && !!connection.catalogKey && (await hasOwnSignIn(connection.catalogKey)) ? connection.catalogKey : null;
   // The team paused Apps: a use (it has a call id) is refused before anything is counted or sent. Listing what an App can do is not a use.
-  if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
+  if (input.callId && (connection.source === 'ready_made' || ownSignInApp) && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
+  if (ownSignInApp && !(await resolveOnApp(ownSignInApp))) return refuse('off');
 
   // A room bot: through a lend of a person's app, or through its universe's own app
   if (row.bot.roomId !== null) {
@@ -387,7 +393,7 @@ async function keysWithLogo(connections: readonly AppConnection[]): Promise<Set<
   return new Set(rows.map((row) => row.key));
 }
 
-function toView(connection: ConnectionWithGrants, off: ReadonlySet<string>, logos: ReadonlySet<string>): ConnectionView {
+function toView(connection: ConnectionWithGrants, off: SwitchedOff, logos: ReadonlySet<string>): ConnectionView {
   const listKey = listKeyOf(connection);
   const state = connectedState(connection);
   return {
@@ -405,7 +411,7 @@ function toView(connection: ConnectionWithGrants, off: ReadonlySet<string>, logo
     connectedAt: connection.createdAt,
     lendable: isAppLendable(connection),
     shareable: isAppShareable(connection),
-    switchedOff: !!connection.providerToolkit && off.has(connection.providerToolkit),
+    switchedOff: off(connection),
     logo: listKey && logos.has(listKey) ? logoPath(listKey) : null,
     bricks: connection.grants
       // A Brick that waits deleted for Undo uses nothing and is not listed; a room bot that uses it through a lend is listed under "Lent to"
@@ -439,9 +445,17 @@ export async function listConnections(ownerId: string): Promise<ConnectionView[]
   return confirmed.map((row) => toView(row, off, logos));
 }
 
-/** The keys of the Apps a super admin turned off (one small setting, kept in memory for a few seconds). */
-async function appsSwitchedOff(): Promise<Set<string>> {
-  return new Set([...(await readOverrides())].filter(([, override]) => override.enabled === false).map(([key]) => key));
+type SwitchedOff = (connection: Pick<AppConnection, 'source' | 'providerToolkit' | 'catalogKey'>) => boolean;
+
+/**
+ * Which connections are of an App a super admin turned off (one small setting, kept in memory for a few seconds): a ready-made one, and one
+ * made with that App's own sign-in.
+ */
+async function appsSwitchedOff(): Promise<SwitchedOff> {
+  const off = new Set([...(await readOverrides())].filter(([, override]) => override.enabled === false).map(([key]) => key));
+  const own = off.size > 0 ? await ownSignInAppKeys() : new Set<string>();
+  return (connection) =>
+    off.has(connection.providerToolkit ?? '') || (connection.source === 'listed' && own.has(connection.catalogKey ?? '') && off.has(connection.catalogKey ?? ''));
 }
 
 export async function readConnection(connectionId: string, ownerId: string): Promise<ConnectionView | null> {
@@ -583,14 +597,24 @@ export async function newSignInGeneration(target: { connectionId: string } | { s
   return row.signInGeneration;
 }
 
+/** Said when the App's sign-in was changed between reading it and starting. */
+export const SETUP_MOVED = 'This app’s sign-in was just changed. Try connecting again.';
+
 /**
  * A sign-in of an app begins: the ticket and the generation are set by ONE write, and both come back from it. Made apart, two sign-ins begun at the same
- * moment could leave the ticket of one with the number of the other, a pair nobody holds, and neither could finish.
+ * moment could leave the ticket of one with the number of the other, a pair nobody holds, and neither could finish. Written only while the row still
+ * holds `setup`, the sign-in settings the page's address is built from: null when they were changed meanwhile, since the return would be exchanged with
+ * other ones.
  */
-export async function beginConnectionSignIn(connectionId: string): Promise<{ nonce: string; generation: number }> {
+export async function beginConnectionSignIn(connectionId: string, setup: string | null): Promise<{ nonce: string; generation: number } | null> {
   const nonce = randomBytes(24).toString('base64url');
-  const row = await prisma.appConnection.update({ where: { id: connectionId }, data: { signInNonce: nonce, signInGeneration: { increment: 1 } }, select: { signInGeneration: true } });
-  return { nonce, generation: row.signInGeneration };
+  try {
+    const row = await prisma.appConnection.update({ where: { id: connectionId, authConfig: setup }, data: { signInNonce: nonce, signInGeneration: { increment: 1 } }, select: { signInGeneration: true } });
+    return { nonce, generation: row.signInGeneration };
+  } catch (error) {
+    if ((error as { code?: string }).code === 'P2025') return null;
+    throw error;
+  }
 }
 
 /** Uses the ticket exactly once: true for the first return that carries the current one, false for anything else. */

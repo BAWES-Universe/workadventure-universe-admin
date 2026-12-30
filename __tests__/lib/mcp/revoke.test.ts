@@ -53,6 +53,18 @@ describe('taking a sign-in back at the app (best effort)', () => {
     expect(open).toHaveBeenCalledTimes(1);
   });
 
+  it('says the client in a Basic header first when the App takes only that, and as the client the token was issued to', async () => {
+    const fetchMock = jest.fn(async () => new Response('', { status: 401 }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    await revokeAtApp({ authType: 'oauth', authConfig: config({ clientId: 'old', clientSecret: 'o', tokenAuthMethod: 'client_secret_basic', next: { clientId: 'new', revocationUrl: 'https://new.example/revoke' } }) });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    // At the old address too: the setup that waits for a sign-in has no tokens of its own
+    expect(url).toBe('https://auth.example.com/revoke');
+    expect((init.headers as Record<string, string>).Authorization).toBe(`Basic ${Buffer.from('old:o').toString('base64')}`);
+    expect(new URLSearchParams(init.body as string).get('client_secret')).toBeNull();
+  });
+
   it('uses the access token when there is no refresh token', async () => {
     const fetchMock = jest.fn(async () => new Response('', { status: 200 }));
     global.fetch = fetchMock as unknown as typeof fetch;

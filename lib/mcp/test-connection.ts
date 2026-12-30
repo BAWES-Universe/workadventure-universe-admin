@@ -345,7 +345,20 @@ async function closeSession(session: { id: string; origin: string; url: string }
 }
 
 /** Calls initialize and tools/list on an app's link with its stored sign-in (decrypted here only), through the same address guards at every hop. */
-export async function testMcpConnection(server: { serverUrl: string; authType: string; authConfig: string | null; headers?: Record<string, string> | null }): Promise<{
+export async function testMcpConnection(
+  server: { serverUrl: string; authType: string; authConfig: string | null; headers?: Record<string, string> | null },
+  options: {
+    /** The caller's own deadline: every request of the check ends with it, besides its own time limit. */
+    signal?: AbortSignal;
+    /**
+     * Handed the sign-in challenge of a refusal exactly as the app sent it, to read the sign-in's address from. The one in the result is
+     * for showing and storing: secrets taken out and cut short. Held in memory only, never kept.
+     */
+    onChallenge?: (challenge: string) => void;
+    /** Told when the app could not be reached, or did not answer in time, so a failure says nothing about it. */
+    onUnreachable?: () => void;
+  } = {},
+): Promise<{
   success: boolean;
   toolCount: number;
   toolNames: string[];
@@ -427,6 +440,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
     return { success: false, toolCount: 0, toolNames: [], error: unsendable };
   }
 
+  const limit = (): AbortSignal => (options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000));
   let session: { id: string; origin: string; url: string } | null = null;
   let protocolVersion: string | null = null;
   let unknownVersion: string | null = null;
@@ -478,7 +492,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         method: 'POST',
         headers: withSession(url, headers),
         body,
-        signal: AbortSignal.timeout(10000),
+        signal: limit(),
       });
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get('location');
@@ -497,6 +511,8 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
     // A failed answer in words; a web page that has nothing at this address (not found, or no POST here) is a website, not a server that refused.
     // The same for the address asked and the one a redirect led to.
     async function describeStatusFailure(res: Response) {
+      const challenge = res.status === 401 || res.status === 403 ? res.headers.get('www-authenticate') : null;
+      if (challenge) options.onChallenge?.(challenge);
       const failure = await describeFailure(res, secrets);
       return [404, 405, 410].includes(res.status) && isWebPage(res.headers.get('content-type'), failure.errorBody ?? '') ? { ...failure, error: NOT_AN_MCP_SERVER.website, plain: true } : failure;
     }
@@ -520,7 +536,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         method: 'POST',
         headers: withSession(server.serverUrl, headers),
         body,
-        signal: AbortSignal.timeout(10000),
+        signal: limit(),
       });
 
       // Handle redirect via the same SSRF-safe followRedirect
@@ -694,6 +710,7 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
   } catch (error: unknown) {
     const err = error as Record<string, unknown>;
     if (err.name === 'AbortError' || err.name === 'TimeoutError') {
+      options.onUnreachable?.();
       return {
         success: false,
         toolCount: 0,
@@ -701,7 +718,10 @@ export async function testMcpConnection(server: { serverUrl: string; authType: s
         error: 'Connection timed out after 10 seconds',
       };
     }
-    if (wasNotReached(err)) return { success: false, toolCount: 0, toolNames: [], error: NOT_AN_MCP_SERVER.notReached };
+    if (wasNotReached(err)) {
+      options.onUnreachable?.();
+      return { success: false, toolCount: 0, toolNames: [], error: NOT_AN_MCP_SERVER.notReached };
+    }
     return {
       success: false,
       toolCount: 0,

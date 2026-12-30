@@ -135,6 +135,22 @@ describe('ensureFreshOAuthConfig', () => {
     expect(outcome.config?.refreshToken).toBe('refresh-2');
   });
 
+  it('renews with the client the tokens were issued to, sent the way it was taken, while a newer client waits for a sign-in', async () => {
+    const fetchMock = jest.fn().mockResolvedValue(tokenResponse({ access_token: 'access-2', expires_in: 3600 }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const config = { ...expiredConfig, clientId: 'old', clientSecret: 'old-secret', tokenAuthMethod: 'client_secret_basic', next: { clientId: 'new', clientSecret: 'new-secret', authorizeUrl: 'https://new.example/authorize', tokenUrl: 'https://new.example/token' } };
+
+    await ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig: enc(config), serverUrl: SERVER_URL, nowMs: NOW });
+
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.headers.Authorization).toBe(`Basic ${Buffer.from('old:old-secret').toString('base64')}`);
+    const body = new URLSearchParams(init.body as string);
+    expect(body.get('client_id')).toBe('old');
+    expect(body.get('client_secret')).toBeNull();
+    // Still the old client's tokens until the person signs in again
+    expect(dec(updateMany.mock.calls[0][0].data.authConfig)).toMatchObject({ clientId: 'old', next: config.next });
+  });
+
   it('lands a rejected refresh in reconnect-required, clears the dead tokens, and stops re-attempting', async () => {
     const fetchMock = jest
       .fn()
