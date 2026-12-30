@@ -1179,152 +1179,66 @@ describe('artifacts', () => {
       expect(Object.keys(view).sort()).toEqual(['byName', 'content', 'kind', 'makerName', 'title', 'url', 'version']);
     });
 
-    it('names nobody on the link until its owner has been offered the choice, as every page that existed has not', async () => {
-      const made = await makeApp();
-      const id = made.artifact.id;
-      const shared = await sharing(id, { openScope: 'link' });
-      expect(shared.body.artifact.nameOnLink).toBeNull();
-      expect((await page(id)).byName).toBeNull();
-    });
+    const ownerOf = (id: string) => db.users.find((user) => user.id === db.artifacts.find((a) => a.id === id)!.ownerId)!;
+    const nameSwitch = (userId: string, value: unknown) => {
+      db.preferences.length = 0;
+      db.preferences.push({ userId, key: 'sharing.nameOnPages', value });
+    };
 
-    it('names the owner beside the Brick once they share it with the choice on, until they turn it off', async () => {
+    it('names the owner beside the Brick on every page shared by link, with nothing asked of them', async () => {
       const made = await makeApp();
       const id = made.artifact.id;
-      const artifact = db.artifacts.find((a) => a.id === id)!;
-      db.users.find((user) => user.id === artifact.ownerId)!.name = 'AH(Melon)';
-      await sharing(id, { openScope: 'link', nameOnLink: true });
+      ownerOf(id).name = 'AH(Melon)';
+      await sharing(id, { openScope: 'link' });
       expect((await page(id)).byName).toBe('AH(Melon)');
-      const editedAt = db.artifacts.find((a) => a.id === id)!.updatedAt;
-      const off = await sharing(id, { nameOnLink: false });
-      expect(off.status).toBe(200);
-      expect(off.body.artifact).toMatchObject({ openScope: 'link', nameOnLink: false, owner: { name: 'AH(Melon)' } });
-      // Not an edit of the page
-      expect(db.artifacts.find((a) => a.id === id)!.updatedAt).toEqual(editedAt);
-      expect((await page(id)).byName).toBeNull();
-      await sharing(id, { nameOnLink: true });
+      // One published before there was a switch is no different
+      Object.assign(db.artifacts.find((a) => a.id === id)!, { followsLatest: false, publishedVersion: 1, publishedTitle: 'Quests board', publishedAt: new Date() });
       expect((await page(id)).byName).toBe('AH(Melon)');
     });
 
-    it('tells the owner alone the very name the link would show, on or off', async () => {
+    it('leaves the Brick alone outside the page’s chat while its owner’s switch is off, and names them again when it is on', async () => {
       const made = await makeApp();
       const id = made.artifact.id;
-      const owner = db.users.find((user) => user.id === db.artifacts.find((a) => a.id === id)!.ownerId)!;
-      const opened = async (who: string) => (await openArtifact(id, viewer(person(who)) as Parameters<typeof openArtifact>[1], null, { files: fakeFiles, now: new Date() })).artifact;
+      const owner = ownerOf(id);
       owner.name = 'AH(Melon)';
-      expect((await opened('owner')).linkName).toBe('AH(Melon)');
-      // The maker page's name, where one was chosen, is what the link shows
+      await sharing(id, { openScope: 'link' });
+      const seen = async (who: string, inChat: boolean) =>
+        (await openArtifact(id, viewer(person(who), inChat, inChat ? NEARBY : null) as Parameters<typeof openArtifact>[1], null, { files: fakeFiles, now: new Date() })).artifact.owner;
+      nameSwitch(owner.id, false);
+      expect((await page(id)).byName).toBeNull();
+      expect(await seen('stranger', false)).toEqual({ name: null });
+      // Its owner and the people in its own chat see who made it either way
+      expect(await seen('owner', false)).toEqual({ name: 'AH(Melon)' });
+      expect(await seen('friend', true)).toEqual({ name: 'AH(Melon)' });
+      nameSwitch(owner.id, true);
+      expect((await page(id)).byName).toBe('AH(Melon)');
+      expect(await seen('stranger', false)).toEqual({ name: 'AH(Melon)' });
+    });
+
+    it('reads only the owner’s own switch', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      ownerOf(id).name = 'AH(Melon)';
+      await sharing(id, { openScope: 'link' });
+      nameSwitch('someone-else', false);
+      expect((await page(id)).byName).toBe('AH(Melon)');
+    });
+
+    it('names them by their maker page where they chose a name for it, and never by an email address', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const owner = ownerOf(id);
+      await sharing(id, { openScope: 'link' });
       const chosen = jest.spyOn(fakePrisma.discoverMaker, 'findMany').mockResolvedValue([{ userId: owner.id, name: 'Melon Studio' }] as never);
-      expect((await opened('owner')).linkName).toBe('Melon Studio');
-      await sharing(id, { openScope: 'link', nameOnLink: true });
       expect((await page(id)).byName).toBe('Melon Studio');
       chosen.mockRestore();
-      // An email address is never shown, so there is no name to quote
       owner.name = 'melon@example.com';
-      expect((await opened('owner')).linkName).toBeNull();
-      expect(await opened('friend')).not.toHaveProperty('linkName');
-    });
-
-    it('takes a name sent with a share only as the first offer: a window left behind cannot undo what was chosen since', async () => {
-      const made = await makeApp();
-      const id = made.artifact.id;
-      const kept = () => db.artifacts.find((a) => a.id === id)!.nameOnLink;
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      await sharing(id, { nameOnLink: false });
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      expect(kept()).toBe(false);
-      await sharing(id, { openScope: 'chat' });
-      expect((await sharing(id, { openScope: 'link', nameOnLink: true })).status).toBe(200);
-      expect(kept()).toBe(false);
-    });
-
-    it('keeps a link that was already open without a name nameless when it is closed and opened again', async () => {
-      const made = await makeApp();
-      const id = made.artifact.id;
-      const kept = () => db.artifacts.find((a) => a.id === id)!.nameOnLink;
-      // Open by link with no choice: a page from before, or one shared from a window without the switch
-      await sharing(id, { openScope: 'link' });
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      expect(kept()).toBeNull();
-      await sharing(id, { openScope: 'chat' });
-      expect(kept()).toBe(false);
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      expect(kept()).toBe(false);
       expect((await page(id)).byName).toBeNull();
     });
 
-    it.each(['me', 'chat'])('keeps a name choice saved while the files of a page being shared as %s are moved', async (openScope) => {
-      // A private page needs Orbit's own address to be served from
-      const before = process.env.NEXT_PUBLIC_API_URL;
-      process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example';
-      try {
-        const made = await makeApp();
-        const id = made.artifact.id;
-        // Open by its link with no choice yet, showing every change: sharing it another way moves its files
-        await sharing(id, { openScope: 'link' });
-        const step = fakePrisma.$transaction;
-        const spy = jest.spyOn(fakePrisma, '$transaction').mockImplementationOnce(async (fn: unknown) => {
-          // Another window turns the name on while the first one is still copying
-          expect((await sharing(id, { nameOnLink: true })).status).toBe(200);
-          return step(fn as never);
-        });
-        expect((await sharing(id, { openScope })).status).toBe(200);
-        spy.mockRestore();
-        expect(db.artifacts.find((a) => a.id === id)).toMatchObject({ openScope, followsLatest: false, nameOnLink: true });
-      } finally {
-        if (before === undefined) delete process.env.NEXT_PUBLIC_API_URL;
-        else process.env.NEXT_PUBLIC_API_URL = before;
-      }
-    });
-
-    it('keeps a page that was published before nameless when its link is opened again, until its owner turns the name on', async () => {
+    it('takes no name choice with a share any more', async () => {
       const made = await makeApp();
-      const id = made.artifact.id;
-      // Published, then taken off the link before there was a choice: opening the link again shows that version at once
-      Object.assign(db.artifacts.find((a) => a.id === id)!, { publishedVersion: 1, publishedTitle: 'Quests board', publishedAt: new Date() });
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      expect(db.artifacts.find((a) => a.id === id)!.nameOnLink).toBeNull();
-      expect((await page(id)).byName).toBeNull();
-      await sharing(id, { nameOnLink: true });
-      expect((await page(id)).byName).not.toBeNull();
-    });
-
-    it('never puts an email address on the page as a name, and takes only true or false', async () => {
-      const made = await makeApp();
-      const id = made.artifact.id;
-      const owner = db.users.find((user) => user.id === db.artifacts.find((a) => a.id === id)!.ownerId)!;
-      owner.name = 'melon@example.com';
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      expect((await page(id)).byName).toBeNull();
-      expect((await sharing(id, { nameOnLink: 'no' })).status).toBe(400);
-    });
-
-    it('lets only the owner say whether the link names them', async () => {
-      const made = await makeApp();
-      const id = made.artifact.id;
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      const refused = await sharing(id, { nameOnLink: false, viewer: viewer(person('someone-else'), false, null) });
-      expect(refused.status).toBe(403);
-      expect(db.artifacts.find((a) => a.id === id)!.nameOnLink).toBe(true);
-    });
-
-    it('keeps the choice when the page becomes Just you, and takes one sent along with it', async () => {
-      // A private page needs Orbit's own address to be served from
-      const before = process.env.NEXT_PUBLIC_API_URL;
-      process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example';
-      try {
-        const made = await makeApp();
-        const id = made.artifact.id;
-        const kept = () => db.artifacts.find((a) => a.id === id)!;
-        await sharing(id, { nameOnLink: false });
-        expect((await sharing(id, { openScope: 'me' })).status).toBe(200);
-        expect(kept()).toMatchObject({ openScope: 'me', nameOnLink: false });
-        await sharing(id, { openScope: 'link' });
-        expect((await sharing(id, { openScope: 'me', nameOnLink: true })).status).toBe(200);
-        expect(kept()).toMatchObject({ openScope: 'me', nameOnLink: true });
-      } finally {
-        if (before === undefined) delete process.env.NEXT_PUBLIC_API_URL;
-        else process.env.NEXT_PUBLIC_API_URL = before;
-      }
+      expect((await sharing(made.artifact.id, { openScope: 'link', nameOnLink: true })).status).toBe(400);
     });
 
     it('says the same for what is not shared by link, what is switched off again, what is deleted and what is not there', async () => {

@@ -74,3 +74,56 @@ describe('Sharing dropdowns', () => {
     expect(screen.queryAllByRole('listbox')).toHaveLength(0);
   });
 });
+
+describe('Show my name on pages I share', () => {
+  const answer = (preferences: Record<string, unknown>, shownName: string | null = 'Sara', put = true) =>
+    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
+      Promise.resolve(
+        init?.method === 'PUT'
+          ? { ok: put, status: put ? 200 : 500, json: async () => ({}) }
+          : { ok: true, json: async () => ({ preferences, ...(url.includes('?key=') ? { shownName } : {}) }) },
+      ),
+    );
+  const theSwitch = () => screen.getByRole('switch', { name: 'Show my name on pages I share' }) as HTMLButtonElement;
+
+  it('is on when nothing was ever chosen, and quotes the line with your name', async () => {
+    answer({});
+    await ready();
+    expect(theSwitch().getAttribute('aria-checked')).toBe('true');
+    await waitFor(() => expect(document.getElementById('share-name-hint')?.textContent).toBe('“By Sara with Brick”. Off: “By Brick”. For all your pages, old and new.'));
+  });
+
+  it('quotes no name when you have none that may show', async () => {
+    answer({}, null);
+    await ready();
+    expect(document.getElementById('share-name-hint')?.textContent).toBe('“By Brick”. For all your pages, old and new.');
+  });
+
+  it('turns off at a tap and saves exactly false', async () => {
+    answer({});
+    await ready();
+    fireEvent.click(theSwitch());
+    expect(theSwitch().getAttribute('aria-checked')).toBe('false');
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith('/api/me/preferences', { method: 'PUT', body: JSON.stringify({ key: 'sharing.nameOnPages', value: false }) }),
+    );
+  });
+
+  it('shows a choice made before, and turns on again', async () => {
+    answer({ 'sharing.nameOnPages': false });
+    await ready();
+    expect(theSwitch().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(theSwitch());
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith('/api/me/preferences', { method: 'PUT', body: JSON.stringify({ key: 'sharing.nameOnPages', value: true }) }),
+    );
+  });
+
+  it('goes back when saving fails', async () => {
+    answer({}, 'Sara', false);
+    await ready();
+    fireEvent.click(theSwitch());
+    await waitFor(() => expect(screen.getByText(/Couldn’t save that/)).toBeTruthy());
+    expect(theSwitch().getAttribute('aria-checked')).toBe('true');
+  });
+});
