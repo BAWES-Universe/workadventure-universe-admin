@@ -58,10 +58,25 @@ export async function previewForm(request: Request) {
 
 type FileInput = NonNullable<Awaited<ReturnType<typeof previewForm>>>;
 
+/**
+ * Could these bytes be a file this person has from an encrypted chat? Yes when the fingerprints match, and also while any such file
+ * of theirs has no fingerprint yet: nobody can tell then. Files that wait in Deleted files count too.
+ */
+async function mayBeFromEncryptedChat(owner: string, digest: string): Promise<boolean> {
+  const [{ found }] = await prisma.$queryRaw<{ found: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM "bot_files" WHERE "owner_id" = ${owner} AND "from_encrypted_chat" AND COALESCE("sha256", ${digest}) = ${digest}
+    ) OR EXISTS (
+      SELECT 1 FROM "drive_trash" WHERE "owner_id" = ${owner} AND "row"->'fromEncryptedChat' = 'true'::jsonb
+        AND COALESCE("row"->>'sha256', ${digest}) = ${digest}
+    ) AS found`;
+  return found;
+}
+
 // Recheck after waiting in line and before returning the picture. Never use a URL supplied by a client.
 async function allowed(owner: string, input: FileInput): Promise<boolean> {
   const { driveId, digest, format, data } = input;
-  if (await prisma.botFile.count({ where: { ownerId: owner, fromEncryptedChat: true, sha256: digest } })) return false;
+  if (await mayBeFromEncryptedChat(owner, digest)) return false;
   if (!driveId) return format !== 'html';
   const { files } = await getServerLimits();
   const now = new Date();

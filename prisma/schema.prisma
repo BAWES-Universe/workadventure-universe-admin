@@ -3513,6 +3513,7 @@ model BotFile {
   @@index([botId, personRef])
   @@index([expiresAt])
   @@index([fileId])
+  @@index([ownerId])
   @@map("bot_files")
 }
 

@@ -12,7 +12,7 @@ jest.mock('@/lib/cors', () => ({ corsHeaders: () => ({}) }));
 jest.mock('@/lib/bot-limits', () => ({ getServerLimits: async () => ({ files: { findable: 0 } }) }));
 jest.mock('@/lib/preview-service', () => ({ previewRequest: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: {
-  botFile: { count: jest.fn(), findFirst: jest.fn() }, previewJob: { deleteMany: jest.fn() },
+  $queryRaw: jest.fn(), botFile: { findFirst: jest.fn() }, previewJob: { deleteMany: jest.fn() },
 } }));
 jest.mock('@/lib/artifact-picture', () => ({ takePicture: jest.fn(), pictureDocument: jest.fn(content => content) }));
 jest.mock('@/lib/preview-queue', () => ({ claimPreview: jest.fn(), enqueuePreview: jest.fn(), finishPreview: jest.fn() }));
@@ -22,7 +22,7 @@ beforeEach(() => {
   jest.resetAllMocks();
   process.env.FILE_CONVERTER_URL = 'http://test:local@office';
   process.env.ARTIFACT_PICTURES_URL = 'http://test:local@pictures';
-  (prisma.botFile.count as jest.Mock).mockResolvedValue(0);
+  (prisma.$queryRaw as jest.Mock).mockResolvedValue([{ found: false }]);
   (claimPreview as jest.Mock).mockResolvedValue({ tries: 1 });
 });
 afterAll(() => {
@@ -58,7 +58,7 @@ test('missing or encrypted origin, changed ownership, marked copies and chat HTM
   expect((await request('x.html', '<p>hello</p>', sending)).status).toBe(204);
   (prisma.botFile.findFirst as jest.Mock).mockResolvedValue({ name: 'x.html', sizeBytes: null, fromEncryptedChat: true });
   expect((await request('x.html', '<p>hello</p>', drive)).status).toBe(204);
-  (prisma.botFile.count as jest.Mock).mockResolvedValue(1);
+  (prisma.$queryRaw as jest.Mock).mockResolvedValue([{ found: true }]);
   expect((await request('x.rtf', '{\\rtf text}', sending)).status).toBe(204);
   expect(enqueuePreview).not.toHaveBeenCalled();
   expect(previewRequest).not.toHaveBeenCalled();
