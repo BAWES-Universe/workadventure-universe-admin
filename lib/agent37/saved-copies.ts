@@ -203,13 +203,14 @@ async function onTheDatabaseClock(at: Date): Promise<Date> {
   return new Date(Math.round(at.getTime() + (ms - Date.now())));
 }
 
-/** Takes away every copy but the newest. A delete the bucket will not do is left to the next save, or to the Brick's purge. */
+/**
+ * Takes away every published copy but the newest. A delete the bucket will not do is left to the next save, or to the Brick's purge. The one older name is never
+ * deleted here: a server from before each save had its own name may write a newer copy there at any moment, and the bucket cannot be told to delete only what
+ * was looked at. An older copy left under it is not read (`legacyIsNewer`), and goes with the Brick (`deleteSavedCopy`).
+ */
 async function dropOlderCopies(botId: string): Promise<void> {
-  const published = await publishedCopies(botId);
-  if (published.length === 0) return;
   const { s3, bucket } = artifactBucket();
-  const legacy = (await legacyIsNewer(botId, published[published.length - 1])) ? [] : [legacyCopyKey(botId)];
-  for (const key of [...published.slice(0, -1), ...legacy]) {
+  for (const key of (await publishedCopies(botId)).slice(0, -1)) {
     await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), bounded()).catch(() => undefined);
   }
 }

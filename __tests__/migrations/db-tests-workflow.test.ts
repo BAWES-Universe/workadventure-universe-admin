@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
@@ -20,5 +21,14 @@ describe('the database tests workflow', () => {
 
   it.each(['__tests__/api/discover-listing-db.test.ts', '__tests__/api/computer-cold-db.test.ts', '__tests__/api/computer-cold-hold-guard-db.test.ts', '__tests__/migrations/artifact-facts.test.ts', '__tests__/api/brick-check-actions-db.test.ts', '__tests__/api/brick-check-context-db.test.ts', '__tests__/api/brick-check-records-db.test.ts', '__tests__/api/brick-items-db.test.ts', '__tests__/api/decisions-store-db.test.ts', '__tests__/api/library-db.test.ts', '__tests__/api/daily-publishing-db.test.ts', '__tests__/api/daily-publishing-access-db.test.ts', '__tests__/api/discover-browse-db.test.ts', '__tests__/api/discover-cases-db.test.ts', '__tests__/api/discover-measure-db.test.ts'])('runs %s', (file) => {
     expect(command).toContain(file);
+  });
+
+  it('runs every other database test in a second step, and finds them itself', () => {
+    const workflow = readFileSync(join(process.cwd(), '.github/workflows/db-tests.yml'), 'utf8');
+    expect(workflow).toContain('files=$(node scripts/other-db-tests.mjs)');
+    const found = execFileSync(process.execPath, ['scripts/other-db-tests.mjs'], { encoding: 'utf8' }).split('\n');
+    // Gated on the real database, built from the migrations, and never one the first step already runs
+    expect(found).toEqual(expect.arrayContaining(['__tests__/api/brick-db.test.ts', '__tests__/migrations/roles.test.ts', '__tests__/lib/bot-actions.test.ts']));
+    expect(found).not.toContain('__tests__/api/library-db.test.ts');
   });
 });

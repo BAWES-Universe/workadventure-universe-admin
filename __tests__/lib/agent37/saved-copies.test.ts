@@ -20,6 +20,8 @@ let failCopy = false;
 let purged = false;
 const writes = new Map<string, { botId: string; expiresAt: Date }>();
 let failDeletes = false;
+// What else reaches the bucket while a delete is on its way, where a test sets it
+let whileDeleting: ((key: string) => void) | null = null;
 let copyTimesOut = false;
 let failGet: false | 'unavailable' | 'bucket' = false;
 jest.mock('@/lib/db', () => ({
@@ -66,6 +68,7 @@ jest.mock('@/lib/artifact-storage', () => ({
         if (kind === 'DeleteObjectCommand') {
           deleteSignals.push(options?.abortSignal);
           if (failDeletes) throw new Error('bucket would not delete');
+          whileDeleting?.(command.input.Key);
           stored.delete(command.input.Key);
           return {};
         }
@@ -120,6 +123,7 @@ beforeEach(() => {
   purged = false;
   writes.clear();
   failDeletes = false;
+  whileDeleting = null;
   copyTimesOut = false;
   failGet = false;
 });
@@ -358,12 +362,11 @@ describe('the saved copy of a Brick computer’s files', () => {
     expect(savedText('bot-1')).toBe('newest');
   });
 
-  it('still reads a copy kept under the one older name, and takes it away once a newer one is published', async () => {
+  it('still reads a copy kept under the one older name, and reads the newer one once it is published', async () => {
     stored.set(legacyCopyKey('bot-1'), Buffer.alloc(COPY_OVERHEAD + 7));
     stored.set(legacyCopyKey('bot-10'), Buffer.from('another Brick whose id starts the same'));
     expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
     await storeSavedCopy('bot-1', webStream(archive));
-    expect(stored.has(legacyCopyKey('bot-1'))).toBe(false);
     expect(stored.has(legacyCopyKey('bot-10'))).toBe(true);
     expect((await savedCopyOf('bot-1'))?.bytes).toBe(archive.length);
   });
@@ -391,13 +394,26 @@ describe('the saved copy of a Brick computer’s files', () => {
     expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
   });
 
-  it('reads a copy saved under the old name after a roll back, and takes it away at the next save', async () => {
+  it('reads a copy saved under the old name after a roll back, until a newer save outranks it', async () => {
     await storeSavedCopy('bot-1', webStream(archive), at(1));
     saveUnderTheOldName('bot-1', 7, at(3));
     expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
     await storeSavedCopy('bot-1', webStream(archive), at(4));
-    expect(stored.has(legacyCopyKey('bot-1'))).toBe(false);
     expect((await savedCopyOf('bot-1'))?.bytes).toBe(archive.length);
+  });
+
+  it('keeps a copy an older server saves while the earlier ones are being taken away', async () => {
+    saveUnderTheOldName('bot-1', 3, at(0));
+    await storeSavedCopy('bot-1', webStream(archive), at(1));
+    whileDeleting = (key) => {
+      if (!key.startsWith('computer-saves/bot-1.v')) return;
+      whileDeleting = null;
+      saveUnderTheOldName('bot-1', 7, at(3));
+    };
+    await storeSavedCopy('bot-1', webStream(archive), at(2));
+    expect(whileDeleting).toBeNull();
+    expect(published('bot-1')).toHaveLength(1);
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
   });
 
   it('tells the names by the database’s clock, so a server whose own runs ahead does not beat the saves made after it', async () => {
