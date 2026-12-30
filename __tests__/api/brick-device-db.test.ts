@@ -21,6 +21,7 @@ import { claimSpeech, recordSpoken, redeemTicket, startTurn, turnIdOf, turnLive,
 import { reserveVoiceNote } from '@/lib/voice-note-turns';
 import { checkVoiceAllowance, voiceRepliesLeft } from '@/lib/voice-allowance';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
+import { saveMeterSettings } from '@/lib/meter';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 // Reserving a voice note opens the hearing key, and the database job sets no key of its own
@@ -662,6 +663,8 @@ run('linking a device to a person’s Bricks, in a real database', () => {
 
     it('a claim and the voice reply taken right after it are counted once, with no gap when the reply’s hold ends', async () => {
       const { owner, own, deviceId, seat, token } = await talking('salwa');
+      // Speech on Universe AI is refused until a super admin has set the month's limits, and each database test file sets what it needs
+      await saveMeterSettings({ speechCeilingSeconds: 1_000_000_000, speechMemberCeilingSeconds: 100_000_000 }, owner.id);
       const turn = spoken();
       await ticketFor(token, seat, turn);
       const turnId = turnIdOf(deviceId, seat, turn);
@@ -691,7 +694,9 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     });
 
     it('sound that was certainly not made does not cost them a spoken reply', async () => {
-      const { own, deviceId, seat, token } = await talking('jana');
+      const { owner, own, deviceId, seat, token } = await talking('jana');
+      // Speech on Universe AI is refused until a super admin has set the month's limits, and each database test file sets what it needs
+      await saveMeterSettings({ speechCeilingSeconds: 1_000_000_000, speechMemberCeilingSeconds: 100_000_000 }, owner.id);
       const turns = await Promise.all([spoken(), spoken()].map(async (turn) => {
         const turned = await redeemTicket(await ticketFor(token, seat, turn));
         if (!turned) throw new Error('no turn');
