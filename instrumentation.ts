@@ -24,6 +24,14 @@ export async function register() {
     } catch (error) {
       console.error("[Apps] Could not give older connections their kind:", error instanceof Error ? error.message : "unknown");
     }
+    // The rooms on the old outside map move to our own copy of it, once that copy is published (lib/old-map-move.ts).
+    // In the background: a failure here never holds up or takes down the server.
+    try {
+      const { startOldMapMove } = await import("./lib/old-map-move");
+      startOldMapMove();
+    } catch (error) {
+      console.error("[OldMap] Could not start the move:", error instanceof Error ? error.message : "unknown");
+    }
     // Code jobs look after themselves: one that outlives its deadline or its process is ended and its workspace deleted by this timer,
     // so nothing depends on another service remembering to ask. A failure here never takes the server down.
     try {
@@ -32,13 +40,6 @@ export async function register() {
     } catch (error) {
       console.error("[CodeJob] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
-    // Stored sign-ins of disconnected Apps that the App company has not removed yet are tried again by this timer.
-    try {
-      const { startAppAccountRemovalSweep } = await import("./lib/app-account-removal");
-      startAppAccountRemovalSweep();
-    } catch (error) {
-      console.error("[Apps] Could not start the sign-in removal sweep:", error instanceof Error ? error.message : "unknown");
-    }
     // What a Discover hold, release or an older Orbit running beside this one left half done is finished by this timer, so no listing waits for
     // somebody to read the check queue. A failure here never takes the server down.
     try {
@@ -46,6 +47,13 @@ export async function register() {
       startDiscoverSweep();
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
+    // Deleted files whose 30 days passed leave by this timer. A failure here never takes the server down.
+    try {
+      const { startDriveSweep } = await import("./lib/drive-trash");
+      startDriveSweep();
+    } catch (error) {
+      console.error("[Drive] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
     try {
       const { startDiscoverCaseAlerts } = await import("./lib/discover-case-alerts");
@@ -61,12 +69,20 @@ export async function register() {
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
-    // Who used a page's AI is kept for that day's limits only. A failure here never takes the server down.
+    // Decisions have their own clock. A delayed or unavailable check cannot delay publishing or the repair sweep.
     try {
-      const { startPageAiSweep } = await import("./lib/page-ai/sweep");
-      startPageAiSweep();
+      const { startDecisionRunner } = await import("./lib/decisions/runner");
+      startDecisionRunner();
+    } catch {
+      console.warn("[Decisions] runner_start_failed");
+    }
+    // The voice check's decision log rows older than the window a super admin chose are taken by this timer (an empty window keeps every row).
+    // A failure here never takes the server down.
+    try {
+      const { startVoiceSweep } = await import("./lib/voice-sweep");
+      startVoiceSweep();
     } catch (error) {
-      console.error("[PageAi] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+      console.error("[Voice] Could not start the log sweep:", error instanceof Error ? error.message : "unknown");
     }
     // The notes of Forgets a bot server reported go once they are an hour old, also when no later report comes
     try {

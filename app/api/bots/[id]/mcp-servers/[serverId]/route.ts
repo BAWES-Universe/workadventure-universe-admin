@@ -1,7 +1,6 @@
 import { clearAppCheckReferences } from '@/lib/brick-check-clear';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { Prisma } from '@prisma/client';
 import { getSessionUser } from '@/lib/auth-session';
 import { markToolReconnected, syncToolSignInNotices } from '@/lib/tool-signin';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
@@ -10,7 +9,7 @@ import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
 import { isAllowedServerUrl } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
-import { endApprovalsForServers, holdBricks } from '@/lib/bot-actions';
+import { endApprovalsForServers } from '@/lib/bot-actions';
 
 export const runtime = 'nodejs';
 
@@ -555,11 +554,9 @@ export async function DELETE(
 
     // A direct App and a connection grant both have a server id that a check may have used.
     await prisma.$transaction(async (tx) => {
-      await holdBricks(tx, Prisma.sql`${botId}`);
       await clearAppCheckReferences(tx, [{ id: serverId, botId }]);
       if (existing.connectionId) await endApprovalsForServers(tx, [serverId]);
-      // Gone already when the Brick was deleted while this waited for it
-      await tx.botMcpServer.deleteMany({ where: { id: serverId } });
+      await tx.botMcpServer.delete({ where: { id: serverId } });
     });
 
     // A card about a connection that is gone has nothing left to reconnect (game #1819)

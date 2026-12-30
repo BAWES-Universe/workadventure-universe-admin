@@ -5,6 +5,8 @@
  * Super admins are defined via the SUPER_ADMINS environment variable.
  */
 
+const foldCapitals = (value: string) => value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+
 /**
  * Check if an email address belongs to a super admin
  * @param email - The email address to check (can be null)
@@ -20,15 +22,13 @@ export function isSuperAdmin(email: string | null): boolean {
     return false;
   }
 
-  // Parse comma-separated list, trim whitespace, and convert to lowercase for comparison
+  // Parse comma-separated list, trim whitespace, and fold capitals for comparison
   const superAdminEmails = superAdminsEnv
     .split(',')
-    .map((email) => email.trim().toLowerCase())
+    .map((email) => foldCapitals(email.trim()))
     .filter((email) => email.length > 0);
 
-  // Case-insensitive comparison
-  const normalizedEmail = email.trim().toLowerCase();
-
-  return superAdminEmails.includes(normalizedEmail);
+  // Only A to Z are folded, and nothing is trimmed off the account's address
+  return superAdminEmails.includes(foldCapitals(email));
 }
 

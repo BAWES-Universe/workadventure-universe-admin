@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
-import { openedInvitationRows } from '@/lib/email-invitee';
 
 // GET /api/memberships/invitations - Get current user's pending invitations
 export async function GET(request: NextRequest) {
@@ -42,11 +41,8 @@ export async function GET(request: NextRequest) {
       orderBy: { invitedAt: 'desc' },
     });
 
-    // Ones opened from an email read the same
-    const all = [...invitations, ...(await openedInvitationRows(sessionUser.id))].sort((a, b) => b.invitedAt.getTime() - a.invitedAt.getTime());
-
     // A universe invitation (#314) names its roles by id: send their names and colours, highest first
-    const roleIds = [...new Set(all.flatMap((invitation) => invitation.roleIds))];
+    const roleIds = [...new Set(invitations.flatMap((invitation) => invitation.roleIds))];
     const roles = roleIds.length
       ? await prisma.role.findMany({
           where: { id: { in: roleIds } },
@@ -55,7 +51,7 @@ export async function GET(request: NextRequest) {
         })
       : [];
     return NextResponse.json({
-      invitations: all.map((invitation) => ({
+      invitations: invitations.map((invitation) => ({
         ...invitation,
         roles: roles
           .filter((role) => invitation.roleIds.includes(role.id))

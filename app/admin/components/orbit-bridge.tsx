@@ -15,7 +15,6 @@ import {
   type OrbitBridgeAckError,
   type OrbitBridgeReady,
   type OrbitCheckLinks,
-  type OrbitEmailInvitationSettled,
   type OrbitEventTopic,
   type OrbitHistoryStep,
   type OrbitInvitePerson,
@@ -35,16 +34,12 @@ export type OrbitRefreshEventDetail = { topic: OrbitEventTopic };
 /** What the game said about this visit (in `orbit-bridge-init`), for the one thing Orbit tells the game. */
 let gameVisit: { roomRevision: string; capabilities: string[]; maxNameLength?: number } | null = null;
 
-/** The emailed invitation was looked up before the game had said which visit this is: it hears so when it does. */
-let emailInvitationSettled = false;
-
 const gameVisitListeners = new Set<() => void>();
 
 function setGameVisit(visit: typeof gameVisit) {
   // The game's answers about links belong to its visit: a new room or connection asks again.
   if (visit?.roomRevision !== gameVisit?.roomRevision) forgetLinkAnswers();
   gameVisit = visit;
-  if (visit && emailInvitationSettled) emailInvitationLookedUp();
   gameVisitListeners.forEach((listener) => listener());
 }
 
@@ -70,8 +65,7 @@ function postToGame(
     | OrbitOpenLink
     | OrbitOpenArtifact
     | OrbitOpenArtifactsList
-    | OrbitHistoryStep
-    | OrbitEmailInvitationSettled,
+    | OrbitHistoryStep,
   capability: string,
 ): boolean {
   if (!gameVisit?.capabilities.includes(capability) || !isInsideFrame()) return false;
@@ -98,15 +92,6 @@ export function messageInGame(uuid: string, name: string, chatId: string): boole
 /** Tells the game how many steps Orbit's pages have added to the tab's history, in a game that walks back over them. */
 function tellGameHistoryStep(step: number) {
   postToGame((roomRevision) => ({ type: 'orbit-history', version: ORBIT_BRIDGE_VERSION, roomRevision, step }), 'history');
-}
-
-/**
- * Tells the game that the emailed invitation it opened Orbit on was looked up and its answer shows, so it does not open
- * it again. Not for a lookup that failed. Nothing is sent outside the game, or to a game that doesn't listen for it.
- */
-export function emailInvitationLookedUp() {
-  emailInvitationSettled = gameVisit === null;
-  postToGame((roomRevision) => ({ type: 'orbit-email-invitation-settled', version: ORBIT_BRIDGE_VERSION, roomRevision }), 'email-invitation');
 }
 
 /** How long Orbit waits for the game to say which links it can show before leaving them to open a new tab. */

@@ -33,7 +33,6 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/universes/[id]/visitors', title: 'Visitors', parent: '/admin/universes/[id]' },
   { pattern: '/admin/universes/[id]/members', title: 'Members', parent: '/admin/universes/[id]' },
   { pattern: '/admin/universes/[id]/members/[userId]', title: 'Member', parent: '/admin/universes/[id]/members' },
-  { pattern: '/admin/universes/[id]/emoji', title: 'Emojis', parent: '/admin/universes/[id]' },
   { pattern: '/admin/universes/[id]/roles', title: 'Roles & permissions', parent: '/admin/universes/[id]' },
   { pattern: '/admin/universes/[id]/roles/[roleId]', title: 'Role', parent: '/admin/universes/[id]/roles' },
   { pattern: '/admin/worlds/new', title: 'New world', parent: '/admin/universes' },
@@ -46,7 +45,6 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/rooms/[id]/visitors', title: 'Visitors', parent: '/admin/rooms/[id]' },
   { pattern: '/admin/stars', title: 'Stars', parent: '/admin/you' },
   { pattern: '/admin/memberships', title: 'Memberships', parent: '/admin/you' },
-  { pattern: '/admin/invitations/email', title: 'Invitation', parent: '/admin/you' },
   { pattern: '/admin/invitations/[id]', title: 'Invitation', parent: '/admin/you' },
 
   // Space: explore
@@ -61,6 +59,8 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/templates/categories/[id]', title: 'Category', parent: '/admin/templates' },
   { pattern: '/admin/templates/templates/new', title: 'New template', parent: '/admin/templates' },
   { pattern: '/admin/templates/templates/[id]', title: 'Template', parent: '/admin/templates' },
+  { pattern: '/admin/templates/maps', title: 'Maps', parent: '/admin/templates' },
+  { pattern: '/admin/templates/maps/guide', title: 'Good maps', parent: '/admin/templates/maps' },
   { pattern: '/admin/templates/maps/new', title: 'New map', parent: '/admin/templates' },
   { pattern: '/admin/templates/maps/[id]', title: 'Map', parent: '/admin/templates' },
 
@@ -96,10 +96,10 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/discover/cases', title: 'Pages on Discover', parent: '/admin' },
   { pattern: '/admin/library-reports', title: 'Library reports', parent: '/admin' },
   { pattern: '/admin/brick-reports/[id]', title: 'Brick reports', parent: '/admin/brick-reports' },
+  { pattern: '/admin/brick-reports/report/[number]', title: 'Brick reports', parent: '/admin/brick-reports' },
   { pattern: '/admin/ai-providers', title: 'Universe AI', parent: '/admin' },
   // The one-time setup of Universe's GitHub App (game #2041): a super admin opens it once and presses Create on GitHub
   { pattern: '/admin/github-app', title: 'GitHub for Universe', parent: '/admin' },
-  { pattern: '/admin/invitation-emails', title: 'Invitation emails', parent: '/admin' },
   { pattern: '/admin/ai-providers/new', title: 'New provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/usage', title: 'AI usage', parent: '/admin/ai-providers' },
   { pattern: '/admin/checks', title: 'Automatic checks', parent: '/admin' },

@@ -91,12 +91,17 @@ export default function TemplatesAdminPage() {
         context={<span className="text-sm text-muted-foreground">Ready-made rooms and maps to start a room from. Each template has one or more maps to choose from.</span>}
         actions={
           isSuperAdmin ? (
-            <Button asChild className="h-11">
-              <Link href="/admin/templates/categories/new">
-                <Plus className="mr-2 h-4 w-4" />
-                New category
-              </Link>
-            </Button>
+            <>
+              <Button asChild variant="outline" className="h-11">
+                <Link href="/admin/templates/maps">Maps people can pick</Link>
+              </Button>
+              <Button asChild className="h-11">
+                <Link href="/admin/templates/categories/new">
+                  <Plus className="mr-2 h-4 w-4" />
+                  New category
+                </Link>
+              </Button>
+            </>
           ) : undefined
         }
       />
