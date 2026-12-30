@@ -67,6 +67,8 @@ export default function DevicesPage() {
         return response.ok;
       } catch {
         setMessage('You seem to be offline. Try again.');
+        // It may have been saved with the answer lost: read before anything is changed again
+        await reload();
         return false;
       }
     },

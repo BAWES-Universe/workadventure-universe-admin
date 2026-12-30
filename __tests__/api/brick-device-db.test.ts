@@ -717,6 +717,28 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       expect(await prisma.voiceReplyUse.count({ where: { botId: own } })).toBe(0);
     });
 
+    it('a voice reply asked for late, after nothing was made, takes none of theirs', async () => {
+      const { own, deviceId, seat, token } = await talking('hind');
+      const turns = await Promise.all([spoken(), spoken()].map(async (turn) => {
+        const turned = await redeemTicket(await ticketFor(token, seat, turn));
+        if (!turned) throw new Error('no turn');
+        return { turnId: turnIdOf(deviceId, seat, turn), userId: turned.person.uuid };
+      }));
+      const { userId } = turns[0];
+      const left = async () => (await voiceRepliesLeft(own, { userId }))?.left;
+      const all = await left();
+
+      // The bot server stopped waiting and said nothing was made; its ask for the reply arrives only then. With and without a claim
+      expect(await claim(turns[0].turnId)).toBe(true);
+      for (const { turnId } of turns) {
+        expect(await spokenAs({ turnId, seconds: 0, payer: 'universe-ai' })).toBe(true);
+        expect((await checkVoiceAllowance(own, { userId, turnId })).allowed).toBe(false);
+        expect(await spokenAs({ turnId, seconds: 0, payer: 'universe-ai' })).toBe(true);
+      }
+      expect(await left()).toBe(all);
+      expect(await prisma.voiceReplyUse.count({ where: { botId: own } })).toBe(0);
+    });
+
     it('a claim taken back before it arrives is spent, and nothing is ever booked for it', async () => {
       const { owner, deviceId, seat, token } = await talking('hadi');
       const turn = spoken();
