@@ -49,7 +49,7 @@ import { listReadyMadeForPerson } from '@/lib/app-adapter/ready-made';
 import { GET as startSignIn } from '@/app/api/me/apps/[connectionId]/sign-in/route';
 import { GET as startBrickSignIn } from '@/app/api/bots/[id]/mcp-servers/[serverId]/oauth/start/route';
 import { createBrick } from '@/lib/brick-create';
-import { changeCatalogEntry, listCatalogForAdmin, removeCatalogEntry } from '@/lib/app-catalog';
+import { addCatalogEntry, catalogEntrySchema, changeCatalogEntry, listCatalogForAdmin, removeCatalogEntry } from '@/lib/app-catalog';
 import { beginConnectionSignIn } from '@/lib/app-connections';
 import { GET as signInReturn } from '@/app/api/oauth/mcp-callback/route';
 
@@ -809,6 +809,39 @@ run('an App with its own sign-in, in a real database', () => {
     expect((await demandReport(30)).apps.map((app) => app.key)).not.toContain(KEY);
     appAnswers();
     expect((await turnOn()).body.on).toBe(true);
+  });
+
+  it('lets the key be added to our own list after an off saved before anything was set up', async () => {
+    const link = `https://own.${tag}.example/mcp`;
+    // The test's key has an underscore, which a key typed on our own list may not: it is set after the form's check
+    const add = () => addCatalogEntry({ ...catalogEntrySchema.parse({ key: 'own', name: `Own ${tag}`, blurb: 'Our own', serverUrl: link, authType: 'none' }), key: KEY });
+    // A first save is still asking the address: one that started after the off, and one that started before it
+    for (const offFirst of [true, false]) {
+      await prisma.appCatalogEntry.deleteMany({ where: { key: KEY } });
+      if (offFirst) await save({ on: false });
+      appAnswers();
+      const answers = mockApp.getMockImplementation()!;
+      let other: (() => Promise<unknown>) | null = async () => {
+        if (!offFirst) await save({ on: false });
+        expect(await add()).toMatchObject({ key: KEY, serverUrl: link });
+      };
+      mockApp.mockImplementation(async (url: string, init?: unknown) => {
+        const now = other;
+        other = null;
+        await now?.();
+        return answers(url, init);
+      });
+      expect(await turnOn()).toEqual({ status: 422, body: expect.objectContaining({ code: 'changed' }) });
+      expect((await listCatalogForAdmin()).filter((row) => row.key === KEY)).toHaveLength(1);
+      expect(await entry()).toMatchObject({ ownSignIn: false, serverUrl: link });
+    }
+    // An App that has, or had, its own sign-in keeps its key
+    await prisma.appCatalogEntry.deleteMany({ where: { key: KEY } });
+    appAnswers();
+    await turnOn();
+    await save({ on: false });
+    expect(await add()).toBe('taken');
+    expect(await entry()).toMatchObject({ ownSignIn: true, serverUrl: ADDRESS });
   });
 
   it('answers as if it did not exist while the ready-made Apps are off', async () => {
