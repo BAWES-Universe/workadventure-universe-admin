@@ -14,7 +14,7 @@ async function main() {
     try {
       Object.assign(globalThis, { prisma });
       process.env.DATABASE_URL = db.url;
-      const { workCardCommand: send, readWorkRecord, deleteWorkRecord, listOpenWork, stopWork } = await import('@/lib/brick-work-cards');
+      const { workCardCommand: send, readWorkRecord, deleteWorkRecord, listOpenWork, stopWork, askMoreForWork } = await import('@/lib/brick-work-cards');
       const { workCommand } = await import('@/lib/brick-work-contract');
       const ownerId = randomUUID(), fromId = randomUUID(), toId = randomUUID(), guest = randomUUID();
       const userId = 'case-owner', email = `${ownerId}@example.test`, matrixUserId = '@maker:example.test', matrixChatId = matrixUserId, roomId = '!home:example.test';
@@ -394,6 +394,18 @@ async function main() {
       const pinned = await start();
       await mustFail({ ...model(pinned), route: { ...route, account: route.provider, source: 'provider' } });
       await receipt('usage');
+      // The card says which limit stopped it: everything is used up here, so chat is held too
+      const askOpen = (what: string) => prisma.meterRequest.findMany({ where: { personId: ownerId, what, answeredAt: null }, select: { askedByBrickId: true } });
+      const whole = (await readWorkRecord(ownerId, pinned.id))!;
+      assert.equal(whole.replies, 0);
+      assert.equal(whole.ownKey, false);
+      assert.deepEqual({ ...whole.usedUp, resumesAt: typeof whole.usedUp?.resumesAt }, { limit: 'replies', resumesAt: 'string', canAsk: true, asked: false });
+      assert(!('admitted' in whole) && !('attempts' in whole), 'the running claim is never sent to a screen');
+      assert.equal(await askMoreForWork(guest, pinned.id), null, 'another person cannot ask through it');
+      assert.equal(await askMoreForWork(ownerId, pinned.id), true);
+      assert.equal(await askMoreForWork(ownerId, pinned.id), true, 'a second tap is the same ask');
+      assert.deepEqual(await askOpen('replies'), [{ askedByBrickId: fromId }]);
+      assert.equal((await readWorkRecord(ownerId, pinned.id))!.usedUp?.asked, true);
       await prisma.bot.update({ where: { id: toId }, data: { aiProviderRef: askRoute.provider } });
       const held = await start();
       await mustFail(model(held));
@@ -402,7 +414,13 @@ async function main() {
       await mustPass({ ...model(own), route: askRoute });
       await mustPass({ ...end(own), route: askRoute });
       await receipt(null);
+      const onKey = (await readWorkRecord(ownerId, own.id))!;
+      assert.deepEqual([onKey.replies, onKey.ownKey, onKey.usedUp], [0, true, undefined]);
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
+      // Room again: nothing is used up and there is nothing to ask for
+      assert.equal((await readWorkRecord(ownerId, pinned.id))!.usedUp, undefined);
+      assert.equal(await askMoreForWork(ownerId, pinned.id), false);
+      await prisma.meterRequest.deleteMany({ where: { personId: ownerId } });
       // The calls a job already made never hold its own next try back from the share, as for a goal or task
       const { getBrickLimits } = await import('@/lib/bot-limits');
       const share = Math.max(1, Math.floor((fairUsage.signedIn * (await getBrickLimits()).goalsShare) / 100));
@@ -414,6 +432,12 @@ async function main() {
       await mustPass(model(again));
       await mustPass(end(again));
       await receipt(null);
+      // What the card counts is this job's replies from the allowance: not a failed call, not one its own key paid for
+      await prisma.botsAiUsage.createMany({ data: [
+        { botId: toId, providerId: route.provider, talkedPersonId: ownerId, channel: 'task', brickRunId: again.id, error: true },
+        { botId: toId, providerId: askRoute.provider, talkedPersonId: ownerId, channel: 'task', brickRunId: again.id, keyOwnerId: ownerId },
+      ] });
+      assert.equal((await readWorkRecord(ownerId, again.id))!.replies, share);
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
 
       if (db.kind === 'postgres') {
@@ -502,9 +526,16 @@ async function main() {
       const next = await start();
       await mustFail(model(next));
       await receipt('usage');
+      // Only the share for goals and tasks is used up: the ask is for that, so a chat reply does not close it
+      assert.equal((await readWorkRecord(ownerId, next.id))!.usedUp?.limit, 'tasks');
+      assert.equal(await askMoreForWork(ownerId, next.id), true);
+      const { closeRepliesAsk } = await import('@/lib/reply-limits');
+      await closeRepliesAsk(ownerId, new Date());
+      assert.deepEqual(await askOpen('tasks'), [{ askedByBrickId: fromId }]);
       await prisma.brickWorkCard.update({ where: { id: halted.id }, data: { heldUntil: new Date(0) } });
       const after = await start();
       await mustPass(model(after));
+      assert.deepEqual(await askOpen('tasks'), [], 'a job starting shows the share has room again');
       await mustPass(end(after));
       await receipt(null);
       // A stopped run hands its place back without waiting for the lease: only that run, and the outcome is still sent once
