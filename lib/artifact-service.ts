@@ -1367,7 +1367,8 @@ async function moveFiles(
         // `updatedAt` is only ever written as it was read (publishing and unpublishing are not edits): an edit made meanwhile must keep its own time
         // What this write names as before (the published version, who may ask for changes) is checked too: a request that lands over another's change
         // would otherwise report as its own what the other one did, and the answer is read again
-        where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}) },
+        // A write of the name choice also lands only on the choice it was decided against: one saved while the files were copied stands
+        where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}), ...(data.nameOnLink === undefined ? {} : { nameOnLink: artifact.nameOnLink }) },
         data,
       });
       if (moved.count !== 1) {

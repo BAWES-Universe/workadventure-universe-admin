@@ -1233,6 +1233,30 @@ describe('artifacts', () => {
       expect((await page(id)).byName).toBeNull();
     });
 
+    it.each(['me', 'chat'])('keeps a name choice saved while the files of a page being shared as %s are moved', async (openScope) => {
+      // A private page needs Orbit's own address to be served from
+      const before = process.env.NEXT_PUBLIC_API_URL;
+      process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example';
+      try {
+        const made = await makeApp();
+        const id = made.artifact.id;
+        // Open by its link with no choice yet, showing every change: sharing it another way moves its files
+        await sharing(id, { openScope: 'link' });
+        const step = fakePrisma.$transaction;
+        const spy = jest.spyOn(fakePrisma, '$transaction').mockImplementationOnce(async (fn: unknown) => {
+          // Another window turns the name on while the first one is still copying
+          expect((await sharing(id, { nameOnLink: true })).status).toBe(200);
+          return step(fn as never);
+        });
+        expect((await sharing(id, { openScope })).status).toBe(200);
+        spy.mockRestore();
+        expect(db.artifacts.find((a) => a.id === id)).toMatchObject({ openScope, followsLatest: false, nameOnLink: true });
+      } finally {
+        if (before === undefined) delete process.env.NEXT_PUBLIC_API_URL;
+        else process.env.NEXT_PUBLIC_API_URL = before;
+      }
+    });
+
     it('keeps a page that was published before nameless when its link is opened again, until its owner turns the name on', async () => {
       const made = await makeApp();
       const id = made.artifact.id;
