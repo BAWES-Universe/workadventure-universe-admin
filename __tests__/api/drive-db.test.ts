@@ -188,6 +188,11 @@ run('the Drive', () => {
     await set(older, { textState: 'none', textChars: 0 });
     await set(newer, { bucket: null, fileId: null, url: 'https://example.test/poster.pdf' });
     expect(await extra()).toBe(0);
+    // Only the older one has a file review
+    await set(newer, { bucket: (await prisma.botFile.findUniqueOrThrow({ where: { id: older } })).bucket, fileId: older, url: null });
+    expect(await extra()).toBe(1);
+    await prisma.fileReview.create({ data: { botId: brickId, personId: people.sara.id, botFileId: older, fileName: 'poster.pdf', fileBytes: 500, fileSig: hash('e'), title: 'Poster' } });
+    expect(await extra()).toBe(0);
     await prisma.botFile.deleteMany({ where: { id: { in: [older, newer] } } });
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
   });
