@@ -8,7 +8,7 @@ import { withinLimits } from './limits';
 import { holdOwnBricks, lockDevice, seatsOf, type SeatView } from './seats';
 import { tellLinked } from './told';
 import { mintToken, takeChallenge } from './tokens';
-import { FIRMWARE_MAX, MAX_WRONG_TRIES, MODEL_MAX, PAIRING_LIFE_MS, POLL_SECONDS } from './values';
+import { firmwareText, MAX_WRONG_TRIES, MODEL_MAX, PAIRING_LIFE_MS, POLL_SECONDS } from './values';
 
 /**
  * Linking a device (device link contract v2.2, part 4; a device grant as in RFC 8628, with a key made on the device).
@@ -59,7 +59,7 @@ export async function startPairing(
 ): Promise<Started | Refusal> {
   const read = readPublicKey(input.publicKey);
   const model = plain(input.model, MODEL_MAX);
-  const firmwareVersion = plain(input.firmwareVersion, FIRMWARE_MAX);
+  const firmwareVersion = firmwareText(input.firmwareVersion);
   if (!read || input.algorithm !== ALGORITHM || !model || !firmwareVersion || typeof input.challenge !== 'string') return badRequest;
   if (!signedBy(read.key, 'start', [input.challenge, read.text, model, firmwareVersion], input.signature)) return deviceRefused;
   if (!(await withinLimits([['start', read.text], ['deviceAddress', input.address]], now))) return tooMany;
@@ -118,6 +118,19 @@ export function nameOnDevice(name: string | null | undefined, pairingId: string,
   return `account ${[0, 1, 2, 3].map((i) => CODE_LETTERS[parseInt(digest.slice(i * 2, i * 2 + 2), 16) % CODE_LETTERS.length]).join('')}`;
 }
 
+/**
+ * An approval stands only while every picked Brick is still its owner's: what both screens showed is what gets linked,
+ * or nothing. When one has gone the link ends, so the device and the phone both say so. True when this ended it.
+ */
+async function endIfPickGone(pairing: BrickDevicePairing): Promise<boolean> {
+  if (pairing.state !== 'approved' || !pairing.claimedById) return false;
+  const still = await prisma.bot.count({ where: { id: { in: pairing.botIds }, ownerId: pairing.claimedById, roomId: null, deletedAt: null } });
+  if (still === pairing.botIds.length) return false;
+  // Only the pick that was looked at: one made since is left for the next ask
+  const { count } = await prisma.brickDevicePairing.updateMany({ where: { id: pairing.id, state: 'approved', botIds: { equals: pairing.botIds } }, data: { state: 'ended' } });
+  return count === 1;
+}
+
 export type DeviceState =
   | { state: 'show_code' }
   | { state: 'confirm'; owner: string; bricks: { name: string; look: string | null }[]; approval: string }
@@ -131,11 +144,14 @@ export async function pairingState(deviceCode: unknown, now: Date = new Date()):
   if (pairing.state === 'open' || pairing.state === 'claimed') return { state: 'show_code' };
   if (pairing.state === 'linked') return { state: 'linked' };
   if (pairing.state !== 'approved' || !pairing.claimedById) return { state: 'ended' };
+  if (await endIfPickGone(pairing)) return { state: 'ended' };
   const [owner, bots] = await Promise.all([
     prisma.user.findUnique({ where: { id: pairing.claimedById }, select: { name: true } }),
     prisma.bot.findMany({ where: { id: { in: pairing.botIds }, ownerId: pairing.claimedById, roomId: null, deletedAt: null }, select: { id: true, name: true, characterTextureId: true } }),
   ]);
-  if (!owner || bots.length === 0) return { state: 'ended' };
+  if (!owner) return { state: 'ended' };
+  // Picked again while this was read: the next ask shows the new pick
+  if (bots.length !== pairing.botIds.length) return { state: 'show_code' };
   const bricks = pairing.botIds.flatMap((id) => bots.filter((bot) => bot.id === id)).map((bot) => ({ name: bot.name, look: bot.characterTextureId }));
   return { state: 'confirm', owner: nameOnDevice(owner.name, pairing.id, pairing.claimedById), bricks, approval: approvalOf(pairing) };
 }
@@ -179,7 +195,10 @@ export async function confirmPairing(
     const owner = await tx.user.findUnique({ where: { id: ownerId }, select: { id: true, email: true, isGuest: true } });
     if (!owner || owner.isGuest || !mayLinkDevice(owner)) return null;
     // Every picked Brick must still be theirs: what the screen showed is what gets linked, or nothing
-    if (row.botIds.length === 0 || !row.botIds.every((id) => owned.has(id))) return null;
+    if (row.botIds.length === 0 || !row.botIds.every((id) => owned.has(id))) {
+      await tx.brickDevicePairing.update({ where: { id: row.id }, data: { state: 'ended' } });
+      return null;
+    }
 
     const before = await tx.brickDevice.findUnique({ where: { publicKey: row.publicKey }, select: { id: true, ownerId: true, linkNumber: true, revokedAt: true } });
     if (before && before.revokedAt === null) return null;
@@ -263,6 +282,8 @@ export async function pairingStatus(who: Linker, secret: unknown, now: Date = ne
     // Closed before it is read again: a press still under way is either waited for and seen, or finds it closed
     await prisma.brickDevicePairing.updateMany({ where: { id: pairing.id, state: { in: ['claimed', 'approved'] } }, data: { state: 'ended' } });
     pairing = await prisma.brickDevicePairing.findUnique({ where: { id: pairing.id } });
+  } else if (await endIfPickGone(pairing)) {
+    pairing = await prisma.brickDevicePairing.findUnique({ where: { id: pairing.id } });
   }
   return pairing ? shownView(prisma, pairing) : badCode;
 }
@@ -280,6 +301,8 @@ export async function sendDigits(who: Linker, secret: unknown, code: unknown, no
     const pairing = await tx.brickDevicePairing.findUnique({ where: { id: found.id } });
     if (!theirs(pairing, who.id, now)) return badCode;
     if (!sameText(pairing.codeDigest, digestOf(`${secret}:${code}`))) {
+      // A finished link stays as it finished, whatever is typed late
+      if (pairing.state === 'linked' || pairing.state === 'refused') return badCode;
       const wrongTries = pairing.wrongTries + 1;
       await tx.brickDevicePairing.update({ where: { id: pairing.id }, data: { wrongTries, ...(wrongTries >= MAX_WRONG_TRIES ? { state: 'ended' } : {}) } });
       return badCode;

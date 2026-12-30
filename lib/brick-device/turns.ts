@@ -67,7 +67,8 @@ export async function startTurn(input: { token: unknown; seat: unknown; turn: un
     await tx.brickDeviceTurn.upsert({
       where,
       create: { deviceId: held.deviceId, ownerId: held.ownerId, turn, seatId: seat, botId, linkNumber: held.linkNumber, contentHash, seconds, createdAt: now, ...issued },
-      update: issued,
+      // Asked again, it is kept from now: a sweep never removes a turn whose ticket is still good or was just taken
+      update: { ...issued, createdAt: now },
     });
     return { ok: true, ticket, expiresAt, longestSeconds };
   });

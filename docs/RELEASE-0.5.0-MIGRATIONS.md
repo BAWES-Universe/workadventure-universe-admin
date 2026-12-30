@@ -627,6 +627,8 @@ the statements it sends keep working against the new columns, which are all null
 
 `20261227145000_brick_run_told_event` adds two nullable columns to `brick_item_runs` (`told_event_id`, `headline`; no rewrite, no row changes) under a 5 s lock timeout. An older Orbit leaves them empty. On a timeout run `prisma migrate resolve --rolled-back 20261227145000_brick_run_told_event` and deploy again.
 
+`20261229100000_brick_devices` creates the tables for linked devices. Its foreign keys take a lock on `users` and on `bots`, and its trigger one on `bots`, under a 5 s lock timeout. An older Orbit knows none of the new tables. On a timeout run `prisma migrate resolve --rolled-back 20261229100000_brick_devices` and deploy again.
+
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
 
 The release before looks Brick memory, Forgets and files up by email, so once this migration has run it no longer finds them and may write them again under the email. Stop the old bot servers before Orbit deploys, then deploy Orbit and the game right after, and do not start an old bot server again: one that runs after this migration cannot bring back what it remembered about people who have no account and are known by email, and what it saves about them next takes the place of what was there. If the new Orbit does not come up, fix forward and redeploy it: do not leave the old one serving. After the deploy, check that no old Orbit instance is still running. Until then, do not use a Brick's Forget.

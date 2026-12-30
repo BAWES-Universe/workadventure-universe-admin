@@ -57,6 +57,8 @@ export async function speechReserved(tx: Tx, input: { personKey: string | null; 
     const [kept, unkept] = await Promise.all([tx.voiceReplyUse.aggregate({ _sum: { seconds: true }, where }), tx.voiceReplyUse.count({ where: { ...where, seconds: null } })]);
     return (kept._sum.seconds ?? 0) + unkept * replySeconds;
   };
+  // A device's claim counts only once a reply's hold would have ended. The bot server claims first, takes the voice reply right
+  // after and makes sound only once it has it, so that reply's hold covers the claim until then; counted sooner, it would be twice.
   const unreported: Prisma.BrickDeviceTurnWhereInput = {
     speechPayer: 'universe-ai',
     spokenSeconds: null,

@@ -5,7 +5,7 @@ import { badRequest, deviceRefused, oldFirmware, staleChallenge, tooMany, type R
 import { withinLimits } from './limits';
 import { endDevice, lockDevice, seatsOf, type SeatView } from './seats';
 import { tellCopied } from './told';
-import { CHALLENGE_LIFE_MS, FIRMWARE_MAX, LAST_SEEN_EXACT_MS, TOKEN_LIFE_MS } from './values';
+import { CHALLENGE_LIFE_MS, firmwareText, LAST_SEEN_EXACT_MS, TOKEN_LIFE_MS } from './values';
 
 /**
  * The key a linked device holds (contract parts 5 and 6). It grants nothing by itself: Orbit keeps its digest, and when
@@ -72,7 +72,7 @@ export async function signIn(
   now: Date = new Date(),
 ): Promise<SignedIn> {
   const read = readPublicKey(input.publicKey);
-  const version = typeof input.firmwareVersion === 'string' && /^[\x21-\x7e]+$/.test(input.firmwareVersion) && input.firmwareVersion.length <= FIRMWARE_MAX ? input.firmwareVersion : null;
+  const version = firmwareText(input.firmwareVersion);
   if (!read || !version || typeof input.challenge !== 'string' || !isDeviceSecret(input.secret) || !isDigest(input.nextDigest)) return badRequest;
   const given = digestOf(input.secret);
   const next = input.nextDigest;

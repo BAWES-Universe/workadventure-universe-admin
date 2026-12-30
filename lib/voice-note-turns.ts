@@ -465,7 +465,7 @@ async function hearingFor(turn: VoiceNoteTurn, adapters: Set<string>): Promise<N
   // be asked again, never given up on
   const now =
     turn.scope === 'bot'
-      ? await botHearing(turn.botId!, adapters).catch((error: unknown) => {
+      ? await botHearing(turn.botId!, adapters, { noStandIn: !!turn.deviceId }).catch((error: unknown) => {
           if (error instanceof BotSettingsError && error.status === 404) return null;
           throw error;
         })
