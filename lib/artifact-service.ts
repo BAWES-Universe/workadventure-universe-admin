@@ -7,6 +7,7 @@ import { findUserByIdentifier } from '@/lib/user-identifier';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ensurePicture, PICTURE_KEY, pictureKeyFor } from '@/lib/artifact-picture';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { retryOnDeadlock } from '@/lib/deadlock';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { recordPublish, wasShown, zoneOf, type PublishEvent } from '@/lib/daily-publishing/record';
 import { keepTies, reconcileWork } from '@/lib/daily-publishing/reconcile';
@@ -1574,7 +1575,10 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
   requireOwner(artifact, who);
   // While this page is still there to compare with: a copy of it is not new work because it is gone
   if (who.userId !== null) await reconcileWork(who.userId, ctx.files, artifact.id, true);
-  const keys = await prisma.$transaction(async (tx) => {
+  // The deletion holds the page's row and its item's lock, then updates the pages that are copies of it; a collection that selects the page and
+  // one of those copies takes their rows in the other order. The database ends one of the two in a deadlock: when it is this one, nothing was
+  // written, and the whole deletion is made again (a few times at most).
+  const keys = await retryOnDeadlock(() => prisma.$transaction(async (tx) => {
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');
     const versions = await tx.artifactVersion.findMany({ where: { artifactId: artifact.id } });
@@ -1593,7 +1597,7 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
     // Last, after every other lock this takes: the publisher's row is only read by the key
     if (who.userId !== null) await keepTies(tx, who.userId, versions);
     return keysOf(versions);
-  });
+  }));
   await removeFiles(ctx, keys);
   return { deleted: true };
 }
@@ -1682,12 +1686,15 @@ export interface PublicView {
  * with nothing published is not available. One answer for every other case (not there, run out, shared only with its
  * chat, a published version that is gone), so the page tells nobody which of them it is.
  */
-export async function openByLink(id: string, ctx: Context = defaultContext()): Promise<PublicView> {
+export async function openByLink(id: string, ctx: Context = defaultContext(), version: number | null = null): Promise<PublicView> {
   const { files, now } = ctx;
   pruneSometimes(ctx);
   const artifact = await loadArtifact(id, now);
   if (!isOpenByLink(artifact)) throw new ArtifactError('not_found', 404, 'No such artifact.');
   const shown = shownTo(artifact, { userId: null, inChat: false });
+  // A link that names a version (a Discover card, which was approved at that version) opens that version or nothing: the version the link shows
+  // is never swapped for it, and no other version is ever reachable this way. The same answer as any other link that is not available.
+  if (version !== null && version !== shown.number) throw new ArtifactError('not_found', 404, 'No such artifact.');
   return viewOfVersion(artifact, shown, await findShown(artifact, shown), files);
 }
 
