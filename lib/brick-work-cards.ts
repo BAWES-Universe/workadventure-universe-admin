@@ -184,7 +184,10 @@ async function roomSettings(db: Tx | typeof prisma) {
 
 async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
   if (!await boundRoute(tx, row.ownerId, row.toId, route)) return 'access';
-  if (row.toRoute !== null) return isDeepStrictEqual(row.toRoute, route) ? null : 'scope';
+  if (row.toRoute !== null) {
+    if (!isDeepStrictEqual(row.toRoute, route)) return 'scope';
+    return route.source === 'own-key' ? null : admitRound(tx, row, now);
+  }
   if (route.source !== 'own-key') {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'brick-runs:' + row.ownerId}))`;
     const settings = await roomSettings(tx);
@@ -196,8 +199,29 @@ async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
     if (!Object.keys(row.admitted as Prisma.JsonObject).length) await closeTasksRequest(row.ownerId, now, tx);
   }
   // `held` names the run the place below is kept for, so that run can hand it back after the job closed
-  const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route, held: row.claim };
+  const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route, held: row.claim, reported: 0 };
   await tx.brickWorkCard.update({ where: { id: row.id }, data: { toRoute: route, admitted, heldUntil: row.leaseUntil } });
+  return null;
+}
+
+/**
+ * Each later model call of a job on the shared AI is checked against the person's usage as a whole and holds a place until
+ * its report is counted. The job's own calls stay out of the share goals and tasks have, as when it started. A check asked
+ * twice before the call is reported holds the same one place.
+ */
+async function admitRound(tx: Tx, row: Card, now: Date) {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'brick-runs:' + row.ownerId}))`;
+  const settings = await roomSettings(tx);
+  const room = await goalsRoom(row.ownerId, now, tx, settings, row.id);
+  if (!room.ok && room.whole) return 'usage';
+  const since = await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
+  // The calls of this try already counted: the place is held until there is one more
+  const reported = await tx.botsAiUsage.count({ where: {
+    brickRunId: row.id, botId: row.toId, talkedPersonId: row.ownerId, channel: 'task', reportKey: { startsWith: `w${row.attempts}-` },
+    keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since },
+  } });
+  const admitted = { ...(row.admitted as Prisma.JsonObject), held: row.claim, reported };
+  await tx.brickWorkCard.update({ where: { id: row.id }, data: { admitted, heldUntil: row.leaseUntil } });
   return null;
 }
 

@@ -873,9 +873,10 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
       + (SELECT count(*) FROM "brick_work_cards" c
           WHERE c."owner_id" = ${ownerId} AND c."held_until" > ${now} AND c."id" <> ${ownRunId}
             AND c."admitted"->(c."attempts"::text)->>'source' IN ('universe-ai', 'provider')
-            AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = c."id" AND a."bot_id" = c."to_id"
+            -- Held until the call it was last let make is reported: one more counted call of this try than it had then
+            AND (SELECT count(*) FROM "bots_ai_usage" a WHERE a."brick_run_id" = c."id" AND a."bot_id" = c."to_id"
               AND starts_with(a."report_key", 'w' || c."attempts"::text || '-')
-              AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)})) AS in_flight`);
+              AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)}) <= COALESCE((c."admitted"->>'reported')::int, 0)) AS in_flight`);
   const inFlight = Number(rows[0]?.in_flight ?? 0);
   const counted = Number(rows[0]?.counted ?? 0);
   const used = counted + inFlight;
