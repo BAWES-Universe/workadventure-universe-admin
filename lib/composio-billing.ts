@@ -7,7 +7,7 @@ import {
   COMPOSIO_RATES_SOURCE,
   DIRECT_EXECUTION_MICROS,
   FREE_MANAGED_CALLS_PER_MONTH,
-  FREE_TOOL_CALLS_PER_MONTH,
+  FREE_TOOL_CALLS_PER_MONTH, FREE_TRIGGER_EVENTS_PER_MONTH, TRIGGER_EVENT_MICROS,
   PRO_PLAN_CREDIT_MICROS,
   PRO_PLAN_FEE_MICROS,
   RATE_MICROS,
@@ -139,6 +139,8 @@ export interface ComposioMonth {
   directCalls: number;
   /** Searches and lookups Composio does not charge for. */
   freeLookups: number;
+  /** Events Apps delivered to wake Bricks; past the month's included ones each is billed. */
+  triggerEvents: number;
   /** Tool runs priced at a figure the pricing page does not settle (Google Maps, "from $0.01"). */
   unsettledPriceExecutions: number;
   /** Events written before this meter learned to price a call by app: counted as one tool run each at their app's rate. */
@@ -174,6 +176,8 @@ export interface ScannedEvent {
   tierVerified: boolean;
   inner: Record<string, number>;
   legacy: boolean;
+  /** An App's event delivered to us, not a tool run. */
+  trigger?: boolean;
 }
 
 const num = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0);
@@ -187,7 +191,7 @@ export function readEvent(row: { occurredAt: Date; costMicros: bigint | null; de
   const detail = isRecord(row.detail) ? row.detail : {};
   const toolkit = typeof detail.toolkit === 'string' ? detail.toolkit : '';
   const tool = typeof detail.tool === 'string' ? detail.tool : '';
-  const base = { occurredAt: row.occurredAt, costMicros: row.costMicros === null ? null : Number(row.costMicros), tool, toolkit };
+  const base = { occurredAt: row.occurredAt, costMicros: row.costMicros === null ? null : Number(row.costMicros), tool, toolkit, ...(detail.kind === 'trigger' ? { trigger: true } : {}) };
   if (typeof detail.executions === 'number' && typeof detail.tier === 'string' && detail.tier in RATE_MICROS) {
     const inner: Record<string, number> = {};
     if (isRecord(detail.inner)) for (const [slug, count] of Object.entries(detail.inner)) inner[slug] = num(count);
@@ -229,13 +233,19 @@ export function billFrom(events: Iterable<ScannedEvent>, settings: ComposioBilli
   let managedFree = FREE_MANAGED_CALLS_PER_MONTH;
   const tiers = new Map<RateTier, { executions: number; paidExecutions: number; micros: number }>();
   const out = {
-    events: 0, executions: 0, freeExecutions: 0, paidExecutions: 0, managedExecutions: 0, ownExecutions: 0, sandboxRuns: 0, zdrCalls: 0, directCalls: 0, freeLookups: 0,
+    events: 0, executions: 0, freeExecutions: 0, paidExecutions: 0, managedExecutions: 0, ownExecutions: 0, sandboxRuns: 0, zdrCalls: 0, directCalls: 0, freeLookups: 0, triggerEvents: 0,
     unsettledPriceExecutions: 0, legacyEvents: 0, recordedMicros: 0, usageMicros: 0, stoppedExecutions: 0,
   };
   for (const event of events) {
     out.events += 1;
     if (event.legacy) out.legacyEvents += 1;
     out.recordedMicros += event.costMicros ?? 0;
+    // An event delivered to us is billed by itself: no call was run
+    if (event.trigger) {
+      out.triggerEvents += 1;
+      if (out.triggerEvents > FREE_TRIGGER_EVENTS_PER_MONTH) out.usageMicros += TRIGGER_EVENT_MICROS;
+      continue;
+    }
     if (event.executions === 0 && event.sandboxRuns === 0) out.freeLookups += 1;
     const managed = event.tier !== 'own';
     // Google Maps is charged from the first call and sits outside the free calls (see lib/composio-rates.ts): it takes none of them

@@ -27,8 +27,3 @@ export function artifactKindName(kind: ArtifactKind): string {
       return 'Drawing';
   }
 }
-
-/** Who a page is by, as its link shows it: the person with their Brick, or the Brick alone when there is no name to show. */
-export function artifactCredit(view: { makerName: string; byName: string | null }): string {
-  return view.byName ? `${view.byName} with ${view.makerName}` : view.makerName;
-}

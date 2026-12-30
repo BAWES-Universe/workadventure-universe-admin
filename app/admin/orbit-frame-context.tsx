@@ -1,15 +1,9 @@
 'use client';
 
-import { createContext, useCallback, useContext, useEffect, useRef } from 'react';
+import { createContext, useCallback, useContext } from 'react';
 import { useRouter } from 'next/navigation';
 import type { OrbitView } from '@/lib/orbit-bridge';
 import type { ResolvedRoute } from './config/routes';
-
-/** A view inside a page that Back leaves first: its name, and what leaves it. */
-export interface PageBack {
-  label: string;
-  go: () => void;
-}
 
 /**
  * What the shell knows about Orbit's window and the page it shows, for the bars and the pages that need it.
@@ -29,8 +23,6 @@ export interface OrbitFrameState {
   backLabel: string | null;
   /** Show another page in this page's place: Back then skips this one (a finished form, a deleted thing, a page you may not see). */
   replacePage: (path: string) => void;
-  /** A page with a view inside it takes over Back while that view is open. */
-  setPageBack?: (back: PageBack | null) => void;
   /** Close Orbit (through the game's own API). */
   closeOrbit: () => void;
   menuOpen: boolean;
@@ -58,18 +50,4 @@ export function useReplacePage(): (path: string) => void {
   const router = useRouter();
   const replacePage = frame?.replacePage;
   return useCallback((path: string) => (replacePage ? replacePage(path) : router.replace(path)), [replacePage, router]);
-}
-
-/** While this view is shown, the bar's Back leaves it and says where to. False outside the shell, where the view draws its own. */
-export function usePageBack(label: string, go: () => void): boolean {
-  const set = useContext(OrbitFrameContext)?.setPageBack;
-  const latest = useRef(go);
-  useEffect(() => {
-    latest.current = go;
-  });
-  useEffect(() => {
-    set?.({ label, go: () => latest.current() });
-    return () => set?.(null);
-  }, [set, label]);
-  return !!set;
 }

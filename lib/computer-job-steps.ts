@@ -84,7 +84,7 @@ const PAUSED_WORDS: Record<string, string> = {
   allowance: "Paused: this month's computer time is used up",
   rule: 'Paused: it reached the spending limit you set',
 };
-const pausedWords = (why: string | null | undefined): string => PAUSED_WORDS[why ?? 'person'] ?? PAUSED_WORDS.person;
+export const pausedWords = (why: string | null | undefined): string => PAUSED_WORDS[why ?? 'person'] ?? PAUSED_WORDS.person;
 const ORDER: Record<ActivityItem['kind'], number> = { pause: 0, resume: 1, note: 2, step: 3 };
 
 /**

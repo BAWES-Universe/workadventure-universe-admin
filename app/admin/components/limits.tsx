@@ -7,9 +7,7 @@ import { Input } from '@/components/ui/input';
 import { PickCard, Radio } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from './form-sheet';
-import { PeopleLimits } from './people-limits';
 import { ComputersAndMoney } from './computers-money';
-import { FileLimitsPanel } from './file-limits';
 import { LoadError, LoadingRows, SectionHeader, SettingSwitch, Settings } from './ds';
 import {
   ARTIFACT_LIMITS_RECOMMENDED,
@@ -97,7 +95,6 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
     <button
       type="button"
       onClick={onOpen}
-      id={limit.id === 'goalsShare' ? 'goals-share' : undefined}
       data-testid={`limit-${limit.id}`}
       className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-foreground/20"
     >
@@ -523,6 +520,15 @@ export function fileLimits(values: FileLimits): Limit[] {
       ],
     },
     {
+      id: 'drive',
+      label: 'Drive space per person',
+      hint: 'The most each person’s Drive holds. When it is full nothing is deleted and everything stays readable; only new uploads stop. Nobody sees a limit until one is set here. One person can be given more on their page.',
+      unit: 'GB',
+      value: values.drive,
+      recommended: recommended.drive,
+      options: [{ value: 0, label: 'No limit', meaning: 'Nobody sees an amount, and nothing is refused.' }],
+    },
+    {
       id: 'guestDays',
       label: 'Guests’ files',
       hint: 'How long the files of someone who isn’t signed in stay, only in the chat they came in.',
@@ -757,6 +763,20 @@ export function brickLimits(values: BrickLimits): Limit[] {
         { value: 30, label: '30 minutes', meaning: 'Frees the room sooner.' },
         { value: 60, label: '1 hour', meaning: 'Time to come back to it.' },
         { value: 120, label: '2 hours', meaning: 'For people who step away.' },
+      ],
+    },
+    {
+      id: 'browserIdleMinutes',
+      label: 'When an owner’s open browser closes by itself',
+      hint: 'An owner can open their Brick’s browser and use it themselves. The time counts as computer time. After this long with nothing typed, clicked or pointed it closes and the computer rests. It also closes when they close its screen. OWASP’s guidance for an idle signed-in session in a low-risk app is 15 to 30 minutes.',
+      unit: 'minutes',
+      value: values.browserIdleMinutes,
+      recommended: recommended.browserIdleMinutes,
+      note: 'Applies from the next check, to browsers already open too.',
+      options: [
+        { value: 0, label: 'Never', meaning: 'It stays open while its screen is open.' },
+        { value: 15, label: '15 minutes', meaning: 'Little time is counted for nothing.' },
+        { value: 60, label: '1 hour', meaning: 'Room to read without touching.' },
       ],
     },
     {
@@ -1889,7 +1909,6 @@ export function UniverseAiLimits() {
         <LoadingRows label="the limits" rows={3} />
       ) : (
         <>
-          <PeopleLimits key={limits.bricks.goalsShare} share={limits.bricks.goalsShare} />
           <LimitGroup
             title="Replies on Universe AI"
             note="People with their own key set these on their key. A Brick’s editors can lower them for one Brick."
@@ -1912,7 +1931,6 @@ export function UniverseAiLimits() {
             />
           </Settings>
           <LimitGroup title="Files in chats, for all Bricks" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
-          <FileLimitsPanel />
           <LimitGroup title="Fair usage" limits={fairUsageLimits(limits.fairUsage)} onChange={(id, value) => save({ fairUsage: { [id]: value } })} />
           {allowanceFailed && <LoadError label="the computer allowance" retry={loadAllowance} />}
           {/* Read only, and only where the server has it switched on (404 otherwise: nothing renders) */}
