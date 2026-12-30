@@ -647,6 +647,7 @@ the statements it sends keep working against the new columns, which are all null
 271. `20261227140400_nearby_shared_listed_file_index`
 272. `20261227145000_brick_run_told_event`
 273. `20261227150000_bot_file_removal_lists_end`
+274. `20261229100000_brick_devices`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.
@@ -664,6 +665,8 @@ the statements it sends keep working against the new columns, which are all null
 **The removal queue's turns and the four file-link indexes.** `20261227140000_bot_file_removal_turns` adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. `20261227140100_bot_files_file_id_index`, `20261227140200_bot_files_url_file_index`, `20261227140300_nearby_shared_link_file_index` and `20261227140400_nearby_shared_listed_file_index` each build one index `CONCURRENTLY`, alone in its file, so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration's name>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
 
 `20261227145000_brick_run_told_event` adds two nullable columns to `brick_item_runs` (`told_event_id`, `headline`; no rewrite, no row changes) under a 5 s lock timeout. An older Orbit leaves them empty. On a timeout run `prisma migrate resolve --rolled-back 20261227145000_brick_run_told_event` and deploy again.
+
+`20261229100000_brick_devices` creates the tables for linked devices. Its foreign keys take a lock on `users` and on `bots`, and its trigger one on `bots`, under a 5 s lock timeout. An older Orbit knows none of the new tables. On a timeout run `prisma migrate resolve --rolled-back 20261229100000_brick_devices` and deploy again.
 
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
 
