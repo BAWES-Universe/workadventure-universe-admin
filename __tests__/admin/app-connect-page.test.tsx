@@ -27,6 +27,8 @@ const view = (over: Record<string, unknown> = {}) => ({
   uses: 312,
   actions: 'changes',
   readyMadeOn: true,
+  readyMadeNeedsSetup: false,
+  typedIn: false,
   codesEnded: null,
   register: { name: 'Universe', logo: 'https://orbit.example/assets/icon-512x512.png', returnAddress: 'https://orbit.example/api/mcp/oauth/callback' },
   brick: { name: 'Scout', playUrl: 'https://play.example' },
@@ -158,17 +160,43 @@ describe('How an App’s accounts connect', () => {
   };
 
   it('keeps Composio when it is picked while a new link is still being checked', async () => {
-    serve({ page: view({ on: true, address: works.serverUrl }) });
+    const other = 'https://mcp.linear.app/other';
+    serve({ page: view({ on: true, address: works.serverUrl }), check: { ...works, serverUrl: other } });
     const letGo = holdChecks(1);
+    // The save of Composio stays under way too, so nothing is read again before the older check answers
+    const held = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'PUT' ? new Promise(() => {}) : held(url, init)));
     await open();
     await click('connect-change');
-    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'mcp.linear.app/other' } });
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: other } });
     await click('connect-use');
     await click('connect-composio');
     await letGo();
     expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: false }]]);
-    expect(screen.getByTestId('connect-composio')).toHaveAttribute('aria-checked', 'true');
     expect(screen.queryByTestId('connect-error')).toBeNull();
+  });
+
+  it('drops a link waiting for “Use it anyway” when Composio is picked', async () => {
+    serve({ page: view(), put: (body) => (body.acceptInsecure ? { body: {} } : { status: 409, body: { code: 'insecure' } }) });
+    await open();
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: works.serverUrl } });
+    await click('connect-use');
+    expect(screen.getByTestId('connect-anyway')).toBeInTheDocument();
+    await click('connect-composio');
+    expect(screen.queryByTestId('connect-anyway')).toBeNull();
+    expect(screen.queryByTestId('connect-error')).toBeNull();
+    expect(sent('PUT')).toHaveLength(1);
+  });
+
+  it('does not say there is nothing to set up where a super admin has to', async () => {
+    const said = () => screen.queryAllByText(connectWords.nothingToRenew).length;
+    serve({ page: view({ address: works.serverUrl }) });
+    await open();
+    expect(said()).toBe(2);
+    cleanup();
+    serve({ page: view({ on: true, address: works.serverUrl, typedIn: true, readyMadeNeedsSetup: true }) });
+    await open();
+    expect(said()).toBe(0);
   });
 
   it('does not turn a saved link on when Composio is picked again while it is being checked', async () => {

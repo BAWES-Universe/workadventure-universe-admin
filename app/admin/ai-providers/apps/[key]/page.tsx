@@ -218,7 +218,11 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
   const pickReadyMade = () => {
     // Picked even when it already is: a check still under way must not turn the other on after it
     latestChoice.current += 1;
-    if (!saving && straightPicked) void save({ on: false });
+    if (saving) return;
+    // A link waiting for "Use it anyway" is the other choice: it goes with it
+    setInsecure(null);
+    setError(null);
+    if (straightPicked) void save({ on: false });
   };
 
   return (
@@ -268,7 +272,8 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
             <Choice picked={straightPicked} title={words.straight(app)} line={words.straightLine(app)} onPick={pickStraight} disabled={saving} testId="connect-straight">
               <ul className="grid gap-2 text-sm">
                 <Fact>{words.costsNothing}</Fact>
-                <Fact>{words.nothingToRenew}</Fact>
+                {/* Not said of an App a super admin registers at and brings codes back from */}
+                {!view.typedIn && check?.status !== 'register' && <Fact>{words.nothingToRenew}</Fact>}
               </ul>
               <div className="grid gap-2 border-t pt-3">
                 {asking ? (
@@ -328,7 +333,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
             <Choice picked={!straightPicked} title={words.composio} line={words.composioLine} onPick={pickReadyMade} disabled={saving} testId="connect-composio">
               <ul className="grid gap-2 text-sm">
                 <Fact icon={<CircleDollarSign size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-amber-400" />}>{words.eachUse}</Fact>
-                <Fact>{words.nothingToRenew}</Fact>
+                {!view.readyMadeNeedsSetup && <Fact>{words.nothingToRenew}</Fact>}
                 {view.actions && <Fact>{view.actions === 'changes' ? words.changes : words.reads}</Fact>}
               </ul>
               <div className="grid gap-1 border-t pt-3">

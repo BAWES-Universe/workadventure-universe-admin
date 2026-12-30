@@ -26,9 +26,10 @@ export interface OAuthStartInput {
 export type OAuthStartResult = { ok: true; authorizeUrl: string } | { ok: false; status: number; error: string };
 
 export function startOAuth(input: OAuthStartInput): OAuthStartResult {
-  const { request, serverUrl, fallbackPath, state } = input;
-  // A sign-in that is being made again uses the setup that waits for it (lib/app-own-sign-in.ts)
+  const { request, fallbackPath, state } = input;
+  // A sign-in that is being made again uses the setup that waits for it, at the address that waits with it (lib/app-own-sign-in.ts)
   const oauthConfig = setupForSignIn(input.oauthConfig);
+  const serverUrl = (oauthConfig as { serverUrl?: string }).serverUrl ?? input.serverUrl;
   if (!oauthConfig.clientId) {
     return {
       ok: false,

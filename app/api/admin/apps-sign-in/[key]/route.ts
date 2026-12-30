@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { adapterIsOn } from '@/lib/app-adapter';
 import { saveOwnSignIn } from '@/lib/app-own-sign-in';
 import { checkConnectAddress, readConnectPage } from '@/lib/app-connect-page';
 import { sealRegisterHelp } from '@/lib/app-register-help';
@@ -37,10 +38,14 @@ const failed = (doing: string, error: unknown) => {
   return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
 };
 
-/** GET /api/admin/apps-sign-in/:key - the page of how one App's accounts connect. Never the client or its secret. Super admins only. */
+/**
+ * GET /api/admin/apps-sign-in/:key - the page of how one App's accounts connect. Never the client or its secret. Super admins only. 404 while
+ * the adapter is off, as is all of this: there is no list of Apps then, so nothing here could be connected.
+ */
 export async function GET(request: NextRequest, { params }: Params) {
   const admin = await superAdminOf(request);
   if (!admin) return refusal();
+  if (!adapterIsOn()) return notFound();
   const { key } = await params;
   try {
     const view = isAppKey(key) ? await readConnectPage(key) : null;
@@ -60,6 +65,7 @@ export async function GET(request: NextRequest, { params }: Params) {
  */
 export async function PUT(request: NextRequest, { params }: Params) {
   if (!(await superAdmin(request))) return refusal();
+  if (!adapterIsOn()) return notFound();
   const { key } = await params;
   const parsed = bodySchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
@@ -88,6 +94,7 @@ const checkSchema = z.object({ address: z.string().trim().min(1).max(2000) }).st
  */
 export async function POST(request: NextRequest, { params }: Params) {
   if (!(await superAdmin(request))) return refusal();
+  if (!adapterIsOn()) return notFound();
   const { key } = await params;
   const parsed = checkSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });

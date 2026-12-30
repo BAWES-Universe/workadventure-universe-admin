@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { connectedState } from '@/lib/app-connections';
-import { codesEnded } from '@/lib/app-codes-ended';
+import { codesEnded, typedInByHand } from '@/lib/app-codes-ended';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { readOwnSignIn, type OwnSignInView } from '@/lib/app-own-sign-in';
 import { sealRegisterHelp, universeToRegister } from '@/lib/app-register-help';
@@ -29,6 +29,10 @@ export interface ConnectPageView extends OwnSignInView {
   actions: 'changes' | 'reads' | null;
   /** The ready-made way can be picked and is up. */
   readyMadeOn: boolean;
+  /** The ready-made way wants a one-time setup by a super admin first. */
+  readyMadeNeedsSetup: boolean;
+  /** The App's own sign-in runs on codes a super admin typed in. */
+  typedIn: boolean;
   /** The App stopped accepting the codes a super admin gave it: new ones are asked for here. */
   codesEnded: { developerUrl: string | null; help: string } | null;
   /** What an App that wants Universe to register first is given. */
@@ -69,6 +73,8 @@ export async function readConnectPage(key: string, now: Date = new Date()): Prom
     uses,
     actions,
     readyMadeOn: adapterIsOn() && app.enabled,
+    readyMadeNeedsSetup: app.connect === 'setup',
+    typedIn: typedInByHand(kept?.authConfig ?? null),
     codesEnded: ended ? { ...ended, help: sealRegisterHelp(key, ended.developerUrl) } : null,
     register: universeToRegister(),
   };

@@ -44,6 +44,9 @@ function byHand(authConfig: string | null): (UsedClient & { clientId: string; de
   }
 }
 
+/** Whether a kept sign-in runs on codes a super admin typed in. */
+export const typedInByHand = (authConfig: string | null): boolean => byHand(authConfig) !== null;
+
 /** The App whose kept codes these are: Client ID, secret and token address together. */
 async function appOfClient(used: UsedClient): Promise<ByHand | null> {
   const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, ownSignInOn: true, authConfig: { not: null } }, select: { key: true, name: true, authConfig: true } });

@@ -124,7 +124,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     if (refreshed && !createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'oauth', authConfig: refreshed }).success) return refused('unusable');
     // Written only over what was read: codes or a link saved while the address was being asked stay
     const { count } = await prisma.appCatalogEntry.updateMany({
-      where: { key: input.key, serverUrl, authConfig: existing.authConfig },
+      where: { key: input.key, updatedAt: existing.updatedAt },
       data: { ownSignInOn: true, ...(refreshed ? { authConfig: encryptApiKey(refreshed) } : {}) },
     });
     return count ? saved() : changed;
@@ -161,15 +161,25 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
 
   const data = { name: app.name, serverUrl, authType: 'oauth', authConfig: encryptApiKey(authConfig), enabled: false, ownSignIn: true, ownSignInOn: true };
   const typed = clientId ? { clientId, clientSecret: client.clientSecret, tokenUrl: found.tokenUrl } : null;
-  // Together: a save that fails leaves what was said about codes as it was
-  await prisma.$transaction(async (tx) => {
-    if (typed) await forgetCodesEndedOf(input.key, typed, tx);
-    await tx.appCatalogEntry.upsert({
-      where: { key: input.key },
-      create: { ...data, key: input.key, blurb: (app.blurb || app.name).slice(0, 200) },
-      update: data,
+  // Written only over what was read: the address was asked for a while, and a choice saved meanwhile stays. Together with what was said
+  // about codes, so that a save that does not happen leaves it as it was
+  const written = await prisma
+    .$transaction(async (tx) => {
+      if (existing) {
+        const { count } = await tx.appCatalogEntry.updateMany({ where: { key: input.key, updatedAt: existing.updatedAt }, data });
+        if (!count) return false;
+      } else {
+        await tx.appCatalogEntry.create({ data: { ...data, key: input.key, blurb: (app.blurb || app.name).slice(0, 200) } });
+      }
+      if (typed) await forgetCodesEndedOf(input.key, typed, tx);
+      return true;
+    })
+    .catch((error: unknown) => {
+      // Someone made the App's entry meanwhile
+      if (!existing && (error as { code?: string }).code === 'P2002') return false;
+      throw error;
     });
-  });
+  if (!written) return changed;
   if (typed) await forgetCodesEndedBefore(input.key, typed);
   return saved();
 }
@@ -208,32 +218,41 @@ function setupOf(serverUrl: string, authConfig: string | null): string | null {
   if (!authConfig) return null;
   try {
     const config = setupForSignIn(JSON.parse(decryptApiKey(authConfig)) as McpOAuthConfig);
-    return JSON.stringify([serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes, config.issuer ?? null, config.revocationUrl ?? null]);
+    return JSON.stringify([config.serverUrl ?? serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes, config.issuer ?? null, config.revocationUrl ?? null]);
   } catch {
     return null;
   }
 }
 
 /**
- * The App's setup put beside a sign-in that still works, at the same address: everything its tokens came with stays where it is, so they are
- * still renewed and taken back with that client at that App's addresses (by an older Orbit too), and the new setup waits in `next` for the
- * sign-in that replaces them. A sign-in page closed half way breaks nothing.
+ * The App's setup put beside a sign-in that still works: everything its tokens came with stays where it is, so they are still used, renewed
+ * and taken back with that client at those addresses (by an older Orbit too), and the new setup waits in `next` for the sign-in that
+ * replaces them, with the App's new address when it has one. A sign-in page closed half way breaks nothing.
  */
-function besideItsTokens(current: string, next: string): string {
+function besideItsTokens(current: string, next: string, movedTo: string | null): string {
   const old = JSON.parse(decryptApiKey(current)) as McpOAuthConfig;
-  return encryptApiKey(JSON.stringify({ ...old, next: JSON.parse(decryptApiKey(next)) as McpOAuthConfig }));
+  const waiting = JSON.parse(decryptApiKey(next)) as McpOAuthConfig;
+  return encryptApiKey(JSON.stringify({ ...old, next: { ...waiting, ...(movedTo ? { serverUrl: movedTo } : {}) } }));
+}
+
+/**
+ * The address a sign-in that waits beside working tokens moves its connection to. Only one a super admin saved for that App is taken: the
+ * settings of a connection someone added themselves can name anything.
+ */
+export async function movedSignInAddress(connection: { catalogKey?: string | null; authConfig: string | null }): Promise<string | null> {
+  if (!connection.catalogKey || !connection.authConfig) return null;
+  let moved: string | undefined;
+  try {
+    moved = (JSON.parse(decryptApiKey(connection.authConfig)) as McpOAuthConfig).next?.serverUrl;
+  } catch {
+    return null;
+  }
+  if (!moved) return null;
+  return (await prisma.appCatalogEntry.count({ where: { key: connection.catalogKey, ownSignIn: true, serverUrl: moved } })) ? moved : null;
 }
 
 /** The App's setup for a connection that was signed in once: nothing of the old sign-in comes with it, only that there was one. */
 const asSignedInBefore = (setup: string): string => encryptApiKey(JSON.stringify({ ...(JSON.parse(decryptApiKey(setup)) as McpOAuthConfig), signedInBefore: true }));
-
-function sameTokenAddress(a: string | null, b: string | null): boolean {
-  try {
-    return !!a && !!b && parseOAuthConfig(decryptApiKey(a))?.tokenUrl === parseOAuthConfig(decryptApiKey(b))?.tokenUrl;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * A sign-in that has to be made (again) takes the App's address and setup as they are now, when a super admin changed them. A connection that
@@ -248,16 +267,13 @@ async function takeSetupAsItIsNow(connection: AppConnection, key: string, again 
     await tx.$queryRaw`SELECT 1 FROM app_catalog_entries WHERE key = ${key} FOR SHARE`;
     const entry = await tx.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, ownSignInOn: true } });
     if (!entry || setupOf(connection.serverUrl, connection.authConfig) === setupOf(entry.serverUrl, entry.authConfig)) return connection;
-    // Tokens are only ever carried where they came from: the same server and the same token address
-    const keep = connected && connection.serverUrl === entry.serverUrl && sameTokenAddress(connection.authConfig, entry.authConfig);
+    // Tokens are only ever carried where they came from: what works stays at its own address until the new sign-in replaces it
+    const setup = connected
+      ? { authConfig: besideItsTokens(connection.authConfig!, entry.authConfig!, entry.serverUrl === connection.serverUrl ? null : entry.serverUrl) }
+      : { serverUrl: entry.serverUrl, authConfig: signedInOnce(connection) ? asSignedInBefore(entry.authConfig!) : entry.authConfig };
     await tx.appConnection.updateMany({
       where: { id: connection.id, authConfig: connection.authConfig, signInGeneration: connection.signInGeneration },
-      data: {
-        serverUrl: entry.serverUrl,
-        authConfig: keep ? besideItsTokens(connection.authConfig!, entry.authConfig!) : signedInOnce(connection) ? asSignedInBefore(entry.authConfig!) : entry.authConfig,
-        signInGeneration: { increment: 1 },
-        signInNonce: null,
-      },
+      data: { ...setup, signInGeneration: { increment: 1 }, signInNonce: null },
     });
     return tx.appConnection.findUniqueOrThrow({ where: { id: connection.id } });
   });

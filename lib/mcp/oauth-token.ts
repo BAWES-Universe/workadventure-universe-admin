@@ -36,6 +36,8 @@ export interface McpOAuthConfig {
    * and takes them back until then.
    */
   next?: McpOAuthConfig | null;
+  /** Only inside `next`: the App moved its address, and the connection moves there when this sign-in succeeds. */
+  serverUrl?: string;
   /** An App's own sign-in: this connection was signed in once, and a changed setup has since taken its place. */
   signedInBefore?: boolean;
   [key: string]: unknown;
