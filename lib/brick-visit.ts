@@ -197,11 +197,21 @@ export type LeaveAnswer = { left: true; place: string } | { left: false; reason:
  */
 export async function leaveVisit(botId: string, askerUuid: string, now: Date = new Date()): Promise<LeaveAnswer> {
   const asker = await prisma.user.findUnique({ where: { uuid: askerUuid }, select: { id: true } });
-  const visit = await prisma.brickVisit.findUnique({ where: { botId }, include: { room: { select: { name: true } } } });
+  if (!asker) return { left: false, reason: 'not_allowed' };
   const endsAfter = await visitEndsAfterMs();
-  if (!asker || !(await endVisit(botId, asker.id))) return { left: false, reason: 'not_allowed' };
-  if (!visit || visit.userId !== asker.id || now.getTime() - visit.seenAt.getTime() > endsAfter) return { left: false, reason: 'not_visiting' };
-  return { left: true, place: visit.room?.name ?? '' };
+  return prisma.$transaction(async (tx) => {
+    // The Brick's row is held from the read to the removal, as `startVisit` does: a visit begun meanwhile waits its turn, so
+    // what goes is the visit that was read, and of two asks at once only one ended it
+    await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${botId} FOR UPDATE`);
+    const brick = await tx.bot.findUnique({ where: { id: botId }, select: { id: true, roomId: true, ownerId: true, deletedAt: true } });
+    if (!brick || !ownsBrick(brick, asker.id)) return { left: false, reason: 'not_allowed' };
+    const visit = await tx.brickVisit.findUnique({ where: { botId }, include: { room: { select: { name: true } } } });
+    if (!visit || visit.userId !== asker.id) return { left: false, reason: 'not_visiting' };
+    // Bringing another Brick along, or the sweep, can take the row without holding this Brick
+    const { count } = await tx.brickVisit.deleteMany({ where: { botId, userId: asker.id } });
+    if (count === 0 || now.getTime() - visit.seenAt.getTime() > endsAfter) return { left: false, reason: 'not_visiting' };
+    return { left: true, place: visit.room?.name ?? '' };
+  });
 }
 
 /** Every visit nobody has seen for the time a super admin gave. The next read ignores them anyway. Returns how many went. */

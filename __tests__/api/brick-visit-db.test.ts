@@ -421,6 +421,40 @@ run('bringing a Brick along, in a real database', () => {
       expect(await feed(universes.open.roomUrl, [sara.uuid])).toEqual([]);
     });
 
+    it('ends it once when asked twice at the same moment', async () => {
+      await visiting();
+      const answers = await Promise.all([leave(sara.uuid), leave(sara.uuid)]);
+      expect(answers.filter((one) => one.left)).toEqual([{ left: true, place: 'Lobby' }]);
+      expect(answers.filter((one) => !one.left)).toEqual([{ left: false, reason: 'not_visiting' }]);
+      expect(await visit(sara.id)).toBeNull();
+    });
+
+    it('says it left whenever it takes the visit away, and waits for one that is being started', async () => {
+      // Bring along holds the Brick's row while it writes the visit. The leave asked meanwhile sees no visit yet
+      let written: () => void = () => {};
+      const mayFinish = new Promise<void>((resolve) => (written = resolve));
+      let holds: () => void = () => {};
+      const held = new Promise<void>((resolve) => (holds = resolve));
+      const starting = prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "bots" WHERE "id" = ${brickId} FOR UPDATE`;
+        await tx.brickVisit.create({ data: { userId: sara.id, botId: brickId, roomId: universes.open.roomId, startedAt: new Date(), seenAt: new Date() } });
+        holds();
+        await mayFinish;
+      });
+      await held;
+      let answered = false;
+      const leaving = leave(sara.uuid).then((answer) => {
+        answered = true;
+        return answer;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(answered).toBe(false);
+      written();
+      await starting;
+      expect(await leaving).toEqual({ left: true, place: 'Lobby' });
+      expect(await visit(sara.id)).toBeNull();
+    });
+
     it('lets nobody else end it, a host of the room included, and says nothing about whether there is such a Brick', async () => {
       await visiting();
       const no = { left: false, reason: 'not_allowed' };
