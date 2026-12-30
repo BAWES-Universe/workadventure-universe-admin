@@ -83,12 +83,27 @@ export async function coverImage(subjects: CoverSubject[], title: string) {
         (item.kind === 'brick_template'
           ? templatePicture(item.subjectId, item.version, true)
           : publicPicture(item.subjectId, item.version, 'card', 5000)
-        ).catch(() => null)
-      )
+        ).catch(() => null),
+      ),
   );
   // Use the remaining authorized tiles when a member is unavailable. No browser needed to arrange them.
   const shown = tiles.flatMap((bytes) => (bytes ? [bytes] : []));
   if (!shown.length) return image(await fallback(title));
+  const service = serviceAddress();
+  if (service) {
+    const tilesHtml = shown.map((bytes) => '<img src="data:image/webp;base64,' + Buffer.from(bytes).toString('base64') + '">').join('');
+    const html = `<!doctype html><meta charset="utf-8"><style>${houseFonts()}
+      body{margin:0;height:100vh;display:grid;gap:3px;background:#eeeaf4;grid-template-columns:repeat(${
+        shown.length > 1 ? 2 : 1
+      },1fr);grid-template-rows:repeat(${shown.length > 2 ? 2 : 1},1fr)}
+      img{width:100%;height:100%;object-fit:cover;min-height:0;min-width:0}img:nth-child(3):last-child{grid-column:1/-1}
+      </style>${tilesHtml}`;
+    try {
+      return image(await encoded(await takePicture(service, html, [], 'page', 'link'), 'link'));
+    } catch {
+      /* compose the authorized tiles locally if the renderer is unavailable */
+    }
+  }
   const overlays = await Promise.all(
     shown.map(async (bytes, i) => {
       const wide = shown.length === 1 || (shown.length === 3 && i === 2);
@@ -97,7 +112,7 @@ export async function coverImage(subjects: CoverSubject[], title: string) {
         .png()
         .toBuffer();
       return { input, left: i % 2 === 1 ? 602 : 0, top: i >= 2 ? 317 : 0 };
-    })
+    }),
   );
   const output = await sharp({ create: { ...COVER_SIZE, channels: 3, background: '#eeeaf4' } })
     .composite(overlays)
