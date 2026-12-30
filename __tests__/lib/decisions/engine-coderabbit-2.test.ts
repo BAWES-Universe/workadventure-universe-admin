@@ -158,7 +158,8 @@ describe('CR2: a watching job on a version that is already listed finishes its c
     expect(world.store.logs.find((entry) => entry.mode === 'shadow')).toMatchObject({ verdict: 'eligible' });
     await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'live');
     expect(await world.engine.runNext('discover-check', 'live')).toMatchObject({ kind: 'stale', reasonCode: 'no_longer_on_discover' });
-    expect(asked.map((entry) => entry.purpose)).toEqual(['shadow', 'live']);
+    // A watching job asks before the route call and again before it commits; a live job that is no longer waiting never reaches the route
+    expect(asked.map((entry) => entry.purpose)).toEqual(['shadow', 'shadow', 'live']);
     expect(world.gate.commits).toHaveLength(0);
   });
 });

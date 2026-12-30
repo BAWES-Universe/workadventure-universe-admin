@@ -43,6 +43,7 @@ export interface DecisionInput {
   policyVersion: string;
   /** The shelves a choice may name, by their stable ids. */
   shelves: string[];
+  shelfNames?: Array<{ id: string; labelEn: string; labelAr: string }>;
 }
 
 /** What a gate hands the engine for one version: the content, and everything the verdict rules need to know about it. */
@@ -56,6 +57,7 @@ export interface DecisionSubject {
   /** What the version contains, so a format with images, audio or video is never approved on text alone. */
   contains: Modality[];
   shelves: string[];
+  shelfNames?: Array<{ id: string; labelEn: string; labelAr: string }>;
   /** The version is under a hold: no model answer can ever clear it. */
   held: boolean;
 }
@@ -134,6 +136,9 @@ export interface RevisionRecord {
 }
 
 export interface ValidationReport {
+  /** The one-run authorization and actual charges, never reused as the next run’s limit. */
+  limitMicros?: number;
+  measuredUsage?: Usage;
   passed: boolean;
   at: string;
   /** One line per test: name, ok, a short code. No content. */
@@ -148,6 +153,20 @@ export interface SlotRecord {
   /** Counts up on every change of the pointers, so a read that saw the same pointers before and after (a change and its undoing in between) can still tell. */
   generation: number;
 }
+
+/**
+ * What Live and watching checks may spend, per slot, and how many times a paid answer that was rejected may be asked for again. A super admin
+ * types both. Null is "not set": no paid check is made and a rejected paid answer is never asked for again. No code holds a number for either.
+ */
+export interface SpendRecord {
+  limitMicros: number | null;
+  /** Every reserved maximum, corrected to the measured charge once a call settles. A call that never settled stays at its maximum. */
+  committedMicros: number;
+  paidRejectRetries: number | null;
+}
+
+/** Why a paid call was refused before it was made. The job waits; it is never a pass. */
+export type SpendRefusal = 'spending_limit_required' | 'spending_limit_reached' | 'unknown_ceiling' | 'spending_unavailable';
 
 export type JobMode = 'live' | 'shadow';
 export type JobStatus = 'queued' | 'running' | 'waiting' | 'done' | 'stale' | 'failed';

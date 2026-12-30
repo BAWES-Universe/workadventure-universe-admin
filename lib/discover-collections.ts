@@ -1,0 +1,257 @@
+import type { DiscoverCollection, DiscoverCollectionEntry, Prisma } from '@prisma/client';
+import { z } from 'zod';
+import { prisma } from '@/lib/db';
+import { activeAccount, description, GalleryError, id, invalid, signedIn, snapshot, title, unavailable, type Tx, type Viewer } from './discover-gallery';
+import { choice, entry, key, listed, missing, privateItems, type Choice, type Selection } from './discover-selection';
+
+// One atomic, ordered selection fits one full listOnDiscover page. This is also
+// GitHub REST's standard maximum page size (github/docs, using-pagination-in-the-rest-api).
+export const COLLECTION_SIZE = 100;
+// A member's own collections are bounded so "mine" and a maker page stay one page of the same size.
+// Curated collections belong to Universe and are not counted.
+export const MAX_COLLECTIONS = 100;
+const ref = { kind: z.enum(['artifact', 'brick_template']), subjectId: id };
+const version = z.int32().positive();
+const edits = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('create'), title, intro: description.optional() }),
+  z.strictObject({ action: z.literal('rename'), id, title, intro: description.optional() }),
+  z.strictObject({ action: z.literal('add'), id, ...ref, version: version.optional() }),
+  z.strictObject({ action: z.literal('replace'), id, ...ref, version }),
+  z.strictObject({ action: z.literal('remove'), id, ...ref }),
+  z.strictObject({ action: z.literal('reorder'), id, order: z.array(z.strictObject(ref)).max(COLLECTION_SIZE) }),
+  z.strictObject({ action: z.literal('publish'), id }),
+  z.strictObject({ action: z.literal('private'), id }),
+  z.strictObject({ action: z.literal('delete'), id }),
+  z.strictObject({ action: z.literal('pin'), id, pinned: z.boolean() }),
+]);
+
+const reads = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('mine') }),
+  z.strictObject({ action: z.literal('get'), id }),
+  z.strictObject({ action: z.literal('curated') }),
+  z.strictObject({ action: z.literal('candidates') }),
+]);
+const requestSchema = z.union([reads, edits]);
+type Edit = z.infer<typeof edits>;
+type Collection = DiscoverCollection & { entries: DiscoverCollectionEntry[] };
+const include = { entries: { orderBy: { position: 'asc' } } } as const;
+const failGate = (): never => { throw new GalleryError('not_listed'); };
+const guest: Viewer = { person: { signedIn: false }, inChat: false };
+
+function same(a: Choice, b: Choice) {
+  return a.listingId === b.listingId && a.epoch === b.epoch && a.version === b.version;
+}
+function permitted(row: DiscoverCollection, selected: Selection) {
+  return row.curated || selected.ownerId === row.ownerId;
+}
+
+async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
+  if (!rows.length) return [];
+  const refs = rows.flatMap(row => row.entries);
+  const current = new Map((await listed(tx, { refs })).map(item => [key(item), item]));
+  const fallback = new Map<string, Selection>();
+  if (owner) {
+    const privateRefs = rows.filter(row => !row.curated && row.state === 'private')
+      .flatMap(row => row.entries).filter(ref => !current.has(key(ref)));
+    for (const item of await privateItems(tx, privateRefs, rows[0].ownerId, owner.viewer)) fallback.set(key(item), item);
+  }
+  return rows.map(row => {
+    const entries = row.entries.flatMap(saved => {
+      const item = current.get(key(saved));
+      const requiresListing = row.curated || row.state !== 'private';
+      if (item && (!requiresListing || permitted(row, item))) {
+        const moved = requiresListing && !same(saved, item);
+        if (!moved || owner) return [entry(item, moved)];
+      }
+      // A missing item reveals no old title, identity or version update to a
+      // visitor. The saved reference stays only for its curator to act on.
+      if (!owner) return [];
+      const accessible = !requiresListing && fallback.get(key(saved));
+      return [accessible ? entry(accessible) : missing(saved, requiresListing)];
+    });
+    const { id, title, intro, state, curated } = row;
+    return { id, title, intro, state, curated, entries, ...(owner && curated ? { pinned: row.pinned } : {}) };
+  });
+}
+
+export async function publicCollections(tx: Tx, filter: { maker: string } | { id: string } | { curated: true }) {
+  const where = 'maker' in filter ? { ownerId: filter.maker, curated: false } : 'id' in filter ? { id: filter.id } : { curated: true, pinned: true };
+  const rows = await tx.discoverCollection.findMany({ where: { ...where, state: 'public' }, include, orderBy: { updatedAt: 'desc' } });
+  if (!rows.length) return [];
+  const accounts = await tx.user.findMany({
+    where: { id: { in: rows.map(row => row.ownerId) }, isGuest: false,
+      bans: { none: { isActive: true, worldId: null, universeId: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] } } },
+    select: { id: true },
+  });
+  const allowed = new Set(accounts.map(a => a.id));
+  return hydrate(tx, rows.filter(row => allowed.has(row.ownerId)));
+}
+
+export async function publicCollection(id: string) {
+  return snapshot(async tx => (await publicCollections(tx, { id }))[0] ?? unavailable());
+}
+
+async function lock(tx: Tx, id: string) {
+  await tx.$queryRaw`SELECT id FROM discover_collections WHERE id = ${id} FOR UPDATE`;
+  return tx.discoverCollection.findUnique({ where: { id }, include });
+}
+
+async function candidate(tx: Tx, row: DiscoverCollection, saved: Choice[]) {
+  if (!saved.length || !await activeAccount(tx, row.ownerId)) return null;
+  const live = new Map((await listed(tx, { refs: saved })).map(item => [key(item), item]));
+  const picked: Selection[] = [];
+  for (const ref of saved) {
+    const item = live.get(key(ref));
+    if (!item || !permitted(row, item) || !same(ref, item)) return null;
+    picked.push(item);
+  }
+  return picked;
+}
+
+/**
+ * Entry point for the decisions subject gate. Every check covers the whole
+ * ordered version, never a title in isolation. There is no client verdict route.
+ */
+export async function collectionCheckSubject(tx: Tx, id: string, revision: number) {
+  const row = await tx.discoverCollection.findUnique({ where: { id }, include });
+  if (!row || row.revision !== revision || row.state === 'private') return null;
+  const items = await candidate(tx, row, row.entries);
+  if (!items) return null;
+  return { id, revision, title: row.title, intro: row.intro, entries: items.map(item => ({ ...choice(item), title: item.title })) };
+}
+
+/** Call inside the engine's handover transaction. A stale selection can never
+ * reappear, even if it changes while a provider is answering. */
+export async function acceptCollectionCheck(tx: Tx, id: string, revision: number, state: 'public' | 'needs_changes' | 'cant_verify') {
+  await lock(tx, id);
+  if (!await collectionCheckSubject(tx, id, revision)) return false;
+  const result = await tx.discoverCollection.updateMany({ where: { id, revision, state: { not: 'private' } }, data: { state } });
+  return result.count === 1;
+}
+
+async function choose(tx: Tx, row: DiscoverCollection, command: Extract<Edit, { action: 'replace' | 'add' }>, viewer: Viewer): Promise<Choice> {
+  const [item] = await listed(tx, { refs: [command] });
+  const strict = row.curated || row.state !== 'private';
+  if (strict && (!item || !permitted(row, item))) failGate();
+  const selected = item && (strict || command.version === undefined || command.version === item.version)
+    ? item : (await privateItems(tx, [command], row.ownerId, viewer))[0];
+  if (!selected) unavailable();
+  if (command.version !== undefined && command.version !== selected.version) failGate();
+  return choice(selected);
+}
+
+async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, command: Edit) {
+  const result = async (row: Collection) => ({ collection: (await hydrate(tx, [row], { viewer }))[0] });
+  if (command.action === 'create') {
+    if (!admin) {
+      // Serialize one member's creations, so two requests at the limit cannot both pass the count.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-collections'), hashtext(${ownerId}))`;
+      if (await tx.discoverCollection.count({ where: { ownerId, curated: false } }) >= MAX_COLLECTIONS) throw new GalleryError('too_many');
+    }
+    const data = { ownerId, curated: admin, title: command.title, intro: command.intro ?? '' };
+    return result(await tx.discoverCollection.create({ data, include }));
+  }
+  const row = await lock(tx, command.id);
+  if (!row || row.curated !== admin || (!admin && row.ownerId !== ownerId)) unavailable();
+  const where = { id: row.id };
+  if (command.action === 'delete') {
+    await tx.discoverCollection.delete({ where });
+    return { deleted: true };
+  }
+  if (command.action === 'pin') {
+    if (!admin) unavailable();
+    if (!command.pinned || row.state !== 'private') {
+      return result(await tx.discoverCollection.update({ where, data: { pinned: command.pinned }, include }));
+    }
+  }
+  if (command.action === 'private') {
+    return result(await tx.discoverCollection.update({ where, data: { state: 'private', pinned: false, revision: { increment: 1 } }, include }));
+  }
+  let next: Choice[] = row.entries;
+  if (command.action === 'add' || command.action === 'replace') {
+    const index = next.findIndex(e => key(e) === key(command));
+    if (command.action === 'replace') {
+      if (index < 0) unavailable();
+      next[index] = await choose(tx, row, command, viewer);
+    } else {
+      if (index >= 0) return result(row);
+      if (next.length >= COLLECTION_SIZE) throw new GalleryError('full');
+      next.push(await choose(tx, row, command, viewer));
+    }
+  } else if (command.action === 'remove') {
+    next = next.filter(e => key(e) !== key(command));
+    if (next.length === row.entries.length) unavailable();
+  } else if (command.action === 'reorder') {
+    const byKey = new Map(next.map(e => [key(e), e]));
+    if (command.order.length !== byKey.size || new Set(command.order.map(key)).size !== byKey.size) invalid();
+    next = command.order.map(e => byKey.get(key(e)) ?? invalid());
+  }
+
+  const publishing = command.action === 'publish' || command.action === 'pin';
+  if (publishing) {
+    // A private save can predate the item's first listing. Make public can
+    // select that first listing. An existing public selection only changes
+    // via the explicit replacement action, never via reorder or republication.
+    if (row.state === 'private' && !row.curated) {
+      const current = new Map((await listed(tx, { refs: next })).map(item => [key(item), item]));
+      next = next.map(ref => choice(current.get(key(ref)) ?? failGate()));
+    }
+    if (!await candidate(tx, row, next)) failGate();
+    if (row.state !== 'private') return result(row);
+  }
+  // An edit to public content takes it back to checking in this transaction.
+  // Removal of the last entry withdraws the collection.
+  const state = next.length && (publishing || row.state !== 'private') ? 'checking' : 'private';
+  const data: Prisma.DiscoverCollectionUpdateInput = {
+    revision: { increment: 1 }, state, pinned: state !== 'private' && (row.pinned || command.action === 'pin'),
+    ...(command.action === 'rename' ? { title: command.title, intro: command.intro ?? row.intro } : {}),
+  };
+  await tx.discoverCollectionEntry.deleteMany({ where: { collectionId: row.id } });
+  if (next.length) {
+    await tx.discoverCollectionEntry.createMany({
+      data: next.map(({ kind, subjectId, version, listingId, epoch }, position) =>
+        ({ collectionId: row.id, kind, subjectId, version, listingId, epoch, position })),
+    });
+  }
+  return result(await tx.discoverCollection.update({ where, data, include }));
+}
+
+/** Only the authenticated super-admin route supplies adminId. The strict
+ * schemas have no owner, curated, state, revision or verdict fields. */
+export async function collections(viewer: Viewer, input: unknown, adminId?: string) {
+  const parsed = requestSchema.safeParse(input);
+  if (!parsed.success) invalid();
+  const command = parsed.data;
+  if (command.action === 'curated') return snapshot(async tx => ({
+    collections: (await publicCollections(tx, { curated: true })).filter(row => row.entries.length),
+  }));
+  if (command.action === 'get') return snapshot(async tx => {
+    if (viewer.person.signedIn) {
+      const ownerId = await signedIn(tx, viewer);
+      const mine = await tx.discoverCollection.findFirst({ where: { id: command.id, ownerId, curated: false }, include });
+      if (mine) return { collection: (await hydrate(tx, [mine], { viewer }))[0] };
+    }
+    return { collection: (await publicCollections(tx, { id: command.id }))[0] ?? unavailable() };
+  });
+  if (command.action === 'candidates') {
+    if (!adminId) unavailable();
+    return snapshot(async tx => ({ items: (await listed(tx, { admin: true })).map(item => entry(item)) }));
+  }
+  if (command.action === 'mine') return snapshot(async tx => {
+    const where = adminId ? { curated: true } : { ownerId: await signedIn(tx, viewer), curated: false };
+    const rows = await tx.discoverCollection.findMany({ where, include, orderBy: { updatedAt: 'desc' } });
+    return { collections: await hydrate(tx, rows, { viewer }) };
+  });
+  return prisma.$transaction(async tx => {
+    const ownerId = adminId ?? await signedIn(tx, viewer);
+    if (adminId) {
+      const present = await tx.$queryRaw`SELECT id FROM users WHERE id = ${adminId} FOR KEY SHARE`;
+      if (!Array.isArray(present) || !present.length) unavailable();
+    }
+    return change(tx, ownerId, viewer, !!adminId, command);
+  });
+}
+
+export function adminCollections(userId: string, input: unknown) {
+  return collections(guest, input, userId);
+}

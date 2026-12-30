@@ -10,6 +10,8 @@ import type {
   RevisionRecord,
   RevisionState,
   SlotRecord,
+  SpendRecord,
+  SpendRefusal,
   ValidationReport,
   Verdict,
 } from '@/lib/decisions/types';
@@ -54,6 +56,8 @@ export interface JobPatch {
   revisionId?: string | null;
   runAfter?: Date;
   resetAttempts?: boolean;
+  /** Gives back the attempt that claiming took (a claimed job always has at least one). Not a reset: earlier attempts stay counted. */
+  undoAttempt?: boolean;
   verdict?: Verdict | null;
 }
 
@@ -118,4 +122,21 @@ export interface DecisionStore {
   /** Jobs of a slot still pinned to a revision that just stopped being the one they should run on. */
   listPinned(slot: DecisionSlotId, revisionId: string, statuses: JobStatus[]): Promise<JobRecord[]>;
   addLog(entry: DecisionLogEntry): Promise<void>;
+
+  /** The typed budget and retries of a slot, and what is committed so far. A slot nobody typed anything for reads as all unset. */
+  getSpend(slot: DecisionSlotId): Promise<SpendRecord>;
+  /**
+   * Reserves `micros` against the slot's budget in one conditional update. Refused (never thrown) when there is no budget, or this would go
+   * past it: nothing is reserved then. An error from the store is not caught here: the caller treats it as a refusal too.
+   */
+  reserveSpend(slot: DecisionSlotId, micros: number): Promise<SpendRefusal | null>;
+  /** Replaces a reservation by the measured charge (`null`: unknown, so the reserved maximum stays counted). A charge above the reservation is counted in full. */
+  settleSpend(slot: DecisionSlotId, reserved: number, actual: number | null): Promise<void>;
+  /** A super admin's typed values. `undefined` leaves a value as it is; `null` clears it. */
+  setSpend(slot: DecisionSlotId, patch: { limitMicros?: number | null; paidRejectRetries?: number | null }): Promise<void>;
+  /** Answers of this slot for this thing (any version, any route) that were paid for and then rejected: a bad answer, a route that was not the one asked for, an HTTP error. */
+  countPaidRejects(slot: DecisionSlotId, subjectRef: string): Promise<number>;
 }
+
+/** The error codes of an answer that the provider may have charged for and that gave no usable verdict. */
+export const isPaidReject = (code: string | null | undefined): boolean => code === 'bad_schema' || code === 'route_mismatch' || (code?.startsWith('provider_http_') ?? false);

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { listDecisionProviders } from '@/lib/decisions/provider';
 import { decisionConfig } from '@/lib/decisions';
 import { DecisionConfigError } from '@/lib/decisions/config';
 
@@ -15,10 +16,11 @@ export async function GET(request: NextRequest) {
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
   try {
-    return NextResponse.json({ slots: await decisionConfig.views() });
+    const providers = await listDecisionProviders();
+    return NextResponse.json({ providers, slots: await decisionConfig.views(providers) }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {
     if (error instanceof DecisionConfigError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
-    console.error('[Decisions] Could not list the slots:', error instanceof Error ? error.name : 'unknown');
+    console.error('[Decisions] slot_read_failed');
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
