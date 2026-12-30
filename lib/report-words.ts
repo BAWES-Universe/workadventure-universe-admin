@@ -119,6 +119,18 @@ const CODES: Record<string, { headline: Pair; sentence: Pair }> = {
     headline: ['{app} took too long to respond', 'تأخرت استجابة {app}'],
     sentence: ['{app} did not answer in time.', 'لم يرد {app} في الوقت المناسب.'],
   },
+  make_artifact_cut_off: {
+    headline: ['Making a page: cut off before it was saved', 'إنشاء صفحة: انقطعت قبل حفظها'],
+    sentence: ['The page was cut off before it was saved.', 'انقطعت الصفحة قبل حفظها.'],
+  },
+  change_artifact_cut_off: {
+    headline: ['Changing a page: cut off before it was saved', 'تعديل صفحة: انقطع قبل حفظه'],
+    sentence: ['The change was cut off before it was saved.', 'انقطع التعديل قبل حفظه.'],
+  },
+  make_file_cut_off: {
+    headline: ['Making a file: cut off before it was sent', 'إنشاء ملف: انقطع قبل إرساله'],
+    sentence: ['The file was cut off before it was sent.', 'انقطع الملف قبل إرساله.'],
+  },
   none_repeated: {
     headline: ['A check repeated an alert', 'كرر الفحص تنبيهًا'],
     sentence: ['A check sent the same alert more than once.', 'أرسلت المتابعة التنبيه نفسه أكثر من مرة.'],

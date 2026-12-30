@@ -241,6 +241,19 @@ export interface NoteInput {
 export interface NoteContext {
   ownKey?: boolean;
   gameVersion?: string;
+  model?: string;
+}
+
+/**
+ * The context as it is kept. On an owner's own key a model id can be a private name (their own server, a trained copy), so it is kept
+ * only when Universe runs that model itself; otherwise nothing of it is stored. On Universe AI it is the server's own setting.
+ */
+async function keptContext(context: NoteContext | null | undefined): Promise<NoteContext | null> {
+  if (!context) return null;
+  const { model, ...rest } = context;
+  if (!model || context.ownKey === false) return context;
+  const known = await prisma.botsAiProvider.findFirst({ where: { ownerId: null, model }, select: { providerId: true } });
+  return known ? context : rest;
 }
 
 /** The note as it was kept: what the chat shows under "What was sent". */
@@ -319,7 +332,8 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
 
   const day = dayOf(now);
   const takeBackKey = randomBytes(24).toString('base64url');
-  const context = input.context ? (input.context as Prisma.InputJsonValue) : Prisma.JsonNull;
+  const stored = await keptContext(input.context);
+  const context = stored ? (stored as Prisma.InputJsonValue) : Prisma.JsonNull;
   return prisma.$transaction(async (tx) => {
     // One Brick's notes, then one problem, always in that order: two notes of the same Brick never pass the day's count together or
     // keep one reference twice, and two alike notes never start two problems
