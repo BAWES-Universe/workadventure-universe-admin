@@ -1910,7 +1910,7 @@ export function UniverseAiLimits() {
           <LimitGroup title="Files in chats, for all Bricks" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
           <LimitGroup title="Fair usage" limits={fairUsageLimits(limits.fairUsage)} onChange={(id, value) => save({ fairUsage: { [id]: value } })} />
           {allowanceFailed && <LoadError label="the computer allowance" retry={loadAllowance} />}
-          {/* Read only, for super admins: anyone else gets no answer and nothing renders */}
+          {/* Read only, and only where the server has it switched on (404 otherwise: nothing renders) */}
           <ComputersAndMoney />
           <LimitGroup
             title="Bricks"
