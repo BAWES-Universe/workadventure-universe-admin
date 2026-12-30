@@ -1,4 +1,4 @@
-import type { AppConnection } from '@prisma/client';
+import type { AppConnection, Prisma } from '@prisma/client';
 import type { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
@@ -7,7 +7,7 @@ import { connectFromCatalog } from '@/lib/app-catalog';
 import { getOAuthCallbackUrl, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
 import { registerClient, type DiscoveryFetch, type FoundSignIn } from '@/lib/mcp/oauth-discovery';
 import { signInOf } from '@/lib/mcp/sign-in-of';
-import { parseOAuthConfig, setupForSignIn, type McpOAuthConfig } from '@/lib/mcp/oauth-token';
+import { movingTo, parseOAuthConfig, setupForSignIn, type McpOAuthConfig } from '@/lib/mcp/oauth-token';
 import { startOAuth } from '@/lib/mcp/oauth-start';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
@@ -217,8 +217,9 @@ function withWhatItSaysNow(authConfig: string, found: FoundSignIn): string | nul
 function setupOf(serverUrl: string, authConfig: string | null): string | null {
   if (!authConfig) return null;
   try {
-    const config = setupForSignIn(JSON.parse(decryptApiKey(authConfig)) as McpOAuthConfig);
-    return JSON.stringify([config.serverUrl ?? serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes, config.issuer ?? null, config.revocationUrl ?? null]);
+    const kept = JSON.parse(decryptApiKey(authConfig)) as McpOAuthConfig;
+    const config = setupForSignIn(kept);
+    return JSON.stringify([movingTo(kept) ?? serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes, config.issuer ?? null, config.revocationUrl ?? null]);
   } catch {
     return null;
   }
@@ -239,16 +240,16 @@ function besideItsTokens(current: string, next: string, movedTo: string | null):
  * The address a sign-in that waits beside working tokens moves its connection to. Only one a super admin saved for that App is taken: the
  * settings of a connection someone added themselves can name anything.
  */
-export async function movedSignInAddress(connection: { catalogKey?: string | null; authConfig: string | null }): Promise<string | null> {
+export async function movedSignInAddress(connection: { catalogKey?: string | null; authConfig: string | null }, db: Pick<Prisma.TransactionClient, 'appCatalogEntry'> = prisma): Promise<string | null> {
   if (!connection.catalogKey || !connection.authConfig) return null;
-  let moved: string | undefined;
+  let moved: string | null;
   try {
-    moved = (JSON.parse(decryptApiKey(connection.authConfig)) as McpOAuthConfig).next?.serverUrl;
+    moved = movingTo(JSON.parse(decryptApiKey(connection.authConfig)) as McpOAuthConfig);
   } catch {
     return null;
   }
   if (!moved) return null;
-  return (await prisma.appCatalogEntry.count({ where: { key: connection.catalogKey, ownSignIn: true, serverUrl: moved } })) ? moved : null;
+  return (await db.appCatalogEntry.count({ where: { key: connection.catalogKey, ownSignIn: true, serverUrl: moved } })) ? moved : null;
 }
 
 /** The App's setup for a connection that was signed in once: nothing of the old sign-in comes with it, only that there was one. */
@@ -266,7 +267,19 @@ async function takeSetupAsItIsNow(connection: AppConnection, key: string, again 
     // The App's row is held while its setup is read and written here: a save made at the same moment comes before or after, never between
     await tx.$queryRaw`SELECT 1 FROM app_catalog_entries WHERE key = ${key} FOR SHARE`;
     const entry = await tx.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, ownSignInOn: true } });
-    if (!entry || setupOf(connection.serverUrl, connection.authConfig) === setupOf(entry.serverUrl, entry.authConfig)) return connection;
+    if (!entry) {
+      // Turned off since: what waits for an address the App no longer has can never finish, so it goes, and the sign-in is made where
+      // the connection is
+      const kept = connection.authConfig ? parseOAuthConfig(decryptApiKey(connection.authConfig)) : null;
+      if (!kept || !movingTo(kept) || (await movedSignInAddress(connection, tx))) return connection;
+      delete kept.next;
+      await tx.appConnection.updateMany({
+        where: { id: connection.id, authConfig: connection.authConfig, signInGeneration: connection.signInGeneration },
+        data: { authConfig: encryptApiKey(JSON.stringify(kept)), signInGeneration: { increment: 1 }, signInNonce: null },
+      });
+      return tx.appConnection.findUniqueOrThrow({ where: { id: connection.id } });
+    }
+    if (setupOf(connection.serverUrl, connection.authConfig) === setupOf(entry.serverUrl, entry.authConfig)) return connection;
     // Tokens are only ever carried where they came from: what works stays at its own address until the new sign-in replaces it
     const setup = connected
       ? { authConfig: besideItsTokens(connection.authConfig!, entry.authConfig!, entry.serverUrl === connection.serverUrl ? null : entry.serverUrl) }

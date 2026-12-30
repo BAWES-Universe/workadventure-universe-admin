@@ -2,7 +2,7 @@ import { managesConnection } from '@/lib/app-team-access';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { addClientAuth, normalizeExpiresIn, setupForSignIn } from '@/lib/mcp/oauth-token';
+import { addClientAuth, movingTo, normalizeExpiresIn, setupForSignIn } from '@/lib/mcp/oauth-token';
 import { movedSignInAddress } from '@/lib/app-own-sign-in';
 import { checkOutboundUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { issuerTokenAddress } from '@/lib/mcp/oauth-discovery';
@@ -385,9 +385,11 @@ async function storeAuthorizedTokens(
     if (!row || row.authType !== 'oauth' || !row.authConfig || row.serverUrl !== serverUrl) return 'changed';
     // A newer sign-in began: this one's tokens are the older ones, whatever else the row holds
     if (row.signInGeneration !== generation) return 'superseded';
+    let kept: OAuthConfig & { next?: unknown };
     let current: OAuthConfig;
     try {
-      current = setupForSignIn(JSON.parse(decryptApiKey(row.authConfig)) as OAuthConfig);
+      kept = JSON.parse(decryptApiKey(row.authConfig)) as OAuthConfig;
+      current = setupForSignIn(kept);
     } catch {
       return 'changed';
     }
@@ -395,10 +397,10 @@ async function storeAuthorizedTokens(
       (current.tokenUrl ?? null) === (authorized.tokenUrl ?? null) &&
       (current.authorizeUrl ?? null) === (authorized.authorizeUrl ?? null) &&
       (current.clientId ?? null) === (authorized.clientId ?? null) &&
-      ((current as { serverUrl?: string }).serverUrl ?? null) === movedTo;
+      movingTo(kept) === movedTo;
     if (!sameIssuer) return 'changed';
     // Said by the row from here on, not by its settings
-    delete (current as { serverUrl?: string }).serverUrl;
+    if (movedTo) delete (current as { serverUrl?: string }).serverUrl;
 
     expected = row.authConfig;
     toStore = {

@@ -755,6 +755,26 @@ run('an App with its own sign-in, in a real database', () => {
     expect((await kept(made)).config).toMatchObject({ accessToken: 'token', tokenUrl: 'https://a.example/t', next: { tokenUrl: `${elsewhere}/token` } });
   });
 
+  it.each(['back to its old address', 'on to a third address'])('can still be signed in again after the App moved %s and its own sign-in was turned off', async (where) => {
+    await turnOn();
+    const made = (await connect()).body.id!;
+    await signedIn(made);
+    await save({ on: true, serverUrl: `https://mcp2.${tag}.example/mcp` });
+    await signInAgain(made); // left half way
+    await save({ on: true, serverUrl: where.startsWith('back') ? ADDRESS : `https://mcp3.${tag}.example/mcp` });
+    await save({ on: false });
+    const back = await comeBack(await signInAgain(made));
+    expect(back.headers.get('location') ?? (await back.text())).toContain('oauth=success');
+  });
+
+  it('signs in a connection whose typed settings name a serverUrl of their own', async () => {
+    const own = await prisma.appConnection.create({ data: { ownerId: sara, name: 'Mine', serverUrl: `https://mine.${tag}.example/mcp`, authType: 'oauth', source: 'link', authConfig: encryptApiKey(JSON.stringify({ clientId: 'c', authorizeUrl: `https://mine.${tag}.example/a`, tokenUrl: `https://mine.${tag}.example/t`, serverUrl: `https://mine.${tag}.example/` })) } });
+    const authorize = await signInAgain(own.id);
+    expect(authorize.searchParams.get('resource')).toBe(own.serverUrl);
+    const back = await comeBack(authorize);
+    expect(back.headers.get('location') ?? (await back.text())).toContain('oauth=success');
+  });
+
   it('keeps a choice saved while another save was still asking the address', async () => {
     for (const before of [false, true]) {
       await prisma.appCatalogEntry.deleteMany({ where: { key: KEY } });
