@@ -41,6 +41,10 @@ model User {
   following         Follow[]          @relation("Following")
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
+  friendOffers BrickFriendOffer[] @relation("FriendOfferOwner")
+  friendOffersTo BrickFriendOffer[] @relation("FriendOfferTo")
+  brickConnections1 BrickConnection[] @relation("BrickConnectionUser1")
+  brickConnections2 BrickConnection[] @relation("BrickConnectionUser2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
   playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
   blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
@@ -99,8 +103,6 @@ model User {
   artifactPasses   ArtifactPass[]    @relation("ArtifactPassHolder")
   libraryItemsAdded    LibraryItem[]        @relation("LibraryItemAdder")
   libraryItemsWithdrawn LibraryItem[]       @relation("LibraryItemWithdrawer")
-  libraryReports LibraryReport[] @relation("LibraryReporter")
-  libraryPlatformReports LibraryPlatformReport[] @relation("LibraryPlatformReporter")
   libraryVersionsAdded LibraryItemVersion[] @relation("LibraryVersionAdder")
   libraryPasses        LibraryPass[]        @relation("LibraryPassHolder")
   nearbySharedItems NearbySharedItem[]
@@ -109,6 +111,8 @@ model User {
 
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
+  teamNotesWritten BrickTeamNote[] @relation("TeamNoteAuthor")
+  teamNotesSaved   BrickTeamNote[] @relation("TeamNoteSaver")
   brickTeamsAdded    BrickTeam[]   @relation("BrickTeamAddedBy")
   @@map("users")
 }
@@ -388,10 +392,6 @@ model LibraryItem {
   // Access withdrawn (its own action, apart from taking it off a shelf): nobody opens it until it is restored
   withdrawnAt      DateTime? @map("withdrawn_at")
   withdrawnById    String?   @map("withdrawn_by_id")
-  // Removed by the Universe team (lib/library-platform-removals.ts): while set, the universe cannot put the copy back or delete it
-  platformRemovedAt     DateTime? @map("platform_removed_at")
-  platformRemovedById   String?   @map("platform_removed_by")
-  platformRemovedReason String?   @map("platform_removed_reason") @db.VarChar(500)
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
@@ -401,7 +401,6 @@ model LibraryItem {
   versions   LibraryItemVersion[]
   shelfItems LibraryShelfItem[]
   passes     LibraryPass[]
-  reports    LibraryReport[]
 
   @@unique([universeId, sourceArtifactId])
   @@index([universeId, createdAt])
@@ -441,59 +440,6 @@ model LibraryItemVersion {
 
 // "Start here" (kind start_here, one per Universe) and the named collections. A shelf only says where a copy is shown: taking a
 // copy off a shelf never changes who may open it.
-// A member's report of a team copy to that team's admins: one per member and copy, gone with either of them.
-model LibraryReport {
-  itemId     String   @map("item_id")
-  reporterId String   @map("reporter_id")
-  createdAt  DateTime @default(now()) @map("created_at")
-
-  item     LibraryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
-  reporter User        @relation("LibraryReporter", fields: [reporterId], references: [id], onDelete: Cascade)
-
-  @@id([itemId, reporterId])
-  @@index([reporterId])
-  @@map("library_reports")
-}
-
-// Universe's own record of the same report (lib/library-platform-reports.ts). No relation to the copy or the team: the team clearing
-// its reports, or deleting the copy, does not take it away from Universe.
-model LibraryPlatformReport {
-  number     Int       @id @default(autoincrement())
-  itemId     String    @map("item_id")
-  universeId String    @map("universe_id")
-  reporterId String    @map("reporter_id")
-  title      String    @db.VarChar(120)
-  createdAt  DateTime  @default(now()) @map("created_at")
-  closedAt   DateTime? @map("closed_at")
-  closedBy   String?   @map("closed_by")
-
-  reporter User @relation("LibraryPlatformReporter", fields: [reporterId], references: [id], onDelete: Cascade)
-
-  @@unique([itemId, reporterId])
-  @@index([closedAt, number])
-  @@index([reporterId])
-  @@map("library_platform_reports")
-}
-
-// Each removal of a Library copy by Universe and its undoing (lib/library-platform-removals.ts). No relations: it outlasts them.
-model LibraryPlatformRemoval {
-  number        Int       @id @default(autoincrement())
-  itemId        String    @map("item_id")
-  universeId    String    @map("universe_id")
-  title         String    @db.VarChar(120)
-  reason        String    @db.VarChar(500)
-  // SHA-256 of each version's page: the same page is not added to that Library again while the removal stands
-  contentHashes String[]  @map("content_hashes")
-  removedAt     DateTime  @map("removed_at")
-  removedById   String    @map("removed_by")
-  putBackAt     DateTime? @map("put_back_at")
-  putBackById   String?   @map("put_back_by")
-
-  @@index([universeId, putBackAt])
-  @@index([itemId])
-  @@map("library_platform_removals")
-}
-
 model LibraryShelf {
   id         String   @id @default(uuid())
   universeId String   @map("universe_id")
@@ -1261,6 +1207,9 @@ model Bot {
   voiceReplyUses VoiceReplyUse[]
   voiceListenUses VoiceListenUse[]
   defaultBrickOf  DefaultBrick?
+  friendOffers BrickFriendOffer[]
+  friendConnections1 BrickConnection[] @relation("BrickConnectionBrick1")
+  friendConnections2 BrickConnection[] @relation("BrickConnectionBrick2")
   visit           BrickVisit?
   metBy           BrickMet[]
   computer        BrickComputer?
@@ -1280,6 +1229,7 @@ model Bot {
   members        BrickMember[]
   teams          BrickTeam[]
   teamChat       BrickTeamChat?
+  teamNotes      BrickTeamNote[]
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
   @@index([ownerId])
@@ -1347,6 +1297,24 @@ model BrickTeamChat {
   bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
 
   @@map("brick_team_chats")
+}
+
+// Only the words the person agreed to share. A pending suggestion is never a source of team context.
+model BrickTeamNote {
+  id        String    @id @default(uuid())
+  botId     String    @map("bot_id")
+  text      String
+  authorId  String?   @map("author_id")
+  createdAt DateTime  @default(now()) @map("created_at")
+  saverId   String?   @map("saver_id")
+  savedAt   DateTime? @map("saved_at")
+
+  bot    Bot   @relation(fields: [botId], references: [id], onDelete: Cascade)
+  author User? @relation("TeamNoteAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  saver  User? @relation("TeamNoteSaver", fields: [saverId], references: [id], onDelete: SetNull)
+
+  @@index([botId, savedAt])
+  @@map("brick_team_notes")
 }
 
 // The Brick every signed-in person gets (game #1995). One row per account, written the first time the Brick is made, so
@@ -5245,11 +5213,51 @@ model DecisionSlot {
   candidateRevisionId String?  @map("candidate_revision_id")
   // The last live revision before the current one that passed its checks: where Roll back goes
   previousLiveRevisionId String? @map("previous_live_revision_id")
+  // The Candidate a super admin said yes to watching real items (a second yes, after its test). Any other Candidate reads nothing real
+  watchRevisionId     String?  @map("watch_revision_id")
   // Counts up on every change of the three pointers: a settings read compares it, so a change and its undoing between two reads cannot pass as no change
   generation          Int      @default(0)
   updatedAt           DateTime @updatedAt @map("updated_at")
 
   @@map("decision_slots")
+}
+
+// A decision model a super admin added: one company, one model, one key. Only the Decisions jobs use it (a Brick can never pick it)
+// What all decision checks together have cost in a calendar month (UTC): a single row, a count and never a stop
+model DecisionMonth {
+  id              String   @id @db.VarChar(10)
+  // The month ("2026-12") the committed amount belongs to; another month starts from nothing
+  period          String?  @db.VarChar(7)
+  committedMicros BigInt   @default(0) @map("committed_micros")
+  updatedAt       DateTime @default(now()) @map("updated_at")
+
+  @@map("decision_month")
+}
+
+model DecisionConnection {
+  id              String   @id @default(uuid())
+  company         String   @db.VarChar(20)
+  model           String   @db.VarChar(200)
+  // The model's name as people read it
+  name            String   @db.VarChar(200)
+  // The one address the key is sent to
+  url             String   @db.Text
+  apiKeyEncrypted String   @map("api_key_encrypted") @db.Text
+  keyLast4        String   @map("key_last4") @db.VarChar(4)
+  // US dollars per million tokens when it was added, to enforce a typed spending limit
+  priceIn         Float    @map("price_in")
+  priceOut        Float    @map("price_out")
+  // Said to read pictures. A picture job still proves it in its test
+  image           Boolean  @default(false)
+  // The date of the company's terms the super admin saw before adding
+  termsSeen       String   @map("terms_seen") @db.VarChar(10)
+  // Set when a call was charged more than the price allows: not asked again until it is added anew
+  overchargedAt   DateTime? @map("overcharged_at")
+  createdById     String?  @map("created_by_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@unique([company, model, url])
+  @@map("decision_connections")
 }
 
 model DecisionRevision {
@@ -5266,6 +5274,8 @@ model DecisionRevision {
   policyVersion String    @map("policy_version") @db.VarChar(40)
   // Optional "when unsure, ask a second model": { providerId, protocol, model }
   fallback      Json?
+  // What a test of made-up lines measured: how sure the answer must be (and, for voice, how long to wait)
+  calibration   Json?
   // What the route was proven to read (per modality), from its validation
   capabilities  Json?
   // The route tests: when, per test result. No content
@@ -5279,6 +5289,28 @@ model DecisionRevision {
   @@unique([slot, number])
   @@index([slot, state])
   @@map("decision_revisions")
+}
+
+// Synchronous voice decisions have no job, subject, person or content.
+model VoiceDecisionLog {
+  id         String  @id @default(uuid())
+  revisionId String? @map("revision_id")
+  outcome    String  @db.VarChar(10)
+  reason     String  @db.VarChar(30)
+  score      Float?
+  latencyMs  Int     @map("latency_ms")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@map("voice_decision_logs")
+}
+
+// How many paid calls the voice check made in each UTC minute: what its per-minute and per-day ceilings count (lib/voice-spend.ts). Two days are kept.
+model VoiceCallCount {
+  windowStart DateTime @id @map("window_start")
+  count       Int      @map("n")
+
+  @@map("voice_call_counts")
 }
 
 // Every change a super admin made to a slot, with who and when, and the evidence a promotion rested on. Never content.
@@ -5314,6 +5346,8 @@ model DecisionJob {
   claim       Int       @default(0)
   // The verdict once it is settled and waits only to be handed on (a failed hand-over is retried without asking the route again). Codes only, never content
   verdict     Json?
+  // The first model's unsure answer while a second one is still to be asked, so it is never paid for twice
+  firstAnswer Json? @map("first_answer")
   runAfter    DateTime  @default(now()) @map("run_after")
   createdAt   DateTime  @default(now()) @map("created_at")
   updatedAt   DateTime  @updatedAt @map("updated_at")
@@ -5344,6 +5378,7 @@ model DecisionLog {
 
   @@index([jobId])
   @@index([slot, createdAt])
+  @@index([slot, subjectRef])
   @@map("decision_logs")
 }
 
@@ -5747,4 +5782,206 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// Discover galleries. A maker handle survives opting out. No avatar or personal
+// details are copied. The migration removes a person's rows on account deletion.
+model DiscoverMaker {
+  userId   String  @id @map("user_id")
+  handle   String  @unique @db.VarChar(39)
+  name     String  @db.VarChar(100)
+  bio      String  @default("") @db.VarChar(280)
+  enabled  Boolean @default(false)
+
+  @@map("discover_makers")
+}
+
+// A handle an account gave up (changed, or deleted with the account). Only that account can claim it again. No foreign key on purpose.
+model DiscoverHandleReservation {
+  handle    String   @id @db.VarChar(39)
+  userId    String   @map("user_id")
+  retiredAt DateTime @default(now()) @map("retired_at")
+
+  @@index([userId, retiredAt])
+  @@map("discover_handle_reservations")
+}
+
+model DiscoverCollection {
+  id        String   @id @default(uuid())
+  ownerId   String   @map("owner_id")
+  title     String   @db.VarChar(120)
+  intro     String   @default("") @db.VarChar(280)
+  state     String   @default("private") @db.VarChar(20)
+  curated   Boolean  @default(false)
+  pinned    Boolean  @default(false)
+  // Check subject = id + revision. Every edit, withdrawal and replacement
+  // invalidates the previous decision, even if the same text comes back.
+  revision  Int      @default(1)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  entries   DiscoverCollectionEntry[]
+
+  @@index([ownerId, curated])
+  @@index([state, pinned, updatedAt])
+  @@map("discover_collections")
+}
+
+// Save opaque references only. Never keep a copy of someone else's content.
+// The listing and its epoch identify the exact selection across D13 rollback.
+model DiscoverCollectionEntry {
+  collectionId String  @map("collection_id")
+  kind         String  @db.VarChar(20)
+  subjectId    String  @map("subject_id")
+  position     Int
+  version      Int
+  listingId    String? @map("listing_id")
+  epoch        Int?
+  collection   DiscoverCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@id([collectionId, kind, subjectId])
+  @@unique([collectionId, position])
+  @@map("discover_collection_entries")
+}
+
+// What Live and watching checks may spend, per slot, and how often a paid answer that was rejected may be asked for again. Both are typed by a super
+// admin and empty until then (no row, or null: no paid check is made and a rejected paid answer is never asked for again). No code holds a number.
+model DecisionSpend {
+  slot              String   @id @db.VarChar(30)
+  committedMicros   BigInt   @default(0) @map("committed_micros")
+  paidRejectRetries Int?     @map("paid_reject_retries")
+  updatedAt         DateTime @default(now()) @map("updated_at")
+
+  @@map("decision_spend")
+}
+
+// One live handover per slot and exact question. No content, titles or credentials.
+// The last claim survives worker retries, job repinning and lost acknowledgments.
+model DecisionReceipt {
+  jobId       String  @id @map("job_id")
+  slot        String  @db.VarChar(30)
+  subjectRef  String  @map("subject_ref") @db.VarChar(120)
+  fingerprint String  @db.VarChar(120)
+  claim       Int
+  verdict     Json
+  applied     Boolean @default(false)
+
+  @@unique([subjectRef, fingerprint, slot])
+  @@map("decision_receipts")
+}
+
+// One row per invitation, kept after End so the pair still has its record. Only a live
+// invitation or connection holds the pair's unique key. The recipient's suggested
+// Brick is provisional until acceptance. A refusal is private until the usual deadline.
+model BrickConnection {
+  asks BrickFriendAsk[]
+  notices BrickFriendNotice[]
+  id            String    @id @default(uuid())
+  user1Id       String    @map("user1_id")
+  user2Id       String    @map("user2_id")
+  requestedById String    @map("requested_by_id")
+  brick1Id      String?   @map("brick1_id")
+  brick2Id      String?   @map("brick2_id")
+  share1        String    @default("ask")
+  share2        String    @default("ask")
+  firstQuestion String    @map("first_question") @db.VarChar(300)
+  requestKey    String    @map("request_key")
+  liveKey       String?   @unique @map("live_key")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  expiresAt     DateTime  @map("expires_at")
+  acceptedAt    DateTime? @map("accepted_at")
+  refusedAt     DateTime? @map("refused_at")
+  endedAt       DateTime? @map("ended_at")
+
+  user1  User @relation("BrickConnectionUser1", fields: [user1Id], references: [id], onDelete: Cascade)
+  user2  User @relation("BrickConnectionUser2", fields: [user2Id], references: [id], onDelete: Cascade)
+  brick1 Bot? @relation("BrickConnectionBrick1", fields: [brick1Id], references: [id], onDelete: Cascade)
+  brick2 Bot? @relation("BrickConnectionBrick2", fields: [brick2Id], references: [id], onDelete: Cascade)
+
+  @@unique([requestedById, requestKey])
+  @@index([user1Id])
+  @@index([user2Id])
+  @@index([brick1Id])
+  @@index([brick2Id])
+  @@map("brick_connections")
+}
+
+// A suggestion in the speaker's private DM. A worker can propose, never consent.
+model BrickFriendOffer {
+  id         String   @id @default(uuid())
+  ownerId    String   @map("owner_id")
+  friendId   String   @map("friend_id")
+  brickId    String   @map("brick_id")
+  roomId     String   @map("room_id")
+  eventId    String   @map("event_id")
+  question   String   @db.VarChar(300)
+  createdAt  DateTime @default(now()) @map("created_at")
+  expiresAt  DateTime @map("expires_at")
+  dismissed  Boolean  @default(false)
+
+  owner   User @relation("FriendOfferOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  friend  User @relation("FriendOfferTo", fields: [friendId], references: [id], onDelete: Cascade)
+  brick   Bot @relation(fields: [brickId], references: [id], onDelete: Cascade)
+  notices BrickFriendNotice[]
+
+  @@unique([ownerId, eventId])
+  @@index([friendId])
+  @@index([brickId])
+  @@map("brick_friend_offers")
+}
+
+// An unanswered row holds the pair even when its recipient has privately declined.
+// The public projection never serializes this row or a revision time.
+model BrickFriendAsk {
+  id             String    @id @default(uuid())
+  connectionId   String    @map("connection_id")
+  askerId        String    @map("asker_id")
+  requestKey     String    @map("request_key")
+  openKey        String?   @unique @map("open_key")
+  question       String    @db.VarChar(300)
+  rev1           Int
+  rev2           Int
+  createdAt      DateTime  @default(now()) @map("created_at")
+  expiresAt      DateTime  @map("expires_at")
+  quiet          Boolean   @default(false)
+  stoppedAt      DateTime? @map("stopped_at")
+  topic          String?
+  category       String?
+  draft          String?
+  digest         String?
+  revision       Int       @default(0)
+  calendarSeal   String?   @map("calendar_seal")
+  answer         String?
+  sentAt         DateTime? @map("sent_at")
+  automatic      Boolean   @default(false)
+  remembered     Boolean   @default(false)
+
+  connection BrickConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  notices BrickFriendNotice[]
+
+  @@unique([askerId, requestKey])
+  @@index([connectionId, createdAt])
+  @@map("brick_friend_asks")
+}
+
+// The immutable id doubles as the Matrix transaction id. Notices only carry a pointer.
+model BrickFriendNotice {
+  id            String    @id @default(uuid())
+  offerId       String?   @map("offer_id")
+  connectionId  String?   @map("connection_id")
+  askId         String?   @map("ask_id")
+  kind          String
+  dueAt         DateTime  @default(now()) @map("due_at")
+  lease         String?
+  leaseUntil    DateTime? @map("lease_until")
+  doneAt        DateTime? @map("done_at")
+  eventId       String?   @map("event_id")
+
+  offer      BrickFriendOffer? @relation(fields: [offerId], references: [id], onDelete: Cascade)
+  connection BrickConnection? @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  ask        BrickFriendAsk? @relation(fields: [askId], references: [id], onDelete: Cascade)
+
+  @@unique([offerId, kind])
+  @@unique([connectionId, kind])
+  @@unique([askId, kind])
+  @@index([doneAt, dueAt])
+  @@map("brick_friend_notices")
 }

@@ -112,10 +112,8 @@ export async function GET(
     }
 
     // Build where clause for usage history (always fetch usage, even if bot was deleted)
-    // Rows whose key was removed are kept for each person's own counts; this page lists by provider, so it leaves them out as before
     const usageWhere: any = {
       botId: id,
-      providerId: { not: null },
     };
     
     if (startDate || endDate) {
@@ -176,8 +174,6 @@ export async function GET(
         _sum: { apiCalls: true, costMicros: true },
       });
       for (const row of basisRows) {
-        // Never null here: the filter above leaves out rows whose key was removed
-        if (!row.providerId) continue;
         if (row.costBasis === 'unknown') {
           unknownByProvider.set(row.providerId, Number(row._sum?.apiCalls || 0));
           continue;
