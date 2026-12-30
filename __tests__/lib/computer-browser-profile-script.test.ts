@@ -6,7 +6,7 @@
  * Needs root, python3, setpriv and Chromium; skipped where any is missing. Some tests run the command with a bug planted on purpose
  * ("planted-bug checks"): each shows the check above it would catch that bug, so a check that passes for the wrong reason is seen.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { MACHINE_PLACES, isSafeJobId, readSignInsAnswer, signInsCommand, type SignInsAction, type SignInsPlaces } from '@/lib/computer-browser-profile-script';
 import { CLEAN_CLAIM_STALE_MS, MACHINE_COMMAND_MS } from '@/lib/computer-values';
+import { ownerSignInsCommand, readOwnerSignInsAnswer } from '@/lib/computer-owner-signins-script';
 import { imageFiles, UNIVERSE_UP } from '@/lib/agent37/image-files';
 
 const CHROME = ['/opt/pw-browsers/chromium-1243/chrome-linux64/chrome', process.env.CHROME_PATH ?? ''].find((path) => path && existsSync(path)) ?? '';
@@ -814,7 +815,7 @@ interface CdpPage {
   goto(url: string): Promise<unknown>;
 }
 interface CdpBrowser {
-  contexts(): { cookies(): Promise<{ name: string; value: string }[]>; pages(): CdpPage[]; newPage(): Promise<CdpPage> }[];
+  contexts(): { cookies(): Promise<{ name: string; value: string }[]>; clearCookies(): Promise<void>; pages(): CdpPage[]; newPage(): Promise<CdpPage> }[];
   close(): Promise<void>;
 }
 
@@ -1024,6 +1025,145 @@ runWithBrowser('a real browser’s sign-ins and open pages', () => {
     context = live.contexts()[0];
     expect(await context.cookies()).toEqual([]);
     await live.close().catch(() => undefined);
+  }, 120_000);
+
+  it('the owner’s own sign-ins: kept as cookies only, in a file only root can read, put back into an emptied browser, and a sign-out is never undone', async () => {
+    startBrowser();
+    const live = await browser();
+    const context = live.contexts()[0];
+    const page = await context.newPage();
+    await page.goto(`${site}/sign-in`);
+    const owner = { root: join(root, 'var', 'lib', 'universe', 'owner-signins'), devtools: places.devtools, answerWait: 20 };
+    const run = (action: 'keep' | 'load') => {
+      const done = spawnSync('sh', ['-c', ownerSignInsCommand(action, 'person-1', owner)], { encoding: 'utf8', timeout: 60_000 });
+      return readOwnerSignInsAnswer(done.status ?? 1, done.stdout);
+    };
+    const names = async () => (await context.cookies()).map((cookie) => cookie.name).sort();
+    // Nothing kept yet: putting back is nothing, never a failure
+    expect(run('load')).toEqual({ cookies: 0 });
+    expect(run('keep')).toEqual({ cookies: 2 });
+    const file = join(owner.root, 'person-1.json');
+    expect([statSync(owner.root).uid, statSync(owner.root).mode & 0o777, statSync(file).uid, statSync(file).mode & 0o777]).toEqual([0, 0o700, 0, 0o600]);
+    expect(spawnSync('setpriv', [`--reuid=${agentUid}`, `--regid=${agentUid}`, '--clear-groups', 'cat', file]).status).not.toBe(0);
+    expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')))).toEqual(['cookies']);
+    // An emptied browser (what every job's end leaves) gets them back, the one that lives only as long as the browser included
+    await context.clearCookies();
+    expect(await names()).toEqual([]);
+    expect(run('load')).toEqual({ cookies: 2 });
+    expect(await names()).toEqual(['remember', 'sid']);
+    // Signed out of everything, then kept: nothing is left to put back
+    await context.clearCookies();
+    expect(run('keep')).toEqual({ cookies: 0 });
+    expect(existsSync(file)).toBe(false);
+    expect(run('load')).toEqual({ cookies: 0 });
+    expect(await names()).toEqual([]);
+    await live.close().catch(() => undefined);
+  });
+
+  it('the owner’s own sign-ins: a browser that does not answer is a failure, and keeping then leaves no older copy behind', () => {
+    const owner = { root: join(root, 'var', 'lib', 'universe', 'owner-signins'), devtools: places.devtools, answerWait: 1 };
+    mkdirSync(owner.root, { recursive: true, mode: 0o700 });
+    chownSync(owner.root, 0, 0);
+    const file = join(owner.root, 'person-1.json');
+    writeFileSync(file, JSON.stringify({ cookies: [{ name: 'sid', value: 'old', domain: '127.0.0.1', path: '/' }] }), { mode: 0o600 });
+    const run = (action: 'keep' | 'load') => {
+      const done = spawnSync('sh', ['-c', ownerSignInsCommand(action, 'person-1', owner)], { encoding: 'utf8', timeout: 60_000 });
+      return readOwnerSignInsAnswer(done.status ?? 1, done.stdout);
+    };
+    expect(run('load')).toBeNull();
+    expect(existsSync(file)).toBe(true);
+    expect(run('keep')).toBeNull();
+    expect(existsSync(file)).toBe(false);
+    expect(() => ownerSignInsCommand('keep', '../x')).toThrow();
+  });
+
+  it('the owner’s own sign-ins: a browser that goes away while the cookies are put back is a failure, never "nothing to put back"', async () => {
+    // Answers like a browser until it is told to take cookies, then closes the connection
+    const fake = join(root, 'closing-browser.py');
+    writeFileSync(fake, `
+import base64, hashlib, json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_):
+        pass
+    def do_GET(self):
+        if self.headers.get("Upgrade") != "websocket":
+            data = json.dumps({"webSocketDebuggerUrl": "ws://127.0.0.1:%d/devtools/browser" % self.server.server_address[1]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        accept = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.wfile.flush()
+        self.rfile.read(2)
+        self.close_connection = True
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+`);
+    const server = spawn('python3', ['-I', fake], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const port = await new Promise<number>((resolve) => server.stdout.once('data', (said) => resolve(Number(String(said).trim()))));
+      const owner = { root: join(root, 'var', 'lib', 'universe', 'owner-signins'), devtools: `127.0.0.1:${port}`, answerWait: 1 };
+      mkdirSync(owner.root, { recursive: true, mode: 0o700 });
+      chownSync(owner.root, 0, 0);
+      const file = join(owner.root, 'person-1.json');
+      writeFileSync(file, JSON.stringify({ cookies: [{ name: 'sid', value: 'old', domain: '127.0.0.1', path: '/' }] }), { mode: 0o600 });
+      const done = spawnSync('sh', ['-c', ownerSignInsCommand('load', 'person-1', owner)], { encoding: 'utf8', timeout: 60_000 });
+      expect(readOwnerSignInsAnswer(done.status ?? 1, done.stdout)).toBeNull();
+      expect(existsSync(file)).toBe(true);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('the owner’s own sign-ins, forgotten: the file, the parked browsers and the running browser’s cookies are all gone; a drop takes the file alone', async () => {
+    const owner = { root: join(root, 'var', 'lib', 'universe', 'owner-signins'), devtools: places.devtools, answerWait: 20, parkRoot: places.parkRoot, user: AGENT, home };
+    const run = (action: 'keep' | 'drop' | 'forget') => {
+      // As in `act`: the command's pgrep sees only this test's own browsers
+      const script = ownerSignInsCommand(action, 'person-1', owner).replace('export PATH\n', `PATH="${shim}:$PATH"\nexport PATH\n`);
+      const done = spawnSync('sh', ['-c', script], { encoding: 'utf8', timeout: 60_000 });
+      return readOwnerSignInsAnswer(done.status ?? 1, done.stdout);
+    };
+    const file = join(owner.root, 'person-1.json');
+    const leftovers = () => {
+      mkdirSync(owner.root, { recursive: true, mode: 0o700 });
+      chownSync(owner.root, 0, 0);
+      writeFileSync(file, '{"cookies":[]}', { mode: 0o600 });
+      mkdirSync(parked(JOB_A), { recursive: true });
+      writeFileSync(join(parked(JOB_A), 'session.json'), '{}');
+    };
+    startBrowser();
+    const live = await browser();
+    const context = live.contexts()[0];
+    await (await context.newPage()).goto(`${site}/sign-in`);
+    leftovers();
+    expect(run('drop')).toEqual({ cookies: 0 });
+    expect([existsSync(file), existsSync(parked(JOB_A)), (await context.cookies()).length]).toEqual([false, true, 2]);
+    leftovers();
+    expect(run('forget')).toEqual({ cookies: 0 });
+    expect([existsSync(file), existsSync(parked(JOB_A)), (await context.cookies()).length]).toEqual([false, false, 0]);
+    await live.close().catch(() => undefined);
+    // With no browser listening, the cookies the stopped one left on disk go with the live profile
+    killBrowsers();
+    fakeProfile('the owner’s cookies');
+    leftovers();
+    // ...never while another command holds the start-up's lock: the answer is "not done", so the delete stays due
+    const lock = join(home, '.universe', 'up.lock');
+    mkdirSync(lock);
+    expect(run('forget')).toBeNull();
+    expect(existsSync(profile())).toBe(true);
+    rmSync(lock, { recursive: true });
+    expect(run('forget')).toEqual({ cookies: 0 });
+    expect([existsSync(file), existsSync(parked(JOB_A)), existsSync(profile()), existsSync(join(home, '.cache', 'chromium')), existsSync(lock)]).toEqual([false, false, false, false, false]);
   }, 120_000);
 });
 
