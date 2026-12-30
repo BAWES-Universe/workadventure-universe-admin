@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import type { InstantAdapter, InstantCall, InstantLog, ReadyMadeAdapter } from '@/lib/app-adapter/types';
-import { clearInstantHold, heldInstantTools, holdInstantTool } from '@/lib/instant/held';
+import { clearInstantHold, heldInstantTools, holdInstantTool, isInstantToolResting } from '@/lib/instant/held';
 import { reportInstantRunIn } from '@/lib/instant/report';
 import { monthOf } from '@/lib/meter-values';
 import { brickHasApp } from '@/lib/instant/asker';
@@ -194,6 +194,8 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
       const again = await tx.instantRun.findUnique({ where: { runKey } });
       if (again) return { kind: 'known', run: again };
       if ((await getInstantPause(tx)).paused) return { kind: 'refused', outcome: refuse('paused') };
+      // A run settled while this ask waited may have rested the action. Its writer takes the lock held here, so this read sees it
+      if (await isInstantToolResting(tx, input.tool)) return { kind: 'refused', outcome: refuse('price_held') };
       // Two asks that arrive together with different call ids both passed the check above: only one gets past this one
       const sameAsk = await openTwin(tx, input.personId, fingerprint);
       if (sameAsk) return { kind: 'refused', outcome: refuse('already_checking', { runId: sameAsk }) };
@@ -241,7 +243,10 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
     }
     throw error;
   });
-  if (created.kind === 'refused') return created.outcome;
+  if (created.kind === 'refused') {
+    if (created.outcome.status === 'refused' && created.outcome.reason === 'price_held') await noteStopped('instant-price', input.personId);
+    return created.outcome;
+  }
   if (created.kind === 'known') return created.run.personId === input.personId ? describeKnown(created.run, { funds, adapter, now }) : refuse('not_owner');
   let run = created.run;
 

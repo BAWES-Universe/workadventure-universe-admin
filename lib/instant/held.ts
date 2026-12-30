@@ -130,6 +130,12 @@ async function checkAgain(tool: string, now: Date, retryMinutes: number, adapter
   });
 }
 
+/** Whether the action is resting as saved now. No price is read, so it can be asked under a lock. */
+export async function isInstantToolResting(db: Pick<typeof prisma, 'appSetting'>, tool: string): Promise<boolean> {
+  const held = (await read(db))[tool];
+  return !!held && !held.checkedAt && !covered(tool, held);
+}
+
 /** The tools resting now. A read that fails throws: a resting tool is never offered on a guess. */
 export async function heldInstantTools(now: Date = new Date(), adapter: ReadyMadeAdapter | null = getAdapter()): Promise<Saved> {
   const resting = Object.entries(await read(prisma)).filter(([tool, held]) => !held.checkedAt && !covered(tool, held));

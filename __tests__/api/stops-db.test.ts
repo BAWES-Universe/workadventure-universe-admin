@@ -388,4 +388,13 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     await tellingsToSay();
     expect((await tellings()).map((row) => row.key)).toEqual(['long-waiting']);
   });
+  it('a telling with nobody to say it does not crowd out one that has somebody', async () => {
+    await prisma.brickTelling.deleteMany({});
+    const none = await prisma.user.create({ data: { uuid: `nobrick-${tag}`, email: `nobrick-${tag}@example.test`, name: 'None', matrixChatId: `@nobrick-${tag}:example.test` } });
+    for (const key of ['one', 'two', 'three']) await tellPerson({ userId: none.id, key, text: 'Waits for a Brick.' });
+    await prisma.brickTelling.updateMany({ data: { createdAt: later(-60) } });
+    await tellPerson({ userId: boss, key: 'deliverable', text: 'Said.' });
+    expect((await tellingsToSay(new Date(), 2)).map((one) => one.text)).toEqual(['Said.']);
+    await prisma.user.delete({ where: { id: none.id } });
+  });
 });

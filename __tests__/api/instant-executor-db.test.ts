@@ -21,7 +21,7 @@ import { checkPriceDrift } from '@/lib/instant/drift';
 import { forgetDriftClock, sweepInstant } from '@/lib/instant/sweep';
 import { customerAmountOf, instantReportingGaps, instantRunsUnsettled, reportInstantRun, repairInstantReporting } from '@/lib/instant/report';
 import { denyInstantOnSessions } from '@/lib/instant/sessions';
-import { admitInstantTool, instantCallFeeMicros } from '@/lib/instant/values';
+import { admitInstantTool, instantCallFeeMicros, INSTANT_PRICE_VERSION } from '@/lib/instant/values';
 import { instantRulesAndReceipts } from '@/lib/instant/rules-and-receipts';
 import { proposeRule } from '@/lib/spend-rules';
 import { activityFor, closeReceipt, openReceipt, settleCheckingReceipts } from '@/lib/task-receipts';
@@ -644,6 +644,26 @@ run('the bounded Instant executor, in a real database', () => {
       expect(Number(row.providerMicros)).toBe(TOP * 5 + FEE);
       expect(Number(row.customerMicros)).toBe(TOP);
       await expectResting();
+    });
+
+    it('a run settled while this ask waited for the person’s rules rests the action, and the ask is not sent', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      const rest = { toolSlug: 'EXA_SEARCH', topMicros: TOP, priceVersion: INSTANT_PRICE_VERSION, units: 1, sentAt: new Date() };
+      setInstantHooks({
+        beforeRun: async () => {
+          await prisma.$transaction((tx) => holdInstantTool(tx, rest, TOP + 1));
+          return null;
+        },
+      });
+      try {
+        expect(await runInstant(ask(), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'price_held' });
+      } finally {
+        setInstantHooks(undefined);
+      }
+      expect(p.sent).toHaveLength(0);
+      expect(f.left()).toBe(1_000_000);
     });
 
     it('our provider cost counts the call fee the same way measured or estimated: the table price settles at the top price, one micro more rests the action', async () => {

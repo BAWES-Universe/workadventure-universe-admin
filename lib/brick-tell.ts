@@ -34,6 +34,9 @@ export type TellingState = 'waiting' | 'said' | 'could-not';
 /** How many of a person's Bricks are offered to say it, oldest first: an order an edit does not change, so a retry asks the same one. */
 const BRICKS_TRIED = 10;
 
+/** A person's own Brick that can speak to them. */
+const OWN_BRICK = { roomId: null, deletedAt: null, enabled: true } as const;
+
 export async function tellPerson(input: TellInput): Promise<void> {
   const card = input.card ? { ...input.card, buttons: input.card.buttons.slice(0, 2) } : undefined;
   await prisma.brickTelling.createMany({
@@ -72,14 +75,15 @@ export async function tellingsToSay(now: Date = new Date(), limit = 50): Promise
   await prisma.brickTelling.updateMany({ where: { saidAt: null, failedWhy: null, expiresAt: { lte: now } }, data: { failedWhy: 'stale' } });
   await prisma.brickTelling.deleteMany({ where: { createdAt: { lt: new Date(now.getTime() - KEPT_MS) }, OR: [{ saidAt: { not: null } }, { failedWhy: { not: null } }] } });
   const rows = await prisma.brickTelling.findMany({
-    where: { saidAt: null, failedWhy: null, user: { matrixChatId: { not: null } } },
+    // Only those with somebody to say them, asked before the limit: ones still waiting for a Brick never crowd out the rest
+    where: { saidAt: null, failedWhy: null, user: { matrixChatId: { not: null }, bricks: { some: OWN_BRICK } } },
     orderBy: { createdAt: 'asc' },
     take: limit,
     select: { id: true, userId: true, text: true, card: true, user: { select: { matrixChatId: true } } },
   });
   if (rows.length === 0) return [];
   const bricks = await prisma.bot.findMany({
-    where: { ownerId: { in: Array.from(new Set(rows.map((row) => row.userId))) }, roomId: null, deletedAt: null, enabled: true },
+    where: { ownerId: { in: Array.from(new Set(rows.map((row) => row.userId))) }, ...OWN_BRICK },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     select: { id: true, ownerId: true },
   });

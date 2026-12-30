@@ -37,6 +37,8 @@ export function statusTitle(stops: number, incomplete = false): string {
 
 /** This long without a fresh answer and what is on screen is old. */
 const OLD_AFTER_MS = 4 * REFRESH_MS;
+/** A read that has not answered by now is given up, so the next one can be made. */
+const GIVE_UP_MS = 2 * REFRESH_MS;
 
 /** The time, or the day and time when it is not today, in the viewer's own time. */
 function clock(at: string | null): string | null {
@@ -144,17 +146,31 @@ export default function StatusPage() {
   const { addToast } = useToast();
   const [status, setStatus] = useState<Status | null>(null);
   const [failed, setFailed] = useState(false);
-  // When the last try that got nothing was made, to tell how old what is on screen has become
-  const [failedAt, setFailedAt] = useState(0);
+  // When what is on screen arrived, and the time as of the last tick: together, how old it is
+  const [receivedAt, setReceivedAt] = useState(0);
+  const [now, setNow] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   // Only an answer newer than what was asked after it is shown, so a slow read never puts back what a button changed
   const latest = useRef(0);
+  // One read at a time: a slow one is waited for, never overtaken by the next
+  const reading = useRef(false);
+
+  const show = useCallback((next: Status) => {
+    setStatus(next);
+    setFailed(false);
+    setReceivedAt(Date.now());
+    setNow(Date.now());
+  }, []);
 
   const load = useCallback(async () => {
+    if (reading.current) return;
+    reading.current = true;
     const mine = ++latest.current;
+    const giveUp = new AbortController();
+    const limit = setTimeout(() => giveUp.abort(), GIVE_UP_MS);
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
-      const response = await authenticatedFetch(`/api/admin/stops?today=${encodeURIComponent(startOfToday())}`);
+      const response = await authenticatedFetch(`/api/admin/stops?today=${encodeURIComponent(startOfToday())}`, { signal: giveUp.signal });
       if (response.status === 401 || response.status === 403) {
         replacePage('/admin');
         return;
@@ -162,18 +178,21 @@ export default function StatusPage() {
       const next = response.ok ? readStatus(await response.json()) : null;
       if (!next) throw new Error('load');
       if (mine !== latest.current) return;
-      setStatus(next);
-      setFailed(false);
+      show(next);
     } catch {
-      if (mine !== latest.current) return;
-      setFailed(true);
-      setFailedAt(Date.now());
+      if (mine === latest.current) setFailed(true);
+    } finally {
+      clearTimeout(limit);
+      reading.current = false;
     }
-  }, [replacePage]);
+  }, [replacePage, show]);
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), REFRESH_MS);
+    const timer = setInterval(() => {
+      setNow(Date.now());
+      void load();
+    }, REFRESH_MS);
     return () => clearInterval(timer);
   }, [load]);
 
@@ -185,7 +204,7 @@ export default function StatusPage() {
       const response = await authenticatedFetch(`/api/admin/stops?today=${encodeURIComponent(startOfToday())}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: stop.key, action }) });
       const next = response.ok ? readStatus(await response.json()) : null;
       if (!next) throw new Error('action');
-      if (mine === latest.current) setStatus(next);
+      if (mine === latest.current) show(next);
       if (next.said) addToast({ description: next.said, duration: 4000 });
     } catch {
       addToast({ description: 'That didn’t work. Try again.', variant: 'error' });
@@ -195,8 +214,8 @@ export default function StatusPage() {
     }
   }
 
-  // Old: it stopped answering a while ago. Incomplete: it answers, but a check did not
-  const old = !!status && failed && failedAt - Date.parse(status.checkedAt) >= OLD_AFTER_MS;
+  // Old: nothing fresh has arrived for a while. Incomplete: it answers, but a check did not
+  const old = !!status && now - receivedAt >= OLD_AFTER_MS;
   const incomplete = old || !!status?.missing.length;
 
   return (

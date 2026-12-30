@@ -99,6 +99,41 @@ it('stops saying there are no problems once it has not been answered for a while
   }
 });
 
+it('still shows what is new when every answer takes longer than the time between asks, one ask at a time', async () => {
+  jest.useFakeTimers();
+  try {
+    const slow = (body: object) => () => new Promise((resolve) => setTimeout(() => resolve(answer(body)), 45_000));
+    fetchMock.mockImplementationOnce(slow({ checkedAt: new Date().toISOString(), stops: [], working }));
+    fetchMock.mockImplementation(slow({ checkedAt: new Date().toISOString(), stops: [stop], working }));
+    render(<StatusPage />);
+    await act(() => jest.advanceTimersByTimeAsync(45_000));
+    expect(screen.getByText('No problems found')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(() => jest.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByText('One problem found')).toBeInTheDocument();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it('gives up on an ask that never answers, says it is incomplete, and asks again', async () => {
+  jest.useFakeTimers();
+  try {
+    fetchMock.mockResolvedValueOnce(answer({ checkedAt: new Date().toISOString(), stops: [], working }));
+    const hang = (_url: string, options?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => options?.signal?.addEventListener('abort', () => reject(new Error('gave up'))));
+    fetchMock.mockImplementation(hang);
+    render(<StatusPage />);
+    expect(await screen.findByText('No problems found')).toBeInTheDocument();
+    await act(() => jest.advanceTimersByTimeAsync(150_000));
+    expect(screen.getByText('Status incomplete')).toBeInTheDocument();
+    fetchMock.mockResolvedValue(answer({ checkedAt: new Date().toISOString(), stops: [stop], working }));
+    await act(() => jest.advanceTimersByTimeAsync(90_000));
+    expect(screen.getByText('One problem found')).toBeInTheDocument();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
 it('sends anyone who is not a super admin away', async () => {
   fetchMock.mockResolvedValue(answer({ error: 'no' }, 403));
   render(<StatusPage />);
