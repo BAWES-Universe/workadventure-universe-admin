@@ -179,4 +179,3 @@ describe('report sentences', () => {
     expect(reportHeadline({ ...words, code: 'app_http_400', tool: 'app', failure: 'failed', appName: null })).toBe('An App rejected the request');
   });
 });
-
