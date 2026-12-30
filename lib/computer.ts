@@ -1773,8 +1773,10 @@ async function claimMachineFor(job: { id: string; botId: string; writes: boolean
   for (;;) {
     const decided = await prisma.$transaction(
       async (tx) => {
-        const rows = await tx.$queryRaw<Array<{ claimed: Date | null; machine: string }>>`SELECT "clean_claimed_at" AS claimed, machine FROM "brick_computers" WHERE "bot_id" = ${job.botId} FOR UPDATE`;
-        if (rows[0]?.machine === 'renewing') return { ok: false as const, why: 'busy' as const };
+        const rows = await tx.$queryRaw<Array<{ claimed: Date | null; machine: string; ref: string | null }>>`SELECT "clean_claimed_at" AS claimed, machine, provider_ref AS ref FROM "brick_computers" WHERE "bot_id" = ${job.botId} FOR UPDATE`;
+        // A repair can finish its inspection before the provider has put the machine back to sleep.
+        // Read the committed operation *after* taking the row lock, even when the lock had to wait.
+        if (rows[0]?.machine === 'renewing' || (rows[0]?.ref && await openPowerOpOf(tx, rows[0].ref, 'home'))) return { ok: false as const, why: 'busy' as const };
         const got = await tx.$queryRaw<Array<{ got: boolean }>>`SELECT pg_try_advisory_xact_lock(hashtextextended(${`computer:line:${job.botId}`}, 0)) AS got`;
         if (!got[0]?.got) return 'line_busy' as const;
         const claimed = rows[0]?.claimed ?? null;

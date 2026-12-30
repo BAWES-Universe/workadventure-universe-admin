@@ -27,7 +27,7 @@ The output gives before and after counts by verified revision and closed outcome
 - `deferred` includes running, waiting or paused jobs (a paused job keeps its sign-ins on the machine, so it counts like a running one), pending handovers, unavailable control and interrupted replacements. Nothing retries these by itself: run the same command again when the jobs are done, and recount.
 - `unknown` includes incomplete image evidence. Inspect provider health and build readiness and rerun the count. Never force deletion from these counts.
 
-The same database row lock guards replacement and job admission. The durable request pins the original owner and provider reference. After a lost acknowledgement the command checks removal again on its next run. An interrupted creation uses the existing provider's adoption path.
+The same database row lock guards replacement and job admission. The durable request pins the original owner and provider reference. When an inspection or replacement needs to put a computer to sleep, the transaction records a power operation before it releases the lock. The provider call runs after commit. A new job waits in line until that operation settles, including the usual allowance for a late response if the call failed. After a lost acknowledgement the command checks removal again on its next run. An interrupted creation uses the existing provider's adoption path.
 
 ## An interrupted run, and rolling the code back
 

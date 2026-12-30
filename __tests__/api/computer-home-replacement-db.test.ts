@@ -9,7 +9,7 @@ import { homeFleet } from '@/lib/computer-home-replacement';
 import { runHomeCommand } from '@/lib/computer-home-command';
 import { CONFIRM_FLAG, CONFIRM_PHRASE } from '@/lib/computer-home-confirm';
 import { finishJob, giveComputer, startJob, sweepComputers, turnOffComputer } from '@/lib/computer';
-import { setRowLockWaitForTests } from '@/lib/computer-power';
+import { openPowerOpOf, setPowerTimingForTests, setRowLockWaitForTests } from '@/lib/computer-power';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const owners: string[] = [];
@@ -69,6 +69,7 @@ run('pre-Home computer replacement', () => {
   afterEach(async () => {
     setComputerProviderForTests(null);
     setRowLockWaitForTests(null);
+    setPowerTimingForTests(null);
     jest.restoreAllMocks();
     await prisma.meterReservation.deleteMany({ where: { personKey: { in: owners.map((id) => `person:${id}`) } } });
     await prisma.meterEvent.deleteMany({ where: { personId: { in: owners } } });
@@ -341,6 +342,58 @@ run('pre-Home computer replacement', () => {
     await homeFleet(provider, 'repair', outcomes);
     expect(outcomes).toEqual({ deferred: 1 });
     expect(provider.calls.filter((call) => call.name === 'rest' && call.ref === ref)).toEqual([]);
+  });
+
+  it.each(['inspected', 'replacement'])('holds admission while the %s machine sleeps past the transaction budget', async (which) => {
+    const { botId, personId, ref } = await computer(7, which === 'inspected' ? 'home' : 'pre_home');
+    const rest = provider.rest.bind(provider);
+    let release!: () => void;
+    let entered!: (target: string) => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const sleeping = new Promise<string>((resolve) => { entered = resolve; });
+    jest.spyOn(provider, 'rest').mockImplementation(async (target) => {
+      if ((target === ref) === (which === 'inspected')) {
+        entered(target);
+        await hold;
+      }
+      await rest(target);
+    });
+    // Leave enough time for the database work even under load, then keep the provider busy
+    // longer than a whole transaction, measured from the moment sleep actually starts.
+    const budget = 3_000;
+    setRowLockWaitForTests(budget - 30_000);
+    const repair = homeFleet(provider, 'repair');
+    const target = await Promise.race([sleeping, repair.then(() => { throw new Error('repair ended without resting'); })]);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, budget + 250));
+      const start = await startJob({ botId, personId, title: 'During sleep' });
+      expect(start.ok && start.job.status).toBe('queued');
+      expect(await openPowerOpOf(prisma, target)).toMatchObject({ kind: 'rest', live: true });
+      expect(await prisma.computerJob.count({ where: { botId, status: 'running' } })).toBe(0);
+    } finally {
+      release();
+      await repair;
+    }
+    expect(await openPowerOpOf(prisma, target)).toBeNull();
+    await sweepComputers(new Date(Date.now() + 60_000));
+    expect(await prisma.computerJob.count({ where: { botId, status: 'running' } })).toBe(1);
+    expect(await provider.awake(target)).toBe(true);
+  }, 30_000);
+
+  it('keeps a disputed sleep open through the provider margin and defers a second inspection', async () => {
+    const { botId, personId, ref } = await computer(7, 'home');
+    setPowerTimingForTests({ marginMs: 1_500, beatMs: 100 });
+    jest.spyOn(provider, 'rest').mockRejectedValueOnce(new Error('Lost response'));
+    const outcomes = {};
+    await homeFleet(provider, 'repair', outcomes);
+    expect(outcomes).toEqual({ deferred: 1 });
+    expect(await openPowerOpOf(prisma, ref, 'home')).toMatchObject({ kind: 'rest' });
+    const start = await startJob({ botId, personId, title: 'Waiting for a late sleep' });
+    expect(start.ok && start.job.status).toBe('queued');
+    await homeFleet(provider, 'repair');
+    expect(provider.rest).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 1_600));
+    expect(await openPowerOpOf(prisma, ref)).toBeNull();
   });
 
   it('puts a machine to rest after inspecting it while its transaction is still good', async () => {

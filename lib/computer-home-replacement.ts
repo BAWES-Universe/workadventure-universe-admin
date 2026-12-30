@@ -2,7 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { computersArePaused } from '@/lib/capability-pause';
 import type { ComputerProvider } from '@/lib/computer-provider';
-import { openPowerOpOf, rowLockWait } from '@/lib/computer-power';
+import { openPowerOpOf, recordPowerOpIn, rowLockWait, underPowerOp } from '@/lib/computer-power';
 
 type Provider = ComputerProvider & Required<Pick<ComputerProvider, 'homeRevision' | 'homeLauncher' | 'freshHomeOpen' | 'confirmRemoved'>>;
 function canInspect(provider: ComputerProvider): provider is Provider {
@@ -11,14 +11,6 @@ function canInspect(provider: ComputerProvider): provider is Provider {
 type Outcome = 'current' | 'unknown' | 'deferred' | 'replaced';
 type Claim = { oldRef: string; revision: number; step: 'pending' | 'removing' | 'creating'; machine: string };
 type Db = Prisma.TransactionClient;
-
-/**
- * Whether this transaction can still be used. The transaction callback keeps running after its time ran out (the database ended it, the
- * code did not), so a step that touches the machine without the row lock asks first and does nothing when the answer is no.
- */
-async function alive(db: Db): Promise<boolean> {
-  return db.$queryRaw`SELECT 1`.then(() => true, () => false);
-}
 
 async function stopped(db: Db) {
   const row = await db.appSetting.findUnique({ where: { key: 'computer-wind-down' } });
@@ -54,7 +46,7 @@ async function lockClaim(tx: Db, botId: string, provider: Provider): Promise<Cla
   return item;
 }
 
-async function advance(tx: Db, botId: string, provider: Provider): Promise<Outcome | 'next'> {
+async function advance(tx: Db, botId: string, provider: Provider, sleep: { ref?: string }): Promise<Outcome | 'next'> {
   const item = await lockClaim(tx, botId, provider);
   if (!item) return 'deferred';
   const { oldRef, revision, step } = item;
@@ -65,7 +57,8 @@ async function advance(tx: Db, botId: string, provider: Provider): Promise<Outco
     if (provider.replacementReady && !(await provider.replacementReady())) return 'deferred';
     // create() adopts a machine already made for this Brick, including one whose reply was lost.
     const { ref } = await provider.create(botId);
-    if (ref === oldRef) return 'deferred';
+    // An adopted machine can still have a sleep in flight from an earlier, incomplete inspection.
+    if (ref === oldRef || await openPowerOpOf(tx, ref)) return 'deferred';
     try {
       // A machine that is missing, or is not this Brick's, is never woken. A revision behind the current one is not a reason to stop here: a
       // machine whose creation was interrupted can come up to the current revision while it becomes ready, so it is read again after that.
@@ -76,9 +69,10 @@ async function advance(tx: Db, botId: string, provider: Provider): Promise<Outco
       const fresh = await provider.homeRevision(botId, ref);
       if (!fresh || fresh === 'gone' || fresh.revision !== fresh.current) return 'deferred';
       if (await provider.homeLauncher(ref) !== 'home' || !(await provider.freshHomeOpen(ref))) return 'deferred';
+    } catch {
+      return 'deferred';
     } finally {
-      // Not after the transaction ran out: the machine may belong to a job by then
-      if (await alive(tx)) await provider.rest(ref);
+      sleep.ref = ref;
     }
     await tx.brickComputer.update({ where: { botId }, data: {
       providerRef: ref, machine: 'resting', madeAt: new Date(), makeTriedAt: new Date(),
@@ -121,9 +115,11 @@ async function advance(tx: Db, botId: string, provider: Provider): Promise<Outco
       if (!latest || latest === 'gone' || latest.revision !== revision || latest.current <= revision || !(await stillMine())) return 'deferred';
       await provider.remove(oldRef);
       removalSent = true;
+    } catch {
+      // Provider failure during inspection leaves the request for another pass.
+      return 'deferred';
     } finally {
-      // Not after the transaction ran out (the claim is gone by then, and a new job may hold the machine); not for a machine a job is working on
-      if (!removalSent && item.machine !== 'working' && await alive(tx)) await provider.rest(oldRef);
+      if (!removalSent && item.machine !== 'working') sleep.ref = oldRef;
     }
   }
   if (step !== 'removing' || await provider.confirmRemoved(oldRef) !== 'gone') return 'deferred';
@@ -136,7 +132,23 @@ async function resume(botId: string, provider: Provider): Promise<Outcome> {
     // At most one transition per stage. Use the same lock budget as a leader's stop in computer-power.
     let result: Outcome | 'next';
     do {
-      result = await prisma.$transaction((tx) => advance(tx, botId, provider), rowLockWait());
+      // Commit the sleep under the same row lock as the decision. An expired transaction cannot
+      // dispatch it. A slow provider no longer outlives a lock that was the only bar to admission.
+      const stage = await prisma.$transaction(async (tx) => {
+        const sleep: { ref?: string } = {};
+        const outcome = await advance(tx, botId, provider, sleep);
+        const ref = sleep.ref;
+        const rest = ref ? { ref, id: await recordPowerOpIn(tx, botId, ref, 'rest', 'home') } : null;
+        return { outcome, rest };
+      }, rowLockWait());
+      const { rest } = stage;
+      if (rest) {
+        await underPowerOp(rest.id, async () => {
+          await provider.rest(rest.ref);
+          await provider.awake(rest.ref).catch(() => undefined);
+        });
+      }
+      result = stage.outcome;
     } while (result === 'next');
     return result;
   } catch {
