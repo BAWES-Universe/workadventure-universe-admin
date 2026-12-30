@@ -8,12 +8,12 @@ import { selection } from './capture.mjs';
 const head = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">`;
 const input = { document: head, media: [], play: [] };
 const signIn = 'Basic ' + Buffer.from('test:local').toString('base64');
-async function withService(capture, run) {
-  const server = clipService('test', 'local', capture).listen(0, '127.0.0.1');
+async function withService(capture, run, leave) {
+  const server = clipService('test', 'local', capture, leave).listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
     const url = 'http://127.0.0.1:' + server.address().port + '/clip';
-    await run((data, auth = signIn) => fetch(url, { method: 'POST', headers: { Authorization: auth }, body: JSON.stringify(data) }));
+    await run((data, auth = signIn, signal) => fetch(url, { method: 'POST', headers: { Authorization: auth }, body: JSON.stringify(data), signal }));
   } finally {
     server.close();
   }
@@ -55,6 +55,36 @@ test('one job at a time, even across clients, and recovery on failure', async ()
     assert.equal((await one).status, 503);
     assert.equal((await send({})).status, 400);
   });
+});
+
+test('a stopped capture ends the service, also when the caller has gone, and takes no job meanwhile', async () => {
+  for (const gone of [false, true]) {
+    let ended = 0;
+    let left;
+    const over = new Promise(done => { left = done; });
+    let stop;
+    let started;
+    const ready = new Promise(done => { started = done; });
+    await withService(async () => {
+      started();
+      await new Promise(done => { stop = done; });
+      throw Object.assign(new Error('stopped'), { killed: true });
+    }, async send => {
+      const caller = new AbortController();
+      const answer = send(input, signIn, caller.signal).catch(() => null);
+      await ready;
+      if (gone) {
+        caller.abort();
+        await answer;
+        await new Promise(done => setTimeout(done, 50));
+      }
+      stop();
+      if (!gone) assert.equal((await answer).status, 504);
+      await over;
+      assert.equal(ended, 1);
+      assert.equal((await send(input)).status, 429);
+    }, () => { ended++; left(); });
+  }
 });
 
 // Only the synthetic fixtures below. Build with Chromium, ffmpeg and ffprobe installed.

@@ -19,8 +19,12 @@ if [ "${2:-}" = relay ]; then
     --entrypoint python3 gotenberg/gotenberg:8.40.0 -u /relay.py "$PREFIX"
 fi
 
-# Stop the previous worker before replacing its rules. No Docker restart policy.
+# Everything the rules need is known before any rule is touched.
+[ "$NET" != clips ] || : "${PUBLIC_IPV4:?set all public IPv4 addresses of the host}"
+# Stop the previous worker before replacing its rules. No Docker restart policy. Its rules stay until it has really gone.
 docker rm -f "$NAME" >/dev/null 2>&1 || true
+LEFT=$(docker ps -aq --filter "name=^/$NAME\$")
+[ -z "$LEFT" ] || { echo "$NAME is still there, so its rules stay as they are" >&2; exit 1; }
 modprobe br_netfilter
 sysctl -qw net.bridge.bridge-nf-call-iptables=1 net.bridge.bridge-nf-call-ip6tables=1
 if ! docker network inspect "$NET" >/dev/null 2>&1; then
@@ -36,7 +40,6 @@ fi
 iptables -N "$RULES" 2>/dev/null || iptables -F "$RULES"
 iptables -A "$RULES" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 if [ "$NET" = clips ]; then
-  : "${PUBLIC_IPV4:?set all public IPv4 addresses of the host}"
   DNS=1.1.1.1
   for protocol in udp tcp; do
     iptables -A "$RULES" -p "$protocol" -d "$DNS" --dport 53 -j RETURN

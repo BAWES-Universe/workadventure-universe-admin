@@ -10,6 +10,7 @@ async function check() {
     CREATE TABLE artifacts(id text PRIMARY KEY,owner_id text,expires_at timestamp);
     CREATE TABLE artifact_versions(id text PRIMARY KEY,artifact_id text,file_key text,created_at timestamp DEFAULT now());
     CREATE TABLE library_item_versions(id text PRIMARY KEY,item_id text,file_key text,added_by_id text,created_at timestamp DEFAULT now());
+    CREATE TABLE library_items(id text PRIMARY KEY,withdrawn_at timestamp,platform_removed_at timestamp);
     CREATE TABLE artifact_retired_files(key text PRIMARY KEY);
     INSERT INTO artifacts VALUES ('a','one',null),('b','two',null),('c','three',null);
     INSERT INTO artifact_versions SELECT 'old'||n,'a','file'||n,now()-n*interval '1 hour' FROM generate_series(1,200) n;`);

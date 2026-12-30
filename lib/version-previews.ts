@@ -175,7 +175,11 @@ export async function renderStill(service: string, subject: Subject, retry: bool
 
 async function work(job: PreviewJob, files: ArtifactFiles) {
   const subject = await load(job.target);
-  if (!subject) return true;
+  if (!subject) {
+    // Taken down or run out, maybe only for now: no job is left behind, so one that comes back is found by the next scan
+    await prisma.previewJob.deleteMany({ where: { ...job, state: 'running' } });
+    return true;
+  }
   if (job.kind === 'clip') {
     const { artifact: app, row, kind } = subject;
     if (!app || kind !== 'app' || !('play' in row)) return true;
