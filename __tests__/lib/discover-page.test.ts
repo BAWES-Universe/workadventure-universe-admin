@@ -3,31 +3,58 @@ import { GET as makerPage } from '@/app/makers/[handle]/route';
 import { publicCollection } from '@/lib/discover-collections';
 import { publicMaker } from '@/lib/discover-makers';
 import { GalleryError } from '@/lib/discover-gallery';
+import { discoverPage } from '@/lib/discover-browse';
 
-jest.mock('@/lib/discover-collections', () => ({ publicCollection: jest.fn() }));
+jest.mock('@/lib/discover-collections', () => ({ publicCollection: jest.fn(), withFaces: jest.fn(async (list) => list) }));
+jest.mock('@/lib/discover-browse', () => ({ discoverPage: jest.fn(async () => ({ items: [], next: null })) }));
 jest.mock('@/lib/discover-makers', () => ({ publicMaker: jest.fn() }));
 
+const open = (kind: string, locale: string) => {
+  const request = new Request('http://localhost/', { headers: { 'accept-language': locale } });
+  return kind === 'collection'
+    ? collectionPage(request, { params: Promise.resolve({ id: 'removed' }) })
+    : makerPage(request, { params: Promise.resolve({ handle: 'renamed' }) });
+};
+
 describe.each(['collection', 'maker'])('unavailable %s links', (kind) => {
+  const reader = () => (kind === 'collection' ? publicCollection : publicMaker) as jest.Mock;
+  beforeEach(() => (discoverPage as jest.Mock).mockResolvedValue({ items: [], next: null }));
   it.each([
-    ['en-US', 404, 'ltr', 'This link is not available', ''],
-    ['ar-KW', 404, 'rtl', 'هذا الرابط غير متاح', ''],
-    ['en-US', 503, 'ltr', 'This could not be loaded', 'Try again in a moment.'],
-    ['ar-KW', 503, 'rtl', 'تعذّر التحميل', 'حاول مرة أخرى بعد قليل.'],
-  ] as const)('renders %s status %i', async (locale, status, dir, title, retry) => {
-    const reader = kind === 'collection' ? publicCollection : publicMaker;
-    (reader as jest.Mock).mockRejectedValueOnce(status === 404 ? new GalleryError('not_found', 404) : new Error('internal failure'));
-    const request = new Request('http://localhost/', { headers: { 'accept-language': locale } });
-    const response = kind === 'collection'
-      ? await collectionPage(request, { params: Promise.resolve({ id: 'removed' }) })
-      : await makerPage(request, { params: Promise.resolve({ handle: 'renamed' }) });
+    ['en-US', 404, 'ltr', kind === 'collection' ? 'This collection isn’t available' : 'This maker page isn’t available', 'The link may be old, or its maker made it private.', 'Explore Discover'],
+    ['ar-KW', 404, 'rtl', kind === 'collection' ? 'هذه المجموعة غير متاحة' : 'صفحة الصانع هذه غير متاحة', 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', 'تصفّح «اكتشف»'],
+    ['en-US', 503, 'ltr', 'Something went wrong on our side', 'The page didn’t load this time. Try again in a moment.', 'Try again'],
+    ['ar-KW', 503, 'rtl', 'حدث خطأ من جهتنا', 'لم تُحمّل الصفحة هذه المرة. حاول مرة أخرى بعد قليل.', 'حاول مجددًا'],
+  ] as const)('renders %s status %i with one way forward', async (locale, status, dir, title, why, button) => {
+    reader().mockRejectedValueOnce(status === 404 ? new GalleryError('not_found', 404) : new Error('internal failure'));
+    const response = await open(kind, locale);
     expect(response.status).toBe(status);
     expect(response.headers.get('cache-control')).toContain('no-store');
     const html = await response.text();
     expect(html).toContain(`<html lang="${locale.slice(0, 2)}" dir="${dir}">`);
     expect(html).toContain(`<title>${title}</title>`);
     expect(html).toContain(`<h1>${title}</h1>`);
-    if (retry) expect(html).toContain(`<p>${retry}</p>`);
-    else expect(html).not.toContain('<p>');
+    expect(html).toContain(`<p>${why}</p>`);
+    expect(html).toContain(`>${button}</a>`);
+    expect(html.match(/class="button"/g)).toHaveLength(1);
+    // Nothing on Discover to show: no empty heading either
+    expect(html).not.toContain('<h2>');
     expect(html).not.toContain('internal failure');
+  });
+
+  it('shows what is on Discover now under a dead link, credited as everywhere else, and nothing under a failure', async () => {
+    const card = { listingId: 'l', kind: 'artifact', subjectId: 'quiz', version: 3, listedAt: new Date(), shelfId: null, starred: false,
+      title: 'Pixel <Quiz>', artifactKind: 'app', makerName: 'Sara', makerHandle: null, brickName: 'Scout' };
+    (discoverPage as jest.Mock).mockResolvedValue({ items: [card, { ...card, subjectId: 'maze', title: 'Moon Maze', makerName: null }], next: null });
+    reader().mockRejectedValueOnce(new GalleryError('not_found', 404));
+    const html = await (await open(kind, 'en')).text();
+    expect(discoverPage).toHaveBeenCalledWith({ shelf: 'new', limit: 3 }, null);
+    expect(html).toContain('<h2>On Discover now</h2>');
+    expect(html).toContain('href="/a/quiz/v/3"');
+    expect(html).toContain('<bdi>Sara with Scout</bdi>');
+    expect(html).toContain('<bdi>Scout</bdi>');
+    expect(html).toContain('Pixel &lt;Quiz&gt;');
+    expect(html).not.toContain('<Quiz>');
+    reader().mockRejectedValueOnce(new Error('down'));
+    expect(await (await open(kind, 'en')).text()).not.toContain('On Discover now');
   });
 });

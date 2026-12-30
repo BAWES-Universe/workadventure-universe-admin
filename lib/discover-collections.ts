@@ -125,7 +125,7 @@ async function templateLines(tx: Tx, refs: DiscoverCollectionEntry[]) {
  * and only where a name is already shown. A picture that cannot be read is left out.
  */
 type Credited = { id: string; ownerName: string | null; entries: { kind: string; subjectId: string; makerName: string | null }[] };
-async function withFaces<T extends Credited>(list: T[]): Promise<T[]> {
+export async function withFaces<T extends Credited>(list: T[]): Promise<T[]> {
   const named = list.filter(row => row.ownerName).map(row => row.id);
   const shown = (kind: string) => list.flatMap(row => row.entries.filter(item => item.kind === kind && item.makerName).map(item => item.subjectId));
   const pages = shown('artifact'), templates = shown('brick_template');
