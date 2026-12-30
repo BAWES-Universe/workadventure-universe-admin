@@ -18,7 +18,10 @@ describe('what a pasted artifact link previews as', () => {
     const metadata = await metadataFor('a1');
     expect(metadata.title).toBe('Dubai trip, day 3');
     expect(metadata.description).toBe('Page by Laura');
-    expect(metadata.openGraph).toEqual({ title: 'Dubai trip, day 3', description: 'Page by Laura' });
+    expect(metadata.openGraph).toEqual({
+      title: 'Dubai trip, day 3', description: 'Page by Laura', siteName: 'Universe',
+      images: [{ url: '/a/a1/cover.png', width: 1200, height: 630, alt: 'Dubai trip, day 3' }],
+    });
     expect(JSON.stringify(metadata)).not.toContain('Secret notes');
     expect(JSON.stringify(metadata)).not.toContain('artifacts.example');
     expect(metadata.robots).toEqual({ index: false, follow: false });
@@ -48,7 +51,9 @@ describe('what a pasted artifact link previews as', () => {
   it('opens the version a card names in the path, or nothing, and treats anything else there as a link that is not available', async () => {
     opened.mockResolvedValue(page);
     const forVersion = (id: string, version: string) => versionMetadata({ params: Promise.resolve({ id, version }) });
-    expect((await forVersion('ver-3', '3')).title).toBe('Dubai trip, day 3');
+    const third = await forVersion('ver-3', '3');
+    expect(third.title).toBe('Dubai trip, day 3');
+    expect(JSON.stringify(third.openGraph)).toContain('/a/ver-3/cover.png?v=3');
     expect(opened).toHaveBeenLastCalledWith('ver-3', undefined, 3);
     // The plain address has no version, and a query on it does not give it one
     await generateMetadata({ params: Promise.resolve({ id: 'ver-none' }), searchParams: Promise.resolve({ v: '3' }) } as never);

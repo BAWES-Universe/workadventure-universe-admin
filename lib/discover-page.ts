@@ -3,18 +3,20 @@ import { publicCollection, withFaces } from './discover-collections';
 import { COVER_TONES, coverTone } from './discover-cover';
 import { publicMaker } from './discover-makers';
 import { GalleryError, noStore } from './discover-gallery';
-import { getPlayOrigin } from './origin-policy';
+import { getPlayOrigin, ownOrigin } from './origin-policy';
 
 // Standalone, script-free visitor views. Neither the Orbit shell nor its
 // signed-in profile are part of a maker address.
 const headings = {
   en: { goneCollection: 'This collection isn’t available', goneMaker: 'This maker page isn’t available',
     goneWhy: 'The link may be old, or its maker made it private.', explore: 'Explore Discover', now: 'On Discover now',
+    collectionBy: 'Collection by {name}', collection: 'Collection', team: 'Collection by the Universe team',
     failed: 'Something went wrong on our side', retry: 'The page didn’t load this time. Try again in a moment.', again: 'Try again',
     withBrick: '{person} with {brick}', pinned: 'Pinned', work: 'Work', collections: 'Collections', brick_template: 'Brick template',
     app: 'App', page: 'Page', markdown: 'Doc', svg: 'Picture' },
   ar: { goneCollection: 'هذه المجموعة غير متاحة', goneMaker: 'صفحة الصانع هذه غير متاحة',
     goneWhy: 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', explore: 'تصفّح «اكتشف»', now: 'الآن في «اكتشف»',
+    collectionBy: 'مجموعة من {name}', collection: 'مجموعة', team: 'مجموعة من فريق Universe',
     failed: 'حدث خطأ من جهتنا', retry: 'لم تُحمّل الصفحة هذه المرة. حاول مرة أخرى بعد قليل.', again: 'حاول مجددًا',
     withBrick: '{person} مع {brick}', pinned: 'مثبّت', work: 'الأعمال', collections: 'المجموعات', brick_template: 'قالب بريك',
     app: 'تطبيق', page: 'صفحة', markdown: 'مستند', svg: 'صورة' },
@@ -62,7 +64,9 @@ function grid(w: Words, items: Items) {
 async function content(w: Words, page: { handle: string } | { id: string }) {
   if ('id' in page) {
     const collection = await publicCollection(page.id);
-    return { title: collection.title, html: `<h1 dir="auto">${escape(collection.title)}</h1><p dir="auto">${escape(collection.intro)}</p>
+    const owner = collection.ownerName;
+    const by = collection.curated ? w.team : owner ? w.collectionBy.replace('{name}', () => owner) : w.collection;
+    return { title: collection.title, preview: collection.entries.length ? { by, path: `/collections/${encodeURIComponent(page.id)}/cover.png` } : undefined, html: `<h1 dir="auto">${escape(collection.title)}</h1><p dir="auto">${escape(collection.intro)}</p>
       <h2>${w.work}</h2>${grid(w, collection.entries)}` };
   }
   const maker = await publicMaker(page.handle);
@@ -144,11 +148,18 @@ async function onDiscoverNow(w: Words, universe: string) {
   }
 }
 
+/** What a chat app shows under a pasted link: the collection's name, who it is by, and its covers. */
+function linkPreview(title: string, by: string, picture: string) {
+  const tags: [string, string][] = [['og:site_name', 'Universe'], ['og:title', title], ['og:description', by], ['og:image', picture],
+    ['og:image:width', '1200'], ['og:image:height', '630']];
+  return tags.map(([name, value]) => `<meta property="${name}" content="${escape(value)}">`).join('') + '<meta name="twitter:card" content="summary_large_image">';
+}
+
 export async function galleryPage(request: Request, page: { handle: string } | { id: string }) {
   const lang = /^ar\b/i.test(request.headers.get('accept-language') || '') ? 'ar' : 'en';
   let status = 200;
   const words = headings[lang];
-  let body: { title: string; html: string; styles?: string };
+  let body: { title: string; html: string; styles?: string; preview?: { by: string; path: string } };
   try {
     body = await content(words, page);
   } catch (error) {
@@ -165,7 +176,7 @@ export async function galleryPage(request: Request, page: { handle: string } | {
   }
   return new Response(`<!doctype html><html lang="${lang}" dir="${lang === 'ar' ? 'rtl' : 'ltr'}"><head>
     <meta charset="utf-8"><meta name="robots" content="noindex"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>${escape(body.title)}</title><style>${styles}${body.styles ?? ''}</style></head><body><main>${body.html}</main></body></html>`,
+    <title>${escape(body.title)}</title>${body.preview ? linkPreview(body.title, body.preview.by, ownOrigin(request) + body.preview.path) : ''}<style>${styles}${body.styles ?? ''}</style></head><body><main>${body.html}</main></body></html>`,
   { status, headers: {
     ...noStore, 'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'no-referrer', 'Vary': 'Accept-Language',
     'Content-Security-Policy': "default-src 'none'; img-src 'self' http: https:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",

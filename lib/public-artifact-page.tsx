@@ -6,7 +6,7 @@ import { measurePublicPage } from '@/lib/artifact-analytics/public';
 import { artifactCredit, artifactKindName } from '@/lib/artifact-labels';
 import { ArtifactError } from '@/lib/artifacts';
 import { openByLink, type PublicView } from '@/lib/artifact-service';
-import { getPlayOrigin } from '@/lib/origin-policy';
+import { configuredOrigin, getPlayOrigin } from '@/lib/origin-policy';
 
 const PRIVATE: Pick<Metadata, 'robots' | 'referrer'> = { robots: { index: false, follow: false }, referrer: 'no-referrer' };
 
@@ -35,7 +35,7 @@ const load = cache(async (id: string, version: number): Promise<PublicView | 'go
 });
 
 /**
- * What a pasted link previews as (Orbit #712): the artifact's name and "Page by Laura with Brick", no content and no image. Only an
+ * What a pasted link previews as (Orbit #712): the artifact's name, "Page by Laura with Brick" and its plain cover, never its content. Only an
  * artifact shared by link gets them, which is what anyone with the address sees anyway; every other link keeps the plain
  * "Universe", so a preview never tells that an artifact is there.
  */
@@ -43,10 +43,13 @@ export async function publicArtifactMetadata(id: string, version?: string): Prom
   const found = await load(id, askedVersion(version));
   if (typeof found !== 'object') return { title: 'Universe', ...PRIVATE };
   const description = `${artifactKindName(found.kind)} by ${artifactCredit(found)}`;
+  // The same cover the Discover card has, for the version this address shows
+  const picture = `${configuredOrigin() ?? ''}/a/${encodeURIComponent(id)}/cover.png${version === undefined ? '' : `?v=${encodeURIComponent(version)}`}`;
   return {
     title: found.title,
     description,
-    openGraph: { title: found.title, description },
+    openGraph: { title: found.title, description, siteName: 'Universe', images: [{ url: picture, width: 1200, height: 630, alt: found.title }] },
+    twitter: { card: 'summary_large_image', title: found.title, description, images: [picture] },
     ...PRIVATE,
   };
 }

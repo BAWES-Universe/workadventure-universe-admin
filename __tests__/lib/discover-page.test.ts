@@ -58,3 +58,14 @@ describe.each(['collection', 'maker'])('unavailable %s links', (kind) => {
     expect(await (await open(kind, 'en')).text()).not.toContain('On Discover now');
   });
 });
+
+it('gives a pasted collection link its name, its maker and its covers', async () => {
+  (publicCollection as jest.Mock).mockResolvedValueOnce({ title: 'Friday "Arcade"', intro: '', curated: false, ownerName: 'Omar',
+    entries: [{ kind: 'artifact', artifactKind: 'app', subjectId: 'quiz', version: 1, title: 'Pixel Quiz', makerName: 'Sara', brickName: 'Scout' }] });
+  const html = await (await open('collection', 'en')).text();
+  expect(html).toContain('<meta property="og:site_name" content="Universe">');
+  expect(html).toContain('<meta property="og:title" content="Friday &quot;Arcade&quot;">');
+  expect(html).toContain('<meta property="og:description" content="Collection by Omar">');
+  expect(html).toMatch(/<meta property="og:image" content="http[^"]+\/collections\/removed\/cover\.png">/);
+  expect(html).toContain('Sara with Scout');
+});
