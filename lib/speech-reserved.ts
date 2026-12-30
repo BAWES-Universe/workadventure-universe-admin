@@ -35,6 +35,21 @@ type Tx = Pick<Prisma.TransactionClient, '$executeRaw' | 'voiceNoteTurn' | 'voic
 /** The one lock every speech reservation and every move of pending speech into the books is made under. Held to the end of the transaction. */
 export const lockSpeech = (tx: Pick<Prisma.TransactionClient, '$executeRaw'>) => tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('voice-note-reserve'))`);
 
+/** A device turn's own name for its voice reply (lib/brick-device/turns.ts `turnIdOf`). */
+const DEVICE_REPLY = /^dev:([0-9a-f-]{36}):([^:]{1,64}):([A-Za-z0-9_-]{22})$/;
+
+/**
+ * Whether this names a device turn whose sound is already settled, or that is gone. No voice reply is taken for it then: an ask
+ * that arrives after "nothing was made" would use up a reply for silence. Call it under `lockSpeech`, before admitting the reply.
+ */
+export async function deviceTurnSettled(tx: Pick<Prisma.TransactionClient, 'brickDeviceTurn'>, turnId: string): Promise<boolean> {
+  const named = DEVICE_REPLY.exec(turnId);
+  if (!named) return false;
+  const [, deviceId, seatId, random] = named;
+  const row = await tx.brickDeviceTurn.findUnique({ where: { deviceId_turn: { deviceId, turn: `dev:${random}` } }, select: { seatId: true, spokenSeconds: true } });
+  return !row || row.seatId !== seatId || row.spokenSeconds !== null;
+}
+
 /** Notes Universe AI hears whose speech is not in the books yet (and not given back). */
 export const pendingNotes = (now: Date): Prisma.VoiceNoteTurnWhereInput => ({
   payer: 'universe-ai',
