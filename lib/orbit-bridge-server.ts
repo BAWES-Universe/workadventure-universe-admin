@@ -4,8 +4,6 @@ import { prisma } from '@/lib/db';
 import { ORBIT_HOME_PATH, isKnownIntent } from '@/lib/orbit-bridge';
 
 const worldMembersParams = z.object({ worldId: z.string().uuid() });
-// The game knows the room it is in by its address, not its world's id.
-const roomMembersParams = z.object({ roomPath: z.string().regex(/^\/@\/[^/]+\/[^/]+(\/[^/]*)?$/).max(256) });
 // A person is named by the game's id for them (the user's uuid, which can be an email address) or, when the game
 // only knows them from a chat (a DM with someone who is away), by their exact Matrix id.
 const userProfileParams = z.union([
@@ -40,20 +38,6 @@ export async function resolveNavigateIntent(
       const userId = viewerUserId(viewer);
       const allowed = isPrivileged(viewer) || (userId !== null && (await canManageWorldMembers(userId, worldId)));
       return allowed ? `/admin/worlds/${worldId}?tab=members` : ORBIT_HOME_PATH;
-    }
-    case 'room-members': {
-      // "Invite people" on somebody's own place: the members of the world the room is in.
-      const parsed = roomMembersParams.safeParse(params ?? {});
-      if (!parsed.success) return ORBIT_HOME_PATH;
-      const [, , universe, slug] = parsed.data.roomPath.split('/');
-      const world = await prisma.world.findFirst({
-        where: { slug, universe: { slug: universe } },
-        select: { id: true },
-      });
-      if (!world) return ORBIT_HOME_PATH;
-      const userId = viewerUserId(viewer);
-      const allowed = isPrivileged(viewer) || (userId !== null && (await canManageWorldMembers(userId, world.id)));
-      return allowed ? `/admin/worlds/${world.id}?tab=members` : ORBIT_HOME_PATH;
     }
     case 'user-profile': {
       // Someone's profile, from their card in the game: yours is You, anyone else's is their page, which shows

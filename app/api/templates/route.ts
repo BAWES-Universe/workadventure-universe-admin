@@ -53,13 +53,6 @@ export async function GET(request: NextRequest) {
             },
           },
         },
-        // The first map's picture is the template's picture on its card
-        maps: {
-          where: { isActive: true },
-          orderBy: [{ order: 'asc' }, { slug: 'asc' }],
-          take: 1,
-          select: { previewImageUrl: true },
-        },
       },
       orderBy: [
         { isFeatured: 'desc' },
@@ -94,7 +87,6 @@ export async function GET(request: NextRequest) {
       philosophy: template.philosophy,
       category: template.category,
       mapCount: template._count.maps,
-      previewImageUrl: template.maps[0]?.previewImageUrl ?? null,
       isFeatured: template.isFeatured,
       isActive: template.isActive,
       _count: {

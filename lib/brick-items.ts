@@ -13,6 +13,7 @@ import { AI_KEY_KINDS } from '@/lib/ai-key-kinds';
 import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
+import { closeTasksRequest } from '@/lib/meter-requests';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
 import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
@@ -876,10 +877,12 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
               AND starts_with(a."report_key", 'w' || c."attempts"::text || '-')
               AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)})) AS in_flight`);
   const inFlight = Number(rows[0]?.in_flight ?? 0);
-  const used = Number(rows[0]?.counted ?? 0) + inFlight;
+  const counted = Number(rows[0]?.counted ?? 0);
+  const used = counted + inFlight;
   const byTasks = Number(rows[0]?.counted_tasks ?? 0) - Number(rows[0]?.own_tasks ?? 0) + inFlight;
   const share = Math.max(1, Math.floor((total * goalsShare) / 100));
-  if (used >= total) return { ok: false, resumesAt: ends, whole: true };
+  // A place held by a run stops more goals and tasks, but not live chat, which counts only the replies recorded
+  if (used >= total) return { ok: false, resumesAt: ends, ...(counted >= total ? { whole: true as const } : {}) };
   return byTasks >= share ? { ok: false, resumesAt: ends } : { ok: true };
 }
 
@@ -1242,6 +1245,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
               return null;
             }
             await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+            if (!universeAi) await closeTasksRequest(item.ownerId, now, tx);
             universeAttempt = run.attempts + 1;
           }
           // Once a run has used Universe AI it stays counted, whoever pays for a later try
@@ -1299,7 +1303,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         }
         // It is the person's run now. The item's own time, held wait and state are not touched: it was extra.
         const handed = await tx.brickItemRun.update({ where: { id }, data: { state: 'claimed', claimedAt: now, leaseUntil: lease, attempts: 1, late: false, fresh: false, universeAi: onUniverse, universeAttempt: onUniverse ? 1 : null }, include: RUN_INCLUDE });
-        if (onUniverse) await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+        if (onUniverse) {
+          await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+          await closeTasksRequest(item.ownerId, now, tx);
+        }
         return handed;
       });
       if (claimed) {
@@ -1509,7 +1516,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (!made.length) return null;
         // A run on Universe AI is the person's first use of the window when none is running, exactly as their first chat reply is: it
         // starts the window, so what goals and tasks use is counted in it and held against their share, never left outside any window
-        if (onUniverse) await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+        if (onUniverse) {
+          await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+          if (!takeBack?.universeAi) await closeTasksRequest(item.ownerId, now, tx);
+        }
         return tx.brickItemRun.findUniqueOrThrow({ where: { id: made[0].id }, include: RUN_INCLUDE });
       });
     } catch (error) {
@@ -1740,6 +1750,7 @@ async function admitOnUniverse(runId: string, attempt: number, item: { id: strin
     if (room.ok && today < limits.runsPerDay) {
       await tx.brickItemRun.update({ where: { id: runId }, data: { universeAi: true, universeAttempt: attempt } });
       await windowStart(`ua:person:${item.ownerId}`, settings.windowHours, now, tx);
+      if (!run.universeAi) await closeTasksRequest(item.ownerId, now, tx);
       return { ok: true as const };
     }
     await tx.brickItemRun.update({ where: { id: runId }, data: { state: 'dropped', error: !room.ok && room.noUsage ? NO_USAGE : NO_ROOM, finishedAt: now } });

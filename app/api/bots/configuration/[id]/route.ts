@@ -11,7 +11,6 @@ import { corsHeaders } from '@/lib/cors';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
 import { isDefaultBrick } from '@/lib/brick-default';
-import { enabledSkills } from '@/lib/brick-skills';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -177,7 +176,7 @@ export async function GET(
       const mayRead = isAdminToken || ownsBrick(bot, userId);
       const response =
         mayRead && searchParams.get('bricks') === '1'
-          ? NextResponse.json(transformBrickToServerFormat(bot, await isDefaultBrick(bot.id), await ownerUuidOf(bot.ownerId), (await enabledSkills([bot.id])).get(bot.id)))
+          ? NextResponse.json(transformBrickToServerFormat(bot, await isDefaultBrick(bot.id), await ownerUuidOf(bot.ownerId)))
           : NextResponse.json({ error: brickHasNoRoomText(bot, { userId, isAdminToken }) }, { status: 404 });
       Object.entries(corsHeaders(request)).forEach(([key, value]) => {
         response.headers.set(key, value);
