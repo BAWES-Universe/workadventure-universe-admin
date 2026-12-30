@@ -301,6 +301,8 @@ export async function sendDigits(who: Linker, secret: unknown, code: unknown, no
     const pairing = await tx.brickDevicePairing.findUnique({ where: { id: found.id } });
     if (!theirs(pairing, who.id, now)) return badCode;
     if (!sameText(pairing.codeDigest, digestOf(`${secret}:${code}`))) {
+      // A finished link stays as it finished, whatever is typed late
+      if (pairing.state === 'linked' || pairing.state === 'refused') return badCode;
       const wrongTries = pairing.wrongTries + 1;
       await tx.brickDevicePairing.update({ where: { id: pairing.id }, data: { wrongTries, ...(wrongTries >= MAX_WRONG_TRIES ? { state: 'ended' } : {}) } });
       return badCode;

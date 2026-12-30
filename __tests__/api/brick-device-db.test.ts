@@ -221,6 +221,16 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     expect(await pairingState(started.deviceCode)).toEqual({ state: 'ended' });
   });
 
+  it('a wrong code typed late leaves a finished link as it finished', async () => {
+    const owner = await person('huda');
+    const bot = await brick(owner.id);
+    const who = await link(owner, [bot]);
+    await prisma.brickDevicePairing.update({ where: { secretDigest: digestOf(who.started.secret) }, data: { wrongTries: 4 } });
+
+    expect(await sendDigits(owner, who.started.secret, wrong(who.started.code))).toMatchObject({ ok: false, code: 'bad_code' });
+    expect(await pairingStatus(owner, who.started.secret)).toMatchObject({ ok: true, state: 'linked' });
+  });
+
   it('wrong, old and used codes get the same words in the same shape', async () => {
     const owner = await person('iman');
     const own = await brick(owner.id);
