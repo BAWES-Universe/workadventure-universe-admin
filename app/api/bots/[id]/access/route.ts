@@ -65,7 +65,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       roomUrl: parsed.data.roomUrl ?? null,
     });
     if (!answer) {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
     return NextResponse.json(answer, { headers: corsHeaders(request) });
   } catch (error) {
@@ -74,6 +74,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
     Sentry.captureException(error, { tags: { area: 'bot-access' } });
     console.error('Error checking bot access:', error);
-    return NextResponse.json({ error: 'Failed to check bot access' }, { status: 500, headers: corsHeaders(request) });
+    return NextResponse.json({ error: 'Failed to check Brick access' }, { status: 500, headers: corsHeaders(request) });
   }
 }

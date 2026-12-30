@@ -29,7 +29,7 @@ beforeEach(() => {
 describe('credentialsForBot for a call that names a room', () => {
   it('refuses a call from a room the Brick is not visiting, and looks the Brick up once', async () => {
     where.mockResolvedValue(null);
-    expect(await credentialsForBot('brick', { roomUrl: 'https://play.example.test/_/a/b' })).toEqual({ status: 404, error: 'Bot not found' });
+    expect(await credentialsForBot('brick', { roomUrl: 'https://play.example.test/_/a/b' })).toEqual({ status: 404, error: 'Brick not found' });
     expect(where).toHaveBeenCalledTimes(1);
   });
 
@@ -43,7 +43,7 @@ describe('credentialsForBot for a call that names a room', () => {
   it('still answers a call that names neither a person nor a room, as it always did', async () => {
     where.mockResolvedValue(null);
     // It gets past the visit gate: the answer is this fixture's own (the Brick has no AI provider), never the gate's "Bot not found"
-    expect(await credentialsForBot('brick', {})).toEqual({ status: 404, error: 'This bot has no AI provider' });
+    expect(await credentialsForBot('brick', {})).toEqual({ status: 404, error: 'This Brick has no AI provider' });
     expect(where).toHaveBeenCalledTimes(1);
   });
 });

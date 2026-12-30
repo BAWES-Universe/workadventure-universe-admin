@@ -13,6 +13,11 @@ export const INVITATIONS_DISMISSED_KEY = 'guidance.dismissed.invitations';
 
 export { HIDE_LOCATION_KEY, SHARE_PASSPORT_KEY, SHARE_ROOM_KEY };
 
+/** The language the person's game is in ("ar-SA"), sent by the game: what the Home page on their Brick's computer is written in. */
+export const LANGUAGE_KEY = 'language';
+/** A language tag as the game names its languages: "en-US", "ar-SA", "dsb-DE". */
+const LANGUAGE_TAG = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/;
+
 const FIXED_PREFERENCE_KEYS = new Set([
   'orbit.introSeen',
   'quests.invitationDeclined',
@@ -22,6 +27,7 @@ const FIXED_PREFERENCE_KEYS = new Set([
   // The zone the person's own device is in, sent by the game, and the days they work (game #2002): what a Brick's reminders and briefings are read on
   'timeZone',
   'workweek',
+  LANGUAGE_KEY,
 ]);
 
 /** `guidance.dismissed.<id>`: id is 1-64 chars of letters, digits, `_` or `-`. */
@@ -41,6 +47,7 @@ export function isAllowedPreferenceValue(key: string, value: unknown): boolean {
   if (key === SHARE_ROOM_KEY || key === SHARE_PASSPORT_KEY) return isAudience(value);
   if (key === 'timeZone') return isTimeZone(value);
   if (key === 'workweek') return readWorkweek(value) !== null;
+  if (key === LANGUAGE_KEY) return typeof value === 'string' && LANGUAGE_TAG.test(value);
   return isPeopleSettingKey(key) ? isValidPeopleSetting(key, value) : true;
 }
 
