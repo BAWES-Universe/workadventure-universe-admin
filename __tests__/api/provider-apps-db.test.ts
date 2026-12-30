@@ -1890,8 +1890,7 @@ run('every App the provider lists, in a real database', () => {
     describe('when the check of the limits itself fails', () => {
       const failTheCheck = () => {
         const real = prisma.$transaction.bind(prisma);
-        // The check's own transaction, told apart by what it runs
-        const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => (/app-use:cap|countedUnderLock/.test(String(args[0])) ? Promise.reject(new Error('books down')) : (real as (...a: unknown[]) => unknown)(...args))) as never);
+        const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) => (String(args[0]).includes('app-use:cap') ? Promise.reject(new Error('books down')) : (real as (...a: unknown[]) => unknown)(...args))) as never);
         spied.push(spy);
       };
 

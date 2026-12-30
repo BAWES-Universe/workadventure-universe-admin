@@ -757,20 +757,6 @@ export function brickLimits(values: BrickLimits): Limit[] {
       ],
     },
     {
-      id: 'browserIdleMinutes',
-      label: 'When an owner’s open browser closes by itself',
-      hint: 'An owner can open their Brick’s browser and use it themselves. The time counts as computer time. After this long with nothing typed, clicked or pointed it closes and the computer rests. It also closes when they close its screen. OWASP’s guidance for an idle signed-in session in a low-risk app is 15 to 30 minutes.',
-      unit: 'minutes',
-      value: values.browserIdleMinutes,
-      recommended: recommended.browserIdleMinutes,
-      note: 'Applies from the next check, to browsers already open too.',
-      options: [
-        { value: 0, label: 'Never', meaning: 'It stays open while its screen is open.' },
-        { value: 15, label: '15 minutes', meaning: 'Little time is counted for nothing.' },
-        { value: 60, label: '1 hour', meaning: 'Room to read without touching.' },
-      ],
-    },
-    {
       id: 'coldStorageDays',
       label: 'Days a computer sits unused before it is packed away',
       hint: 'A Brick’s computer that nobody has used for this long is packed into our own encrypted storage, tried out on a throwaway computer, and only then deleted. Its files, its Files list and its chat stay as they are. The next job that needs it brings it back first, which takes a few minutes.',
@@ -878,32 +864,6 @@ export function brickLimits(values: BrickLimits): Limit[] {
         { value: 20, label: '20%', meaning: 'Chat keeps most of it.' },
         { value: 30, label: '30%', meaning: 'A steady balance.' },
         { value: 50, label: '50%', meaning: 'Half for goals and tasks.' },
-      ],
-    },
-    {
-      id: 'goalsComputerShare',
-      label: 'Share of a person’s computer time that goals and tasks may use',
-      hint: 'Out of the computer time a person gets each month. A goal, watch or briefing uses a computer only when its owner turned that on for it. Past this share they stop using it, so what the person asks for in chat keeps room.',
-      unit: '%',
-      value: values.goalsComputerShare,
-      recommended: recommended.goalsComputerShare,
-      options: [
-        { value: 20, label: '20%', meaning: 'Chat keeps most of it.' },
-        { value: 30, label: '30%', meaning: 'A steady balance.' },
-        { value: 50, label: '50%', meaning: 'Half for goals and tasks.' },
-      ],
-    },
-    {
-      id: 'computerWarnPercent',
-      label: 'Say that most of the month’s computer time is used',
-      hint: 'At this much used, a Brick says it once that month, only to the person whose time it is, with a link to Usage and no number. 0 means it never says it.',
-      unit: '%',
-      value: values.computerWarnPercent,
-      recommended: recommended.computerWarnPercent,
-      options: [
-        { value: 0, label: 'Never', meaning: 'Nothing is said before the time runs out.' },
-        { value: 75, label: '75%', meaning: 'Early notice.' },
-        { value: 85, label: '85%', meaning: 'Later notice.' },
       ],
     },
     {

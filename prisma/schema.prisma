@@ -9,7 +9,6 @@ datasource db {
 // Users
 model User {
   id           String   @id @default(uuid())
-  brickWakePause BrickWakePause?
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
   email        String?  @unique
@@ -105,7 +104,8 @@ model User {
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
-  computerTimeWarnings ComputerTimeWarning[]
+  brickDevices        BrickDevice[]
+  brickDevicePairings BrickDevicePairing[]
 
   @@map("users")
 }
@@ -1208,6 +1208,7 @@ model Bot {
 
   // When this Brick first delivered the line about working while its owner chats. Independent of devices and computer replacement.
   sideBySideToldAt DateTime? @map("side_by_side_told_at")
+  deviceSeats BrickDeviceSeat[]
 
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
@@ -1438,10 +1439,6 @@ model BrickItem {
   // Set while a run waits because the person's Universe AI usage for goals and tasks is used up (it carries on when it is back), and
   // when Brick was last asked to say so (asked again after a while until it confirms) and when it confirmed: told once per wait
   heldSince   DateTime?   @map("held_since")
-  // The owner's yes for this goal or task to use the computer (asked per goal, never assumed)
-  computer      Boolean   @default(false)
-  // Since when a due check waits because the owner has control of the computer
-  computerWaitSince DateTime? @map("computer_wait_since")
   heldToldAt  DateTime?   @map("held_told_at")
   heldNoticeAt  DateTime? @map("held_notice_at")
   // The wait is for a person with no Universe AI usage at all: nothing says when it carries on
@@ -1457,8 +1454,6 @@ model BrickItem {
   checks BrickItem[]    @relation("BrickItemChecks")
   runs   BrickItemRun[]
   records BrickCheckRecord[]
-  // Set when this watch is on an App (brick_wakes)
-  wake    BrickWake?
 
   @@index([ownerId, state])
   @@index([botId])
@@ -1486,8 +1481,6 @@ model BrickItemRun {
   late       Boolean   @default(false)
   // A watch or goal check run after an outage: one fresh check, never the missed ones
   fresh      Boolean   @default(false)
-  // It waited for the owner to hand the computer back
-  waitedComputer Boolean  @default(false) @map("waited_computer")
   // queued (Run now was asked and the bot server has not been handed it yet), claimed, done, failed, dropped (the item changed before it ran)
   state      String    @default("claimed") @db.VarChar(8)
   // Run now: an extra run the owner asked for, outside the recurrence. It never moves the item's next due time, and `requestKey` is its
@@ -1529,122 +1522,6 @@ model BrickItemRun {
 
   // An extra occurrence for just the references the person asked to hear about again.
   itemReminder Boolean @default(false) @map("item_reminder")
-  // For a watch on an App: what this run was woken by (lib/brick-wake-run.ts). Never anything the App sent.
-  wake         Json?
-}
-
-// A watch on an App (approved item 44): the BrickItem says the job, this says which App, what wakes it and the owner's
-// most a day. With no `event` the App can't say at once, so the item runs on its own cadence.
-model BrickWake {
-  itemId    String  @id @map("item_id")
-  // The Brick's grant of the App (bot_mcp_servers). Gone = the App was taken off the Brick
-  serverId  String  @map("server_id")
-  appName   String  @map("app_name") @db.VarChar(255)
-  event     String? @db.VarChar(255)
-  eventName String? @map("event_name") @db.VarChar(255)
-  maxPerDay Int?    @map("max_per_day")
-  // Its short name in the list of what wakes the Brick ("Refund emails"), what the Brick then does ("Writes a reply"), and
-  // the App's picture, as they were when it was set up
-  title     String? @db.VarChar(80)
-  does      String? @db.VarChar(160)
-  logo      String? @db.VarChar(255)
-  // Since when App use has been used up for this watch; cleared when there is room again
-  noRoomSince DateTime? @map("no_room_since")
-  // The provider's id for the subscription (shared by every watch of one account on one event) and the account it was made
-  // on; empty while nothing can wake it
-  triggerId    String?   @map("trigger_id") @db.VarChar(255)
-  accountId    String?   @map("account_id") @db.VarChar(255)
-  // The provider was asked to end that subscription and its id is not cleared yet: it may name nothing
-  ending       Boolean   @default(false)
-  // The earliest verified event no run has looked at yet
-  arrivedAt    DateTime? @map("arrived_at")
-  // Since when the App could not tell us, and when it was back: said once, by the run that looks again
-  awaySince    DateTime? @map("away_since")
-  awayUntil    DateTime? @map("away_until")
-  /// The sign-in ran out during that time: its owner had to sign in again, so the look after is told to them whatever it finds.
-  awaySignIn   Boolean   @default(false) @map("away_sign_in")
-  // The day's most is used up (or the App use Limits stopped it): nothing wakes it until then
-  restingUntil DateTime? @map("resting_until")
-  // There was a time it was on and could not hear (the day's paid events used up, the provider would not subscribe it, or an
-  // event could not be taken): it looks once when it can again
-  unheard      Boolean   @default(false)
-  // arrivedAt stands for a catch-up look: nothing is known to have arrived, and the run is not told that something did
-  catchUp      Boolean   @default(false) @map("catch_up")
-  // Many at once are read together: what arrives before this time waits for it and is looked at in one go. It starts at each
-  // look and is never pushed back; `windowStep` says how long the next one is (lib/brick-wake-run.ts GROUP_MINUTES)
-  windowUntil  DateTime? @map("window_until")
-  windowStep   Int       @default(0) @map("window_step")
-  // How often it looks, picked by the Brick or changed by the person: 0 as it comes, else the fewest minutes between two looks.
-  // Null on a watch set up by the person's own most a day (lib/brick-wake-pace.ts)
-  paceMinutes  Int?      @map("pace_minutes")
-  // The provider looks for this event on a schedule of its own rather than being told; each one delivered costs more
-  polled       Boolean   @default(false)
-  // The App's own search for what wakes it, and the same said in the person's words. Null: everything new does
-  search       String?   @db.VarChar(500)
-  looksFor     String?   @map("looks_for") @db.VarChar(300)
-  // The weekdays it looks on (0 is Sunday); empty is every day
-  days         Int[]     @default([])
-  // When what the search left out was last looked for, and how many the run now owed is to check
-  leftOutAt    DateTime? @map("left_out_at")
-  leftOut      Int?      @map("left_out")
-  createdAt    DateTime  @default(now()) @map("created_at")
-
-  item BrickItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
-
-  @@index([serverId])
-  @@index([triggerId])
-  @@map("brick_wakes")
-}
-
-// The one line a month that says App use is used up and watches stopped hearing (one for each owner). Room again removes
-// it, so the next time it is used up is said anew
-model BrickWakePause {
-  ownerId    String    @id @map("owner_id")
-  monthStart DateTime  @map("month_start")
-  noticeAt   DateTime  @map("notice_at")
-  toldAt     DateTime? @map("told_at")
-
-  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
-
-  @@map("brick_wake_pauses")
-}
-
-// Every App event taken, by the sender's own message id, so one sent twice does nothing. Kept a day: an older copy is
-// already refused by its signed time, and a day is what the most paid events of a watch are counted over.
-model AppEventReceipt {
-  id         String   @id @db.VarChar(255)
-  receivedAt DateTime @default(now()) @map("received_at")
-  // The watch it was charged for as App use; empty when nothing was charged
-  itemId     String?  @map("item_id")
-
-  @@index([receivedAt])
-  @@index([itemId, receivedAt])
-  @@map("app_event_receipts")
-}
-
-// The one call to the provider under way for an account (a subscription being made or ended), so no database connection is
-// held while it is made. A mark older than the longest call was left by a process that stopped, and is taken over
-model AppAccountCall {
-  accountId String   @id @map("account_id") @db.VarChar(255)
-  // making | ending
-  kind      String   @db.VarChar(8)
-  itemId    String?  @map("item_id")
-  token     String   @db.VarChar(36)
-  startedAt DateTime @default(now()) @map("started_at")
-
-  @@index([itemId])
-  @@map("app_account_calls")
-}
-
-// A subscription on an account its owner has since signed in again over, that the provider would not end: tried again until it does
-model AppTriggerRemoval {
-  triggerId String   @id @map("trigger_id") @db.VarChar(255)
-  accountId String   @map("account_id") @db.VarChar(255)
-  triedAt   DateTime @map("tried_at")
-  // Asks that failed: past a few it is told to the team, once, and asked once a day
-  tries     Int      @default(0)
-
-  @@map("app_trigger_removals")
 }
 
 // What a check has already raised with its person, one row per thing (mock "tell once" 6 Dec, step 2): the source's own stable id for it,
@@ -3492,6 +3369,8 @@ model BotFileRemoval {
   // Listed by itself (a Forget, days up, a refused add) rather than asked for: it also waits while a list of what was
   // shared nearby names it
   waitsForLists Boolean @default(false) @map("waits_for_lists")
+  // Until when a list can hold it, set for the files of a deleted room bot; empty is for as long as a list names it
+  listsHoldUntil DateTime? @map("lists_hold_until")
   // First handed to the bot server: from then on nothing may come to name the stored file
   handedAt      DateTime? @map("handed_at")
   // Confirmed gone: the row stays, so nothing comes to name the stored file again
@@ -4136,14 +4015,6 @@ model BrickComputer {
   returnedAt    DateTime? @map("returned_at")
   returnMs      Int?      @map("return_ms")
   olderCopyUsed Boolean   @default(false) @map("older_copy_used")
-  /// Whose own sign-ins (made with "Open browser") are kept in a root-only file on this machine, and put back for their jobs (lib/computer-owner-signins). Null: none are kept.
-  signInsKeptFor String?  @map("signins_kept_for")
-  /// The last time kept sign-ins were thrown away (the owner's "Forget sign-ins", or a save that did not reach the machine): a save or a load that was under way then does not count.
-  signInsForgottenAt DateTime? @map("signins_forgotten_at")
-  /// The machine still has to delete what was thrown away (`file`: the kept cookies; `all`: the owner forgot them, so the running and parked browsers too). Null: nothing is left to delete.
-  signInsDeleteDue String? @map("signins_delete_due") @db.VarChar(8)
-  /// The browser was asked to show a phone page for its owner (lib/computer-phone): set before the command, cleared once it is off again.
-  phonePageOn   Boolean   @default(false) @map("phone_page_on")
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
 
@@ -4337,10 +4208,6 @@ model ComputerJob {
   startDecidedAt DateTime? @map("start_decided_at")
   // The run of a goal or task that started it (game #2002), so a run handed out again finds its job and never starts a second
   runId          String?   @map("run_id") @db.VarChar(36)
-  // What a job a check started answered with, for that check to read
-  runAnswer     String?   @map("run_answer") @db.VarChar(4000)
-  // When that check was given the answer. The ending is told only once the check has also finished or sent its message
-  checkReadAt   DateTime? @map("check_read_at")
   // The caller's own key for ONE start the person asked for (the bot server makes a uuid per start and sends it with the start and with every look for it): a start repeating a key finds the job that key made and never
   // makes a second one, and "did my start reach Orbit" is read by this key alone. Null for a start that sent none. Unique per Brick and person (Postgres lets many rows have none).
   startKey       String?   @map("start_key") @db.VarChar(64)
@@ -4383,8 +4250,6 @@ model ComputerJob {
   restartKind       String?   @map("restart_kind") @db.VarChar(10)
   restartWhat       String?   @map("restart_what") @db.VarChar(150)
   restartWhere      String?   @map("restart_where") @db.VarChar(150)
-  /// A browser session (route `browser`, the owner's own "Open browser"): the last moment they typed, clicked or pointed on the screen, for the idle close. Set as they get the browser.
-  browserUsedAt     DateTime? @map("browser_used_at")
 
   // Brick tells the person how a job went, in their chat with it (the report back). Each ending is said once: `endToldAt` is empty until it was
   // said, and set at once for the endings that are never said (the person's own Stop, turned off, deleted). Each time the job waits for its person
@@ -4770,6 +4635,8 @@ model VoiceNoteTurn {
   // "owner" or "universe-ai", fixed when the note is reserved
   payer        String    @db.VarChar(16)
   providerId   String?   @map("provider_id") @db.VarChar(64)
+  // Set for a turn spoken on a linked device: that device's id
+  deviceId     String?   @map("device_id") @db.VarChar(64)
   seconds      Int
   heardSeconds Int?      @map("heard_seconds")
   // reserved, hearing, heard, answering, answered, delivered, failed, uncertain
@@ -5752,16 +5619,164 @@ model DiscoverCase {
   @@map("discover_cases")
 }
 
-// The once-a-month "most of this month's computer time is used": one row a person a month. `jobId` is the job whose report carries it,
-// `toldAt` when that report reached them.
-model ComputerTimeWarning {
-  personId String    @map("person_id")
-  month    String    @db.VarChar(7)
-  jobId    String    @map("job_id")
-  toldAt   DateTime? @map("told_at")
+// A small handheld device a person linked to their own account (device link contract: Orbit's records, never the
+// device's word). `linkNumber` goes up on a disconnect, on a new pairing and whenever a Brick leaves the device (the
+// database does that last one itself, in the same transaction, whatever took the Brick away). A token carries the
+// number it was made under, so raising it ends every token made before.
+model BrickDevice {
+  id                 String    @id @default(uuid())
+  ownerId            String    @map("owner_id")
+  // The device's own public key (SPKI DER, base64url). Its private half never leaves the device
+  publicKey          String    @unique @map("public_key") @db.VarChar(200)
+  algorithm          String    @db.VarChar(16)
+  // Given by the owner; a name the device gives itself is never shown
+  name               String    @db.VarChar(40)
+  model              String    @db.VarChar(80)
+  firmwareVersion    String    @map("firmware_version") @db.VarChar(32)
+  // Older firmware than this may not sign in; null lets any in
+  minFirmwareVersion String?   @map("min_firmware_version") @db.VarChar(32)
+  linkNumber         Int       @default(1) @map("link_number")
+  // The changing secret next to the key: digests of the current one and the one before. No secret is kept
+  secretDigest       String    @map("secret_digest") @db.VarChar(64)
+  previousSecretDigest String? @map("previous_secret_digest") @db.VarChar(64)
+  createdAt          DateTime  @default(now()) @map("created_at")
+  lastSeenAt         DateTime? @map("last_seen_at")
+  revokedAt          DateTime? @map("revoked_at")
+  // What the owner was told when the link was made (lib/brick-device/values.ts SPEECH_CONSENT)
+  speechVersion      Int       @default(0) @map("speech_version")
 
-  person User @relation(fields: [personId], references: [id], onDelete: Cascade)
+  owner  User               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  seats  BrickDeviceSeat[]
+  tokens BrickDeviceToken[]
+  events BrickDeviceEvent[]
 
-  @@id([personId, month])
-  @@map("computer_time_warnings")
+  @@index([ownerId])
+  @@map("brick_devices")
+}
+
+// One Brick on one device. The device names the seat (a random id), never the Brick.
+model BrickDeviceSeat {
+  id       String   @id @map("seat_id") @db.VarChar(64)
+  deviceId String   @map("device_id")
+  botId    String   @map("bot_id")
+  place    Int
+  addedAt  DateTime @default(now()) @map("added_at")
+
+  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  bot    Bot         @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceId, botId])
+  @@index([botId])
+  @@map("brick_device_seats")
+}
+
+// A link being made, for ten minutes at most. Only digests of what would let someone act are kept.
+model BrickDevicePairing {
+  id               String   @id @default(uuid())
+  secretDigest     String   @unique @map("secret_digest") @db.VarChar(64)
+  codeDigest       String   @map("code_digest") @db.VarChar(64)
+  deviceCodeDigest String   @unique @map("device_code_digest") @db.VarChar(64)
+  // One open pairing per device key
+  publicKey        String   @unique @map("public_key") @db.VarChar(200)
+  algorithm        String   @db.VarChar(16)
+  model            String   @db.VarChar(80)
+  firmwareVersion  String   @map("firmware_version") @db.VarChar(32)
+  wrongTries       Int      @default(0) @map("wrong_tries")
+  // open | claimed | approved | linked | refused | ended
+  state            String   @default("open") @db.VarChar(10)
+  // The account that typed the right digits: only they may go on
+  claimedById      String?  @map("claimed_by_id")
+  botIds           String[] @default([]) @map("bot_ids")
+  deviceName       String?  @map("device_name") @db.VarChar(40)
+  speechVersion    Int      @default(0) @map("speech_version")
+  deviceId         String?  @map("device_id")
+  createdAt        DateTime @default(now()) @map("created_at")
+  expiresAt        DateTime @map("expires_at")
+
+  claimedBy User? @relation(fields: [claimedById], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@index([claimedById])
+  @@map("brick_device_pairings")
+}
+
+model BrickDeviceToken {
+  digest     String    @id @db.VarChar(64)
+  deviceId   String    @map("device_id")
+  linkNumber Int       @map("link_number")
+  expiresAt  DateTime  @map("expires_at")
+  revokedAt  DateTime? @map("revoked_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId])
+  @@map("brick_device_tokens")
+}
+
+// One turn spoken on a device (device link contract v2.2, part 8): which seat, which bytes and under which link number.
+// No words and no sound. Rows are deleted an hour after the turn began.
+model BrickDeviceTurn {
+  id              String    @id @default(uuid())
+  // No relations: a turn whose sound is not in the books yet outlives its Brick, device and account
+  deviceId        String    @map("device_id")
+  ownerId         String    @map("owner_id")
+  // The board's own name for the turn, "dev:<random>"
+  turn            String    @db.VarChar(64)
+  seatId          String    @map("seat_id") @db.VarChar(64)
+  botId           String    @map("bot_id")
+  // The link number the turn began under: once it goes up, nothing more of this turn reaches the device
+  linkNumber      Int       @map("link_number")
+  contentHash     String    @map("content_hash") @db.VarChar(64)
+  seconds         Int
+  // The one ticket the gateway may hand the bot server: a digest only, gone once used
+  ticketDigest    String?   @unique @map("ticket_digest") @db.VarChar(64)
+  ticketExpiresAt DateTime? @map("ticket_expires_at")
+  // Set the one time this turn's answer is made into sound, with the longest it may take and whose key makes it, and what
+  // that sound took once it is in the books. Never taken away while it is not in the books
+  speechAt         DateTime? @map("speech_at")
+  // The bot server's name for that claim: only it may ask again, say what was made, or take it back
+  speechClaim      String?   @map("speech_claim") @db.VarChar(64)
+  speechMaxSeconds Int?      @map("speech_max_seconds")
+  speechPayer      String?   @map("speech_payer") @db.VarChar(12)
+  spokenSeconds    Int?      @map("spoken_seconds")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  @@unique([deviceId, turn])
+  @@index([createdAt])
+  @@map("brick_device_turns")
+}
+
+// A short log per device: linked, disconnected, by whom, when.
+model BrickDeviceEvent {
+  id       String   @id @default(uuid())
+  deviceId String   @map("device_id")
+  kind     String   @db.VarChar(16)
+  byUserId String   @map("by_user_id")
+  at       DateTime @default(now())
+
+  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, at])
+  @@map("brick_device_events")
+}
+
+// A number a device signs to prove it holds its key now: used once, two minutes.
+model BrickDeviceChallenge {
+  digest    String   @id @db.VarChar(64)
+  publicKey String   @map("public_key") @db.VarChar(200)
+  expiresAt DateTime @map("expires_at")
+
+  @@index([expiresAt])
+  @@map("brick_device_challenges")
+}
+
+// How often something was tried in the current window, per account, device key or address (each stored as a digest).
+model BrickDeviceLimit {
+  bucket      String   @id @db.VarChar(80)
+  windowStart DateTime @map("window_start")
+  count       Int
+
+  @@index([windowStart])
+  @@map("brick_device_limits")
 }

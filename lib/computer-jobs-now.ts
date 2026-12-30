@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { cleanStepLabel } from '@/lib/computer-redact';
-import { goalStopOf, PREVIOUS_ATTEMPT, previousAttemptId, screenHeldByPerson } from '@/lib/computer-values';
+import { PREVIOUS_ATTEMPT, previousAttemptId, screenHeldByPerson } from '@/lib/computer-values';
 import { endingFacts, effectsOf, fileNameOf, filesMadeBy, outwardOf, type ReportEffect } from '@/lib/computer-report';
 import { handedPathsOf } from '@/lib/computer-file-cards';
 
@@ -70,12 +70,12 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
   const [liveRows, endedRows, computer] = await prisma.$transaction(
     [
       prisma.computerJob.findMany({
-        where: { botId, personId, status: { in: LIVE }, route: { not: 'browser' } },
+        where: { botId, personId, status: { in: LIVE } },
         orderBy: [{ queueRank: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
         select: { id: true, continues: PREVIOUS_ATTEMPT, title: true, status: true, queuedFor: true, waitingFor: true, control: true, stepDone: true, stepTotal: true, stepLabel: true, createdAt: true, startedAt: true },
       }),
       prisma.computerJob.findMany({
-        where: { botId, personId, route: { not: 'browser' }, status: { in: ['done', 'failed', 'stopped'] }, endedAt: { gte: new Date(now.getTime() - JOBS_NOW_ENDED_WITHIN_MS) } },
+        where: { botId, personId, status: { in: ['done', 'failed', 'stopped'] }, endedAt: { gte: new Date(now.getTime() - JOBS_NOW_ENDED_WITHIN_MS) } },
         orderBy: [{ endedAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
         take: JOBS_NOW_ENDED_MAX,
         select: {
@@ -141,8 +141,7 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       continuesJobId: previousAttemptId(row.continues, botId, personId),
       title: row.title,
       status: row.status as EndedJobNow['status'],
-      // A goal or task's job Orbit stopped by its own rules says which, never "a limit you set"
-      endedBy: goalStopOf(row) ?? row.endedBy,
+      endedBy: row.endedBy,
       endedAt: row.endedAt,
       files: files.slice(0, JOBS_NOW_FILES_MAX),
       why: facts.get(row.id)?.why ?? null,

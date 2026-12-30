@@ -158,9 +158,6 @@ const minuteOfDay = (time: string): number => {
 /** How long the hours are, in minutes (over midnight when `from` is after `to`). */
 const windowLength = (cadence: Windowed): number => (minuteOfDay(cadence.to) - minuteOfDay(cadence.from) + 24 * 60) % (24 * 60);
 
-/** How many runs a day fall inside the hours: `from`, then every step after it up to `to`. */
-export const runsInHours = (cadence: Windowed): number => Math.floor(windowLength(cadence) / cadence.minutes) + 1;
-
 /** Whether the wall clock of `timeZone` is inside the hours at this instant (both ends count). */
 export function withinHours(cadence: Windowed, timeZone: string, at: Date): boolean {
   const local = localParts(at.getTime(), timeZone);

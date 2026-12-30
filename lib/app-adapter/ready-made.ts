@@ -300,7 +300,7 @@ async function restartIfNotSignedIn(
  * month's free calls and the plan's credit are taken off at the account level (lib/composio-billing.ts), not here. A price a super
  * admin saved (`appUseMicros`) replaces the list price of each paid step.
  */
-async function meterUse(input: { botId: string; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null; uncounted?: boolean }) {
+async function meterUse(input: { botId: string; ownerId: string; toolkit: string; tool: string; arguments?: unknown; callId: string; direct?: boolean; route?: RunRoute; connectKind?: string | null }) {
   const [settings, app, billing] = await Promise.all([getMeterSettings(), resolveApp(input.toolkit), readComposioBilling()]);
   const priced = priceCall({ toolkit: input.toolkit, tool: input.tool, arguments: input.arguments, ownAuth: pricedOwn(app, input.connectKind ?? null), zdrOn: billing.zdrOn, direct: input.direct === true });
   // How the connection was made decides this, not what the App's kind is now (it can change at the provider); an older connection that recorded none follows the App
@@ -327,9 +327,8 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
     payerPersonId: null,
     route: 'app',
     jobId: null,
-    // A free lookup is not an app step: it is written (so a repeated call id is still refused) with quantity 0 and cost 0.
-    // Uncounted is Universe looking for itself (how much arrives in a watched App): its cost counts, the number of uses does not
-    quantity: input.uncounted ? 0 : steps,
+    // A free lookup is not an app step: it is written (so a repeated call id is still refused) with quantity 0 and cost 0
+    quantity: steps,
     unit: 'use',
     costMicros: cost,
     basis: 'estimated',
@@ -586,7 +585,7 @@ async function notActionsOfApp(toolkit: string, tools: readonly string[]): Promi
  * not called again (an unclear outcome is looked up by the caller, never repeated). Paid by the universe: the cost is the super
  * admin's setting while it has one, else the built-in estimate (always `estimated`). Nothing is refused for the price.
  */
-export async function runReadyMade(input: { botId: string; connectionId: string; ownerId: string; tool: string; arguments: Record<string, unknown>; callId: string; uncounted?: boolean }): Promise<ReadyMadeUseOutcome> {
+export async function runReadyMade(input: { botId: string; connectionId: string; ownerId: string; tool: string; arguments: Record<string, unknown>; callId: string }): Promise<ReadyMadeUseOutcome> {
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   // The team paused Apps: nothing is counted or sent
@@ -632,7 +631,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
     return { status: 'done', ok: false, data: { error: SIGN_IN_NEEDED_WORDS, signInNeeded: true } };
   }
 
-  const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection), uncounted: input.uncounted });
+  const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
   if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 

@@ -58,8 +58,6 @@ export class LimitsRefused extends Error {}
  */
 export async function saveServerLimits(change: ServerChange, userId: string): Promise<ServerLimits> {
   return prisma.$transaction(async (tx) => {
-    // One save at a time: each keeps what it did not name, so two at once would put one admin's change back
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`app-setting:${SETTING_KEY}`}))`;
     const row = await tx.appSetting.findUnique({ where: { key: SETTING_KEY } });
     const now = readServerLimits(row?.value);
     // Universe AI's: only what a super admin changed is kept, as on a key, so one never set follows the recommended
