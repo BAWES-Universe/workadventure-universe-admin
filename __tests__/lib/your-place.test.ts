@@ -22,6 +22,7 @@ jest.mock('@/lib/room-wam', () => ({
 jest.mock('@/lib/system-user', () => ({ startRoomPath: () => '@/bawes/hq/lobby' }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 
+import { captureException } from '@sentry/nextjs';
 import { placeAreas } from '@/lib/place-door';
 import { makeYourPlace } from '@/lib/your-place';
 
@@ -56,6 +57,14 @@ describe('your place', () => {
     ownWorld.mockRejectedValue(new Error('down'));
     await expect(makeYourPlace({ id: 'u1' })).resolves.toBeUndefined();
     expect(updateUser).not.toHaveBeenCalled();
+  });
+
+  it('reports nothing when another request made it at the same moment', async () => {
+    findRoom.mockResolvedValueOnce(null).mockResolvedValue({ id: 'r1' });
+    createRoom.mockRejectedValueOnce(new Error('Room address already in use.'));
+    await makeYourPlace({ id: 'u1' });
+    expect(captureException).not.toHaveBeenCalled();
+    expect(updateUser).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { placeDue: false } });
   });
 
   it('is not due again once made', async () => {

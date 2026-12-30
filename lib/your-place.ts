@@ -24,17 +24,19 @@ export const placeTags = (openToEveryone: boolean): string[] =>
  * again. Once made it is never due again, so a place somebody deletes does not come back.
  */
 export async function makeYourPlace(user: { id: string; name?: string | null }): Promise<void> {
+  const mine = () =>
+    prisma.room.findFirst({ where: { isPlace: true, world: { universe: { ownerId: user.id } } }, select: { id: true } });
+  const report = (error: unknown) => {
+    console.warn('Could not make a place for a new account:', error);
+    Sentry.captureException(error);
+  };
   try {
     const map = await prisma.roomTemplateMap.findFirst({
       where: { slug: PLACE_TEMPLATE.map, isActive: true, template: { slug: PLACE_TEMPLATE.template } },
       select: { id: true, mapUrl: true },
     });
     if (!map) return;
-    const has = await prisma.room.findFirst({
-      where: { isPlace: true, world: { universe: { ownerId: user.id } } },
-      select: { id: true },
-    });
-    if (has) return await settled(user.id);
+    if (await mine()) return await settled(user.id);
     const world = await ownWorld(user, prisma, { ownedOnly: true });
     const called = calledBy(user.name);
     await reserveRoomAddress(prisma, world.universe.slug, world.slug, PLACE_ROOM_SLUG, (tx) =>
@@ -52,8 +54,9 @@ export async function makeYourPlace(user: { id: string; name?: string | null }):
     );
     await settled(user.id);
   } catch (error) {
-    console.warn('Could not make a place for a new account:', error);
-    Sentry.captureException(error);
+    // Asked for twice at once, the other request made it first: nothing went wrong.
+    if (await mine().then(Boolean, () => false)) await settled(user.id).catch(report);
+    else report(error);
   }
 }
 
