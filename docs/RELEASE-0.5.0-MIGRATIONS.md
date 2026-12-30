@@ -646,17 +646,18 @@ the statements it sends keep working against the new columns, which are all null
 266. `20261225150000_library_removal_record`
 267. `20261225170000_library_removed_stays_withdrawn_repair`
 268. `20261225220000_artifact_card_pictures`
-269. `20261226160000_held_friend_request_reason`
-270. `20261226160100_held_friend_request_ignored`
-271. `20261226200000_player_block_order`
-272. `20261227140000_bot_file_removal_turns`
-273. `20261227140100_bot_files_file_id_index`
-274. `20261227140200_bot_files_url_file_index`
-275. `20261227140300_nearby_shared_link_file_index`
-276. `20261227140400_nearby_shared_listed_file_index`
-277. `20261227145000_brick_run_told_event`
-278. `20261227150000_bot_file_removal_lists_end`
-279. `20261227200000_brick_work_cards`
+269. `20261226100000_drive`
+270. `20261226160000_held_friend_request_reason`
+271. `20261226160100_held_friend_request_ignored`
+272. `20261226200000_player_block_order`
+273. `20261227140000_bot_file_removal_turns`
+274. `20261227140100_bot_files_file_id_index`
+275. `20261227140200_bot_files_url_file_index`
+276. `20261227140300_nearby_shared_link_file_index`
+277. `20261227140400_nearby_shared_listed_file_index`
+278. `20261227145000_brick_run_told_event`
+279. `20261227150000_bot_file_removal_lists_end`
+280. `20261227200000_brick_work_cards`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.
@@ -671,9 +672,13 @@ the statements it sends keep working against the new columns, which are all null
 6. Once the restored database is cleared, and before any bot server starts, set aside the memory the bot servers kept, with or without a verified number. In the bot servers' Redis (their `REDIS_HOST`, `REDIS_PORT` and `REDIS_PASSWORD`, database `REDIS_DB_NUMBER`, which is 1 when unset): `redis-cli -h <host> -p <port> -n <db> RENAME bots:memory:held bots:memory:held:set-aside-<date>`. When Redis has a password, never type it into a command (the shell keeps its history): first run `read -rs REDISCLI_AUTH && export REDISCLI_AUTH` (in bash; type the password, which is not shown, and press Enter), then the `redis-cli` commands, and `unset REDISCLI_AUTH` after the last one. `OK` means it is set aside; `ERR no such key` means nothing was kept. Then `EXISTS bots:memory:held`, run the same way, must answer `0`. If Redis cannot be reached, do not start any bot server. **Never rename it back while the restored database is in use:** it expires by itself within 7 days. The cost is the chat memory Orbit had not yet taken.
 7. Then start Orbit, then the bot servers. A restart of a bot server does not clear what it left in Redis, so a later restore goes through all of these steps again.
 
+**Going back to an Orbit from before the Drive (`20261226100000_drive`).** The migration only adds, so the older Orbit starts and runs, but it does not know Deleted files (`drive_trash`): it can have the uploader remove a stored file that a deleted entry still needs, and its Forget leaves those entries in place, so a later move forward could put a forgotten person's file back. Before an older Orbit is allowed to write again, have the newer one clear Deleted files for good (this cannot be undone): stop the bot servers, run `UPDATE "drive_trash" SET "deleted_at" = now() - interval '31 days';`, leave the newer Orbit running until its hourly sweep has made `SELECT count(*) FROM "drive_trash";` answer 0, then switch.
+
 **The removal queue's turns and the four file-link indexes.** `20261227140000_bot_file_removal_turns` adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. `20261227140100_bot_files_file_id_index`, `20261227140200_bot_files_url_file_index`, `20261227140300_nearby_shared_link_file_index` and `20261227140400_nearby_shared_listed_file_index` each build one index `CONCURRENTLY`, alone in its file, so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration's name>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
 
 `20261227145000_brick_run_told_event` adds two nullable columns to `brick_item_runs` (`told_event_id`, `headline`; no rewrite, no row changes) under a 5 s lock timeout. An older Orbit leaves them empty. On a timeout run `prisma migrate resolve --rolled-back 20261227145000_brick_run_told_event` and deploy again.
+
+**Migrations 268 to 272.** 268 (`20261227140000_bot_file_removal_turns`) adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. 269 to 272 each build one index `CONCURRENTLY`, alone in its file, on `bot_files` (269, 270) and `nearby_shared_items` (271, 272), so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
 
 ### `20261222120000_bot_rows_without_email` moves data the release before reads by its old key
 
