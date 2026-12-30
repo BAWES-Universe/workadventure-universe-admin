@@ -104,8 +104,8 @@ function NewRoomPageContent() {
 
   // A template map in the address is where the form starts, so it isn't a draft on its own.
   const emptyDraft = useMemo(() => ({ ...BASE_ROOM_DRAFT, templateMapId: templateMapIdParam }), [templateMapIdParam]);
-  // A world picked here from several is part of the draft; one from the address, or the only one, isn't.
-  const keepsWorld = !worldIdParam && worlds.length !== 1;
+  // A world picked here from several is part of the draft; the one from the address, or the only one, isn't.
+  const keepsWorld = formData.worldId !== worldIdParam && worlds.length !== 1;
   const draftFields = useMemo(
     () => ({
       v: FORM_DRAFT_VERSION,
@@ -135,7 +135,7 @@ function NewRoomPageContent() {
         return {
           ...prev,
           ...draft,
-          worldId: worldIdParam || worldId || prev.worldId,
+          worldId: worldId || worldIdParam || prev.worldId,
           mapMode: custom ? 'custom' : 'template',
           templateMapId: mapId,
           mapUrl: custom ? mapUrl : '',
@@ -175,7 +175,8 @@ function NewRoomPageContent() {
       if (!response.ok) throw new Error('Failed to load the world');
       const data = await response.json();
       setWorldDetails(data);
-      setFormData(prev => ({ ...prev, worldId: data.id }));
+      // A world already picked over the one in the address stays picked.
+      setFormData(prev => (prev.worldId && prev.worldId !== worldIdParam ? prev : { ...prev, worldId: data.id }));
       setWorldDetailsStatus('ready');
     } catch {
       setWorldDetailsStatus('error');
@@ -186,12 +187,12 @@ function NewRoomPageContent() {
     void fetchWorldDetails();
   }, [fetchWorldDetails]);
 
-  // Without a world in the address: the only one is chosen for you; a choice you can't use any more is cleared.
+  // The only world is chosen for you; a choice you can't use any more goes back to the address's world, or to none.
   useEffect(() => {
-    if (worldIdParam || worldsStatus !== 'ready') return;
+    if (worldsStatus !== 'ready') return;
     setFormData((prev) => {
-      if (worlds.some((world) => world.id === prev.worldId)) return prev;
-      const worldId = worlds.length === 1 ? worlds[0].id : '';
+      if (prev.worldId === worldIdParam || worlds.some((world) => world.id === prev.worldId)) return prev;
+      const worldId = worldIdParam || (worlds.length === 1 ? worlds[0].id : '');
       return prev.worldId === worldId ? prev : { ...prev, worldId };
     });
   }, [worlds, worldsStatus, worldIdParam]);
