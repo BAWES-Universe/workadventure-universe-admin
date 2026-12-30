@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { getMeterSettings, saveMeterSettings } from '@/lib/meter';
+import { getMeterSettingsStrict, saveMeterSettings } from '@/lib/meter';
 import { METER_RANGES, checkMeterSettings, missingSettings } from '@/lib/meter-values';
 import { rolloutThisMonth } from '@/lib/credit-funding';
 
@@ -26,7 +26,8 @@ export async function GET(request: NextRequest) {
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
   try {
-    const settings = await getMeterSettings();
+    // A read that fails is said, never shown as limits that were never set
+    const settings = await getMeterSettingsStrict();
     return NextResponse.json({ settings, missing: missingSettings(settings), ranges: METER_RANGES, rollout: await rollout() });
   } catch (error) {
     console.error('[Meter] Could not read the settings:', error);

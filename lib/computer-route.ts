@@ -88,7 +88,7 @@ const gaveSteps = (value: unknown): value is number => typeof value === 'number'
 const plain = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
 /** The app this Brick really has connected and switched on that this name means: its name as connected, and what one step of it costs us (null: not known). */
-export async function connectedApp(botId: string, name: string): Promise<{ name: string; stepMicros: number | null; capExempt?: boolean } | null> {
+export async function connectedApp(botId: string, name: string): Promise<{ name: string; stepMicros: number | null; capExempt?: boolean; toolkit?: string } | null> {
   const wanted = plain(name);
   if (!wanted) return null;
   const found = await prisma.botMcpServer.findMany({ where: { botId, enabled: true, NOT: { connectionId: null } }, include: { connection: true }, orderBy: { createdAt: 'asc' } });
@@ -120,7 +120,7 @@ export async function connectedApp(botId: string, name: string): Promise<{ name:
     // read only if no kind could be given)
     const kind = await connectKindFor(connection);
     const listed = kind ? null : await resolveApp(connection.providerToolkit);
-    return { name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, pricedOwn(listed, kind)).tier], capExempt: capExemptConnection(kind) };
+    return { name: grant.name, stepMicros: RATE_MICROS[tierOf(connection.providerToolkit, pricedOwn(listed, kind)).tier], capExempt: capExemptConnection(kind), toolkit: connection.providerToolkit };
   }
   return null;
 }

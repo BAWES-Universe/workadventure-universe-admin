@@ -264,6 +264,13 @@ async function issueOne(tx: Tx, rule: RuleFacts, personId: string, now: Date, se
   if (rule.covers.includes('instant_apps') && rule.share === 'each') {
     await tx.meterRequest.updateMany({ where: { personId, what: 'apps', answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now, grantKey: `lot:${lot.id}` } });
   }
+  // Computer time given from a person's own page answers what they asked before it, in the same commit that puts it in their name
+  if (rule.programKind === 'gift' && rule.covers.includes('computers')) {
+    const program = await tx.grantProgram.findUnique({ where: { id: rule.programId }, select: { requestKey: true, createdAt: true } });
+    if (program?.requestKey?.startsWith(`${personId}:`)) {
+      await tx.meterRequest.updateMany({ where: { personId, what: 'computer', answeredAt: null, createdAt: { lte: program.createdAt } }, data: { answeredAt: now, grantKey: program.requestKey } });
+    }
+  }
   return { lot: { lotId: lot.id, programId: rule.programId, periodKey: plan.periodKey, subjectKey, amountMicros: plan.amountMicros } };
 }
 

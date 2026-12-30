@@ -930,7 +930,10 @@ run('code jobs for Apps, in a real database', () => {
     it('ends a job whose worker is still waiting past its deadline, from the sweep, and the worker does not settle it again', async () => {
       provider.state.runs.push(provider.hang);
       const job = jobOf(await start({ code: 'while True: pass' }));
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      // The worker has to be inside its run before the clock moves: one still on its way there sees the deadline itself and ends the job first
+      // Bounded, so a worker that never gets there fails here instead of leaving timers running
+      for (let waited = 0; provider.state.codes.length === 0 && waited < 3_000; waited += 10) await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(provider.state.codes).toHaveLength(1);
       // Not yet: inside its time and the time to copy files
       expect((await sweepCodeJobs(deps())).stopped).toBe(0);
       clock.offset += 10_000 + 60_000 + 1_000;

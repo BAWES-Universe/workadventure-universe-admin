@@ -5,7 +5,7 @@ import { memberUsage } from '@/lib/meter-usage';
 type Standing = 'ask' | 'not_used_up' | 'unreadable';
 
 function standing(usage: Awaited<ReturnType<typeof memberUsage>>, category: AskedFor): Standing {
-  const part = usage[category];
+  const part = category === 'replies' ? usage.chat : usage[category];
   if (part?.unavailable) return 'unreadable';
   return part?.canAskForMore === true ? 'ask' : 'not_used_up';
 }

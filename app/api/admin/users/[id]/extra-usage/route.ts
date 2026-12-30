@@ -3,7 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { prisma } from '@/lib/db';
 import { GrantKeyUsed, GrantRefused, changeGrant, endGrantNow, markGrantBilled, recordGrant } from '@/lib/meter-grants';
-import { answerRequests } from '@/lib/meter-requests';
+import { answerRequests, lockRequests } from '@/lib/meter-requests';
 import { wakeWaitingItems } from '@/lib/brick-items';
 import { personUsage } from '@/lib/meter-person';
 
@@ -109,8 +109,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // The ask is answered in this same transaction, so a grant that is saved has always answered what it was for, and a retry has nothing
         // left to answer. A new grant answers every ask made up to now (one made while it was being recorded waits for this lock); a replay
         // answers only what was asked before that grant began, never a newer ask.
+        // The clock is read once both kinds of ask are held off, so one saved while this waited for them is answered too
+        await lockRequests(tx, id, 'computer');
+        await lockRequests(tx, id, 'replies');
         const answeredAt = new Date();
-        await answerRequests(id, key, answeredAt, result.recorded ? answeredAt : result.grant.startsAt, 'computer', tx);
+        const askedUntil = result.recorded ? answeredAt : result.grant.startsAt;
+        await answerRequests(id, key, answeredAt, askedUntil, 'computer', tx);
+        // Extra usage raises replies too, so it answers an ask for those
+        await answerRequests(id, key, answeredAt, askedUntil, 'replies', tx);
         return result;
       },
       { timeout: 30_000, maxWait: 10_000 },
