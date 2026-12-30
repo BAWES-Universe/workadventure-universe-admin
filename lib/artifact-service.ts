@@ -262,6 +262,16 @@ async function asSeenBy<T extends ArtifactView>(view: T, artifact: Pick<Artifact
   return { ...view, owner: { name: await nameShownByLink(artifact.ownerId) } };
 }
 
+/** `asSeenBy` for a page of a list: the owners' names are read once for all of it. */
+async function allAsSeenBy<T extends ArtifactView>(listed: { artifact: ArtifactRow; view: T }[], asker: Asker): Promise<T[]> {
+  const outside = (artifact: ArtifactRow) => (artifact.ownerId && seesPublishedOnly(artifact, asker) ? artifact.ownerId : null);
+  const names = await pageOwners(prisma, listed.flatMap(({ artifact }) => outside(artifact) ?? []));
+  return listed.map(({ artifact, view }) => {
+    const ownerId = outside(artifact);
+    return ownerId ? { ...view, owner: { name: names.get(ownerId) ?? null } } : view;
+  });
+}
+
 export interface VersionView {
   number: number;
   /** The title the artifact had when this version was made; null for a version from before titles were kept. */
@@ -2036,7 +2046,7 @@ export async function listChatArtifacts(viewer: Viewer, offset = 0, botId?: stri
   // Outside the chat, some are shown as published: they are listed by when they were published, so where one sits never tells that its draft changed
   if (who.inChat) return pageOf(where, offset, row);
   const page = await pageOfAsShown(where, offset, who, (artifact) => ({ artifact, view: row(artifact) }));
-  return { ...page, artifacts: await Promise.all(page.artifacts.map(({ artifact, view }) => asSeenBy(view, artifact, who))) };
+  return { ...page, artifacts: await allAsSeenBy(page.artifacts, who) };
 }
 
 /**

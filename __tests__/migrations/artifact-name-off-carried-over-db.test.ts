@@ -39,8 +39,22 @@ run('the per-page name choice after the upgrade', () => {
     if (db) await dropThrowaway(db);
   });
 
+  const settings = async () =>
+    (await (db as Throwaway).client.query(`SELECT user_id, value FROM user_preferences WHERE key = 'sharing.nameOnPages' ORDER BY user_id`)).rows;
+
   it('turns the setting off for whoever switched a page off, and leaves everyone else alone', async () => {
-    const { rows } = await (db as Throwaway).client.query(`SELECT user_id, value FROM user_preferences WHERE key = 'sharing.nameOnPages' ORDER BY user_id`);
-    expect(rows).toEqual([{ user_id: 'chose', value: true }, { user_id: 'off', value: false }]);
+    expect(await settings()).toEqual([{ user_id: 'chose', value: true }, { user_id: 'off', value: false }]);
+  });
+
+  it('does the same for a page an older server switches off after the upgrade', async () => {
+    const { client } = db as Throwaway;
+    // Not a switch off: turned on, a page with no owner, and one that was off already
+    await client.query(`UPDATE artifacts SET name_on_link = true WHERE id IN ('a5', 'a7')`);
+    await client.query(`UPDATE artifacts SET name_on_link = false WHERE id IN ('a6', 'a7')`);
+    expect(await settings()).toEqual([{ user_id: 'chose', value: true }, { user_id: 'off', value: false }]);
+    // Switched off with nothing stored yet, and by someone who had chosen on
+    await client.query(`UPDATE artifacts SET name_on_link = true WHERE id = 'a6'`);
+    await client.query(`UPDATE artifacts SET name_on_link = false WHERE id IN ('a4', 'a6')`);
+    expect(await settings()).toEqual([{ user_id: 'chose', value: false }, { user_id: 'off', value: false }, { user_id: 'on', value: false }]);
   });
 });
