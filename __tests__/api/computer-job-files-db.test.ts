@@ -2212,6 +2212,46 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await prisma.computerJobInput.count({ where: { jobId, state: 'copying' } })).toBe(10);
     });
 
+    it('a first group the computer never answers about does not keep a later file from being asked: each group gets its share of the time', async () => {
+      const sara = await owner('hungfirst');
+      const jobId = (await post(sara, {})).job.id as string;
+      for (let at = 0; at < 5; at++) {
+        const file = await fileOf(sara, { name: `n${at}.txt` });
+        await prisma.computerJobInput.create({ data: { jobId, botFileId: file.id, name: `n${at}.txt`, bytes: 5, added: true, state: 'copying', claimId: `c${at}`, copyingAt: new Date(Date.now() - (60 - at) * 1000) } });
+      }
+      const real = Date.now.bind(Date);
+      let passed = 0;
+      const clock = jest.spyOn(Date, 'now').mockImplementation(() => real() + passed);
+      const exec = fake.exec.bind(fake);
+      // A command that is not answered takes all the time it was given
+      const spy = jest.spyOn(fake, 'exec').mockImplementation(async (ref: string, command: string, options?: { timeoutMs?: number }) => {
+        const began = passed;
+        const answer = await exec(ref, command);
+        if (command.includes('wc -c') && answer.exitCode !== 0) passed = Math.max(passed, began + options!.timeoutMs!);
+        return answer;
+      });
+      const asked: string[] = [];
+      fake.execAnswer = async (command) => {
+        if (!command.includes('wc -c')) return {};
+        const name = /n\d+\.txt/.exec(command)![0];
+        asked.push(name);
+        return { exitCode: name === 'n4.txt' ? 0 : 124 };
+      };
+      const state = async () => (await prisma.computerJobInput.findMany({ where: { jobId }, orderBy: { name: 'asc' }, select: { state: true } })).map((one) => one.state);
+      try {
+        await bringJobFiles(jobId, {});
+        expect([...asked].sort()).toEqual(['n0.txt', 'n1.txt', 'n2.txt', 'n3.txt', 'n4.txt']);
+        expect(await state()).toEqual(['copying', 'copying', 'copying', 'copying', 'copied']);
+        // and the next ask goes on with the ones still unanswered
+        asked.length = 0;
+        await bringJobFiles(jobId, {});
+        expect([...asked].sort()).toEqual(['n0.txt', 'n1.txt', 'n2.txt', 'n3.txt']);
+      } finally {
+        spy.mockRestore();
+        clock.mockRestore();
+      }
+    });
+
     it('what a job was given that cannot be read is asked about again (503), never answered as taken or not taken', async () => {
       const sara = await owner('unread');
       const file = await fileOf(sara);

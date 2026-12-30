@@ -857,14 +857,16 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   // A copy under way, or one whose request died or whose answer was lost: the computer is asked whether the file is there (the copy gives it its name only once it is whole and the right size). A file that
   // landed is kept on the list at once, checked and taken off like any copy. One that did not is asked for again only when it was claimed long ago (its command has had its time). No answer: asked about again next time
   const unsettled = await prisma.computerJobInput.findMany({ where: { jobId, state: 'copying' }, orderBy: [{ copyingAt: 'asc' }, { id: 'asc' }], select: { id: true, name: true, bytes: true, claimId: true, copyingAt: true } });
-  // One request asks within one budget, a few at a time, the oldest claims first: what it did not reach stays `copying` for the next ask
+  // One request asks within one budget, a few at a time, the oldest claims first. Each group waits only for its share of the time that is left, so a group the computer does not answer
+  // never keeps the ones behind it from being asked, this ask or any later one (every ask starts from the oldest). What it did not reach stays `copying` for the next ask
   const askUntil = Date.now() + ARRIVAL_MS;
   for (let at = 0; at < unsettled.length && Date.now() < askUntil; at += ARRIVALS_AT_ONCE) {
     // Looked at again right before each group is sent: a command wakes a sleeping computer, and the job may have ended (and its computer been rested) since this ask began
     const moved = await handsChanged();
     if (moved) return moved;
+    const share = Math.floor((askUntil - Date.now()) / Math.ceil((unsettled.length - at) / ARRIVALS_AT_ONCE));
     await Promise.all(unsettled.slice(at, at + ARRIVALS_AT_ONCE).map(async (row) => {
-      const there = await arrived(row.name, row.bytes, Math.max(1_000, askUntil - Date.now()));
+      const there = await arrived(row.name, row.bytes, Math.max(1_000, share));
       const claimedOver = (ms: number) => !!row.copyingAt && row.copyingAt.getTime() < now.getTime() - ms;
       // No answer: asked about again next time, but not for ever. A claim twice as old as a lost one is let go without one, and the file is asked for again (a copy writes the same file)
       if (there === null ? !claimedOver(2 * COPY_STALE_MS) : !there && !claimedOver(COPY_STALE_MS)) return;
