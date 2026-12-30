@@ -258,7 +258,8 @@ model Artifact {
   openScope     String    @default("chat") @map("open_scope") @db.VarChar(20)
   // Who can ask for changes: owner (only the owner) | openers (everyone who can open it, in its chat)
   changeScope   String    @default("owner") @map("change_scope") @db.VarChar(20)
-  // 0.5.11's per-page "Show my name" choice. Nothing reads it now: one setting per person replaced it (lib/discover-credit).
+  // 0.5.11's per-page "Show my name" choice. No code reads it: one setting per person replaced it (lib/discover-credit), and
+  // a migration turned that setting off for whoever had switched a page off.
   // The column stays so that a server still on 0.5.11 works while this one is deployed, and after a rollback.
   nameOnLink    Boolean?  @map("name_on_link") @ignore
   latestVersion Int       @default(1) @map("latest_version")
