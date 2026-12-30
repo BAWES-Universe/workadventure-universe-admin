@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
-import { changeItem, itemActionSchema, readItem, viewOf, type ItemKind, type ItemView, type Refused, type RunNowInfo } from '@/lib/brick-items';
+import { changeItem, itemActionSchema, readItem, viewOf, wakeViewOf, type ItemKind, type ItemView, type Refused, type RunNowInfo } from '@/lib/brick-items';
 import type { z } from 'zod';
 
 /**
@@ -35,7 +35,7 @@ const groupOf = (item: ItemView): ItemGroup => (item.state === 'done' ? 'done' :
 export async function itemsForScreen(ownerId: string, brickId?: string): Promise<ScreenItem[]> {
   const rows = await prisma.brickItem.findMany({
     where: { ownerId, ...(brickId ? { botId: brickId } : {}), state: { not: 'deleted' }, bot: { roomId: null, deletedAt: null } },
-    include: { bot: { select: { name: true } } },
+    include: { bot: { select: { name: true } }, wake: true },
     orderBy: [{ nextDueAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }],
   });
   const views = rows.map((row) => ({ view: viewOf(row), brickName: row.bot.name }));
@@ -99,10 +99,11 @@ export function readDidCursor(value: string): { at: Date; id: string } | null {
  * Everything one Brick did for its owner by itself, newest first, failed runs and quiet checks included: nothing it did on its own is
  * hidden. `before` (the cursor from the last page) asks for the next page; `next` is the cursor for it, or null at the end.
  */
-export async function didByBrick(ownerId: string, brickId: string, before?: { at: Date; id: string }): Promise<{ runs: DidRun[]; next: string | null }> {
+export async function didByBrick(ownerId: string, brickId: string, before?: { at: Date; id: string }, itemId?: string): Promise<{ runs: DidRun[]; next: string | null }> {
   const rows = await prisma.brickItemRun.findMany({
     where: {
       item: { ownerId, botId: brickId },
+      ...(itemId ? { itemId } : {}),
       // A run that was asked for and has not been handed to the bot server yet has not started: it is not something Brick did
       state: { not: 'queued' },
       ...(before ? { OR: [{ claimedAt: { lt: before.at } }, { claimedAt: before.at, id: { lt: before.id } }] } : {}),
@@ -149,7 +150,11 @@ export async function ownsBrickNow(brickId: string, userId: string): Promise<boo
 export async function changeFromScreen(ownerId: string, brickId: string, itemId: string, input: Omit<z.infer<typeof itemActionSchema>, 'userId'>): Promise<{ ok: true; item: ItemView; run?: RunNowInfo } | Refused> {
   const owner = await prisma.user.findUnique({ where: { id: ownerId }, select: { uuid: true } });
   if (!owner) return { ok: false, status: 404, error: 'Brick not found' };
-  return changeItem(brickId, itemId, { ...input, userId: owner.uuid });
+  const answer = await changeItem(brickId, itemId, { ...input, userId: owner.uuid });
+  if (!answer.ok) return answer;
+  // The screen that asked keeps saying which App a watch waits on
+  const wake = await prisma.brickWake.findUnique({ where: { itemId } });
+  return wake ? { ...answer, item: { ...answer.item, wake: wakeViewOf(wake) } } : answer;
 }
 
 /** One item for the owner's own screen. */

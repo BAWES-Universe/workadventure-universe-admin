@@ -4,6 +4,7 @@ import { brickJson, brickOwner } from '@/lib/brick-api';
 import { corsHeaders } from '@/lib/cors';
 import { itemActionSchema } from '@/lib/brick-items';
 import { changeFromScreen, readFromScreen } from '@/lib/brick-item-screens';
+import { reconcileWake } from '@/lib/brick-wake';
 
 export const runtime = 'nodejs';
 
@@ -48,6 +49,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const parsed = tapSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success || parsed.data.action === 'change' || parsed.data.change) return brickJson(request, { error: 'Invalid input data', details: parsed.success ? undefined : parsed.error.issues }, 400);
     const answer = await changeFromScreen(owner.userId, id, itemId, parsed.data);
+    // A watch on an App stops (or starts) being sent events at once: one tap disconnects it. Should this fail, the next look puts it right
+    if (answer.ok && answer.item.wake) await reconcileWake(itemId).catch((error) => console.error('[BrickWake] Could not put a watch in step:', error instanceof Error ? error.message : 'unknown'));
     if (answer.ok) return brickJson(request, { item: answer.item, ...(answer.run ? { run: answer.run } : {}) });
     return brickJson(request, { error: answer.error, ...(answer.code ? { code: answer.code } : {}), ...(answer.until ? { until: answer.until } : {}), ...(answer.limit !== undefined ? { limit: answer.limit } : {}) }, answer.status);
   } catch (error) {

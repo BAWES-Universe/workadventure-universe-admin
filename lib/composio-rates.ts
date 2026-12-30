@@ -53,6 +53,12 @@ export const RATE_MICROS: Record<RateTier, number> = {
 /** Add-ons on Pro, per call. ZDR covers only apps that do NOT use Composio's own sign-in; the sandbox is never covered. */
 export const ZDR_ADD_ON_MICROS = 100;
 export const SANDBOX_RUN_MICROS = 100;
+/**
+ * An event an App delivers to us (waking a Brick, approved item 44), "billed per event delivered to your webhook": realtime
+ * triggers, the only kind subscribed to, are $0.003 on Pro past 10,000 included a month (composio.dev/pricing.md, read 23 Dec 2026).
+ */
+export const TRIGGER_EVENT_MICROS = 3_000;
+export const FREE_TRIGGER_EVENTS_PER_MONTH = 10_000;
 /** Running a tool outside a Session (Orbit's single app step), per run on Pro. */
 export const DIRECT_EXECUTION_MICROS = 100;
 
