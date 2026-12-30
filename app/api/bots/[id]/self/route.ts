@@ -7,11 +7,13 @@ export const runtime = 'nodejs';
 
 /**
  * POST /api/bots/:id/self
- * A person asks their Brick, in their own chat with it, to change its name, look or personality. Body:
- * { userId, name?, characterTextureId?, personality?: { mode: 'add' | 'replace', text } }. Only when `userId` is the owner of
+ * A person asks their Brick, in their own chat with it, to change its name, look, personality or voice. Body:
+ * { userId, name?, characterTextureId?, personality?: { mode: 'add' | 'replace', text },
+ *   voice?: { voiceId?, language?, expression?, on?: boolean } | { back: true } }. Only when `userId` is the owner of
  * Brick :id; for anyone else, and for a room bot, the answer is the same as for a Brick that does not exist.
  *
- *   200 { changed: { name?, characterTextureId?, chatInstructions? } }  each as { before, after }; empty when nothing differed
+ *   200 { changed: { name?, characterTextureId?, chatInstructions?, voice? } }  each as { before, after }; empty when nothing differed
+ *   409 / 502 { error }  the voice could not be changed (its company is off or did not answer, or it changed meanwhile)
  *
  * Auth: the bot server's token only (BOT_SERVICE_TOKEN), by design as for everything else a Brick does for a person. The bot
  * server is who sees the chat: it sends the person whose message it is answering, and Orbit checks that they own the Brick.

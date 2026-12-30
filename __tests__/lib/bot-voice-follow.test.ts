@@ -18,6 +18,8 @@ jest.mock('@/lib/voice-limits', () => ({
 jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(),
+    // The Brick's row, held while its voice is published or turned on
+    $queryRaw: jest.fn(async () => [{ voice_revision: null }]),
     bot: { findUnique: jest.fn(), update: jest.fn() },
     botVoiceRevision: { findUnique: jest.fn(), findFirst: jest.fn(), create: jest.fn() },
     botVoiceDraft: { findUnique: jest.fn() },
@@ -333,7 +335,7 @@ describe('what the bot server and the publish and roll back routes see', () => {
     db.$transaction.mockImplementation(async (run: (tx: unknown) => unknown) => {
       inside = true;
       try {
-        return await run({ botVoiceDraft: db.botVoiceDraft, botVoiceRevision: db.botVoiceRevision, bot: db.bot });
+        return await run({ $queryRaw: (db as unknown as { $queryRaw: jest.Mock }).$queryRaw, botVoiceDraft: db.botVoiceDraft, botVoiceRevision: db.botVoiceRevision, bot: db.bot });
       } finally {
         inside = false;
       }
