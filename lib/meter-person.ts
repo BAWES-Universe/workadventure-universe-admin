@@ -3,6 +3,8 @@ import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra } from '@/lib/meter-grants';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { askingBricks, openRequestFor } from '@/lib/meter-requests';
 import { monthOf } from '@/lib/meter-values';
 
@@ -41,6 +43,8 @@ export interface PersonUsage {
   keptBytes: number;
   asked: { at: string; askedByBrick?: string } | null;
   appsAsked?: { at: string; askedByBrick?: string };
+  /** Their website Brick ran out of Universe AI replies and they asked for more (item 73). */
+  repliesAsked?: { at: string; askedByBrick?: string; noAllowance?: true };
   extra: PersonGrant | null;
 }
 
@@ -55,7 +59,7 @@ export async function personUsage(personId: string, now: Date = new Date(), view
   // by an admin in between can never give a card from one grant and a figure from another
   const snapshot = await prisma.$transaction(
     async (tx) => {
-      const [chat, computer, bricks, kept, open, apps, extra, allowance] = await Promise.all([
+      const [chat, computer, bricks, kept, open, apps, extra, allowance, replies] = await Promise.all([
         tx.meterEvent.aggregate({ where: { personKey, pool: 'chat', payerKind: 'universe', occurredAt: { gte: new Date(now.getTime() - WEEK), lte: now } }, _sum: { costMicros: true } }),
         tx.meterEvent.aggregate({ where: { personKey, pool: 'computer', payerKind: 'universe', occurredAt: { gte: month.start, lt: month.end } }, _sum: { costMicros: true } }),
         tx.bot.count({ where: { ownerId: personId, deletedAt: null } }),
@@ -70,15 +74,16 @@ export async function personUsage(personId: string, now: Date = new Date(), view
         openRequestFor(personId, 'apps', tx),
         runningExtra(personId, now, tx),
         memberAllowance(personId, now, settings, tx),
+        openRequestFor(personId, 'replies', tx),
       ]);
       const row = extra ? await tx.meterGrant.findUnique({ where: { grantKey: extra.grantKey } }) : null;
       const held = !allowance || allowance.unlimited ? 0 : await heldRoom(personId, now, tx);
-      const attribution = await askingBricks([...(open ? [open] : []), ...(apps ? [apps] : [])], tx);
-      return { chat, computer, bricks, kept, open, apps, attribution, extra, allowance, row, held };
+      const attribution = await askingBricks([...(open ? [open] : []), ...(apps ? [apps] : []), ...(replies ? [replies] : [])], tx);
+      return { chat, computer, bricks, kept, open, apps, replies, attribution, extra, allowance, row, held };
     },
     { isolationLevel: 'RepeatableRead' },
   );
-  const { chat, computer, bricks, kept, open, apps, attribution, extra, allowance, row, held } = snapshot;
+  const { chat, computer, bricks, kept, open, apps, replies, attribution, extra, allowance, row, held } = snapshot;
   let grant: PersonGrant | null = null;
   if (extra && row) {
     const giver = await prisma.user.findUnique({ where: { id: row.givenById }, select: { name: true, email: true } });
@@ -110,6 +115,10 @@ export async function personUsage(personId: string, now: Date = new Date(), view
     keptBytes: Number(kept[0]?.bytes ?? 0),
     asked: open ? { at: open.createdAt.toISOString(), ...attribution(open) } : null,
     ...(apps ? { appsAsked: { at: apps.createdAt.toISOString(), ...attribution(apps) } } : {}),
+    // An allowance of no replies stays none however it is multiplied, so the ask stays open and the panel says why
+    ...(replies
+      ? { repliesAsked: { at: replies.createdAt.toISOString(), ...attribution(replies), ...((await repliesPerWindowFor(personId, (await getUniverseAiReplyLimits()).signedIn, now)) === 0 ? { noAllowance: true as const } : {}) } }
+      : {}),
     extra: grant,
   };
 }

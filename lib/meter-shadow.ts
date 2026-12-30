@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
+import { COUNTS_AS_REPLY } from '@/lib/counted-replies';
 
 /**
  * Shadow checks for the meter (game #1998, Brick 7). The meter records first and enforces nothing new, so what it has to prove
@@ -87,12 +88,13 @@ export async function compareReplyWindow(personId: string, now: Date = new Date(
     kind: 'model_call',
     payerKind: 'universe',
     // Work a Brick did on its own is put to its owner in the books; today's count has no person for it, so it is left out of this comparison
-    AND: [{ detail: { path: ['error'], equals: false } }, { detail: { path: ['greeting'], equals: false } }, { detail: { path: ['byOwner'], equals: false } }],
+    // A failed call for a website visitor counts too, as it does in the window itself (lib/counted-replies.ts)
+    AND: [{ OR: [{ detail: { path: ['error'], equals: false } }, { detail: { path: ['channel'], equals: 'website' } }] }, { detail: { path: ['greeting'], equals: false } }, { detail: { path: ['byOwner'], equals: false } }],
     occurredAt: { gte: since },
   } satisfies Prisma.MeterEventWhereInput;
   // Both counts from one snapshot, so a reply that is counted on one side the moment before the other is never a difference
   const [today, calls, looks] = await prisma.$transaction(async (tx) => [
-    await tx.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } } }),
+    await tx.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, AND: [COUNTS_AS_REPLY], greeting: false, imageRead: false, timestamp: { gte: since } } }),
     await tx.meterEvent.count({ where: modelCalls }),
     await tx.meterEvent.count({ where: { ...modelCalls, AND: [...modelCalls.AND, { detail: { path: ['imageRead'], equals: true } }] } }),
   ] as const, { isolationLevel: 'RepeatableRead' });

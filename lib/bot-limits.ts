@@ -90,8 +90,8 @@ export async function saveServerLimits(change: ServerChange, userId: string): Pr
  * Universe AI fair usage (#1159) for the reply checks: replies for a signed-in person, for a guest, and for all guests on
  * one bot, in each window of `windowHours`. 30, 10, 200 and 5 until a super admin changes them.
  */
-export async function getUniverseAiReplyLimits(): Promise<{ signedIn: number; guest: number; guestPool: number; windowHours: number }> {
-  const { fairUsage } = await getServerLimits();
+export async function getUniverseAiReplyLimits(db?: Parameters<typeof getServerLimits>[0]): Promise<{ signedIn: number; guest: number; guestPool: number; windowHours: number }> {
+  const { fairUsage } = await getServerLimits(db);
   return { ...fairUsage, windowHours: FAIR_USAGE_WINDOW_HOURS };
 }
 
