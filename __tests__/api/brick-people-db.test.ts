@@ -131,6 +131,44 @@ run('a Brick a team shares, in a real database', () => {
     }
   });
 
+  it('names who offered through the universe it shows, and keeps "Not now" for a newer offer too', async () => {
+    const botId = await newBrick('Two offers');
+    const second = await prisma.universe.create({
+      data: { slug: `lab-${tag}`, name: 'Night Lab', ownerId: lina.id, members: { create: [{ userId: omar.id }, { userId: sara.id }] } },
+    });
+    const offered = async () => (await sharedWithMe(omar.id)).invites.filter((one) => one.id === botId).map((one) => [one.invitedBy, one.universe]);
+    try {
+      await join(botId, lina, 'runs');
+      await invite(botId, sara.id, { people: [], universeId });
+      expect(await offered()).toEqual([['sara', 'Sunset Studio']]);
+      await answerInvite(botId, omar.id, false);
+      expect(await offered()).toEqual([]);
+
+      await invite(botId, lina.id, { people: [], universeId: second.id });
+      expect(await offered()).toEqual([['lina', 'Night Lab']]);
+      await answerInvite(botId, omar.id, false);
+      expect(await offered()).toEqual([]);
+      expect(await prisma.brickMember.findUniqueOrThrow({ where: { botId_userId: { botId, userId: omar.id } } })).toMatchObject({ state: 'declined', universeId: second.id, invitedById: lina.id });
+      // The same answer again changes nothing
+      await answerInvite(botId, omar.id, false);
+
+      // Offered through both, with the older one from someone they blocked: the other one is the card, and the one joined
+      await prisma.brickMember.delete({ where: { botId_userId: { botId, userId: omar.id } } });
+      await prisma.playerBlock.create({ data: { blockerId: omar.id, blockedId: sara.id, kind: 'requests' } });
+      expect(await offered()).toEqual([['lina', 'Night Lab']]);
+      await answerInvite(botId, omar.id, true);
+      expect(await prisma.brickMember.findUniqueOrThrow({ where: { botId_userId: { botId, userId: omar.id } } })).toMatchObject({ state: 'joined', universeId: second.id, invitedById: lina.id });
+      // An old card's "Not now" does not take them out
+      await expect(answerInvite(botId, omar.id, false)).rejects.toMatchObject({ code: 'not_found' });
+      expect(await activeMember(botId, omar.id)).toBeTruthy();
+    } finally {
+      await prisma.playerBlock.deleteMany({ where: { blockerId: omar.id } });
+      await prisma.universe.delete({ where: { id: second.id } });
+      // Gone, so it does not count against how many Bricks Sara may make in an hour in the tests after this one
+      await prisma.bot.delete({ where: { id: botId } });
+    }
+  });
+
   it('hears a teammate’s voice note on their own allowance while no key is lent for them, and checks their replies first', async () => {
     const botId = await newBrick('Ears');
     await join(botId, omar, 'uses');
