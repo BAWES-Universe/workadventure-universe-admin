@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { BuyerContactForm } from '@/components/buyer-contact-form';
 import { createPagePaymentsHost, NO_PAY_LINE, type PagePaymentsHost, type PayLine } from '@/lib/page-payments-host';
 import { describeLine, PAY_WORDS, type PayAction } from '@/components/page-payments-words';
 
@@ -138,6 +139,7 @@ export function PagePaymentsBridge({ artifactId, version }: { artifactId: string
           )}
         </div>
       ) : null}
+      {line.paid && (!line.restored || line.restored.own) ? <BuyerContactForm saved={() => host.current?.savedWords() ?? { contact: '', note: '' }} send={(contact, note) => host.current?.leaveContact(contact, note) ?? Promise.resolve(false)} /> : null}
     </div>
   );
 }

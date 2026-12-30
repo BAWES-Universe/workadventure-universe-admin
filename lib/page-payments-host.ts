@@ -58,7 +58,8 @@ export interface PayLine {
   /** Who the buyer is as far as Orbit has said: signed in, or a guest of this browser (or its receipt link). */
   buyer: 'account' | 'guest' | null;
   /** The payment was found again (a reload, a new device, a receipt link) and was not made just now; `paidAt` says when, when known. */
-  restored: { paidAt: string | null } | null;
+  /** `own`: the service found it as this buyer's own (not only through a receipt link), so they may write on it. */
+  restored: { paidAt: string | null; own?: true } | null;
   /** The page asked for its purchase back and nothing was found by itself: Restore purchase is offered, quietly (it can be closed). */
   offerRestore: boolean;
 }
@@ -144,6 +145,10 @@ export interface PagePaymentsHost {
   checkPayment: () => void;
   /** The buyer pressed Restore purchase. */
   restorePurchase: () => void;
+  /** After paying, the buyer tells the seller how to reach them (item 46). A field emptied after Orbit was given it is removed. True when Orbit kept it. */
+  leaveContact: (contact: string, note: string) => Promise<boolean>;
+  /** What Orbit was last given for the seller while this page was open, for the form to show, so it can be changed or removed. */
+  savedWords: () => { contact: string; note: string };
   /** The buyer closed a line that can be closed (Restore purchase, or "no purchase found"). */
   dismiss: () => void;
   /** The shared page was opened with a receipt link: its code is kept for finding the purchases made under it, never for making new ones. False when it is not a code. */
@@ -194,6 +199,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
   const listeners = new Set<(line: PayLine) => void>();
   let line: PayLine = NO_PAY_LINE;
   let destroyed = false;
+  let given = { contact: '', note: '' };
   let busy = false;
   /** The id the page gave the request that is on its way, and the document it came from. */
   let activeRequest = '';
@@ -384,7 +390,7 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     return url ? { url, app: '', popup: null } : null;
   };
 
-  const restoredOf = (body: Record<string, unknown> | null): { paidAt: string | null } => ({ paidAt: typeof body?.paidAt === 'string' ? body.paidAt : null });
+  const restoredOf = (body: Record<string, unknown> | null): { paidAt: string | null; own?: true } => ({ paidAt: typeof body?.paidAt === 'string' ? body.paidAt : null, ...(body?.via === 'own' ? { own: true as const } : {}) });
 
   // Only a code already settled (under the lock, or claimed) is ever put in a receipt: making one here could write it outside the lock
   const receiptFor = (): string | null => (buyer === 'guest' && options.pageUrl && memoryCode ? `${options.pageUrl.split('#')[0]}#receipt=${memoryCode}` : null);
@@ -766,6 +772,20 @@ export function createPagePaymentsHost(options: PagePaymentsHostOptions): PagePa
     onMessage,
     checkPayment: () => askAgain(false),
     restorePurchase: () => askAgain(true),
+    savedWords: () => ({ ...given }),
+    async leaveContact(contact, note) {
+      if (destroyed) return false;
+      // An empty field is sent only when it had words before (it was cleared); one never filled is not sent, so it replaces nothing
+      const field = (now: string, before: string) => (now.trim() ? now : before ? '' : undefined);
+      try {
+        const response = await bounded((signal) => post({ reach: { contact: field(contact, given.contact), note: field(note, given.note) } }, signal));
+        const kept = response.ok && response.body?.saved === true;
+        if (kept) given = { contact: contact.trim(), note: note.trim() };
+        return kept;
+      } catch {
+        return false;
+      }
+    },
     dismiss() {
       // Only a line that says nothing is going on can be closed: a payment on its way is never hidden
       if (destroyed || busy) return;

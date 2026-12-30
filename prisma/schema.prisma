@@ -1932,6 +1932,17 @@ model AppPageOrder {
   // When the next look is due for an order in that long wait (null: due now). Kept on the order so a restart never loses the schedule.
   nextLookAt     DateTime? @map("next_look_at")
 
+  // The seller's and the buyer's own marks on a sale (item 46). `sentAt`: the seller marked it as sent. `refundedAt`: the payment service's
+  // own record showed money given back (never set by hand). `note` and `contact`: what the buyer chose to tell the seller, seen by the
+  // seller alone.
+  sentAt          DateTime? @map("sent_at")
+  refundedAt      DateTime? @map("refunded_at")
+  refundCheckedAt DateTime? @map("refund_checked_at")
+  // With `refundedAt`: true when only part of the money was given back
+  refundPartial   Boolean?  @map("refund_partial")
+  note            String?   @db.VarChar(500)
+  contact         String?   @db.VarChar(200)
+
   job        AppPageJob?    @relation(fields: [jobId], references: [id], onDelete: SetNull)
   connection AppConnection? @relation(fields: [connectionId], references: [id], onDelete: SetNull)
   events     AppPageOrderEvent[]

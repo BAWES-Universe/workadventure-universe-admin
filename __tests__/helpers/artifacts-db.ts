@@ -225,6 +225,8 @@ const client: Row = {
       return { count: rows.length };
     },
   },
+  // Deleting a page takes what its buyers wrote off its sales; the artifact tests sell nothing (that step has its own test against a real database)
+  appPageOrder: { updateMany: async () => ({ count: 0 }) },
   // The team Library's passes (lib/library-service.ts): the artifact tests make none, so an address that is no artifact pass is looked for here and not found
   libraryPass: { findUnique: async () => null },
   artifactPass: {
