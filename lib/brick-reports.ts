@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Prisma } from '@prisma/client';
-import { reportTool, reasonsFor, VERSION, EVENT_KEY } from './report-codes';
+import { reportTool, reasonsFor, versionAtLeast, VERSION, EVENT_KEY } from './report-codes';
+import { type AiFacts, type ReplyFacts, type ReportFacts, type RunFacts } from './report-facts';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { isAppKey } from '@/lib/provider-apps/key';
@@ -243,7 +244,9 @@ export interface NoteContext {
   gameVersion?: string;
   model?: string;
   /** Counts of a reply cut off at its length limit. */
-  reply?: { used: number; limit?: number; thinking?: number };
+  reply?: ReplyFacts;
+  ai?: AiFacts;
+  run?: RunFacts;
 }
 
 /**
@@ -336,7 +339,7 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
   const takeBackKey = randomBytes(24).toString('base64url');
   const stored = await keptContext(input.context);
   const context = stored ? (stored as Prisma.InputJsonValue) : Prisma.JsonNull;
-  return prisma.$transaction(async (tx) => {
+  const outcome = await prisma.$transaction(async (tx) => {
     // One Brick's notes, then one problem, always in that order: two notes of the same Brick never pass the day's count together or
     // keep one reference twice, and two alike notes never start two problems
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-bot:${bot.id}`}, 0))`;
@@ -389,7 +392,13 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
     });
     return { sent: true as const, id: row.id, takeBackKey, note, ...(wordsPreview ? { wordsPreview } : {}) };
   });
+  // The bot server writes the same number, so a report can be followed through both logs
+  if (outcome.sent) console.info(`[Brick reports] kept ${referenceOf(outcome.id)}`);
+  return outcome;
 }
+
+/** The number a person sees on their receipt, and an admin opens a report by. */
+export const referenceOf = (id: string) => 'RC-' + createHash('sha256').update(id).digest('hex').slice(0, 8).toUpperCase();
 
 const NOTE_SELECT = {
   id: true,
@@ -553,7 +562,7 @@ export async function reportNoteStatus(id: string, key: string, now: Date = new 
   });
   if (!active?.problem) return { state: 'taken_back', words: '', canTakeBack: false };
   const receipt = {
-    reference: 'RC-' + createHash('sha256').update(id).digest('hex').slice(0, 8).toUpperCase(),
+    reference: referenceOf(id),
     status: active.problem.state,
     ...(active.code && ['stale_job', 'start_failed', 'start_unknown', 'start_expired'].includes(active.code) ? { symptom: active.code } : {}),
     frequency: active.problem._count.notes > 1 ? 'recurring' : 'recorded',
@@ -615,6 +624,9 @@ export interface ProblemRow {
   knownKeys: number;
   trend: number[];
   version: string | null;
+  /** The version of its first report, and whether that is the newest any report names, when there has been an older one. */
+  firstVersion: string | null;
+  startedInNewest: boolean;
   issue: string | null;
   release: string | null;
   live: boolean;
@@ -698,6 +710,7 @@ type CountRow = {
   known_keys: number;
   days: Date[];
   version: string | null;
+  first_version: string | null;
   issue: string | null;
   release: string | null;
   live_at: Date | null;
@@ -734,6 +747,7 @@ async function countedProblems(where: Prisma.Sql, now: Date): Promise<CountRow[]
       COUNT(*) FILTER (WHERE n.context->>'ownKey' IN ('true','false'))::int AS known_keys,
       ARRAY_AGG(n.day) FILTER (WHERE n.day >= ${dayOf(twoWeeksAgo)}) AS days,
       (ARRAY_AGG(n.context->>'gameVersion' ORDER BY n.created_at DESC))[1] AS version,
+      (ARRAY_AGG(n.context->>'gameVersion' ORDER BY n.created_at) FILTER (WHERE n.context->>'gameVersion' IS NOT NULL))[1] AS first_version,
       ((COUNT(DISTINCT n.bot_id)) + (CASE WHEN BOOL_OR(n.bot_id IS NULL) THEN 1 ELSE 0 END))::int AS bricks,
       (COUNT(DISTINCT COALESCE(b.owner_id, n.bot_id, '')))::int AS owners,
       (COUNT(DISTINCT n.person_key))::int AS people,
@@ -785,6 +799,18 @@ async function appNamesOf(rows: Array<{ operation: string }>): Promise<Map<strin
 /** The event in Sentry: searching an event's id in Sentry's issue list opens that event. */
 const eventUrl = (eventId: string) => `https://${process.env.SENTRY_ORG || 'bawes-co'}.sentry.io/issues/?query=${eventId}`;
 
+const versionOf = (version: string | null | undefined) => (version && VERSION.test(version) ? version : null);
+
+/** Marks the problems first reported in the newest version any report names, once there has been an older one to tell it from. */
+async function markNewest(rows: ProblemRow[]): Promise<ProblemRow[]> {
+  const found = await prisma.$queryRaw<{ version: string | null }[]>(Prisma.sql`
+    SELECT DISTINCT context->>'gameVersion' AS version FROM brick_report_notes WHERE taken_back_at IS NULL AND delivered_at IS NOT NULL`);
+  const versions = found.map((row) => versionOf(row.version)).filter((version): version is string => !!version);
+  const newest = versions.reduce<string | null>((best, version) => (best && versionAtLeast(best, version) ? best : version), null);
+  if (!newest || versions.every((version) => versionAtLeast(version, newest))) return rows;
+  return rows.map((row) => ({ ...row, startedInNewest: !!row.firstVersion && versionAtLeast(row.firstVersion, newest) }));
+}
+
 function rowOf(row: CountRow, now: Date, appNames: ReadonlyMap<string, string>): ProblemRow {
   const priority = countsOf(row);
   return {
@@ -795,7 +821,9 @@ function rowOf(row: CountRow, now: Date, appNames: ReadonlyMap<string, string>):
     retried: row.retries,
     ownKeys: row.own_keys,
     knownKeys: row.known_keys,
-    version: row.version && VERSION.test(row.version) ? row.version : null,
+    version: versionOf(row.version),
+    firstVersion: versionOf(row.first_version),
+    startedInNewest: false,
     issue: row.issue,
     release: row.release,
     live: !!row.live_at,
@@ -837,13 +865,13 @@ export async function reportInbox(state: ReportTab, now: Date = new Date()): Pro
   const tabOf = (row: ProblemRow) => (row.state === 'not_a_problem' ? 'fixed' : row.state);
   const counts: Record<ReportTab, number> = { new: 0, working: 0, fixed: 0 };
   for (const row of rows) if (tabOf(row) in counts) counts[tabOf(row)] += 1;
-  const problems = rows.filter((row) => tabOf(row) === state).sort((a, b) => Number(b.stoppedWork) - Number(a.stoppedWork) || b.lastSeenAt.localeCompare(a.lastSeenAt) || b.times - a.times);
+  const problems = await markNewest(rows.filter((row) => tabOf(row) === state).sort((a, b) => Number(b.stoppedWork) - Number(a.stoppedWork) || b.lastSeenAt.localeCompare(a.lastSeenAt) || b.times - a.times));
   return { state, counts, problems };
 }
 
 export interface ProblemDetail extends ProblemRow {
   reasons: Reason[];
-  occurrences: { hour: string; code: string | null; version: string | null; retried: boolean; eventId: string | null; eventUrl: string | null }[];
+  occurrences: (ReportFacts & { code: string | null; eventId: string | null; eventUrl: string | null })[];
   withWords: number;
 }
 
@@ -855,21 +883,46 @@ export async function reportProblem(id: string, now: Date = new Date()): Promise
   const base = rowOf(row, now, await appNamesOf([row]));
   const where = { problemId: id, takenBackAt: null, deliveredAt: { not: null } };
   const [notes, withWords] = await Promise.all([
-    prisma.brickReportNote.findMany({ where, orderBy: { createdAt: 'desc' }, select: { createdAt: true, context: true, retried: true, sentryEventId: true } }),
+    prisma.brickReportNote.findMany({ where, orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, context: true, retried: true, sentryEventId: true } }),
     prisma.brickReportNote.count({ where: { ...where, words: { not: '' } } }),
   ]);
   const occurrences = notes.map((note) => {
-    const version = (note.context as { gameVersion?: string } | null)?.gameVersion;
+    const context = (note.context ?? {}) as NoteContext;
     return {
+      reference: referenceOf(note.id),
       hour: note.createdAt.toISOString().slice(0, 13),
-      version: version && VERSION.test(version) ? version : null,
+      version: versionOf(context.gameVersion),
+      model: context.model ?? null,
+      ownKey: context.ownKey ?? null,
+      reply: context.reply ?? null,
+      ai: context.ai ?? null,
+      run: context.run ?? null,
       retried: note.retried,
       code: base.code,
       eventId: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? note.sentryEventId : null,
       eventUrl: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? eventUrl(note.sentryEventId) : null,
     };
   });
-  return { ...base, reasons: countsOf(row).reasons, occurrences, withWords };
+  const [marked] = await markNewest([base]);
+  return { ...marked, reasons: countsOf(row).reasons, occurrences, withWords };
+}
+
+/** The number as an admin may type or paste it: with or without RC- or #, in any case. */
+const NUMBER = /^\s*#?\s*(?:RC-?)?([0-9a-f]{8})\s*$/i;
+
+/** One report by its number, with its problem. Null alike for a number nobody has, one taken back and one never delivered. */
+export async function reportByNumber(typed: string, now: Date = new Date()): Promise<{ problem: ProblemDetail; report: ProblemDetail['occurrences'][number] } | null> {
+  const hex = NUMBER.exec(typed)?.[1]?.toLowerCase();
+  if (!hex) return null;
+  await withdrawUndelivered(now);
+  const [found] = await prisma.$queryRaw<{ problem_id: string }[]>(Prisma.sql`
+    SELECT problem_id FROM brick_report_notes
+    WHERE taken_back_at IS NULL AND delivered_at IS NOT NULL AND left(encode(sha256(convert_to(id::text, 'UTF8')), 'hex'), 8) = ${hex}
+    ORDER BY created_at DESC LIMIT 1`);
+  if (!found) return null;
+  const problem = await reportProblem(found.problem_id, now);
+  const report = problem?.occurrences.find((one) => one.reference === 'RC-' + hex.toUpperCase());
+  return problem && report ? { problem, report } : null;
 }
 
 /**

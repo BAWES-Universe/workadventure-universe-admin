@@ -120,16 +120,16 @@ const CODES: Record<string, { headline: Pair; sentence: Pair }> = {
     sentence: ['{app} did not answer in time.', 'لم يرد {app} في الوقت المناسب.'],
   },
   make_artifact_cut_off: {
-    headline: ['Making a page: cut off before it was saved', 'إنشاء صفحة: انقطعت قبل حفظها'],
-    sentence: ['The page was cut off before it was saved.', 'انقطعت الصفحة قبل حفظها.'],
+    headline: ['Making a page: cut off', 'إنشاء صفحة: انقطع'],
+    sentence: ['The reply reached the longest length allowed before the page was finished.', 'بلغ الرد أقصى طول مسموح قبل اكتمال الصفحة.'],
   },
   change_artifact_cut_off: {
-    headline: ['Changing a page: cut off before it was saved', 'تعديل صفحة: انقطع قبل حفظه'],
-    sentence: ['The change was cut off before it was saved.', 'انقطع التعديل قبل حفظه.'],
+    headline: ['Changing a page: cut off', 'تعديل صفحة: انقطع'],
+    sentence: ['The reply reached the longest length allowed before the change was finished.', 'بلغ الرد أقصى طول مسموح قبل اكتمال التعديل.'],
   },
   make_file_cut_off: {
-    headline: ['Making a file: cut off before it was sent', 'إنشاء ملف: انقطع قبل إرساله'],
-    sentence: ['The file was cut off before it was sent.', 'انقطع الملف قبل إرساله.'],
+    headline: ['Making a file: cut off', 'إنشاء ملف: انقطع'],
+    sentence: ['The reply reached the longest length allowed before the file was finished.', 'بلغ الرد أقصى طول مسموح قبل اكتمال الملف.'],
   },
   none_repeated: {
     headline: ['A check repeated an alert', 'كرر الفحص تنبيهًا'],
@@ -160,6 +160,13 @@ export function reportHeadline({ code, tool, failure, area, appName }: WordsOf, 
   // No step ran ("none"): the area says what it was about
   const what = tool === 'app' ? app : DOING[tool] ? capital(DOING[tool][at]) : (AREAS[area] ?? AREAS.other)[at];
   return `${what}: ${how}`;
+}
+
+/** What was being done, with no outcome: "Making a page", an App's name, or the area when no step ran. */
+export function reportDoing({ tool, area, appName }: Pick<WordsOf, 'tool' | 'area' | 'appName'>, ar = false): string {
+  const at = ar ? 1 : 0;
+  if (tool === 'app') return appName ?? (ar ? 'أحد التطبيقات' : 'An App');
+  return DOING[tool] ? capital(DOING[tool][at]) : (AREAS[area] ?? AREAS.other)[at];
 }
 
 export function reportSentence({ code, tool, failure, appName }: WordsOf, ar = false): string {

@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 /** The Brick reports inbox and one problem (mock "Brick reports inbox", screens 1 and 2), in the mock's words. */
 
@@ -10,10 +10,13 @@ jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[])
 const replace = jest.fn();
 jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace }));
 jest.mock('next/link', () => ({ __esModule: true, default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => <a href={href} {...rest}>{children}</a> }));
-jest.mock('next/navigation', () => ({ useParams: () => ({ id: 'p1' }) }));
+const push = jest.fn();
+let params: Record<string, string> = { id: 'p1' };
+jest.mock('next/navigation', () => ({ useParams: () => params, useRouter: () => ({ push }) }));
 
 import BrickReportsPage from '@/app/admin/brick-reports/page';
 import BrickReportPage from '@/app/admin/brick-reports/[id]/page';
+import OneReportPage from '@/app/admin/brick-reports/report/[number]/page';
 import type { Inbox, ProblemDetail, ProblemRow } from '@/lib/brick-reports';
 
 const row = (over: Partial<ProblemRow> = {}): ProblemRow => ({
@@ -26,6 +29,8 @@ const row = (over: Partial<ProblemRow> = {}): ProblemRow => ({
   knownKeys: 12,
   trend: [1, 2, 0, 0, 2, 2, 0, 4, 1, 2, 3, 1, 2, 2],
   version: 'v1.44.3',
+  firstVersion: 'v1.44.3',
+  startedInNewest: false,
   issue: null,
   release: null,
   live: false,
@@ -57,6 +62,25 @@ const ok = (body: unknown, status = 200) => Promise.resolve({ ok: status < 400, 
 beforeEach(() => {
   fetchMock.mockReset();
   replace.mockReset();
+  push.mockReset();
+  params = { id: 'p1' };
+  window.sessionStorage.clear();
+});
+
+const report = (over: Partial<ProblemDetail['occurrences'][number]> = {}): ProblemDetail['occurrences'][number] => ({
+  reference: 'RC-1A2B3C4D',
+  hour: '2026-11-26T08',
+  code: 'page_read_failed',
+  eventId: '0'.repeat(32),
+  eventUrl: 'https://bawes-co.sentry.io/issues/?query=' + '0'.repeat(32),
+  version: 'v1.44.3',
+  retried: true,
+  model: null,
+  ownKey: null,
+  reply: null,
+  ai: null,
+  run: null,
+  ...over,
 });
 
 describe('the inbox', () => {
@@ -102,27 +126,27 @@ describe('the inbox', () => {
   });
 });
 
-describe('one problem', () => {
-  const detail = (over: Partial<ProblemDetail> = {}): ProblemDetail => ({
-    ...row(),
-    reasons: [
-      { label: 'Stopped the work', points: 5 },
-      { label: '9 Bricks', points: 27 },
-      { label: '14 people', points: 28 },
-      { label: '15 this week, 7 last week', points: 3 },
-    ],
-    occurrences: [{ hour: '2026-11-26T08', code: 'page_read_failed', eventId: '0'.repeat(32), eventUrl: 'https://bawes-co.sentry.io/issues/?query=' + '0'.repeat(32), version: 'v1.44.3', retried: true }],
-    withWords: 6,
-    retried: 4,
-    ...over,
-  });
+const detail = (over: Partial<ProblemDetail> = {}): ProblemDetail => ({
+  ...row(),
+  reasons: [
+    { label: 'Stopped the work', points: 5 },
+    { label: '9 Bricks', points: 27 },
+    { label: '14 people', points: 28 },
+    { label: '15 this week, 7 last week', points: 3 },
+  ],
+  occurrences: [report()],
+  withWords: 6,
+  retried: 4,
+  ...over,
+});
 
+describe('one problem', () => {
   it('shows operator hours but keeps samples, event IDs and times out of issue drafts', async () => {
     fetchMock.mockImplementation(() => ok({ ...detail(), sample: ['private sample'] }));
     render(<BrickReportPage />);
     expect(await screen.findByText('Page couldn’t be read')).toBeTruthy();
     expect(screen.getByText(new Date('2026-11-26T08:00:00Z').toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }))).toBeTruthy();
-    expect(screen.getByText('Open in Sentry ↗').getAttribute('href')).toBe('https://bawes-co.sentry.io/issues/?query=' + '0'.repeat(32));
+    expect(screen.getByTestId('brick-report-row').getAttribute('href')).toBe('/admin/brick-reports/report/RC-1A2B3C4D');
     expect(screen.getByText('The Brick tried to read a web page and could not.')).toBeTruthy();
     expect(screen.queryByText('private sample')).toBeNull();
     fireEvent.click(screen.getByTestId('brick-report-preview-trigger'));
@@ -198,8 +222,7 @@ describe('one problem', () => {
     expect(text).toContain('١٢ بلاغًا مقبولًا');
     expect(text).toContain('٢ Bricks');
     expect(text).toContain('أعيدت المحاولة ٤');
-    expect(text).toContain('بلاغات أُرسلت أثناء استخدام مفتاح المالك · ٢ من ١٢');
-    expect(text).toContain('v0.5.9');
+    expect(text).toContain('v1.44.3');
     language.mockRestore();
   });
 
@@ -361,5 +384,125 @@ describe('one problem', () => {
     answer = { error: 'moved', issue };
     fireEvent.click(screen.getByTestId('brick-report-create'));
     expect((await screen.findByText('Open the issue')).getAttribute('href')).toBe(issue);
+  });
+});
+
+const cutOff = (over: Partial<ProblemDetail> = {}) =>
+  detail({
+    operation: 'make_artifact',
+    operationKey: 'make_artifact',
+    code: 'make_artifact_cut_off',
+    failure: 'failed',
+    times: 3,
+    bricks: 2,
+    occurrences: [
+      report({ code: 'make_artifact_cut_off', reference: 'RC-1A2B3C4D', model: 'model-a', ownKey: false, retried: true, version: 'v0.5.9', reply: { used: 8192, limit: 8192, thinking: 5900, by: 'universe' }, run: { ms: 41200, firstMs: 2300, before: ['read_page'] } }),
+      report({ code: 'make_artifact_cut_off', reference: 'RC-5E6F7A8B', model: 'model-a', ownKey: false, retried: true, version: 'v0.5.9', reply: { used: 8192, limit: 8192, thinking: 6000 } }),
+      report({ code: 'make_artifact_cut_off', reference: 'RC-9C0D1E2F', ownKey: true, retried: false, version: 'v0.5.8', reply: { used: 4000, limit: 4000 }, ai: { type: 'openai', custom: true } }),
+    ],
+    ...over,
+  });
+
+describe('what the reports share', () => {
+  it('counts only the reports that know, and says where they differ', async () => {
+    fetchMock.mockImplementation(() => ok(cutOff()));
+    render(<BrickReportPage />);
+    const share = await screen.findByTestId('brick-report-share');
+    expect(share.textContent).toContain('Reached the longest reply3 of 3');
+    expect(share.textContent).toContain('Half or more was thinking2 of 2 · 1 not known');
+    expect(share.textContent).toContain('Tried again2 of 3');
+    const differ = screen.getByTestId('brick-report-differ');
+    expect(differ.textContent).toContain('Model2 model-a · 1 owner’s own');
+    expect(differ.textContent).toContain('Paid by2 Universe AI · 1 Own key');
+    expect(differ.textContent).toContain('Version2 on v0.5.9 · 1 on v0.5.8');
+  });
+});
+
+describe('opening a report by its number', () => {
+  const inbox: Inbox = { state: 'new', counts: { new: 0, working: 0, fixed: 0 }, problems: [] };
+  const type = async (number: string) => {
+    fireEvent.change(await screen.findByTestId('brick-reports-number'), { target: { value: number } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('brick-reports-open'));
+    });
+  };
+
+  it('goes to the report it finds', async () => {
+    fetchMock.mockImplementation((url: string) => ok(url.includes('/report/') ? { report: report() } : inbox));
+    render(<BrickReportsPage />);
+    await type(' #1a2b3c4d ');
+    await waitFor(() => expect(push).toHaveBeenCalledWith('/admin/brick-reports/report/RC-1A2B3C4D'));
+    expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports/report/%231a2b3c4d');
+  });
+
+  it('says one line for a number with no report, and keeps the list', async () => {
+    fetchMock.mockImplementation((url: string) => (url.includes('/report/') ? ok({ error: 'Not found' }, 404) : ok(inbox)));
+    render(<BrickReportsPage />);
+    await type('RC-00000000');
+    expect((await screen.findByRole('alert')).textContent).toBe('We couldn’t find this report. Check the number. It may also have been taken back.');
+    expect(screen.getByTestId('brick-reports-empty')).toBeTruthy();
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it('comes back to the tab it was on', async () => {
+    fetchMock.mockImplementation((url: string) => ok({ ...inbox, state: url.endsWith('fixed') ? 'fixed' : 'new' }));
+    const first = render(<BrickReportsPage />);
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId('brick-reports-tab-fixed'));
+    });
+    first.unmount();
+    fetchMock.mockClear();
+    render(<BrickReportsPage />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/brick-reports?state=fixed'));
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/admin/brick-reports?state=new');
+  });
+});
+
+describe('one report', () => {
+  const open = async (problem: ProblemDetail, index = 0) => {
+    params = { number: problem.occurrences[index].reference };
+    fetchMock.mockImplementation(() => ok({ problem, report: problem.occurrences[index] }));
+    render(<OneReportPage />);
+    return (await screen.findByTestId('brick-report-one')).textContent ?? '';
+  };
+
+  it('says what happened, what became of the work, how the reply was used and who set the limit', async () => {
+    const text = await open(cutOff());
+    expect(text).toContain('The reply reached the longest length allowed, so the page wasn’t finished.');
+    expect(text).toContain('The person’s workNothing saved');
+    expect(text).toContain('Thinking used 72% of the 8,192 tokens allowed. Universe set this limit.');
+    expect(text).toContain('Thinking 5900Writing 2292');
+    expect(text).toContain('Modelmodel-a');
+    expect(text).toContain('Paid byUniverse AI');
+    expect(text).toContain('Stopped becauseLength limit');
+    expect(text).toContain('Steps beforeread_page');
+    expect(text).toContain('Time to first word2.3 s');
+    expect(text).toContain('Stopped after41 s');
+    expect(screen.getByText('Open in Sentry ↗').getAttribute('href')).toBe('https://bawes-co.sentry.io/issues/?query=' + '0'.repeat(32));
+    expect(screen.getByTestId('brick-report-same-problem').getAttribute('href')).toBe('/admin/brick-reports/p1');
+  });
+
+  it('names no owner’s own model, only its kind, and leaves out what is not known', async () => {
+    const text = await open(cutOff(), 2);
+    expect(text).toContain('ModelOwner’s own model');
+    expect(text).toContain('KindOpenAI-compatible, custom address');
+    expect(text).toContain('The reply used 4,000 of the 4,000 tokens allowed.');
+    expect(text).not.toContain('set this limit');
+    expect(text).not.toContain('Thinking 0');
+    expect(text).not.toContain('Time to first word');
+  });
+
+  it('says nothing about the work once a later try saved it, and can’t confirm a save that got no answer', async () => {
+    const problem = cutOff({ occurrences: [report({ code: 'make_artifact_cut_off', run: { workedLater: true } }), report({ reference: 'RC-5E6F7A8B', code: 'make_artifact_failed', run: { unconfirmed: true } })] });
+    expect(await open(problem)).not.toContain('The person’s work');
+    cleanup();
+    expect(await open({ ...problem, code: 'make_artifact_failed' }, 1)).toContain('The person’s workCouldn’t confirm what was saved');
+  });
+
+  it('says one line for a number with no report', async () => {
+    params = { number: 'RC-00000000' };
+    fetchMock.mockImplementation(() => ok({ error: 'Not found' }, 404));
+    render(<OneReportPage />);
+    expect(await screen.findByText('We couldn’t find this report. Check the number. It may also have been taken back.')).toBeTruthy();
   });
 });

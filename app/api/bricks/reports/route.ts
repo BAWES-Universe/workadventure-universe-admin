@@ -1,7 +1,8 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
-import { reasonsFor } from '@/lib/report-codes';
+import { REPORT_TOOLS, reasonsFor } from '@/lib/report-codes';
+import { AI_TYPES, LIMIT_SET_BY } from '@/lib/report-facts';
 import { OPERATION_PATTERN, REPORT_AREAS, REPORT_EFFECTS, REPORT_FAILURES, REPORT_KINDS, recordReportNote } from '@/lib/brick-reports';
 
 export const runtime = 'nodejs';
@@ -42,6 +43,21 @@ const bodySchema = z
             used: z.number().int().positive().max(10_000_000),
             limit: z.number().int().positive().max(10_000_000).optional(),
             thinking: z.number().int().positive().max(10_000_000).optional(),
+            by: z.enum(LIMIT_SET_BY).optional(),
+          })
+          .strict()
+          .optional(),
+        /** The kind of model, never its name: an owner's own model has no name here. */
+        ai: z.object({ type: z.enum(AI_TYPES), custom: z.boolean() }).strict().optional(),
+        /** Times, the service's status and the steps before, from what ran: numbers and the closed tool names only. */
+        run: z
+          .object({
+            ms: z.number().int().min(0).max(3_600_000).optional(),
+            firstMs: z.number().int().min(0).max(3_600_000).optional(),
+            http: z.number().int().min(400).max(599).optional(),
+            before: z.array(z.string().refine((tool) => REPORT_TOOLS.includes(tool))).max(8).optional(),
+            workedLater: z.boolean().optional(),
+            unconfirmed: z.boolean().optional(),
           })
           .strict()
           .optional(),

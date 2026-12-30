@@ -1,10 +1,15 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import { useParams } from 'next/navigation';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { issuePreview } from '@/lib/report-codes';
-import { CaseSummary, day, hourOf, useArabic } from '../CaseSummary';
-import { screenWords, states } from '../brick-reports-words';
+import { reportHeadline, reportSentence } from '@/lib/report-words';
+import { compareReports } from '@/lib/report-facts';
+import { day, hourOf, useArabic, wordsOf } from '../CaseSummary';
+import { agentText, differingLine, modelOf, sharedLine } from '../report-lines';
+import { countOf, figure, screenWords, states } from '../brick-reports-words';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { EmptyCard, LoadError, LoadingRows } from '../../components/ds';
 import type { ProblemDetail, ReportState } from '@/lib/brick-reports';
@@ -131,22 +136,53 @@ export default function BrickReportPage() {
   const draft = issuePreview(problem);
   // An earlier report (no code) moves as it always did: Working on it, Mark fixed, Back to New, with no issue or release
   const earlier = problem.code === null;
+  const sentence = problem.code ? reportSentence(wordsOf(problem), ar) : '';
+  const { share, differ } = compareReports(problem.occurrences, problem.code);
   return (
     <div lang={ar ? 'ar-SA' : 'en-US'} dir={ar ? 'rtl' : 'ltr'} className="grid min-w-0 gap-1" data-testid="brick-report-page">
+      <Link href="/admin/brick-reports" className={styles.back}><ChevronLeft aria-hidden className="h-4 w-4 rtl:rotate-180" />{t.brickReports}</Link>
       <section className={styles.block}>
         <div className={styles.meta}>
           <b>{states(ar)[problem.state]}</b>
-          <span>{t.firstSeen} <bdi>{day(problem.firstSeenAt, ar)}</bdi></span>
-          {problem.knownKeys > 0 && <span>{t.ownKeyOf(problem.ownKeys, problem.knownKeys)}</span>}
+          <span>{t.firstSeen} <bdi>{day(problem.firstSeenAt, ar)}</bdi>{problem.firstVersion && <>{ar ? '، ' : ', '}<bdi dir="ltr">{problem.firstVersion}</bdi></>}</span>
+          <span className={styles.chip} data-tone={problem.stoppedWork ? 'back' : undefined}>{problem.stoppedWork ? t.stoppedWork : t.workContinued}</span>
+          {earlier && <span className={styles.chip}>{t.earlierReport}</span>}
+          {problem.cameBack && <span>{t.cameBack}</span>}
+          {problem.rising && <span>{t.rising}</span>}
           {problem.issue && <a href={problem.issue} target="_blank" rel="noreferrer">{t.linkedIssue}</a>}
         </div>
-        <CaseSummary p={problem} ar={ar} explain />
+        <h2 className={styles.title}>{problem.code || ar ? reportHeadline(wordsOf(problem), ar) : problem.title}</h2>
+        {sentence && <p>{sentence}</p>}
+        <div className={styles.meta}>
+          <b>{countOf.reports(problem.times, ar)}</b>
+          <span><bdi>{countOf.bricks(problem.bricks, ar)}</bdi> · <bdi>{countOf.people(problem.people, ar)}</bdi></span>
+          <span>{t.retried} {figure(problem.retried, ar)}</span>
+          <span>{t.lastSeen} <bdi>{day(problem.lastSeenAt, ar)}</bdi></span>
+        </div>
         {problem.state === 'fixed' && !earlier && <p><bdi>{problem.release}</bdi> · {problem.live ? t.fixLive : t.waitingForLiveVerification}</p>}
       </section>
+      {share.length > 0 && <section className={styles.block} data-testid="brick-report-share">
+        <strong>{t.whatTheyShare}</strong>
+        <div className={styles.share}>
+          {share.map((one) => {
+            const [label, count] = sharedLine(one, ar);
+            return <React.Fragment key={one.key}><span>{label}</span><em>{count}</em><div className={styles.bar} aria-hidden><i style={{ width: (one.n / one.known) * 100 + '%' }} /></div></React.Fragment>;
+          })}
+        </div>
+      </section>}
+      {differ.length > 0 && <section className={styles.block} data-testid="brick-report-differ">
+        <strong>{t.whereTheyDiffer}</strong>
+        <dl className={styles.why}>
+          {differ.map((one) => {
+            const [label, values] = differingLine(one, ar);
+            return <React.Fragment key={one.key}><dt>{label}</dt><dd><bdi>{values}</bdi></dd></React.Fragment>;
+          })}
+        </dl>
+      </section>}
       <section className={styles.block}>
         <div className={styles.btns}>
           {problem.state === 'new' && !earlier && <button type="button" className={`${styles.tab} ${styles.go}`} data-testid="brick-report-preview-trigger" aria-expanded={preview} onClick={() => togglePreview(!preview)}>{t.openAnIssue}</button>}
-          <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(draft.title + '\n' + draft.body).then(() => { setCopied(true); setMoveFailed(false); }).catch(() => setMoveFailed(true))}>
+          <button type="button" className={styles.tab} onClick={() => void navigator.clipboard.writeText(agentText(problem, problem.occurrences.slice(0, 20))).then(() => { setCopied(true); setMoveFailed(false); }).catch(() => setMoveFailed(true))}>
             {copied ? t.copied : t.copyForAnAgent}
           </button>
           {earlier && problem.state === 'new' && <button type="button" disabled={moving} className={styles.tab} data-testid="brick-report-earlier-working" onClick={() => void move('working')}>{t.workingOnIt}</button>}
@@ -186,13 +222,12 @@ export default function BrickReportPage() {
       </section>
       <section className={styles.block}>
         <strong>{t.eachReportYourTime}</strong>
-        {problem.occurrences.map((n,i) => <div key={i} className={styles.meta}>
-          <bdi>{hourOf(n.hour, ar)}</bdi>
-          <bdi>{n.version ?? '—'}</bdi>
-          <span>{n.retried ? t.retried : t.firstTry}</span>
-          <code>{n.code ?? '—'}</code>
-          {n.eventUrl && <a className={styles.out} href={n.eventUrl} target="_blank" rel="noreferrer">{t.openInSentry} ↗</a>}
-        </div>)}
+        <div>
+          {problem.occurrences.map((n) => <Link key={n.reference} href={`/admin/brick-reports/report/${n.reference}`} className={styles.rr} data-testid="brick-report-row">
+            <span><bdi dir="ltr">{n.reference}</bdi><small><bdi>{hourOf(n.hour, ar)}</bdi>{modelOf(n, ar) && <> · <bdi>{modelOf(n, ar)}</bdi></>}</small></span>
+            <ChevronRight aria-hidden className="h-4 w-4 rtl:rotate-180" />
+          </Link>)}
+        </div>
       </section>
     </div>
   );

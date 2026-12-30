@@ -4,7 +4,7 @@
  * back and taken back with the chat's key, and ranked in the super admin's inbox with counts only.
  * Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database.
  */
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 
 const mockUser: { current: { id: string; email?: string | null } | null } = { current: null };
@@ -53,6 +53,7 @@ import { POST as confirmDelivered } from '@/app/api/bricks/reports/delivered/rou
 import { GET as inboxGet } from '@/app/api/admin/brick-reports/route';
 import { GET as problemGet, PATCH as problemPatch } from '@/app/api/admin/brick-reports/[id]/route';
 import { POST as openIssue } from '@/app/api/admin/brick-reports/[id]/issue/route';
+import { GET as byNumber } from '@/app/api/admin/brick-reports/report/[number]/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 // Letters only, so it fits in a tool name (what ran): each test's notes have their own, so they never join another run's problems
@@ -193,7 +194,7 @@ run('Brick reports', () => {
     const shown = await (await problemGet(request('/api/admin/brick-reports/' + problemId), params({ id: problemId }))).json();
     // The screen's headline comes from the code (CaseSummary)
     expect(shown.code).toBe('make_artifact_cut_off');
-    expect(reportHeadline({ code: shown.code, tool: shown.operation, failure: shown.failure, area: shown.area })).toBe('Making a page: cut off before it was saved');
+    expect(reportHeadline({ code: shown.code, tool: shown.operation, failure: shown.failure, area: shown.area })).toBe('Making a page: cut off');
     const two = await send({ ...cut, ref: ref(), code: 'make_artifact_failed' });
     expect(await problemOf(two.json.id as string)).not.toBe(await problemOf(one.json.id as string));
     // The reason belongs to the tools that can be cut off, and to no other
@@ -224,6 +225,40 @@ run('Brick reports', () => {
     } finally {
       await prisma.botsAiProvider.delete({ where: { providerId } });
     }
+  });
+
+  it('opens a report by the number on its receipt, with its facts, and gives nothing for one taken back', async () => {
+    const [brick] = await freshPair();
+    const facts = {
+      ownKey: false,
+      gameVersion: 'v9.9.9',
+      model: 'vendor/server-model',
+      reply: { used: 8192, limit: 8192, thinking: 5900, by: 'universe' },
+      ai: { type: 'openai', custom: false },
+      run: { ms: 41000, firstMs: 900, http: 503, before: ['read_page', 'app'], workedLater: false, unconfirmed: false },
+    };
+    const sent = await send(note(brick, 'number', { area: 'pages', operation: 'change_artifact', code: 'change_artifact_cut_off', context: facts }));
+    const id = sent.json.id as string;
+    await send({ ...idea(brick, 'older'), ref: ref(), context: { gameVersion: 'v1.0.0' } });
+    await prisma.brickReportNote.updateMany({ where: { botId: brick }, data: { deliveredAt: new Date() } });
+    const number = 'RC-' + createHash('sha256').update(id).digest('hex').slice(0, 8).toUpperCase();
+    const look = (typed: string) => byNumber(request('/api/admin/brick-reports/report/x'), params({ number: typed }));
+    mockUser.current = { id: sara, email: 'sara@example.test' };
+    expect((await look(number)).status).toBe(403);
+    mockUser.current = { id: boss, email: 'boss@example.test' };
+    for (const typed of [number, number.toLowerCase(), '#' + number.slice(3), number.slice(3)]) {
+      const found = await (await look(typed)).json();
+      expect(found.report).toMatchObject({ reference: number, model: facts.model, ownKey: false, reply: facts.reply, ai: facts.ai, run: facts.run, version: 'v9.9.9' });
+      expect(found.problem).toMatchObject({ code: 'change_artifact_cut_off', firstVersion: 'v9.9.9' });
+    }
+    // Nothing but the closed facts gets in
+    for (const context of [{ run: { before: ['Blue Plover'] } }, { run: { error: 'Blue Plover' } }, { ai: { type: 'openai', custom: true, address: 'x' } }, { reply: { used: 1, by: 'sara' } }]) {
+      expect((await send({ ...idea(brick, 'number'), ref: ref(), context })).status).toBe(400);
+    }
+    for (const typed of ['RC-00000000', 'nonsense', '']) expect((await look(typed)).status).toBe(404);
+    await prisma.brickReportNote.update({ where: { id }, data: { takenBackAt: new Date() } });
+    expect((await look(number)).status).toBe(404);
+    await prisma.brickReportNote.deleteMany({ where: { botId: brick } });
   });
 
   it('keeps a note with no words: its title is built from fixed words, and draft words only come back cleaned, not kept', async () => {
