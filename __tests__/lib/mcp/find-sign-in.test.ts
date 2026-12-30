@@ -76,6 +76,24 @@ describe('a sign-in that could not be asked', () => {
     expect(told).toBe(true);
   });
 
+  const stops = () => new Response(new ReadableStream({ pull: (control) => control.error(new TypeError('terminated')) }), { status: 200 });
+
+  it.each([
+    ['its own page', 'https://accounts.third.example/'],
+    ['the page that describes it', 'https://mcp.acme.com/.well-known/'],
+  ])('is told of an answer from %s that stops while it is read', async (_what, at_) => {
+    const own = at({ issuer: 'https://accounts.third.example' });
+    const { told } = await unreached(async (url, init) => (url.startsWith(at_) ? stops() : own(url, init)));
+    expect(told).toBe(true);
+  });
+
+  it('is not said of a page that arrives whole and is something else', async () => {
+    const own = at({ issuer: 'https://accounts.third.example' });
+    const { found, told } = await unreached(async (url, init) => (url.startsWith('https://accounts.third.example/') ? new Response('<html></html>', { status: 200 }) : own(url, init)));
+    expect(found).toMatchObject({ issuer: null });
+    expect(told).toBe(false);
+  });
+
   it('is not said of an address that answers it has none', async () => {
     expect(await unreached(async () => new Response('', { status: 404 }))).toEqual({ found: null, told: false });
   });

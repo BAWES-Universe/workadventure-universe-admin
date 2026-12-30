@@ -73,6 +73,8 @@ async function follow(fetcher: DiscoveryFetch, url: string, init: Init): Promise
 const MOST_BYTES = 512 * 1024;
 
 /** An answer as JSON, read a piece at a time and given up past `MOST_BYTES`, whatever length it claimed or left out. */
+const TOO_LARGE = 'The answer is larger than a sign-in description';
+
 async function readJson(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) return response.json();
@@ -83,7 +85,7 @@ async function readJson(response: Response): Promise<unknown> {
       const { done, value } = await reader.read();
       if (done) break;
       read += value.byteLength;
-      if (read > MOST_BYTES) throw new Error('The answer is larger than a sign-in description');
+      if (read > MOST_BYTES) throw new Error(TOO_LARGE);
       chunks.push(value);
     }
   } finally {
@@ -94,6 +96,12 @@ async function readJson(response: Response): Promise<unknown> {
 
 /** Lets an answer nobody reads go, so a server that never ends it holds nothing. */
 const drop = (response: Response): void => void response.body?.cancel().catch(() => undefined);
+
+/** An answer that stopped while it was being read: not the same as one that arrived and is not what was asked for. */
+const cutOff = (error: unknown): boolean => {
+  const { name, message } = (error ?? {}) as { name?: unknown; message?: unknown };
+  return name !== 'SyntaxError' && message !== TOO_LARGE;
+};
 
 /** Return true when `ip` belongs to a private / reserved range. */
 export function isPrivateIp(ip: string): boolean {
@@ -258,11 +266,16 @@ type PublishedMetadata = OAuthMetadata & { issuer?: unknown; service_documentati
  * If the response is RFC 9728 protected resource metadata (has authorization_servers
  * but no OAuth endpoints), follows the chain to each server's well-known endpoint.
  */
-async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: DiscoveryFetch): Promise<PublishedMetadata | null> {
+async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: DiscoveryFetch, onCutOff?: () => void): Promise<PublishedMetadata | null> {
+  const read = (response: Response) =>
+    readJson(response).catch((error: unknown) => {
+      if (cutOff(error)) onCutOff?.();
+      throw error;
+    });
   try {
     const { response, from } = await follow(fetcher, url, { signal });
     if (response.ok) {
-      const metadata = await readJson(response) as Record<string, unknown>;
+      const metadata = await read(response) as Record<string, unknown>;
       // Direct hit: has OAuth authorization server endpoints
       if (metadata.authorization_endpoint || metadata.token_endpoint) {
         return { ...(metadata as unknown as OAuthMetadata), publishedAt: from };
@@ -275,7 +288,7 @@ async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: Dis
               if (!isExternalUrl(asUrl)) continue;
               const { response: asResponse, from: asFrom } = await follow(fetcher, asUrl, { signal: AbortSignal.timeout(5000) });
               if (asResponse.ok) {
-                const asMetadata = await readJson(asResponse) as Record<string, unknown>;
+                const asMetadata = await read(asResponse) as Record<string, unknown>;
                 if (asMetadata.authorization_endpoint || asMetadata.token_endpoint) {
                   return { ...(asMetadata as unknown as OAuthMetadata), publishedAt: asFrom };
                 }
@@ -352,8 +365,9 @@ export async function issuerTokenAddress(issuer: string, tokenUrl: string, fetch
     try {
       const said = (await readJson(response)) as { issuer?: unknown; token_endpoint?: unknown };
       if (typeof said.issuer === 'string' && bare(said.issuer) === bare(issuer)) return said.token_endpoint === tokenUrl ? 'same' : 'other';
-    } catch {
-      // Not a page of this kind: try the other one
+    } catch (error) {
+      // Cut off: not reached. One that arrived whole and is not a page of this kind is an answer: try the other one
+      if (cutOff(error)) unreachable = true;
     }
   }
   return unreachable ? 'unreachable' : 'none';
@@ -445,7 +459,10 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
     if (mcpResponse.status === 401) {
       // Try to parse the 401 body for OAuth metadata
       try {
-        const body = await readJson(mcpResponse) as Record<string, unknown>;
+        const body = await readJson(mcpResponse).catch((error: unknown) => {
+          if (cutOff(error)) options.onUnreachable?.();
+          throw error;
+        }) as Record<string, unknown>;
         metadata = extractOAuthMetadata(body);
         if (metadata) {
           metadata.publishedAt = from;
@@ -466,7 +483,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
     if (metadata || !header) continue;
     const metadataUrl = parseWwwAuthenticate(header);
     if (metadataUrl && isExternalUrl(metadataUrl)) {
-      metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), asked);
+      metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), asked, options.onUnreachable);
       if (metadata) metadataSource = 'well_known';
     }
   }
@@ -474,7 +491,7 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
   // Step 3: Fallback — try baseUrl/.well-known/oauth-authorization-server
   if (!metadata) {
     const metadataUrl = `${baseUrl}/.well-known/oauth-authorization-server`;
-    metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), asked);
+    metadata = await fetchOAuthMetadata(metadataUrl, AbortSignal.timeout(5000), asked, options.onUnreachable);
     if (metadata) metadataSource = 'well_known';
   }
 

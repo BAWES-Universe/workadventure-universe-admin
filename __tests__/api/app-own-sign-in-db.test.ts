@@ -205,7 +205,7 @@ run('an App with its own sign-in, in a real database', () => {
     mockApp.mockImplementation(async () => Promise.reject(new Error('offline')));
     const unasked = await checkAddress(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'POST', body: { address: ADDRESS } }), params({ key: KEY }));
     expect(unasked.status).toBe(503);
-    expect(await turnOn()).toEqual({ status: 422, body: { message: 'Could not check the link. Try again.' } });
+    expect(await turnOn()).toEqual({ status: 422, body: { reason: 'unchecked', message: 'Could not check the link. Try again.' } });
     expect(await entry()).toBeNull();
 
     asSara();
@@ -526,6 +526,27 @@ run('an App with its own sign-in, in a real database', () => {
     });
     expect(await turnOn()).toEqual({ status: 422, body: expect.objectContaining({ code: 'changed' }) });
     expect((await entry())!.authConfig).toBe(newer);
+  });
+
+  it('leaves what was said about codes when saving them again fails', async () => {
+    appAnswers({ register: false });
+    const codes = { clientId: `mine-${tag}`, clientSecret: 'very-secret' };
+    await save({ on: true, serverUrl: ADDRESS, ...codes });
+    await tellCodesEnded({ ...codes, tokenUrl: `https://auth.${tag}.example/token` });
+    const told = () => prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } });
+    expect(await told()).toBe(1);
+    // The database refuses the write of this App's row
+    const name = `refuse_${KEY.replace(/[^a-z0-9]/gi, '_')}`;
+    await prisma.$executeRawUnsafe(`CREATE FUNCTION "${name}"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`);
+    await prisma.$executeRawUnsafe(`CREATE TRIGGER "${name}" BEFORE UPDATE ON app_catalog_entries FOR EACH ROW WHEN (OLD.key = '${KEY}') EXECUTE FUNCTION "${name}"()`);
+    try {
+      expect((await save({ on: true, serverUrl: ADDRESS, ...codes })).status).toBe(500);
+    } finally {
+      await prisma.$executeRawUnsafe(`DROP TRIGGER "${name}" ON app_catalog_entries`);
+      await prisma.$executeRawUnsafe(`DROP FUNCTION "${name}"()`);
+    }
+    expect(await told()).toBe(1);
+    await prisma.userNotice.deleteMany({ where: { userId: boss, kind: 'app-codes-ended' } });
   });
 
   it('gives a new issuer or a new address for ending sign-ins to the next sign-in', async () => {

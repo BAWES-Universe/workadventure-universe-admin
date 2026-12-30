@@ -11,8 +11,12 @@ export async function signInOf(serverUrl: string, fetcher: DiscoveryFetch, optio
   if (found) return found;
   // The challenge as the app sent it: the one in the result is cut short for showing, and an address in it would arrive incomplete
   let challenge: string | null = null;
-  const tried = await testMcpConnection({ serverUrl, authType: 'none', authConfig: null }, { onChallenge: (sent) => (challenge = sent) }).catch(() => null);
-  if (!tried || (tried.status ?? 0) >= 500) options.onUnreachable?.();
+  const tried = await testMcpConnection(
+    { serverUrl, authType: 'none', authConfig: null },
+    { onChallenge: (sent) => (challenge = sent), onUnreachable: options.onUnreachable },
+  ).catch(() => null);
+  const status = tried?.status ?? 0;
+  if (!tried || status >= 500 || status === 408 || status === 429) options.onUnreachable?.();
   if (!challenge || (tried?.status !== 401 && tried?.status !== 403)) return null;
   return findSignIn(serverUrl, fetcher, { challenge, ...options });
 }

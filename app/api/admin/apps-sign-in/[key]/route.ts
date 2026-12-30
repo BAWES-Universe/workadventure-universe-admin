@@ -72,8 +72,8 @@ export async function PUT(request: NextRequest, { params }: Params) {
     if (outcome.status === 'register') {
       return NextResponse.json({ code: 'register', developerUrl: outcome.developerUrl, help: sealRegisterHelp(key, outcome.developerUrl), message: outcome.message }, { status: 422 });
     }
-    if (outcome.status === 'changed') return NextResponse.json({ code: 'changed', message: outcome.message }, { status: 422 });
-    if (outcome.status === 'refused') return NextResponse.json({ message: outcome.message }, { status: 422 });
+    if (outcome.status === 'changed') return NextResponse.json({ code: 'changed', reason: outcome.reason, message: outcome.message }, { status: 422 });
+    if (outcome.status === 'refused') return NextResponse.json({ reason: outcome.reason, message: outcome.message }, { status: 422 });
     return NextResponse.json(outcome.view);
   } catch (error) {
     return failed('save how an App signs in', error);

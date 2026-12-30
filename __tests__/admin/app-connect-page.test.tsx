@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React, { Suspense } from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 /** "How should people's accounts connect?", one App's page, built to the approved pictures of 25 Dec. */
 
@@ -14,7 +14,7 @@ jest.mock('react', () => ({ ...jest.requireActual('react'), use: (value: unknown
 
 import AppConnectPage from '@/app/admin/ai-providers/apps/[key]/page';
 import { resolveRoute } from '@/app/admin/config/routes';
-import { connectWords } from '@/lib/app-demand-words';
+import { connectWords, connectWordsAr } from '@/lib/app-demand-words';
 
 const view = (over: Record<string, unknown> = {}) => ({
   available: true,
@@ -109,6 +109,8 @@ describe('How an App’s accounts connect', () => {
     await click('connect-recheck');
     expect(await screen.findByTestId('connect-status')).toHaveTextContent(connectWords.working);
     expect(screen.queryByTestId('connect-unchecked')).toBeNull();
+    expect(screen.getByTestId('connect-straight')).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId('connect-link')).toHaveTextContent('mcp.linear.app/mcp');
     expect(sent('PUT')).toEqual([]);
   });
 
@@ -132,6 +134,50 @@ describe('How an App’s accounts connect', () => {
     expect(sent('PUT')).toEqual([]);
     await click('connect-straight');
     expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: true, serverUrl: works.serverUrl, tokenHost: 'codes.elsewhere.example' }]]);
+  });
+
+  it('says “Not working” and why when a finished check of the saved link finds no sign-in', async () => {
+    serve({ page: view({ on: true, address: works.serverUrl }), check: { status: 'none', reason: 'no_sign_in' } });
+    await open();
+    expect(await screen.findByTestId('connect-status')).toHaveTextContent(connectWords.notWorking);
+    expect(screen.getByTestId('connect-problem')).toHaveTextContent(connectWords.noSignIn('Linear'));
+    expect(screen.queryByTestId('connect-unchecked')).toBeNull();
+  });
+
+  describe('for a reader whose browser is in Arabic', () => {
+    let language: jest.SpyInstance;
+    beforeEach(() => {
+      language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-KW');
+    });
+    afterEach(() => language.mockRestore());
+
+    it('is in Arabic, right to left, and checks an unanswered saved link again without saving', async () => {
+      let checks = 0;
+      serve({ page: view({ on: true, address: works.serverUrl }) });
+      const answers = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'POST' && ++checks === 1 ? Promise.reject(new Error('offline')) : answers(url, init)));
+      await open();
+      expect(screen.getByTestId('app-connect-page')).toHaveAttribute('dir', 'rtl');
+      expect(await screen.findByTestId('connect-unchecked')).toHaveTextContent(connectWordsAr.checkFailed);
+      await click('connect-recheck');
+      expect(await screen.findByTestId('connect-status')).toHaveTextContent(connectWordsAr.working);
+      expect(screen.getByTestId('connect-straight')).toHaveAttribute('aria-checked', 'true');
+      expect(sent('PUT')).toEqual([]);
+    });
+
+    it('says a finished check’s problem and a refused save in Arabic', async () => {
+      serve({ page: view({ on: true, address: works.serverUrl }), check: { status: 'none', reason: 'no_sign_in' } });
+      await open();
+      expect(await screen.findByTestId('connect-status')).toHaveTextContent(connectWordsAr.notWorking);
+      expect(screen.getByTestId('connect-problem')).toHaveTextContent(connectWordsAr.noSignIn('Linear'));
+      fetchMock.mockReset();
+      serve({ put: () => ({ status: 422, body: { reason: 'own_list', message: 'Linear is already on your own list of App links.' } }) });
+      cleanup();
+      await open();
+      fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'mcp.linear.app/mcp' } });
+      await click('connect-use');
+      expect(screen.getByTestId('connect-error')).toHaveTextContent(connectWordsAr.refusals.own_list('Linear'));
+    });
   });
 
   it('shows the link found for a typed website, and uses it only on the next tap', async () => {

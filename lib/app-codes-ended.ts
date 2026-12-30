@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
@@ -91,8 +92,8 @@ export async function codesEnded(key: string, authConfig: string | null): Promis
 }
 
 /** Codes are being saved: what was said before about these same ones is over, so their next ending is told again. */
-export async function forgetCodesEndedOf(key: string, saved: UsedClient): Promise<void> {
-  await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: dedupeKey(key, saved) } });
+export async function forgetCodesEndedOf(key: string, saved: UsedClient, db: Pick<Prisma.TransactionClient, 'userNotice'> = prisma): Promise<void> {
+  await db.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: dedupeKey(key, saved) } });
 }
 
 /** New codes are saved: what was said about older ones is over. What may already have been said about the new ones stays. */

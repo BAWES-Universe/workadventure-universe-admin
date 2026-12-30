@@ -12,6 +12,7 @@ import { startOAuth } from '@/lib/mcp/oauth-start';
 import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
 import { forgetCodesEndedBefore, forgetCodesEndedOf } from '@/lib/app-codes-ended';
+import { connectWords, type RefusalReason } from '@/lib/app-demand-words';
 import { canSignInItsOwnWay, signedInOnce } from '@/lib/app-own-sign-in-read';
 import { resolveApp, resolveOnApp, type ResolvedApp } from '@/lib/provider-apps/resolve';
 
@@ -65,8 +66,8 @@ export type SaveOutcome =
   /** The App wants Universe registered there first: a super admin does that once and brings back its Client ID. */
   | { status: 'register'; developerUrl: string | null; message: string }
   /** The address now finishes sign-ins somewhere else than what was shown: the page checks it again. */
-  | { status: 'changed'; message: string }
-  | { status: 'refused'; message: string };
+  | { status: 'changed'; reason: 'changed'; message: string }
+  | { status: 'refused'; reason: Exclude<RefusalReason, 'changed'>; message: string };
 
 const isSecure = (address: string): boolean => new URL(address).protocol === 'https:';
 
@@ -83,7 +84,8 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     const view = await readOwnSignIn(input.key);
     return view ? { status: 'saved', view } : { status: 'unknown_app' };
   };
-  const refused = (message: string): SaveOutcome => ({ status: 'refused', message });
+  const refused = (reason: Exclude<RefusalReason, 'changed'>): SaveOutcome => ({ status: 'refused', reason, message: connectWords.refusals[reason](app.name) });
+  const changed: SaveOutcome = { status: 'changed', reason: 'changed', message: connectWords.refusals.changed() };
 
   if (!input.on) {
     await prisma.appCatalogEntry.updateMany({ where: { key: input.key, ownSignIn: true }, data: { ownSignInOn: false } });
@@ -91,14 +93,14 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   }
 
   const existing = await prisma.appCatalogEntry.findUnique({ where: { key: input.key } });
-  if (existing && !existing.ownSignIn) return refused(`${app.name} is already on your own list of App links.`);
+  if (existing && !existing.ownSignIn) return refused('own_list');
 
   const serverUrl = input.serverUrl?.trim() ?? '';
   const address = createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'none' });
-  if (!address.success) return refused('That isn’t a public web address. Check it and try again.');
+  if (!address.success) return refused('not_public');
   const clientId = input.clientId?.trim() ?? '';
   const clientSecret = input.clientSecret?.trim() ?? '';
-  if (clientSecret && !clientId) return refused('Add the Client ID that goes with this secret.');
+  if (clientSecret && !clientId) return refused('client_id');
 
   const sameAddress = existing?.serverUrl === serverUrl;
   // Asked once for each new address: one already saved was chosen before
@@ -112,16 +114,14 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     found = null;
     unreachable = true;
   }
-  if (!found) return refused(unreachable ? 'Could not check the link. Try again.' : `We couldn’t find a sign-in at this address. Check it in ${app.name}’s help pages.`);
-  const changed: SaveOutcome = { status: 'changed', message: 'The sign-in at this address changed since it was checked. Check it again.' };
+  if (!found) return refused(unreachable ? 'unchecked' : 'no_sign_in');
   if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return changed;
-  const cannotBeUsed = `The sign-in ${app.name} described can’t be used. Check the address.`;
   // The same address with nothing typed keeps the sign-in it has, so turning it off and on again registers nothing new, as long as the
   // address still signs in at the same places
   if (existing && sameAddress && !clientId && signsInAt(existing.authConfig, found)) {
     // Refreshed only from a look that got every answer: what was not reached just now is not taken for gone
     const refreshed = unreachable ? null : withWhatItSaysNow(existing.authConfig!, found);
-    if (refreshed && !createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'oauth', authConfig: refreshed }).success) return refused(cannotBeUsed);
+    if (refreshed && !createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'oauth', authConfig: refreshed }).success) return refused('unusable');
     // Written only over what was read: codes or a link saved while the address was being asked stay
     const { count } = await prisma.appCatalogEntry.updateMany({
       where: { key: input.key, serverUrl, authConfig: existing.authConfig },
@@ -136,7 +136,7 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     : null;
   if (!client) {
     const callbackUrl = getOAuthCallbackUrl();
-    if (!callbackUrl || validateOAuthCallbackUrl(callbackUrl)) return refused('Orbit’s own address isn’t set up for sign-ins, so nothing can be connected yet.');
+    if (!callbackUrl || validateOAuthCallbackUrl(callbackUrl)) return refused('no_return');
     client = await registerClient(serverUrl, found, callbackUrl, fetcher);
   }
   if (!client) return { status: 'register', developerUrl: found.documentationUrl, message: `${app.name} wants Universe to register first.` };
@@ -157,15 +157,18 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     ...(clientId ? { byHand: true, developerUrl: found.documentationUrl } : {}),
   });
   const setup = createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'oauth', authConfig });
-  if (!setup.success) return refused(cannotBeUsed);
+  if (!setup.success) return refused('unusable');
 
   const data = { name: app.name, serverUrl, authType: 'oauth', authConfig: encryptApiKey(authConfig), enabled: false, ownSignIn: true, ownSignInOn: true };
   const typed = clientId ? { clientId, clientSecret: client.clientSecret, tokenUrl: found.tokenUrl } : null;
-  if (typed) await forgetCodesEndedOf(input.key, typed);
-  await prisma.appCatalogEntry.upsert({
-    where: { key: input.key },
-    create: { ...data, key: input.key, blurb: (app.blurb || app.name).slice(0, 200) },
-    update: data,
+  // Together: a save that fails leaves what was said about codes as it was
+  await prisma.$transaction(async (tx) => {
+    if (typed) await forgetCodesEndedOf(input.key, typed, tx);
+    await tx.appCatalogEntry.upsert({
+      where: { key: input.key },
+      create: { ...data, key: input.key, blurb: (app.blurb || app.name).slice(0, 200) },
+      update: data,
+    });
   });
   if (typed) await forgetCodesEndedBefore(input.key, typed);
   return saved();

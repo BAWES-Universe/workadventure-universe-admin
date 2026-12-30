@@ -8,6 +8,8 @@ const mockLogo = jest.fn(async (): Promise<{ key: string } | null> => null);
 jest.mock('@/lib/db', () => ({ prisma: { appCatalogEntry: { findMany: () => mockEntries() }, providerApp: { findFirst: () => mockLogo() } } }));
 
 import { findMcpLink } from '@/lib/mcp/find-link';
+import { signInOf } from '@/lib/mcp/sign-in-of';
+import { pinnedFetch } from '@/lib/mcp/outbound-guard';
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 const signInAt = 'https://auth.acme.example';
@@ -184,5 +186,33 @@ describe('findMcpLink', () => {
     web({ 'https://mcp.acme.example/mcp': wantsSignIn });
     await findMcpLink('acme.example');
     for (const [, init] of mockWeb.mock.calls) expect(JSON.stringify((init as { headers?: unknown } | undefined)?.headers ?? {})).not.toMatch(/authorization|x-api-key/i);
+  });
+});
+
+/** The second look, which asks for the app's tools when its first answer names no sign-in (lib/mcp/sign-in-of). */
+describe('signInOf, about an app it could not finish asking', () => {
+  const asked = async (tools: () => Response) => {
+    const at = 'https://tools.acme.example/mcp';
+    web({ [at]: (init) => ((JSON.parse(init?.body ?? '{}') as { method?: string }).method === 'tools/list' ? tools() : opens(init)) });
+    let told = false;
+    const found = await signInOf(at, pinnedFetch as never, { onUnreachable: () => (told = true) });
+    return { found, told };
+  };
+  const throwing = (error: object) => () => {
+    throw Object.assign(new Error('failed'), error);
+  };
+
+  it.each([
+    ['the connection is reset', throwing({ code: 'ECONNRESET' })],
+    ['no answer comes in time', throwing({ name: 'TimeoutError' })],
+    ['it says to come back later', () => new Response('', { status: 429 })],
+    ['it gave up on the request', () => new Response('', { status: 408 })],
+    ['it failed', () => new Response('', { status: 500 })],
+  ])('says so when %s', async (_what, tools) => {
+    expect(await asked(tools)).toEqual({ found: null, told: true });
+  });
+
+  it('does not say so of an answer that is wrong but whole', async () => {
+    expect(await asked(() => json({ jsonrpc: '2.0', id: 'other', result: {} }))).toEqual({ found: null, told: false });
   });
 });

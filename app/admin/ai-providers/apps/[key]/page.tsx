@@ -1,6 +1,6 @@
 'use client';
 
-import React, { use, useCallback, useEffect, useRef, useState } from 'react';
+import React, { use, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Bell, Check, CircleDollarSign, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -9,7 +9,7 @@ import { Radio } from '@/components/ui/choice';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { LoadError, LoadingRows } from '../../../components/ds';
 import styles from '../../../components/ds/ds.module.css';
-import { connectWords as words } from '@/lib/app-demand-words';
+import { connectWords, connectWordsAr, type ConnectWords, type RefusalReason } from '@/lib/app-demand-words';
 import type { ConnectCheck, ConnectPageView } from '@/lib/app-connect-page';
 
 type View = ConnectPageView & { brick: { name: string; playUrl: string } | null };
@@ -20,8 +20,16 @@ type Register = { serverUrl: string; developerUrl: string | null; help: string; 
 
 const shown = (address: string) => address.replace(/^https:\/\//i, '').replace(/\/$/, '');
 const hostOf = (address: string) => shown(address).split('/')[0];
-/** "today, 9:14 AM": when this page checked the address, in the reader's clock */
-const checkedWhen = (at: string) => `today, ${new Date(at).toLocaleTimeString('en', { hour: 'numeric', minute: '2-digit' })}`;
+const onLanguageChange = (changed: () => void) => {
+  window.addEventListener('languagechange', changed);
+  return () => window.removeEventListener('languagechange', changed);
+};
+
+/** The page's words in the reader's browser language: Arabic, right to left, or English. */
+function useWords(): { words: ConnectWords; lang: 'ar' | 'en'; dir: 'rtl' | 'ltr' } {
+  const arabic = useSyncExternalStore(onLanguageChange, () => navigator.language.startsWith('ar'), () => false);
+  return arabic ? { words: connectWordsAr, lang: 'ar', dir: 'rtl' } : { words: connectWords, lang: 'en', dir: 'ltr' };
+}
 
 async function call(path: string, init?: { method: string; body: unknown }): Promise<Response> {
   const { authenticatedFetch } = await import('@/lib/client-auth');
@@ -31,6 +39,9 @@ async function call(path: string, init?: { method: string; body: unknown }): Pro
 /** A super admin chooses, for one App, how new sign-ins connect: straight to the App's own MCP link, or through Composio. */
 export default function AppConnectPage({ params }: { params: Promise<{ key: string }> }) {
   const { key } = use(params);
+  const { words, lang, dir } = useWords();
+  /** "today, 9:14 AM": when this page checked the address, in the reader's clock */
+  const checkedWhen = (at: string) => words.today(new Date(at).toLocaleTimeString(lang, { hour: 'numeric', minute: '2-digit' }));
   const path = `/api/admin/apps-sign-in/${encodeURIComponent(key)}`;
   const replacePage = useReplacePage();
   const [view, setView] = useState<View | null>(null);
@@ -106,13 +117,14 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
         return false;
       }
       if (response.status === 422) {
-        const said = (await response.json().catch(() => null)) as { code?: string; developerUrl?: string | null; help?: string; message?: string } | null;
+        const said = (await response.json().catch(() => null)) as { code?: string; reason?: RefusalReason; developerUrl?: string | null; help?: string; message?: string } | null;
+        const why = said?.reason ? words.refusals[said.reason](view?.name ?? '') : (said?.message ?? words.failed);
         if (said?.code === 'changed') {
           // Looked at again now: what was shown is out of date, and the next save names where sign-ins finish today
-          setError(said.message ?? words.failed);
+          setError(why);
           setFound(null);
           await runCheck(String(body.serverUrl));
-        } else if (said?.code !== 'register' || !said.help) setError(said?.message ?? words.failed);
+        } else if (said?.code !== 'register' || !said.help) setError(why);
         else {
           // The save is what tried to register, so its answer opens the steps; the check only says where the codes will go
           const serverUrl = String(body.serverUrl);
@@ -162,8 +174,8 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
 
   if (failed || !view) {
     return (
-      <div className="grid gap-6" data-testid="app-connect-page">
-        {failed === 'missing' ? <p className="text-sm text-muted-foreground" data-testid="connect-missing">{words.notFound}</p> : failed ? <LoadError label="the App" retry={load} /> : <LoadingRows label="the App" rows={3} />}
+      <div className="grid gap-6" lang={lang} dir={dir} data-testid="app-connect-page">
+        {failed === 'missing' ? <p className="text-sm text-muted-foreground" data-testid="connect-missing">{words.notFound}</p> : failed ? <LoadError label="the App" said={words.loadFailed} again={words.tryAgain} retry={load} /> : <LoadingRows label="the App" said={words.loading} rows={3} />}
       </div>
     );
   }
@@ -202,7 +214,7 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
   };
 
   return (
-    <div className="grid min-w-0 gap-5" data-testid="app-connect-page">
+    <div className="grid min-w-0 gap-5" lang={lang} dir={dir} data-testid="app-connect-page">
       <header className="flex flex-wrap items-center gap-4">
         <AppPicture name={app} logo={view.logo} />
         <div className="grid min-w-0 flex-1 gap-0.5">
@@ -281,7 +293,9 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
                   </form>
                 ) : (
                   <>
-                    <p className="text-sm font-semibold [overflow-wrap:anywhere]" dir="ltr" data-testid="connect-link">{shown(view.address)}</p>
+                    <p className="text-sm font-semibold [overflow-wrap:anywhere]" data-testid="connect-link">
+                      <bdi dir="ltr">{shown(view.address)}</bdi>
+                    </p>
                     <p className="text-xs text-muted-foreground" data-testid="connect-checked">
                       {checking ? words.checking : check?.status === 'works' ? words.checked(checkedWhen(check.checkedAt)) : ''}
                     </p>
@@ -419,12 +433,13 @@ function RegisterFirst({ view, register, at, checking, problem, onCheckAgain, sa
   onKeep: () => void;
 }) {
   const app = view.name;
+  const { words } = useWords();
   const [copied, setCopied] = useState(false);
   const [pasting, setPasting] = useState(false);
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
   const given = view.register;
-  const all = [`Name: ${given.name}`, given.logo && `Logo: ${given.logo}`, given.returnAddress && `Return address: ${given.returnAddress}`].filter(Boolean).join('\n');
+  const all = [words.nameLine(given.name), given.logo && words.logoLine(given.logo), given.returnAddress && words.returnLine(given.returnAddress)].filter(Boolean).join('\n');
 
   const copy = async () => {
     try {
