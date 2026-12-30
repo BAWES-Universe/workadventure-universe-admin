@@ -154,6 +154,8 @@ export default function StatusPage() {
   const latest = useRef(0);
   // One read at a time: a slow one is waited for, never overtaken by the next
   const reading = useRef(false);
+  // Nothing is asked while a button's change is on its way: an ask made then could answer with what the change replaced
+  const acting = useRef(false);
 
   const show = useCallback((next: Status) => {
     setStatus(next);
@@ -163,7 +165,7 @@ export default function StatusPage() {
   }, []);
 
   const load = useCallback(async () => {
-    if (reading.current) return;
+    if (reading.current || acting.current) return;
     reading.current = true;
     const mine = ++latest.current;
     const giveUp = new AbortController();
@@ -198,6 +200,8 @@ export default function StatusPage() {
 
   async function run(stop: Stop, action: string) {
     setBusy(`${stop.key}:${action}`);
+    // Whatever was asked before this is out of date from now
+    acting.current = true;
     const mine = ++latest.current;
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
@@ -208,8 +212,10 @@ export default function StatusPage() {
       if (next.said) addToast({ description: next.said, duration: 4000 });
     } catch {
       addToast({ description: 'That didn’t work. Try again.', variant: 'error' });
+      acting.current = false;
       void load();
     } finally {
+      acting.current = false;
       setBusy(null);
     }
   }

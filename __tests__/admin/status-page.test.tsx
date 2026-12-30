@@ -134,6 +134,27 @@ it('gives up on an ask that never answers, says it is incomplete, and asks again
   }
 });
 
+it('asks nothing while a button’s change is on its way, so the old stop never comes back over the answer', async () => {
+  jest.useFakeTimers();
+  try {
+    let answered: (value: unknown) => void = () => undefined;
+    fetchMock.mockResolvedValueOnce(answer({ checkedAt: new Date().toISOString(), stops: [stop], working }));
+    fetchMock.mockImplementationOnce(() => new Promise((resolve) => (answered = resolve)));
+    fetchMock.mockResolvedValue(answer({ checkedAt: new Date().toISOString(), stops: [stop], working }));
+    render(<StatusPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again now' }));
+    await act(() => jest.advanceTimersByTimeAsync(30_000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await act(async () => answered(answer({ checkedAt: new Date().toISOString(), stops: [], working })));
+    expect(screen.getByText('No problems found')).toBeInTheDocument();
+    // Asking goes on afterwards
+    await act(() => jest.advanceTimersByTimeAsync(30_000));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
 it('sends anyone who is not a super admin away', async () => {
   fetchMock.mockResolvedValue(answer({ error: 'no' }, 403));
   render(<StatusPage />);
