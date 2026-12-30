@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261229150000_artifact_name_on_link",
-    "count": 293,
+    "lastMigration": "20261229160000_brick_team_chat",
+    "count": 294,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -469,7 +469,8 @@
       "20261227150000_bot_file_removal_lists_end",
       "20261227200000_brick_work_cards",
       "20261229100000_brick_devices",
-      "20261229150000_artifact_name_on_link"
+      "20261229150000_artifact_name_on_link",
+      "20261229160000_brick_team_chat"
     ]
   }
 }
