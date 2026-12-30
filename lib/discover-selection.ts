@@ -1,7 +1,7 @@
 import { Prisma, type DiscoverCollectionEntry } from '@prisma/client';
 import { canOpen, linkFollowsLatest, seesPublishedOnly } from '@/lib/artifacts';
 import { discoverListingSql, type ItemRef } from '@/lib/discover';
-import { ANONYMOUS_MAKER } from '@/lib/discover-maker-name';
+import { personFields, shownPeople } from '@/lib/discover-credit';
 import type { Tx, Viewer } from '@/lib/discover-gallery';
 
 export type Ref = { kind: ItemRef['kind']; subjectId: string };
@@ -13,6 +13,8 @@ export type Selection = Choice & {
   makerName: string | null;
   makerHandle: string | null;
   brickName: string | null;
+  /** Whether this item may name its maker: a template, or a page whose owner's "Show my name" is on. */
+  named?: boolean;
 };
 
 export const key = (item: Pick<Choice, 'kind' | 'subjectId'>) => item.kind + ':' + item.subjectId;
@@ -56,8 +58,7 @@ export function missing(item: Choice, reviewReplacement: boolean) {
 
 /**
  * Same live read predicate as New, including indirect holds, bans and publication gates.
- * Use only the name the maker published with a public template. An artifact's maker_name
- * is a snapshot of a potentially private Brick and must never be a source of credit here.
+ * A template goes by its shared name and a page by the Brick it was made with; the person is named beside it only by the credit rule.
  */
 export async function listed(tx: Tx, request: { refs: Choice[] | Ref[] } | { maker: string } | { admin: true }) {
   const now = new Date();
@@ -66,24 +67,20 @@ export async function listed(tx: Tx, request: { refs: Choice[] | Ref[] } | { mak
     i.artifact_id = ANY(${request.refs.filter(r => r.kind === 'artifact').map(r => r.subjectId)}::text[]) OR
     i.brick_template_id = ANY(${request.refs.filter(r => r.kind === 'brick_template').map(r => r.subjectId)}::text[]))`
     : 'maker' in request ? Prisma.sql`AND COALESCE(a.owner_id, t.maker_id) = ${request.maker}` : Prisma.empty;
+  const person = personFields(Prisma.sql`d."ownerId"`, Prisma.sql`d.named`, true);
   return tx.$queryRaw<Selection[]>`
     SELECT d.kind, d."subjectId", d."listingId", d.epoch, d.version, d.title, d."artifactKind", d."ownerId",
-           COALESCE(m.name, ${ANONYMOUS_MAKER}::text) AS "makerName", m.handle AS "makerHandle",
-           CASE WHEN d.kind = 'brick_template' THEN d.title ELSE credit.name END AS "brickName"
+           ${person.name} AS "makerName", ${person.handle} AS "makerHandle",
+           CASE WHEN d.kind = 'brick_template' THEN d.title ELSE d.brick END AS "brickName", d.named
       FROM (
         SELECT CASE WHEN a.id IS NOT NULL THEN 'artifact' ELSE 'brick_template' END AS kind,
                COALESCE(a.id, t.id) AS "subjectId", COALESCE(a.owner_id, t.maker_id) AS "ownerId",
                l.id AS "listingId", l.epoch, l.version_number AS version, l.shown_title AS title,
-               a.kind AS "artifactKind", a.maker_bot_id, l.listed_at
+               a.kind AS "artifactKind", a.maker_name AS brick, (a.id IS NULL OR a.name_on_link IS TRUE) AS named, l.listed_at
           ${discoverListingSql(now)}
           ${where}
       ) d
       JOIN users u ON u.id = d."ownerId" AND NOT u.is_guest
-      LEFT JOIN discover_makers m ON m.user_id = d."ownerId" AND m.enabled
-      LEFT JOIN LATERAL (
-        SELECT l.shown_title AS name ${discoverListingSql(now)}
-        AND t.maker_id = d."ownerId" AND t.bot_id = d.maker_bot_id
-      ) credit ON true
       ORDER BY d.listed_at DESC, d."listingId" DESC`;
 }
 
@@ -97,8 +94,9 @@ export async function privateItems(tx: Tx, refs: Choice[] | Ref[], ownerId: stri
   if (pages.length) {
     const rows = await tx.artifact.findMany({ where: { id: { in: pages } }, select: {
       id: true, kind: true, title: true, ownerId: true, openScope: true, changeScope: true, expiresAt: true, chatKind: true, chatRef: true,
-      followsLatest: true, latestVersion: true, publishedVersion: true, publishedTitle: true,
+      followsLatest: true, latestVersion: true, publishedVersion: true, publishedTitle: true, makerName: true, nameOnLink: true,
     } });
+    const people = await shownPeople(tx, rows.flatMap(page => (page.nameOnLink === true && page.ownerId ? [page.ownerId] : [])));
     const candidates: Selection[] = [];
     for (const page of rows) {
       const inChat = viewer.inChat && !!viewer.chat && viewer.chat.kind === page.chatKind && viewer.chat.ref === page.chatRef;
@@ -108,6 +106,7 @@ export async function privateItems(tx: Tx, refs: Choice[] | Ref[], ownerId: stri
       const version = pinned ? page.publishedVersion : page.latestVersion;
       if (!version) continue;
       candidates.push({ ...blank, kind: 'artifact', subjectId: page.id, version, ownerId: page.ownerId,
+        brickName: page.makerName, makerName: page.nameOnLink === true && page.ownerId ? people.get(page.ownerId) ?? null : null,
         artifactKind: page.kind, title: pinned ? page.publishedTitle ?? page.title : page.title });
     }
     const versions = await tx.artifactVersion.findMany({
@@ -123,7 +122,10 @@ export async function privateItems(tx: Tx, refs: Choice[] | Ref[], ownerId: stri
       FROM brick_templates t JOIN bots b ON b.id = t.bot_id
       JOIN brick_template_versions v ON v.template_id = t.id AND v.number = t.current_version
       WHERE t.id = ANY(${templates}::text[]) AND t.stopped_at IS NULL AND b.deleted_at IS NULL`;
-    for (const row of rows) items.push({ ...blank, ...row, kind: 'brick_template', artifactKind: null });
+    const people = await shownPeople(tx, rows.map(row => row.ownerId));
+    for (const row of rows) {
+      items.push({ ...blank, ...row, kind: 'brick_template', artifactKind: null, brickName: row.title, makerName: people.get(row.ownerId) ?? null });
+    }
   }
   return items;
 }

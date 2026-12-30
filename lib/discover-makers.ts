@@ -55,7 +55,10 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
       where: { ...where, userId, ...(preview ? {} : { enabled: true }) }, select: { handle: true, name: true, bio: true },
     });
     if (!live || !await activeAccount(tx, userId)) unavailable();
-    const items = (await listed(tx, { maker: userId })).map(item => entry({ ...item, makerName: live.name, makerHandle: live.handle }));
+    // Work whose "Show my name" is off is not put under the maker's name, here either
+    const items = (await listed(tx, { maker: userId }))
+      .filter(item => item.named)
+      .map(item => entry({ ...item, makerName: live.name, makerHandle: live.handle }));
     const collections = await publicCollections(tx, { maker: userId });
     const pin = await pinFor(tx, userId);
     return { ...live, picture: picture.filter(safePicture), items: viewer ? await withStars(tx, viewer, items) : items, collections, pin };

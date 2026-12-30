@@ -5,7 +5,7 @@ import { lockForSelection } from '@/lib/discover';
 import { retryOnDeadlock } from '@/lib/deadlock';
 import { activeAccount, description, GalleryError, id, invalid, signedIn, snapshot, title, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { choice, entry, key, listed, missing, privateItems, withStars, type Choice, type Selection } from './discover-selection';
-import { shownName } from './shown-name';
+import { shownPeople } from './discover-credit';
 import { wokaLayersForMany } from './woka-avatar';
 
 // One atomic, ordered selection fits one full listOnDiscover page. This is also
@@ -62,7 +62,8 @@ async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
       for (const item of await privateItems(tx, mine.flatMap(row => row.entries), mine[0].ownerId, owner.viewer)) fallback.set(key(item), item);
     }
   }
-  const names = await ownerNames(tx, rows);
+  // A shelf belongs to Universe, so no account is named for it
+  const names = await shownPeople(tx, rows.filter(row => !row.curated).map(row => row.ownerId));
   const lines = await templateLines(tx, refs);
   return rows.map(row => {
     const entries = row.entries.flatMap(saved => {
@@ -98,23 +99,6 @@ async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
     });
     return { id, title, intro, state, curated, ownerName, entries: lined, ...(owner && curated ? { pinned: row.pinned } : {}) };
   });
-}
-
-/** What each member's collection is credited to: the maker page name when they chose one, else the name they go by. */
-async function ownerNames(tx: Tx, rows: Collection[]) {
-  const ids = [...new Set(rows.filter(row => !row.curated).map(row => row.ownerId))];
-  const names = new Map<string, string>();
-  if (!ids.length) return names;
-  const [users, pages] = await Promise.all([
-    tx.user.findMany({ where: { id: { in: ids }, isGuest: false }, select: { id: true, name: true } }),
-    tx.discoverMaker.findMany({ where: { userId: { in: ids }, enabled: true }, select: { userId: true, name: true } }),
-  ]);
-  const chosen = new Map(pages.map(page => [page.userId, page.name]));
-  for (const user of users) {
-    const name = shownName(chosen.get(user.id) ?? user.name);
-    if (name) names.set(user.id, name);
-  }
-  return names;
 }
 
 /** The one public line under a row. Only a Brick template has a public description. */

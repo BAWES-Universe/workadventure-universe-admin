@@ -3,7 +3,7 @@ import { cache } from 'react';
 import * as Sentry from '@sentry/nextjs';
 import { LinkNotAvailable, PublicArtifact } from '@/components/public-artifact';
 import { measurePublicPage } from '@/lib/artifact-analytics/public';
-import { artifactKindName } from '@/lib/artifact-labels';
+import { artifactCredit, artifactKindName } from '@/lib/artifact-labels';
 import { ArtifactError } from '@/lib/artifacts';
 import { openByLink, type PublicView } from '@/lib/artifact-service';
 import { getPlayOrigin } from '@/lib/origin-policy';
@@ -35,14 +35,14 @@ const load = cache(async (id: string, version: number): Promise<PublicView | 'go
 });
 
 /**
- * What a pasted link previews as (Orbit #712): the artifact's name and "Page by Laura", no content and no image. Only an
+ * What a pasted link previews as (Orbit #712): the artifact's name and "Page by Laura with Brick", no content and no image. Only an
  * artifact shared by link gets them, which is what anyone with the address sees anyway; every other link keeps the plain
  * "Universe", so a preview never tells that an artifact is there.
  */
 export async function publicArtifactMetadata(id: string, version?: string): Promise<Metadata> {
   const found = await load(id, askedVersion(version));
   if (typeof found !== 'object') return { title: 'Universe', ...PRIVATE };
-  const description = `${artifactKindName(found.kind)} by ${found.makerName}`;
+  const description = `${artifactKindName(found.kind)} by ${artifactCredit(found)}`;
   return {
     title: found.title,
     description,

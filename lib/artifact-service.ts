@@ -8,7 +8,7 @@ import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ensurePicture, PICTURE_KEY, pictureKeyFor } from '@/lib/artifact-picture';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { retryOnDeadlock } from '@/lib/deadlock';
-import { publicMakerCredit } from '@/lib/discover-credit';
+import { shownPeople } from '@/lib/discover-credit';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { recordPublish, wasShown, zoneOf, type PublishEvent } from '@/lib/daily-publishing/record';
 import { keepTies, reconcileWork } from '@/lib/daily-publishing/reconcile';
@@ -144,11 +144,11 @@ export interface ArtifactView {
   makerName: string;
   /** The person who asked for it; null for a guest's. */
   owner: { name: string | null } | null;
-  /** Set for someone outside when the maker has no public name: the client says "A Universe member" in their language. */
-  anonymousMaker?: boolean;
   version: number;
   openScope: string;
   changeScope: string;
+  /** Whether the page its link opens names the owner beside the Brick (the owner's choice in Share). */
+  nameOnLink: boolean | null;
   /** The kind of chat it was made in; a copy has none. */
   chatKind: string | null;
   copiedFromId: string | null;
@@ -237,6 +237,7 @@ function viewOf(artifact: ArtifactRow, shown?: Shown): ArtifactView {
     version: shown?.pinned ? shown.number : artifact.latestVersion,
     openScope: artifact.openScope,
     changeScope: artifact.changeScope,
+    nameOnLink: artifact.nameOnLink,
     chatKind: artifact.chatKind,
     copiedFromId: artifact.copiedFromId,
     createdAt: artifact.createdAt.toISOString(),
@@ -256,13 +257,12 @@ export interface MediaView {
 }
 
 /**
- * A view as someone outside reads it (not the owner, not in the chat: they see only what was published): the credit is the
- * public one, never the account name or the Brick's own name. A guest's page has no owner and stays as it is.
+ * A view as someone outside reads it (not the owner, not in the chat: they see only what was published): the person is named
+ * only as the link would name them. A guest's page has no owner and stays as it is.
  */
-async function asSeenBy<T extends ArtifactView>(view: T, artifact: Pick<ArtifactRow, 'ownerId' | 'chatRef' | 'openScope' | 'makerBotId'>, asker: Asker): Promise<T> {
+async function asSeenBy<T extends ArtifactView>(view: T, artifact: Pick<ArtifactRow, 'ownerId' | 'chatRef' | 'openScope' | 'nameOnLink'>, asker: Asker): Promise<T> {
   if (!artifact.ownerId || !seesPublishedOnly(artifact, asker)) return view;
-  const credit = await publicMakerCredit(artifact.ownerId, artifact.makerBotId);
-  return { ...view, owner: { name: credit.name }, makerName: credit.brickName, ...(credit.anonymous ? { anonymousMaker: true } : {}) };
+  return { ...view, owner: { name: await nameShownByLink(artifact) } };
 }
 
 export interface VersionView {
@@ -1035,6 +1035,7 @@ async function keepShown(tx: Prisma.TransactionClient, artifact: ArtifactRow): P
 export interface SharingInput {
   openScope?: unknown;
   changeScope?: unknown;
+  nameOnLink?: unknown;
 }
 
 export async function setSharing(id: string, viewer: Viewer, input: SharingInput, ctx: Context = defaultContext()): Promise<{ artifact: ArtifactView }> {
@@ -1044,7 +1045,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     const who = await whoIsLooking(artifact, viewer);
     requireOpen(artifact, who, now);
     requireOwner(artifact, who);
-    const data: { openScope?: OpenScope; changeScope?: ChangeScope; followsLatest?: boolean } = {};
+    const data: { openScope?: OpenScope; changeScope?: ChangeScope; followsLatest?: boolean; nameOnLink?: boolean; updatedAt?: Date } = {};
     if (input.openScope !== undefined) {
       if (!isOneOf(OPEN_SCOPES, input.openScope)) throw new ArtifactError('invalid_open_scope', 422, 'Who can open it is me, chat, link or public.');
       data.openScope = input.openScope;
@@ -1055,7 +1056,18 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       if (!isOneOf(CHANGE_SCOPES, input.changeScope)) throw new ArtifactError('invalid_change_scope', 422, 'Who can ask for changes is owner or openers.');
       data.changeScope = input.changeScope;
     }
-    if (Object.keys(data).length === 0) throw new ArtifactError('nothing_to_change', 422, 'Send who can open it, who can ask for changes, or both.');
+    if (input.nameOnLink !== undefined) {
+      if (typeof input.nameOnLink !== 'boolean') throw new ArtifactError('invalid_name_on_link', 422, 'Whether the link shows your name is true or false.');
+      // Sent along with sharing it by link, the choice is the offer of a window that shows the switch: it stands only
+      // while there is no choice yet and the link is not open already. A window left behind cannot undo what was chosen since.
+      // Nor for a page published before: its link was public and shows again at once, so its owner turns the name on.
+      const offer = data.openScope !== undefined && isOpenByLink({ openScope: data.openScope });
+      const neverPublic = !isOpenByLink(artifact) && artifact.publishedVersion === null;
+      if (!offer || (artifact.nameOnLink === null && neverPublic)) data.nameOnLink = input.nameOnLink;
+    }
+    // A link that was open without a choice showed no name: closing it keeps it that way when it is opened again
+    if (artifact.nameOnLink === null && isOpenByLink(artifact) && data.openScope !== undefined && !isOpenByLink({ openScope: data.openScope })) data.nameOnLink = false;
+    if (Object.keys(data).length === 0) throw new ArtifactError('nothing_to_change', 422, 'Send who can open it, who can ask for changes, or whether the link shows your name.');
     // What this request wrote, as read with the write's own condition (the write below lands only on the openScope read here)
     const wrote = () => observeCommit(artifact.id, {
       kind: 'share', version: artifact.latestVersion, fromScope: artifact.openScope, toScope: data.openScope ?? artifact.openScope,
@@ -1076,7 +1088,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // Becoming "Just you" is more than a word in a column: its files move first (see makeJustYou)
     if (data.openScope === 'me' && !isJustYou(artifact)) {
       try {
-        await makeJustYou(artifact, data.changeScope, ctx, receipt);
+        await makeJustYou(artifact, data.changeScope, ctx, data.nameOnLink, receipt);
       } catch (error) {
         // Only who may ask for changes or the published version moved between the read and the write: read it again, as the other ways of
         // sharing do. A new version or another sharing in that moment keeps the answer it always had (409, asked again by the person)
@@ -1099,12 +1111,21 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       wrote();
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
+    // Whether the link names its owner changes nothing about the page: it keeps the time it was last edited
+    const onlyName = data.openScope === undefined && data.changeScope === undefined;
+    if (onlyName) data.updatedAt = artifact.updatedAt;
     // Only for who could open it when it was read. Its owner may have opened it to others from another window in this
     // moment: "Just you" written over that would leave its files at addresses that were just handed out, so it is read
     // again and the files move.
     const count = await prisma.$transaction(async (tx) => {
-      // The published version too: the record names what this change takes away or brings back
-      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion }, data });
+      // The published version too: the record names what this change takes away or brings back. A write of the name choice
+      // also lands only on the choice it was decided against
+      const where = {
+        id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion,
+        ...(onlyName ? { updatedAt: artifact.updatedAt } : {}),
+        ...(data.nameOnLink === undefined ? {} : { nameOnLink: artifact.nameOnLink }),
+      };
+      const { count: written } = await tx.artifact.updateMany({ where, data });
       // Narrower access takes the listing off in the same step (Discover, D13)
       if (written === 1) {
         await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
@@ -1113,7 +1134,8 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       return written;
     });
     if (count !== 1) continue;
-    wrote();
+    // Not counted as sharing: who can open it, and who can ask for changes, are as they were
+    if (!onlyName) wrote();
     // "Just you" asked for again: it is not called done while the bucket still holds a file from before (see makeJustYou)
     if (data.openScope === 'me') await closeOldAddresses(artifact.id, ctx);
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
@@ -1312,10 +1334,10 @@ export function moveStepMs(versions: number): number {
  * until it is gone; the owner is told it is not finished, and asking again finishes it (see closeOldAddresses). A copy
  * that a browser or a network cache already holds cannot be taken back; nothing new is ever served from the old address.
  */
-async function makeJustYou(artifact: ArtifactRow, changeScope: ChangeScope | undefined, ctx: Context, record?: (tx: Prisma.TransactionClient) => Promise<void>): Promise<void> {
+async function makeJustYou(artifact: ArtifactRow, changeScope: ChangeScope | undefined, ctx: Context, nameOnLink?: boolean, record?: (tx: Prisma.TransactionClient) => Promise<void>): Promise<void> {
   // Asked first: without Orbit's own address its owner could not be shown it afterwards
   orbitAddress();
-  await moveFiles(artifact, ctx, { openScope: 'me', followsLatest: false, ...(changeScope ? { changeScope } : {}) }, undefined, record);
+  await moveFiles(artifact, ctx, { openScope: 'me', followsLatest: false, ...(changeScope ? { changeScope } : {}), ...(nameOnLink === undefined ? {} : { nameOnLink }) }, undefined, record);
 }
 
 /**
@@ -1630,8 +1652,6 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
   if (own) await reconcileWork(who.userId!, files, source.id);
   const row = await findShown(source, shown);
   const kind = source.kind as ArtifactKind;
-  // Someone outside takes only the public credit with them: the copy never carries the maker's Brick name
-  const { makerName } = await asSeenBy(viewOf(source, shown), source, who);
   const content = await files.get(row.fileKey);
   const { maxBytes, maxMediaBytes } = await limitsOf(ctx);
   checkContent(content, maxBytes);
@@ -1652,7 +1672,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
         id: copyId,
         ownerId: who.userId,
         makerBotId: source.makerBotId,
-        makerName,
+        makerName: source.makerName,
         title: shown.title,
         kind,
         copiedFromId: source.id,
@@ -1688,6 +1708,8 @@ export interface PublicView {
   title: string;
   kind: ArtifactKind;
   makerName: string;
+  /** The owner's name, shown beside the Brick's; null when there is none to show, or the owner keeps it off the link. */
+  byName: string | null;
   version: number;
   /** Where the file is served from, for the locked box. Null for a "Just you" document, which is drawn from `content`. */
   url: string | null;
@@ -1710,10 +1732,7 @@ export async function openByLink(id: string, ctx: Context = defaultContext(), ve
   // A link that names a version (a Discover card, which was approved at that version) opens that version or nothing: the version the link shows
   // is never swapped for it, and no other version is ever reachable this way. The same answer as any other link that is not available.
   if (version !== null && version !== shown.number) throw new ArtifactError('not_found', 404, 'No such artifact.');
-  const view = await viewOfVersion(artifact, shown, await findShown(artifact, shown), files);
-  // Nobody is signed in here, so the page and its link preview say only the public credit
-  if (!artifact.ownerId) return view;
-  return { ...view, makerName: (await publicMakerCredit(artifact.ownerId, artifact.makerBotId)).brickName };
+  return viewOfVersion(artifact, shown, await findShown(artifact, shown), files);
 }
 
 /**
@@ -1728,12 +1747,19 @@ export async function openOwned(id: string, userId: string, ctx: Context = defau
   return viewOfVersion(artifact, shown, await findShown(artifact, shown), files, isJustYou(artifact) ? await issuePass(artifact, userId, now) : null);
 }
 
+/** The owner's name as the link may show it: only while "Show my name" is on, by the credit rule (lib/discover-credit). */
+async function nameShownByLink(artifact: Pick<ArtifactRow, 'nameOnLink' | 'ownerId'>): Promise<string | null> {
+  if (artifact.nameOnLink !== true || !artifact.ownerId) return null;
+  return (await shownPeople(prisma, [artifact.ownerId])).get(artifact.ownerId) ?? null;
+}
+
 async function viewOfVersion(artifact: ArtifactRow, shown: Shown, row: VersionRow, files: Context['files'], pass: Pass | null = null): Promise<PublicView> {
   const kind = artifact.kind as ArtifactKind;
   return {
     title: shown.title,
     kind,
     makerName: artifact.makerName,
+    byName: await nameShownByLink(artifact),
     version: row.number,
     url: addressOf(artifact, row, files, pass),
     content: kind === 'markdown' ? await files.get(row.fileKey) : null,

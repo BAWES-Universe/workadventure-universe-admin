@@ -135,7 +135,7 @@ async function list(item: ItemRef, owner: Person) {
 
 async function page(owner: Person, listed = true, makerBotId = 'not-public-' + tag) {
   const row = await prisma.artifact.create({ data: {
-    ownerId: owner.id, makerBotId, makerName: 'Private Brick', title: 'Draft title', kind: 'app',
+    ownerId: owner.id, makerBotId, makerName: 'Scout', nameOnLink: true, title: 'Draft title', kind: 'app',
     openScope: listed ? 'link' : 'me', publishedVersion: listed ? 1 : null, publishedTitle: listed ? 'Pixel Quiz' : null,
     latestVersion: 2, versions: { create: [1, 2].map(number => ({ number, fileKey: randomUUID(), sizeBytes: 10 })) },
   } });
@@ -394,7 +394,7 @@ run('Discover collections and makers', () => {
     await answer(admin({ action: 'delete', id }));
   });
 
-  it('tells someone outside only the public credit when a shared page is opened, read by its link or pinned', async () => {
+  it('names the person to someone outside only while Show my name is on, by the maker page name when there is one', async () => {
     // Opening a page signs an address for its file: settings that name a store are enough, nothing is fetched
     Object.assign(process.env, { ARTIFACTS_S3_BUCKET: 'test', ARTIFACTS_S3_ENDPOINT: 'https://store.example.test',
       ARTIFACTS_S3_ACCESS_KEY_ID: 'test', ARTIFACTS_S3_SECRET_ACCESS_KEY: 'test', ARTIFACTS_PUBLIC_URL: 'https://pages.example.test' });
@@ -404,29 +404,30 @@ run('Discover collections and makers', () => {
     const stranger = { person: { signedIn: true as const, identifier: omar.uuid }, inChat: false };
     const outside = async () => [(await openArtifact(artifactId, nobody)).artifact, (await openArtifact(artifactId, stranger)).artifact,
       await openByLink(artifactId)];
+    const switchName = (nameOnLink: boolean) => prisma.artifact.update({ where: { id: artifactId }, data: { nameOnLink } });
+    await switchName(false);
     for (const seen of await outside()) {
-      expect(seen.makerName).toBe('A Universe member');
-      expect(JSON.stringify(seen)).not.toMatch(/Nadia Account|Private Brick/);
+      expect(seen.makerName).toBe('Scout');
+      expect(JSON.stringify(seen)).not.toContain('Nadia Account');
     }
-    expect((await openArtifact(artifactId, nobody)).artifact).toMatchObject({ owner: { name: 'A Universe member' }, anonymousMaker: true });
+    expect((await openArtifact(artifactId, nobody)).artifact.owner).toEqual({ name: null });
+    await switchName(true);
+    expect((await openArtifact(artifactId, nobody)).artifact).toMatchObject({ makerName: 'Scout', owner: { name: 'Nadia Account' } });
+    expect((await openByLink(artifactId)).byName).toBe('Nadia Account');
     // The owner still reads their own names
     const own = (await openArtifact(artifactId, { person: { signedIn: true, identifier: author.uuid }, inChat: false })).artifact;
-    expect(own).toMatchObject({ makerName: 'Private Brick', owner: { name: 'Nadia Account' } });
-    expect(own).not.toHaveProperty('anonymousMaker');
+    expect(own).toMatchObject({ makerName: 'Scout', owner: { name: 'Nadia Account' } });
     // So do the people in the chat the page was made in
     await prisma.artifact.update({ where: { id: artifactId }, data: { chatKind: 'dm', chatRef: 'ourChat' } });
     const inChat = (await openArtifact(artifactId, { person: { signedIn: true, identifier: omar.uuid }, inChat: true, chat: { kind: 'dm', ref: 'ourChat' } })).artifact;
-    expect(inChat).toMatchObject({ makerName: 'Private Brick', owner: { name: 'Nadia Account' } });
+    expect(inChat).toMatchObject({ makerName: 'Scout', owner: { name: 'Nadia Account' } });
 
     await choosePin(author, artifactId);
-    expect(await profilePins(author.id)).toMatchObject([{ artifactId, makerName: 'A Universe member' }]);
+    expect(await profilePins(author.id)).toMatchObject([{ artifactId, makerName: 'Scout' }]);
 
     await answer(maker({ action: 'save', handle: 'nadia-' + tag, name: 'N. Builds', enabled: true }, author));
-    for (const seen of await outside()) expect(seen.makerName).toBe('N. Builds');
-    const named = (await openArtifact(artifactId, nobody)).artifact;
-    expect(named.owner).toEqual({ name: 'N. Builds' });
-    expect(named).not.toHaveProperty('anonymousMaker');
-    expect(await profilePins(author.id)).toMatchObject([{ makerName: 'N. Builds' }]);
+    expect((await openArtifact(artifactId, nobody)).artifact.owner).toEqual({ name: 'N. Builds' });
+    expect((await openByLink(artifactId)).byName).toBe('N. Builds');
   });
 
   it('allows only the super admin to curate several makers, with the same gate, replacement and unpin rules', async () => {
@@ -1040,7 +1041,7 @@ run('Discover collections and makers', () => {
     const save = { action: 'save', handle: handleName, name: 'سارة', bio: '<img onerror=alert(1)>', enabled: true };
     await answer(maker(save, author));
     const get = { action: 'get', handle: handleName };
-    expect((await answer(maker(get, null))).maker.items[0].brickName).toBeNull();
+    expect((await answer(maker(get, null))).maker.items[0].brickName).toBe('Scout');
 
     const tpl = await prisma.brickTemplate.create({ data: { makerId: author.id, botId: brick.id, versions: { create: {
       number: 1, name: 'Public recipe', contentHash: randomUUID(),
@@ -1054,7 +1055,7 @@ run('Discover collections and makers', () => {
     expect(visitor.picture.length).toBeGreaterThan(0);
     expect(visitor.pin).toEqual(pin);
     expect(visitor.items).toHaveLength(2);
-    expect(visitor.items.map((e: { brickName: string }) => e.brickName)).toEqual(['Public recipe', 'Public recipe']);
+    expect(visitor.items.map((e: { brickName: string }) => e.brickName).sort()).toEqual(['Public recipe', 'Scout']);
     expect(Object.keys(visitor.items[0]).sort()).toEqual(['artifactKind', 'brickName', 'epoch', 'kind', 'listingId', 'makerHandle', 'makerName', 'reviewReplacement', 'subjectId', 'title', 'unavailable', 'version']);
     expect(visitor.collections).toHaveLength(1);
     expect(Object.keys(visitor.collections[0]).sort()).toEqual(['curated', 'entries', 'id', 'intro', 'ownerName', 'state', 'title']);
@@ -1077,7 +1078,7 @@ run('Discover collections and makers', () => {
     // A card opens the version it was approved at (listed version 1), not whatever the link shows later; the version is in the path, which an older Orbit does not have
     expect(html).toContain(`href="/a/${artifactId}/v/1"`);
     await prisma.brickTemplate.update({ where: { id: tpl.id }, data: { audience: 'link' } });
-    expect((await answer(maker(get, null))).maker.items).toMatchObject([{ brickName: null }]);
+    expect((await answer(maker(get, null))).maker.items).toMatchObject([{ brickName: 'Scout' }]);
     await prisma.artifact.update({ where: { id: artifactId }, data: { openScope: 'me' } });
     expect((await answer(maker(get, null))).maker).toMatchObject({ pin: null, items: [], collections: [{ entries: [] }] });
     await answer(maker({ action: 'disable' }, author));
@@ -1193,7 +1194,7 @@ run('Discover collections and makers', () => {
     expect((await answer(maker(get, null))).maker.pin).toBeNull();
   });
 
-  it('credits a Brick template only when the same maker shared it', async () => {
+  it('credits a page to the Brick it was made with, and keeps work with no name off the maker page', async () => {
     const author = await makePerson('Credit'), other = await makePerson('Bystander');
     const brick = await createBrick({ ownerId: other.id, name: 'Other live Brick', description: 'Quiz', characterTextureId: 'brick-red', chatInstructions: 'Private text', hello: 'Hi' });
     bots.push(brick.id);
@@ -1201,10 +1202,12 @@ run('Discover collections and makers', () => {
     subjects.push(template.id);
     await list({ kind: 'brick_template', id: template.id }, other);
     const artifactId = await page(author, true, brick.id); // made with a Brick that is somebody else's
+    const unnamed = await page(author);
+    await prisma.artifact.update({ where: { id: unnamed }, data: { nameOnLink: false } });
     const name = 'credit-' + tag;
     await answer(maker({ action: 'save', handle: name, name: 'Credit', enabled: true }, author));
     const { maker: visitor } = await answer(maker({ action: 'get', handle: name }, null));
-    expect(visitor.items).toEqual([expect.objectContaining({ subjectId: artifactId, brickName: null })]);
+    expect(visitor.items).toEqual([expect.objectContaining({ subjectId: artifactId, brickName: 'Scout' })]);
     expect(JSON.stringify(visitor)).not.toContain('Their recipe');
   });
 
@@ -1228,14 +1231,15 @@ run('Discover collections and makers', () => {
     expect(await pass(id, await revision(id))).toBe(true);
     const name = 'shown-' + tag;
     const entry = async () => (await live(id)).entries[0];
-    expect(await entry()).toMatchObject({ makerName: 'A Universe member', makerHandle: null });
-    expect(JSON.stringify((await live(id)).entries)).not.toContain('Private Account Name');
+    expect(await entry()).toMatchObject({ makerName: 'Private Account Name', makerHandle: null, brickName: 'Scout' });
     expect((await live(id)).ownerName).toBe('Private Account Name');
     await answer(maker({ action: 'save', handle: name, name: 'Chosen Name', enabled: true }, author));
     expect((await live(id)).ownerName).toBe('Chosen Name');
     expect(await entry()).toMatchObject({ makerName: 'Chosen Name', makerHandle: name });
     await answer(maker({ action: 'disable' }, author));
-    expect(await entry()).toMatchObject({ makerName: 'A Universe member', makerHandle: null });
+    expect(await entry()).toMatchObject({ makerName: 'Private Account Name', makerHandle: null });
+    await prisma.artifact.update({ where: { id: artifactId }, data: { nameOnLink: false } });
+    expect(await entry()).toMatchObject({ makerName: null, makerHandle: null, brickName: 'Scout' });
     expect(JSON.stringify((await live(id)).entries)).not.toContain('Private Account Name');
   });
 
