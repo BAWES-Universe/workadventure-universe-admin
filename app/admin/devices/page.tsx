@@ -1,6 +1,6 @@
 'use client';
 
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Pencil } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -20,23 +20,32 @@ type Brick = DeviceList['bricks'][number];
 export default function DevicesPage() {
   const [list, setList] = useState<DeviceList | null>(null);
   const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
   const [message, setMessage] = useState<string | null>(null);
 
-  const reload = useCallback(() => setAttempt((value) => value + 1), []);
-  useEffect(() => {
-    const controller = new AbortController();
-    void authenticatedFetch('/api/me/devices', { signal: controller.signal })
+  // The newest read of the list. An older one that answers late is dropped, and whoever waited for it waits for this.
+  const reads = useRef(0);
+  const newest = useRef<Promise<void>>(Promise.resolve());
+  const reload = useCallback((signal?: AbortSignal): Promise<void> => {
+    const read = ++reads.current;
+    newest.current = authenticatedFetch('/api/me/devices', { signal })
       .then(async (response) => {
         if (!response.ok) throw new Error('list');
-        setList((await response.json()) as DeviceList);
+        const next = (await response.json()) as DeviceList;
+        if (read !== reads.current) return newest.current;
+        setList(next);
         setFailed(false);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setFailed(true);
+        if (read !== reads.current) return newest.current;
+        if (!signal?.aborted) setFailed(true);
       });
+    return newest.current;
+  }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    void reload(controller.signal);
     return () => controller.abort();
-  }, [attempt]);
+  }, [reload]);
 
   // A link straight to one device (from the notice): bring it into view once it is drawn
   const drawn = list !== null;
@@ -53,7 +62,8 @@ export default function DevicesPage() {
           const data = await response.json().catch(() => ({}));
           setMessage(typeof data.error === 'string' ? data.error : 'That didn’t work. Try again.');
         }
-        reload();
+        // The switches send the whole set, so they stay held until it shows what was just saved
+        await reload();
         return response.ok;
       } catch {
         setMessage('You seem to be offline. Try again.');
@@ -71,17 +81,18 @@ export default function DevicesPage() {
           {message}
         </p>
       )}
-      {failed && !list && <LoadError label="your devices" retry={reload} />}
+      {failed && <LoadError label="your devices" retry={() => void reload()} />}
       {!list && !failed && <LoadingRows label="your devices" />}
       {list && list.devices.length === 0 && <EmptyCard kind="bot" title="No devices linked" text="Scan the square on a device to link it." />}
       {list?.devices.map((device) => (
-        <DeviceCard key={device.id} device={device} bricks={list.bricks} act={act} />
+        <DeviceCard key={device.id} device={device} bricks={list.bricks} act={act} stale={failed} />
       ))}
     </div>
   );
 }
 
-function DeviceCard({ device, bricks, act }: { device: Device; bricks: Brick[]; act: (id: string, init: RequestInit) => Promise<boolean> }) {
+/** `stale`: the list could not be read again, so what is on the device may not be what is shown. */
+function DeviceCard({ device, bricks, act, stale }: { device: Device; bricks: Brick[]; act: (id: string, init: RequestInit) => Promise<boolean>; stale: boolean }) {
   const [renaming, setRenaming] = useState(false);
   const [name, setName] = useState(device.name);
   const [asked, setAsked] = useState(false);
@@ -157,7 +168,7 @@ function DeviceCard({ device, bricks, act }: { device: Device; bricks: Brick[]; 
               <BrickText brick={brick} />
               <Switch
                 checked={isOn}
-                disabled={busy || last}
+                disabled={busy || stale || last}
                 aria-label={`${brick.name} on this device`}
                 onCheckedChange={(checked) => void change({ botIds: checked ? [...device.botIds, brick.id] : device.botIds.filter((id) => id !== brick.id) })}
               />

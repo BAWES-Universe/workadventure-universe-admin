@@ -22,6 +22,8 @@ export const NAME_MAX = 40;
 export const DEFAULT_DEVICE_NAME = 'Pocket Brick';
 export const MODEL_MAX = 80;
 export const FIRMWARE_MAX = 32;
+/** A firmware version as it is taken, the same at linking and at every sign-in: printable ASCII with no spaces. */
+export const firmwareText = (value: unknown): string | null => (typeof value === 'string' && value.length <= FIRMWARE_MAX && /^[\x21-\x7e]+$/.test(value) ? value : null);
 /** More Bricks than anyone has; only so that a request cannot be endless. */
 export const MAX_SEATS = 50;
 /** "On now" for a device heard from this recently. */

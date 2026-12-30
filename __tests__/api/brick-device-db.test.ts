@@ -60,8 +60,9 @@ function device() {
   const send = async (held: string, nextSecret: string, version = '0.6.0', now?: Date) => sendWith(await challenge(now), held, nextSecret, version, now);
   return {
     sendWith,
-    startWith: (nonce: string) =>
-      startPairing({ publicKey, algorithm: 'ES256', model: 'Test Brick', firmwareVersion: '0.6.0', challenge: nonce, signature: signed('start', [nonce, publicKey, 'Test Brick', '0.6.0']) }),
+    startWith: (nonce: string, version = '0.6.0') =>
+      startPairing({ publicKey, algorithm: 'ES256', model: 'Test Brick', firmwareVersion: version, challenge: nonce, signature: signed('start', [nonce, publicKey, 'Test Brick', version]) }),
+    challenge,
     publicKey,
     newSecret,
     send,
@@ -252,6 +253,49 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     await prisma.bot.update({ where: { id: own }, data: { ownerId: taker.id } });
     expect(await who.press(started.deviceCode, 'link', undefined, state.state === 'confirm' ? state.approval : '')).toMatchObject({ ok: false });
     expect(await devicesOf(owner.id)).toBe(0);
+  });
+
+  it('a picked Brick deleted before the press ends the link for the device and the phone alike', async () => {
+    const owner = await person('rana');
+    // One of two picks goes, then the only pick
+    for (const picks of [2, 1]) {
+      const bricks = [await brick(owner.id), await brick(owner.id)].slice(0, picks);
+      const started = await device().start();
+      await approve(owner, started, bricks);
+      await deleteBrick(bricks[0], owner.id);
+      expect(await pairingState(started.deviceCode)).toEqual({ state: 'ended' });
+      await expect(pairingStatus(owner, started.secret)).resolves.toMatchObject({ ok: true, state: 'ended' });
+    }
+  });
+
+  it('the phone hears of a deleted pick also while the device is away, and a press alone ends it too', async () => {
+    const owner = await person('dana');
+    const bricks = [await brick(owner.id), await brick(owner.id)];
+    const away = await device().start();
+    await approve(owner, away, bricks);
+    const who = device();
+    const pressing = await who.start();
+    await approve(owner, pressing, bricks);
+    const shown = await pairingState(pressing.deviceCode);
+    await deleteBrick(bricks[1], owner.id);
+
+    await expect(pairingStatus(owner, away.secret)).resolves.toMatchObject({ ok: true, state: 'ended' });
+    expect(await who.press(pressing.deviceCode, 'link', undefined, shown.state === 'confirm' ? shown.approval : '')).toMatchObject({ ok: false });
+    await expect(pairingStatus(owner, pressing.secret)).resolves.toMatchObject({ ok: true, state: 'ended' });
+    expect(await devicesOf(owner.id)).toBe(0);
+  });
+
+  it('a firmware version that could not sign in cannot link, and one that links signs in', async () => {
+    const owner = await person('reem');
+    const botId = await brick(owner.id);
+    const who = device();
+    await expect(who.startWith(await who.challenge(), '1.0 beta')).resolves.toMatchObject({ ok: false, status: 400 });
+
+    const started = await who.startWith(await who.challenge(), '1.0-beta');
+    if (!started.ok) throw new Error(started.error);
+    await approve(owner, started, [botId]);
+    await expect(who.press(started.deviceCode)).resolves.toMatchObject({ ok: true, linked: true });
+    await expect(who.signIn('1.0-beta')).resolves.toMatchObject({ ok: true });
   });
 
   it('a press answers what the screen showed: a changed pick needs a new press', async () => {
