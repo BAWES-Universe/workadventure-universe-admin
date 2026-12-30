@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { connect, startTestDatabase } from './credit-books-db';
 import type { WorkCommand, WorkRoute } from '../../lib/brick-work-contract';
+import { storedPlayerId } from '../../lib/player-id';
 
 async function main() {
   const db = await startTestDatabase();
@@ -16,10 +17,10 @@ async function main() {
       const { workCardCommand: send, readWorkRecord, deleteWorkRecord, listOpenWork, stopWork } = await import('@/lib/brick-work-cards');
       const { workCommand } = await import('@/lib/brick-work-contract');
       const ownerId = randomUUID(), fromId = randomUUID(), toId = randomUUID(), guest = randomUUID();
-      const userId = 'case-owner', matrixUserId = '@maker:example.test', matrixChatId = matrixUserId, roomId = '!home:example.test';
+      const userId = 'case-owner', email = `${ownerId}@example.test`, matrixUserId = '@maker:example.test', matrixChatId = matrixUserId, roomId = '!home:example.test';
       const origin = { fromId, userId, roomId };
       await prisma.user.createMany({ data: [
-        { id: ownerId, uuid: userId, matrixChatId: matrixUserId },
+        { id: ownerId, uuid: userId, email, matrixChatId: matrixUserId },
         { id: guest, uuid: 'visitor', matrixChatId: '@visitor:example.test' },
       ] });
       await prisma.botsAiProvider.createMany({ data: [
@@ -141,20 +142,36 @@ async function main() {
         await expire(work.id);
         return offered.forgotten ?? false;
       };
+      // Deleting a reported Forget leaves a note of it (a database trigger), so both go between cases
+      const clearForgets = async () => {
+        const botId = { in: [fromId, toId] };
+        await prisma.botMemoryForget.deleteMany({ where: { botId } });
+        await prisma.botMemoryForgetDone.deleteMany({ where: { botId } });
+      };
       const earlier = new Date(Date.now() - 60_000);
       await prisma.botMemoryForget.create({ data: { botId: fromId, userUuid: userId, createdAt: earlier } });
       await prisma.botMemoryForget.create({ data: { botId: fromId, userUuid: 'someone-else' } });
       assert.equal(await forgottenNow(), false, 'an earlier Forget, or another person\'s, leaves the outcome to be kept');
-      const whole = await prisma.botMemoryForget.create({ data: { botId: fromId, userUuid: userId } });
+      await prisma.botMemoryForget.create({ data: { botId: fromId, userUuid: userId } });
       assert.equal(await forgottenNow(), true);
-      await prisma.botMemoryForget.delete({ where: { id: whole.id } });
-      const done = await prisma.botMemoryForgetDone.create({ data: { botId: toId, userUuid: null, doneAt: new Date(), number: 1 } });
+      await clearForgets();
+      assert.equal(await forgottenNow(), false);
+      await prisma.botMemoryForgetDone.create({ data: { botId: toId, userUuid: null, doneAt: new Date(), number: 1 } });
       assert.equal(await forgottenNow(), true);
-      await prisma.botMemoryForgetDone.delete({ where: { id: done.id } });
+      await clearForgets();
       const item = await prisma.botMemoryItemForget.create({ data: { botId: fromId, userUuid: userId, itemKey: 'a'.repeat(64), kind: 'fact' } });
       assert.equal(await forgottenNow(), true);
       await prisma.botMemoryItemForget.delete({ where: { id: item.id } });
-      await prisma.botMemoryForget.deleteMany({ where: { botId: fromId } });
+      assert.equal(await forgottenNow(), false);
+      // Every id a Brick may keep this account under: their address, the id made from it, and that of a memory row of theirs
+      const row = await prisma.botsMemory.create({ data: { botId: toId, userUuid: 'earlier-kept-row', userId: ownerId } });
+      for (const theirs of [email, storedPlayerId(email), row.userUuid]) {
+        assert.equal(await forgottenNow(), false, `nothing filed before ${theirs}`);
+        await prisma.botMemoryForget.create({ data: { botId: toId, userUuid: theirs } });
+        assert.equal(await forgottenNow(), true, theirs);
+        await clearForgets();
+      }
+      await prisma.botsMemory.delete({ where: { id: row.id } });
       await receipt(null);
       assert.equal(await deleteWorkRecord(ownerId, work.id), true);
       assert.equal(await readWorkRecord(ownerId, work.id), null);
