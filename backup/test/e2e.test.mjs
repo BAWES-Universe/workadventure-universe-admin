@@ -351,6 +351,35 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       assert.deepEqual(await files(join(dir, 'uploads-held')), ['new.jpg']);
     });
 
+    await t.test('what a held night changed in a bucket comes back only when asked for', async () => {
+      const source = join(dir, 'held-bucket');
+      for (let n = 0; n < 12; n++) await put(join(source, `file-${n}`), 'first');
+      const own = { ...common, BACKUP_NAME: 'heldbucket', BACKUP_BUCKET_Z: source, BACKUP_STATE_DIR: join(dir, 'state-heldbucket'), RESTIC_REPOSITORY: join(dir, 'repository-heldbucket') };
+      assert.equal((await backupOnce({}, own)).ok, true);
+      const whileGood = new Date().toISOString();
+      for (let n = 1; n < 12; n++) await rm(join(source, `file-${n}`));
+      await put(join(source, 'new'), 'new');
+      const back = async (into, ...options) => {
+        await restore(['bucket', 'z', join(dir, into), ...options], {}, own);
+        return { names: await files(join(dir, into)), first: await readFile(join(dir, into, 'file-0'), 'utf8') };
+      };
+      // Twice held, changing the same file each time
+      for (const [n, text] of ['changed once', 'changed once more'].entries()) {
+        await put(join(source, 'file-0'), text);
+        assert.equal(item(await backupOnce({}, own), 'bucket', 'z').held, true);
+        const usual = await back(`held-usual-${n}`);
+        assert.deepEqual([usual.names.length, usual.first], [12, 'first']);
+        assert.deepEqual(await back(`held-asked-${n}`, '--held', '--apply-deletions'), { names: ['file-0', 'new'], first: text });
+      }
+      // Accepted: the source as it is now is what a restore gives, and an earlier time still gives what was before
+      values = { ...DEFAULT_SETTINGS, dropsAcceptedAt: new Date().toISOString() };
+      assert.equal((await backupOnce({}, own)).ok, true);
+      assert.deepEqual(await back('held-after'), { names: ['file-0', 'new'], first: 'changed once more' });
+      const earlier = await back('held-earlier', '--until', whileGood);
+      assert.deepEqual([earlier.names.length, earlier.first], [12, 'first']);
+      values = { ...DEFAULT_SETTINGS };
+    });
+
     await t.test('two servers can share a destination without touching each other', async () => {
       const other = join(dir, 'other-uploads');
       await put(join(other, 'theirs.jpg'), 'theirs');

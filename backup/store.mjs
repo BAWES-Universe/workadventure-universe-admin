@@ -222,13 +222,13 @@ export function nothingThere(error) {
 }
 
 /** The names of the folders of versions replaced by earlier runs. */
-export async function replacedFolders(host, name, env) {
-  const out = await run('rclone', ['lsf', '--dirs-only', `${place(host, name)}/replaced`], { env }).catch(nothingThere);
+export async function oldFolders(host, name, env, kind = 'replaced') {
+  const out = await run('rclone', ['lsf', '--dirs-only', `${place(host, name)}/${kind}`], { env }).catch(nothingThere);
   return out.split('\n').map((line) => line.replace(/\/$/, '')).filter((line) => /^\d{4}-\d{2}-\d{2}T/.test(line)).sort();
 }
 
 async function ageReplaced(host, name, env, cutoff) {
-  for (const folder of await replacedFolders(host, name, env)) {
+  for (const folder of await oldFolders(host, name, env)) {
     if (folder < folderStamp(cutoff)) await run('rclone', ['purge', `${place(host, name)}/replaced/${folder}`], { env });
   }
 }
@@ -279,7 +279,9 @@ export async function mirrorBucket(host, name, source, env, { additive, now = ne
     const list = join(dir, 'files');
     const count = await bucketFiles(source, list);
     const current = `${place(host, name)}/current`;
-    await run('rclone', [additive ? 'copy' : 'sync', source, current, '--backup-dir', `${place(host, name)}/replaced/${folderStamp(now)}`], { env });
+    // A held run only adds, and what it changes is set apart as it was before: a restore takes that unless told --held
+    const aside = `${place(host, name)}/${additive ? BEFORE_HELD : 'replaced'}/${folderStamp(now)}`;
+    await run('rclone', [additive ? 'copy' : 'sync', source, current, '--backup-dir', aside], { env });
     const { bytes } = JSON.parse(await run('rclone', ['size', '--json', source]));
     if (count > 0) {
       // Every listed file's checksum is compared through the encryption; where the source has none this proves less,
@@ -289,9 +291,12 @@ export async function mirrorBucket(host, name, source, env, { additive, now = ne
       await sampleOf(list, sample);
       await run('rclone', ['check', source, current, '--download', '--one-way', '--files-from-raw', sample], { env });
     }
+    // The source is good again: what was set apart is an earlier version like any other
+    if (!additive) await run('rclone', ['move', `${place(host, name)}/${BEFORE_HELD}`, `${place(host, name)}/replaced`, '--delete-empty-src-dirs'], { env }).catch(nothingThere);
     return { files: count, bytes };
   });
 }
 
 export const bucketCurrent = (host, name) => `${place(host, name)}/current`;
-export const bucketReplaced = (host, name, folder) => `${place(host, name)}/replaced/${folder}`;
+export const BEFORE_HELD = 'before-held';
+export const bucketOld = (host, name, kind, folder) => `${place(host, name)}/${kind}/${folder}`;

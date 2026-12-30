@@ -26,7 +26,7 @@ import { dropped } from './guard.mjs';
 import { stopOnSignal, takeRunLock, withTempDir } from './lifecycle.mjs';
 import { linesOf, readList } from './lists.mjs';
 import { ask, reapplyDeletions, restoreDump, serverMajor } from './postgres.mjs';
-import { allSnapshots, bucketCurrent, bucketReplaced, folderFiles, folderStamp, nothingThere, replacedFolders, restoreFolder, sealedRemote, snapshots, stampTime, takeFile, wholeCopiesOf, wholeFolder, wholeRemote } from './store.mjs';
+import { allSnapshots, BEFORE_HELD, bucketCurrent, bucketOld, folderFiles, folderStamp, nothingThere, oldFolders, restoreFolder, sealedRemote, snapshots, stampTime, takeFile, wholeCopiesOf, wholeFolder, wholeRemote } from './store.mjs';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -173,13 +173,16 @@ async function emptyDestination() {
 async function bucket() {
   await emptyDestination();
   const env = await sealedRemote(process.env.BACKUP_FILES_DEST, process.env.RESTIC_PASSWORD);
-  // Versions replaced after --until are how things were then; they go first, then the current copy fills the rest
-  const from = [];
-  if (values.until) {
-    const after = folderStamp(new Date(until));
-    from.push(...(await replacedFolders(host, name, env)).filter((stamp) => stamp > after).map((stamp) => bucketReplaced(host, name, stamp)));
+  // Versions replaced after --until are how things were then. What a held run changed is, unless --held, how things
+  // still are. Earliest first, then the current copy fills the rest
+  const after = values.until ? folderStamp(new Date(until)) : null;
+  const older = [];
+  for (const kind of ['replaced', BEFORE_HELD]) {
+    const wanted = (stamp) => (kind === BEFORE_HELD && !values.held) || (after !== null && stamp > after);
+    older.push(...(await oldFolders(host, name, env, kind)).filter(wanted).map((stamp) => ({ kind, stamp })));
   }
-  from.push(bucketCurrent(host, name));
+  older.sort((a, b) => a.stamp.localeCompare(b.stamp));
+  const from = [...older.map(({ kind, stamp }) => bucketOld(host, name, kind, stamp)), bucketCurrent(host, name)];
   await withTempDir(async (dir) => {
     const list = join(dir, 'list');
     if (!(await listAfter('bucket', null, list))) throw new Safe(`no good list of the files of ${name} found`);

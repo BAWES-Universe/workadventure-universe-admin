@@ -69,7 +69,8 @@ fail its test and be reported.
 
 - **A copy is good only once proven.** A database copy counts after it has been restored and every table counted.
 - **Held copies.** A source that suddenly has nothing, or far less, is reported and held. Its older good copies and
-  lists stay, nothing is removed for it, and a bucket's copy only gains files. It clears when the source recovers, or
+  lists stay, nothing is removed for it, and a bucket's copy only gains files: one it changes keeps its earlier version,
+  which a restore takes unless told `--held`. It clears when the source recovers, or
   when an admin accepts it (`PATCH /api/admin/backups {"acceptDrops": true}`, with `seenAt`, the latest `at` among all the held
   items a page had shown, to cover no more than that). Accepting covers what was held at that
   moment only; a later fall is held again.
