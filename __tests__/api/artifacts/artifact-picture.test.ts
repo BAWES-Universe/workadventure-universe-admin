@@ -311,6 +311,23 @@ describe('the picture of a page', () => {
     expect(service).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a picture another server saved when this write fails', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const fileKey = lonePage('two-servers');
+    const card = pictureKeyFor(fileKey);
+    const theirs = Uint8Array.of(1, 2, 3);
+    const remove = jest.spyOn(fakeFiles, 'remove');
+    jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async () => {
+      db.files.set(card, theirs);
+      throw new Error('the answer was lost');
+    });
+    await ensurePicture(fakeFiles, fileKey, 'page', [], 'me');
+    expect(db.files.get(card)).toEqual(theirs);
+    expect(remove).not.toHaveBeenCalled();
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(true);
+    expect(service).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps a finished picture when only saying so fails, and says so at the next ask', async () => {
     const fileKey = lonePage('unsaid');
     const unlist = jest.spyOn(fakePrisma.libraryPendingFile, 'deleteMany');

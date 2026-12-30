@@ -216,17 +216,21 @@ async function take(files: ArtifactFiles, service: string, fileKey: string, kind
   await soon(prisma.libraryPendingFile.createMany({ data: [{ key, notBefore: new Date(Date.now() + UNSETTLED_FOR_MS) }], skipDuplicates: true }));
   /** Whether no version of the page is at this address any more: deleted, or moved ("Just you", unpublished). */
   const gone = async () => (await soon(prisma.artifactVersion.count({ where: { fileKey } }))) === 0;
+  // Rendering can take seconds. Avoid publishing if the version went away or cannot be verified.
+  if (await gone()) return false;
   const written = files.put(key, picture, 'image/webp');
   try {
-    await soon(written);
+    await soon(written).catch(async (error) => {
+      // All servers picture the same version at the same key. Another writer may already have finished.
+      if (!(await stored(files, key))) throw error;
+    });
     // Its page went while it was being made: the picture goes too
     if (await gone()) {
       await soon(files.remove([key]));
       return false;
     }
   } catch (error) {
-    // A write that was given up on may still land, after the removal below: looked at again when it does. A page that is
-    // still there keeps it
+    // A write that was given up on may still land later. A page that is still there keeps it.
     written
       .then(async () => {
         if (await gone()) return files.remove([key]);
@@ -234,8 +238,8 @@ async function take(files: ArtifactFiles, service: string, fileKey: string, kind
         known.delete(fileKey);
       })
       .catch(() => undefined);
-    // Its row stays, so whatever did land is removed even if this does not manage it
-    await soon(files.remove([key])).catch(() => undefined);
+    // Leave the pending row for cleanup if unsure. A failed write never owns the shared key.
+    if (await gone().catch(() => false)) await soon(files.remove([key])).catch(() => undefined);
     throw error;
   }
   await settle(key, fileKey);
