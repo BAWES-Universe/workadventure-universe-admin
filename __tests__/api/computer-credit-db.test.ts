@@ -1098,7 +1098,7 @@ run('credit for computers, on the real books', () => {
       expect(item.outcomeText).not.toBe(OUTCOME_WORDS.refunded);
       expect(item.actions).toEqual([{ label: 'gmail', outcome: 'worked', text: 'Gmail · worked', takenText: null, amountMicros: 9_000 }]);
       expect(item.outcomeNote).toBe('The computer part didn’t finish because of a problem on our side, and its time ($0.05) was given back. Gmail worked and was charged $0.009. You pay $0.009 in all.');
-      expect(item.lines).toEqual(expect.arrayContaining([{ label: 'Instant gmail, 1 use', amountMicros: 9_000 }]));
+      expect(item.lines).toEqual(expect.arrayContaining([expect.objectContaining({ label: 'Instant gmail, 1 use', amountMicros: 9_000 })]));
       // Said again later (a sweep, a read): the same receipt, the same words, no second refund
       expect(await itemFor(sara.id, 'Send the report')).toEqual([item]);
       expect(await prisma.creditRefund.count({ where: { holdId: { in: holds.map((hold) => hold.id) } } })).toBe(2);

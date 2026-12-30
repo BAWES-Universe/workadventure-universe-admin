@@ -26,15 +26,16 @@ import { cardsOfJobs, handedPathsOf, HAND_OVER_ALIVE_MS, HAND_OVER_LATEST_MS, ma
  * no effect of that kind is on record.
  */
 
-export type ReportKind = 'done' | 'failed' | 'needs' | 'unanswered' | 'month' | 'rule' | 'late' | TellingKind;
+export type ReportKind = 'done' | 'failed' | 'needs' | 'unanswered' | 'month' | 'rule' | 'late' | 'moved' | TellingKind;
 
 /**
  * Kinds a reader must say it understands before it is sent one (a reader that does not, an older game, is never sent them). `paused`, `carried_on` and `can_carry_on` are about a job the person's month or a limit
  * paused (lib/computer-tellings): each said once, under its own number (`seq`), confirmed by that number.
  */
-export type OptInKind = 'late' | 'screen_yours' | TellingKind;
+export type OptInKind = 'late' | 'screen_yours' | 'moved' | TellingKind;
 /** `screen_yours` is no kind of report: a reader that says it understands it is also told a wait whose screen is already the person's (`screenYours`), and says what to do on that screen. An older reader keeps today's behaviour: it is told a wait only while Brick holds the screen. */
-export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', ...TELLING_KINDS];
+/** `moved`: a job an agent was working when the Brick began to do its work itself was stopped (`moveOldJobs`). */
+export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', 'moved', ...TELLING_KINDS];
 
 export interface ReportEffect {
   kind: string;
@@ -84,6 +85,8 @@ export interface Report {
    * Optional for older readers; Activity says the same amount ("$0.03 refund pending").
    */
   refundPendingMicros?: number;
+  /** `moved` only, and only when it is so: the job was still in line and never began, so it made nothing. */
+  notStarted?: true;
   /** `late` only: the display names of the Apps that went out after all (let go unconfirmed, their hold released, confirmed later by the provider's own log), in the order they were confirmed. */
   apps?: string[];
   /** `late` only: the same names under the name the game reads them by (kept equal to `apps`) */
@@ -104,6 +107,8 @@ export interface Report {
  * How long an ending that never finished its own work (its server stopped halfway) waits before it is told as it stands: its own work takes well under a minute,
  * plus the longest handing over of files can run, so the cards are never written after the message went without them.
  */
+/** How long the bot server has to say how a job the Brick does itself ended, before the report does. */
+export const HANDS_TELL_GRACE_MS = 5 * 60 * 1000;
 const UNFINISHED_ENDING_MS = 5 * 60 * 1000 + HAND_OVER_LATEST_MS;
 /** How long a job that was refused by a rule before it began waits before it is listed (the call that asked may be deleting it). */
 const NEVER_STARTED_GRACE_MS = 30 * 1000;
@@ -193,6 +198,7 @@ function whereOf(kind: string, evidence: string | null): string | null {
 export function kindOfEnding(status: string, endedBy: string | null): ReportKind | null {
   if (silentEnding(endedBy)) return null;
   if (status === 'done') return 'done';
+  if (endedBy === 'updated') return 'moved';
   if (endedBy === 'allowance') return 'month';
   if (endedBy === 'unanswered') return 'unanswered';
   if (endedBy === 'rule') return 'rule';
@@ -587,8 +593,13 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       AND: [
         // A job that never began is only reported when a rule stopped it while it waited in line (nobody else says so); one the caller was told "a rule stopped this" at the
         // moment of asking is deleted by that call, so it is given a moment before it is listed
-        { OR: [{ startedAt: { not: null } }, { endedBy: 'rule', endedAt: { lte: new Date(now.getTime() - NEVER_STARTED_GRACE_MS) } }] },
-        { OR: [{ endedBy: null }, { endedBy: { notIn: ['person', 'off', 'deleted'] } }] },
+        // A job the Brick does itself (lib/computer-hands) says its own ending: finished work is never reported, and any other ending only when the
+        // bot server has not said it (and kept it told) for a while, as when it was down at the time
+        { OR: [{ hands: false }, { hands: true, status: { not: 'done' }, endedAt: { lte: new Date(now.getTime() - HANDS_TELL_GRACE_MS) } }] },
+        // ...and when it was stopped to move it to the way the Brick works now: a job still in line is told too
+        { OR: [{ startedAt: { not: null } }, { endedBy: 'updated' }, { endedBy: 'rule', endedAt: { lte: new Date(now.getTime() - NEVER_STARTED_GRACE_MS) } }] },
+        // A reader that does not know `moved` is never offered it, and it stays to be told
+        { OR: [{ endedBy: null }, { endedBy: { notIn: ['person', 'off', 'deleted', ...(options.accepts?.includes('moved') ? [] : ['updated'])] } }] },
         {
           OR: [
             { endClosedAt: { not: null } },
@@ -614,7 +625,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
   const waitingRead = await prisma.computerJob.findMany({
     // Told whoever holds the screen (8 Dec) to a reader that says it knows `screen_yours`: a person who took over before they heard of the wait is still told once, and so is one whose screen was already theirs
     // (the phone notice is what brings them back). An older reader would say "Tap Take over" to a person who has the screen, so it is told a wait only while it is Brick's, as before
-    where: { status: 'waiting', ...(options.accepts?.includes('screen_yours') ? {} : { control: 'brick' as const }), waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null },
+    where: { status: 'waiting', hands: false, ...(options.accepts?.includes('screen_yours') ? {} : { control: 'brick' as const }), waitingFor: { not: null }, handoverUntold: true, bot: { deletedAt: null },
       // A take over whose check is still running is left out BEFORE the batch is filled (see `checking` below): older waits in a check must not keep a newer wait that can be told out of it
       // ...and so is a person-held wait whose computer is on its way back to Brick (`returning`): it is cleared by that return, and told now it would say "Tap Take over" about a wait that is ending
       NOT: [
@@ -677,6 +688,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       handed: kind === 'done' ? (cardsOf.get(job.id) ?? []).map((card) => ({ id: card.id, name: card.name, bytes: card.bytes, mime: card.mime })) : [],
       givenBack,
       ...(pendingRefund > 0 ? { refundPendingMicros: pendingRefund } : {}),
+      ...(kind === 'moved' && job.startedAt === null ? { notStarted: true as const } : {}),
     });
   }
   for (const job of waiting) {

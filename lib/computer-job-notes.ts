@@ -5,6 +5,7 @@ import { ownersJob } from '@/lib/computer-job-access';
 import { hasFinishIntent, hasPoolCutoff } from '@/lib/computer-faults';
 import { epochMatches, lockJob, SUPERSEDED, type EpochSaid } from '@/lib/computer-owner';
 import { isOver } from '@/lib/computer-values';
+import { leaveHandoverWait } from '@/lib/computer-hands-wait';
 import type { Prisma } from '@prisma/client';
 import { showJobOnScreen } from '@/lib/computer-screen-home';
 import { claimCommandIn, commandRow, keepOutcome, seenCommand, type Claimed, type Command } from '@/lib/computer-commands';
@@ -126,6 +127,7 @@ async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNulla
         // Brick asked the person something (a question, or to step in) and they have not taken the screen: what they said in words is the answer, and it
         // reaches the job at once. The wait ends and Brick carries on with it (the stretch keeps counting from when the wait began, as a hand back does).
         // Brick still never signs in, pays or submits itself: if the step still needs the person, the agent asks again.
+        await leaveHandoverWait(tx, { jobId }, now);
         const ended = await tx.computerJob.updateMany({
           where: { id: jobId, status: 'waiting', control: 'brick', leaseVersion: row.leaseVersion },
           data: { status: 'running', waitingFor: null, readyWhat: null, readyWhere: null, leaseVersion: { increment: 1 } },

@@ -146,6 +146,77 @@ export async function authorizeModelCall(
 }
 
 /**
+ * A model call the Brick's own loop makes while it does a job on its computer (one seamless Brick): the same books and the same room
+ * as a call of the computer's agent, asked by the bot server, which owns the job (its owner epoch), not by a key on the machine.
+ * Room for the one call is reserved from the person's computer allowance before it is sent. No room for the person's month or a limit
+ * they set PAUSES the job (it keeps its place and carries on when more arrives). Settled by `settleModelCall`, released by
+ * `releaseModelCall`, as any call.
+ */
+export async function authorizeHandsCall(
+  input: { jobId: string; epoch: number; callId: string; estimateMicros: number; payer: 'universe' | 'own-key'; route?: string | null },
+  asked?: Date,
+  afterAnswer?: (task: () => Promise<void>) => void,
+): Promise<Authorized> {
+  const now = asked ?? new Date();
+  const clock = (): Date => asked ?? new Date();
+  if (!CALL_ID.test(input.callId)) return { ok: false, reason: 'refused' };
+  /** The job, only while its owner may call a model for it: the Brick's own job, on, in Brick's hands, its browser its own, no ending decided. */
+  const standing = async (db: Pick<Prisma.TransactionClient, 'computerJob'>) => {
+    const job = await db.computerJob.findUnique({ where: { id: input.jobId }, select: { id: true, botId: true, personId: true, hands: true, status: true, control: true, ownerEpoch: true, prepState: true } });
+    return job && job.hands && (job.status === 'running' || job.status === 'waiting') && job.control === 'brick' && job.ownerEpoch === input.epoch && job.prepState === null ? job : null;
+  };
+  const job = await standing(prisma);
+  if (!job) return { ok: false, reason: 'refused' };
+  const base = { jobId: job.id, botId: job.botId, personId: job.personId };
+  if (input.payer === 'own-key') {
+    const kept = await authorizeOwnKeyCall(job.id, now, async (tx) => !!(await standing(tx)), undefined, clock);
+    return kept ? { ok: true, ...base, reservedMicros: null } : { ok: false, reason: 'refused' };
+  }
+  if (!Number.isSafeInteger(input.estimateMicros) || input.estimateMicros <= 0 || input.estimateMicros > MAX_MICROS) return { ok: false, reason: 'refused' };
+  if (input.route && !(await holdsItsRoom(job.id, input.callId, job.personId, now)) && (await routeIsPaused(input.route, now).catch(() => false))) {
+    await refusedForPool(job.id, input.callId, input.route, now, afterAnswer);
+    return { ok: false, reason: 'pool', full: true };
+  }
+  const room = await reserveRoom({ key: callRoomKey(job.id, input.callId), personId: job.personId, amountMicros: input.estimateMicros, botId: job.botId, jobId: job.id, newJob: false }, now);
+  if (room.ok) {
+    // The room may have waited for the pool's lock while the job stopped or changed hands: looked at again under the lock a stop takes,
+    // and only then is the call admitted (so a call that never reports is booked, and a room nobody was answered with goes back)
+    const stands = await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${cutoffLockKey(job.id)}, 0))`;
+        if ((await hasPoolCutoff(tx, job.id)) || (await hasFinishIntent(tx, job.id))) return false;
+        await lockPool(tx);
+        if (!(await standing(tx)) || !(await holdsItsRoom(job.id, input.callId, job.personId, clock(), tx))) return false;
+        await recordCallAdmission(tx, job.id, input.callId, clock());
+        await retirePoolRefusals(tx, job.id);
+        await tx.$executeRaw`UPDATE "meter_reservations" SET "job_stretch" = (SELECT "pauses" FROM "computer_jobs" WHERE "id" = ${job.id}) WHERE "reservation_key" = ${callRoomKey(job.id, input.callId)} AND "job_stretch" IS NULL`;
+        await extendHoldIn(tx, job.id, leaseUntil(clock()));
+        return true;
+      },
+      { timeout: 15_000, maxWait: 15_000 },
+    );
+    if (!stands) {
+      if (room.created) await giveBackUnusedRoom(job.id, input.callId, clock);
+      return { ok: false, reason: 'refused' };
+    }
+    return { ok: true, ...base, reservedMicros: room.reservation.amountMicros };
+  }
+  if (room.reason === 'allowance' || room.reason === 'rule') {
+    const { pauseForLimit } = await import('@/lib/computer-limit-pause');
+    await pauseForLimit(job.id, room.reason, now, { epoch: input.epoch }, { kind: 'call', micros: input.estimateMicros });
+    return room.reason === 'allowance' ? { ok: false, reason: 'allowance' } : { ok: false, reason: 'rule', ruleId: room.ruleId, why: room.why, leftMicros: room.leftMicros, words: room.words };
+  }
+  if (room.reason === 'closed' || room.reason === 'key_reused') return { ok: false, reason: 'refused' };
+  if (room.reason === 'not_set') {
+    await tellMeterNotSet(room.missing, now);
+    return { ok: false, reason: 'pool', full: true };
+  }
+  const ours = room.reason === 'pool' && room.full === true;
+  if (ours) await refusedForPool(job.id, input.callId, input.route ?? null, now, afterAnswer);
+  return { ok: false, reason: 'pool', full: ours };
+}
+
+/**
  * The creator of a call's room gives it back because the call does not stand, unless another request was answered with the call's authorization (see `admitAgain`): the look for that answer and the release are ONE step
  * under the call's lock, so a request cannot be answered between them. Never throws: a room that could not be given back is left to lapse, as before.
  */
@@ -443,6 +514,8 @@ export interface CallFacts {
   tokens?: { input?: number | null; output?: number | null; cached?: number | null; reasoning?: number | null };
   /** The call ended before it finished (the person took over, the job stopped, the provider failed). Its cost is still counted. */
   cutShort?: boolean;
+  /** A call that was ours to lose (one that failed on our side, or one made again because of us): it stays in the books as our cost and is written against nobody. Never a call on a person's own key. */
+  ours?: boolean;
 }
 
 /**
@@ -471,16 +544,33 @@ export async function giveBackModelCalls(jobId: string, personId: string, now: D
   await giveBackComputerCredit(jobId, now);
 }
 
+/** Whose own key this Brick's job runs on; the person the job is for when that cannot be read (an own key's call is never the platform's). */
+async function ownKeyOwner(botId: string, personId: string): Promise<string> {
+  try {
+    const { credentialsForBot } = await import('@/lib/bot-ai-credentials');
+    const answer = await credentialsForBot(botId, { asker: personId });
+    if (answer.status === 200 && 'keyOwnerId' in answer.body && answer.body.keyOwnerId) return answer.body.keyOwnerId;
+  } catch (error) {
+    console.error('[Computer] Could not read whose key a call ran on:', error instanceof Error ? error.message : 'unknown');
+  }
+  return personId;
+}
+
 /** The figures of a finished call go to the books once, and its room is settled. Safe to say twice. Not for a call nobody authorized. */
 export async function settleModelCall(jobId: string, callId: string, facts: CallFacts, now: Date = new Date()): Promise<{ ok: true } | { ok: false; reason: 'unknown_call' }> {
   if (!CALL_ID.test(callId)) return { ok: false, reason: 'unknown_call' };
   const job = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { id: true, botId: true, personId: true, status: true, endedBy: true } });
   if (!job) return { ok: false, reason: 'unknown_call' };
   const reservation = await prisma.meterReservation.findUnique({ where: { reservationKey: callRoomKey(job.id, callId) } });
+  // The bot server could not read whose key it was: the call was let through as one on their own key, so Orbit says whose it is
+  let payer = facts.payer;
+  if (!reservation && payer.kind === 'universe' && facts.route === 'own-key' && (await hasOwnKeyCall(prisma, job.id))) {
+    payer = { kind: 'person', personId: await ownKeyOwner(job.botId, job.personId) };
+  }
   // A call on the owner's own key took no room, so there is none to find: it is still recorded. Anything else with no room was never authorized
-  if (!reservation && facts.payer.kind === 'universe') return { ok: false, reason: 'unknown_call' };
+  if (!reservation && payer.kind === 'universe') return { ok: false, reason: 'unknown_call' };
   const cost = facts.costMicros === null ? null : Math.max(0, Math.min(MAX_MICROS, Math.round(facts.costMicros)));
-  const paidByOther = facts.payer.kind === 'person';
+  const paidByOther = payer.kind === 'person';
   const eventId = `computer:${job.id}:call:${callId}`;
   // A call can cost more than the room held for it (the room is an upper reading made before the call; the price is known after). It cannot be
   // taken back, so it is written as it was, said as an overrun beside the figure, and counted from then on: it comes off the person's allowance
@@ -489,7 +579,7 @@ export async function settleModelCall(jobId: string, callId: string, facts: Call
   if (overrun > 0) console.warn(`[Computer] A model call cost ${overrun} millionths of a dollar more than the room held for it`);
   // A call that reports after its job failed on our side is written against nobody from the start (a call on the owner's own key is not the person's to give back)
   // ...and only a call of the job's last stretch: one authorized before the job was paused stays the person's, whenever it reports
-  const givenBack = !paidByOther && givenBackJob(job.status, job.endedBy) && (await callInLastStretch(job.id, callId));
+  const givenBack = !paidByOther && (facts.ours === true || (givenBackJob(job.status, job.endedBy) && (await callInLastStretch(job.id, callId))));
   const givenBackDetail = givenBack ? { givenBack: true, forPersonId: job.personId } : {};
   const reportedDetail = { ...(facts.tokens ? { tokens: facts.tokens } : {}), ...(facts.cutShort ? { cutShort: true } : {}), ...(overrun > 0 ? { overrunMicros: overrun } : {}), ...givenBackDetail };
   // Credit given on purpose (a gift for computers) is drawn first, before the event is written, so the allowance never counts what credit paid:
@@ -505,7 +595,7 @@ export async function settleModelCall(jobId: string, callId: string, facts: Call
     botId: job.botId,
     brick: true,
     payerKind: paidByOther ? 'person' : 'universe',
-    payerPersonId: facts.payer.kind === 'person' ? facts.payer.personId : null,
+    payerPersonId: payer.kind === 'person' ? payer.personId : null,
     route: facts.route,
     jobId: job.id,
     quantity: 1,

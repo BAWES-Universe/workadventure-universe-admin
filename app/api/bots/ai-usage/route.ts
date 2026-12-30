@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
@@ -9,6 +9,19 @@ import { recordModelCall } from '@/lib/meter';
 import { runOfBrick } from '@/lib/brick-items';
 import { workUsage } from '@/lib/brick-work-usage';
 import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
+
+/** The report key of the reply to one message of one Brick: the same message is the same key, so it is counted once. */
+function replyKey(botId: string, messageId: string): string {
+  const hex = createHash('sha256').update(`${botId}\n${messageId}`).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/** The job a reply says it is part of, when it is that person's on that Brick (the bot server's word is checked, never trusted). */
+async function jobOfReply(botId: string, personId: string | null, jobId: unknown): Promise<string | null> {
+  if (!personId || typeof jobId !== 'string' || !jobId || jobId.length > 64) return null;
+  const job = await prisma.computerJob.findFirst({ where: { id: jobId, botId, personId, hands: true }, select: { id: true } }).catch(() => null);
+  return job?.id ?? null;
+}
 
 /**
  * POST /api/bots/ai-usage
@@ -41,6 +54,12 @@ export async function POST(request: NextRequest) {
       imageRead = false,
       eventId: clientEventId = null,
       runId: sentRunId = null,
+      // A call that is part of answering and not the answer (the Brick's loop books each call as it ends): cost and tokens, never a reply
+      notReply = false,
+      // The message this row is the reply to. One reply a message: the same message reported twice is one row
+      replyTo = null,
+      // The computer job that message is part of, for a Brick that works on its computer
+      jobId: sentJobId = null,
     } = body;
     workCall = typeof sentRunId === 'string' && sentRunId.startsWith('work:');
 
@@ -90,7 +109,16 @@ export async function POST(request: NextRequest) {
 
     // This report's own id, made here and never taken from the request: every write of this report carries it, so a write that meets the row an
     // earlier write of the same report left (its commit went through and only the answer was lost) is told so by the database, exactly
-    const reportKey = work?.reportKey ?? randomUUID();
+    // A reply's report names the message it answers, so a report of the same message again (a bot server that restarted) meets the same row
+    // So does the report of one call that is part of answering, which the bot server sends again under the same id when it may not have arrived
+    // A card run's report has the key its card gives it
+    const reportKey =
+      work?.reportKey ??
+      (typeof replyTo === 'string' && replyTo && notReply !== true
+        ? replyKey(botId, replyTo)
+        : notReply === true && typeof clientEventId === 'string' && clientEventId
+          ? replyKey(botId, `call:${clientEventId}`)
+          : randomUUID());
     const saving = (async () => {
       // A model call a goal or task made is the usage of the Brick's owner whoever the bot server names (it may name nobody), so it is
       // always counted in their window and against the share goals and tasks may use. Looked up here, with the write, so a failed lookup is
@@ -124,7 +152,9 @@ export async function POST(request: NextRequest) {
         talkedPersonId: person.personId,
         talkedGuest: person.guest,
         // A greeting the bot made on its own: still the payer's usage, never counted against the person it greeted
-        greeting: greeting === true && !image,
+        // ...and a call that is part of answering is marked the same way, so no reply count takes it for a reply
+        greeting: (greeting === true || notReply === true) && !image,
+        notReply: notReply === true && !image,
         // A look at an image (see above): Universe pays for it and it is the person's use, but it is never counted as a reply anywhere
         imageRead: image,
         // The run of a goal or task the call was made for (game #2002), kept only as the bot server's word for it
@@ -152,7 +182,8 @@ export async function POST(request: NextRequest) {
           // counts and the books. Written without the lock, a reservation running at that moment may miss it for that one hold. If the failure
           // came after the first write was committed (the answer to the commit was lost), this write meets the row's report key and answers with
           // the row that is there: the reply is in the counts once, exactly, whether or not anything could be looked up.
-          console.error('Could not write a reply row under the speech lock, writing it without:', err);
+          // A reply already reported (the same message twice) is not a lock problem: the row that is there is read below
+          if ((err as { code?: string } | null)?.code !== 'P2002') console.error('Could not write a reply row under the speech lock, writing it without:', err);
         }
       }
       try {
@@ -190,6 +221,7 @@ export async function POST(request: NextRequest) {
           // The run the call was made for, in the books only when it is one of this Brick's own (the bot server's word is checked, never trusted)
           runKey: row.brickRunId,
           runId: work?.id ?? await runOfBrick(botId, row.brickRunId),
+          replyFor: typeof replyTo === 'string' && replyTo && notReply !== true ? await jobOfReply(botId, row.talkedPersonId, sentJobId) : null,
         }),
       );
     if (work) {

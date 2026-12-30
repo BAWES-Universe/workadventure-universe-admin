@@ -153,6 +153,8 @@ function lineOf(text: string): VisitLine | StateLine | null {
   const method = typeof entry.m === 'string' && /^[A-Z]{3,8}$/.test(entry.m) ? entry.m : null;
   const count = entry.n === undefined ? 1 : num(entry.n);
   if (!host || !path || !method || !count) return null;
+  // The Brick looking at a page it made, served to the computer's own browser from the computer itself: nowhere the browser went
+  if (/^127\.0\.0\.1(:\d+)?$/.test(host) && path.startsWith('/.universe-check/')) return null;
   return { kind: entry.k, at, method, host, path, count: Math.min(count, 1_000_000), failed: entry.f === 1, form: entry.k === 'post' && entry.form === 1 };
 }
 

@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { requireServiceToken } from '@/lib/service-tokens';
-import { sweepComputers } from '@/lib/computer';
+import { moveOldJobs, sweepComputers } from '@/lib/computer';
+import { HANDS_HEADER } from '@/lib/computer-hands';
 import { sweepPausedSignIns } from '@/lib/computer-browser-profile';
 
 export const runtime = 'nodejs';
@@ -19,6 +20,8 @@ export async function POST(request: NextRequest) {
     // The two are isolated: a transient failure of the main sweep (a query that rejects) must not stop the cleanup of sign-ins kept too long on awake machines. The main sweep's failure is still the answer (500)
     let swept: Awaited<ReturnType<typeof sweepComputers>> | null = null;
     let failure: unknown = null;
+    // A bot server whose Bricks do the work themselves says so: jobs left from the agent way are moved first, before the sweep could start one
+    if (request.headers.get(HANDS_HEADER) === '1') await moveOldJobs().catch((error) => Sentry.captureException(error, { tags: { area: 'computer' } }));
     try {
       swept = await sweepComputers();
     } catch (error) {

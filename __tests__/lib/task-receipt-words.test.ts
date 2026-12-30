@@ -1,4 +1,4 @@
-import { actionWords, appLabel, dollars, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, OUTCOME_WORDS, outcomeNote, REACHED_WORDS, outcomeTextOf, SETTLEMENT_PENDING, STILL_CHECKING, STOPPED_AT_RULE, UNREACHABLE_WORDS } from '@/lib/task-receipt-words';
+import { actionWords, appLabel, dollars, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, OUTCOME_WORDS, outcomeNote, outcomeNoteSay, stopSayOf, REACHED_WORDS, outcomeTextOf, SETTLEMENT_PENDING, STILL_CHECKING, STOPPED_AT_RULE, UNREACHABLE_WORDS } from '@/lib/task-receipt-words';
 
 describe('the words for how a task came to end (mock M2)', () => {
   it('names the outcomes as the mock does, and the two it did not have: a task that did not finish but took something, and one nobody could confirm', () => {
@@ -184,5 +184,35 @@ describe('the search Apps', () => {
     const { instantCatalog } = require('@/lib/instant/values');
     expect(instantCatalog().length).toBeGreaterThan(0);
     for (const { toolkit } of instantCatalog()) expect(isSearchToolkit(toolkit)).toBe(true);
+  });
+});
+
+describe('what is sent beside the English, for a page to word it in the reader’s language', () => {
+  const all = [{ outcome: 'worked' as const, label: 'gmail' }, { outcome: 'failed' as const, label: 'exa' }];
+
+  it('says which of our stops a stopped headline is, and that the time came back when it did', () => {
+    expect(stopSayOf('stopped', { stoppedBy: 'person' })).toEqual({ stoppedBy: 'person' });
+    expect(stopSayOf('stopped', { stoppedBy: 'updated', givenBack: true })).toEqual({ stoppedBy: 'updated', givenBack: true });
+    expect(stopSayOf('stopped', { stoppedBy: 'person', givenBack: true })).toEqual({ stoppedBy: 'person' });
+    expect(stopSayOf('stopped', { stoppedBy: 'toString' })).toBeNull();
+    expect(stopSayOf('failed', { stoppedBy: 'person' })).toBeNull();
+  });
+
+  it('gives each sentence under a receipt as the same pieces, in the same order, with their numbers', () => {
+    const facts = { job: 'stopped' as const, computerMicros: 20_000, stoppedBy: 'person', appCharges: [{ label: 'gmail', micros: 9_000 }] };
+    expect(outcomeNote('partial', all, facts)).toBe('One step worked and two didn’t. You stopped the computer. Computer time used $0.02. Gmail charged $0.009. Exa charged $0.');
+    expect(outcomeNoteSay('partial', all, facts)).toEqual([
+      { s: 'steps', worked: 1, failed: 2, unknown: 0 },
+      { s: 'stopped_person' },
+      { s: 'computer_used', micros: 20_000 },
+      { s: 'app_charged', apps: ['Gmail'], micros: 9_000 },
+      { s: 'app_charged', apps: ['Exa'], micros: 0 },
+    ]);
+    expect(outcomeNoteSay('unconfirmed', [{ outcome: 'unknown', label: 'exa' }], { holdPending: true })).toEqual([{ s: 'unconfirmed', apps: ['Exa'] }, { s: 'releasing_hold' }]);
+  });
+
+  it('has nothing to say where there is no sentence', () => {
+    expect(outcomeNoteSay('done', [])).toBeNull();
+    expect(outcomeNoteSay('refunded', [])).toBeNull();
   });
 });

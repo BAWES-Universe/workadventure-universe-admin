@@ -37,7 +37,7 @@ export type LimitPaused = 'paused' | 'not';
  * (none: a worker that knows no epoch, good only for a job nobody claimed). `not`: nothing changed (another owner, a key that ended, a kept intent or cutoff, a job already paused or over): only the call is
  * refused. It never ends the job (the month and a limit only ever pause). Never throws.
  */
-export async function pauseForLimit(jobId: string, why: 'allowance' | 'rule', now: Date = new Date(), from?: { epoch: number; tokenId: string }, blocked?: { kind: 'call' | 'renewal'; micros: number }): Promise<LimitPaused> {
+export async function pauseForLimit(jobId: string, why: 'allowance' | 'rule', now: Date = new Date(), from?: { epoch: number; /** None: the caller holds no key of the machine (a job the Brick does itself). */ tokenId?: string }, blocked?: { kind: 'call' | 'renewal'; micros: number }): Promise<LimitPaused> {
   try {
     const first = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { botId: true } });
     if (!first) return 'not';

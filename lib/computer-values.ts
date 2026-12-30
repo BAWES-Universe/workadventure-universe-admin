@@ -36,7 +36,7 @@ export type QueuedFor = (typeof QUEUED_FOR)[number];
 export const NOT_PAUSED = { OR: [{ queuedFor: null }, { queuedFor: { not: 'paused' } }] };
 
 /** Why a job stopped before it finished. `unanswered`: it waited for a person to take over and nobody did within the wait a super admin set. `rule`: a rule the person said in chat (no more than $1 a month, only my own accounts) did not let it take more room. */
-export const ENDED_BY = ['person', 'allowance', 'pool', 'off', 'deleted', 'error', 'unanswered', 'rule'] as const;
+export const ENDED_BY = ['person', 'allowance', 'pool', 'off', 'deleted', 'error', 'unanswered', 'rule', 'updated'] as const;
 export type EndedBy = (typeof ENDED_BY)[number];
 
 /**
@@ -50,10 +50,13 @@ export type FinishCause = (typeof FINISH_CAUSES)[number];
 /**
  * A job that ended on our side, so none of what it ran is the person's: Orbit itself saw it break (the machine would not start or could
  * not be reached, the worker was lost and its room lapsed) or the runner said the cause was ours. Those are written `ended_by = 'error'`. A job our own pool or envelope cut off mid-run (`ended_by = 'pool'`) is ours too, and kept as `pool` so the person is told it was our computers that were busy.
+ * So is a job we stopped to move it to the way the Brick works now (`updated`, `moveOldJobs`).
  * A failure the runner reports without that cause (the agent gave up, the turn cap) is `failed` with no ending, and is the person's.
  * The books and Activity both ask this, so the two cannot disagree.
  */
-export const givenBackJob = (status: string, endedBy: string | null | undefined): boolean => (status === 'failed' || status === 'stopped') && (endedBy === 'error' || endedBy === 'pool');
+export const OUR_ENDINGS = ['error', 'pool', 'updated'] as const;
+export const ourEnding = (endedBy: string | null | undefined): boolean => (OUR_ENDINGS as readonly string[]).includes(endedBy ?? '');
+export const givenBackJob = (status: string, endedBy: string | null | undefined): boolean => (status === 'failed' || status === 'stopped') && ourEnding(endedBy);
 
 /**
  * "Try again" of an ended job carries on in that job's agent conversation (piece 8) only after an ending that was not the person's own doing: a failure that was ours (`error`), our pool or envelope
@@ -115,6 +118,23 @@ export function costOfSeconds(seconds: number, microsPerMinute: number | null): 
 export function roomFor(minutes: number, microsPerMinute: number | null): number {
   return Math.max(1, Math.ceil(minutes * (microsPerMinute ?? 0)));
 }
+
+/**
+ * Up to when the current stretch of a job counts: now, or the moment a job the Brick does itself started waiting for its person's
+ * answer (a yes, a question). Waiting for an answer is not use of the computer. An `answerWaitSince` from before the stretch began is a
+ * finished wait's leftover and changes nothing.
+ */
+export function countedTo(job: { stretchStarted: Date | null; answerWaitSince?: Date | null }, now: Date): Date {
+  const since = job.answerWaitSince;
+  return since && job.stretchStarted && since >= job.stretchStarted && since < now ? since : now;
+}
+
+/**
+ * The seconds of a wait for the person still open as the current stretch is banked: added to the job's `waitedSeconds`, which Usage says as "Waiting for you".
+ * Only a wait that is theirs to end (a yes card, a hand over): the rest after a piece of work, or minutes the model was down, are not counted either, but nobody waited for them.
+ */
+export const waitedIn = (job: { stretchStarted: Date | null; answerWaitSince?: Date | null; answerWaitAsked?: boolean }, now: Date): number =>
+  job.answerWaitAsked ? Math.round((now.getTime() - countedTo(job, now).getTime()) / 1000) : 0;
 
 /** The longest one cold-storage run (a pack-away, a proof, a drill) may last: a run still open after this long was stopped with its server, and is closed at this length. */
 export const COLD_RUN_MAX_MS = 6 * 60 * 60 * 1000;

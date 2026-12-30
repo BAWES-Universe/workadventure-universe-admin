@@ -172,6 +172,8 @@ export interface ModelCallFacts {
   runKey?: string | null;
   /** That run, once checked to be this Brick's own: only this goes in the event's detail. Empty when it was not checked or could not be (a lookup that failed once). */
   runId?: string | null;
+  /** The computer job the replied message is part of, once checked to be that person's on that Brick: Usage counts it on that piece of work. */
+  replyFor?: string | null;
 }
 
 /**
@@ -193,12 +195,12 @@ function eventIdOf(facts: ModelCallFacts): string {
       : `ai-usage:${facts.usageRowId}`;
 }
 
-/** Adds the run to a stored event that has none (and only then): nothing else about the event changes. */
-async function addRunTo(eventId: string, runId: string, db: Pick<typeof prisma, 'meterEvent'>): Promise<void> {
+/** Adds the run, or the job a reply is part of, to a stored event that has none (and only then): nothing else about the event changes. */
+async function addTo(eventId: string, key: 'runId' | 'replyFor', value: string, db: Pick<typeof prisma, 'meterEvent'>): Promise<void> {
   const first = await db.meterEvent.findUnique({ where: { eventId }, select: { detail: true } });
   const detail = first?.detail;
-  if (!detail || typeof detail !== 'object' || Array.isArray(detail) || (detail as Record<string, unknown>).runId) return;
-  await db.meterEvent.updateMany({ where: { eventId }, data: { detail: { ...(detail as Record<string, Prisma.InputJsonValue>), runId } } });
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail) || (detail as Record<string, unknown>)[key]) return;
+  await db.meterEvent.updateMany({ where: { eventId }, data: { detail: { ...(detail as Record<string, Prisma.InputJsonValue>), [key]: value } } });
 }
 
 /**
@@ -242,6 +244,7 @@ export async function recordModelCall(facts: ModelCallFacts, db: Db & Pick<typeo
           greeting: facts.greeting,
           imageRead: facts.imageRead === true,
           ...(facts.runId ? { runId: facts.runId } : {}),
+          ...(facts.replyFor ? { replyFor: facts.replyFor } : {}),
           // Attributed to a Brick's owner because nobody talked to it: today's reply counts have no person for these, so shadow checks leave them out
           byOwner: !facts.talkedPersonId && personId !== null,
           tokensUsed: facts.tokensUsed,
@@ -252,7 +255,9 @@ export async function recordModelCall(facts: ModelCallFacts, db: Db & Pick<typeo
     );
     // A retried report that carries the run the first one could not name: the stored event keeps its identity and figures and only
     // gains the run, so the task's receipt finds it (receipts attach a run's events by the run id in the detail)
-    if (!recorded.recorded && !recorded.conflict && facts.runId) await addRunTo(eventIdOf(facts), facts.runId, db);
+    if (!recorded.recorded && !recorded.conflict && facts.runId) await addTo(eventIdOf(facts), 'runId', facts.runId, db);
+    // The same for a message reported again once the work it started had its job
+    if (!recorded.recorded && !recorded.conflict && facts.replyFor) await addTo(eventIdOf(facts), 'replyFor', facts.replyFor, db);
     return recorded;
   } catch (error) {
     console.error('[Meter] Could not record a model call:', error instanceof Error ? error.message : 'unknown');

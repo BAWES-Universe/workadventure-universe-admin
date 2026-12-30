@@ -51,11 +51,11 @@ const addTo = (split: Split, channel: string | null, n: number) => {
 };
 
 /**
- * How many replies a bot has given since the start, counted as the Usage tab counts them: greetings too, but not a reply that failed or a
+ * How many replies a bot has given since the start, counted as the Usage tab counts them: greetings too, but not a reply that failed, a call that is part of answering, or a
  * look at an image. The tabs that hide a bot's chats say this number and point to Usage.
  */
 export function repliesSoFar(botId: string): Promise<number> {
-  return prisma.botsAiUsage.count({ where: { botId, error: false, imageRead: false } });
+  return prisma.botsAiUsage.count({ where: { botId, error: false, imageRead: false, notReply: false } });
 }
 
 export function readTimeZone(value: string | null): string {
@@ -98,7 +98,8 @@ export async function botUsageReport(
              "channel", "talked_person_id" AS person_id, "talked_guest" AS guest,
              CASE WHEN "talked_guest" THEN "talked_user_id" END AS guest_id,
              "provider_id", "key_owner_id",
-             (count(*) FILTER (WHERE "error" = false))::int AS replies,
+             -- A call that is part of answering adds its tokens and cost, and is not a reply; neither is a failed one
+             (count(*) FILTER (WHERE "error" = false AND NOT "not_reply"))::int AS replies,
              coalesce(sum("tokens_used") FILTER (WHERE "error" = false OR "key_owner_id" IS NOT NULL), 0)::float8 AS tokens,
              sum("cost_micros") FILTER (WHERE "cost_basis" IN (${Prisma.join(PRICED)}))::float8 AS cost_micros,
              sum("cost_micros") FILTER (WHERE "cost_basis" = 'estimated')::float8 AS estimate_micros,

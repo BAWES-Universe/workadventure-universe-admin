@@ -173,11 +173,12 @@ run x11vnc x11vnc -display :99 -rfbport 5900 -localhost -forever -shared -nopw -
 run websockify websockify --web /usr/share/novnc 6901 127.0.0.1:5900
 # The browser always starts on Home: this runs again after every clean-up and every restart of the browser, so every job starts on it. A machine whose Home file is
 # missing still opens on a small page of ours (never a blank tab)
+# --force-dark-mode: the browser's own bars are dark like the rest of Universe, and a website that has a dark look shows it
 HOME_URL="file://__HOME_PAGE_PATH__"
 [ -f "__HOME_PAGE_PATH__" ] || HOME_URL="__HOME_FALLBACK_URL__"
 if ! pgrep -x chromium >/dev/null 2>&1; then
   nohup setsid chromium --user-data-dir="$HOME_DIR/.config/universe-chromium" --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
-    --no-sandbox --test-type --disable-dev-shm-usage --no-first-run --no-default-browser-check --hide-crash-restore-bubble --start-maximized \
+    --no-sandbox --test-type --disable-dev-shm-usage --no-first-run --no-default-browser-check --hide-crash-restore-bubble --start-maximized --force-dark-mode \
     --window-position=0,0 --window-size="$WIDTH,$HEIGHT" "$HOME_URL" >>"$LOGS/chromium.log" 2>&1 </dev/null &
 fi
 if ! pgrep -f universe-proxy >/dev/null 2>&1; then
