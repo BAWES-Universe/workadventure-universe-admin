@@ -5,7 +5,7 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { readUsagePriceFacts } from '@/lib/ai-usage-cost';
 import { readUsageChannel, resolveUsagePerson } from '@/lib/usage-person';
-import { recordModelCall } from '@/lib/meter';
+import { recordModelCall, runCallEventId } from '@/lib/meter';
 import { runOfBrick } from '@/lib/brick-items';
 import { taskReportKey, workUsage } from '@/lib/brick-work-usage';
 import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
@@ -141,8 +141,34 @@ export async function POST(request: NextRequest) {
         brickRunId: work?.id ?? (typeof sentRunId === 'string' && sentRunId ? sentRunId.slice(0, 36) : null),
         reportKey,
       };
-      const insert = async (db: Pick<typeof prisma, 'botsAiUsage'>) => {
+      // A named call may have been taken by an Orbit from before it had a key of its own, which wrote its row under a random one.
+      // The books know the call by its bot, run and call id. A row the books never got has only the report's figures, which a
+      // report sent again repeats; a row the books hold under another call is that call's, not this one's
+      const firstTaken = async (db: Pick<typeof prisma, 'botsAiUsage' | 'meterEvent'>) => {
+        const eventId = runCallEventId(botId, data.brickRunId!, (clientEventId as string).slice(0, 200));
+        const event = await db.meterEvent.findUnique({ where: { eventId }, select: { sourceRef: true } });
+        const rowId = event?.sourceRef?.match(/^bots_ai_usage:(\d+)$/)?.[1];
+        if (rowId) return db.botsAiUsage.findUnique({ where: { id: Number(rowId) } });
+        if (!timestamp) return null;
+        const alike = await db.botsAiUsage.findMany({
+          where: {
+            botId, channel: 'task', brickRunId: data.brickRunId, timestamp: data.timestamp,
+            tokensUsed: data.tokensUsed, latency: data.latency,
+            inputTokens: facts?.inputTokens ?? null, outputTokens: facts?.outputTokens ?? null, costMicros: facts?.costMicros ?? null,
+          },
+        });
+        for (const row of alike) {
+          if (row.reportKey?.startsWith('t-') || row.reportKey?.startsWith('w')) continue;
+          if (!(await db.meterEvent.findFirst({ where: { sourceRef: `bots_ai_usage:${row.id}` }, select: { id: true } }))) return row;
+        }
+        return null;
+      };
+      const insert = async (db: Pick<typeof prisma, 'botsAiUsage' | 'meterEvent'>) => {
         if (!onceKey) return db.botsAiUsage.create({ data });
+        if (namedCall) {
+          const first = await firstTaken(db);
+          if (first) return first;
+        }
         // ON CONFLICT avoids aborting the transaction if the same report arrived concurrently.
         // Read back the original figures so a replay always copies that same row to the meter.
         await db.botsAiUsage.createMany({ data: [data], skipDuplicates: true });

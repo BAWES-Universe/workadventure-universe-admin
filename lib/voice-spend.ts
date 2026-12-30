@@ -70,8 +70,9 @@ export async function settleVoiceCall(period: string, maximumMicros: number, act
 export async function cancelVoiceCall(period: string, maximumMicros: number, eventId: string, db: typeof prisma = prisma): Promise<void> {
   try {
     await db.$transaction(async (tx) => {
-      const line = await tx.meterEvent.findUnique({ where: { eventId }, select: { detail: true } });
-      // Once: a line already cancelled has already given its amount back
+      // Once: a line already cancelled has already given its amount back. Its row is held while it is read, so a second cancel at
+      // the same moment waits and then reads it as cancelled
+      const [line] = await tx.$queryRaw<{ detail: unknown }[]>`SELECT "detail" FROM "meter_events" WHERE "event_id" = ${eventId} FOR UPDATE`;
       const detail = (line?.detail ?? {}) as Record<string, string | boolean>;
       if (!line || detail.cancelled) return;
       await tx.meterEvent.update({ where: { eventId }, data: { quantity: 0, costMicros: 0, basis: 'measured', detail: { ...detail, cancelled: true } } });

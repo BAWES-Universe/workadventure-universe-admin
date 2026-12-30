@@ -62,6 +62,17 @@ run('the voice check books, in a real database', () => {
     expect([Number(line.quantity), Number(line.costMicros), line.detail]).toEqual([0, 0, { slot: 'voice-check', source: 'live', cancelled: true }]);
   });
 
+  it('gives it back once when two cancels arrive at the same moment, and nothing of another call', async () => {
+    const sent = await reserveVoiceCall(call, NOW);
+    if (sent.status !== 'ok') throw new Error('not booked');
+    for (let round = 0; round < 5; round += 1) {
+      const unsent = await reserveVoiceCall(call, NOW);
+      if (unsent.status !== 'ok') throw new Error('not booked');
+      await Promise.all([1, 2, 3].map(() => cancelVoiceCall(unsent.period, 10, unsent.eventId)));
+      expect((await readMonth(prisma)).spentMicros).toBe(10);
+    }
+  });
+
   it('starts at the standard per-minute number while none is typed, and takes a typed one', async () => {
     await prisma.voiceCallCount.create({ data: { windowStart: new Date('2031-06-15T12:00:00Z'), count: VOICE_CALLS_PER_MINUTE - 1 } });
     expect(await status()).toBe('ok');
