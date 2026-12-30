@@ -27,6 +27,26 @@ export function entry(item: Selection, reviewReplacement = false) {
   return { kind, subjectId, version, title, listingId, epoch, artifactKind, makerName, makerHandle, brickName, reviewReplacement, unavailable: false };
 }
 
+/** A signed-in viewer's own stars go with a list, so the game asks nothing more for each card. A guest gets none. */
+export async function withStars<T extends { kind: string; subjectId: string }>(tx: Tx, viewer: Viewer, items: T[]): Promise<(T & { starred?: boolean })[]> {
+  const { signedIn, identifier } = viewer.person;
+  if (!signedIn || !identifier || !items.length) return items;
+  const users = await tx.user.findMany({ where: { isGuest: false, OR: [{ uuid: identifier }, { email: identifier }] }, select: { id: true } });
+  if (users.length !== 1) return items;
+  const userId = users[0].id;
+  const ids = (kind: Ref['kind']) => items.filter(item => item.kind === kind).map(item => item.subjectId);
+  const named = (kind: string, subjectId: string) => kind + ':' + subjectId;
+  const [pages, templates] = await Promise.all([
+    tx.artifactStar.findMany({ where: { userId, artifactId: { in: ids('artifact') } }, select: { artifactId: true } }),
+    tx.brickTemplateStar.findMany({ where: { userId, templateId: { in: ids('brick_template') } }, select: { templateId: true } }),
+  ]);
+  const starred = new Set([
+    ...pages.map(star => named('artifact', star.artifactId)),
+    ...templates.map(star => named('brick_template', star.templateId)),
+  ]);
+  return items.map(item => ({ ...item, starred: starred.has(named(item.kind, item.subjectId)) }));
+}
+
 export function missing(item: Choice, reviewReplacement: boolean) {
   return {
     kind: item.kind, subjectId: item.subjectId, version: item.version, title: '', listingId: null, epoch: null,

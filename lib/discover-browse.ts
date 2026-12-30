@@ -29,7 +29,7 @@ export async function hasMakerTables(db: Reader = prisma): Promise<boolean> {
     SELECT to_regclass('discover_makers') IS NOT NULL
        AND to_regclass('discover_collections') IS NOT NULL
        AND to_regclass('discover_collection_entries') IS NOT NULL AS present`);
-  return row.present;
+  return !!row?.present;
 }
 
 /**

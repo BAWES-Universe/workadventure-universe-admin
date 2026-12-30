@@ -8,6 +8,7 @@ import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ensurePicture, PICTURE_KEY, pictureKeyFor } from '@/lib/artifact-picture';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { retryOnDeadlock } from '@/lib/deadlock';
+import { publicMakerCredit } from '@/lib/discover-credit';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { recordPublish, wasShown, zoneOf, type PublishEvent } from '@/lib/daily-publishing/record';
 import { keepTies, reconcileWork } from '@/lib/daily-publishing/reconcile';
@@ -143,6 +144,8 @@ export interface ArtifactView {
   makerName: string;
   /** The person who asked for it; null for a guest's. */
   owner: { name: string | null } | null;
+  /** Set for someone outside when the maker has no public name: the client says "A Universe member" in their language. */
+  anonymousMaker?: boolean;
   version: number;
   openScope: string;
   changeScope: string;
@@ -250,6 +253,16 @@ export interface MediaView {
   name: string;
   contentType: string;
   sizeBytes: number;
+}
+
+/**
+ * A view as someone outside reads it (not the owner, not in the chat: they see only what was published): the credit is the
+ * public one, never the account name or the Brick's own name. A guest's page has no owner and stays as it is.
+ */
+async function asSeenBy<T extends ArtifactView>(view: T, artifact: Pick<ArtifactRow, 'ownerId' | 'chatRef' | 'openScope' | 'makerBotId'>, asker: Asker): Promise<T> {
+  if (!artifact.ownerId || !seesPublishedOnly(artifact, asker)) return view;
+  const credit = await publicMakerCredit(artifact.ownerId, artifact.makerBotId);
+  return { ...view, owner: { name: credit.name }, makerName: credit.brickName, ...(credit.anonymous ? { anonymousMaker: true } : {}) };
 }
 
 export interface VersionView {
@@ -859,7 +872,7 @@ export async function readArtifact(input: ReadInput, ctx: Context = defaultConte
   // A bot reading what a link pointed it at reads what the owner published, like the person who sent it (game #2115)
   const shown = shownTo(artifact, asker, input.version);
   const row = await findShown(artifact, shown);
-  return { artifact: viewOf(artifact, shown), version: botVersionView(row, shown), content: await files.get(row.fileKey), hidden };
+  return { artifact: await asSeenBy(viewOf(artifact, shown), artifact, asker), version: botVersionView(row, shown), content: await files.get(row.fileKey), hidden };
 }
 
 /**
@@ -938,7 +951,7 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   const row = await findShown(artifact, shown);
   // Only its owner gets this far with a private one: the address is theirs, for this opening
   const pass = isJustYou(artifact) && who.userId ? await issuePass(artifact, who.userId, now) : null;
-  const view = viewOf(artifact, shown);
+  const view = await asSeenBy(viewOf(artifact, shown), artifact, who);
   // Its owner is told whether the published version is still there, so Share can offer to publish again if it is not
   if (view.published && isOwner(artifact, who)) view.published.available = !!(await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: artifact.id, number: view.published.version } }, select: { id: true } }));
   return { artifact: view, version: versionView(row, addressOf(artifact, row, files, pass), pass, shown), you: rightsOf(artifact, who, now) };
@@ -1617,6 +1630,8 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
   if (own) await reconcileWork(who.userId!, files, source.id);
   const row = await findShown(source, shown);
   const kind = source.kind as ArtifactKind;
+  // Someone outside takes only the public credit with them: the copy never carries the maker's Brick name
+  const { makerName } = await asSeenBy(viewOf(source, shown), source, who);
   const content = await files.get(row.fileKey);
   const { maxBytes, maxMediaBytes } = await limitsOf(ctx);
   checkContent(content, maxBytes);
@@ -1637,7 +1652,7 @@ export async function copyArtifact(id: string, viewer: Viewer, version?: number 
         id: copyId,
         ownerId: who.userId,
         makerBotId: source.makerBotId,
-        makerName: source.makerName,
+        makerName,
         title: shown.title,
         kind,
         copiedFromId: source.id,
@@ -1695,7 +1710,10 @@ export async function openByLink(id: string, ctx: Context = defaultContext(), ve
   // A link that names a version (a Discover card, which was approved at that version) opens that version or nothing: the version the link shows
   // is never swapped for it, and no other version is ever reachable this way. The same answer as any other link that is not available.
   if (version !== null && version !== shown.number) throw new ArtifactError('not_found', 404, 'No such artifact.');
-  return viewOfVersion(artifact, shown, await findShown(artifact, shown), files);
+  const view = await viewOfVersion(artifact, shown, await findShown(artifact, shown), files);
+  // Nobody is signed in here, so the page and its link preview say only the public credit
+  if (!artifact.ownerId) return view;
+  return { ...view, makerName: (await publicMakerCredit(artifact.ownerId, artifact.makerBotId)).brickName };
 }
 
 /**
@@ -2014,7 +2032,9 @@ export async function listChatArtifacts(viewer: Viewer, offset = 0, botId?: stri
     yours: who.userId !== null && artifact.ownerId === who.userId,
   });
   // Outside the chat, some are shown as published: they are listed by when they were published, so where one sits never tells that its draft changed
-  return who.inChat ? pageOf(where, offset, row) : pageOfAsShown(where, offset, who, row);
+  if (who.inChat) return pageOf(where, offset, row);
+  const page = await pageOfAsShown(where, offset, who, (artifact) => ({ artifact, view: row(artifact) }));
+  return { ...page, artifacts: await Promise.all(page.artifacts.map(({ artifact, view }) => asSeenBy(view, artifact, who))) };
 }
 
 /**
