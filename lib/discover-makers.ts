@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { publicPins } from '@/lib/daily-publishing/read';
 import { activeAccount, description, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
-import { entry, listed } from './discover-selection';
+import { entry, listed, withStars } from './discover-selection';
 import { publicCollections } from './discover-collections';
 
 // github.com/shinnn/github-username-regex documents GitHub's single internal
@@ -44,7 +44,7 @@ const safePicture = (layer: string) => {
   try { return ['http:', 'https:'].includes(new URL(layer).protocol); } catch { return false; }
 };
 
-async function page(where: { handle: string } | { userId: string }, preview = false) {
+async function page(where: { handle: string } | { userId: string }, preview = false, viewer?: Viewer) {
   const profile = await prisma.discoverMaker.findUnique({ where, select: { userId: true, enabled: true } });
   if (!profile || (!preview && !profile.enabled)) unavailable();
   const { userId } = profile;
@@ -58,7 +58,7 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
     const items = (await listed(tx, { maker: userId })).map(item => entry({ ...item, makerName: live.name, makerHandle: live.handle }));
     const collections = await publicCollections(tx, { maker: userId });
     const pin = await pinFor(tx, userId);
-    return { ...live, picture: picture.filter(safePicture), items, collections, pin };
+    return { ...live, picture: picture.filter(safePicture), items: viewer ? await withStars(tx, viewer, items) : items, collections, pin };
   });
 }
 
@@ -72,14 +72,15 @@ export async function makers(viewer: Viewer, input: unknown) {
   const parsed = requests.safeParse(input);
   if (!parsed.success) invalid();
   const command = parsed.data;
-  if (command.action === 'get') return { maker: await page({ handle: command.handle }) };
+  if (command.action === 'get') return { maker: await page({ handle: command.handle }, false, viewer) };
   if (command.action === 'visit') {
     const matches = await prisma.user.findMany({ where: { isGuest: false, OR: [{ uuid: command.userId }, { id: command.userId }] }, select: { id: true } });
     if (matches.length !== 1) unavailable();
-    return { maker: await page({ userId: matches[0].id }) };
+    return { maker: await page({ userId: matches[0].id }, false, viewer) };
   }
   if (command.action === 'preview') {
     const userId = await prisma.$transaction(tx => signedIn(tx, viewer));
+    // The preview is what a visitor sees, so it carries nobody's stars
     return { maker: await page({ userId }, true) };
   }
   return prisma.$transaction(async tx => {
