@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionData, getSessionId } from '@/lib/auth-token';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { sessionClosed } from '@/lib/account/leaving-check';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { NOT_SYSTEM_USER, hiddenSystemOwnerId, notSystemRoom, notSystemUniverse, notSystemWorld, startRoomPath } from '@/lib/system-user';
 
@@ -36,7 +37,7 @@ export async function GET(request: NextRequest) {
   ] = await Promise.all([
     prisma.user.findUnique({
       where: { id: session.userId },
-      select: { id: true, uuid: true, email: true, name: true },
+      select: { id: true, uuid: true, email: true, name: true, sessionsEndedAt: true, accountDeletion: { select: { dueAt: true } } },
     }),
     prisma.universe.count({ where: notSystemUniverse(hidden) }),
     prisma.world.count({ where: notSystemWorld(hidden) }),
@@ -61,13 +62,22 @@ export async function GET(request: NextRequest) {
     prisma.membershipInvitation.count({ where: { invitedByUserId: session.userId } }),
   ]);
   if (!user) return NextResponse.json({ error: 'User not found' }, { status: 404 });
+  const { sessionsEndedAt, accountDeletion, ...account } = user;
+  // Asked to be deleted (Orbit #509): nothing of the shell is for them until they keep the account
+  if (sessionClosed(session, { sessionsEndedAt, accountDeletion })) {
+    // Signed in again since asking: the shell shows "Keep my account" and nothing else, rather than sending them to sign in
+    if (accountDeletion && !sessionClosed(session, { sessionsEndedAt })) {
+      return NextResponse.json({ error: 'This account is waiting to be deleted', leaving: { dueAt: accountDeletion.dueAt } }, { status: 403, headers: { 'Cache-Control': 'no-store' } });
+    }
+    return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
+  }
   // Your Woka, once for the whole shell: pages draw it from here instead of each asking again. It is decoration, so a
   // failure to read it costs nothing else.
   const woka = await wokaLayersFor(user.id).catch(() => []);
 
   const response = NextResponse.json({
     version: 1,
-    user: { ...user, tags: session.tags, isSuperAdmin: isSuperAdmin(user.email) },
+    user: { ...account, tags: session.tags, isSuperAdmin: isSuperAdmin(user.email) },
     woka,
     stats: {
       universes: Math.max(0, universes - (defaultUniverse ? 1 : 0)),

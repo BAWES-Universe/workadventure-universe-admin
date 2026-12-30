@@ -19,11 +19,14 @@ export async function GET(request: NextRequest) {
 
     const user = await prisma.user.findUnique({
       where: { id: session.userId },
-      select: { id: true, uuid: true, email: true, name: true },
+      select: { id: true, uuid: true, email: true, name: true, sessionsEndedAt: true, accountDeletion: { select: { dueAt: true } } },
     });
     if (!user) return response({ error: 'User not found' }, 404);
+    const { sessionsEndedAt, accountDeletion, ...account } = user;
+    if (sessionsEndedAt && session.createdAt < sessionsEndedAt.getTime()) return response({ error: 'Invalid or expired session' }, 401);
 
-    return response({ user: { ...user, tags: session.tags, isSuperAdmin: isSuperAdmin(user.email) } });
+    // `leaving`: this account waits to be deleted, and the only thing to show is "Keep my account" (Orbit #509)
+    return response({ user: { ...account, tags: session.tags, isSuperAdmin: isSuperAdmin(user.email) }, ...(accountDeletion ? { leaving: { dueAt: accountDeletion.dueAt } } : {}) });
   } catch (error) {
     console.error('[Auth Me] Failed:', error);
     return response({ error: 'Internal server error' }, 500);

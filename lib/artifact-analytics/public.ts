@@ -3,6 +3,7 @@ import { headers } from 'next/headers';
 import { userAgentFromString } from 'next/server';
 import { getSessionData } from '@/lib/auth-token';
 import { isSessionId } from '@/lib/session-store';
+import { sessionClosed } from '@/lib/account/leaving-check';
 import { isBotIdentifier } from '@/lib/bot-visitor';
 import { prisma } from '@/lib/db';
 import { afterAction, optedOut, recordArtifact } from './record';
@@ -30,8 +31,8 @@ async function publicViewer(artifactId: string, sessionId: string | null) {
   const guest = { viewer: 'guest', userId: null } as const;
   const session = sessionId && await getSessionData(sessionId);
   if (!session) return guest;
-  const user = await prisma.user.findUnique({ where: { id: session.userId }, select: { id: true, uuid: true, isGuest: true } });
-  if (!user) return guest;
+  const user = await prisma.user.findUnique({ where: { id: session.userId }, select: { id: true, uuid: true, isGuest: true, sessionsEndedAt: true, accountDeletion: { select: { userId: true } } } });
+  if (!user || sessionClosed(session, user)) return guest;
   if (isBotIdentifier(user.uuid)) return { viewer: 'brick', userId: null } as const;
   if (user.isGuest) return guest;
   const app = await prisma.artifact.findUnique({ where: { id: artifactId }, select: { ownerId: true } });

@@ -17,6 +17,9 @@ import { approvePairing, cancelPairing, confirmPairing, nameOnDevice, openPairin
 import { deviceByToken, issueChallenge, resolveSeat, signIn, verifyDeviceToken } from '@/lib/brick-device/tokens';
 import { changeDevice, disconnectDevice, listDevices } from '@/lib/brick-device/devices';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
+import { keepAccount, requestDeletion } from '@/lib/account/leaving';
+import { personRows } from '@/lib/account/file';
+import { personOf } from '@/lib/account/ids';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -683,5 +686,62 @@ run('linking a device to a person’s Bricks, in a real database', () => {
     expect(await who.press(started.deviceCode)).toMatchObject({ ok: true, linked: true });
     expect(await pairingStatus(owner, started.secret, new Date(Date.now() + 11 * 60_000))).toMatchObject({ ok: true, state: 'linked' });
   });
-});
 
+  it('asking to delete the account disconnects its devices at once, and keeping the account does not bring them back', async () => {
+    const owner = await person('rana');
+    const botId = await brick(owner.id);
+    const { who, linked, deviceId } = await link(owner, [botId]);
+    const waiting = device();
+    const started = await waiting.start();
+    await approve(owner, started, [botId]);
+
+    expect(await requestDeletion(owner.id, 'keep')).toMatchObject({ ok: true });
+    expect(await verifyDeviceToken(linked.token)).toMatchObject({ ok: false, status: 401 });
+    expect(await who.signIn()).toMatchObject({ ok: false, status: 401 });
+    expect(await waiting.press(started.deviceCode)).toMatchObject({ ok: false });
+    expect(await prisma.brickDevice.count({ where: { ownerId: owner.id, revokedAt: null } })).toBe(0);
+    expect(await prisma.brickDeviceEvent.count({ where: { deviceId, kind: 'disconnected' } })).toBe(1);
+
+    expect(await keepAccount(owner.id)).toBe(true);
+    expect(await verifyDeviceToken(linked.token)).toMatchObject({ ok: false, status: 401 });
+  });
+
+  it('a press while the account is leaving links nothing, also when the link was approved after the request', async () => {
+    const owner = await person('sami');
+    const botId = await brick(owner.id);
+    expect(await requestDeletion(owner.id, 'keep')).toMatchObject({ ok: true });
+    // The Bricks are only switched off, so the owner's side can still be walked by a request already under way
+    const who = device();
+    const started = await who.start();
+    await approve(owner, started, [botId]);
+    expect(await who.press(started.deviceCode)).toMatchObject({ ok: false });
+    expect(await prisma.brickDevice.count({ where: { ownerId: owner.id } })).toBe(0);
+  });
+
+  it('a press and a deletion request that arrive together leave no device connected', async () => {
+    for (let round = 0; round < 8; round += 1) {
+      const owner = await person(`tala${round}`);
+      const botId = await brick(owner.id);
+      const who = device();
+      const started = await who.start();
+      await approve(owner, started, [botId]);
+      const [pressed, asked] = await Promise.all([who.press(started.deviceCode), requestDeletion(owner.id, 'keep')]);
+      expect(asked).toMatchObject({ ok: true });
+      expect(await prisma.brickDevice.count({ where: { ownerId: owner.id, revokedAt: null } })).toBe(0);
+      if (pressed.ok && pressed.linked) expect(await verifyDeviceToken(pressed.token)).toMatchObject({ ok: false });
+    }
+  });
+
+  it('the data file holds their devices and nothing that would let anyone act as one', async () => {
+    const owner = await person('wafa');
+    const { deviceId } = await link(owner, [await brick(owner.id)]);
+    const tables = await personRows((await personOf(owner.id))!);
+    expect(tables.BrickDevice).toMatchObject([{ id: deviceId, name: 'Pocket Brick', model: 'Test Brick' }]);
+    expect(tables.BrickDeviceSeat).toHaveLength(1);
+    expect(tables.BrickDeviceEvent).toMatchObject([{ kind: 'linked' }]);
+    for (const column of ['publicKey', 'secretDigest', 'previousSecretDigest']) expect(tables.BrickDevice[0]).not.toHaveProperty(column);
+    expect(tables.BrickDeviceSeat[0]).not.toHaveProperty('id');
+    expect(tables.BrickDeviceToken).toBeUndefined();
+    expect(tables.BrickDevicePairing).toBeUndefined();
+  });
+});

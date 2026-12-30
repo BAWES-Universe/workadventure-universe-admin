@@ -1522,6 +1522,40 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.user.delete({ where: { id: account.id } });
   });
 
+  it.each([
+    ['an id made from their address', 'address' as const, 'list'],
+    ['their account’s own id', 'uuid' as const, 'list'],
+    ['an immediate save', 'address' as const, 'immediate'],
+  ])('writes nothing for a deleted account and still saves the people after them, under %s', async (_name, kind, how) => {
+    const t = randomUUID().slice(0, 8);
+    const gone = await prisma.user.create({ data: { uuid: `gone-${t}`, email: `gone-${t}@example.test`, name: 'Gone', isGuest: false } });
+    const ref = kind === 'address' ? storedPlayerId(gone.email!) : gone.uuid;
+    await prisma.user.delete({ where: { id: gone.id } });
+    const theirs = { userUuid: ref, userId: gone.id, isGuest: false, memories: memoryOf() };
+    const memories = [theirs, { userUuid: `after-${t}`, isGuest: true, memories: memoryOf() }];
+    const body = how === 'list' ? { memories } : { ...theirs, saveType: 'immediate', emotions: { mood: 1 }, memories };
+    await save(asCurrentBotServer(`/api/bots/memory/${melodyId}`, body), params(melodyId));
+    await settle();
+    expect(await rows(melodyId, ref)).toBeNull();
+    expect(await rows(melodyId, `after-${t}`)).not.toBeNull();
+    await prisma.botsMemory.deleteMany({ where: { botId: melodyId, userUuid: `after-${t}` } });
+  });
+
+  it.each([
+    ['in the list', (one: object) => ({ memories: [one] })],
+    ['in the list of an immediate save', (one: object) => ({ ...one, saveType: 'immediate', emotions: { mood: 1 }, memories: [one] })],
+    ['at the top of an immediate save', (one: object) => ({ ...one, saveType: 'immediate', emotions: { mood: 1 } })],
+  ])('answers a numbered save of a deleted account as done, so the bot server does not hold it for good: %s', async (_name, body) => {
+    const t = randomUUID().slice(0, 8);
+    const account = await prisma.user.create({ data: { uuid: `gone-${t}`, email: `gone-${t}@example.test`, name: 'Gone', isGuest: false } });
+    await prisma.user.delete({ where: { id: account.id } });
+    const theirs = { userUuid: account.uuid, userId: account.id, isGuest: false, memories: { ...memoryOf(), revision: 9000 } };
+    const answer = await (await save(asCurrentBotServer(`/api/bots/memory/${melodyId}`, body(theirs)), params(melodyId))).json();
+    await settle();
+    expect(answer.rows).toContainEqual({ userUuid: account.uuid, revision: 9000, committed: true });
+    expect(await rows(melodyId, account.uuid)).toBeNull();
+  });
+
   it('a manager’s Forget sent twice takes what arrived between the two', async () => {
     const saved = storedPlayerId(`double-${tag}@example.test`);
     const account = await prisma.user.create({ data: { uuid: `double-${tag}`, email: `double-${tag}@example.test`, name: 'Double', isGuest: false } });

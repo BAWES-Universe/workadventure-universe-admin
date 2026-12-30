@@ -50,3 +50,17 @@ export async function endDevice(tx: Db, deviceId: string, byUserId: string, kind
   await tx.brickDeviceEvent.create({ data: { deviceId, kind, byUserId, at: now } });
   return linkNumber;
 }
+
+/**
+ * Every device of one person, ended at once: the account is leaving. A link waiting for its press is ended too. Nothing
+ * here comes back with "Keep my account": a device is linked again instead.
+ */
+export async function endAllDevices(tx: Db, ownerId: string, now: Date): Promise<void> {
+  await tx.brickDevicePairing.updateMany({ where: { claimedById: ownerId, state: { in: ['claimed', 'approved'] } }, data: { state: 'ended' } });
+  const devices = await tx.brickDevice.findMany({ where: { ownerId, revokedAt: null }, select: { id: true }, orderBy: { id: 'asc' } });
+  for (const { id } of devices) {
+    await lockDevice(tx, id);
+    // Disconnected by its owner while this waited for the lock: nothing left to end
+    if (await tx.brickDevice.findFirst({ where: { id, ownerId, revokedAt: null }, select: { id: true } })) await endDevice(tx, id, ownerId, 'disconnected', now);
+  }
+}

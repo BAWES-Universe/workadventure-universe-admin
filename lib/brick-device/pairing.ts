@@ -185,7 +185,10 @@ export async function confirmPairing(
   const ownerId = pairing.claimedById;
   if (!ownerId) return deviceRefused;
   const done = await prisma.$transaction(async (tx) => {
-    // The Bricks first, then the key and the pairing: the order a Brick delete takes them in
+    // The person first, the row a deletion request holds from its start: of the two, one waits and sees what the other did
+    await tx.$queryRaw`SELECT 1 FROM "users" WHERE "id" = ${ownerId} FOR SHARE`;
+    if (await tx.accountDeletion.findUnique({ where: { userId: ownerId }, select: { userId: true } })) return null;
+    // The Bricks next, then the key and the pairing: the order a Brick delete takes them in
     const owned = await holdOwnBricks(tx, ownerId, pairing.botIds);
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-device-key:${pairing.publicKey}`}))`;
     // The row is held, so of two presses that arrive together one links and the other finds it spent

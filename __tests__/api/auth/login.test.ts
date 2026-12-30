@@ -4,6 +4,7 @@ import { validateAccessToken } from '@/lib/oidc';
 import { prisma } from '@/lib/db';
 
 jest.mock('@/lib/oidc', () => ({ validateAccessToken: jest.fn() }));
+jest.mock('@/lib/account/bans', () => ({ claimBans: jest.fn() }));
 jest.mock('@/lib/session-store', () => ({
   sessionStore: { createSession: jest.fn(async () => ({ sessionId: `orb_sess_v2_${'a'.repeat(64)}`, expiresAt: 123456 })) },
 }));

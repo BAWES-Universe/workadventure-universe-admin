@@ -88,10 +88,11 @@ export async function requireAdminSession(): Promise<{ userId: string }> {
 
   const user = await prisma.user.findUnique({
     where: { id: session.userId },
-    select: { id: true, email: true },
+    select: { id: true, email: true, sessionsEndedAt: true, accountDeletion: { select: { userId: true } } },
   });
 
-  if (!user) {
+  // Asked to be deleted (Orbit #509): signed in only to keep the account
+  if (!user || user.accountDeletion || (user.sessionsEndedAt && session.createdAt < user.sessionsEndedAt.getTime())) {
     throw new Error('Unauthorized');
   }
 

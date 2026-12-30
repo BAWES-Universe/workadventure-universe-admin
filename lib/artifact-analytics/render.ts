@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { Person } from '@/lib/artifact-service';
 import { getSessionData } from '@/lib/auth-token';
+import { sessionClosed } from '@/lib/account/leaving-check';
 import { isBotIdentifier } from '@/lib/bot-visitor';
 import { prisma } from '@/lib/db';
 import { derivedKey } from '@/lib/encryption';
@@ -112,10 +113,11 @@ async function accountOf(host: Host) {
   if (host.sessionId === null) return 'guest';
   const session = await getSessionData(host.sessionId);
   if (!session) return null; // An expired or revoked session is never downgraded to anonymous.
-  return prisma.user.findUnique({
+  const user = await prisma.user.findUnique({
     where: { id: session.userId },
-    select: { id: true, isGuest: true, email: true, uuid: true },
+    select: { id: true, isGuest: true, email: true, uuid: true, sessionsEndedAt: true, accountDeletion: { select: { userId: true } } },
   });
+  return user && sessionClosed(session, user) ? null : user;
 }
 
 /** The host supplies its current credentials anew. Only Orbit's single successful claim emits an event. */

@@ -461,7 +461,7 @@ function storedOf(row: StoredRow): StoredFile | null {
 }
 
 /** The rows that have a stored file known to be theirs. */
-const STORED = {
+export const STORED = {
   AND: [{ OR: [{ uploadProven: true }, { chatKind: 'dm', source: 'person' }] }, { OR: [{ bucket: { not: null }, fileId: { not: null } }, { url: { not: null } }] }],
 } satisfies Prisma.BotFileWhereInput;
 /** Of those, the ones made for a direct chat: the ones that also go when a row is forgotten or its days are up. */
@@ -576,6 +576,37 @@ export async function sentCopiesOf(tx: Prisma.TransactionClient, botId: string):
   const waiting = trashed.map((entry) => entry.row as unknown as StoredRow).filter((row) => row.source === 'person');
   const files = [...rows, ...waiting].flatMap((row) => storedOf({ ...row, botId }) ?? []);
   return () => queueSent(tx, files);
+}
+
+/**
+ * Deletes the file rows of an account being erased (`theirs` picks them, Orbit #509) and lists their stored files. With
+ * `everything` (they chose to erase what they sent), each file they sent goes wherever they sent it, as when they delete it
+ * themselves: it waits while another row still names it, and lists of what was shared nearby do not keep it. Otherwise only a
+ * file nobody but they ever saw goes: one of a direct chat that no other row and no nearby list names. A file a Brick made for
+ * them goes only that way, whichever they chose. Call it inside `inStoredDeletes`.
+ */
+export async function deleteErasedFileRows(tx: Prisma.TransactionClient, theirs: Prisma.BotFileWhereInput, everything: boolean): Promise<void> {
+  const rows = await tx.botFile.findMany({ where: { AND: [theirs, STORED] }, select: STORED_SELECT });
+  const sent: StoredFile[] = [];
+  const own: StoredFile[] = [];
+  for (const row of rows) {
+    const file = storedOf(row);
+    if (!file) continue;
+    if (everything && row.source === 'person') sent.push(file);
+    else if (row.chatKind === 'dm') own.push(file);
+  }
+  // Before their rows go: one of theirs in a nearby chat was seen by the others there too
+  const nearby = await namedNearby(tx, own.map((file) => file.fileId));
+  await tx.botFile.deleteMany({ where: theirs });
+  await queueSent(tx, sent);
+  // With their rows gone, what still names one is somebody else's
+  const alone: StoredFile[] = [];
+  for (let from = 0; from < own.length; from += STORED_PART) {
+    const part = own.slice(from, from + STORED_PART);
+    const named = await namedAmong(tx, part.map((file) => file.fileId));
+    alone.push(...part.filter((file) => !nearby.has(file.fileId) && !named.rows.has(file.fileId) && !named.lists.has(file.fileId)));
+  }
+  await queueUnnamed(tx, alone);
 }
 
 /** Which of these uploader ids a row of a nearby chat names, whichever bot's it is: by its id or at the end of its link. */

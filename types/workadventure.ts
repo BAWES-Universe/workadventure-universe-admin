@@ -192,9 +192,11 @@ export interface ErrorApiRetryData extends ErrorApiData {
   canRetryManual: boolean;
 }
 
-export interface ErrorApiRedirectData extends ErrorApiData {
+/** The game sends the person straight to `urlToRedirect` (its ErrorApiData schema asks for no title or code). */
+export interface ErrorApiRedirectData {
+  status: "error";
   type: "redirect";
-  redirectUrl: string;
+  urlToRedirect: string;
 }
 
 export interface ErrorApiUnauthorizedData extends ErrorApiData {

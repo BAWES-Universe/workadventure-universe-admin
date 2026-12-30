@@ -141,11 +141,8 @@ async function lockBotsToDelete(tx: Prisma.TransactionClient, what: DeletedWithB
  *
  * `what` says what is deleted, `remove` is the delete itself, run in that transaction.
  *
- * Nothing in Orbit deletes an account today. When something does, it goes through here too: the database takes the
- * account's universes (with their room bots) and its Bricks (game #1992, `{ ownerId }`) with it, and their chats
- * and memory would stay behind as above.
- * It must also call forgetReportWordsOf (lib/brick-reports.ts) with the account's User.uuid (the game's id for the person, never User.id):
- * the words that person sent with notes to the Universe team.
+ * Erasing an account (lib/account/erase.ts) goes through here for its universes, and purges its Bricks one by one: the
+ * database takes both with the account, and their chats and memory would stay behind as above.
  */
 export async function deleteWithBotData<T>(what: DeletedWithBots, remove: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
   // The turn with every delete of a stored file comes first, then the bots' rows: the order a purge and an added file take

@@ -8,6 +8,7 @@ import { AiKeysCard } from '../components/ai-keys-card';
 import { ActivitySection, PassportSection } from '../components/passport';
 import { ProfileCard } from '../components/profile-card';
 import { ArtifactsSection } from '../components/your-artifacts';
+import { YourAccount } from '../components/your-account';
 import { YourDevices } from '../components/your-devices';
 import styles from './you.module.css';
 
@@ -16,7 +17,8 @@ const ACTIVITY_SHOWN = 3;
 
 /**
  * You: your profile as others see it (edited in place), how your AI keys are doing, your devices, your passport, and your latest
- * activity with View all (Appearance, Sharing and Sign out live in the Orbit menu). Get started, your stars, universes
+ * activity with View all (Appearance, Sharing and Sign out live in the Orbit menu). Download my data and Delete my account
+ * are at its foot. Get started, your stars, universes
  * and memberships are on Orbit; finding new places is Space's job.
  */
 export default function YouPage() {
@@ -60,6 +62,7 @@ function You() {
       <ArtifactsSection limit={3} />
       <PassportSection small />
       <ActivitySection limit={ACTIVITY_SHOWN} />
+      <YourAccount />
     </div>
   );
 }

@@ -39,11 +39,11 @@ export function ListRow({ href, onClick, icon: Icon, leading, title, subtitle, t
         <span className="block truncate text-[15px] font-medium leading-tight">{title}</span>
         {subtitle && <span className="mt-0.5 block truncate text-xs text-muted-foreground">{subtitle}</span>}
       </span>
-      {trailing ?? (interactive && <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground/60" aria-hidden="true" />)}
+      {trailing ?? (interactive && <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground/60 rtl:-scale-x-100" aria-hidden="true" />)}
     </>
   );
   const classes = cn(
-    'flex w-full items-center gap-3 px-4 py-3 text-left transition-colors',
+    'flex w-full items-center gap-3 px-4 py-3 text-start transition-colors',
     interactive && 'active:bg-muted/70 hover:bg-muted/40',
     className,
   );

@@ -1,3 +1,4 @@
+import { GONE } from '@/lib/account/ids';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
@@ -118,7 +119,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         id: ban.id,
         userId: ban.userId,
         userUuid: ban.user?.uuid ?? null,
-        ...(ban.user ? nameOf({ userId: ban.user.id, uuid: ban.user.uuid }) : { name: 'Guest', isGuest: true }),
+        ...(ban.user ? nameOf({ userId: ban.user.id, uuid: ban.user.uuid }) : { name: ban.signInCode ? GONE : 'Guest', isGuest: true }),
         expiresAt: ban.expiresAt?.toISOString() ?? null,
         reason: ban.reason,
         bannedByName: by(ban.bannedBy),

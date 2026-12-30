@@ -61,6 +61,13 @@ export async function register() {
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // Data files being made, accounts whose days to change one's mind are over, and what is still to delete outside after one.
+    try {
+      const { startAccountSweep } = await import("./lib/account/sweep");
+      startAccountSweep();
+    } catch (error) {
+      console.error("[Account] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
     // Decisions have their own clock. A delayed or unavailable check cannot delay publishing or the repair sweep.
     try {
       const { startDecisionRunner } = await import("./lib/decisions/runner");

@@ -4,6 +4,7 @@
  */
 import { NextRequest } from 'next/server';
 
+jest.mock('@/lib/account/leaving-check', () => ({ isLeaving: jest.fn(async () => false) }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     user: { findFirst: jest.fn(), update: jest.fn() },
