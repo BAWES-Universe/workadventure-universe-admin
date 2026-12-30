@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/db';
 import { listChecking, listOnDiscover, recheckListing } from '@/lib/discover';
 import { decisionEngine, discoverGate, selfTest } from '@/lib/decisions';
-import { pendingCollections, recheckCollections } from './collections';
+import { pendingCollections, recheckCollections, type RecheckCursor } from './collections';
 import { listingFingerprint } from './content';
 import { BACKOFF_BASE_MS, GATE_TIMEOUT_MS, LEASE_MS, withDeadline, type DecisionEngine } from './engine';
 import { failSubject } from './receipt';
@@ -121,6 +121,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
   let listed: { listedAt: Date; listingId: string } | undefined;
   let collections: string | undefined;
   let publicCollections: string | undefined;
+  let rechecked: RecheckCursor | undefined;
   let failures: string | undefined;
   let retry: string | undefined;
 
@@ -176,7 +177,9 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
           await attempt('retry_listing', () => recheckListing(row.id, undefined, { epoch: row.epoch, reason: 'check_unavailable' }));
         }
       });
-      await attempt('retry_collections', () => recheckCollections(PAGE, (id) => paidOut('c:' + id).then((out) => !out)));
+      await attempt('retry_collections', async () => {
+        rechecked = await recheckCollections(PAGE, (id) => paidOut('c:' + id).then((out) => !out), rechecked);
+      });
       await attempt('failure_scan', async () => { failures = await consumeFailures(failures, engine, gate); });
     }
     await attempt('checking', async () => {

@@ -109,7 +109,7 @@ database('Discover decision consumer with independently deployed collections', (
     expect(await acceptCollection(prisma, randomUUID(), 1, 'public', false)).toBe(false);
     if (!withGallery) {
       expect(await pendingCollections(10)).toEqual([]);
-      expect(await recheckCollections(10)).toBe(0);
+      expect(await recheckCollections(10)).toBeUndefined();
     }
   });
 
@@ -175,6 +175,18 @@ database('Discover decision consumer with independently deployed collections', (
       await recheckCollections(100);
       expect(await read()).toEqual({ state: 'checking', revision: 4 });
       expect(await acceptCollection(prisma, id, 3, 'public', false)).toBe(false);
+    });
+
+    it('reaches a due collection behind ones that are still waiting, a page at a time', async () => {
+      const waiting = await gallery();
+      const due = await gallery();
+      await prisma.$executeRaw`UPDATE discover_collections SET state = 'cant_verify', revision = 40, updated_at = now() - interval '1 hour' WHERE id = ${waiting.id}`;
+      await prisma.$executeRaw`UPDATE discover_collections SET state = 'cant_verify', revision = 1, updated_at = now() - interval '1 minute' WHERE id = ${due.id}`;
+      let next = await recheckCollections(1);
+      for (let page = 0; next && page < 50; page += 1) next = await recheckCollections(1, undefined, next);
+      expect(next).toBeUndefined();
+      expect(await due.read()).toEqual({ state: 'checking', revision: 2 });
+      expect(await waiting.read()).toEqual({ state: 'cant_verify', revision: 40 });
     });
   }
 });

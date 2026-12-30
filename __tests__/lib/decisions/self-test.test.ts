@@ -155,6 +155,52 @@ describe('the daily test', () => {
   });
 });
 
+async function testedWithSecond(second: 'normal' | 'always-clean' | 'fail', first: 'normal' | 'always-clean' = 'normal') {
+  const world = makeWorld();
+  const id = await world.goLive(SLOT, 'prov-a', 'model-a', { fallback: { providerId: 'prov-b', protocol: 'decision', model: 'model-b' } });
+  await world.store.updateRevision(id, { calibration: { reportId: 'x', passAt: 0.5, secondPassAt: 0.5 } });
+  world.routes.set('fake-a', 'model-a', { mode: first });
+  world.routes.set('fake-b', 'model-b', { mode: second });
+  const clock = { now: new Date(Date.now() + 25 * 60 * 60_000) };
+  world.store.now = () => clock.now;
+  const run = createSelfTest({ store: world.store, askVoice: async () => 'unavailable', now: () => clock.now, samples: PAGES });
+  const results = () => events(world, 'selftest').map((event) => (event.evidence as { passed: boolean | null }).passed);
+  const twice = async () => {
+    await run();
+    clock.now = new Date(clock.now.getTime() + 66 * 60_000);
+    await run();
+  };
+  return { world, run, results, twice };
+}
+
+describe('the daily test of a community check with a second model', () => {
+  it('asks both, and records that they are still right', async () => {
+    const { world, run, results } = await testedWithSecond('normal');
+    await run();
+    expect(results()).toEqual([null, true]);
+    expect(world.routes.callsTo('fake-a', 'model-a')).toBe(2);
+    expect(world.routes.callsTo('fake-b', 'model-b')).toBe(2);
+  });
+
+  it('leaves the job alone when the second keeps passing a bad page, though the first is right', async () => {
+    const { results, twice } = await testedWithSecond('always-clean');
+    await twice();
+    expect(results().at(-1)).toBe(false);
+  });
+
+  it('says nothing while the second cannot be reached and the first is right', async () => {
+    const { results, twice } = await testedWithSecond('fail');
+    await twice();
+    expect(results()).toEqual([null, null]);
+  });
+
+  it('still leaves a wrong first model alone while the second cannot be reached', async () => {
+    const { results, twice } = await testedWithSecond('fail', 'always-clean');
+    await twice();
+    expect(results().at(-1)).toBe(false);
+  });
+});
+
 describe('a voice model that got its test lines wrong', () => {
   it('is not asked about a live line: the speaker is', async () => {
     const ask = jest.fn();

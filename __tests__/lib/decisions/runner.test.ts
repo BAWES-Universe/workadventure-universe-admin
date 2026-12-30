@@ -96,6 +96,7 @@ it('never overlaps slow passes, unlocks after an outage, and logs no exception t
 it('a full queued page cannot starve later work, and a failing producer cannot block the drain', async () => {
   const { pass, enqueue, run, gate } = fixtures();
   checking.mockResolvedValueOnce(page).mockResolvedValueOnce([due('last')]).mockRejectedValueOnce(new Error('offline'));
+  (recheckCollections as jest.Mock).mockResolvedValueOnce({ at: '2026-01-01 00:00:00', id: 'c25' });
   retry.mockResolvedValueOnce([{ id: 'retry-me', epoch: 4 }]);
   await pass();
   await pass();
@@ -110,7 +111,10 @@ it('a full queued page cannot starve later work, and a failing producer cannot b
   expect(gate.loads).toEqual([]);
   expect(retry).toHaveBeenCalledWith(expect.objectContaining({ where: { state: 'cant_verify', reasonCode: 'check_unavailable' }, take: 25 }));
   expect(recheckListing).toHaveBeenCalledWith('retry-me', undefined, { epoch: 4, reason: 'check_unavailable' });
-  expect(recheckCollections).toHaveBeenCalledWith(25, expect.any(Function));
+  expect(recheckCollections).toHaveBeenNthCalledWith(1, 25, expect.any(Function), undefined);
+  // The next pass goes on after the last page, and starts over once there is no more
+  expect(recheckCollections).toHaveBeenNthCalledWith(2, 25, expect.any(Function), { at: '2026-01-01 00:00:00', id: 'c25' });
+  expect(recheckCollections).toHaveBeenNthCalledWith(3, 25, expect.any(Function), undefined);
 });
 
 it('enqueues the image slot only for present, unchanged image evidence', async () => {
