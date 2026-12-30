@@ -50,7 +50,7 @@ export function forgetKeyModels(providerId: string): void {
  */
 export async function keyModels(key: KeyForModels, options: { fresh?: boolean; now?: number } = {}): Promise<KeyModelList> {
   const list = await sharedModels(key, options);
-  if (list.ok && list.listed) key.settings = { ...(isRecord(key.settings) ? key.settings : {}), modelFacts: slimFacts(list.facts), modelCount: list.models.length };
+  if (list.ok && list.listed) key.settings = { ...(isRecord(key.settings) ? key.settings : {}), modelFacts: slimFacts(list.facts), modelCount: list.models.length, modelIds: [...list.models].sort() };
   return list;
 }
 
@@ -69,7 +69,7 @@ async function sharedModels(key: KeyForModels, options: { fresh?: boolean; now?:
       // A failed ask never hides a list still in its time: pages keep showing that one
       const held = cache.get(id);
       if (list.ok || !held?.list.ok) cache.set(id, { at, list });
-      if (list.ok && list.listed) await rememberFacts(key, list.facts, list.models.length);
+      if (list.ok && list.listed) await rememberFacts(key, list.facts, list.models);
       return list;
     })
     .finally(() => asking.delete(id));
@@ -121,20 +121,23 @@ function sameJson(a: unknown, b: unknown): boolean {
 }
 
 /**
- * Saves what the provider says about each model on the key, and how many models it has (shown on the key card), only when
- * that changed. A failed save only costs a later guess.
+ * Saves what the provider says about each model on the key, which models it has and how many (shown on the key card), only
+ * when that changed. A failed save only costs a later guess.
  */
-async function rememberFacts(key: KeyForModels, facts: ModelFactsById, modelCount: number): Promise<void> {
+async function rememberFacts(key: KeyForModels, facts: ModelFactsById, models: string[]): Promise<void> {
   const slim = slimFacts(facts);
+  // In one order, so a provider that lists them in another each time writes nothing
+  const modelIds = [...models].sort();
+  const modelCount = modelIds.length;
   const saved = isRecord(key.settings) ? key.settings : {};
-  if (sameJson(saved.modelFacts ?? {}, slim) && saved.modelCount === modelCount) return;
+  if (sameJson(saved.modelFacts ?? {}, slim) && saved.modelCount === modelCount && sameJson(saved.modelIds, modelIds)) return;
   try {
     // Read again just before writing, so a change made meanwhile (a new address, a new check model) is never undone. A list
     // asked of an address the key has since left says nothing about it, so it is not kept. A new check model saved between
     // the read and the write brings its own settings, which this never writes over: the facts are kept on a later list.
     const row = await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true, endpoint: true, model: true } });
     if (!row || row.endpoint !== key.endpoint) return;
-    const settings = { ...(isRecord(row.settings) ? row.settings : {}), modelFacts: slim, modelCount };
+    const settings = { ...(isRecord(row.settings) ? row.settings : {}), modelFacts: slim, modelCount, modelIds };
     // Written only over the settings just read: a model marked meanwhile is never lost
     const unchanged = { equals: (row.settings ?? Prisma.DbNull) as Prisma.InputJsonValue };
     const written = await prisma.botsAiProvider.updateMany({ where: { providerId: key.providerId, ownerId: { not: null }, endpoint: key.endpoint, model: row.model, settings: unchanged }, data: { settings } });
@@ -260,4 +263,22 @@ export function servedModel(bot: { aiModel: string | null }, key: ServedKey, len
 /** Every model this bot may use has been refused: the key can't serve it, whatever its other models do. */
 export function noModelWorks(bot: { aiModel: string | null }, key: ServedKey, lend: string[] | null): boolean {
   return wantedModel(bot, key, lend) !== null && workingModel(bot, key, lend) === null;
+}
+
+/**
+ * How many of the models the provider last listed for this key have nothing marked against them; null when no list was ever
+ * read. A marked model that is no longer on the list takes nothing off the count.
+ */
+export function listedFine(settings: unknown): number | null {
+  const saved = isRecord(settings) ? settings : {};
+  const marks = refusedModels(settings);
+  if (Array.isArray(saved.modelIds)) return saved.modelIds.filter((model) => typeof model === 'string' && !Object.hasOwn(marks, model)).length;
+  // A list read before its names were kept: every mark is taken off its count until it is read again
+  return typeof saved.modelCount === 'number' && saved.modelCount > 0 ? Math.max(0, saved.modelCount - Object.keys(marks).length) : null;
+}
+
+/** The models of a key whose provider shares no list: its own, and the ones the Bricks on it picked. */
+export function knownModels(key: { model: string | null; settings?: unknown }, picked: (string | null)[]): string[] {
+  const kind = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.kind;
+  return [...new Set([key.model, ...picked].flatMap((model) => (model ? [kind ? cleanModelId(model, kind) : model] : [])))];
 }

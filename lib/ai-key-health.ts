@@ -177,6 +177,7 @@ export async function clearDownNotice(ownerId: string, providerId: string): Prom
 
 import { checkKeyForBot } from '@/lib/ai-key-pay';
 import { keyConfigOf, clearBricksRefusals, keyConfigStillCurrent, keyConfigWhere, keyVersionOf, replaceCheckModelOfKey, runNameOf } from '@/lib/ai-key-refusals';
+import { noteAnswered } from '@/lib/ai-key-answered';
 export { clearBrickRefusals, clearBricksRefusals } from '@/lib/ai-key-refusals';
 
 /** What a key remembers of the replies refused for each of its owner's Bricks: { brick id: count }. Anything else saved there is nothing. */
@@ -342,6 +343,7 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
     let chat = await probeChat({ ...input, ...(key.downSince ? { maxTokens: wanted } : {}), ...clock() });
     // A length the model won't take says nothing about the credit: the usual length is asked instead
     if (!chat.ok && refusedTinyRequest(chat) && key.downSince && wanted > NORMAL_REPLY_TOKENS && !spent()) chat = await probeChat({ ...input, maxTokens: NORMAL_REPLY_TOKENS, ...clock() });
+    if (chat.ok) await noteAnswered(key, model);
     return !chat.ok && spent() ? undecided : chat;
   };
   // Among the others, a model is asked the way a bot asks: with a tool
@@ -351,6 +353,7 @@ async function checkKeyAndModel(key: KeyRow, { askChat = false, sent, until }: {
   const model = sent && !key.downSince ? cleanModelId(sent, info.kind) : null;
   if (model && model !== (key.model ? cleanModelId(key.model, info.kind) : null)) {
     const chat = await probeChat({ kind: info.kind, address, apiKey, model, withTool: true, ...(models.ok ? {} : { noList: true }) });
+    if (chat.ok) await noteAnswered(key, model);
     // It answers: the refused reply was about that message
     if (chat.ok || chat.reason === 'request') return working(model);
     // The key itself refused, or no credit, speaks for every model; no clear answer changes nothing
@@ -786,6 +789,8 @@ export async function recordReply(
   // Already Down: replies are not going through this key now, so a report says nothing new
   if (key.downSince) return;
   if (outcome.ok) {
+    // Only for a report that says which address and secret it went out on: one that doesn't may be from the ones before an edit
+    if (sent && keyVersion !== undefined) await noteAnswered(key, sent);
     // A reply that works ends both runs, on the key as it was read (one edited since has runs of its own). Which run there is, is asked of the row:
     // a refusal counted since the read is ended too
     await prisma.botsAiProvider.updateMany({
@@ -990,12 +995,14 @@ async function askWhose(key: KeyRow, sent: string, { trustReplies = false, credi
   if (others.length === 0 && used.length === 0) return 'key';
   if (!trustReplies) {
     const own = await probeChat({ kind: info.kind, address, apiKey, model: failing, withTool: true });
+    if (own.ok) await noteAnswered(key, failing);
     if (own.ok || own.reason === 'request') return 'answers';
     if (credit && own.reason !== 'credit') return noWord(own.reason) ? 'unsure' : 'answers';
   }
   const check = key.model ? cleanModelId(key.model, info.kind) : null;
   const found = await answeringBeforeDown({ kind: info.kind, address, apiKey, withTool: true }, others, used, check && others.includes(check) ? check : info.suggestedModel, models.ok ? models.facts : {}, undefined, (model) => isRefusedModel(key.settings, model));
   if (!found.ok) return noWord(found.reason) ? 'unsure' : 'key';
+  await noteAnswered(key, found.model);
   // Marked on the word of real replies, with the tiny test not asked: it is remembered, as that test may well pass
   // A reply worked while this was asked: nothing is marked on older word. Looked at in the same step as the mark is written, and
   // only for the run that was seen (a new one started since has not reached its count, or carries another name)
