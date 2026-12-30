@@ -363,8 +363,8 @@ export async function issuerTokenAddress(issuer: string, tokenUrl: string, fetch
       continue;
     }
     try {
-      const said = (await readJson(response)) as { issuer?: unknown; token_endpoint?: unknown };
-      if (typeof said.issuer === 'string' && bare(said.issuer) === bare(issuer)) return said.token_endpoint === tokenUrl ? 'same' : 'other';
+      const said = (await readJson(response)) as { issuer?: unknown; token_endpoint?: unknown } | null;
+      if (typeof said?.issuer === 'string' && bare(said.issuer) === bare(issuer)) return said.token_endpoint === tokenUrl ? 'same' : 'other';
     } catch (error) {
       // Cut off: not reached. One that arrived whole and is not a page of this kind is an answer: try the other one
       if (cutOff(error)) unreachable = true;

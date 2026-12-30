@@ -544,7 +544,7 @@ function RegisterFirst({ view, register, at, checking, problem, onCheckAgain, sa
         </div>
       )}
       <div>
-        <button type="button" className="min-h-11 text-sm font-semibold text-primary" onClick={onKeep} data-testid="connect-keep-composio">{words.keepReadyMade}</button>
+        <button type="button" className="min-h-11 text-sm font-semibold text-primary" onClick={onKeep} disabled={saving} data-testid="connect-keep-composio">{words.keepReadyMade}</button>
       </div>
     </section>
   );

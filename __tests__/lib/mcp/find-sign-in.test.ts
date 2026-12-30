@@ -1,4 +1,4 @@
-import { findSignIn, registerClient, type DiscoveryFetch, type FoundSignIn } from '@/lib/mcp/oauth-discovery';
+import { findSignIn, issuerTokenAddress, registerClient, type DiscoveryFetch, type FoundSignIn } from '@/lib/mcp/oauth-discovery';
 import { sameSite } from '@/lib/mcp/sites';
 
 /** The issuer an address names for its sign-in, and the page it names for developers. */
@@ -12,6 +12,13 @@ const at = (said: Record<string, unknown>): DiscoveryFetch => async (url) => {
   return new Response('', { status: 401 });
 };
 const find = (said: Record<string, unknown>) => findSignIn('https://mcp.acme.com/mcp', at(said));
+
+describe('an issuer’s own page', () => {
+  it('that arrives whole and says nothing counts as an answer, not as one that was cut off', async () => {
+    const empty: DiscoveryFetch = async () => json(null);
+    expect(await issuerTokenAddress('https://id.acme.com', 'https://acme.com/token', empty)).toBe('none');
+  });
+});
 
 describe('the name a sign-in gives itself', () => {
   it.each([

@@ -385,6 +385,26 @@ describe('How an App’s accounts connect', () => {
     expect(sent('PUT')).toEqual([['/api/admin/apps-sign-in/linear', { on: false }]]);
   });
 
+  it.each([false, true])('cannot go back to Composio while codes are being saved (own sign-in on: %s)', async (on) => {
+    serve({
+      page: view(on ? { on, address: works.serverUrl } : {}),
+      check: { ...works, status: 'register', serverUrl: 'https://mcp.pearlcrm.example/mcp', tokenHost: 'auth.pearlcrm.example', developerUrl: null, help: 'sealed-token' },
+    });
+    const answers = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => (init?.method === 'PUT' ? new Promise(() => {}) : answers(url, init)));
+    await open();
+    if (on) await click('connect-change');
+    fireEvent.change(screen.getByTestId('connect-address'), { target: { value: 'https://mcp.pearlcrm.example/mcp' } });
+    await click('connect-use');
+    await click('connect-paste');
+    fireEvent.change(screen.getByTestId('connect-client-id'), { target: { value: 'the-id' } });
+    await click('connect-save-codes');
+    expect(screen.getByTestId('connect-keep-composio')).toBeDisabled();
+    await click('connect-keep-composio');
+    expect(sent('PUT')).toHaveLength(1);
+    expect(screen.getByTestId('connect-register')).toBeInTheDocument();
+  });
+
   it('opens the steps when saving finds the App registers nobody, though its check said it would', async () => {
     serve({ put: () => ({ status: 422, body: { code: 'register', developerUrl: null, help: 'from-the-save', message: 'Linear wants Universe to register first.' } }) });
     await open();
