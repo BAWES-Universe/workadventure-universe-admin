@@ -104,6 +104,16 @@ function asciiDigits(text: string): string {
   });
 }
 
+/** What cleaning rewrites without taking anything out: one form for each character, digits as 0 to 9, nothing invisible. */
+const rewritten = (raw: string) =>
+  asciiDigits(raw.normalize('NFKC'))
+    .replace(/\p{Cf}+/gu, '')
+    .replace(/\p{Cc}+/gu, ' ');
+const folded = (text: string) => text.replace(/\s+/g, ' ').replace(/\s+([,.;:!?])/g, '$1').trim();
+
+/** A text as `cleanReportText` gives it when it holds nothing to take out. A cleaned text that differs from this lost something. */
+export const plainReportText = (raw: unknown): string => (typeof raw === 'string' ? folded(rewritten(raw)) : '');
+
 /**
  * A note's text with nothing that points at a person or a place: emails, links and web addresses (with or without https://, or written
  * around a filter), @names, keys and ids, phone numbers, dates and numbers of five digits or more are removed, in any script's digits
@@ -112,10 +122,7 @@ function asciiDigits(text: string): string {
  */
 export function cleanReportText(raw: unknown, max: number): string {
   if (typeof raw !== 'string') return '';
-  let text = asciiDigits(raw.normalize('NFKC'))
-    .replace(/\p{Cf}+/gu, '')
-    .replace(/\p{Cc}+/gu, ' ');
-  text = text
+  let text = rewritten(raw)
     .replace(EMAIL, (match: string, domain?: string) => (domain ? ' ' : match))
     .replace(SCHEME, ' ')
     .replace(URI, ' ')
@@ -126,7 +133,7 @@ export function cleanReportText(raw: unknown, max: number): string {
   text = text.replace(TOKEN, (match) => (/[A-Za-z]/.test(match) && /\d/.test(match) ? ' ' : match));
   text = text.replace(SLASH_DATE, ' ');
   text = text.replace(PHONE, (match) => ((match.match(/\p{Nd}/gu)?.length ?? 0) >= 7 ? ' ' : match)).replace(LONG_NUMBER, ' ');
-  text = text.replace(/\s+/g, ' ').replace(/\s+([,.;:!?])/g, '$1').trim();
+  text = folded(text);
   const chars = Array.from(text);
   return chars.length > max ? chars.slice(0, max).join('').trim() : text;
 }
@@ -169,7 +176,7 @@ function operationWords(operation: string, area: ReportArea, appNames: ReadonlyM
 }
 
 /** At most `max` characters, cut by whole characters (code points), never through an emoji or other two-part character. */
-function cutTo(text: string, max: number): string {
+export function cutTo(text: string, max: number): string {
   return text.length <= max ? text : Array.from(text).slice(0, max).join('');
 }
 
@@ -259,9 +266,9 @@ export type NoteOutcome =
   | { sent: false; reason: 'limit' | 'unknown_brick' };
 
 /** A one-way hash of who was in the chat, marked only `g:` for a guest or `p:` for someone signed in: guests count less, since a guest id is cheap to change. */
-const personHash = (key: string) => `${key.startsWith('guest:') ? 'g' : 'p'}:${createHash('sha256').update(`brick-report:${key}`).digest('hex').slice(0, 32)}`;
+export const personHash = (key: string) => `${key.startsWith('guest:') ? 'g' : 'p'}:${createHash('sha256').update(`brick-report:${key}`).digest('hex').slice(0, 32)}`;
 const keyHash = (key: string) => createHash('sha256').update(`brick-report-take-back:${key}`).digest('hex');
-const dayOf = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+export const dayOf = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 
 type KeptRow = { id: string; kind: string; area: string; operation: string; failure: string; retried: boolean; effect: string; takeBackSealed: string; takenBackAt: Date | null };
 
@@ -375,7 +382,7 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
   });
 }
 
-const NOTE_SELECT = {
+export const NOTE_SELECT = {
   id: true,
   takeBackHash: true,
   takenBackAt: true,
@@ -409,7 +416,7 @@ async function noteFor(id: string, key: string) {
  * and is not kept again). A problem with no note left goes. A note that took a fixed problem back to New, emptied while no later note holds
  * the problem open, puts it back to Fixed: what was taken back never counts. Emptying twice changes nothing. Says whether it emptied it.
  */
-async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Promise<boolean> {
+export async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     // The same lock as a new note of this problem: a note arriving now either sees the problem as it is after this, or holds it open itself
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${row.kind}:${row.area}:${row.operation}:${row.failure}`}, 0))`;
@@ -417,7 +424,7 @@ async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Prom
     // receipt confirmed after the lost notes were listed keeps its note
     const taken = await tx.brickReportNote.updateMany({
       where: { id: row.id, takenBackAt: null, ...(onlyUndelivered ? { deliveredAt: null } : {}) },
-      data: { words: '', wordsAt: null, context: Prisma.JsonNull, personKey: null, ownerHash: null, eventKey: null, takenBackAt: now },
+      data: { words: '', wordsAt: null, context: Prisma.JsonNull, personKey: null, ownerHash: null, eventKey: null, suggester: null, takenBackAt: now },
     });
     if (taken.count === 0) return false;
     if (!row.problemId) return true;
@@ -576,9 +583,20 @@ export async function withdrawUndelivered(now: Date = new Date()): Promise<numbe
  * Takes the account's User.uuid (the game's id the hash was made from, `person:<uuid>`), never User.id: with User.id nothing matches.
  */
 export async function forgetReportWordsOf(userUuid: string): Promise<number> {
-  const done = await prisma.brickReportNote.updateMany({ where: { personKey: personHash(`person:${userUuid}`), words: { not: '' } }, data: { words: '', wordsAt: null } });
+  const personKey = personHash(`person:${userUuid}`);
+  // A suggestion's title and "what would change" are their words too
+  await prisma.brickReportProblem.updateMany({
+    where: { code: { startsWith: SUGGESTION_CODE }, notes: { some: { personKey } } },
+    data: { title: 'Suggestion', detail: '' },
+  });
+  await prisma.brickReportNote.updateMany({ where: { suggester: userUuid }, data: { suggester: null } });
+  const done = await prisma.brickReportNote.updateMany({ where: { personKey, words: { not: '' } }, data: { words: '', wordsAt: null } });
   return done.count;
 }
+
+/** A case made from one suggestion a person sent: its code. Each is its own case, so one being built tells nobody else. */
+export const SUGGESTION_CODE = 's:';
+export const isSuggestion = (code: string) => code.startsWith(SUGGESTION_CODE);
 
 // ---------------------------------------------------------------- the inbox
 
@@ -591,6 +609,8 @@ export interface Reason {
 }
 
 export interface ProblemRow {
+  /** A suggestion a person read and sent: its title is their words, and it needs no GitHub issue. */
+  suggestion: boolean;
   code: string | null;
   failure: string;
   events: number;
@@ -674,6 +694,7 @@ export function priorityOf(counts: {
 }
 
 type CountRow = {
+  detail: string;
   code: string;
   failure: string;
   events: number;
@@ -710,7 +731,7 @@ async function countedProblems(where: Prisma.Sql, now: Date): Promise<CountRow[]
   const weekAgo = new Date(now.getTime() - WEEK);
   const twoWeeksAgo = new Date(now.getTime() - 2 * WEEK);
   return prisma.$queryRaw<CountRow[]>(Prisma.sql`
-    SELECT p.id, p.kind, p.area, p.operation, p.title, p.state, p.came_back, p.code, p.failure, p.issue, p.release, p.live_at, p.state_at,
+    SELECT p.id, p.kind, p.area, p.operation, p.title, p.state, p.came_back, p.code, p.failure, p.issue, p.release, p.live_at, p.state_at, p.detail,
       MIN(n.created_at) AS first_seen_at, MAX(n.created_at) AS last_seen_at,
       COUNT(n.sentry_event_id)::int AS events,
       COUNT(*) FILTER (WHERE n.retried)::int AS retries,
@@ -773,6 +794,7 @@ function rowOf(row: CountRow, now: Date, appNames: ReadonlyMap<string, string>):
   const priority = countsOf(row);
   return {
     id: row.id,
+    suggestion: isSuggestion(row.code),
     failure: row.failure,
     code: reasonsFor(row.operation, row.failure).includes(row.code) ? row.code : null,
     events: row.events,
@@ -793,7 +815,9 @@ function rowOf(row: CountRow, now: Date, appNames: ReadonlyMap<string, string>):
     operation: reportTool(row.operation),
     operationKey: row.operation.startsWith('app:') ? row.operation : reportTool(row.operation),
     appName: row.operation.startsWith('app:') ? (appNames.get(row.operation.slice(4)) ?? null) : null,
-    title: row.code && reasonsFor(row.operation, row.failure).includes(row.code)
+    title: isSuggestion(row.code)
+      ? row.title
+      : row.code && reasonsFor(row.operation, row.failure).includes(row.code)
       ? reportTool(row.operation) + ' · ' + row.code
       : reportTitle({ operation: row.operation.startsWith('app:') ? row.operation : reportTool(row.operation), area: row.area as ReportArea, failure: row.failure as ReportFailure }, appNames),
     state: row.state as ReportState,
@@ -826,12 +850,16 @@ export async function reportInbox(state: ReportTab, now: Date = new Date()): Pro
 }
 
 export interface ProblemDetail extends ProblemRow {
+  /** For a suggestion: what would change, the sender's exact words when they ticked them, and whether they are waiting to hear. */
+  change: string;
+  words: string;
+  wantsToHear: boolean;
   reasons: Reason[];
   occurrences: { hour: string; code: string | null; version: string | null; retried: boolean; eventId: string | null; eventUrl: string | null }[];
   withWords: number;
 }
 
-/** Operator detail never reads sample words. */
+/** Operator detail never reads sample words of a report. A suggestion shows what its sender read and pressed Send on, and nothing else. */
 export async function reportProblem(id: string, now: Date = new Date()): Promise<ProblemDetail | null> {
   await withdrawUndelivered(now);
   const [row] = await countedProblems(Prisma.sql`p.id = ${id}`, now);
@@ -853,7 +881,16 @@ export async function reportProblem(id: string, now: Date = new Date()): Promise
       eventUrl: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? eventUrl(note.sentryEventId) : null,
     };
   });
-  return { ...base, reasons: countsOf(row).reasons, occurrences, withWords };
+  const sent = base.suggestion ? await prisma.brickReportNote.findFirst({ where, select: { words: true, suggester: true } }) : null;
+  return {
+    ...base,
+    reasons: countsOf(row).reasons,
+    occurrences,
+    withWords,
+    change: base.suggestion ? row.detail : '',
+    words: sent?.words ?? '',
+    wantsToHear: !!sent?.suggester,
+  };
 }
 
 /**
@@ -864,15 +901,17 @@ export async function setReportState(
   id: string,
   state: ReportState,
   now: Date = new Date(),
-  evidence?: { issue?: string; release?: string; /** The working state the operator reviewed (ProblemRow.stateAt): Mark fixed applies to that and no other. */ since?: Date },
+  evidence?: { issue?: string; release?: string; nowWords?: string; tryLink?: string; /** The working state the operator reviewed (ProblemRow.stateAt): Mark fixed applies to that and no other. */ since?: Date },
   /** A case from before the cases of this change (no code): it moves as it always did, from any tab to any tab, with no issue or release needed. */
   earlier = false,
 ): Promise<boolean> {
-  if (!earlier && state === 'working' && !evidence?.issue) return false;
+  const problem = await prisma.brickReportProblem.findUnique({ where: { id }, select: { kind: true, area: true, operation: true, failure: true, code: true } });
+  if (!problem) return false;
+  // A suggestion has no issue to check: its words are never published
+  const suggestion = isSuggestion(problem.code);
+  if (!earlier && !suggestion && state === 'working' && !evidence?.issue) return false;
   if (!earlier && state === 'fixed' && (!evidence?.release || !VERSION.test(evidence.release) || !evidence.since)) return false;
   if (earlier && evidence?.release !== undefined && !VERSION.test(evidence.release)) return false;
-  const problem = await prisma.brickReportProblem.findUnique({ where: { id }, select: { kind: true, area: true, operation: true, failure: true } });
-  if (!problem) return false;
   return prisma.$transaction(async (tx) => {
     // The same lock as a new note and Take it back of this problem: a move by hand never lands between their read and their write
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${problem.kind}:${problem.area}:${problem.operation}:${problem.failure}`}, 0))`;
@@ -883,10 +922,10 @@ export async function setReportState(
         // An earlier case keeps today's moves (New to Fixed, and Working on to Fixed with no issue); a case of this change needs the steps and the issue
         ...(state === 'not_a_problem'
           ? { state: { in: ['new', 'working'] }, ...(earlier ? { code: '' } : {}) }
-          : earlier ? { code: '' } : state === 'working' ? { state: 'new' } : state === 'fixed' ? { state: 'working', issue: { not: null }, stateAt: evidence?.since } : {}),
+          : earlier ? { code: '' } : state === 'working' ? { state: 'new' } : state === 'fixed' ? { state: 'working', ...(suggestion ? {} : { issue: { not: null } }), stateAt: evidence?.since } : {}),
       },
       // A move by hand is a person's call: taking notes back no longer puts it back to Fixed
-      data: { state, stateAt: now, issue: earlier ? undefined : evidence?.issue, release: evidence?.release ?? null, liveAt: null, reopenedByNote: false, ...(state === 'fixed' || state === 'not_a_problem' ? { cameBack: false } : {}) },
+      data: { state, stateAt: now, issue: earlier ? undefined : evidence?.issue, release: evidence?.release ?? null, liveAt: null, ...(suggestion ? { nowWords: evidence?.nowWords ?? null, tryLink: evidence?.tryLink ?? null } : {}), reopenedByNote: false, ...(state === 'fixed' || state === 'not_a_problem' ? { cameBack: false } : {}) },
     });
     // Marked fixed: every note it holds now is from before this fix, so only notes that come after it can take it back to New and hold it
     if (moved.count > 0 && (state === 'fixed' || state === 'not_a_problem')) await tx.brickReportNote.updateMany({ where: { problemId: id, reopened: true }, data: { reopened: false } });

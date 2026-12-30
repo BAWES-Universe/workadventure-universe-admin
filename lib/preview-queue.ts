@@ -20,6 +20,14 @@ export async function enqueuePreview(
   await tx.previewJob.createMany({ data: [{ ...job, method: METHOD }], skipDuplicates: true });
 }
 
+/** Asks for the pictures of a version again, whatever became of the last try. A try still running can no longer land. */
+export async function retakePreviews(tx: Prisma.TransactionClient, target: string, kinds: Kind[]): Promise<void> {
+  await tx.previewJob.updateMany({
+    where: { target, kind: { in: kinds }, method: METHOD },
+    data: { state: 'waiting', tries: 0, lease: null, leaseUntil: null, notBefore: new Date() },
+  });
+}
+
 // Serialize the short capacity decision, never the render. READ COMMITTED sees the prior claimant's
 // lease after acquiring the advisory lock. A second process may then take the second still immediately.
 export function claimPreview(kind: Kind, target?: string): Promise<PreviewJob | null> {
@@ -64,7 +72,8 @@ export async function backfillPreviews(): Promise<void> {
     SELECT v.id,v.who,'still',${METHOD},0,v.created_at FROM (
       SELECT v.id,coalesce(a.owner_id,a.id) who,v.created_at FROM artifact_versions v JOIN artifacts a ON v.artifact_id=a.id
       WHERE a.expires_at IS NULL OR a.expires_at>now()
-      UNION ALL SELECT id,coalesce(added_by_id,item_id),created_at FROM library_item_versions
+      UNION ALL SELECT l.id,coalesce(l.added_by_id,l.item_id),l.created_at FROM library_item_versions l JOIN library_items i ON i.id=l.item_id
+      WHERE i.withdrawn_at IS NULL AND i.platform_removed_at IS NULL
     ) v WHERE NOT EXISTS(SELECT 1 FROM preview_jobs j WHERE j.target=v.id AND j.method=${METHOD} AND j.kind='still')
     ORDER BY v.created_at DESC LIMIT 200 ON CONFLICT DO NOTHING`;
   await prisma.$executeRaw`UPDATE preview_jobs SET state='rest',lease=NULL,lease_until=NULL WHERE state='running' AND tries>=2 AND lease_until<=now()`;

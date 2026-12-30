@@ -51,10 +51,11 @@ async function record(input, deadline) {
   }
 }
 
-export function clipService(user, password, capture = record) {
+export function clipService(user, password, capture = record, leave = () => process.exit(1)) {
   if (!user || !password) throw new Error('A service sign-in is required');
   const expected = Buffer.from('Basic ' + Buffer.from(user + ':' + password).toString('base64'));
   let busy = false;
+  let leaving = false;
   return createServer({ requestTimeout: 15000, headersTimeout: 5000 }, async (request, response) => {
     const reply = (status, body) => {
       response.writeHead(status, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json', Connection: 'close' });
@@ -86,13 +87,16 @@ export function clipService(user, password, capture = record) {
       reply(200, await capture(data, deadline));
     } catch (error) {
       // A supervisor starts a fresh container after a hard timeout so even a stuck renderer is gone.
-      if (error.killed && capture === record) {
-        response.once('finish', () => process.exit(1));
+      if (error.killed) {
+        leaving = true;
+        // The caller may have gone already: then nothing is left to wait for
+        if (response.destroyed) return leave();
+        response.once('close', leave);
         return reply(504);
       }
       reply(503);
     } finally {
-      busy = false;
+      busy = leaving;
     }
   });
 }

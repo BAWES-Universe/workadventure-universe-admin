@@ -8,6 +8,7 @@ datasource db {
 
 // Users
 model User {
+  brickThanksGiven BrickHelp[]
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
@@ -42,6 +43,8 @@ model User {
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
+  callsAllowedFrom  FriendCallGrant[] @relation("CallRecipient")
+  callsAllowedBy    FriendCallGrant[] @relation("AllowedCaller")
   playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
   blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
   playerBlockLifts   PlayerBlockLift[]   @relation("PlayerBlockLifter")
@@ -241,6 +244,7 @@ model PushActivity {
 // for a day (expiresAt) and is gone after that. Who may open it and who may ask for changes are the two scopes below.
 // Each change is one ArtifactVersion; the file of each version sits in the artifacts bucket under its fileKey.
 model Artifact {
+  visitorHelp BrickHelp?
   id            String    @id @default(uuid())
   // The person who asked for it; null for a guest
   ownerId       String?   @map("owner_id")
@@ -988,6 +992,20 @@ model Friendship {
   @@map("friendships")
 }
 
+// The recipient separately chose Allow calls. Removing a friendship leaves that choice intact.
+model FriendCallGrant {
+  recipientId String   @map("recipient_id")
+  callerId    String   @map("caller_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  recipient User @relation("CallRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  caller    User @relation("AllowedCaller", fields: [callerId], references: [id], onDelete: Cascade)
+
+  @@id([recipientId, callerId])
+  @@index([callerId])
+  @@map("friend_call_grants")
+}
+
 // A Block kept beside the pair's one row. `kind` is `requests` for the everyday one (from a person's card or a chat: their
 // friend requests stop, nothing else changes here), or `person` for a People list Block of someone who blocked first.
 model PlayerBlock {
@@ -1190,8 +1208,46 @@ model AppSetting {
   @@map("app_settings")
 }
 
+// The audience is a narrowing of the existing visibility of this Brick.
+model BrickPageSettings {
+  botId        String   @id @map("bot_id")
+  visibility   String   @default("visible")
+  hiddenSkills String[] @default([]) @map("hidden_skills")
+  bot          Bot      @relation(fields: [botId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@map("brick_page_settings")
+}
+
+// A help receipt is also the one place a thank you can be given, hidden or withdrawn.
+model BrickHelp {
+  id         String    @id
+  botId      String    @map("bot_id")
+  giverId    String    @map("giver_id")
+  learnerId  String?   @map("learner_id")
+  artifactId String?   @unique @map("artifact_id")
+  kind       String
+  topic      String?
+  title      String?
+  createdAt  DateTime  @default(now()) @map("created_at")
+  thankedAt  DateTime? @map("thanked_at")
+  revokedAt  DateTime? @map("revoked_at")
+  hidden     Boolean   @default(false)
+  bot        Bot       @relation("HelpingBrick", fields: [botId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  learner    Bot?      @relation("LearningBrick", fields: [learnerId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  giver      User      @relation(fields: [giverId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  artifact   Artifact? @relation(fields: [artifactId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([botId, thankedAt])
+  @@index([giverId, createdAt])
+  @@index([learnerId])
+  @@map("brick_help")
+}
+
 // Bots
 model Bot {
+  brickPageSettings BrickPageSettings?
+  helpGiven BrickHelp[] @relation("HelpingBrick")
+  lessonsReceived BrickHelp[] @relation("LearningBrick")
   id                  String   @id @default(uuid())
   // Where the bot lives. A room bot has a room and no owner. A Brick (game #1992) has an owner and no room: it lives in
   // its owner's chats. The database holds a bot to exactly one of the two (bots_room_or_owner).
@@ -1280,6 +1336,7 @@ model Bot {
   createdBy User? @relation("BotCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   updatedBy User? @relation("BotUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
   mcpServers BotMcpServer[]
+  mapAppConnections AppConnection[]
   accessRules BotAccessRule[]
   replyLimitHits BotReplyLimitHit[]
   files          BotFile[]
@@ -1595,6 +1652,12 @@ model BrickItem {
   heldNoticeAt  DateTime? @map("held_notice_at")
   // The wait is for a person with no Universe AI usage at all: nothing says when it carries on
   heldNoUsage   Boolean   @default(false) @map("held_no_usage")
+  heldTimes        Int       @default(0) @map("held_times")
+  heldToldUntil    DateTime? @map("held_told_until")
+  heldEventId      String?   @map("held_event_id") @db.VarChar(255)
+  heldDelivery     String?   @map("held_delivery") @db.VarChar(64)
+  heldGoOnRef      String?   @map("held_go_on_ref")
+  heldGoOnKey      String?   @map("held_go_on_key") @db.VarChar(64)
   // When the bot server was last asked to tell the person about a run that was given up without a report (handed out again until it confirms with markTold)
   failureNoticeAt DateTime? @map("failure_notice_at")
   createdAt     DateTime  @default(now()) @map("created_at")
@@ -1893,6 +1956,9 @@ model BotMcpServer {
   // lost fields above are then read from the connection and never copied, and what is kept here is the Brick's own: its
   // four headings, its tools and their confirmations, its switch. Null for every app set up on a bot as before.
   connectionId       String?   @map("connection_id")
+  // Set only when a map Brick's owner let it use their own connected App: who may use it there (everyone | roles | onlyMe)
+  audience           String?   @db.VarChar(10)
+  audienceRoles      Json?     @map("audience_roles")
   // A ready-made App's grant whose rows are the App's actions (lib/app-actions): the version of the App's list they were made from. Null
   // until a reader that knows App actions (GET .../tools?actions=1) first reads it: until then its rows stay as the bot server saved them.
   appActionsVersion  Int?      @map("app_actions_version")
@@ -1919,7 +1985,7 @@ model BotMcpServer {
 model AppConnection {
   id          String   @id @default(uuid())
   // A person's own app has an owner and no universe. A universe's own app (a team app, #2001 step 7) has a universe and NO owner,
-  // so it stays when anyone leaves; who may manage it is the list of managers. The database holds it to exactly one of the two.
+  // so it stays when anyone leaves. An App added on a map bot belongs only to that bot, never to whoever signed in.
   ownerId     String?  @map("owner_id")
   universeId  String?  @map("universe_id")
   name        String   @db.VarChar(255)
@@ -1987,6 +2053,12 @@ model AppConnection {
   pageOrders  AppPageOrder[]
   repoKeys    GitHubRepoKey[]
 
+  mapBotId    String? @map("map_bot_id")
+  mapBot      Bot?    @relation(fields: [mapBotId], references: [id], onDelete: Cascade)
+  // A map App moved here by the migration: every visitor of the room could use it before (a per-bot row was open to whoever asked), so it still can. False for one added later.
+  openToVisitors Boolean @default(false) @map("open_to_visitors")
+
+  @@unique([mapBotId, requestKey])
   @@unique([ownerId, catalogKey])
   @@unique([ownerId, providerToolkit])
   @@index([providerToolkit])
@@ -2297,6 +2369,10 @@ model BrickReportProblem {
   issue       String?
   release     String?
   liveAt      DateTime? @map("live_at")
+  // A suggestion's "what would change", and what the team writes when it is live (empty on every other case)
+  detail      String    @default("") @db.VarChar(280)
+  nowWords    String?   @map("now_words") @db.VarChar(120)
+  tryLink     String?   @map("try_link") @db.VarChar(300)
 
   @@unique([kind, area, operation, failure, code])
   @@index([state])
@@ -2338,6 +2414,8 @@ model BrickReportNote {
   // problem's lock, cleared when a person marks it fixed again. Once no such note is left (and nobody moved the problem by hand), the
   // problem goes back to Fixed
   reopened     Boolean             @default(false)
+  // The account (User.uuid) that ticked "Remember this as mine" on a suggestion: told once when it is live; no screen shows it
+  suggester      String?
   takeBackHash   String            @map("take_back_hash") @db.VarChar(64)
   takeBackSealed String            @map("take_back_sealed")
   takenBackAt    DateTime?         @map("taken_back_at")
@@ -3513,6 +3591,7 @@ model BotFile {
   @@index([botId, personRef])
   @@index([expiresAt])
   @@index([fileId])
+  @@index([ownerId])
   @@map("bot_files")
 }
 
@@ -3871,6 +3950,11 @@ model BotActionRequest {
   rememberScope   Json?     @map("remember_scope")
   // The card also said "This changes a GitHub Actions workflow" (Change workflow files, consensus 9 Dec 2026): its tap is that OK too.
   coversWorkflows Boolean   @default(false) @map("covers_workflows")
+  // A card that asks the App's owner and not the person talking: who asked (their key), how the card names them, and their chat
+  askedByKey      String?   @map("asked_by_key") @db.VarChar(400)
+  askedByLabel    String?   @map("asked_by_label") @db.VarChar(200)
+  askedPlace      String?   @map("asked_place") @db.VarChar(255)
+  askedIn         String?   @map("asked_in") @db.VarChar(400)
   status          String    @default("waiting") @db.VarChar(20)
   closedReason    String?   @map("closed_reason") @db.VarChar(20)
   // Goes up with every change; a tap carries the one it saw.
@@ -4372,6 +4456,8 @@ model ComputerJob {
   pricedUntil    DateTime? @map("priced_until")
   createdAt      DateTime  @default(now()) @map("created_at")
   startedAt      DateTime? @map("started_at")
+  /// When counting began for the running stretch (the readiness write; cleared at each claim). Unlike `started_at` it holds no wake or browser restore time.
+  countedFrom    DateTime? @map("counted_from")
   endedAt        DateTime? @map("ended_at")
   // When the sweep last tried a job that waits in line, so Bricks that stay blocked go behind the ones not tried yet
   lastTriedAt    DateTime? @map("last_tried_at")
@@ -4544,6 +4630,8 @@ model ComputerJobPause {
   roomKey   String?   @map("room_key") @db.VarChar(255)
   seconds   Int       @default(0)
   startedAt DateTime? @map("started_at")
+  /// The job's `counted_from` at this pause: when the stretch before it began to be counted.
+  countedFrom DateTime? @map("counted_from")
   at        DateTime
   /// A `machine` pause priced only the seconds the machine was proved awake: the moment of that proof. The room and the books price the time over a window that ends here, not at `at`; null = priced to `at`.
   pricedUntil DateTime? @map("priced_until")

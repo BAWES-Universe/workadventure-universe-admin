@@ -509,6 +509,10 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsCh
     await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'off', reasonCode: leaving, checkQueuedAt: null, askedGen: null, listedAt: null } });
     await logListing(tx, item, listing, listing.state, 'off', leaving, actorId);
   }
+  // The answer about the old line is no answer about this one, also while nothing of this version is on Discover: turning it on asks again
+  if (options.wordsChanged !== undefined && options.wordsChanged !== desired) {
+    await tx.discoverListing.updateMany({ where: { itemId: item.id, versionNumber: options.wordsChanged, heldReason: { not: null } }, data: { heldReason: null } });
+  }
   if (desired === null) return;
   const found = item.listings.find((listing) => listing.versionNumber === desired);
   // A listing whose counter differs from the subject's went through an end of its publication that nothing here saw (an older Orbit, see readGate):

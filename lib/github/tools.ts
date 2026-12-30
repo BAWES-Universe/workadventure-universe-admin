@@ -148,6 +148,8 @@ export interface ToolResult {
    * happened.
    */
   changedNothing?: boolean;
+  /** Whoever asked may no longer use this App: stopped before a change (RunOptions.beforeChange). */
+  notAllowed?: boolean;
   /** GitHub refused the call on the repository (403, or 404 that may be one): Universe looks at why, for the person's card. */
   denied?: 403 | 404;
 }
@@ -292,6 +294,11 @@ export interface RunOptions {
    * before the change that moves a branch (the ref update, or the merge), and false means the approval ran out, so the branch is not moved.
    */
   stillApproved?: () => Promise<boolean>;
+  /**
+   * Asked right before each request that changes something people can see: null lets it go. `words` stops it and the Brick reads them;
+   * `notAllowed` means whoever asked may no longer use this App at all.
+   */
+  beforeChange?: () => Promise<{ words: string } | { notAllowed: true } | null>;
 }
 
 export interface WorkflowPins {
@@ -365,6 +372,8 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
   let mayHaveChanged = false;
   const request: Request = async <T = unknown>(path: string, init?: { method?: string; body?: unknown; accept?: string }) => {
     const changes = isChange(path, init?.method);
+    const stop = changes ? await options.beforeChange?.() : null;
+    if (stop) throw new StoppedBeforeChange(stop);
     try {
       const answer = await gitHubRequest<T>(token, path, init ?? {}, fetchImpl);
       // A 3xx or 4xx is GitHub saying no: nothing was done. Anything else may have done it.
@@ -379,7 +388,10 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
   try {
     result = await run(request, name, args ?? {}, fetchImpl, options);
   } catch (error) {
-    if (error instanceof ToolError) {
+    if (error instanceof StoppedBeforeChange) {
+      result = 'words' in error.stop ? { text: error.stop.words, isError: true } : { text: 'This may not be used for this any more, so nothing was sent.', isError: true, notAllowed: true };
+    }
+    else if (error instanceof ToolError) {
       result = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
       if (error.denied) result.denied = error.denied;
     }
@@ -398,6 +410,12 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
   }
   // A read, or a change GitHub turned down: whatever the answer, running it again changes nothing either
   return mayHaveChanged ? result : { ...result, changedNothing: true };
+}
+
+class StoppedBeforeChange extends Error {
+  constructor(readonly stop: { words: string } | { notAllowed: true }) {
+    super('Stopped before a change');
+  }
 }
 
 /** What the Brick reads when the card's approval ran out before the change was made. */

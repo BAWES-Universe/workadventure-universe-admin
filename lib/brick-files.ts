@@ -24,7 +24,6 @@ export interface BrickFile {
   /** When it came, ISO. */
   at: string;
   audience: FileAudience;
-  fromEncryptedChat: boolean;
   /** Where to open it. The game builds the lasting link of an uploader file; a link is a link. */
   store: { bucket: string; fileId: string } | { url: string };
 }
@@ -101,13 +100,12 @@ type Row = {
   fileId: string | null;
   url: string | null;
   chatKind: string;
-  fromEncryptedChat: boolean;
   seenBy: string[];
   expiresAt: Date | null;
   createdAt: Date;
 };
 
-const SELECT = { id: true, fromEncryptedChat: true, name: true, kind: true, sizeBytes: true, bucket: true, fileId: true, url: true, chatKind: true, seenBy: true, expiresAt: true, createdAt: true } as const;
+const SELECT = { id: true, name: true, kind: true, sizeBytes: true, bucket: true, fileId: true, url: true, chatKind: true, seenBy: true, expiresAt: true, createdAt: true } as const;
 
 /**
  * In a direct message nobody else is there. In a nearby chat, only the sender is named when nobody else was. An empty
@@ -122,7 +120,7 @@ function viewOf(row: Row): BrickFile | null {
   const store = row.bucket && row.fileId ? { bucket: row.bucket, fileId: row.fileId } : row.url ? { url: row.url } : null;
   // A file with nowhere to open it is not a file the person can use
   if (!store) return null;
-  return { id: row.id, name: row.name, kind: row.kind, sizeBytes: row.sizeBytes, at: row.createdAt.toISOString(), audience: audienceOf(row), fromEncryptedChat: row.fromEncryptedChat, store };
+  return { id: row.id, name: row.name, kind: row.kind, sizeBytes: row.sizeBytes, at: row.createdAt.toISOString(), audience: audienceOf(row), store };
 }
 
 const SOURCE = { made: 'bot', sent: 'person' } as const;

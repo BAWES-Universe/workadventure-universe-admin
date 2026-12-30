@@ -32,8 +32,6 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.958.0",
     "@aws-sdk/lib-storage": "^3.958.0",
-    "@fontsource/inter": "^6.0.2",
-    "@fontsource/noto-sans-arabic": "^6.0.1",
     "@prisma/adapter-pg": "^7.1.0",
     "@prisma/client": "^7.1.0",
     "@radix-ui/react-alert-dialog": "^1.1.15",
@@ -66,7 +64,6 @@
     "react-is": "^19.2.7",
     "recharts": "^3.6.0",
     "redis": "^5.10.0",
-    "sharp": "^0.34.5",
     "tailwind-merge": "^3.4.0",
     "tldts": "^6.1.86",
     "web-push": "^3.6.7",

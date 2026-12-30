@@ -1,4 +1,3 @@
-import { pictureFields, requestStill } from './version-previews';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
@@ -563,7 +562,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
                 number: 1,
                 title,
                 summary: `Copy of version ${row.number}`,
-                line: row.line, sourceVersion: row.number,
+                sourceVersion: row.number,
                 workId: row.workId ?? row.id,
                 addedById: who.id,
                 addedByName: who.name,
@@ -667,7 +666,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
           number: next,
           title,
           summary: cleanLine(`Updated from version ${row.number}`, MAX_SUMMARY_LENGTH),
-          line: row.line, sourceVersion: row.number,
+          sourceVersion: row.number,
           workId: row.workId ?? row.id,
           addedById: who.id,
           addedByName: who.name,
@@ -812,18 +811,6 @@ function prunePassesSometimes(now: Date): void {
  * Opens a team copy for a member: the newest version (or one they name), and the address its files are served at for this one
  * opening. The address is a pass for this person; it is checked against the Universe's members on every request it serves.
  */
-export async function readTeamPicture(itemId:string,person:Person,version?:number|null,ctx:Context=defaultContext()) {
-  const {item}=await loadForMember(itemId,person,ctx.now);
-  if (item.withdrawnAt || item.platformRemovedAt) throw notFound();
-  const row=await prisma.libraryItemVersion.findUnique({where:{itemId_number:{itemId,number:version??item.latestVersion}}});
-  if (!row) throw notFound();
-  await requestStill(row,row.addedById??itemId);
-  const fields=await pictureFields(row,ctx.files,true);
-  const fresh=await loadForMember(itemId,person,new Date());
-  if (fresh.item.withdrawnAt || fresh.item.platformRemovedAt) throw notFound();
-  return fields;
-}
-
 export async function openTeamCopy(itemId: string, person: Person, version?: number | null, ctx: Context = defaultContext()): Promise<LibraryOpened> {
   const { files, now } = ctx;
   prunePassesSometimes(now);

@@ -80,7 +80,7 @@ export async function GET(
       }
       // An app lent by someone else, or a universe's own, signs in only through whoever manages the app itself: a bot's manager
       // starting it would reset the sign-in that person may be in the middle of
-      if (server.connection && !(await managesConnection(userId!, server.connection))) {
+      if (server.connection && server.connection.mapBotId !== botId && !(await managesConnection(userId!, server.connection))) {
         return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
       }
     } else if (server.connection) {

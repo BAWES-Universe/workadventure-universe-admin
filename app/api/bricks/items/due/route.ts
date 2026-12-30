@@ -21,7 +21,7 @@ const dueSchema = z.object({ kinds: z.array(z.enum(ITEM_KINDS)).max(ITEM_KINDS.l
  * runs of those kinds, and a run of another kind is never claimed, never has a try counted and never counts as a failure (a watch or goal
  * that nothing tried is not failed). Without `kinds`, every kind.
  * `held` lists the watches, briefings and goals that now wait because their person's Universe AI usage for goals and tasks is used up, each
- * with `resumesAt` and a `waitId`: Brick says so once per wait and nothing runs until then. Confirm with
+ * with `resumesAt`, a `waitId` and, when they can be read, the `facts` its card shows: Brick says so once per wait and nothing runs until then. Confirm with
  * POST /api/bricks/items/held/:itemId/told { waitId } after saying it; an unconfirmed notice is handed out again after a while, so it is never lost.
  * A reminder is never held.
  * A `held` entry has `noUsage: true` when the person has no Universe AI usage at all: `resumesAt` is then only when it is looked at
@@ -31,7 +31,7 @@ const dueSchema = z.object({ kinds: z.array(z.enum(ITEM_KINDS)).max(ITEM_KINDS.l
  * `no_usage_notice` (word a `held` with `noUsage`, the person having no Universe AI usage at all; without it that notice waits).
  * A header, not a body field, so an Orbit from before ignores it instead of refusing the call.
  * Answers { runs: [{ runId, itemId, brickId, userId, matrixUserId, kind, words, condition, outcome, steps, statusLine, timeZone, dueAt,
- * revision, late, fresh, attempt, leaseUntil, marker, deliveredEventId, deliveredReport }], held: [{ itemId, brickId, userId, matrixUserId, kind, words, resumesAt, waitId }],
+ * revision, late, fresh, attempt, leaseUntil, marker, deliveredEventId, deliveredReport }], held: [{ itemId, brickId, userId, matrixUserId, kind, words, resumesAt, waitId, facts?, status? }],
  * failed: [{ runId, itemId, brickId, userId, matrixUserId, kind, words, timeZone, error }] }. `failed` is a run given up with no report: tell the person, then
  * POST /api/bricks/items/runs/:runId/told (handed out again until then).
  */

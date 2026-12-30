@@ -8,7 +8,8 @@ import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
+import { artifactFiles, isNoSuchFile, type ArtifactFiles } from '@/lib/artifact-storage';
+import { retakePreviews } from '@/lib/preview-queue';
 import { keys as pictureKeys, previewKey, selected, encoded, PICTURE_KEY, pictureKeyFor } from '@/lib/artifact-picture';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { retryOnDeadlock } from '@/lib/deadlock';
@@ -486,16 +487,38 @@ export interface PlacedMedia {
   uploads: { key: string; body: Uint8Array; contentType: string }[];
 }
 
-function carryUpload(latest:{choice?:string;pictures?:unknown},fileKey:string,media:PlacedMedia) {
-  const old=pictureKeys(latest.pictures);
-  if (latest.choice!=='own' || !old.owncard || !old.ownlink) return {};
+/** The picture the owner sent for this version, in its two sizes; null when another one is chosen. */
+function ownPicture(version:{choice?:string;pictures?:unknown}) {
+  const {owncard,ownlink}=pictureKeys(version.pictures);
+  return version.choice==='own' && owncard && ownlink ? {owncard,ownlink} : null;
+}
+
+async function carryUpload(files:ArtifactFiles,latest:{choice?:string;pictures?:unknown},fileKey:string,media:PlacedMedia) {
+  const old=ownPicture(latest);
+  if (!old) return {};
+  // One that is no longer in the bucket must not stop every later change of the page
+  const there=await Promise.all(Object.values(old).map((key)=>files.etag(key).then(()=>true,(error:unknown)=>!isNoSuchFile(error))));
+  if (there.includes(false)) return {};
   const pictures:Record<string,string>={};
-  for (const slot of ['owncard','ownlink']) {
+  for (const slot of ['owncard','ownlink'] as const) {
     const to=previewKey(fileKey,slot);
     pictures[slot]=to;
     media.copies.push({from:old[slot],to});
   }
   return {choice:'own',pictures};
+}
+
+/**
+ * The owner's line on the version a new one follows, as it is now: they may have changed it while the files were being stored. Asked
+ * for after the write that moves the artifact's row on, which an edit in Share waits for (or has landed before).
+ */
+async function lineToKeep(tx: Prisma.TransactionClient, latest: { artifactId: string; number: number; fileKey: string; choice: string; pictures: unknown }) {
+  const now = await tx.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: latest.artifactId, number: latest.number } } });
+  // Their own picture was copied as it was read; one they put in its place meanwhile would be left behind
+  if (!now || (now.fileKey === latest.fileKey && ownPicture(now)?.owncard !== ownPicture(latest)?.owncard)) {
+    throw new ArtifactError('stale_version', 409, 'It changed at the same moment; read it again and send the change on that.');
+  }
+  return now;
 }
 
 export function placeMedia(fileKey: string, merged: { keep: MediaFile[]; add: MediaUpload[] }): PlacedMedia {
@@ -737,7 +760,7 @@ export async function changeArtifact(input: ChangeInput, ctx: Context = defaultC
   const next = artifact.latestVersion + 1;
   const fileKey = newFileKey(artifact.id, next, kind);
   const media = placeMedia(fileKey, merged);
-  const own=carryUpload(latest,fileKey,media);
+  const own=await carryUpload(files,latest,fileKey,media);
   const row = await storing(files, fileKey, kind, content, media, () =>
     prisma.$transaction(async (tx) => {
       // The one who gets here first moves the version on; anyone who read the same version before fails here. Someone
@@ -759,14 +782,15 @@ export async function changeArtifact(input: ChangeInput, ctx: Context = defaultC
         },
       });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'Someone changed it at the same moment; read it again and send the change on that.');
+      const kept = await lineToKeep(tx, latest);
       return tx.artifactVersion.create({
         data: {
           artifactId: artifact.id,
           number: next,
           title: title ?? artifact.title,
           ...own,
-          line: latest.lineEdited ? latest.line : input.line ?? latest.line,
-          lineEdited: latest.lineEdited,
+          line: kept.lineEdited ? kept.line : input.line ?? kept.line,
+          lineEdited: kept.lineEdited,
           play: input.play ?? (latest.play as Prisma.InputJsonValue),
           summary: cleanLine(input.summary, MAX_SUMMARY_LENGTH) ?? 'Changed',
           askedById: who.userId,
@@ -1083,9 +1107,12 @@ export async function editVersionPicture(id:string, number:number, viewer:Viewer
     if (!changed.count) throw new ArtifactError('stale_version',409,'It changed. Open Share again.');
     if (edit.line!==undefined && edit.line!==row.line) {
       await reconcileDiscover(tx,{kind:'artifact',id},{now:ctx.now,wordsChanged:number});
+      // The card drawn from words has the old line on it. It stays until the new one is there
+      if (row.blank) await retakePreviews(tx,row.id,['still']);
     }
     if (Object.keys(added).length) await settlePictures(tx,added);
   });
+  nudgePreviews();
   return readVersionPicture(id,number,viewer,ctx,edit.locale);
 }
 
@@ -1436,14 +1463,20 @@ async function moveFiles(
   const moves = versions.map((version) => {
     const fileKey = newFileKey(artifact.id, version.number, kind);
     const media = mediaOf(version).map((file) => ({ ...file, key: mediaKeyFor(fileKey, file.name) }));
-    const copies: {from:string;to:string; missing?:()=>void}[] = [{ from: version.fileKey, to: fileKey }, ...mediaOf(version).map((file) => ({ from: file.key, to: mediaKeyFor(fileKey, file.name) }))];
+    const copies: {from:string;to:string; missing?:(error:unknown)=>void}[] = [{ from: version.fileKey, to: fileKey }, ...mediaOf(version).map((file) => ({ from: file.key, to: mediaKeyFor(fileKey, file.name) }))];
     const pictures: Record<string,string> = {};
+    const lost: string[] = [];
     for (const [slot,from] of Object.entries(pictureKeys(version.pictures))) {
       const to = previewKey(fileKey,slot);
-      copies.push({from,to,missing:()=>{delete pictures[slot]}});
+      copies.push({from,to,missing:(error)=>{
+        // Nobody can draw the owner's own picture again: only one that has really gone is left out, anything else stops the move
+        if (slot.startsWith('own') && !isNoSuchFile(error)) throw error;
+        lost.push(slot);
+        delete pictures[slot];
+      }});
       pictures[slot]=to;
     }
-    return { id: version.id, from: version.fileKey, fileKey, media, copies, pictures, before: version.pictures };
+    return { id: version.id, from: version.fileKey, fileKey, media, copies, pictures, lost, before: version.pictures };
   });
   const copies = moves.flatMap((move) => move.copies);
   const incomplete: string[] = [];
@@ -1456,7 +1489,7 @@ async function moveFiles(
         try { await files.copy(copy.from, copy.to); }
         catch (error) {
           if (!copy.missing) throw error;
-          copy.missing();
+          copy.missing(error);
           incomplete.push(copy.to);
         }
       }));
@@ -1485,11 +1518,21 @@ async function moveFiles(
       await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now: ctx.now });
       if (record) await record(tx);
       for (const move of moves) {
+        // Half of the owner's own picture is none: the card goes back to the automatic one
+        const ownGone = move.lost.some((slot) => slot.startsWith('own'));
+        for (const slot of ownGone ? ['owncard', 'ownlink'] : []) {
+          if (move.pictures[slot]) incomplete.push(move.pictures[slot]);
+          delete move.pictures[slot];
+        }
         // Only a version whose file is still where it was copied from. The same version number and the same sharing can
         // come round again with the files somewhere else (made "Just you" and opened to the chat again from another
         // window meanwhile): pointing it at these copies would leave those files in the bucket with nothing naming them
-        const pointed = await tx.artifactVersion.updateMany({ where: { id: move.id, fileKey: move.from, ...(move.before ? {pictures:{equals:move.before as Prisma.InputJsonValue}} : {}) }, data: { fileKey: move.fileKey, pictures:move.pictures, media: move.media as unknown as Prisma.InputJsonValue } });
+        const pointed = await tx.artifactVersion.updateMany({ where: { id: move.id, fileKey: move.from, ...(move.before ? {pictures:{equals:move.before as Prisma.InputJsonValue}} : {}) }, data: { fileKey: move.fileKey, pictures:move.pictures, ...(ownGone ? { choice: 'auto' } : {}), media: move.media as unknown as Prisma.InputJsonValue } });
         if (pointed.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
+        // What was drawn here and did not come along is drawn again
+        const drawn = move.lost.filter((slot) => !slot.startsWith('own'));
+        const ofClip = (slot: string) => slot === 'clip' || slot.startsWith('moment');
+        if (drawn.length > 0) await retakePreviews(tx, move.id, [...(drawn.some(ofClip) ? ['clip' as const] : []), ...(drawn.every(ofClip) ? [] : ['still' as const])]);
       }
       // The pictures taken at the old addresses go with them
       const old = [...incomplete, ...copies.map((copy) => copy.from), ...moves.map((move) => pictureKeyFor(move.from))];
@@ -1516,6 +1559,7 @@ async function moveFiles(
     if (named.size === 0) throw error;
     // It landed: the rest goes on as if the answer had come
   }
+  nudgePreviews();
   await closeOldAddresses(artifact.id, ctx);
   // And whatever the bucket would not let go of before, for other artifacts
   await retireFiles(ctx).catch((error) => console.error('Could not remove old files of private artifacts:', error instanceof Error ? error.message : 'unknown'));
@@ -1657,17 +1701,18 @@ export async function restoreVersion(id: string, number: number, viewer: Viewer,
   // The version comes back with the title it had; one from before titles were kept (null) leaves the title as it is
   const title = source.title ?? artifact.title;
   const latest=await findVersion(artifact,artifact.latestVersion);
-  const own=carryUpload(latest,fileKey,media);
+  const own=await carryUpload(files,latest,fileKey,media);
   const row = await storing(files, fileKey, kind, content, media, () =>
     prisma.$transaction(async (tx) => {
       const moved = await tx.artifact.updateMany({ where: { id: artifact.id, latestVersion: artifact.latestVersion }, data: { latestVersion: next, title } });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'It changed at the same moment; try again.');
+      const kept = await lineToKeep(tx, latest);
       const made = await tx.artifactVersion.create({
         data: {
           artifactId: artifact.id,
           number: next,
           title,
-          ...own, line: latest.lineEdited ? latest.line : source.line, lineEdited: latest.lineEdited || source.lineEdited, play: source.play as Prisma.InputJsonValue,
+          ...own, line: kept.lineEdited ? kept.line : source.line, lineEdited: kept.lineEdited || source.lineEdited, play: source.play as Prisma.InputJsonValue,
           summary: `Restored version ${source.number}`,
           workId: source.workId ?? source.id,
           askedById: who.userId,
