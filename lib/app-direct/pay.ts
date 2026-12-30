@@ -311,20 +311,22 @@ export async function listPageJobs(ownerId: string, connectionId?: string, since
   const include = { connection: true, artifact: { select: { ...CHECKOUT_JOB.artifact.select, title: true } } } as const;
   const orderBy = { updatedAt: 'desc' } as const;
   // Every page that is taking payments is listed, so each can be stopped; only the stopped ones are cut off at the latest hundred.
-  // Both are read from one snapshot: a page stopped or started in between is never listed twice, or missed
-  const [active, stopped] = await prisma.$transaction(
-    [
-      prisma.appPageJob.findMany({ where: { ...where, status: 'active' }, include, orderBy }),
-      prisma.appPageJob.findMany({ where: { ...where, status: { not: 'active' } }, include, orderBy, take: 100 }),
-    ],
+  // The pages and their counts are read from one snapshot: a page stopped or started in between is never listed twice, or missed, and
+  // an order confirmed in between is never counted as open in one number and as paid in another
+  const { jobs, grouped, recent } = await prisma.$transaction(
+    async (tx) => {
+      const active = await tx.appPageJob.findMany({ where: { ...where, status: 'active' }, include, orderBy });
+      const stopped = await tx.appPageJob.findMany({ where: { ...where, status: { not: 'active' } }, include, orderBy, take: 100 });
+      const jobs = [...active, ...stopped].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
+      const ids = jobs.map((job) => job.id);
+      // Counted by app as well as by page: a page moved to another app keeps its job, and what the old one took is not the new one's
+      const grouped = ids.length === 0 ? [] : await tx.appPageOrder.groupBy({ by: ['jobId', 'connectionId', 'status'], where: { jobId: { in: ids }, status: { in: ['paid', 'pending'] } }, _count: { _all: true } });
+      // `mode` is what the owner's key said when the order was made: a test payment is never counted as money taken
+      const recent = ids.length === 0 || !since ? [] : await tx.appPageOrder.groupBy({ by: ['jobId', 'connectionId', 'mode'], where: { jobId: { in: ids }, status: 'paid', paidAt: { gte: since } }, _count: { _all: true } });
+      return { jobs, grouped, recent };
+    },
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }
   );
-  const jobs = [...active, ...stopped].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
-  const ids = jobs.map((job) => job.id);
-  // Counted by app as well as by page: a page moved to another app keeps its job, and what the old one took is not the new one's
-  const grouped = ids.length === 0 ? [] : await prisma.appPageOrder.groupBy({ by: ['jobId', 'connectionId', 'status'], where: { jobId: { in: ids }, status: { in: ['paid', 'pending'] } }, _count: { _all: true } });
-  // `mode` is what the owner's key said when the order was made: a test payment is never counted as money taken
-  const recent = ids.length === 0 || !since ? [] : await prisma.appPageOrder.groupBy({ by: ['jobId', 'connectionId', 'mode'], where: { jobId: { in: ids }, status: 'paid', paidAt: { gte: since } }, _count: { _all: true } });
   return jobs.map((job) => {
     const own = (entry: { jobId: string | null; connectionId: string | null }) => entry.jobId === job.id && entry.connectionId === job.connectionId;
     const count = (status: string) => grouped.find((entry) => own(entry) && entry.status === status)?._count._all ?? 0;

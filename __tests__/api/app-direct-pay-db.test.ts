@@ -485,6 +485,39 @@ run('payments for pages, in a real database', () => {
       expect((await stopPage(request(`/api/me/apps/pages/${one.job.id}`, { method: 'DELETE' }), params({ jobId: one.job.id }))).status).toBe(200);
     });
 
+    it('counts a payment confirmed while the pages are being read as open or as paid, never a mix', async () => {
+      const { id, serverId } = await connectGateway();
+      const artifactId = await makeArtifact();
+      await job(serverId, artifactId);
+      gateway();
+      const { orderId } = await checkout(artifactId, '203.0.113.29');
+      mockUser.current = { id: sara };
+      const since = new Date(Date.now() - 60 * 60_000).toISOString();
+      const read = async () => (await (await listPages(request(`/api/me/apps/pages?connectionId=${id}&since=${since}`))).json()).pages[0];
+      // The confirmation lands after the first count of orders and before the second, from outside the read
+      const original = prisma.$transaction.bind(prisma);
+      let confirmed = false;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce(((work: (tx: unknown) => Promise<unknown>, options: object) =>
+        original(async (tx) => {
+          const groupBy = async (args: object) => {
+            const rows = await (tx.appPageOrder.groupBy as (a: object) => Promise<unknown>)(args);
+            if (!confirmed) {
+              confirmed = true;
+              await prisma.appPageOrder.update({ where: { id: orderId }, data: { status: 'paid', mode: 'live', paidAt: new Date() } });
+            }
+            return rows;
+          };
+          return work({ appPageJob: tx.appPageJob, appPageOrder: { groupBy } });
+        }, options)) as never);
+      try {
+        expect(await read()).toMatchObject({ open: 1, paid: 0, paidSince: 0 });
+        expect(confirmed).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await read()).toMatchObject({ open: 0, paid: 1, paidSince: 1 });
+    });
+
     it('says when a page would refuse a checkout, and counts only what was taken through the app it is on now', async () => {
       const { id, serverId } = await connectGateway();
       const artifactId = await makeArtifact();
