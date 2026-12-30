@@ -3,6 +3,8 @@ import type { SessionUser } from '@/lib/auth-session';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { bansCoveringWorld } from '@/lib/moderation';
 import { canSeeRoom } from '@/lib/room-visibility';
+import { validWamSegment } from '@/lib/map-storage';
+import { configuredPlayUrl, roomWamAddresses } from '@/lib/room-wam';
 import { parsePlayUri } from '@/lib/utils';
 
 /** What the game draws on the card of a room link sent in chat: only for somebody who may enter the room. */
@@ -59,6 +61,18 @@ export function parseRoomPath(path: string | null): { universe: string; world: s
 }
 
 /**
+ * The address of a room's saved file, on the storage set now as when the room is opened: the stored one can name the
+ * storage of before. Undefined for a room that has none yet, or that opens its plain map.
+ */
+function savedFile(slugs: { universe: string; world: string; room: string }, stored: string | null): string | undefined {
+  const storage = process.env.PUBLIC_MAP_STORAGE_URL;
+  const play = configuredPlayUrl();
+  const { universe, world, room } = slugs;
+  if (!stored || !storage || !play || ![universe, world, room].every(validWamSegment)) return undefined;
+  return roomWamAddresses(storage, new URL(play).hostname, universe, world, room, stored)[0].url;
+}
+
+/**
  * The room at these slugs as `viewer` (null for a guest) may see it, or null when there is no such room or they may not
  * enter it: the two are not told apart, so a card never says that a private room exists. "May enter" is the game's own
  * rule, canSeeRoom and no ban covering the world, on their account or their address.
@@ -109,6 +123,6 @@ export async function findRoomCard(
     universe: { name: room.world.universe.name },
     // A room moved to its own map link keeps its template's id: that template's preview is no longer a picture of it
     pictureUrl: template?.previewImageUrl && (!room.mapUrl || room.mapUrl === template.mapUrl) ? template.previewImageUrl : null,
-    mapUrl: room.wamUrl || room.mapUrl || template?.mapUrl || null,
+    mapUrl: savedFile(slugs, room.wamUrl) || room.mapUrl || template?.mapUrl || null,
   };
 }
