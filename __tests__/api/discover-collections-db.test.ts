@@ -889,7 +889,7 @@ run('Discover collections and makers', () => {
     })).rejects.toBe(rollback);
   });
 
-  it('migration 254 stamps a deleted account\u2019s own already-reserved handle as given up now, so it is not the one released', async () => {
+  it('migration 255 stamps a deleted account\u2019s own already-reserved handle as given up now, so it is not the one released', async () => {
     const full = readFileSync('prisma/migrations/20261217122000_discover_handle_reservations/migration.sql', 'utf8').replace(/--[^\n]*/g, '');
     const author = await makePerson('Back'), other = await makePerson('Holder'), live = 'back-' + tag, held = 'held-' + tag;
     const rollback = new Error('rollback');
