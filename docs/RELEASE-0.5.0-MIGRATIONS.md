@@ -9,6 +9,18 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
+## Cutover for 0.5.11: in this order
+
+No server has to stop first: the 23 new migrations (274 to 296) add tables, columns, indexes and triggers. Read each one's note under "The list" for what it locks.
+
+1. Take a database backup.
+2. Deploy Orbit. Its migrations run as it starts, and most wait at most 5 s for a lock. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again.
+3. Check that every migration is recorded as finished (the manifest's `shipping.count`) and that the site answers.
+4. Deploy the game right after.
+5. Look at one shared page card: it shows its picture. The new Orbit container is on the `coolify` network only.
+
+Leave `BRICK_DEVICE_GATEWAY_TOKEN` and `BRICK_DEVICE_TEST_ACCOUNTS` unset in production: every device request is then refused. Going back to an older Orbit after this one has served: read "Rolling Orbit back below `20261227150000_brick_report_cases`" and "Going back to an Orbit from before the Drive" first.
+
 ## Cutover for 0.5.9: in this order
 
 Read the whole list before the first step. The details are further down under each migration's name.
@@ -689,49 +701,6 @@ the statements it sends keep working against the new columns, which are all null
 **Rolling Orbit back below `20261227150000_brick_report_cases`.** An older Orbit finds a case without its code. Where the only case for a problem is a coded one, the database refuses the older Orbit's report every time, so reports of that problem are lost for as long as the older code serves. Before it serves, run `DROP TRIGGER "brick_report_notes_keep_their_case" ON "brick_report_notes";`: the older Orbit then takes those reports, and they join the coded case. After rolling forward, with no container of the older Orbit left, put it back: `CREATE TRIGGER "brick_report_notes_keep_their_case" BEFORE INSERT ON "brick_report_notes" FOR EACH ROW WHEN (NEW."code" IS NULL) EXECUTE FUNCTION "brick_report_note_keeps_its_case"();`. An older Orbit still cannot move a coded case to Working on or Fixed.
 
 **Migration 260** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.
-
-253. `20261217120000_discover_collections`
-254. `20261217121000_discover_collections_keep_curated`
-255. `20261217122000_discover_handle_reservations`
-256. `20261217130000_discover_decision_receipts`
-257. `20261217131000_decision_spend`
-258. `20261218160000_voice_decision`
-259. `20261222120000_bot_rows_without_email`
-260. `20261222120500_bot_memory_forgets_done`
-261. `20261222160000_library_reports`
-262. `20261222170000_brick_people`
-263. `20261222170000_friend_request_reason`
-264. `20261223060000_brick_instructions_note`
-265. `20261223110000_brick_member_key`
-266. `20261223110100_brick_member_key_validate`
-267. `20261223120000_decision_connections`
-268. `20261223120000_library_platform_reports`
-269. `20261224090000_bot_file_upload_proven`
-270. `20261224120000_brick_item_held_no_usage`
-271. `20261224160000_artifact_work_identity`
-272. `20261224160050_daily_publication_work_index`
-273. `20261224160100_artifact_version_work_index`
-274. `20261224170000_player_blocks`
-275. `20261224200000_key_refusal_runs`
-276. `20261225120000_library_platform_removals`
-277. `20261225150000_library_removal_record`
-278. `20261225170000_library_removed_stays_withdrawn_repair`
-279. `20261225220000_artifact_card_pictures`
-280. `20261226100000_drive`
-281. `20261226160000_held_friend_request_reason`
-282. `20261226160100_held_friend_request_ignored`
-283. `20261226200000_player_block_order`
-284. `20261227140000_bot_file_removal_turns`
-285. `20261227140100_bot_files_file_id_index`
-286. `20261227140200_bot_files_url_file_index`
-287. `20261227140300_nearby_shared_link_file_index`
-288. `20261227140400_nearby_shared_listed_file_index`
-289. `20261227145000_brick_run_told_event`
-290. `20261227150000_bot_file_removal_lists_end`
-291. `20261227200000_brick_work_cards`
-292. `20261229100000_brick_devices`
-293. `20261229150000_artifact_name_on_link`
-<!-- migrations:end -->
 
 **Restoring a database backup.** A backup brings back what was forgotten, deleted or taken away after it was taken (Brick memory, chats, files, Bricks, accounts, access), and it does not hold the record that it was. Bot servers also keep what Orbit had not taken when they stopped, and send it later.
 
