@@ -4,7 +4,8 @@
  *
  * Rules this keeps:
  *  - It is written as the computer's own user (the same user the agent is), never as root: Orbit never writes into the agent's folder with more rights than the agent has.
- *  - Only a machine a job holds is written to (a command to a sleeping machine would wake it). The last write of a job is made by the clean-up that already runs on the machine after it.
+ *  - Only an awake machine is written to (a command to a sleeping machine would wake it): one a job holds, and, when its owner changes language, an awake one with no job. The last write of a job is made
+ *    by the clean-up that already runs on the machine after it.
  *  - Everything in the file is plain text from fields Orbit already cleaned (the step is the same cleaned label the bar shows); the page sets all of it as text, never as markup.
  *  - It is best effort and never throws: a write that fails is logged and nothing else changes. The page keeps its last good status (or Ready).
  *  - No money, no consent and no permission is read or written here. The machine's size is the fixed shape every Brick computer is made with.
@@ -14,6 +15,7 @@ import { cleanStepLabel } from '@/lib/computer-redact';
 import { getComputerProvider } from '@/lib/computer-provider';
 import { BRICK_SHAPE } from '@/lib/agent37/rates';
 import { HOME_STATUS_FILE, HOME_STATUS_FOLDER } from '@/lib/agent37/home-page';
+import { LANGUAGE_KEY } from '@/lib/user-preferences';
 
 export type HomeState = 'ready' | 'working' | 'waiting' | 'done';
 
@@ -31,6 +33,8 @@ export interface HomeStatus {
   spec: { cpu: number; memoryGb: number; diskGb: number } | null;
   /** When this was written, in seconds. */
   at: number;
+  /** Set when the Brick's owner plays in Arabic: the page then reads right to left. Every other language reads the page in English. */
+  lang?: 'ar';
 }
 
 const NAME_MAX = 40;
@@ -45,6 +49,19 @@ const WAITING_WORDS: Record<string, string> = {
   submit: 'Waiting for you to submit',
   answer: 'Waiting for your answer',
 };
+
+const WAITING_WORDS_AR: Record<string, string> = {
+  details: 'بانتظار بياناتك',
+  signin: 'بانتظار أن تسجّل الدخول',
+  upload: 'بانتظار أن ترفع الملف',
+  pay: 'بانتظار أن تدفع',
+  submit: 'بانتظار أن ترسل',
+  answer: 'بانتظار ردك',
+};
+
+/** What a waiting job waits for, in the page's language. */
+const waitingLine = (waitingFor: string | null, arabic: boolean): string =>
+  arabic ? (WAITING_WORDS_AR[waitingFor ?? ''] ?? 'بانتظارك') : (WAITING_WORDS[waitingFor ?? ''] ?? 'Waiting for you');
 
 const clip = (text: string | null | undefined, max: number): string | null => {
   const one = (text ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -64,18 +81,20 @@ export interface HomeJob {
 }
 
 /** The step line while a job works: the cleaned step it reported, with where it is in the task when it said how many there are. Null when it has said nothing. */
-function stepLine(job: HomeJob): string | null {
+function stepLine(job: HomeJob, arabic: boolean): string | null {
   const label = cleanStepLabel(job.stepLabel);
   if (!label) return null;
-  const where = job.stepTotal && job.stepDone > 0 ? ` · step ${Math.min(job.stepDone, job.stepTotal)} of ${job.stepTotal}` : '';
-  return `${label}${where}`;
+  if (!job.stepTotal || job.stepDone <= 0) return label;
+  const done = Math.min(job.stepDone, job.stepTotal);
+  return `${label} · ${arabic ? `الخطوة ${done} من ${job.stepTotal}` : `step ${done} of ${job.stepTotal}`}`;
 }
 
 /** The status for a Brick: the job that holds its computer (working or waiting), else the one that just finished well, else Ready. Pure: the caller reads the rows. */
-export function homeStatusOf(input: { name: string | null; holding: HomeJob | null; last: HomeJob | null; now?: Date }): HomeStatus {
+export function homeStatusOf(input: { name: string | null; holding: HomeJob | null; last: HomeJob | null; now?: Date; language?: unknown }): HomeStatus {
   const now = input.now ?? new Date();
   const spec = { cpu: BRICK_SHAPE.cpu, memoryGb: BRICK_SHAPE.memory, diskGb: BRICK_SHAPE.disk };
-  const base = { name: clip(input.name, NAME_MAX), spec, at: Math.floor(now.getTime() / 1000) };
+  const arabic = typeof input.language === 'string' && /^ar(-|$)/i.test(input.language);
+  const base = { name: clip(input.name, NAME_MAX), spec, at: Math.floor(now.getTime() / 1000), ...(arabic ? { lang: 'ar' as const } : {}) };
   const job = input.holding;
   if (job && (job.status === 'running' || job.status === 'waiting')) {
     const waiting = job.status === 'waiting';
@@ -83,7 +102,7 @@ export function homeStatusOf(input: { name: string | null; holding: HomeJob | nu
       ...base,
       state: waiting ? 'waiting' : 'working',
       title: clip(job.title, TITLE_MAX),
-      step: waiting ? (WAITING_WORDS[job.waitingFor ?? ''] ?? 'Waiting for you') : clip(stepLine(job), STEP_MAX),
+      step: waiting ? waitingLine(job.waitingFor, arabic) : clip(stepLine(job, arabic), STEP_MAX),
       since: !waiting && job.startedAt ? Math.floor(job.startedAt.getTime() / 1000) : null,
     };
   }
@@ -97,13 +116,20 @@ export function homeStatusFile(status: HomeStatus): string {
 }
 
 /**
- * The command that writes it: the text travels as base64 (no quoting of the person's words in a shell), is written beside the file and moved over it in one step, so the
- * page never reads half a file. It runs as the computer's own user.
+ * Whether the computer can draw Arabic. A computer behind the image (one that holds software or files of its own is never moved to the new one) may have no font for it,
+ * and would show an Arabic page as empty boxes: such a computer is given the English page, which it can read out.
  */
-export function homeWriteCommand(status: HomeStatus): string {
-  const encoded = Buffer.from(homeStatusFile(status), 'utf8').toString('base64');
+const ARABIC_FONT_CHECK = '[ -e /usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf ] || [ -e /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ] || fc-list :lang=ar 2>/dev/null | grep -q .';
+
+/**
+ * The command that writes it: the text travels as base64 (no quoting of the person's words in a shell), is written beside the file and moved over it in one step, so the
+ * page never reads half a file. It runs as the computer's own user. With `english` beside an Arabic status, the computer itself picks: Arabic where it has a font for it.
+ */
+export function homeWriteCommand(status: HomeStatus, english?: HomeStatus, fontCheck: string = ARABIC_FONT_CHECK): string {
+  const encode = (one: HomeStatus) => Buffer.from(homeStatusFile(one), 'utf8').toString('base64');
   const dir = `"\${HOME:-/home/node}/${HOME_STATUS_FOLDER}"`;
-  return `d=${dir}; mkdir -p "$d" && printf %s '${encoded}' | base64 -d > "$d/${HOME_STATUS_FILE}.new" && mv -f "$d/${HOME_STATUS_FILE}.new" "$d/${HOME_STATUS_FILE}"`;
+  const write = status.lang === 'ar' && english ? `if ${fontCheck}; then printf %s '${encode(status)}'; else printf %s '${encode(english)}'; fi` : `printf %s '${encode(status)}'`;
+  return `d=${dir}; mkdir -p "$d" && ${write} | base64 -d > "$d/${HOME_STATUS_FILE}.new" && mv -f "$d/${HOME_STATUS_FILE}.new" "$d/${HOME_STATUS_FILE}"`;
 }
 
 const WRITE_TIMEOUT_MS = 15_000;
@@ -135,6 +161,7 @@ export function resetScreenHomeForTests(): void {
   dirty.clear();
   held.clear();
   waiters.clear();
+  looking.clear();
   pendingFinal.clear();
   finalWaiting.clear();
   handsChanges.clear();
@@ -159,11 +186,53 @@ export function holdScreenWrites(botId: string): () => void {
   };
 }
 
-/** Waits until a status write that is running on this computer has ended (at most `maxMs`: a command that hangs is not waited for for ever). */
+/** The looks the Brick is taking at its computer right now (lib/computer-look.ts), by Brick: each is a command of its own, so the fence waits for them as it waits for a status write. */
+interface Look {
+  done: Promise<unknown>;
+  /** Set once a rest has stopped waiting for this look: it may send nothing from then on. */
+  given: boolean;
+}
+const looking = new Map<string, Set<Look>>();
+
+/** Runs one read-only command beside the job that holds the computer. Null when the take-over fence is running (or about to): nothing is sent then. `run` asks `stillOn` right before it sends. */
+export async function readBesideJob<T>(botId: string, run: (stillOn: () => boolean) => Promise<T>): Promise<T | null> {
+  if (held.has(botId)) return null;
+  const look: Look = { done: Promise.resolve(), given: false };
+  const reading = run(() => !look.given);
+  look.done = reading;
+  const set = looking.get(botId) ?? new Set<Look>();
+  set.add(look);
+  looking.set(botId, set);
+  try {
+    return await reading;
+  } finally {
+    set.delete(look);
+    if (set.size === 0 && looking.get(botId) === set) looking.delete(botId);
+  }
+}
+
+/** Waits until the looks at this computer that are running now have ended (at most `maxMs`): a rest sent under one could be woken again by it. One that has not ended by then is told to send nothing. */
+export async function untilLooked(botId: string, maxMs: number = WRITE_TIMEOUT_MS + 5_000): Promise<void> {
+  const reads = [...(looking.get(botId) ?? [])];
+  if (reads.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let ended = false;
+  await Promise.race([
+    Promise.allSettled(reads.map((look) => look.done)).then(() => { ended = true; }),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); timer.unref?.(); }),
+  ]);
+  clearTimeout(timer);
+  if (!ended) for (const look of reads) look.given = true;
+}
+
+/** Waits until a status write that is running on this computer has ended, and any look at it (at most `maxMs`: a command that hangs is not waited for for ever). */
 export async function untilScreenWritten(botId: string, maxMs: number = WRITE_TIMEOUT_MS + 5_000): Promise<void> {
+  // One limit for both waits
+  const until = Date.now() + maxMs;
+  await untilLooked(botId, maxMs);
   if (!inFlight.has(botId)) return;
   await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, maxMs);
+    const timer = setTimeout(resolve, Math.max(0, until - Date.now()));
     timer.unref?.();
     const list = waiters.get(botId) ?? [];
     list.push(() => {
@@ -177,7 +246,7 @@ export async function untilScreenWritten(botId: string, maxMs: number = WRITE_TI
 export interface ShowOptions {
   /** Only the step moved: written at most once in `QUIET_WRITE_MS`, the latest one last. */
   quiet?: boolean;
-  /** The caller holds the machine (the clean-up after the last job): written even though no job holds it now. */
+  /** Written even though no job holds the machine: the clean-up after the last job (which is on it already), and a change of language on an awake one. */
   final?: boolean;
 }
 
@@ -277,6 +346,16 @@ export function showAfterHandsChanged(botId: string): void {
   void showOnScreen(botId, pendingFinal.delete(botId) ? { final: true } : {});
 }
 
+/** The person changed their language: the Home page of each of their computers that is awake is written again, one with no job too. Never throws. */
+export async function showOwnersScreens(ownerId: string): Promise<void> {
+  try {
+    const awake = await prisma.brickComputer.findMany({ where: { machine: 'working', bot: { ownerId } }, select: { botId: true } });
+    for (const one of awake) await showOnScreen(one.botId, { final: true });
+  } catch (error) {
+    console.error('[Computer] Could not update a person’s Home pages:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
 /** `showOnScreen` for the Brick a job belongs to. */
 export async function showJobOnScreen(jobId: string, options: ShowOptions = {}): Promise<boolean> {
   try {
@@ -298,16 +377,19 @@ async function writeOnce(botId: string, final: boolean): Promise<boolean> {
   // Not while the machine is changing hands: the take over and the hand back run the fence, and a command of ours that overlapped a try would be stopped or counted as left running (the same rule as the keep-awake no-op)
   if (row.controlState === 'fencing' || row.controlState === 'returning') return false;
   const [bot, holding] = await Promise.all([
-    prisma.bot.findUnique({ where: { id: botId }, select: { name: true } }),
+    prisma.bot.findUnique({ where: { id: botId }, select: { name: true, owner: { select: { preferences: { where: { key: LANGUAGE_KEY }, select: { value: true } } } } } }),
     prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], select: jobSelect }),
   ]);
-  // Nobody holds the machine: only the clean-up that closes the last job out writes then (it is already on the machine)
+  // Nobody holds the machine: only a final write is made then (the clean-up that closes the last job out, which is already on the machine, and a change of language)
   if (!holding && !final) return false;
   const last = holding ? null : await prisma.computerJob.findFirst({ where: { botId, endedAt: { not: null } }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], select: jobSelect });
-  const status = homeStatusOf({ name: bot?.name ?? null, holding, last });
+  const facts = { name: bot?.name ?? null, holding, last, now: new Date() };
+  const status = homeStatusOf({ ...facts, language: bot?.owner?.preferences[0]?.value });
+  // With no job holding it, the machine may have been sent to rest since it was looked at: a command would wake it
+  if (!holding && (await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true } }))?.machine !== 'working') return false;
   // The take-over fence may have started while the rows were read (it waits for a write that runs at most so long): a command begun now would overlap its tries
   if (held.has(botId)) return false;
-  const done = await provider.exec(row.providerRef, homeWriteCommand(status), { timeoutMs: WRITE_TIMEOUT_MS });
+  const done = await provider.exec(row.providerRef, homeWriteCommand(status, status.lang ? homeStatusOf(facts) : undefined), { timeoutMs: WRITE_TIMEOUT_MS });
   if (done.exitCode !== 0) {
     console.error('[Computer] The Home page status was not written on a computer');
     return false;

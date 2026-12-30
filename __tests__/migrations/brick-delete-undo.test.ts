@@ -74,9 +74,9 @@ describe('more Bricks, and deleting one with Undo: the migration', () => {
     expect(result.offersAfterAccountGone).toEqual([{ user_id: 'omar', topic: 'recipes' }]);
   });
 
-  describe('and the one after it, which keeps the switch Undo gives back (20261223110000)', () => {
+  describe('and the one after it, which keeps the switch Undo gives back (20261230100000)', () => {
     it('gives up after 5 s rather than hold up every read of Bricks while it waits for its lock, and leaves the setting as it found it', () => {
-      const sql = fs.readFileSync(path.join(__dirname, '../../prisma/migrations/20261223110000_brick_deleted_keeps_switch/migration.sql'), 'utf8').replace(/^--.*$/gm, '').trim();
+      const sql = fs.readFileSync(path.join(__dirname, '../../prisma/migrations/20261230100000_brick_deleted_keeps_switch/migration.sql'), 'utf8').replace(/^--.*$/gm, '').trim();
       expect(sql.startsWith("SET lock_timeout = '5s';")).toBe(true);
       expect(sql.endsWith('RESET lock_timeout;')).toBe(true);
     });

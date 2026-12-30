@@ -81,13 +81,13 @@ const offeredAtIsSet = (await db.query('SELECT count(*)::int AS n FROM brick_off
 await db.exec(`DELETE FROM users WHERE id = 'sara'`);
 const offersAfterAccountGone = (await db.query('SELECT user_id, topic FROM brick_offers ORDER BY user_id, topic')).rows;
 
-// The check made again with the saved switch in it (20261223110000): a deleted Brick with no kept switch was allowed by the first one
+// The check made again with the saved switch in it (20261230100000): a deleted Brick with no kept switch was allowed by the first one
 await db.exec(`
   INSERT INTO bots (id, owner_id, name, enabled, created_by_id, updated_at) VALUES ('legacy1', 'omar', 'Deleted, no kept switch', false, 'omar', now()), ('keep1', 'omar', 'Deleted, kept on', false, 'omar', now());
 `);
 const FIRST_CHECK_ALLOWS = await accepted(`UPDATE bots SET deleted_at = '2026-11-12 09:00:00', gone_at = '2026-11-19 09:00:00' WHERE id = 'legacy1'`);
 await db.exec(`UPDATE bots SET deleted_at = '2026-11-12 09:00:00', gone_at = '2026-11-19 09:00:00', enabled_before_delete = true WHERE id = 'keep1'`);
-await run('20261223110000_brick_deleted_keeps_switch');
+await run('20261230100000_brick_deleted_keeps_switch');
 const keptRows = (await db.query(`SELECT id, enabled, enabled_before_delete FROM bots WHERE id IN ('legacy1', 'keep1') ORDER BY id`)).rows;
 await db.exec(`INSERT INTO bots (id, owner_id, name, created_by_id, updated_at) VALUES ('brick4', 'omar', 'Brick 4', 'omar', now())`);
 const keptSwitchChecks = {

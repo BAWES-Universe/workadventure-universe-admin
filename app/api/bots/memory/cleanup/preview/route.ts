@@ -82,19 +82,19 @@ export async function GET(request: NextRequest) {
       cleanupValue = parseInt(olderThanDays, 10);
       const cutoffDate = new Date();
       cutoffDate.setDate(cutoffDate.getDate() - cleanupValue);
-      where.createdAt = { lt: cutoffDate };
+      where.updatedAt = { lt: cutoffDate };
     }
 
     const [oldestToDelete, newestToDelete, rowCount] = await Promise.all([
       prisma.botsMemory.findFirst({
         where,
-        orderBy: { createdAt: 'asc' },
-        select: { createdAt: true },
+        orderBy: { updatedAt: 'asc' },
+        select: { updatedAt: true },
       }),
       prisma.botsMemory.findFirst({
         where,
-        orderBy: { createdAt: 'desc' },
-        select: { createdAt: true },
+        orderBy: { updatedAt: 'desc' },
+        select: { updatedAt: true },
       }),
       prisma.botsMemory.count({ where }),
     ]);
@@ -107,20 +107,20 @@ export async function GET(request: NextRequest) {
 
     // Get what will be kept
     const willKeepWhere: any = {};
-    if (where.createdAt) {
-      willKeepWhere.createdAt = { gte: where.createdAt.lt };
+    if (where.updatedAt) {
+      willKeepWhere.updatedAt = { gte: where.updatedAt.lt };
     }
 
     const [willKeepOldest, willKeepNewest, willKeepCount] = await Promise.all([
       prisma.botsMemory.findFirst({
         where: willKeepWhere,
-        orderBy: { createdAt: 'asc' },
-        select: { createdAt: true },
+        orderBy: { updatedAt: 'asc' },
+        select: { updatedAt: true },
       }),
       prisma.botsMemory.findFirst({
         where: willKeepWhere,
-        orderBy: { createdAt: 'desc' },
-        select: { createdAt: true },
+        orderBy: { updatedAt: 'desc' },
+        select: { updatedAt: true },
       }),
       prisma.botsMemory.count({ where: willKeepWhere }),
     ]);
@@ -132,14 +132,14 @@ export async function GET(request: NextRequest) {
         willDelete: {
           rowCount,
           estimatedSizeBytes: rowCount * 1000, // Rough estimate
-          oldestToDelete: oldestToDelete?.createdAt.getTime() || null,
-          newestToDelete: newestToDelete?.createdAt.getTime() || null,
+          oldestToDelete: oldestToDelete?.updatedAt.getTime() || null,
+          newestToDelete: newestToDelete?.updatedAt.getTime() || null,
           botsAffected: botsAffected.length,
         },
         willKeep: {
           rowCount: willKeepCount,
-          oldestKept: willKeepOldest?.createdAt.getTime() || null,
-          newestKept: willKeepNewest?.createdAt.getTime() || null,
+          oldestKept: willKeepOldest?.updatedAt.getTime() || null,
+          newestKept: willKeepNewest?.updatedAt.getTime() || null,
         },
       },
       { headers: corsHeaders(request) }
