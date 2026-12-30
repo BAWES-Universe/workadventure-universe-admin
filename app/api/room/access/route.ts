@@ -1,4 +1,4 @@
-import { makeYourPlace, PLACE_OWNER_TAG } from '@/lib/your-place';
+import { makeYourPlace, placeTags } from '@/lib/your-place';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { requireAuth, getClientIp } from '@/lib/auth';
@@ -660,7 +660,7 @@ export async function GET(request: NextRequest) {
         // The game shows the "this is your place" card to the person it was made for, and to nobody else.
         tags:
           roomData.isPlace && verifiedUserId && worldData.universe.ownerId === verifiedUserId
-            ? [...verifiedTags, PLACE_OWNER_TAG]
+            ? [...verifiedTags, ...placeTags(canSeeRoom({ isPublic: roomData.isPublic, world: worldData }, null, new Set()))]
             : verifiedTags,
         visitCardUrl: visitCardUrl,
         isCharacterTexturesValid: isTexturesValid,

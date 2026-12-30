@@ -12,6 +12,12 @@ export const PLACE_ROOM_SLUG = 'my-place';
 const PLACE_TEMPLATE = { template: 'knowledge-room', map: 'quiet-observatory' };
 /** The tag the game reads to know a player is standing in their own place. */
 export const PLACE_OWNER_TAG = 'place-owner';
+/** Added only while the place is closed to everybody else, so the card never calls an opened place "members only". */
+export const PLACE_MEMBERS_ONLY_TAG = 'place-members-only';
+
+/** What the game is told about the person's own place. */
+export const placeTags = (openToEveryone: boolean): string[] =>
+  openToEveryone ? [PLACE_OWNER_TAG] : [PLACE_OWNER_TAG, PLACE_MEMBERS_ONLY_TAG];
 
 /**
  * Gives a new account its place. Signing up never fails over it: the account stays due one, and the next visit tries
