@@ -12,11 +12,6 @@ export interface RoomCard {
   universe: { name: string };
   /** The preview picture of the template the room was made from. A room with its own map link has none. */
   pictureUrl: string | null;
-  /**
-   * The file the room opens: its saved room file, or its plain map while it has never been opened. The game draws the
-   * card's picture from it when there is no preview. Only read here: asking for a card never makes or moves a file.
-   */
-  mapUrl: string | null;
 }
 
 /** A room's path is its three slugs; nothing longer is read or looked up. */
@@ -75,7 +70,6 @@ export async function findRoomCard(
       name: true,
       isPublic: true,
       mapUrl: true,
-      wamUrl: true,
       templateMap: { select: { previewImageUrl: true, mapUrl: true } },
       world: {
         select: {
@@ -109,6 +103,5 @@ export async function findRoomCard(
     universe: { name: room.world.universe.name },
     // A room moved to its own map link keeps its template's id: that template's preview is no longer a picture of it
     pictureUrl: template?.previewImageUrl && (!room.mapUrl || room.mapUrl === template.mapUrl) ? template.previewImageUrl : null,
-    mapUrl: room.wamUrl || room.mapUrl || template?.mapUrl || null,
   };
 }

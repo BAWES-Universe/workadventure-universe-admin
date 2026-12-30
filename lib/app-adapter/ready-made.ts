@@ -381,7 +381,11 @@ export const APP_BUSY_WORDS = 'Apps are busy right now. Nothing was done. Try ag
 const heldWords = (stopped: string): string => (stopped === 'busy' ? APP_BUSY_WORDS : APP_STOPPED_WORDS);
 
 export type ReadyMadeLinkOutcome =
-  | { status: 'done'; answer: LinkAnswer }
+  /**
+   * `dispatch: 'refused'`: Orbit made this answer itself and nothing went to the App, so the bot server can record the call as not
+   * sent rather than failed (game #2250). Only Orbit's own stops set it; an answer that came from the link never does.
+   */
+  | { status: 'done'; answer: LinkAnswer; dispatch?: 'refused' }
   | { status: 'off' | 'gone' | 'not_owner' | 'already_asked' | 'unavailable' | 'refused' | 'paused' };
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -443,11 +447,11 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       });
       return { status: 'done', answer };
     }
-    if (touchesSandbox(params.name, params.arguments)) return { status: 'done', answer: sandboxRefusal(input.message.id) };
+    if (touchesSandbox(params.name, params.arguments)) return { status: 'done', answer: sandboxRefusal(input.message.id), dispatch: 'refused' };
     // An action that is Off for this Brick, alone or anywhere in a batch: nothing of the call runs and nothing is counted
     if (judge) {
       const off = offActions(judge, actionsOfCall(params.name, params.arguments));
-      if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)) };
+      if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)), dispatch: 'refused' };
     }
     // A connection that names no account (an App that needs no sign-in, or one made while it needed none): its link runs only the App's
     // own actions, as a use does (see runReadyMade), alone or in a batch, before anything is counted or sent. The link's two look-ups
@@ -456,17 +460,17 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     if (!LINK_LOOKUPS.has(params.name) && route.provider !== 'universe' && !connection.providerAccountId) {
       const named = toolsOfCall(params.name, params.arguments);
       const refused = await notActionsOfApp(toolkit, named.length > 0 ? named : [params.name]);
-      if (refused) return { status: 'done', answer: refusalAnswer(input.message.id, refused) };
+      if (refused) return { status: 'done', answer: refusalAnswer(input.message.id, refused), dispatch: 'refused' };
       // Made while the App needed no sign-in, and the App needs one now: never run with no account (see runReadyMade), the person connects again.
       // Read from the database now, never what this process kept (up to 30 seconds old): a kept "no sign-in" would run it with no account
       if ((await resolveAppNow(toolkit))?.connect !== 'none') {
         await signInNowNeeded(connection);
-        return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
+        return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS), dispatch: 'refused' };
       }
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
-    if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
+    if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped), dispatch: 'refused' };
     if (!written.recorded) return { status: 'already_asked' };
   }
   try {

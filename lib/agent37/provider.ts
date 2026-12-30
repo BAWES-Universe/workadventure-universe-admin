@@ -80,7 +80,7 @@ export interface ProviderOptions {
   /** Where the image stands (its build). Without it the image is taken to be there (tests). */
   image?: () => Promise<ImageState | null>;
   /** For tests: where the saved copy goes and what is saved. */
-  copies?: { latest: (botId: string) => Promise<SavedCopyInfo | null>; store: (botId: string, archive: ReadableStream<Uint8Array>) => Promise<SavedCopyInfo>; remove?: (botId: string) => Promise<void> };
+  copies?: { latest: (botId: string) => Promise<SavedCopyInfo | null>; store: (botId: string, archive: ReadableStream<Uint8Array>, askedAt?: Date) => Promise<SavedCopyInfo>; remove?: (botId: string) => Promise<void> };
 }
 
 const creationId = (botId: string) => `brick:${botId}`;
@@ -666,8 +666,9 @@ export class Agent37ComputerProvider implements ComputerProvider {
       await this.wake(ref);
     }
     const url = (await this.client.getInstance(ref)).url || instance.url;
+    const askedAt = new Date();
     const archive = await this.client.archive(url);
-    const saved = await this.copies.store(botId, archive.body as ReadableStream<Uint8Array>);
+    const saved = await this.copies.store(botId, archive.body as ReadableStream<Uint8Array>, askedAt);
     return { bytes: saved.bytes, savedAt: saved.savedAt };
   }
 
