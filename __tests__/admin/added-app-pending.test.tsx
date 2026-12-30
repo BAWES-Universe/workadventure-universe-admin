@@ -49,8 +49,13 @@ const tap = (testId: string) =>
   act(async () => {
     fireEvent.click(screen.getByTestId(testId));
   });
-/** Every way of leaving the sheet: Escape, its close mark and Cancel */
+/** Every way of leaving the sheet: a click outside it, Escape, its close mark and Cancel */
 const tryToLeave = async () => {
+  // The sheet listens for outside clicks from the next tick on
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  await act(async () => {
+    fireEvent.pointerDown(document.querySelector('.fixed.inset-0[data-state="open"]')!);
+  });
   await act(async () => {
     fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
   });
@@ -67,8 +72,11 @@ it('holds the prices and the sheet while a save is on its way, and keeps what wa
   expect(screen.getByTestId('apps-added-save').textContent).toBe('Saving…');
   expect(price().matches(':disabled')).toBe(true);
   expect(screen.getByTestId('apps-added-remove').matches(':disabled')).toBe(true);
+  await tap('apps-added-save');
   await tryToLeave();
   expect(onClose).not.toHaveBeenCalled();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(fetchMock.mock.calls[0][1].body).prices).toEqual({ song: 550_000 });
 
   await answer(422, { error: 'It asks for a key. Add Universe’s key.' });
   expect(price().value).toBe('0.55');
@@ -91,8 +99,10 @@ it('holds the sheet while a removal is on its way', async () => {
 
   expect(screen.getByTestId('apps-added-remove').textContent).toBe('Removing…');
   expect(price().matches(':disabled')).toBe(true);
+  await tap('apps-added-remove');
   await tryToLeave();
   expect(onClose).not.toHaveBeenCalled();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
 
   await answer(204);
   expect(onClose).toHaveBeenCalledTimes(1);
