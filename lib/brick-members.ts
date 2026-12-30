@@ -203,7 +203,7 @@ interface LockedBrick {
  * The Brick's row, held for the change: every change of who is in it goes one at a time, so two people leaving at once
  * can never leave nobody running it. A deleted Brick, a room bot and no Brick at all are all "not found".
  */
-async function heldBrick(tx: Prisma.TransactionClient, botId: string): Promise<LockedBrick> {
+export async function heldBrick(tx: Prisma.TransactionClient, botId: string): Promise<LockedBrick> {
   const rows = await tx.$queryRaw<{ id: string; owner_id: string; name: string }[]>(
     Prisma.sql`SELECT "id", "owner_id", "name" FROM "bots" WHERE "id" = ${botId} AND "room_id" IS NULL AND "deleted_at" IS NULL FOR UPDATE`,
   );

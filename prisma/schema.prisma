@@ -107,6 +107,8 @@ model User {
 
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
+  teamNotesWritten BrickTeamNote[] @relation("TeamNoteAuthor")
+  teamNotesSaved   BrickTeamNote[] @relation("TeamNoteSaver")
   brickTeamsAdded    BrickTeam[]   @relation("BrickTeamAddedBy")
   @@map("users")
 }
@@ -1220,6 +1222,7 @@ model Bot {
   members        BrickMember[]
   teams          BrickTeam[]
   teamChat       BrickTeamChat?
+  teamNotes      BrickTeamNote[]
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
   @@index([ownerId])
@@ -1287,6 +1290,24 @@ model BrickTeamChat {
   bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
 
   @@map("brick_team_chats")
+}
+
+// Only the words the person agreed to share. A pending suggestion is never a source of team context.
+model BrickTeamNote {
+  id        String    @id @default(uuid())
+  botId     String    @map("bot_id")
+  text      String
+  authorId  String?   @map("author_id")
+  createdAt DateTime  @default(now()) @map("created_at")
+  saverId   String?   @map("saver_id")
+  savedAt   DateTime? @map("saved_at")
+
+  bot    Bot   @relation(fields: [botId], references: [id], onDelete: Cascade)
+  author User? @relation("TeamNoteAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  saver  User? @relation("TeamNoteSaver", fields: [saverId], references: [id], onDelete: SetNull)
+
+  @@index([botId, savedAt])
+  @@map("brick_team_notes")
 }
 
 // The Brick every signed-in person gets (game #1995). One row per account, written the first time the Brick is made, so
