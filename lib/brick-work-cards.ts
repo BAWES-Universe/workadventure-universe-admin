@@ -8,7 +8,7 @@ import { getServerLimitsOrThrow } from './bot-limits';
 import { UNIVERSE_AI_REF } from './universe-ai';
 import { windowStart } from './reply-limits';
 import { goalsRoom, MAX_TRIES } from './brick-items';
-import { askForMore, openRequestFor } from './meter-requests';
+import { askForMore, closeTasksRequest, openRequestFor } from './meter-requests';
 import { cancelWorkActions, sweepWorkActions } from './bot-actions';
 import { privatePeers, privateStarter, workOwner } from './brick-work-access';
 import { FORGET_NOTE_KEPT_MS, idsOfAccount } from './bot-memory-person';
@@ -192,11 +192,8 @@ async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
     const room = await goalsRoom(row.ownerId, now, tx, settings, row.id);
     if (!room.ok) return 'usage';
     await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
-    // A job starting shows the share has room again, so an ask for more of it is over, as a chat reply ends one for replies.
     // A job let in before proves nothing: its own calls were left out of the share just now
-    if (!Object.keys(row.admitted as Prisma.JsonObject).length) {
-      await tx.meterRequest.updateMany({ where: { personId: row.ownerId, what: 'tasks', answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now } });
-    }
+    if (!Object.keys(row.admitted as Prisma.JsonObject).length) await closeTasksRequest(row.ownerId, now, tx);
   }
   // `held` names the run the place below is kept for, so that run can hand it back after the job closed
   const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route, held: row.claim };
@@ -477,7 +474,12 @@ export async function askMoreForWork(ownerId: string, id: string, now: Date = ne
   const record = await readWorkRecord(ownerId, id, now);
   if (!record) return null;
   if (!record.usedUp?.canAsk) return false;
-  await askForMore(ownerId, now, record.usedUp.limit, record.fromId);
+  const { request, created } = await askForMore(ownerId, now, record.usedUp.limit, record.fromId);
+  // Room came back while this was being written: take back only the ask this call made, and only while it is unanswered
+  if (created && !await usedUpNow(ownerId, now)) {
+    await prisma.meterRequest.deleteMany({ where: { id: request.id, answeredAt: null } });
+    return false;
+  }
   return true;
 }
 

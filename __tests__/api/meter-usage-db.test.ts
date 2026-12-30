@@ -545,6 +545,29 @@ run('usage for people, and cost for us, in a real database', () => {
       expect(await openRequests()).toEqual([]);
     });
 
+    it('keeps an ask for more goals and tasks waiting while a raise still leaves their share used up', async () => {
+      await setUp();
+      const sara = await person('sara');
+      const real = jest.requireActual('@/lib/credit-replies').repliesPerWindowFor;
+      // Three replies a window: goals and tasks may use one of them, and still one of six
+      (repliesPerWindowFor as jest.Mock).mockImplementation(async () => 3);
+      try {
+        await prisma.botsAiProvider.upsert({ where: { providerId: 'universe-ai' }, create: { providerId: 'universe-ai', name: 'Universe AI', type: 'universe-ai', enabled: true }, update: {} });
+        await prisma.replyWindow.create({ data: { key: `ua:person:${sara.id}`, startedAt: new Date(Date.now() - 60_000) } });
+        await prisma.botsAiUsage.create({ data: { botId: sara.brickId, providerId: 'universe-ai', talkedPersonId: sara.id, channel: 'task' } });
+        await askForMore(sara.id, new Date(), 'tasks');
+        asAdmin();
+        const give = (amount: string) => personPost(body('POST', `/api/admin/users/${sara.id}/extra-usage`, { grantKey: randomUUID(), amount, endsAt: new Date(Date.now() + 10 * 86_400_000).toISOString(), settlement: 'gift' }), { params: Promise.resolve({ id: sara.id }) });
+        expect((await give('double')).status).toBe(201);
+        expect(await openRequests()).toMatchObject([{ personId: sara.id, what: 'tasks' }]);
+        // Fifteen a window: goals and tasks may use four
+        expect((await give('five')).status).toBe(201);
+        expect(await openRequests()).toEqual([]);
+      } finally {
+        (repliesPerWindowFor as jest.Mock).mockImplementation(real);
+      }
+    });
+
     it('leaves a newer ask open when an old grant is sent again', async () => {
       await setUp();
       const sara = await person('sara');

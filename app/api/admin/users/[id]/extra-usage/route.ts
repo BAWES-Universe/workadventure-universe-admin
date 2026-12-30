@@ -4,8 +4,9 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { prisma } from '@/lib/db';
 import { GrantKeyUsed, GrantRefused, changeGrant, endGrantNow, markGrantBilled, recordGrant } from '@/lib/meter-grants';
 import { answerRequests } from '@/lib/meter-requests';
+import { goalsRoom } from '@/lib/brick-items';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
-import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
+import { getUniverseAiReplyLimits, getBrickLimits } from '@/lib/bot-limits';
 import { wakeWaitingItems } from '@/lib/brick-items';
 import { personUsage } from '@/lib/meter-person';
 
@@ -78,7 +79,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const { settlement } = body;
   try {
     // Read before the transaction, so it never waits on a second connection while holding one
-    const repliesBase = amount.noLimit ? 1 : await repliesPerWindowFor(id, (await getUniverseAiReplyLimits()).signedIn, new Date());
+    const [{ signedIn, windowHours }, { goalsShare }] = await Promise.all([getUniverseAiReplyLimits(), getBrickLimits()]);
+    const repliesBase = amount.noLimit ? 1 : await repliesPerWindowFor(id, signedIn, new Date());
     // One key is settled one at a time, from before anything about time is judged to the end: a try that got no answer and is sent
     // again waits for the first to finish, then finds what it saved. So "was it saved?" always has an answer before a new grant is
     // given, and a key that was saved answers as saved even when the end date has passed since. The write is made in the same
@@ -120,8 +122,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // someone whose exception gives them none: twice none is still none, and their ask keeps waiting
         if (repliesBase > 0) {
           await answerRequests(id, key, answeredAt, askedUntil, 'replies', tx);
-          // The share goals and tasks may use grows with the window, so it answers an ask for more of that too
-          await answerRequests(id, key, answeredAt, askedUntil, 'tasks', tx);
+          // The share goals and tasks may use grows with the window, but a small raise can leave it used up: an ask for more of
+          // that is answered only when a goal or task could start now
+          const room = await goalsRoom(id, answeredAt, tx, { signedIn, windowHours, goalsShare });
+          if (room.ok) await answerRequests(id, key, answeredAt, askedUntil, 'tasks', tx);
         }
         return result;
       },
