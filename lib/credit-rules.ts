@@ -553,6 +553,14 @@ async function saveIn(tx: Tx, kind: ProgramKind, input: GrantInput & { programId
 }
 
 /** The category's default: how much, how often, and who gets it. Saving again makes a new version of the same program. */
+export async function saveInstantMonthly(tx: Tx, amount: number, effective: Date, userId: string, now: Date) {
+  const current = await tx.grantProgram.findFirst({ where: { categoryId: 'instant_apps', kind: 'default', status: 'active' }, select: { id: true } });
+  return saveIn(tx, 'default', {
+    programId: current?.id, categoryId: 'instant_apps', amount, schedule: amount === 0 ? 'none' : 'monthly',
+    recipients: { kind: 'all' }, claimStartsAt: effective,
+  }, { userId, superAdmin: true }, now);
+}
+
 export async function saveDefault(input: GrantInput, issuer: Issuer, now: Date = new Date(), after?: (tx: Tx) => Promise<void>): Promise<ProgramView> {
   for (let attempt = 0; ; attempt += 1) {
     const current = await prisma.grantProgram.findFirst({ where: { categoryId: input.categoryId, kind: 'default', status: 'active' }, select: { id: true } });

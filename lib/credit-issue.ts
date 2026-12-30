@@ -57,7 +57,7 @@ interface Plan {
 }
 
 /** What each rule would issue to this person now, before any budget is looked at. */
-function plansFor(rules: readonly RuleFacts[], person: Parameters<typeof reaches>[1], skipped: IssueResult['skipped']): Plan[] {
+export function plansFor(rules: readonly RuleFacts[], person: Parameters<typeof reaches>[1], skipped: IssueResult['skipped']): Plan[] {
   const reachingBase = new Map<string, RuleFacts[]>();
   const plans: Plan[] = [];
   for (const rule of rules) {

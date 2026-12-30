@@ -12,6 +12,7 @@ import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { EntityRow, Figure, Figures, LoadError, LoadingRows, PageHeader, SectionHeader, StatLine } from '../../components/ds';
 import { WokaAvatar } from '../../components/profile-card';
 import styles from '../../components/ds/ds.module.css';
+import { AppLimits } from '@/app/admin/components/app-limits';
 import { AiSheet, DefaultSheet, ExceptionSheet, GiftSheet } from './grants-sheets';
 import { sendJson } from './grants-parts';
 import {
@@ -155,6 +156,7 @@ export default function GrantsPage() {
         <LoadingRows label="the grants" rows={3} />
       ) : (
         <>
+          <AppLimits grants />
           <section aria-labelledby="grants-default" className="min-w-0" data-testid="grants-defaults">
             <SectionHeader id="grants-default" title="For everyone" />
             <div className="grid min-w-0 gap-0.5">
@@ -169,6 +171,7 @@ export default function GrantsPage() {
                 }
               />
               {MONEY_CATEGORIES.map((category) => {
+                if (category === 'instant_apps') return null;
                 const view = overview.money[category];
                 return (
                   <Line
@@ -186,7 +189,7 @@ export default function GrantsPage() {
               })}
             </div>
             <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-              Replies and dollars never pay for each other. Instant Apps credit pays only for apps that work without connecting anything. Apps people connect themselves stay free for them. Computer credit pays for a Brick’s computer jobs.
+              Replies and dollars never pay for each other. Instant Apps credit pays only for apps that work without connecting anything. Own connections have no Universe connector fee. Computer credit pays for a Brick’s computer jobs.
             </p>
           </section>
 
