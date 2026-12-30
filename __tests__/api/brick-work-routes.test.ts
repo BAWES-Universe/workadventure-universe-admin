@@ -118,3 +118,10 @@ it('says nothing of the failure when the list or Stop breaks', async () => {
   }
   expect(JSON.stringify((Sentry.captureMessage as jest.Mock).mock.calls)).not.toContain(ask.ask);
 });
+it('refuses to delete a job that is still open', async () => {
+  (brickOwner as jest.Mock).mockResolvedValue({ userId: 'signed' });
+  (deleteWorkRecord as jest.Mock).mockResolvedValueOnce('open');
+  const response = await DELETE(new NextRequest(address + '/' + id, { method: 'DELETE' }), { params: Promise.resolve({ id }) });
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({ error: 'Stop this job before deleting it' });
+});

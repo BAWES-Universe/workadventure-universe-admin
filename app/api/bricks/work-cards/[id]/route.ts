@@ -22,7 +22,9 @@ async function record(request: NextRequest, context: Context, remove: boolean) {
     if (owner.response) return owner.response;
     const { id } = await context.params;
     if (remove) {
-      if (await deleteWorkRecord(owner.userId, id)) return reply({ ok: true });
+      const deleted = await deleteWorkRecord(owner.userId, id);
+      if (deleted === 'open') return reply({ error: 'Stop this job before deleting it' }, 409);
+      if (deleted) return reply({ ok: true });
     } else {
       const view = await readWorkRecord(owner.userId, id);
       if (view) return reply({ record: view });

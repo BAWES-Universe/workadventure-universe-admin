@@ -409,17 +409,18 @@ export async function readWorkRecord(ownerId: string, id: string) {
 
 // The owner's open jobs, oldest first: "Working now" (queued, claimed) and "Needs
 // you" (waiting on an OK). A read only: unlike the service list it never closes a
-// job. Each job is checked in its own transaction, so the Brick locks of two jobs
-// are never held together.
+// job, and it takes no lock. Stop and the worker check again under their own.
 export async function listOpenWork(ownerId: string) {
   const rows = await prisma.brickWorkCard.findMany({
     where: { ownerId, pairKey: { not: null } },
     select: { id: true, fromId: true, toId: true, toName: true, ask: true, status: true, createdAt: true },
     orderBy: { createdAt: 'asc' },
   });
+  if (!rows.length) return rows;
+  const limits = await getServerLimitsOrThrow(prisma);
   const open: typeof rows = [];
   for (const row of rows) {
-    if (await prisma.$transaction(tx => privatePeers(tx, ownerId, row.fromId, { id: row.toId }))) open.push(row);
+    if (await privatePeers(prisma, ownerId, row.fromId, { id: row.toId }, limits)) open.push(row);
   }
   return open;
 }
@@ -437,11 +438,13 @@ export async function stopWork(ownerId: string, id: string) {
   });
 }
 
-export async function deleteWorkRecord(ownerId: string, id: string) {
+// Only a finished job's record is deleted. An open one is stopped first, so the chat that asked is told.
+export async function deleteWorkRecord(ownerId: string, id: string): Promise<boolean | 'open'> {
   return prisma.$transaction(async tx => {
     const row = await lock(tx, id);
     if (!row || row.ownerId !== ownerId || row.status === 'deleted') return false;
     if (!await tx.user.findFirst({ where: { id: ownerId, isGuest: false }, select: { id: true } })) return false;
+    if (row.pairKey) return 'open';
     await cancelWorkActions(tx, row.id);
     // Keep just the event digest, participant ids and admitted billing facts
     // needed to deduplicate a replay or account for an already-started call.

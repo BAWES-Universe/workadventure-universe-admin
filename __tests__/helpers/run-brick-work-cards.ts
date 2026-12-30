@@ -104,6 +104,9 @@ async function main() {
       assert.equal(await stopWork(guest, kept.id), null, 'another person cannot stop it');
       assert.equal(await readWorkRecord(guest, kept.id), null);
       assert.equal(await deleteWorkRecord(guest, kept.id), false);
+      // Deleting an open job would drop it without telling the chat that asked. It is stopped first.
+      assert.equal(await deleteWorkRecord(ownerId, kept.id), 'open');
+      assert.deepEqual((await listOpenWork(ownerId)).map(row => [row.id, row.status]), [[kept.id, 'queued']]);
       const claims = (await Promise.all([poll(), poll()])).flatMap(item => item.run ? [item.run] : []);
       assert.equal(claims.length, 1);
       const lost = { id: kept.id, toId, claim: claims[0].claim };
@@ -409,6 +412,18 @@ async function main() {
           await holder.query('COMMIT');
           assert.deepEqual(await late_say, { ok: false });
           await receipt(null);
+
+          // The owner's screen only reads: a Brick locked by someone else does not hold it up
+          const shown = await send(ask());
+          assert('id' in shown);
+          await holder.query('BEGIN');
+          await holder.query('SELECT id FROM bots WHERE id = $1 FOR UPDATE', [fromId]);
+          const listed_now = await Promise.race([listOpenWork(ownerId), soon().then(() => 'held up' as const)]);
+          await holder.query('COMMIT');
+          assert(listed_now !== 'held up', 'the list waited for a Brick lock');
+          assert.deepEqual(listed_now.map(row => row.id), [shown.id]);
+          assert.equal(await stopWork(ownerId, shown.id!), 'stopped');
+          await receipt('stopped');
 
           // The list takes every Brick it needs in id order, so it never holds a higher one while it waits for a lower
           const [low, high] = [randomUUID(), randomUUID()].sort();
