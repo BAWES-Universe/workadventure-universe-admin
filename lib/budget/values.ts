@@ -128,11 +128,13 @@ export function recovered(outlook: Outlook, settings: WarnSettings, now: Date, r
  * real room above the urgent line. The next fall is then a new warning and is said again. A pace that only slowed never does this. Asked for
  * an urgent warning, and for a first one that is past its line again.
  */
-export function toppedUp(outlook: Outlook, settings: WarnSettings, before: { room?: number | null; blocked?: boolean }, after: { room?: number | null; blocked?: boolean }): boolean {
+export function toppedUp(outlook: Outlook, settings: WarnSettings, before: { room?: number | null; blocked?: boolean; days?: number | null }, after: { room?: number | null; blocked?: boolean }): boolean {
   // A row that could not be read says nothing: not that a block was lifted, nor that anything was added
   if (outlook.out || outlook.why === 'unknown') return false;
   if (before.blocked && !after.blocked) return true;
   if (typeof before.room !== 'number' || typeof after.room !== 'number' || after.room <= before.room) return false;
+  // A cent refunded, a file deleted or a job settled a little lower is not money added: the rise is worth a day of use, at the pace it was warned with
+  if (before.room > 0 && before.days && ((after.room - before.room) / before.room) * before.days < 1) return false;
   return outlook.lasts !== null || outlook.why === 'unpriced' || (outlook.days !== null && outlook.days > settings.urgentDays + Math.max(2, Math.ceil(settings.urgentDays / 2)));
 }
 

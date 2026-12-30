@@ -599,6 +599,29 @@ run('the Budget page and its warnings', () => {
   /** Computer work of an hour ago, so there is no pace yet and no days-left warning beside it. */
   const spend = (dollars: number, when = at(-0.05)) => used('computer_time', 'computer', null, dollars * 1_000_000, when);
 
+  it.each([
+    ['first', '2031-03-26T00:00:00.000Z', 62_800_000, 'limit_computers:soon'],
+    ['urgent', '2031-03-30T12:00:00.000Z', 56_300_000, 'limit_computers:urgent'],
+  ])('does not repeat a warning for a small rise in room near the month’s end (%s)', async (_step, when, ceiling, open) => {
+    // A kept disk that shrinks gives a little room back and can make the limit last until the reset: that is not money added
+    const end = new Date(when);
+    const from = (days: number) => new Date(end.getTime() + days * day);
+    const disk = (gigabytes: number, time: Date) => used('stored_bytes', 'computer', null, 0, time, { quantity: gigabytes * 1e9, unit: 'byte' });
+    await meter({ poolCeilingMicros: ceiling, storageMicrosPerGbMonth: 100_000 });
+    await disk(10, from(-0.1));
+    await spend(43, new Date('2031-03-02T00:00:00.000Z'));
+    for (let index = -6; index < 0; index++) await used('computer_time', 'computer', null, 1_691_700, from(index + 0.01));
+    await look(end);
+    expect(await openWarnings()).toEqual([open]);
+    await say(end);
+    for (let round = 1; round <= 4; round++) {
+      const time = from(round * 0.005);
+      await disk(round % 2 ? 9 : 10.6, time);
+      await look(time);
+      expect(await say(time)).toEqual([]);
+    }
+  });
+
   it('tells 50%, 75% and 100% of a shared limit once each, and replaces the step before', async () => {
     await meter({ poolCeilingMicros: 40_000_000 });
     await spend(19);
