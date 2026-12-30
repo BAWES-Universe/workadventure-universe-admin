@@ -92,7 +92,9 @@ describe('testing a connection', () => {
     (testMcpConnection as jest.Mock).mockResolvedValue({ success: true, toolCount: 1, toolNames: ['a'] });
     const response = await postTest();
     expect(response.status).toBe(200);
-    expect(testMcpConnection).toHaveBeenCalledTimes(1);
+    expect(testMcpConnection).toHaveBeenNthCalledWith(1, expect.objectContaining({ authType: 'oauth', authConfig: lenderConnection.authConfig }));
+    // The second look asks what anyone would get: the lender's sign-in is not sent with it
+    expect((testMcpConnection as jest.Mock).mock.calls[1][0]).toMatchObject({ authType: 'none', authConfig: null, headers: null });
   });
 });
 

@@ -127,7 +127,7 @@ describe('ensureFreshOAuthConfig', () => {
 
     // Compare-and-set against the exact config this refresh was derived from.
     const update = updateMany.mock.calls[0][0];
-    expect(update.where).toEqual({ id: SERVER_ID, authConfig });
+    expect(update.where).toEqual({ id: SERVER_ID, authConfig, serverUrl: SERVER_URL });
     const persisted = dec(update.data.authConfig);
     expect(persisted.accessToken).toBe('access-2');
     expect(persisted.refreshToken).toBe('refresh-2');
@@ -889,6 +889,24 @@ describe('a settings save that lands during a refresh is not reverted', () => {
     expect(outcome.status).toBe('unavailable');
     expect(outcome.config?.clientId).toBe('client-new');
     expect(updateMany).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('the app’s address changes while its token is being renewed', () => {
+  it('stores nothing beside the new address and keeps the sign-in cleared there', async () => {
+    jest.clearAllMocks();
+    outboundCheck.mockResolvedValue({ allowed: true });
+    global.fetch = jest.fn().mockResolvedValue(tokenResponse({ access_token: 'access-2', refresh_token: 'refresh-2', expires_in: 3600 })) as unknown as typeof fetch;
+    // The save that moved the app cleared the tokens, so the write guarded on the old pair and address finds no row
+    updateMany.mockResolvedValue({ count: 0 });
+    findUnique.mockResolvedValue({ authConfig: enc({ ...expiredConfig, accessToken: null, refreshToken: null }), serverUrl: 'https://elsewhere.example.org/mcp' });
+    const authConfig = enc(expiredConfig);
+
+    const outcome = await ensureFreshOAuthConfig({ serverId: SERVER_ID, authConfig, serverUrl: SERVER_URL, nowMs: NOW });
+
+    expect(outcome.status).toBe('unavailable');
+    expect(outcome.authConfig).toBe(authConfig);
+    expect(updateMany.mock.calls.every(([args]) => args.where.serverUrl === SERVER_URL)).toBe(true);
   });
 });
 

@@ -5,8 +5,8 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { canManageBotMcpServers, preloadBotRules } from '@/lib/bot-permissions';
-import { describeToolSignIn, type ToolSignInNoticeData } from '@/lib/tool-signin-words';
-import { dropOrphanedToolSignInNotices, markToolReconnected, reportToolSignIn, syncToolSignInNotices } from '@/lib/tool-signin';
+import { describeToolSignIn, toolSignInHref, type ToolSignInNoticeData } from '@/lib/tool-signin-words';
+import { dropOrphanedToolSignInNotices, markToolReconnected, noteToolWorked, reportToolSignIn, syncToolSignInNotices } from '@/lib/tool-signin';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 // Who still manages a bot's tools is the tools page's own rule; here it is a switch
@@ -58,6 +58,65 @@ beforeEach(() => {
 const data = (servers: ToolSignInNoticeData['servers']): ToolSignInNoticeData => ({ botId: 'bot-1', bot: 'Tavily Researcher', universe: 'autonode-labs', servers });
 const at = (iso: string) => ({ id: 'x', name: 'x', kind: 'oauth' as const, at: iso });
 
+/** A failure counts only when it is newer than the last reconnect and the last call that worked */
+// What an "ok" clears is never what belongs to a key saved after it
+const ofThisKey = (when: Date) => ({ AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: when } }] }] });
+const newerThan = (when: Date) => ({ AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: when } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: when } }] }] });
+
+// A refusal or silence met when the app was opened is also old news once its list has opened since; one met on a real call never is
+const newerThanOpening = (when: Date) => ({ AND: [...newerThan(when).AND, { OR: [{ listOpenedAt: null }, { listOpenedAt: { lt: when } }] }] });
+
+describe('a real call', () => {
+  it('that was refused is marked as one, also on a mark made when the app was opened', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T1, status: 401, onCall: true });
+    expect(db.botMcpServer.updateMany.mock.calls[0][0].data.signInLostOnCall).toBe(true);
+    expect(db.botMcpServer.updateMany.mock.calls[1][0]).toEqual({
+      where: { id: 's1', botId: 'bot-1', signInLostAt: { not: null }, ...newerThan(db.botMcpServer.updateMany.mock.calls[0][0].data.signInLostAt) },
+      data: { signInLostOnCall: true },
+    });
+  });
+
+  it('that worked is kept, and marks nothing as connected again on an app that was never down', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ connectionId: null, signInLostAt: null, noAnswerAt: null, connection: null });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 1 });
+    expect(await noteToolWorked('bot-1', 's1', T2)).toEqual({ changed: false });
+    // A call from before a new key or sign-in writes nothing: the time of the last reconnect is part of the rule
+    const where = { id: 's1', botId: 'bot-1', AND: [{ OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: T2 } }] }, { OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: T2 } }] }] };
+    expect(db.botMcpServer.updateMany.mock.calls).toEqual([[{ where, data: { lastWorkedAt: T2 } }]]);
+  });
+
+  it('compares the reconnect with the earlier time, when the report says how long ago', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ connectionId: null, signInLostAt: null, noAnswerAt: null, connection: null });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    const keyAt = new Date(T2.getTime() - 1000);
+    await noteToolWorked('bot-1', 's1', T2, keyAt);
+    expect(db.botMcpServer.updateMany.mock.calls[0][0].where.AND[1]).toEqual({ OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: keyAt } }] });
+  });
+
+  it('finishes cards an earlier report left unfinished, though there is nothing left to clear', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ connectionId: null, signInLostAt: null, noAnswerAt: null, connection: null });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    db.botMcpServer.findUnique.mockResolvedValue({ botId: 'bot-1', signInLostAt: null, noticesPendingAt: null });
+    await noteToolWorked('bot-1', 's1', T2);
+    expect(db.botMcpServer.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 's1' } }));
+  });
+
+  it('clears a refusal saved between its first look and its own write', async () => {
+    const up = { connectionId: null, signInLostAt: null, noAnswerAt: null, connection: null };
+    db.botMcpServer.findFirst.mockResolvedValueOnce(up).mockResolvedValueOnce({ ...up, signInLostAt: T1 }).mockResolvedValue({ id: 's1', connectionId: null });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 1 });
+    expect(await noteToolWorked('bot-1', 's1', T2)).toEqual({ changed: true });
+    expect(db.botMcpServer.updateMany.mock.calls.some(([args]) => args.data.signInLostAt === null)).toBe(true);
+  });
+
+  it('is a 404 for a bot with no such server', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue(null);
+    expect(await noteToolWorked('bot-1', 'nope')).toBeNull();
+  });
+});
+
 describe('the words of the card', () => {
   it('names one tool, says what the bot does meanwhile and writes the time with the clock it is given', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily' }]), () => '12:54 PM');
@@ -77,17 +136,79 @@ describe('the words of the card', () => {
     expect(describeToolSignIn(data(servers)).body).toContain('Both stopped accepting this Brick’s sign-in. Until');
   });
 
-  it('calls a rejected key a key, and sends the person to the bot’s page to paste a new one', () => {
+  it('calls a refused key a key, and says a tap replaces it', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }]), () => '12:54 PM');
-    expect(words.badge).toBe('Key rejected');
-    expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this Brick’s API key at 12:54 PM. Tap to open this Brick’s apps page, remove it there and add it again with a new key.');
+    expect(words).toEqual({ title: 'Tavily Researcher can’t use Tavily', badge: 'Key refused', body: 'In autonode-labs. Tavily refused this Brick’s key at 12:54 PM. Tap to replace it.' });
+  });
+
+  it('writes the refused key in Arabic for a reader whose language is Arabic', () => {
+    const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }]), () => '12:54', true);
+    expect(words.badge).toBe('المفتاح مرفوض');
+    expect(words.body).toContain('رفض Tavily مفتاح');
+  });
+
+  it('counts two refused keys together', () => {
+    const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }, { ...at(T2.toISOString()), id: 'y', name: 'Attio', kind: 'key' }]));
+    expect(words.body).toBe('In autonode-labs. Both refused this Brick’s key. Tap to replace them.');
+  });
+
+  it('sends the key of an app lent to the Brick to the game’s Apps, where it is replaced', () => {
+    const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key', shared: true }]));
+    expect(words.body).toBe('In autonode-labs. Tavily refused this Brick’s key. In the game, open Chat, then Bricks, then Apps, and tap Replace key.');
+    expect(toolSignInHref(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key', shared: true }]))).toBeNull();
+  });
+});
+
+describe('the words for someone told about an App that is not theirs to fix', () => {
+  const lent = (id: string, name: string, extra: object) => ({ id, name, kind: 'oauth' as const, at: T1.toISOString(), shared: true, borrowed: true, ...extra });
+
+  it('asks them to ask whoever shared it, for a sign-in and for a key, in both languages', () => {
+    const words = describeToolSignIn(data([lent('s1', 'Tavily', {})]));
+    expect(words.body).toContain('Tavily needs to be reconnected. Ask the person who shared it with you to reconnect it in Apps.');
+    const key = describeToolSignIn(data([lent('s1', 'Tavily', { kind: 'key' })]));
+    expect(key.body).toContain('refused this Brick’s key. Tavily needs to be reconnected.');
+    expect(key.body).not.toContain('Replace key');
+    expect(describeToolSignIn(data([lent('s1', 'Tavily', { kind: 'key' })]), undefined, true).body).toContain('اطلب ممّن شاركه معك إعادة ربطه');
+  });
+
+  it('asks them to ask the owner about a refused header, without telling them to disconnect or edit', () => {
+    const words = describeToolSignIn(data([lent('s1', 'Stitch', { kind: 'open', header: true })]));
+    expect(words.badge).toBe('Extra header rejected');
+    expect(words.body).toContain('Stitch rejected an extra header. Ask the owner to update the server settings.');
+    expect(words.body).not.toMatch(/disconnect|Edit server/);
+  });
+
+  it('keeps the way to fix their own beside it', () => {
+    const words = describeToolSignIn(data([{ id: 's1', name: 'Attio', kind: 'key', at: T1.toISOString() }, lent('s2', 'Tavily', { kind: 'key' })]));
+    expect(words.body).toContain('Tap to replace the key of Attio.');
+    expect(words.body).toContain('Tavily needs to be reconnected.');
+  });
+});
+
+describe('the words for a refused extra header', () => {
+  it('does not ask for a sign-in: it says where the header is changed', () => {
+    const words = describeToolSignIn(data([{ id: 's1', name: 'Stitch', kind: 'open', at: T1.toISOString(), header: true }]));
+    expect(words.badge).toBe('Extra header rejected');
+    expect(words.body).toContain('Stitch refused what its extra header sends. In the game, open this App and tap Edit server to change it.');
+    expect(words.body).not.toContain('asks for a sign-in');
+  });
+
+  it('sends a lent App, which is not edited from a Brick, to be connected again', () => {
+    const words = describeToolSignIn(data([{ id: 's1', name: 'Stitch', kind: 'open', at: T1.toISOString(), shared: true }]));
+    expect(words.body).toContain('Stitch now asks for a sign-in. In the game, open Chat, then Bricks, then Apps, disconnect it and connect it again.');
+    expect(words.body).not.toContain('Edit server');
+  });
+
+  it('says which App each way is for when one is the Brick’s own and one is lent', () => {
+    const words = describeToolSignIn(data([{ id: 's1', name: 'Stitch', kind: 'open', at: T1.toISOString() }, { id: 's2', name: 'Attio', kind: 'open', at: T1.toISOString(), shared: true }]));
+    expect(words.body).toContain('For Stitch: in the game, open this App and tap Edit server to add it. For Attio: in the game, open Chat');
   });
 });
 
 describe('the words when a key app is mixed with the bot’s own connections', () => {
   it('tells a key app to be replaced in Apps, and the key connection as before, without calling the key app this bot’s', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }, { ...at(T2.toISOString()), id: 'y', name: 'Stripe', kind: 'direct' }]), () => '12:54 PM');
-    expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this Brick’s API key at 12:54 PM. Tap to open this Brick’s apps page, remove it there and add it again with a new key. Stripe stopped accepting your key: in the game, open Chat, then Bricks, then Apps, and tap Replace key.');
+    expect(words.body).toBe('In autonode-labs. Tavily stopped accepting this Brick’s key at 12:54 PM. Tap to replace the key of Tavily. Stripe stopped accepting your key: in the game, open Chat, then Bricks, then Apps, and tap Replace key.');
     expect(words.body).not.toMatch(/Stripe stopped accepting this (bot|Brick)/);
   });
 
@@ -100,16 +221,17 @@ describe('the words when a key app is mixed with the bot’s own connections', (
 });
 
 describe('the words for a server with no sign-in at all', () => {
-  it('is not called a key, and the hint is for the apps page', () => {
+  it('is not called a key, and the hint is where a sign-in is added', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Open', kind: 'open' }]), () => '12:54 PM');
-    expect(words.badge).not.toBe('Key rejected');
+    expect(words.badge).toBe('Sign-in needed');
     expect(words.body).not.toMatch(/API key/);
-    expect(words.body).toMatch(/apps page/);
+    expect(words.body).toContain('tap Edit server to add it.');
   });
 
-  it('names the apps page for the ones that need a new key when the card is mixed', () => {
+  it('says which key to replace when the card is mixed', () => {
     const words = describeToolSignIn(data([{ ...at(T1.toISOString()), name: 'Tavily', kind: 'key' }, { ...at(T2.toISOString()), id: 'y', name: 'Attio', kind: 'oauth' }]), () => '12:54 PM');
-    expect(words.body).toContain('where the ones that need a new key can be removed and added again');
+    expect(words.body).toContain('stopped accepting this Brick’s sign-in or key');
+    expect(words.body).toContain('Tap to replace the key of Tavily.');
   });
 });
 
@@ -129,8 +251,8 @@ describe('the bot server’s report', () => {
     expect(await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T1, status: 401 })).toEqual({ changed: true });
     expect(await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T2, status: 401 })).toEqual({ changed: false });
     expect(db.botMcpServer.updateMany.mock.calls[0][0]).toEqual({
-      where: { id: 's1', botId: 'bot-1', signInLostAt: null, OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: T1 } }] },
-      data: { signInLostAt: T1, signInLostStatus: 401, noAnswerAt: null, noticesPendingAt: expect.any(Date) },
+      where: { id: 's1', botId: 'bot-1', signInLostAt: null, ...newerThanOpening(T1) },
+      data: { signInLostAt: T1, signInLostStatus: 401, signInLostOnCall: false, noAnswerAt: null, noticesPendingAt: expect.any(Date) },
     });
     expect(addNotice).toHaveBeenCalledTimes(1);
   });
@@ -140,7 +262,7 @@ describe('the bot server’s report', () => {
     // The database finds no row: its reconnectedAt is later than the failure
     db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
     expect(await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T1, status: 401 })).toEqual({ changed: false });
-    expect(db.botMcpServer.updateMany.mock.calls[0][0].where.OR).toEqual([{ reconnectedAt: null }, { reconnectedAt: { lt: T1 } }]);
+    expect(db.botMcpServer.updateMany.mock.calls[0][0].where.AND).toEqual(newerThanOpening(T1).AND);
     expect(addNotice).not.toHaveBeenCalled();
     expect(db.$transaction).not.toHaveBeenCalled();
   });
@@ -164,7 +286,7 @@ describe('the bot server’s report', () => {
       botId: 'bot-1',
       signInLostAt: null,
       noAnswerAt: null,
-      OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: T1 } }],
+      ...newerThanOpening(T1),
     });
     // The time of the last reconnect stays: a late "expired" from before it must still be turned away
     expect(db.botMcpServer.updateMany.mock.calls[0][0].data).toEqual({ noAnswerAt: T1 });
@@ -175,13 +297,13 @@ describe('the bot server’s report', () => {
     db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
     // Each report keeps the time first, then clears (the second one finds nothing down, for either kind)
     db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
-    db.botMcpServer.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 });
+    db.botMcpServer.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 });
     db.botMcpServer.findMany.mockResolvedValue([]);
     db.botMcpServer.findUnique.mockResolvedValueOnce({ botId: 'bot-1', signInLostAt: null, noticesPendingAt: new Date() });
     db.userNotice.findMany.mockResolvedValue([{ id: 'n1', userId: 'yousef' }]);
     expect(await reportToolSignIn('bot-1', 's1', { state: 'ok' })).toEqual({ changed: true });
     expect(await reportToolSignIn('bot-1', 's1', { state: 'ok' })).toEqual({ changed: false });
-    expect(db.botMcpServer.updateMany.mock.calls[1][0].data).toEqual({ signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: expect.any(Date) });
+    expect(db.botMcpServer.updateMany.mock.calls[2][0].data).toEqual({ signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: expect.any(Date) });
     expect(dismissed()).toEqual(['n1']);
   });
 
@@ -189,17 +311,26 @@ describe('the bot server’s report', () => {
     db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
     db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
     expect(await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T1 })).toEqual({ changed: false });
-    const [, lost, unanswered] = db.botMcpServer.updateMany.mock.calls.map(([call]) => call);
-    expect(lost.where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 } });
-    expect(unanswered.where).toEqual({ id: 's1', botId: 'bot-1', noAnswerAt: { lte: T1 } });
+    const [, list, lost, unanswered] = db.botMcpServer.updateMany.mock.calls.map(([call]) => call);
+    expect(list.data).toEqual({ listOpenedAt: T1 });
+    // A list alone never clears a key turned away on a real call
+    expect(lost.where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 }, ...ofThisKey(T1), NOT: { signInLostOnCall: true, authType: { not: 'oauth' } } });
+    expect(unanswered.where).toEqual({ id: 's1', botId: 'bot-1', noAnswerAt: { lte: T1 }, ...ofThisKey(T1) });
     expect(unanswered.data).toEqual({ noAnswerAt: null });
     expect(addNotice).not.toHaveBeenCalled();
     expect(dismissed()).toEqual([]);
   });
 
+  it('"ok" from a call that worked clears a refusal met on a call too', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T1, proven: true });
+    expect(db.botMcpServer.updateMany.mock.calls[1][0].where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 }, ...ofThisKey(T1) });
+  });
+
   it('"ok" also clears a "didn’t answer" from before it, and tells nobody', async () => {
     db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
-    db.botMcpServer.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 });
+    db.botMcpServer.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 });
     expect(await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T2 })).toEqual({ changed: true });
     expect(db.userNotice.updateMany).not.toHaveBeenCalled();
   });
@@ -210,14 +341,28 @@ describe('the bot server’s report', () => {
     // Nothing was down: the clear changes nothing, but the time is still kept, and kept before the clear
     expect(await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T2 })).toEqual({ changed: false });
     const stamp = db.botMcpServer.updateMany.mock.calls[0][0];
-    expect(db.botMcpServer.updateMany.mock.calls[1][0].data).toEqual({ signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: expect.any(Date) });
+    expect(db.botMcpServer.updateMany.mock.calls[1][0].data).toEqual({ listOpenedAt: T2 });
+    expect(db.botMcpServer.updateMany.mock.calls[2][0].data).toEqual({ signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: expect.any(Date) });
+    // Without a real call behind it, only a sign-in is proved by its list: a key App's moment is left alone
     expect(stamp).toEqual({
-      where: { id: 's1', botId: 'bot-1', OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: T2 } }] },
+      where: { id: 's1', botId: 'bot-1', OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: T2 } }], authType: 'oauth' },
       data: { reconnectedAt: T2 },
     });
     // The failure from before it (T1) is refused by the same rule that guards a reconnect
     await reportToolSignIn('bot-1', 's1', { state: 'expired', at: T1 });
-    expect(db.botMcpServer.updateMany.mock.calls[3][0].where.OR).toEqual([{ reconnectedAt: null }, { reconnectedAt: { lt: T1 } }]);
+    expect(db.botMcpServer.updateMany.mock.calls[4][0].where.AND).toEqual(newerThanOpening(T1).AND);
+  });
+});
+
+describe('a success that says how long ago', () => {
+  it('is kept with the allowance, so a failure seen 0.6 seconds later is not taken for one from before it', async () => {
+    db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    const keyAt = new Date(T2.getTime() - 1000);
+    await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T2, keyAt });
+    expect(db.botMcpServer.updateMany.mock.calls[0][0].data).toEqual({ reconnectedAt: keyAt });
+    const later = new Date(T2.getTime() + 600);
+    expect(new Date(later.getTime() - 1000) > keyAt).toBe(true);
   });
 });
 
@@ -243,6 +388,17 @@ describe('the card on Orbit home', () => {
     db.botMcpServer.findMany.mockResolvedValue([{ ...tavily, connectedById: null }]);
     await syncToolSignInNotices('bot-1', { serverId: 's1', at: T1 });
     expect(created().userId).toBe('maker');
+  });
+
+  it('marks a lent App as not theirs to fix when the person told does not own it', async () => {
+    const lent = (ownerId: string) => ({ ...tavily, connectionId: 'c1', connection: { name: 'Tavily', authType: 'oauth', kind: 'link', signInLostAt: T1, connectedById: 'yousef', ownerId, universeId: null } });
+    db.botMcpServer.findMany.mockResolvedValue([lent('sara')]);
+    await syncToolSignInNotices('bot-1', { serverId: 's1', at: T1 });
+    expect(created().data.servers[0]).toMatchObject({ shared: true, borrowed: true });
+    addNotice.mockClear();
+    db.botMcpServer.findMany.mockResolvedValue([lent('yousef')]);
+    await syncToolSignInNotices('bot-1', { serverId: 's1', at: T1 });
+    expect(created().data.servers[0]).not.toHaveProperty('borrowed');
   });
 
   describe('a key app (the key belongs to the person who gave it)', () => {
@@ -282,7 +438,14 @@ describe('the card on Orbit home', () => {
   it('leads to the bot’s page when a key has to be pasted', async () => {
     db.botMcpServer.findMany.mockResolvedValue([{ ...tavily, authType: 'bearer' }]);
     await syncToolSignInNotices('bot-1', { serverId: 's1', at: T1 });
-    expect(created()).toEqual(expect.objectContaining({ badge: 'Key rejected', href: '/admin/bots/bot-1/mcp-servers' }));
+    expect(created()).toEqual(expect.objectContaining({ badge: 'Key refused', href: '/admin/bots/bot-1/mcp-servers?replace=s1' }));
+  });
+
+  it('names the extra header, not the key, when one is sent in the key’s place', async () => {
+    db.botMcpServer.findMany.mockResolvedValue([{ ...tavily, authType: 'bearer', headers: { authorization: 'mine' } }]);
+    await syncToolSignInNotices('bot-1', { serverId: 's1', at: T1 });
+    expect(created()).toEqual(expect.objectContaining({ href: '/admin/bots/bot-1/mcp-servers' }));
+    expect((created() as { data: ToolSignInNoticeData }).data.servers).toEqual([expect.objectContaining({ kind: 'open', header: true })]);
   });
 
   it('keeps the card for the one still down when the other comes back', async () => {
@@ -370,17 +533,19 @@ describe('who is told', () => {
 });
 
 describe('reconnecting', () => {
+  beforeEach(() => db.botMcpServer.updateMany.mockResolvedValue({ count: 1 }));
+
   it('remembers who did it, clears what was down with the time, and takes the card down', async () => {
     db.botMcpServer.findUnique.mockResolvedValue({ botId: 'bot-1', signInLostAt: T1, noAnswerAt: null, noticesPendingAt: new Date() });
     db.botMcpServer.findMany.mockResolvedValue([]);
     db.userNotice.findMany.mockResolvedValue([{ id: 'n1', userId: 'yousef' }]);
     await markToolReconnected('s1', 'sara');
     // The clear comes first and on its own, then who did it
-    const clear = db.botMcpServer.update.mock.calls[0][0].data;
+    const clear = db.botMcpServer.updateMany.mock.calls[0][0].data;
     expect(clear).toMatchObject({ signInLostAt: null, signInLostStatus: null, noAnswerAt: null });
     expect(clear).not.toHaveProperty('connectedById');
     expect(clear.reconnectedAt).toBeInstanceOf(Date);
-    expect(db.botMcpServer.update.mock.calls[1][0].data).toEqual({ connectedById: 'sara' });
+    expect(db.botMcpServer.updateMany.mock.calls[1][0].data).toEqual({ connectedById: 'sara' });
     expect(dismissed()).toEqual(['n1']);
   });
 
@@ -388,19 +553,30 @@ describe('reconnecting', () => {
     db.botMcpServer.findUnique.mockResolvedValue({ botId: 'bot-1', signInLostAt: T1, noAnswerAt: null, noticesPendingAt: new Date() });
     db.botMcpServer.findMany.mockResolvedValue([]);
     db.userNotice.findMany.mockResolvedValue([{ id: 'n1', userId: 'yousef' }]);
-    db.botMcpServer.update.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('foreign key'));
+    db.botMcpServer.updateMany.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('foreign key'));
     await markToolReconnected('s1', 'gone');
-    expect(db.botMcpServer.update.mock.calls[0][0].data.signInLostAt).toBeNull();
+    expect(db.botMcpServer.updateMany.mock.calls[0][0].data.signInLostAt).toBeNull();
     expect(dismissed()).toEqual(['n1']);
   });
 
   it('when nothing was down, keeps the time and the person, and clears nothing: a failure seen before it cannot start an outage', async () => {
     db.botMcpServer.findUnique.mockResolvedValue({ botId: 'bot-1', signInLostAt: null, noAnswerAt: null });
     await markToolReconnected('s1', 'sara');
-    const stamp = db.botMcpServer.update.mock.calls[0][0].data;
+    const stamp = db.botMcpServer.updateMany.mock.calls[0][0].data;
+    // A new key is not known to work until it is used
     expect(Object.keys(stamp)).toEqual(['reconnectedAt']);
+    // Not over a save that came in since
+    expect(db.botMcpServer.updateMany.mock.calls[0][0].where).toEqual({ id: 's1', OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: stamp.reconnectedAt } }] });
     expect(stamp.reconnectedAt).toBeInstanceOf(Date);
-    expect(db.botMcpServer.update.mock.calls[1][0].data).toEqual({ connectedById: 'sara' });
+    expect(db.botMcpServer.updateMany.mock.calls[1][0].data).toEqual({ connectedById: 'sara' });
+    expect(db.userNotice.findMany).not.toHaveBeenCalled();
+  });
+
+  it('does nothing more when a newer save has come in', async () => {
+    db.botMcpServer.findUnique.mockResolvedValue({ botId: 'bot-1', signInLostAt: T1, noAnswerAt: null });
+    db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
+    await markToolReconnected('s1', 'sara', T2);
+    expect(db.botMcpServer.updateMany).toHaveBeenCalledTimes(1);
     expect(db.userNotice.findMany).not.toHaveBeenCalled();
   });
 

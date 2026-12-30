@@ -159,10 +159,22 @@ describe('NoticesAlert', () => {
       open.mockRestore();
     });
 
-    it('leads a rejected key to the bot’s page instead, with no Reconnect button', async () => {
+    it('marks the Arabic words of a refused key as Arabic, and nothing else', async () => {
+      const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
+      answer([lost([server('s3', 'Tavily', 'key', '2026-11-05T09:54:00.000Z')]), down]);
+      render(<NoticesAlert />);
+      const arabic = (await screen.findByText('المفتاح مرفوض')).closest('[lang]');
+      expect(arabic?.getAttribute('lang')).toBe('ar');
+      expect(arabic?.getAttribute('dir')).toBe('rtl');
+      expect(screen.getByText('My LM Studio is down').closest('[lang]')).toBeNull();
+      language.mockRestore();
+    });
+
+    it('leads a refused key to the bot’s page instead, with no Reconnect button', async () => {
       answer([{ ...lost([server('s3', 'Tavily', 'key', '2026-11-05T09:54:00.000Z')], '/admin/bots/bot-1/mcp-servers'), badge: 'Key rejected' }]);
       render(<NoticesAlert />);
-      expect(await screen.findByText('Key rejected')).toBeTruthy();
+      // The words are made from the servers on the notice, so a notice written before reads the same as a new one
+      expect(await screen.findByText('Key refused')).toBeTruthy();
       expect(screen.getByRole('link', { name: /Tavily Researcher can’t use Tavily/ }).getAttribute('href')).toBe('/admin/bots/bot-1/mcp-servers');
       expect(screen.queryByRole('button', { name: /Reconnect/ })).toBeNull();
     });
