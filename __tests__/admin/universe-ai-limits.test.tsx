@@ -168,6 +168,17 @@ describe('Universe AI limits', () => {
     await waitFor(() => expect(JSON.parse(String(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')?.[1]?.body))).toEqual({ bricks: { guestReplies: 20 } }));
   });
 
+  it('shows how long a Brick waits for someone it is guiding and saves it', async () => {
+    answer();
+    render(<UniverseAiLimits />);
+    expect(await screen.findByText('Seconds a Brick waits for someone it is guiding')).toBeTruthy();
+    expect(screen.getByTestId('limit-guideWaitSeconds').textContent).toContain('30 seconds');
+    fireEvent.click(screen.getByTestId('limit-guideWaitSeconds'));
+    fireEvent.click(await screen.findByRole('radio', { name: /1 minute/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(JSON.parse(String(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')?.[1]?.body))).toEqual({ bricks: { guideWaitSeconds: 60 } }));
+  });
+
   it('turns media in artifacts off with None (#1510)', async () => {
     answer();
     render(<UniverseAiLimits />);
