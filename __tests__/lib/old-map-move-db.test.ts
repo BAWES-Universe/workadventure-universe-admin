@@ -175,6 +175,82 @@ run('moving the rooms off the outside map', () => {
     await (db as Throwaway).client.query(`UPDATE rooms SET map_url = '${OWN}' WHERE id = 'r2'; DELETE FROM rooms WHERE id = 'r5'`);
   });
 
+  it('keeps a late room on the list until it has really moved, also across a restart', async () => {
+    publish();
+    await (db as Throwaway).client.query(`
+      INSERT INTO rooms (id, world_id, slug, name, map_url, template_map_id, updated_at) VALUES ('r6', 'w', 'slow', 'Slow', '${OLD}', 'std', now());
+    `);
+    files.set(wam('slow'), { mapUrl: OLD, areas: [] });
+    breakFile = wam('slow');
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    expect(await lib.moveOldMapRooms(sha())).toEqual({ done: false, why: '1 of 1 rooms could not be moved' });
+    expect(await lib.moveRecord()).toMatchObject({ state: 'moved', pending: ['r6'] });
+    breakFile = null;
+    // As a fresh server would: nothing is kept but the record.
+    expect(await lib.moveOldMapRooms(sha())).toEqual({ done: true, rooms: 1 });
+    expect(await roomMaps()).toMatchObject({ slow: OWN });
+    expect(files.get(wam('slow'))).toMatchObject({ mapUrl: OWN });
+    expect(await lib.moveRecord()).toMatchObject({ state: 'moved', pending: [] });
+    await (db as Throwaway).client.query(`DELETE FROM rooms WHERE id = 'r6'`);
+  });
+
+  it('is not done while a room renamed as it was being switched is still to move', async () => {
+    publish();
+    await (db as Throwaway).client.query(`
+      INSERT INTO rooms (id, world_id, slug, name, map_url, template_map_id, updated_at) VALUES ('r8', 'w', 'renaming', 'Renaming', '${OLD}', 'std', now());
+      UPDATE app_settings SET value = jsonb_set(jsonb_set(jsonb_set(value::jsonb, '{rooms}', (value::jsonb->'rooms') || '"r8"'), '{pending}', '["r8"]'), '{movedAt}', '"2026-01-01T00:00:00.000Z"') WHERE key = 'old-map-move';
+      -- Renamed again each time the move writes its record, so each switch misses it.
+      CREATE FUNCTION rename_r8() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE rooms SET slug = slug || 'x' WHERE id = 'r8' AND map_url = '${OLD}'; RETURN NEW; END $$;
+      CREATE TRIGGER rename_r8 AFTER UPDATE ON app_settings FOR EACH ROW EXECUTE FUNCTION rename_r8();
+    `);
+    expect(await lib.moveOldMapRooms(sha())).toEqual({ done: false, why: '1 rooms are still to move' });
+    expect((await lib.moveRecord())?.pending).toEqual(['r8']);
+    await (db as Throwaway).client.query(`DROP TRIGGER rename_r8 ON app_settings; DROP FUNCTION rename_r8()`);
+    const slug = (await rows(`SELECT slug FROM rooms WHERE id = 'r8'`))[0].slug as string;
+    files.set(wam(slug), { mapUrl: OLD, areas: [{ id: 'saved' }] });
+    expect(await lib.moveOldMapRooms(sha())).toEqual({ done: true, rooms: 1 });
+    expect(files.get(wam(slug))).toMatchObject({ mapUrl: OWN, areas: [{ id: 'saved' }] });
+    expect((await lib.moveRecord())?.pending).toEqual([]);
+    await (db as Throwaway).client.query(`DELETE FROM rooms WHERE id = 'r8'`);
+  });
+
+  it('looks once more after the move, for a room that reached the database after it', async () => {
+    publish();
+    await (db as Throwaway).client.query(`
+      DELETE FROM app_settings WHERE key = 'old-map-move';
+      UPDATE rooms SET map_url = '${OLD}' WHERE id IN ('r1', 'r2');
+      UPDATE room_template_maps SET map_url = '${OLD}' WHERE id IN ('std', 'lounge');
+    `);
+    files.set(wam('visited'), { mapUrl: OLD, areas: [{ id: 'kept' }] });
+    const scheduled: { run: () => void; ms: number }[] = [];
+    const real = global.setTimeout;
+    const timer = jest.spyOn(global, 'setTimeout');
+    timer.mockImplementation(((run: () => void, ms: number) => {
+      // Only the move's own waits are held; the database keeps its timers.
+      if (ms < 40_000) return real(run, ms);
+      scheduled.push({ run, ms });
+      return { unref: () => undefined };
+    }) as unknown as typeof setTimeout);
+    const until = async (done: () => Promise<boolean> | boolean) => {
+      for (let i = 0; i < 100 && !(await done()); i += 1) await new Promise((resolve) => real(resolve, 50));
+    };
+    try {
+      lib.startOldMapMove(sha());
+      await until(() => scheduled.length === 1);
+      expect(scheduled[0].ms).toBeGreaterThan(55_000);
+      expect(scheduled[0].ms).toBeLessThanOrEqual(65_000);
+      await (db as Throwaway).client.query(`
+        INSERT INTO rooms (id, world_id, slug, name, map_url, template_map_id, updated_at) VALUES ('r7', 'w', 'after', 'After', '${OLD}', 'std', now());
+      `);
+      scheduled[0].run();
+      await until(async () => (await roomMaps()).after === OWN);
+      expect((await roomMaps()).after).toBe(OWN);
+    } finally {
+      timer.mockRestore();
+    }
+    await (db as Throwaway).client.query(`DELETE FROM rooms WHERE id = 'r7'`);
+  });
+
   it('moves them back, and keeps them there', async () => {
     publish();
     // Not onto a map storage that would drop unsaved edits, as after a game rollback.
