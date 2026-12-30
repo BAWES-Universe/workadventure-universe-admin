@@ -107,6 +107,10 @@ model User {
 
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
+  teamAppsSigned    BrickTeamApp[] @relation("TeamAppSigner")
+  teamPostsWritten  BrickTeamPost[] @relation("TeamPostAuthor")
+  teamPostsPlanned  BrickTeamPost[] @relation("TeamPostPlanner")
+  teamPostsApproved BrickTeamPost[] @relation("TeamPostApprover")
   teamNotesWritten BrickTeamNote[] @relation("TeamNoteAuthor")
   teamNotesSaved   BrickTeamNote[] @relation("TeamNoteSaver")
   brickTeamsAdded    BrickTeam[]   @relation("BrickTeamAddedBy")
@@ -1223,6 +1227,7 @@ model Bot {
   teams          BrickTeam[]
   teamChat       BrickTeamChat?
   teamNotes      BrickTeamNote[]
+  teamApps       BrickTeamApp[]
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
   @@index([ownerId])
@@ -1308,6 +1313,60 @@ model BrickTeamNote {
 
   @@index([botId, savedAt])
   @@map("brick_team_notes")
+}
+
+// A destination belongs to exactly one Brick. Provider grants are attached separately.
+model BrickTeamApp {
+  id         String  @id @default(uuid())
+  botId      String  @map("bot_id")
+  key        String
+  name       String
+  account    String  @default("")
+  signerId   String? @map("signer_id")
+  generation Int     @default(0)
+  post       String  @default("asksFirst")
+
+  bot    Bot             @relation(fields: [botId], references: [id], onDelete: Cascade)
+  signer User?           @relation("TeamAppSigner", fields: [signerId], references: [id], onDelete: SetNull)
+  posts  BrickTeamPost[]
+
+  @@unique([botId, key])
+  @@unique([botId, id])
+  @@map("brick_team_apps")
+}
+
+// requestId is the originating turn. revision is the exact card, including the account and time a runner approved.
+model BrickTeamPost {
+  id            String    @id @default(uuid())
+  botId         String    @map("bot_id")
+  appId         String    @map("app_id")
+  account       String
+  generation    Int
+  requestId     String    @map("request_id")
+  revision      Int       @default(1)
+  text          String
+  roomId        String?   @map("room_id")
+  imageEventId  String?   @map("image_event_id")
+  scheduledAt   DateTime? @map("scheduled_at")
+  status        String    @default("pending")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  authorId      String?   @map("author_id")
+  plannerId     String?   @map("planner_id")
+  approverId    String?   @map("approver_id")
+  approvedAt    DateTime? @map("approved_at")
+  automatic     Boolean   @default(false)
+  claimedAt     DateTime? @map("claimed_at")
+  sentAt        DateTime? @map("sent_at")
+
+  app      BrickTeamApp @relation(fields: [botId, appId], references: [botId, id], onDelete: Cascade)
+  author   User?        @relation("TeamPostAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  planner  User?        @relation("TeamPostPlanner", fields: [plannerId], references: [id], onDelete: SetNull)
+  approver User?        @relation("TeamPostApprover", fields: [approverId], references: [id], onDelete: SetNull)
+
+  @@unique([botId, authorId, requestId])
+  @@index([botId, createdAt])
+  @@index([status, scheduledAt])
+  @@map("brick_team_posts")
 }
 
 // The Brick every signed-in person gets (game #1995). One row per account, written the first time the Brick is made, so

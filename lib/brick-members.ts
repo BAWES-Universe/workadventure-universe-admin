@@ -4,6 +4,7 @@ import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { INSTRUCTIONS_MAX, ownsBrick } from '@/lib/brick';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
+import { pauseTeamPosts, releaseTeamMember } from '@/lib/brick-team-post-state';
 import { endAllApprovals } from '@/lib/bot-actions';
 import { forgetKeyForms } from '@/lib/app-direct/connect';
 import { clearBrickRefusals, lockKeysOfRun, whileKeyMoves, KeyMoved } from '@/lib/ai-key-refusals';
@@ -360,9 +361,10 @@ export async function changePart(botId: string, actorId: string, personUuid: str
     if (!runsIt(await actorOn(tx, brick, actorId))) throw new BrickPeopleError('not_allowed');
     const target = await accountByUuid(tx, personUuid);
     if (target.id === brick.ownerId) throw new BrickPeopleError('holder');
-    const row = await tx.brickMember.findUnique({ where: { botId_userId: { botId, userId: target.id } }, select: { state: true } });
+    const row = await tx.brickMember.findUnique({ where: { botId_userId: { botId, userId: target.id } }, select: { state: true, part: true } });
     // Only someone asked, or in it now: a part change never brings back someone whose place has lapsed
     if (!row || (row.state !== 'invited' && !(row.state === 'joined' && (await activeMember(botId, target.id, tx))))) throw new BrickPeopleError('not_found');
+    if (row.part === 'runs' && part === 'uses') await releaseTeamMember(tx, botId, target.id);
     // Someone who runs it is in it by name: their place no longer hangs on the universe they came in through
     await tx.brickMember.update({ where: { botId_userId: { botId, userId: target.id } }, data: { part, ...(part === 'runs' ? { universeId: null } : {}) } });
   });
@@ -382,6 +384,7 @@ export async function removePerson(botId: string, actorId: string, personUuid: s
     const row = await tx.brickMember.findUnique({ where: { botId_userId: { botId, userId: target.id } }, select: { state: true } });
     if (!row || (row.state !== 'joined' && row.state !== 'invited')) return;
     await tx.brickMember.update({ where: { botId_userId: { botId, userId: target.id } }, data: { state: self ? 'left' : 'removed', endedAt: now, handOverAt: null } });
+    await releaseTeamMember(tx, botId, target.id);
     await forgetMeetings(tx, botId, [target.id]);
   });
 }
@@ -401,6 +404,7 @@ export async function removeTeam(botId: string, actorId: string, universeId: str
     if (!runsIt(await actorOn(tx, brick, actorId))) throw new BrickPeopleError('not_allowed');
     await tx.brickTeam.deleteMany({ where: { botId, universeId } });
     const out = await tx.brickMember.findMany({ where: { botId, universeId, state: { in: ['joined', 'invited'] } }, select: { userId: true } });
+    await releaseTeamMember(tx, botId, out.map((row) => row.userId));
     await forgetMeetings(tx, botId, out.map((row) => row.userId));
     await tx.brickMember.updateMany({ where: { botId, universeId, state: { in: ['joined', 'invited'] } }, data: { state: 'left', endedAt: now, handOverAt: null } });
   });
@@ -451,6 +455,8 @@ export async function leaveAsHolder(
 
       // Approvals first, while the Apps they were for are still there to be named
       await endAllApprovals(tx, botId, now);
+      await pauseTeamPosts(tx, botId);
+      await releaseTeamMember(tx, botId, holderId);
       await tx.botMcpServer.deleteMany({ where: { botId } });
       await tx.spendRule.deleteMany({ where: { botId, createdById: holderId } });
       await forgetKeyForms(tx, botId, holderId);

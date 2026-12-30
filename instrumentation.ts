@@ -54,6 +54,12 @@ export async function register() {
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    try {
+      const { startTeamPosts } = await import("./lib/brick-team-post-worker");
+      startTeamPosts();
+    } catch {
+      console.error("[Brick] Could not start planned team posts.");
+    }
     // The notes of Forgets a bot server reported go once they are an hour old, also when no later report comes
     try {
       const { startForgetNotesSweep } = await import("./lib/forget-notes-sweep");
