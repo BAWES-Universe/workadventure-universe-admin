@@ -50,6 +50,8 @@ export const addedWords = {
   removeOwn: (name: string) => `${name} leaves the list. People who already connected it keep their own connection.`,
   cancel: 'Cancel',
   save: 'Save',
+  saving: 'Saving…',
+  removing: 'Removing…',
   saveFailed: 'Could not save. Try again.',
   /** The last line of a row. */
   used: (access: AddedAccess | 'none', actions: readonly { priceMicros: number }[]): string => {

@@ -191,8 +191,10 @@ const ACCESS: AddedAccess[] = ['signin', 'own_key', 'universe'];
 
 /** The sheet: `app` is null to add one. */
 export function AddedAppSheet({ open, app, onClose, onSaved }: { open: boolean; app: AddedAppView | null; onClose: () => void; onSaved: () => Promise<unknown> }) {
+  // While a save or a removal is on its way the sheet stays: closed, it would look dropped when it may well happen
+  const busy = useRef(false);
   return (
-    <Sheet open={open} onOpenChange={(next) => !next && onClose()}>
+    <Sheet open={open} onOpenChange={(next) => !next && !busy.current && onClose()}>
       <SheetContent
         side="bottom"
         className="max-h-[92dvh] overflow-y-auto"
@@ -204,13 +206,13 @@ export function AddedAppSheet({ open, app, onClose, onSaved }: { open: boolean; 
           (event.target as HTMLElement).focus();
         }}
       >
-        {open && <Form key={app?.id ?? 'new'} app={app} onClose={onClose} onSaved={onSaved} />}
+        {open && <Form key={app?.id ?? 'new'} app={app} busy={busy} onClose={onClose} onSaved={onSaved} />}
       </SheetContent>
     </Sheet>
   );
 }
 
-function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: () => void; onSaved: () => Promise<unknown> }) {
+function Form({ app, busy, onClose, onSaved }: { app: AddedAppView | null; busy: React.RefObject<boolean>; onClose: () => void; onSaved: () => Promise<unknown> }) {
   const [serverUrl, setServerUrl] = useState(app?.serverUrl ?? '');
   const [name, setName] = useState(app?.name ?? '');
   const [company, setCompany] = useState(app?.company ?? '');
@@ -227,7 +229,7 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
   const [clientSecret, setClientSecret] = useState('');
   const [advanced, setAdvanced] = useState(false);
   const [prices, setPrices] = useState<Record<string, string>>(() => Object.fromEntries((app?.actions ?? []).map((action) => [action.name, asTyped(action.priceMicros)])));
-  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState<'save' | 'remove' | null>(null);
   const [removing, setRemoving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -296,8 +298,17 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
     return false;
   };
 
+  const start = (what: 'save' | 'remove') => {
+    busy.current = true;
+    setPending(what);
+  };
+  const finish = () => {
+    busy.current = false;
+    setPending(null);
+  };
+
   const save = async () => {
-    setSaving(true);
+    start('save');
     setError(null);
     try {
       const set = Object.fromEntries(priced.map(([action, price]) => [action, price ?? 0]));
@@ -325,13 +336,13 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
     } catch {
       setError(words.saveFailed);
     } finally {
-      setSaving(false);
+      finish();
     }
   };
 
   const remove = async () => {
     if (!app) return;
-    setSaving(true);
+    start('remove');
     setError(null);
     try {
       if (await send(`/api/admin/added-apps/${app.id}`, { method: 'DELETE' })) {
@@ -341,7 +352,7 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
     } catch {
       setError(words.saveFailed);
     } finally {
-      setSaving(false);
+      finish();
     }
   };
 
@@ -353,7 +364,8 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
   );
 
   return (
-    <div className="grid gap-4 pb-2">
+    // Nothing changes under a request on its way: what is shown is what was sent
+    <fieldset disabled={!!pending} className="m-0 grid min-w-0 gap-4 border-0 p-0 pb-2">
       <div className="grid gap-1">
         <SheetTitle className="text-2xl font-bold">{app ? app.name : words.add}</SheetTitle>
         <SheetDescription>{words.everyone}</SheetDescription>
@@ -531,17 +543,17 @@ function Form({ app, onClose, onSaved }: { app: AddedAppView | null; onClose: ()
       )}
       <div className="flex flex-wrap items-center justify-end gap-2">
         {app && (
-          <Button variant="ghost" className="me-auto h-11" onClick={() => (removing ? remove() : setRemoving(true))} disabled={saving} data-testid="apps-added-remove">
-            {removing ? words.removeYes : words.remove}
+          <Button variant="ghost" className="me-auto h-11" onClick={() => (removing ? remove() : setRemoving(true))} disabled={!!pending} data-testid="apps-added-remove">
+            {pending === 'remove' ? words.removing : removing ? words.removeYes : words.remove}
           </Button>
         )}
-        <Button variant="outline" className="h-11" onClick={onClose} disabled={saving}>
+        <Button variant="outline" className="h-11" onClick={onClose} disabled={!!pending}>
           {words.cancel}
         </Button>
-        <Button className="h-11" onClick={save} disabled={saving || !ready} data-testid="apps-added-save">
-          {words.save}
+        <Button className="h-11" onClick={save} disabled={!!pending || !ready} data-testid="apps-added-save">
+          {pending === 'save' ? words.saving : words.save}
         </Button>
       </div>
-    </div>
+    </fieldset>
   );
 }
