@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { authenticatedFetch } from '@/lib/client-auth';
 import type { DeviceList } from '@/lib/brick-device/devices';
-import { DEFAULT_DEVICE_NAME, NAME_MAX } from '@/lib/brick-device/values';
+import { DEFAULT_DEVICE_NAME, NAME_MAX, SPEECH_CONSENT } from '@/lib/brick-device/values';
 import { timeAgo } from '@/lib/time-ago';
 import { LoadingRows } from '../../components/ds';
 import { useOrbitFrame } from '../../orbit-frame-context';
@@ -232,7 +232,7 @@ export default function LinkDevicePage() {
     if (busy || picked.length === 0) return;
     setBusy(true);
     setError(null);
-    const answer = await post('approve', { secret: secret.current, botIds: picked, name: name.trim() });
+    const answer = await post('approve', { secret: secret.current, botIds: picked, name: name.trim(), speech: SPEECH_CONSENT });
     // Turned down because the link is over: its record, when there is one, says how it ended
     const last = !answer.ok && answer.code === 'bad_code' ? await post('status', { secret: secret.current }) : null;
     setBusy(false);
@@ -360,7 +360,7 @@ export default function LinkDevicePage() {
                 <strong>
                   {view.pairing.model}, started {timeAgo(new Date(view.pairing.startedAt))}. Only link it if it is in your hand.
                 </strong>{' '}
-                It will show your name and the Bricks you pick to anyone holding it. It can’t talk to them, change anything or spend money.
+                Anyone holding it sees your name and the Bricks you pick, and can talk to them. That uses your AI and voice allowance, or bills your own keys, and the answers show in your chat. It can’t use Apps, change your Bricks or buy anything.
               </span>
             </div>
           </>

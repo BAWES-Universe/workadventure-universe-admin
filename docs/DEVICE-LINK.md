@@ -81,6 +81,43 @@ use of a copy is not stopped.
 A device whose `confirm` answer got lost asks `state`, sees `linked`, and signs in with its key and that secret. After
 the ten minutes `state` says `ended`; signing in still works if it was linked.
 
+## Talking
+
+One turn: hold, speak, let go. The board names it `dev:<22 characters>` (16 random bytes in base64url). Orbit puts the
+device and the seat in front of it, so the turn is one turn however often it is sent.
+
+| Route                                  | Caller     | Body                                          | Answer                                              |
+| -------------------------------------- | ---------- | --------------------------------------------- | --------------------------------------------------- |
+| `POST /api/devices/gateway/turn`       | gateway    | `{ token, seat, turn, contentHash, seconds }` | `{ ticket, expiresAt, longestSeconds }` or `{ reason }` |
+| `POST /api/devices/gateway/turn-live`  | gateway    | `{ token, turn }`                             | `{ live }`                                          |
+| `POST /api/devices/turns/redeem`       | bot server | `{ ticket }`                                  | person, Brick, device, turn id, content hash, seconds, default voice |
+| `POST /api/devices/turns/live`         | bot server | `{ turnId }`                                  | `{ live }`                                          |
+| `POST /api/devices/turns/speak`        | bot server | `{ turnId, claim, seconds, payer }`           | `{ speak }`                                         |
+| `POST /api/devices/turns/spoken`       | bot server | `{ turnId, claim, seconds, payer }`           | `{ recorded }`                                      |
+
+- `contentHash` is the lowercase hex SHA-256 of the recording. `reason` is `no-brick`, `too-long` or `failed` (this turn
+  id was used for other sound).
+- A ticket is random, used once, lives 60 seconds, and Orbit keeps only its digest. Asking again for the same turn and
+  the same bytes gives a new ticket for the same turn, never a second turn.
+- The gateway asks `turn-live` before every state, caption and sound. It is `false` once the link number has gone up, or
+  the seat no longer holds that Brick. When it can't be asked, nothing is sent.
+- The bot server asks `live` before every step that costs something or leaves something behind, so a disconnect stops
+  the work and not only what reaches the board.
+- `speak` is yes once for a turn, so its sound is made once, also across a bot server restart. It carries the longest
+  the sound may take and whose key makes it, under a random `claim` of the bot server's: when the answer is lost it asks
+  again with the same one. `spoken` puts the seconds in the books once and ends the hold the voice reply kept on the
+  month's speech; 0 puts nothing there and takes the claim back, also before the claim itself has arrived. A claim that is never reported stays counted against the month
+  and is put in the books at that longest.
+- A link can talk only when its owner approved it on the screen that says so (`speech` in the approval). A link made
+  before that is disconnected and linked again to talk.
+- A device turn is heard only by the listening the owner chose: when their own key can't be used, nothing hears it and
+  Universe AI never pays in its place.
+- The turn's cost and limits are a voice note turn's (`POST /api/voice-notes/turns` with `deviceId`). The words are
+  kept there, encrypted, only until there is an answer. The record kept here holds no words and no sound, and is deleted
+  after an hour, once any sound it claimed is in the books.
+- A device turn is talk only: the bot server offers the model no tool, reads nothing the Brick remembers and keeps
+  nothing of what was said.
+
 ## Owner routes
 
 Signed-in person, their own devices only: `GET /api/me/devices`, `PATCH|DELETE /api/me/devices/{id}`,
