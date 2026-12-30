@@ -248,6 +248,20 @@ run('credit for computers, on the real books', () => {
       expect(await free()).toBe(0);
     });
 
+    it('does not let a second person use up past their month on a shared pot the first one is waiting on', async () => {
+      const [ines, paul] = [await person('ines'), await person('paul')];
+      // Next to nothing in either month, and room in everyone's free use: only the pot pays
+      await setUp({ memberAllowanceMicros: 1 });
+      await createGiftFor(
+        { what: 'gift', audience: { kind: 'people', userIds: [ines.id, paul.id] }, scope: 'computers', amountMicros: 60_000, shared: true, endsAt: new Date(NOW.getTime() + 10 * DAY).toISOString() } as never,
+        issuer,
+        NOW,
+      );
+      await ensureIssued(ines.id, NOW);
+      expect(await room(ines.id, 'month-ines', 60_000)).toMatchObject({ ok: true });
+      expect(await room(paul.id, 'month-paul', 60_000)).toEqual({ ok: false, reason: 'allowance', leftMicros: 1 });
+    });
+
     it('pays each waiting person from their own credit first, so the shared pot covers what is left', async () => {
       const [rana, sami] = [await person('rana'), await person('sami')];
       await full();

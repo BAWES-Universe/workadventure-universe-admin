@@ -208,7 +208,7 @@ export async function envelopeIn(tx: Tx, now: Date, settings: MeterSettings): Pr
  * The envelope, and how much of one person's credit is still free for a new step: what they can draw now less the room their other steps
  * already count on, so two steps never both pass on the same credit. Read under the pool's lock when something is to be admitted on it.
  */
-async function poolIn(tx: Tx, now: Date, settings: MeterSettings): Promise<{ envelope: Envelope; spareCredit: (personId: string) => Promise<{ spare: number; coversAll: boolean }> }> {
+async function poolIn(tx: Tx, now: Date, settings: MeterSettings): Promise<{ envelope: Envelope; spareCredit: (personId: string) => Promise<{ spare: number; paid: number; coversAll: boolean }> }> {
   const month = monthOf(now);
   const universeComputer: Prisma.MeterEventWhereInput = { pool: 'computer', payerKind: 'universe', occurredAt: { gte: month.start, lt: month.end } };
   const [settled, unsettled, unknown, chat, held, kept] = await Promise.all([
@@ -312,7 +312,7 @@ async function poolIn(tx: Tx, now: Date, settings: MeterSettings): Promise<{ env
     spareCredit: async (personId) => {
       const spare = (await lotsOf(personId)).reduce((sum, lot) => sum + (unclaimed.get(lot.id) ?? 0), 0);
       const paid = covered.get(personId) ?? 0;
-      return { spare, coversAll: spare + paid > 0 && paid >= waitingTotal(waiting, personId) };
+      return { spare, paid, coversAll: spare + paid > 0 && paid >= waitingTotal(waiting, personId) };
     },
   };
 }
@@ -423,17 +423,19 @@ async function fits(tx: Tx, personId: string, extraMicros: number, now: Date, se
   const missing = missingSettings(settings);
   if (missing.length > 0) return { ok: false, reason: 'not_set', missing };
   const allowance = await memberAllowance(personId, now, settings, tx);
+  const { envelope, spareCredit } = await poolIn(tx, now, settings);
+  const credit = await spareCredit(personId);
   if (allowance && !allowance.unlimited) {
-    const left = (allowance.leftMicros ?? 0) - (await heldRoom(personId, now, tx));
+    // The month's own part, and of the credit only what nobody else's waiting room has taken: a shared pot is not each person's whole
+    const left = (allowance.leftMicros ?? 0) - allowance.creditMicros + credit.spare + credit.paid - (await heldRoom(personId, now, tx));
     if (left < extraMicros) return { ok: false, reason: 'allowance', leftMicros: Math.max(0, left) };
   }
-  const { envelope, spareCredit } = await poolIn(tx, now, settings);
   if (opts.newJob) {
     const mine = await tx.meterReservation.count({ where: { personKey: `person:${personId}`, state: 'held', expiresAt: { gt: now }, NOT: [{ reservationKey: { startsWith: CALL_ROOM_PREFIX } }, { reservationKey: { startsWith: DISK_ROOM_PREFIX } }] } });
     if (mine >= (settings.atOnceMember ?? 0) || envelope.jobsRunning >= (settings.atOnceAll ?? 0)) return { ok: false, reason: 'busy' };
   }
   // The ceiling asks only about the part no credit covers, and a step credit covers whole passes a full pool
-  const uncovered = Math.max(0, extraMicros - (await spareCredit(personId)).spare);
+  const uncovered = Math.max(0, extraMicros - credit.spare);
   if (uncovered > 0 && envelope.freeMicros + uncovered > (settings.poolCeilingMicros ?? 0)) return { ok: false, reason: 'pool', full: envelope.freeMicros + 1 > (settings.poolCeilingMicros ?? 0) };
   return null;
 }
