@@ -70,9 +70,10 @@ export async function saveMet(meId: string, otherIds: string[], playUri: string)
     const kept = ordered.filter((id) => accounts.has(id));
     for (const otherId of kept) {
       const pair = pairOf(meId, otherId);
-      await tx.personMet.createMany({ data: [{ ...pair, playUri, metAt }], skipDuplicates: true });
-      // A report that waited its turn never takes a meeting back to an older one.
+      // A report that waited its turn never takes a meeting back to an older one. Updated first: a row the sweep is
+      // about to delete is then either kept or written again.
       await tx.personMet.updateMany({ where: { ...pair, metAt: { lte: metAt } }, data: { playUri, metAt } });
+      await tx.personMet.createMany({ data: [{ ...pair, playUri, metAt }], skipDuplicates: true });
     }
     return kept.length;
   });
