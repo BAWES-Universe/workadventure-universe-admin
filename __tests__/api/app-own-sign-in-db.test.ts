@@ -38,6 +38,8 @@ import { offerableForBrick } from '@/lib/app-offerable';
 import { availableAsks, demandReport, recordAppAsk } from '@/lib/app-demand';
 import { forgetCodesEndedBefore, tellCodesEnded } from '@/lib/app-codes-ended';
 import { sealRegisterHelp } from '@/lib/app-register-help';
+import { readConnectPage } from '@/lib/app-connect-page';
+import { readOwnSignIn } from '@/lib/app-own-sign-in';
 import { POST as registerHelp } from '@/app/api/me/apps/register-help/route';
 import { checkAppUse, createConnection, grantToBrick, listConnections } from '@/lib/app-connections';
 import { changeReadyMadeApps } from '@/lib/app-adapter/settings';
@@ -306,6 +308,9 @@ run('an App with its own sign-in, in a real database', () => {
     await tellCodesEnded(mine);
     expect(await told()).toEqual([expect.objectContaining({ title: `Attio ${tag} stopped accepting Universe’s codes`, href: `/admin/ai-providers/apps/${KEY}` })]);
     expect((await read()).codesEnded).toEqual({ developerUrl: null, help: expect.any(String) });
+    // Off: the codes are still kept, and the page still says they are its own; nothing is asked of anyone while it is off
+    await save({ on: false });
+    expect(await readConnectPage(KEY)).toMatchObject({ on: false, typedIn: true, codesEnded: null });
 
     // New codes: what was said about the old ones is over
     await save({ on: true, serverUrl: ADDRESS, clientId: `new-${tag}`, clientSecret: 'another' });
@@ -776,15 +781,16 @@ run('an App with its own sign-in, in a real database', () => {
   });
 
   it('keeps a choice saved while another save was still asking the address', async () => {
-    for (const before of [false, true]) {
+    // The other super admin's save: off over a sign-in that is on, on where there was none, and off where there was none
+    for (const [before, after] of [[false, true], [true, false], [false, false]]) {
       await prisma.appCatalogEntry.deleteMany({ where: { key: KEY } });
       if (before) await turnOn();
       appAnswers();
       const answers = mockApp.getMockImplementation()!;
       let other: (() => Promise<unknown>) | null = async () => {
-        // The other super admin's save lands while this one is still out at the App
-        if (before) await save({ on: false });
-        else await turnOn();
+        // It lands while this one is still out at the App
+        if (after) await turnOn();
+        else await save({ on: false });
       };
       mockApp.mockImplementation(async (url: string, init?: unknown) => {
         const now = other;
@@ -794,8 +800,12 @@ run('an App with its own sign-in, in a real database', () => {
       });
       const slow = await save({ on: true, serverUrl: `https://mcp2.${tag}.example/mcp` });
       expect(slow).toEqual({ status: 422, body: expect.objectContaining({ code: 'changed' }) });
-      expect(await entry()).toMatchObject({ serverUrl: ADDRESS, ownSignInOn: !before });
+      expect(await entry()).toMatchObject({ serverUrl: before || after ? ADDRESS : '', ownSignInOn: after });
     }
+    // The row an early off leaves behind reads as nothing saved, and the sign-in can be turned on over it
+    expect((await readOwnSignIn(KEY))).toMatchObject({ on: false, address: '', hasClient: false });
+    appAnswers();
+    expect((await turnOn()).body.on).toBe(true);
   });
 
   it('answers as if it did not exist while the ready-made Apps are off', async () => {

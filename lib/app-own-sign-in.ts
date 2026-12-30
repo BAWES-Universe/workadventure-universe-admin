@@ -88,6 +88,11 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   const changed: SaveOutcome = { status: 'changed', reason: 'changed', message: connectWords.refusals.changed() };
 
   if (!input.on) {
+    // Kept even where nothing was saved yet: a first save still asking the address then finds the App's row, and leaves this choice
+    await prisma.appCatalogEntry.createMany({
+      data: [{ key: input.key, name: app.name, blurb: (app.blurb || app.name).slice(0, 200), serverUrl: '', authType: 'oauth', enabled: false, ownSignIn: true, ownSignInOn: false }],
+      skipDuplicates: true,
+    });
     await prisma.appCatalogEntry.updateMany({ where: { key: input.key, ownSignIn: true }, data: { ownSignInOn: false } });
     return saved();
   }

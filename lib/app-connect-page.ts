@@ -64,8 +64,9 @@ async function readyMadeActions(key: string): Promise<'changes' | 'reads' | null
 export async function readConnectPage(key: string, now: Date = new Date()): Promise<ConnectPageView | null> {
   const [view, app] = await Promise.all([readOwnSignIn(key), resolveApp(key)]);
   if (!view || !app || !view.available) return null;
-  const [connected, uses, actions, kept] = await Promise.all([connectedPeople(key), usesThisMonth(key, now), readyMadeActions(key), prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, ownSignInOn: true }, select: { authConfig: true } })]);
-  const ended = await codesEnded(key, kept?.authConfig ?? null);
+  const [connected, uses, actions, kept] = await Promise.all([connectedPeople(key), usesThisMonth(key, now), readyMadeActions(key), prisma.appCatalogEntry.findFirst({ where: { key, ownSignIn: true }, select: { authConfig: true } })]);
+  // Codes typed in are kept while the sign-in is off, and used again when it is turned on; that they ended is said only while it is on
+  const ended = view.on ? await codesEnded(key, kept?.authConfig ?? null) : null;
   return {
     ...view,
     logo: app.logoUrl ? logoPath(key) : null,
