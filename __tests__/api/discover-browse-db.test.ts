@@ -101,6 +101,37 @@ run('Discover gallery and private stars', () => {
     return { id, bot: bot.id, listingId: await list({ kind: 'brick_template', id }) };
   }
 
+  it('sends the first thing to try of the listed template version only, never of a save that is not listed', async () => {
+    const t = await template();
+    // The helper's template was shared without one; an artifact never has one.
+    const a = await artifact();
+    const lines = async () =>
+      Object.fromEntries((await discoverPage({ shelf }, null)).items.map((card) => [card.subjectId, card.firstThing]));
+    expect(await lines()).toEqual({ [t.id]: null, [a.id]: null });
+
+    const bot = await createBrick({ ownerId: sara.id, name: 'PrivateHost' });
+    subjects.push(bot.id);
+    const host = await prisma.brickTemplate.create({
+      data: {
+        botId: bot.id,
+        makerId: sara.id,
+        versions: { create: { number: 1, name: 'Host', firstThing: 'Start a ten question round', contentHash: randomUUID() } },
+      },
+    });
+    const listingId = await list({ kind: 'brick_template', id: host.id });
+    // A newer row that is not the listed version must not speak for the card.
+    await prisma.brickTemplateVersion.create({
+      data: { templateId: host.id, number: 2, name: 'Host', firstThing: 'Nobody checked this line', contentHash: randomUUID() },
+    });
+    expect((await discoverDetail(listingId, null)).item.firstThing).toBe('Start a ten question round');
+    expect((await lines())[host.id]).toBe('Start a ten question round');
+
+    await setDiscoverStar(tpl(host.id), omar.id, true);
+    expect((await discoverStarred({}, omar.id)).items[0]).toMatchObject({ listingId, firstThing: 'Start a ten question round' });
+    await setOnDiscover({ kind: 'brick_template', id: host.id }, { on: false }, sara.id);
+    expect((await discoverStarred({}, omar.id)).items[0]).toMatchObject({ listingId: '', firstThing: null });
+  });
+
   it('serves active bilingual shelves to guests and rehomes retired shelf cards in New', async () => {
     const { id } = await artifact();
     const read = await (await shelves(request())).json();
@@ -130,6 +161,7 @@ run('Discover gallery and private stars', () => {
         makerName: 'A Universe member',
         makerHandle: null,
         brickName: null,
+        firstThing: null,
         starred: false,
       },
       collections: [],
