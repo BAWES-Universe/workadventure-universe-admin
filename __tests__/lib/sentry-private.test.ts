@@ -94,13 +94,6 @@ describe('errors', () => {
   });
 });
 
-describe('signing in again before linking a device', () => {
-  it('sends an error without the sign-in service’s answer in the address', () => {
-    const event = { request: { url: 'https://orbit.example.test/api/me/devices/confirm/callback?code=abc&state=def', query_string: 'code=abc&state=def' } };
-    expect(JSON.stringify(scrubKeyRequest(event))).not.toContain('abc');
-  });
-});
-
 describe('a Brick’s look at its computer (file names and searched words are in the body)', () => {
   const url = 'https://orbit.example.test/api/bots/abc/computer-look';
 

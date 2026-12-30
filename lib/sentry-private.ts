@@ -22,16 +22,11 @@ const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(
 const LOOK_ROUTE = /\/api\/bots\/[^/?#]+\/computer-look(?:[/?#]|$)/;
 const isDiscoverRequest = (value: unknown) => typeof value === 'string' && (DISCOVER_ROUTE.test(value) || LOOK_ROUTE.test(value));
 
-/** Linking and using a device: digits, secrets, tokens, tickets and keys travel only in these requests' bodies and headers. */
-const DEVICE_ROUTE = /\/api\/(?:me\/)?devices(?:[/?#]|$)/;
-const isDeviceRequest = (value: unknown) => typeof value === 'string' && DEVICE_ROUTE.test(value);
-const isUntraced = (value: unknown) => isDiscoverRequest(value) || isDeviceRequest(value);
-
-/** The sampler for Sentry.init: private files, gallery bodies and device linking stay out of traces. */
+/** The sampler for Sentry.init: private files and gallery bodies stay out of traces. */
 export function tracesSamplerAt(rate: number) {
   return (context: { name?: string; attributes?: Record<string, unknown>; normalizedRequest?: { url?: string }; inheritOrSampleWith: (fallback: number) => number }): number =>
-    isPrivateFileTrace(context) || isUntraced(context.name) || isUntraced(context.normalizedRequest?.url)
-      || Object.values(context.attributes ?? {}).some(isUntraced) ? 0 : context.inheritOrSampleWith(rate);
+    isPrivateFileTrace(context) || isDiscoverRequest(context.name) || isDiscoverRequest(context.normalizedRequest?.url)
+      || Object.values(context.attributes ?? {}).some(isDiscoverRequest) ? 0 : context.inheritOrSampleWith(rate);
 }
 
 /** The same text with every pass taken out. */
@@ -79,32 +74,15 @@ export function scrubPrivateAddress<E extends object>(event: E): E {
  */
 const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/github\/(?:repo-)?key(?:[/?#]|$)|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup/;
 
-/** What a trace's spans keep of a request: its headers, cookies and body, under the SDK's own names. */
-const REQUEST_ATTRIBUTE = /^http\.request\.(?:header|body)(?:\.|$)/;
-
-function dropRequestAttributes(data: Record<string, unknown> | undefined) {
-  if (data) for (const key of Object.keys(data)) if (REQUEST_ATTRIBUTE.test(key)) delete data[key];
-}
-
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;
-  const sensitiveRoute = (value: unknown) => isUntraced(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
-  const contexts = (event as { contexts?: { nextjs?: { request_path?: unknown }; trace?: { data?: Record<string, unknown> } } }).contexts;
-  // A trace (beforeSendTransaction) also names its route, and keeps a copy of the request on its spans
-  const traced = contexts?.trace?.data;
-  const sensitive = [request?.url, contexts?.nextjs?.request_path, (event as { transaction?: unknown }).transaction, traced?.['http.target'], traced?.['url.full']].some(sensitiveRoute);
-  if (sensitive) {
-    dropRequestAttributes(traced);
-    const spans = (event as { spans?: { data?: Record<string, unknown> }[] }).spans;
-    if (Array.isArray(spans)) for (const span of spans) dropRequestAttributes(span?.data);
-  }
-  if (request && sensitive) {
+  const sensitiveRoute = (value: unknown) => isDiscoverRequest(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
+  const contexts = (event as { contexts?: { nextjs?: { request_path?: unknown } } }).contexts;
+  if (request && (sensitiveRoute(request.url) || sensitiveRoute(contexts?.nextjs?.request_path))) {
     delete request.data;
     delete request.cookies;
     delete request.headers;
     delete request.query_string;
-    // The sign-in service's answer to signing in again comes in the address
-    if (typeof request.url === 'string' && isDeviceRequest(request.url)) request.url = request.url.split('?')[0];
   }
   // The breadcrumbs the SDK keeps of a failed fetch carry its request body too
   const breadcrumbs = (event as { breadcrumbs?: { data?: { url?: unknown; request_body?: unknown } }[] }).breadcrumbs;

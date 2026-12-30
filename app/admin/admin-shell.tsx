@@ -25,8 +25,7 @@ import { preloadWoka } from './components/profile-card';
 
 function loginRedirect() {
   const redirect = `${window.location.pathname}${window.location.search}`;
-  // What sits after the # (a device's link secret) goes along after the # too, so no server ever sees it
-  window.location.replace(`/admin/login?redirect=${encodeURIComponent(redirect)}${window.location.hash}`);
+  window.location.replace(`/admin/login?redirect=${encodeURIComponent(redirect)}`);
 }
 
 /**
