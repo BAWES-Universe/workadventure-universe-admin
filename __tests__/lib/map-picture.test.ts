@@ -54,6 +54,12 @@ describe('reading a map', () => {
     expect(await findMissing(['https://x/a.png', 'https://x/gone.png'])).toEqual(['https://x/gone.png']);
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
+
+  it('does not take a web page in a picture’s place for the picture', async () => {
+    const types: Record<string, string | null> = { 'a.png': 'image/png', 'b.png': null, 'c.png': 'application/octet-stream', 'gone.png': 'text/html; charset=utf-8' };
+    global.fetch = jest.fn(async (url: string) => ({ ok: true, status: 200, headers: { get: () => types[url.slice('https://x/'.length)] } })) as unknown as typeof fetch;
+    expect(await findMissing(Object.keys(types).map((name) => `https://x/${name}`))).toEqual(['https://x/gone.png']);
+  });
 });
 
 describe('a large or oddly named map', () => {

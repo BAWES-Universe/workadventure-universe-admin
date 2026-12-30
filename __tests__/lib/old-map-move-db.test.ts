@@ -305,4 +305,65 @@ run('moving the rooms off the outside map', () => {
     expect(files.get(wam('visited'))).toMatchObject({ mapUrl: OLD, areas: [{ id: 'kept' }] });
     expect(await lib.moveRecord()).toMatchObject({ state: 'back' });
   });
+
+  const startOver = () => (db as Throwaway).client.query(`
+    DELETE FROM app_settings WHERE key = 'old-map-move';
+    UPDATE rooms SET map_url = '${OLD}' WHERE id IN ('r1', 'r2');
+    UPDATE room_template_maps SET map_url = '${OLD}' WHERE id IN ('std', 'lounge');
+  `);
+
+  it('puts right a file left on the copy by a server that stopped mid-switch, before saying it is back', async () => {
+    publish();
+    await startOver();
+    // As the server left it: written down, the file changed, the row's change never committed.
+    await (db as Throwaway).client.query(`
+      INSERT INTO app_settings (key, value, updated_at) VALUES ('old-map-move',
+        '{"state":"moving","since":"2026-12-29T00:00:00.000Z","at":"2026-12-29T00:00:00.000Z","rooms":["r1"],"pending":["r1"]}', now());
+    `);
+    files.set(wam('visited'), { mapUrl: OWN, areas: [{ id: 'kept' }] });
+    expect(await lib.moveOldMapRoomsBack()).toEqual({ done: true, rooms: 0 });
+    expect((await roomMaps()).visited).toBe(OLD);
+    expect(files.get(wam('visited'))).toMatchObject({ mapUrl: OLD, areas: [{ id: 'kept' }] });
+    expect(await lib.moveRecord()).toMatchObject({ state: 'back' });
+  });
+
+  it('takes back a room renamed while it was being switched back', async () => {
+    publish();
+    await startOver();
+    files.set(wam('visited'), { mapUrl: OLD, areas: [] });
+    files.set(wam('new'), { mapUrl: OLD, areas: [] });
+    expect(await lib.moveOldMapRooms(sha())).toEqual({ done: true, rooms: 2 });
+    const patch = (await import('@/lib/map-storage')).patchWamMapUrl as jest.Mock;
+    const real = patch.getMockImplementation() as (...args: unknown[]) => Promise<boolean>;
+    // While the first is being switched, the owner of the other renames it, keeping its file where it is.
+    patch.mockImplementationOnce(async (...args: unknown[]) => {
+      const other = args[1] === wam('visited') ? 'r2' : 'r1';
+      await (db as Throwaway).client.query(`UPDATE rooms SET slug = slug || '-renamed' WHERE id = '${other}'`);
+      return real(...args);
+    });
+    expect(await lib.moveOldMapRoomsBack()).toMatchObject({ done: true });
+    expect((await rows(`SELECT DISTINCT map_url FROM rooms WHERE id IN ('r1', 'r2')`))).toEqual([{ map_url: OLD }]);
+    await (db as Throwaway).client.query(`UPDATE rooms SET slug = replace(slug, '-renamed', '') WHERE id IN ('r1', 'r2')`);
+  });
+
+  it('checks map storage again for a room that appears after the first look found none', async () => {
+    publish();
+    await startOver();
+    await (db as Throwaway).client.query(`UPDATE rooms SET map_url = 'https://maps.example.com/other.tmj' WHERE id IN ('r1', 'r2')`);
+    const fetching = global.fetch;
+    let made = false;
+    global.fetch = jest.fn(async (url: string) => {
+      if (!made) {
+        made = true;
+        await (db as Throwaway).client.query(`INSERT INTO rooms (id, world_id, slug, name, map_url, template_map_id, updated_at) VALUES ('r8', 'w', 'between', 'Between', '${OLD}', 'std', now())`);
+      }
+      return fetching(url);
+    }) as unknown as typeof fetch;
+    storageReady = false;
+    const result = await lib.moveOldMapRooms(sha());
+    storageReady = true;
+    global.fetch = fetching;
+    expect(result).toEqual({ done: false, why: expect.stringContaining('map storage does not yet keep') });
+    expect((await roomMaps()).between).toBe(OLD);
+  });
 });
