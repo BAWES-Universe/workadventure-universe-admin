@@ -376,7 +376,7 @@ run('a Brick a team shares, in a real database', () => {
     await prisma.brickMet.create({ data: { botId, userId: omar.id, metAt: new Date(), lastMetAt: new Date() } });
     await removePerson(botId, sara.id, omar.uuid);
     expect(await activeMember(botId, omar.id)).toBeNull();
-    expect(await dm(botId, omar)).toMatchObject({ allowed: false, reason: 'You’re no longer in Social Brick. This chat is still yours to read.' });
+    expect(await dm(botId, omar)).toMatchObject({ allowed: false, reason: 'You can no longer use Social Brick. This chat is still yours to read.' });
     expect(await credentialsForBot(botId, { asker: omar.uuid })).toMatchObject({ status: 404 });
     const theirs = await sharedWithMe(omar.id);
     expect(theirs.former).toContainEqual(expect.objectContaining({ id: botId, name: 'Social Brick' }));
