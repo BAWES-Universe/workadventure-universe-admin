@@ -201,17 +201,33 @@ run('a Brick’s skills', () => {
   it('reads a Universe skill as this release has it, not as it was copied, and leaves out one we withdrew', async () => {
     await addUniverseSkill(brick, 'make-a-clear-table', 'ar');
     const current = (await readSkillFile(brick, 'make-a-clear-table'))!.text;
-    // What an earlier release copied, under the name it moved to when a taught one took its own
+    // What an earlier release copied
     const old = { title: 'إعداد جدول', description: 'Old words.', files: [{ path: 'SKILL.md', text: 'Old steps.' }] };
-    await prisma.brickSkill.updateMany({ where: { botId: brick }, data: { ...old, name: 'make-a-clear-table-2' } });
+    await prisma.brickSkill.updateMany({ where: { botId: brick }, data: old });
     await prisma.brickSkill.create({ data: { botId: brick, name: 'gone-from-universe', source: 'universe', status: 'added', ...old } });
 
     const { skills } = await skillsOf(brick);
     expect(skills.map((skill) => skill.title)).toEqual(['إعداد جدول واضح']);
     expect((await skillOf(brick, skills[0].id))?.files[0].text).toBe(current);
-    expect((await readSkillFile(brick, 'make-a-clear-table-2'))?.text).toBe(current);
+    expect((await readSkillFile(brick, 'make-a-clear-table'))?.text).toBe(current);
     expect(await readSkillFile(brick, 'gone-from-universe')).toBeNull();
-    expect((await enabledSkills([brick])).get(brick)?.map((skill) => [skill.name, skill.description])).toEqual([['make-a-clear-table-2', expect.stringContaining('clear table')]]);
+    expect((await enabledSkills([brick])).get(brick)?.map((skill) => [skill.name, skill.description])).toEqual([['make-a-clear-table', expect.stringContaining('clear table')]]);
+  });
+
+  it('keeps one copy of a Universe skill when steps are taught under its title', async () => {
+    await addUniverseSkill(brick, 'make-a-clear-table');
+    expect(await teachSkill(brick, 'Make a clear table', 'My own way.')).toBe('added');
+    expect((await skillsOf(brick)).universe.find((skill) => skill.name === 'make-a-clear-table')?.added).toBe(true);
+    expect((await readSkillFile(brick, 'make-a-clear-table-2'))?.text).toContain('My own way.');
+
+    // Adding it again, and teaching the same job again, each replace their own
+    expect(await addUniverseSkill(brick, 'make-a-clear-table')).toBe('added');
+    expect(await teachSkill(brick, 'Make a clear table', 'My newer way.')).toBe('added');
+    const rows = await prisma.brickSkill.findMany({ where: { botId: brick }, orderBy: { name: 'asc' }, select: { name: true, source: true } });
+    expect(rows).toEqual([
+      { name: 'make-a-clear-table', source: 'universe' },
+      { name: 'make-a-clear-table-2', source: 'taught' },
+    ]);
   });
 
   it('gives a withdrawn Universe skill no place in a full list and no hold on its name', async () => {
