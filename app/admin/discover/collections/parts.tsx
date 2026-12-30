@@ -35,7 +35,7 @@ export function Cover({ item, className = '', titled = false }: { item: Pick<Ite
         ? <span className="block h-2/5 w-1/3" style={{ background: tone.tile }} />
         : item.artifactKind === 'app'
         ? <span className="grid w-3/4 grid-cols-4 gap-0.5">{[0, 1, 2, 3, 4, 5, 6, 7].map(i => <i key={i} className="block aspect-[3/1] rounded-sm" style={{ background: tone.tile }} />)}</span>
-        : !titled && <span className="flex w-3/5 flex-col items-center gap-1">{['w-full', 'w-4/5', 'w-3/5'].map(width => <i key={width} className={`block h-1 rounded-sm ${width}`} style={{ background: tone.tile }} />)}</span>}
+        : !titled && <span className="flex w-3/5 flex-col items-center gap-[max(4px,3cqi)]">{['w-full', 'w-4/5', 'w-3/5'].map(width => <i key={width} className={`block h-[max(4px,3cqi)] rounded-sm ${width}`} style={{ background: tone.tile }} />)}</span>}
       {titled && <span className="max-w-[88%] truncate font-mono font-bold [font-size:clamp(11px,9cqi,24px)]">{item.title}</span>}
     </span>
   );

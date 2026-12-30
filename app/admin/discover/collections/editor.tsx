@@ -73,10 +73,10 @@ function Review({ row, item, words: w, locale, busy, use, remove, close }: {
             <h2 className="orbit-display text-xl"><bdi>{heading}</bdi></h2>
             <p className="text-sm text-muted-foreground">{w.hiddenUntil.replace('{collection}', () => row.title)}</p>
             <div className="relative">
-              <Cover item={item} titled className="h-56 w-full rounded-2xl" />
+              <Cover item={item} className="h-56 w-full rounded-2xl" />
               {/* A template has no page of its own: it is tried in the game */}
               {item.kind === 'artifact' && (
-                <a className="absolute start-1/2 top-1/2 inline-flex -translate-x-1/2 -translate-y-1/2 items-center gap-2 whitespace-nowrap rounded-full border border-white/25 bg-black/80 px-5 py-2.5 text-sm font-semibold text-white rtl:translate-x-1/2"
+                <a className="absolute start-1/2 top-1/2 inline-flex -translate-x-1/2 -translate-y-1/2 items-center gap-2 whitespace-nowrap rounded-full border border-white/25 bg-neutral-950/95 px-5 py-2.5 text-sm font-semibold text-white rtl:translate-x-1/2"
                   target="_blank" rel="noopener noreferrer" href={`/a/${encodeURIComponent(item.subjectId)}/v/${item.version}`}>
                   <Play className="size-4" aria-hidden="true" />{w.tryIt}
                 </a>
@@ -185,7 +185,7 @@ export function Editor({ row, items, words: w, locale, busy, back, act, save }: 
       <header className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <h1 className="orbit-display min-w-0 flex-1 break-words text-2xl lg:flex-none"><bdi>{current.title || row.title}</bdi></h1>
         <span className="order-3 flex basis-full flex-wrap gap-2 lg:order-none lg:basis-auto">
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-3 py-1 text-xs font-semibold">
+          <span className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${row.state === 'public' ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-muted'}`}>
             {row.state === 'public' && <i className="size-1.5 rounded-full bg-emerald-500" />}{w[row.state]}
           </span>
           {row.pinned && <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-3 py-1 text-xs font-semibold"><Pin className="size-3" aria-hidden="true" />{w.shelf}</span>}
@@ -270,7 +270,7 @@ export function Editor({ row, items, words: w, locale, busy, back, act, save }: 
                       <Credit words={w} item={item} />
                     </span>
                     {item.reviewReplacement && (
-                      <button type="button" className={`${pill} mt-2 border-amber-500/60 text-amber-600 [grid-area:review] lg:mt-0 dark:text-amber-300`} disabled={busy}
+                      <button type="button" className={`${pill} mt-2 border-amber-500/60 bg-amber-500/15 text-amber-700 [grid-area:review] lg:mt-0 dark:text-amber-300`} disabled={busy}
                         onClick={() => setReviewing(id)}>{w.review}</button>
                     )}
                     <span className="[grid-area:menu]"><Menu small label={w.rowMore.replace('{title}', () => title)}>
@@ -317,7 +317,7 @@ export function Editor({ row, items, words: w, locale, busy, back, act, save }: 
             <strong dir="auto">{current.title}</strong>
             <span className="text-[13px] text-muted-foreground" dir="auto">{current.intro}</span>
             <span className="grid grid-cols-2 gap-2">
-              {rows.filter(item => !item.unavailable).slice(0, 2).map(item => (
+              {rows.filter(item => !item.unavailable && !item.reviewReplacement).slice(0, 2).map(item => (
                 <span key={key(item)} className="grid min-w-0 content-start gap-1">
                   <Cover item={item} titled className="aspect-video w-full" />
                   <strong className="truncate text-[13px]"><bdi>{item.title}</bdi></strong>
