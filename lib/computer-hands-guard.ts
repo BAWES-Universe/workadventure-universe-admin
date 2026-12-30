@@ -214,7 +214,8 @@ export const JUDGE_CLICK = String.raw`(found, declared) => {
 }`;
 
 /**
- * `('look', selector) => { at } | null` scrolls to what the selector names and finds what really lies where the press would land.
+ * `('look', selector | { x, y }) => { at } | null` scrolls to what the selector names (a point, in thousandths of the screen, is
+ * taken as it is) and finds what really lies where the press would land.
  * `('judge', selector, declared) => { held } | { moved: true }`, once the mouse is there: judges it as it is now, words that
  * changed under the mouse included. Run apart from the page's own scripts, which could otherwise say what they like is there.
  */
@@ -242,12 +243,16 @@ export const PROBE_CLICK = `(command, selector, declared) => {
     return { el, frame: false };
   };
   if (command === "look") {
-    const named = document.querySelector(selector);
-    if (!named) return null;
-    named.scrollIntoView({ block: "center", inline: "center" });
-    const box = named.getBoundingClientRect();
-    if (!box.width || !box.height) return null;
-    const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    let at;
+    if (typeof selector === "object") at = { x: Math.min(innerWidth - 1, (selector.x * innerWidth) / 1000), y: Math.min(innerHeight - 1, (selector.y * innerHeight) / 1000) };
+    else {
+      const named = document.querySelector(selector);
+      if (!named) return null;
+      named.scrollIntoView({ block: "center", inline: "center" });
+      const box = named.getBoundingClientRect();
+      if (!box.width || !box.height) return null;
+      at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    }
     const hit = lies(at.x, at.y);
     if (!hit.el) return null;
     window.__universeHit = hit.el;
@@ -261,6 +266,66 @@ export const PROBE_CLICK = `(command, selector, declared) => {
   let from = "another site";
   try { from = new URL(hit.el.src, location.href).origin; } catch (e) {}
   return { held: { kind: declared === "pays" ? "pay" : "submit", what: "something inside a frame from " + from, where: location.origin + location.pathname, total: [], filled: [], holds: [location.href, from] } };
+}`;
+
+/**
+ * `(key, declared) => { secret, held }`: what has the cursor, and what pressing this key there would do when it needs a yes.
+ * Enter and Space press the button that has the cursor; Enter in a field of a form presses the form's button.
+ */
+export const PROBE_FOCUS = `(key, declared) => {
+  const judge = ${JUDGE_CLICK};
+  const secret = ${SECRET_FIELD};
+  let el = document.activeElement;
+  let frame = false;
+  while (el) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+    if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+      let inside = null;
+      try { inside = el.contentDocument; } catch (e) { inside = null; }
+      if (!inside) { frame = true; break; }
+      if (inside.activeElement) { el = inside.activeElement; continue; }
+    }
+    break;
+  }
+  el = el || document.body || document.documentElement;
+  const asked = declared && declared !== "nothing" ? declared : "";
+  const enter = /(^|\\+)Enter$/.test(key);
+  const presses = enter || key === "Space";
+  // Sends in nearly every place that has it, whatever the page calls its button
+  const says = /^(Control|Meta)\\+Enter$/.test(key) ? asked || "sends" : asked;
+  const where = location.origin + location.pathname;
+  if (frame) {
+    let from = "another site";
+    try { from = new URL(el.src, location.href).origin; } catch (e) {}
+    const risky = presses || key === "Delete" || key === "Backspace" || !!asked;
+    return { frame: true, secret: false, held: risky ? { kind: says === "pays" ? "pay" : "submit", what: "the " + key + " key inside a frame from " + from, where, total: [], filled: [], holds: [location.href, from, key] } : null };
+  }
+  const button = "button, a[href], summary, [role=button], input[type=submit], input[type=button], input[type=image], input[type=reset]";
+  const field = el.matches("input, textarea, select") || el.isContentEditable;
+  let target = null;
+  let as = says;
+  if (presses && el.matches(button)) target = el;
+  else if (enter && el.tagName === "INPUT" && el.form) {
+    const form = el.form;
+    target = Array.from(el.ownerDocument.querySelectorAll("button, input[type=submit], input[type=image]")).find((b) => b.form === form && (b.type === "submit" || b.type === "image")) || null;
+    if (!target) {
+      // A form with no button is sent all the same
+      const fields = Array.from(form.elements);
+      const search = (form.getAttribute("method") || "get").toLowerCase() === "get" && !fields.some(secret) && (form.hasAttribute("action") || form.getAttribute("role") === "search" || !!form.querySelector("input[type=search]"));
+      target = el;
+      if (!search) as = says || "submits";
+    }
+  } else if (field && (says || enter)) {
+    // A box for writing: a script may send what is in it on Enter, and says so in the box's own name
+    const name = [el.getAttribute("aria-label"), el.getAttribute("placeholder"), el.getAttribute("data-placeholder")].filter(Boolean).join(" ");
+    if (says) target = el;
+    else if (enter && key !== "Shift+Enter" && /(?<![a-z])(send|reply|post|comment)(?![a-z])|أرسل|رد/i.test(name)) { target = el; as = "sends"; }
+  } else if (says) target = el;
+  let held = target ? judge(target, as) : null;
+  // Where the cursor is in no button or box, the card names the key, not the whole page
+  if (held && (held.what === "a button" || (!field && !target.matches(button)))) held.what = "the " + key + " key";
+  if (held) held.holds = [held.holds, key];
+  return { frame: false, secret: secret(el), held };
 }`;
 
 /** How the browser script says it did not click, and that it did not type. */

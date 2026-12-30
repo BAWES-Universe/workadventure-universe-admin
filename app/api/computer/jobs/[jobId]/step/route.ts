@@ -14,6 +14,9 @@ const stepId = z.string().regex(STEP_ID);
 const command = z.string().min(1).refine((text) => Buffer.byteLength(text) <= COMMAND_MOST);
 const path = z.string().min(1).max(1_000).refine((text) => !text.includes('\0'));
 const selector = z.string().min(1).max(1_000);
+const across = z.number().min(0).max(1_000);
+const does = z.enum(['nothing', 'pays', 'sends', 'deletes', 'submits']).optional();
+const approved = z.string().regex(/^[0-9a-f]{64}$/).optional();
 
 const action = z.union([
   z.object({ kind: z.literal('setup') }).strict(),
@@ -34,9 +37,17 @@ const action = z.union([
   z.object({ kind: z.literal('get'), path, offset: z.number().int().min(0).optional(), length: z.number().int().positive().max(GET_MOST_BYTES).optional() }).strict(),
   z.object({ kind: z.literal('browser'), action: z.literal('open'), url: z.string().max(2_000).regex(/^(https?|file):\/\//) }).strict(),
   z.object({ kind: z.literal('browser'), action: z.literal('text') }).strict(),
-  // `does`: what the model says the click does. `approved`: the mark of the held click the person said yes to
-  z.object({ kind: z.literal('browser'), action: z.literal('click'), selector, does: z.enum(['nothing', 'pays', 'sends', 'deletes', 'submits']).optional(), approved: z.string().regex(/^[0-9a-f]{64}$/).optional() }).strict(),
-  z.object({ kind: z.literal('browser'), action: z.literal('type'), selector, text: z.string().max(10_000) }).strict(),
+  // `does`: what the model says the press does. `approved`: the mark of the held press the person said yes to. A click names what
+  // it presses by a selector or by a point
+  z.object({ kind: z.literal('browser'), action: z.literal('click'), selector: selector.optional(), x: across.optional(), y: across.optional(), double: z.boolean().optional(), does, approved }).strict(),
+  z.object({ kind: z.literal('browser'), action: z.literal('drag'), x: across, y: across, toX: across, toY: across, does, approved }).strict(),
+  z.object({ kind: z.literal('browser'), action: z.literal('key'), key: z.string().min(1).max(20), does, approved }).strict(),
+  z.object({ kind: z.literal('browser'), action: z.literal('type'), selector: selector.optional(), text: z.string().max(10_000) }).strict(),
+  z.object({ kind: z.literal('browser'), action: z.literal('scroll'), direction: z.enum(['up', 'down', 'left', 'right']).optional(), selector: selector.optional(), x: across.optional(), y: across.optional() }).strict(),
+  z.object({ kind: z.literal('browser'), action: z.literal('select'), selector, text: z.string().max(1_000) }).strict(),
+  z.object({ kind: z.literal('browser'), action: z.literal('upload'), selector, path, approved }).strict(),
+  z.object({ kind: z.literal('browser'), action: z.literal('tabs') }).strict(),
+  z.object({ kind: z.literal('browser'), action: z.literal('tab'), tab: z.string().regex(/^[0-9A-Za-z-]{4,64}$/) }).strict(),
   z.object({ kind: z.literal('browser'), action: z.literal('look'), phone: z.boolean().optional() }).strict(),
 ]);
 

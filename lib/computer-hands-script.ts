@@ -19,7 +19,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { HELD_EXIT, PROBE_CLICK, SECRET_EXIT, SECRET_FIELD } from '@/lib/computer-hands-guard';
+import { HELD_EXIT, PROBE_CLICK, PROBE_FOCUS, SECRET_EXIT, SECRET_FIELD } from '@/lib/computer-hands-guard';
 
 /** A step id: the caller's own, safe as a folder name and in a command. */
 export const STEP_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -528,12 +528,16 @@ export function parseReport(stdout: string): Report | null {
 
 /**
  * Drives the browser that is on the computer's screen, over its DevTools port (loopback, the computer's own). One action, one answer.
- * Arguments: base64 of `{ action, url?, selector?, text?, phone?, does?, approved? }`.
+ * Arguments: base64 of `{ action, url?, selector?, x?, y?, toX?, toY?, text?, key?, direction?, path?, tab?, double?, phone?,
+ * does?, approved? }`. A point is in thousandths of the screen, so it means the same whatever size a model was shown the picture.
  */
 export const BROWSER_SCRIPT = `import { createHash } from "node:crypto";
+import { fstatSync, openSync, readFileSync as readBytes, readlinkSync, statSync } from "node:fs";
 const args = JSON.parse(Buffer.from(process.argv[2], "base64").toString("utf8"));
 const PORT = Number(process.env.UNIVERSE_DEVTOOLS_PORT || 9222);
 const PICTURE_MOST = ${PICTURE_KEPT};
+const UPLOAD_MOST = 25 * 1024 * 1024;
+const TYPES = { pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json", html: "text/html", zip: "application/zip", mp3: "audio/mpeg", wav: "audio/wav", mp4: "video/mp4", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation" };
 const base = "http://127.0.0.1:" + PORT;
 const pages = await (await fetch(base + "/json/list")).json();
 let page = pages.find((p) => p.type === "page");
@@ -561,32 +565,166 @@ const apart = async () => {
 const settle = () => new Promise((r) => setTimeout(r, 1200));
 const read = () => evaluate('document.title + "\\\\n" + location.href + "\\\\n\\\\n" + (document.body?.innerText ?? "").slice(0, 15000)');
 const element = "document.querySelector(" + JSON.stringify(args.selector ?? "") + ")";
+// Not done without the mark of exactly this: the person is asked first
+let pressApproved = false;
+const gate = (held) => {
+  if (!held) return;
+  const mark = createHash("sha256").update(JSON.stringify(held.holds)).digest("hex");
+  if (args.approved === mark) { pressApproved = true; return; }
+  process.stdout.write(JSON.stringify({ ask: held.kind, what: held.what, where: held.where, total: held.total, filled: held.filled, mark }));
+  process.exit(${HELD_EXIT});
+};
+const mouse = (type, at, more = {}) => send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, ...more });
+// Where a press on a selector or a point would land, with the mouse moved there and what it would do judged
+const aim = async (check, target) => {
+  const probe = "(" + ${JSON.stringify(PROBE_CLICK)} + ")";
+  const ask = (command) => check(probe + "(" + JSON.stringify(command) + ", " + JSON.stringify(target) + ", " + JSON.stringify(args.does ?? "") + ")");
+  const found = await ask("look");
+  if (!found) throw new Error("nothing on the page to click matches " + (typeof target === "string" ? target : "that point"));
+  // The mouse goes there first: what is judged is what the button says with the mouse over it
+  await mouse("mouseMoved", found.at);
+  await new Promise((r) => setTimeout(r, 250));
+  const { held, moved } = await ask("judge");
+  if (moved) throw new Error("the page moved before the click: look at it again");
+  return { at: found.at, held };
+};
+const point = (x, y) => {
+  if (![x, y].every((n) => typeof n === "number" && n >= 0 && n <= 1000)) throw new Error("say where with x and y from 0 to 1000 across the screen");
+  return { x, y };
+};
+// Name, code, key number, and the text the key writes
+const KEYS = {
+  Enter: ["Enter", "Enter", 13, "\\r"], Tab: ["Tab", "Tab", 9], Escape: ["Escape", "Escape", 27], Backspace: ["Backspace", "Backspace", 8],
+  Delete: ["Delete", "Delete", 46], Space: [" ", "Space", 32, " "], Home: ["Home", "Home", 36], End: ["End", "End", 35],
+  PageUp: ["PageUp", "PageUp", 33], PageDown: ["PageDown", "PageDown", 34], ArrowUp: ["ArrowUp", "ArrowUp", 38],
+  ArrowDown: ["ArrowDown", "ArrowDown", 40], ArrowLeft: ["ArrowLeft", "ArrowLeft", 37], ArrowRight: ["ArrowRight", "ArrowRight", 39],
+  a: ["a", "KeyA", 65], z: ["z", "KeyZ", 90],
+};
+const COMBOS = ["Shift+Tab", "Shift+Enter", "Control+Enter", "Control+a", "Control+z"];
+const press = async (name) => {
+  const parts = name.split("+");
+  const [key, code, number, text] = KEYS[parts[parts.length - 1]];
+  const modifiers = parts.includes("Control") ? 2 : parts.includes("Shift") ? 8 : 0;
+  const writes = text && modifiers !== 2 ? { text, unmodifiedText: text } : {};
+  const commands = name === "Control+a" ? { commands: ["selectAll"] } : name === "Control+z" ? { commands: ["undo"] } : {};
+  const event = { key, code, windowsVirtualKeyCode: number, modifiers };
+  await send("Input.dispatchKeyEvent", { type: writes.text ? "keyDown" : "rawKeyDown", ...event, ...writes, ...commands });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+};
+const focused = (check, key) => check("(" + ${JSON.stringify(PROBE_FOCUS)} + ")(" + JSON.stringify(key) + ", " + JSON.stringify(args.does ?? "") + ")");
+// A page's own "are you sure?" box would stop every later action, and no later connection can close it. While something is pressed
+// the box answers itself: an alert is noted, a question is "no" until the person has said yes to its very words
+const print = (text) => { let h = 0xcbf29ce484222325n; for (const c of text) h = ((h ^ BigInt(c.codePointAt(0))) * 0x100000001b3n) & 0xffffffffffffffffn; return h.toString(16).padStart(16, "0"); };
+const BOXES_ON = "((yes) => { const print = " + print.toString() + "; const said = []; const kept = { confirm: window.confirm, alert: window.alert, prompt: window.prompt }; window.__universeBoxes = { said, kept }; window.alert = (m) => { said.push({ kind: 'alert', text: String(m ?? '') }); }; window.prompt = (m) => { said.push({ kind: 'prompt', text: String(m ?? '') }); return null; }; window.confirm = (m) => { const text = String(m ?? ''); const ok = yes === 'any' || (!!yes && print(text) === yes); said.push({ kind: 'confirm', text, yes: ok }); return ok; }; })";
+const BOXES_OFF = "(() => { const held = window.__universeBoxes; if (!held) return []; Object.assign(window, held.kept); delete window.__universeBoxes; return held.said; })()";
+const acting = async (act) => {
+  const where = await evaluate("location.origin + location.pathname");
+  await evaluate(BOXES_ON + "(" + JSON.stringify(pressApproved ? "any" : String(args.approved ?? "").slice(0, 16)) + ")");
+  let said = [];
+  try { await act(); await settle(); } finally { said = await evaluate(BOXES_OFF); }
+  const refused = said.find((box) => box.kind === "confirm" && !box.yes);
+  if (refused) {
+    const mark = print(refused.text) + createHash("sha256").update(where + "\\n" + refused.text).digest("hex").slice(0, 48);
+    process.stdout.write(JSON.stringify({ ask: "send", what: "the page asks: " + refused.text.slice(0, 300), where, total: [], filled: [], mark }));
+    process.exit(${HELD_EXIT});
+  }
+  const notes = said.filter((box) => box.kind !== "confirm").map((box) => (box.kind === "alert" ? "The page said: " : "The page asked for typed input, which was cancelled: ") + box.text.slice(0, 500) + "\\n");
+  console.log(notes.join("") + (await read()));
+};
+const tabs = async () => (await send("Target.getTargets")).targetInfos.filter((t) => t.type === "page" && !t.url.startsWith("devtools:"));
 try {
   if (args.action === "open") { await send("Page.navigate", { url: args.url }); await settle(); console.log(await read()); }
   else if (args.action === "text") console.log(await read());
   else if (args.action === "click") {
-    const check = await apart();
-    const probe = "(" + ${JSON.stringify(PROBE_CLICK)} + ")";
-    const ask = (command) => check(probe + "(" + JSON.stringify(command) + ", " + JSON.stringify(args.selector ?? "") + ", " + JSON.stringify(args.does ?? "") + ")");
-    const found = await ask("look");
-    if (!found) throw new Error("nothing on the page to click matches " + args.selector);
-    const { at } = found;
-    // The mouse goes there first: what is judged is what the button says with the mouse over it
-    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
-    await new Promise((r) => setTimeout(r, 250));
-    const { held, moved } = await ask("judge");
-    if (moved) throw new Error("the page moved before the click: look at it again");
-    if (held) {
-      // Not pressed without the mark of exactly this: the person is asked first
-      const mark = createHash("sha256").update(JSON.stringify(held.holds)).digest("hex");
-      if (args.approved !== mark) {
-        process.stdout.write(JSON.stringify({ ask: held.kind, what: held.what, where: held.where, total: held.total, filled: held.filled, mark }));
-        process.exit(${HELD_EXIT});
+    const { at, held } = await aim(await apart(), args.selector ?? point(args.x, args.y));
+    gate(held);
+    await acting(async () => {
+      for (const clickCount of args.double ? [1, 2] : [1]) {
+        await mouse("mousePressed", at, { button: "left", clickCount });
+        await mouse("mouseReleased", at, { button: "left", clickCount });
       }
-    }
-    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount: 1 });
-    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount: 1 });
+    });
+  } else if (args.action === "drag") {
+    const check = await apart();
+    // Both ends are judged: a drag that goes nowhere is a click, and what it is dropped on can be what deletes or sends
+    const to = await aim(check, point(args.toX, args.toY));
+    const from = await aim(check, point(args.x, args.y));
+    const both = [from.held, to.held].filter(Boolean);
+    gate(both.length ? { ...both[both.length - 1], holds: both.map((h) => h.holds) } : null);
+    await acting(async () => {
+    await mouse("mousePressed", from.at, { button: "left", clickCount: 1 });
+    for (let step = 1; step <= 10; step++) await mouse("mouseMoved", { x: from.at.x + ((to.at.x - from.at.x) * step) / 10, y: from.at.y + ((to.at.y - from.at.y) * step) / 10 }, { button: "left", buttons: 1 });
+    await mouse("mouseReleased", to.at, { button: "left", clickCount: 1 });
+    });
+  } else if (args.action === "key") {
+    if (!(args.key in KEYS && args.key.length > 1) && !COMBOS.includes(args.key)) throw new Error("not a key to press. Use one of: " + Object.keys(KEYS).filter((k) => k.length > 1).concat(COMBOS).join(", "));
+    gate((await focused(await apart(), args.key)).held);
+    await acting(() => press(args.key));
+  } else if (args.action === "scroll") {
+    const view = await evaluate("({ width: innerWidth, height: innerHeight })");
+    let at = { x: view.width / 2, y: view.height / 2 };
+    if (args.selector) {
+      at = await evaluate("(() => { const el = " + element + "; if (!el) return null; el.scrollIntoView({ block: 'center' }); const b = el.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()");
+      if (!at) throw new Error("nothing on the page matches " + args.selector);
+    } else if (args.x !== undefined) at = { x: (point(args.x, args.y).x * view.width) / 1000, y: (args.y * view.height) / 1000 };
+    const way = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] }[args.direction ?? "down"];
+    if (!way) throw new Error("scroll up, down, left or right");
+    await mouse("mouseWheel", at, { deltaX: way[0] * view.width * 0.8, deltaY: way[1] * view.height * 0.8 });
     await settle(); console.log(await read());
+  } else if (args.action === "select") {
+    const check = await apart();
+    if (await check("(" + ${JSON.stringify(SECRET_FIELD)} + ")(" + element + ")")) {
+      console.log("Not chosen: a password or card field is filled by the person themselves.");
+      process.exit(${SECRET_EXIT});
+    }
+    await evaluate(BOXES_ON + "('')");
+    const chose = await check("((want) => { const el = " + element + "; if (!el || el.tagName !== 'SELECT') return null; const all = Array.from(el.options); const same = (t) => t.trim().toLowerCase() === want.trim().toLowerCase(); const found = all.find((o) => o.value === want) || all.find((o) => same(o.text)); if (!found || found.disabled) return { options: all.map((o) => o.text.trim()).slice(0, 100) }; el.scrollIntoView({ block: 'center' }); el.focus(); found.selected = true; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return { chose: found.text.trim() }; })(" + JSON.stringify(String(args.text ?? "")) + ")");
+    if (!chose) throw new Error("no dropdown on the page matches " + args.selector);
+    if (chose.options) throw new Error("the dropdown has no such choice. It has: " + chose.options.join(" | "));
+    await settle(); await evaluate(BOXES_OFF); console.log("chosen: " + chose.chose + "\\n\\n" + (await read()));
+  } else if (args.action === "upload") {
+    const check = await apart();
+    const isFile = "(() => { const el = " + element + "; return !!el && el.tagName === 'INPUT' && el.type === 'file'; })()";
+    if (!(await check(isFile))) throw new Error("no file field on the page matches " + args.selector);
+    // Only a file of the Brick's own, inside its home folder. Where the opened file really is, not what its name says
+    const root = process.env.UNIVERSE_FILES_ROOT || "/home/node";
+    const asked = String(args.path ?? "").replace(/^~\\//, "");
+    const file = openSync(asked.startsWith("/") ? asked : root + "/" + asked, "r");
+    const real = readlinkSync("/proc/self/fd/" + file);
+    const stat = fstatSync(file);
+    if (!real.startsWith(root + "/") || !stat.isFile() || stat.uid !== statSync(root).uid) throw new Error("only a file of your own in your home folder can be given to a page");
+    if (stat.size > UPLOAD_MOST) throw new Error("that file is over 25 MB");
+    const bytes = readBytes(file);
+    const name = real.slice(real.lastIndexOf("/") + 1);
+    const { href, origin, pathname, protocol, hostname } = await check("({ href: location.href, origin: location.origin, pathname: location.pathname, protocol: location.protocol, hostname: location.hostname })");
+    // Giving a file to a site sends it there
+    if (protocol !== "file:" && !["localhost", "127.0.0.1", "[::1]"].includes(hostname))
+      gate({ kind: "send", what: "giving the file " + name + " to this site", where: origin + pathname, total: [], filled: [["file", real.slice(root.length + 1)]], holds: [href, args.selector, real, createHash("sha256").update(bytes).digest("hex")] });
+    const data = bytes.toString("base64");
+    await check("window.__universeUpload = []; 0");
+    for (let i = 0; i < data.length; i += 1000000) await check("window.__universeUpload.push(" + JSON.stringify(data.slice(i, i + 1000000)) + ")");
+    const type = TYPES[name.slice(name.lastIndexOf(".") + 1).toLowerCase()] || "application/octet-stream";
+    const given = await check("((name, type) => { const el = " + element + "; if (!el || el.type !== 'file') return false; const raw = atob(window.__universeUpload.join('')); delete window.__universeUpload; const bytes = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i); const list = new DataTransfer(); list.items.add(new File([bytes], name, { type })); el.files = list.files; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; })(" + JSON.stringify(name) + ", " + JSON.stringify(type) + ")");
+    if (!given) throw new Error("the page moved before the file was given");
+    await settle(); console.log("given: " + name + ", " + stat.size + " bytes\\n\\n" + (await read()));
+  } else if (args.action === "tabs") {
+    const { targetInfo } = await send("Target.getTargetInfo");
+    console.log((await tabs()).map((t) => t.targetId.slice(0, 8) + (t.targetId === targetInfo.targetId ? " (showing)" : "") + "  " + t.title.slice(0, 100) + "  " + t.url.slice(0, 200)).join("\\n"));
+  } else if (args.action === "tab") {
+    const found = (await tabs()).find((t) => args.tab && t.targetId.startsWith(String(args.tab)));
+    if (!found) throw new Error("no such tab: list them with the tabs action");
+    await send("Target.activateTarget", { targetId: found.targetId });
+    await settle(); console.log("switched to " + found.title + "  " + found.url);
+  } else if (args.action === "type" && !args.selector) {
+    // Where the cursor is: editors and drawn pages have no field to name
+    const at = await focused(await apart(), "type");
+    if (at.secret || at.frame) {
+      console.log("Not typed: " + (at.frame ? "the cursor is in a frame from another site, where the person types." : "a password or card field is typed by the person themselves."));
+      process.exit(${SECRET_EXIT});
+    }
+    const oneLine = await evaluate("(() => { let el = document.activeElement; while (el && el.contentDocument) el = el.contentDocument.activeElement; return !!el && el.tagName === 'INPUT'; })()");
+    await send("Input.insertText", { text: oneLine ? String(args.text ?? "").replace(/[\\r\\n]+/g, " ") : String(args.text ?? "") });
+    await settle(); console.log("typed where the cursor is\\n\\n" + (await read()));
   } else if (args.action === "type") {
     const check = await apart();
     if (await check("(" + ${JSON.stringify(SECRET_FIELD)} + ")(" + element + ")")) {

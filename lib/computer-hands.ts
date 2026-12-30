@@ -59,7 +59,21 @@ const BROWSER_SECONDS = 90;
 const LOST_AFTER_MS = 120_000;
 const SHORT_MS = 30_000;
 
-export type BrowserAction = { action: 'open'; url: string } | { action: 'text' } | { action: 'click'; selector: string; does?: 'nothing' | 'pays' | 'sends' | 'deletes' | 'submits'; approved?: string } | { action: 'type'; selector: string; text: string } | { action: 'look'; phone?: boolean };
+type Does = 'nothing' | 'pays' | 'sends' | 'deletes' | 'submits';
+/** One action of the browser. A point (`x`, `y`) is in thousandths of the screen. */
+export type BrowserAction =
+  | { action: 'open'; url: string }
+  | { action: 'text' }
+  | { action: 'click'; selector?: string; x?: number; y?: number; double?: boolean; does?: Does; approved?: string }
+  | { action: 'drag'; x: number; y: number; toX: number; toY: number; does?: Does; approved?: string }
+  | { action: 'key'; key: string; does?: Does; approved?: string }
+  | { action: 'type'; selector?: string; text: string }
+  | { action: 'scroll'; direction?: 'up' | 'down' | 'left' | 'right'; selector?: string; x?: number; y?: number }
+  | { action: 'select'; selector: string; text: string }
+  | { action: 'upload'; selector: string; path: string; approved?: string }
+  | { action: 'tabs' }
+  | { action: 'tab'; tab: string }
+  | { action: 'look'; phone?: boolean };
 
 export type HandAction =
   /** The computer is made ready: the git login when the job may have one, and nothing left over from jobs that ended. */

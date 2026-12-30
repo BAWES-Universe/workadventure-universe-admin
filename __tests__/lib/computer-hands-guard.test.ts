@@ -2,7 +2,7 @@
  * @jest-environment jsdom
  * @jest-environment-options {"url": "https://shop.example/basket"}
  */
-import { JUDGE_CLICK, PROBE_CLICK, SECRET_FIELD } from '@/lib/computer-hands-guard';
+import { JUDGE_CLICK, PROBE_CLICK, PROBE_FOCUS, SECRET_FIELD } from '@/lib/computer-hands-guard';
 
 type Held = { kind: string; what: string; where: string; total: string[]; filled: string[][]; holds: unknown } | null;
 const held = new Function(`return (${JUDGE_CLICK})`)() as (el: Element | null, declared?: string) => Held;
@@ -206,5 +206,36 @@ describe('the amounts a pay card names', () => {
   it.each(['You will pay $780.00', 'To be charged: $780.00', 'سيتم خصم $780.00'])('reads "%s" beside the form as what is paid', (line) => {
     // jsdom has no innerText: the line breaks a browser would give are written into the page
     expect(on(`<form><p>Express $5.00</p><button id="x">Pay now</button></form>\n<aside>${line}</aside>`)?.total).toEqual(['$780.00']);
+  });
+});
+
+describe('a key press that pays, sends or submits is held like a click', () => {
+  const focus = new Function(`return (${PROBE_FOCUS})`)() as (key: string, declared?: string) => { secret: boolean; held: Held };
+  const press = (html: string, key: string, declared?: string) => {
+    document.body.innerHTML = html;
+    (document.querySelector('#x') as HTMLElement | null)?.focus();
+    return focus(key, declared);
+  };
+
+  it.each([
+    ['<button id="x">Pay now</button>', 'Enter', 'pay'],
+    ['<button id="x">Pay now</button>', 'Space', 'pay'],
+    ['<form><input id="x"><button>Continue</button></form>', 'Enter', 'submit'],
+    ['<form method="post"><input id="x"></form>', 'Enter', 'submit'],
+    ['<textarea id="x" aria-label="Send a message"></textarea>', 'Enter', 'send'],
+    ['<textarea id="x"></textarea>', 'Control+Enter', 'send'],
+  ])('%s %s', (html, key, kind) => expect(press(html, key).held?.kind).toBe(kind));
+
+  it.each([
+    ['<textarea id="x"></textarea>', 'Enter'],
+    ['<textarea id="x" aria-label="Send a message"></textarea>', 'Shift+Enter'],
+    ['<form role="search"><input id="x" type="search"></form>', 'Enter'],
+    ['<button id="x">Pay now</button>', 'Tab'],
+    ['<a id="x" href="/about">About us</a>', 'ArrowDown'],
+  ])('lets through %s %s', (html, key) => expect(press(html, key).held).toBeNull());
+
+  it('names the key, and knows a password field', () => {
+    expect(press('<div id="x" tabindex="0">Inbox</div>', 'Delete', 'deletes').held?.what).toBe('the Delete key');
+    expect(press('<input id="x" type="password">', 'Tab').secret).toBe(true);
   });
 });
