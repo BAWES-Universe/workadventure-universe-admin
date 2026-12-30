@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261227200000_brick_work_cards",
-    "count": 277,
+    "lastMigration": "20261227150000_bot_file_removal_lists_end",
+    "count": 273,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -429,9 +429,6 @@
       "20261217111000_discover_facts_actions",
       "20261217112000_discover_facts_actions_validate",
       "20261217113000_check_records_remind_index",
-      "20261217120000_discover_collections",
-      "20261217121000_discover_collections_keep_curated",
-      "20261217122000_discover_handle_reservations",
       "20261222120000_bot_rows_without_email",
       "20261222120500_bot_memory_forgets_done",
       "20261222170000_friend_request_reason",
@@ -452,8 +449,7 @@
       "20261227140300_nearby_shared_link_file_index",
       "20261227140400_nearby_shared_listed_file_index",
       "20261227145000_brick_run_told_event",
-      "20261227150000_bot_file_removal_lists_end",
-      "20261227200000_brick_work_cards"
+      "20261227150000_bot_file_removal_lists_end"
     ]
   }
 }

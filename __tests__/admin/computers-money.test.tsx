@@ -3,7 +3,7 @@
 import React from 'react';
 import { render, screen, waitFor, within } from '@testing-library/react';
 
-/** "Computers and money", read only (design v5.1, stage 1): what it shows, in what order, and that it stays out of the way where it is off. */
+/** "Computers and money", read only (design v5.1, stage 1): what it shows, in what order, and that it stays out of the way where it is not served. */
 
 const fetchMock = jest.fn();
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
@@ -29,7 +29,7 @@ const answer = (status: number, body?: unknown) => fetchMock.mockResolvedValue({
 beforeEach(() => fetchMock.mockReset());
 
 describe('Computers and money (read only)', () => {
-  it('shows nothing, and no error, where the server has it off', async () => {
+  it('shows nothing, and no error, where the server does not serve it', async () => {
     answer(404, { error: 'Not found' });
     const { container } = render(<ComputersAndMoney />);
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
