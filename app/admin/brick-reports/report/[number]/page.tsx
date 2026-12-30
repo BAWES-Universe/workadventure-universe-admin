@@ -9,7 +9,7 @@ import { EmptyCard, LoadError, LoadingRows } from '../../../components/ds';
 import { reportHeadline, reportSentence } from '@/lib/report-words';
 import { isCutOff, personsWork } from '@/lib/report-facts';
 import type { ProblemDetail } from '@/lib/brick-reports';
-import { hourOf, useArabic, wordsOf } from '../../CaseSummary';
+import { hourOf, useArabic, wordsOf } from '../../shared';
 import { screenWords } from '../../brick-reports-words';
 import { agentText, factLines, replySentence, technicalLines, type Report } from '../../report-lines';
 import styles from '../../brick-reports.module.css';

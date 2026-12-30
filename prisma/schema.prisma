@@ -2272,7 +2272,27 @@ model BrickReportProblem {
   release     String?
   liveAt      DateTime? @map("live_at")
 
+  // Grouped into another problem: its reports count there, and it can be undone
+  sameAsId     String?             @map("same_as_id")
+  sameAs       BrickReportProblem?  @relation("BrickReportSameAs", fields: [sameAsId], references: [id])
+  sameAsOf     BrickReportProblem[] @relation("BrickReportSameAs")
+  levelByHand  String?             @map("level_by_hand") @db.VarChar(10)
+  levelByHandId String?   @map("level_by_hand_id")
+  onItId       String?             @map("on_it_id")
+  onItSince    DateTime?           @map("on_it_since")
+  closedById   String?             @map("closed_by_id")
+  closedAt     DateTime?           @map("closed_at")
+  // game | orbit | setting
+  fixKind      String?             @map("fix_kind") @db.VarChar(10)
+  done         String?             @db.VarChar(200)
+  ignoredLevel String?             @map("ignored_level") @db.VarChar(10)
+  highToldAt   DateTime?           @map("high_told_at")
+  backToldAt   DateTime?           @map("back_told_at")
+  pairs        BrickReportPair[]   @relation("BrickReportPairProblem")
+  pairedWith   BrickReportPair[]   @relation("BrickReportPairOther")
+
   @@unique([kind, area, operation, failure, code])
+  @@index([sameAsId])
   @@index([state])
   @@map("brick_report_problems")
 }
@@ -2306,6 +2326,8 @@ model BrickReportNote {
   wordsAt      DateTime?           @map("words_at")
   // stopped | slowed | idea
   effect       String              @db.VarChar(20)
+  // unsaved | lost | private | charged | unasked: what can't wait, for one person
+  fact         String?             @db.VarChar(10)
   // What the bot server already knew, with no words in it: the model, own key or not, the game version, the tools it had
   context      Json?
   // Sent after the latest fix: it took a problem marked fixed back to New, or joined it while it stood reopened by a note. Set under the
@@ -5786,6 +5808,31 @@ model ArtifactRender {
 }
 
 // The transaction key is specific to one problem, release and owner. No address or message is persisted.
+// Every "Group them" and "Not the same" on two problems
+model BrickReportPair {
+  id        String             @id @default(uuid())
+  problemId String             @map("problem_id")
+  problem   BrickReportProblem @relation("BrickReportPairProblem", fields: [problemId], references: [id], onDelete: Cascade)
+  otherId   String             @map("other_id")
+  other     BrickReportProblem @relation("BrickReportPairOther", fields: [otherId], references: [id], onDelete: Cascade)
+  same      Boolean
+  byId      String?            @map("by_id")
+  at        DateTime           @default(now())
+
+  @@index([problemId])
+  @@index([otherId])
+  @@map("brick_report_pairs")
+}
+
+// The game release that last asked for notices
+model BrickReportGame {
+  id      String   @id @db.VarChar(10)
+  release String
+  seenAt  DateTime @map("seen_at")
+
+  @@map("brick_report_game")
+}
+
 model BrickReportNotice {
   key String @id
   lease DateTime

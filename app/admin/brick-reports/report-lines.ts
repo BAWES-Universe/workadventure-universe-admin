@@ -3,7 +3,7 @@ import type { ProblemDetail } from '@/lib/brick-reports';
 import { isCutOff, stepOf, stopOf, thinkingPercent, type Count, type Differing, type ReportFacts, type Shared, type Dimension } from '@/lib/report-facts';
 import { issuePreview } from '@/lib/report-codes';
 import { reportDoing } from '@/lib/report-words';
-import { day, hourOf } from './CaseSummary';
+import { day, hourOf } from './shared';
 import { figure, screenWords } from './brick-reports-words';
 
 export type Line = [label: string, value: string];

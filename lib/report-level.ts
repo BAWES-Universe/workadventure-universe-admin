@@ -1,7 +1,8 @@
 /**
  * How urgent a problem is, as a rule in words (merged votes of 30 December 2026), counted over the last 7 days with each person once:
  * - High: it stopped the work for 3 different people, or it came back after a fix and stopped 2, or one of the facts that can't wait.
- * - Medium: any other problem that stopped the work (also for one person), or that slowed 3 people.
+ * - Medium: any other problem that ever stopped the work (also for one person, also after a quiet week), or that slowed 3 people.
+ * The 7 days decide only High.
  * - Low: the rest. Ideas have no level.
  * No points and no model. Pure, so the list, the problem page, the alerts and the tests read one rule.
  */
@@ -14,6 +15,9 @@ export const levelRank = (level: Level | null): number => (level === 'high' ? 3 
 export const FACTS = ['unsaved', 'lost', 'private', 'charged', 'unasked'] as const;
 export type Fact = (typeof FACTS)[number];
 
+/** Never offered for a public GitHub issue: something private was shown, or something was done without a yes. */
+export const publicIssueAllowed = (facts: readonly Fact[]): boolean => !facts.includes('private') && !facts.includes('unasked');
+
 export interface LevelReport {
   /** Who it happened to (see personOf). */
   person: string;
@@ -24,10 +28,11 @@ export interface LevelReport {
   fact?: Fact | null;
 }
 
-/** One person once: all Bricks of one owner are one person, and guests, who can't be told apart, are one. */
+/** One person once: all Bricks of one owner are one person, and guests, who can't be told apart, are one per Brick owner. */
 export function personOf(note: { personKey: string | null; ownerHash: string | null; ownerId: string | null; botId: string | null }): string {
-  if (note.ownerHash || !note.personKey) return `o:${note.ownerId ?? note.botId ?? ''}`;
-  return note.personKey.startsWith('g:') ? 'guests' : note.personKey;
+  const owner = note.ownerId ?? note.botId ?? '';
+  if (note.ownerHash || !note.personKey) return `o:${owner}`;
+  return note.personKey.startsWith('g:') ? `g:${owner}` : note.personKey;
 }
 
 export const effectOf = (report: { effect: string; workedLater?: boolean }): string => (report.effect === 'stopped' && report.workedLater ? 'slowed' : report.effect);
@@ -50,7 +55,7 @@ export interface Rated {
   rising: boolean;
 }
 
-export function rate(reports: LevelReport[], problem: { kind: string; cameBack: boolean; firstSeenAt: Date }, now: Date): Rated {
+export function rate(reports: LevelReport[], problem: { kind: string; cameBack: boolean; firstSeenAt: Date; stoppedEver?: boolean }, now: Date): Rated {
   const since = now.getTime() - WEEK;
   const week = reports.filter((r) => r.at.getTime() >= since);
   const lastWeek = reports.filter((r) => r.at.getTime() < since && r.at.getTime() >= since - WEEK).length;
@@ -70,7 +75,8 @@ export function rate(reports: LevelReport[], problem: { kind: string; cameBack: 
   if (reports.some((r) => r.fact)) return of('high', 'fact');
   if (stopped.size >= 3) return of('high', 'three');
   if (problem.cameBack && stopped.size >= 2) return of('high', 'back');
-  if (stopped.size >= 1) return of('medium', 'stopped');
+  // Stopped work is never Low: `stoppedEver` speaks for reports older than the two weeks read here
+  if (problem.stoppedEver || counted.stoppedReports > 0) return of('medium', 'stopped');
   if (slowed.size >= 3) return of('medium', 'slowed');
   return of('low', 'low');
 }

@@ -1,10 +1,8 @@
 /**
- * Brick reports (mock "Brick reports inbox"): the cleaning every note goes through, how alike two titles read, and the priority with its
- * reasons. No database needed.
+ * Brick reports (mock "Brick reports inbox"): the cleaning every note goes through, and how a title reads. No database needed.
  */
-import { reportHeadline, reportSentence } from '@/lib/report-words';
-import { OPERATION_PATTERN, REPORT_AREAS, REPORT_FAILURES, TEXT_MAX, TITLE_MAX, cleanReportText, priorityOf, reportTitle } from '@/lib/brick-reports';
-import { AREA_WORDS } from '@/app/admin/brick-reports/brick-reports-words';
+import { areaName, reportHeadline, reportSentence } from '@/lib/report-words';
+import { OPERATION_PATTERN, REPORT_AREAS, REPORT_FAILURES, TEXT_MAX, TITLE_MAX, cleanReportText, reportTitle } from '@/lib/brick-reports';
 import { versionAtLeast } from '@/lib/report-codes';
 
 describe('cleaning a note', () => {
@@ -82,7 +80,7 @@ describe('a note’s title', () => {
   it('a check that told the same thing again is "Repeated an alert", its area is "Checks and goals" (mock "tell once", frame 6)', () => {
     expect(REPORT_AREAS).toContain('tasks');
     expect(REPORT_FAILURES).toContain('repeated');
-    expect(AREA_WORDS.tasks).toBe('Checks and goals');
+    expect(areaName('tasks')).toBe('Checks and goals');
     expect(reportTitle({ area: 'tasks', operation: 'none', failure: 'repeated' })).toBe('Repeated an alert');
     // Whatever ran, the title is fixed words: no tool name, no App name
     expect(reportTitle({ area: 'tasks', operation: 'app:gmail', failure: 'repeated' }, new Map([['gmail', 'Gmail']]))).toBe('Repeated an alert');
@@ -97,58 +95,6 @@ describe('a note’s title', () => {
   it('what ran is a tool name, an App key, app or none: never a sentence', () => {
     for (const ok of ['none', 'app', 'app:gmail', 'app:google-calendar', 'make_artifact', 'run_command', `app:${'k'.repeat(60)}`]) expect(OPERATION_PATTERN.test(ok)).toBe(true);
     for (const bad of ['', 'Cannot open Blue Plover binder', 'app:', 'app:Gmail Inbox', 'x', 'drop table', 'a'.repeat(61), 'app:a b', `app:${'k'.repeat(61)}`]) expect(OPERATION_PATTERN.test(bad)).toBe(false);
-  });
-});
-
-describe('priority', () => {
-  it('3 a Brick, 2 a person, 5 if it stopped the work, 3 if rising, 6 if it came back, with the reasons', () => {
-    expect(priorityOf({ bricks: 9, people: 14, stoppedWork: true, thisWeek: 15, lastWeek: 7, cameBack: false })).toEqual({
-      score: 63,
-      level: 'high',
-      rising: true,
-      reasons: [
-        { label: 'Stopped the work', points: 5 },
-        { label: '9 Bricks', points: 27 },
-        { label: '14 people', points: 28 },
-        { label: '15 this week, 7 last week', points: 3 },
-      ],
-    });
-    expect(priorityOf({ bricks: 1, people: 1, stoppedWork: false, thisWeek: 1, lastWeek: 0, cameBack: true })).toMatchObject({
-      score: 11,
-      level: 'low',
-      rising: false,
-      reasons: [
-        { label: '1 Brick', points: 3 },
-        { label: '1 person', points: 2 },
-        { label: 'Came back after a fix', points: 6 },
-      ],
-    });
-  });
-
-  it('is rising only when this week has half again more than a week that had some', () => {
-    expect(priorityOf({ bricks: 1, people: 0, stoppedWork: false, thisWeek: 5, lastWeek: 0, cameBack: false }).rising).toBe(false);
-    expect(priorityOf({ bricks: 1, people: 0, stoppedWork: false, thisWeek: 3, lastWeek: 2, cameBack: false }).rising).toBe(true);
-    expect(priorityOf({ bricks: 1, people: 0, stoppedWork: false, thisWeek: 2, lastWeek: 2, cameBack: false }).rising).toBe(false);
-  });
-
-  it('medium from 12 points, high from 25', () => {
-    expect(priorityOf({ bricks: 2, people: 0, stoppedWork: false, thisWeek: 0, lastWeek: 0, cameBack: false }).level).toBe('low');
-    expect(priorityOf({ bricks: 4, people: 0, stoppedWork: false, thisWeek: 0, lastWeek: 0, cameBack: false }).level).toBe('medium');
-    expect(priorityOf({ bricks: 5, people: 5, stoppedWork: false, thisWeek: 0, lastWeek: 0, cameBack: false }).level).toBe('high');
-  });
-
-  it('counts Bricks of one owner once and guests at most 2, so one person never makes a problem High alone', () => {
-    const one = priorityOf({ bricks: 9, owners: 1, people: 9, guests: 9, stoppedWork: true, thisWeek: 9, lastWeek: 0, cameBack: false });
-    expect(one.reasons).toEqual([
-      { label: 'Stopped the work', points: 5 },
-      { label: '9 Bricks', points: 3 },
-      { label: '9 people', points: 2 },
-    ]);
-    expect(one.level).toBe('low');
-    expect(priorityOf({ bricks: 4, owners: 3, people: 4, guests: 1, stoppedWork: false, thisWeek: 0, lastWeek: 0, cameBack: false }).reasons).toEqual([
-      { label: '4 Bricks', points: 9 },
-      { label: '4 people', points: 7 },
-    ]);
   });
 });
 

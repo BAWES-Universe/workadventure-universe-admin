@@ -40,11 +40,14 @@ import {
   reportInbox,
   reportNoteStatus,
   reportProblem,
-  setReportState,
+  answerPair,
+  moveProblem,
+  setLevelByHand,
   takeBackReportNote,
   withdrawUndelivered,
 } from '@/lib/brick-reports';
 import { LIVE_HOLD_MS } from '@/lib/report-delivery';
+import { DETAILS_KEPT_DAYS, forgetOldDetails, sweepReports } from '@/lib/report-triage';
 import { POST as sendNote } from '@/app/api/bricks/reports/route';
 import { POST as takeBack } from '@/app/api/me/brick-reports/take-back/route';
 import { POST as addWords } from '@/app/api/me/brick-reports/words/route';
@@ -86,6 +89,17 @@ const keep = (problemId: string | null | undefined) => {
   if (problemId) problems.add(problemId);
 };
 const problemOf = async (id: unknown) => (await prisma.brickReportNote.findUniqueOrThrow({ where: { id: id as string }, select: { problemId: true } })).problemId!;
+
+/** One move by hand, as the operator routes make it: a named release is the game's. */
+const setReportState = (id: string, state: 'new' | 'working' | 'fixed' | 'not_a_problem', now: Date = new Date(), over: { issue?: string; release?: string; since?: Date } = {}) =>
+  moveProblem(
+    id,
+    state === 'working' ? { to: state, issue: over.issue } : state === 'fixed' ? { to: state, ...(over.release ? { by: 'game' as const, release: over.release } : {}), since: over.since ?? null } : { to: state },
+    null,
+    now,
+  );
+/** Whether the list holds this problem under this tab. */
+const listed = async (tab: 'new' | 'working' | 'closed', problemId: string) => (await reportInbox()).problems.some((row) => row.id === problemId && row.tab === tab);
 
 /** Marks a case fixed the way the operator page does: with the working state it read. */
 const markFixed = async (problemId: string, release: string, now?: Date) =>
@@ -742,22 +756,23 @@ run('Brick reports', () => {
     expect(await reportProblem(problemId)).toMatchObject({ times: 1 });
   });
 
-  it('one person cannot push a problem to High alone: Bricks of one owner count once, guests count 1 each and 2 at most', async () => {
+  it('one person cannot push a problem to High alone: Bricks of one owner count once, and so do the guests at one owner’s Bricks', async () => {
     const own: string[] = [];
     for (const name of ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine']) own.push((await createBrick({ ownerId: sara, name })).id);
     own.forEach((id) => bricks.add(id));
     for (const [i, id] of own.entries()) await send(note(id, 'voice_drop', { area: 'voice', personKey: `guest:g${i}-${tag}` }));
     const problemId = await problemOf((await prisma.brickReportNote.findFirstOrThrow({ where: { botId: own[0] }, select: { id: true } })).id);
-    const detail = await reportProblem(problemId);
-    expect(detail).toMatchObject({ bricks: 9, people: 9, times: 9, level: 'low' });
-    expect(detail?.reasons).toEqual([
-      { label: 'Stopped the work', points: 5 },
-      { label: '9 Bricks', points: 3 },
-      { label: '9 people', points: 2 },
-    ]);
+    expect(await reportProblem(problemId)).toMatchObject({ bricks: 9, people: 1, times: 9, stoppedPeople: 1, level: 'medium', why: 'stopped' });
+    // Guests at a second and a third owner's Bricks are two more people: three, so High
+    const [, omarsFirst] = await freshPair();
+    const third = (await createBrick({ ownerId: boss, name: 'Third' })).id;
+    bricks.add(third);
+    await send(note(omarsFirst, 'voice_drop', { area: 'voice', personKey: `guest:h-${tag}` }));
+    await send(note(third, 'voice_drop', { area: 'voice', personKey: `guest:i-${tag}` }));
+    expect(await reportProblem(problemId)).toMatchObject({ people: 3, stoppedPeople: 3, level: 'high', why: 'three' });
   });
 
-  it('the inbox is for super admins, ranks by priority, and never says who sent a note', async () => {
+  it('the list is for super admins, carries each problem’s level, and never says who sent a note', async () => {
     const [saraBrick, omarBrick] = await freshPair();
     const big = await send(note(saraBrick, 'sign_out', { area: 'apps', draftWords: 'Tools vanish' }));
     await send(note(omarBrick, 'sign_out', { area: 'apps', personKey: `person:omar-${tag}` }));
@@ -765,24 +780,20 @@ run('Brick reports', () => {
     mockUser.current = { id: sara, email: `sara-${tag}@example.test` };
     expect((await inboxGet(request('/api/admin/brick-reports'))).status).toBe(403);
     mockUser.current = { id: boss, email: 'boss@example.test' };
-    const response = await inboxGet(request('/api/admin/brick-reports?state=new'));
+    const response = await inboxGet(request('/api/admin/brick-reports'));
     expect(response.status).toBe(200);
     const body = await response.json();
     const text = JSON.stringify(body);
     for (const secret of [saraBrick, omarBrick, sara, omar, 'personKey', 'botId', 'takeBack']) expect(text).not.toContain(secret);
     const bigProblem = await problemOf(big.json.id);
     const smallProblem = await problemOf(small.json.id);
-    const order = (body.problems as Array<{ id: string }>).map((row) => row.id);
-    expect(order.indexOf(bigProblem)).toBeLessThan(order.indexOf(smallProblem));
+    const rows = body.problems as Array<{ id: string; level: string | null; tab: string }>;
+    expect(rows.find((row) => row.id === bigProblem)).toMatchObject({ level: 'medium', tab: 'new' });
+    expect(rows.find((row) => row.id === smallProblem)).toMatchObject({ level: null, tab: 'new' });
 
     const detail = await problemGet(request(`/api/admin/brick-reports/${bigProblem}`), params({ id: bigProblem }));
     const shown = await detail.json();
-    expect(shown).toMatchObject({ bricks: 2, people: 2, times: 2, level: 'medium' });
-    expect(shown.reasons).toEqual([
-      { label: 'Stopped the work', points: 5 },
-      { label: '2 Bricks', points: 6 },
-      { label: '2 people', points: 4 },
-    ]);
+    expect(shown).toMatchObject({ bricks: 2, people: 2, times: 2, level: 'medium', stoppedReports: 2 });
     // Draft words were never sent, so nothing to show
     expect(shown).toMatchObject({ withWords: 0 });
     expect(shown).not.toHaveProperty('sample');
@@ -826,6 +837,8 @@ run('Brick reports', () => {
     await confirmReportReceipts(saraBrick, [first.id]);
     await setReportState(problemId, 'working', at(0), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999' });
     await markFixed(problemId, 'v1.44.3', at(1000));
+    // The fix is out: only then does a later report undo it
+    await prisma.brickReportProblem.update({ where: { id: problemId }, data: { liveAt: at(1000) } });
     // The opener takes the lock first; the other read its clock earlier but joins after it
     const opener = await recordReportNote(idea(saraBrick, 'clock'), at(3000));
     const joined = await recordReportNote(idea(omarBrick, 'clock'), at(2000));
@@ -964,11 +977,11 @@ run('Brick reports', () => {
     const fix = async () => patch({ state: 'fixed' });
     const moved = await fix();
     expect(moved.status).toBe(200);
-    expect((await reportInbox('fixed')).problems.some((row) => row.id === problemId)).toBe(true);
+    expect(await listed('closed', problemId)).toBe(true);
     await send(note(omarBrick, 'memory', { area: 'memory' }));
     const back = await reportProblem(problemId);
     expect(back).toMatchObject({ state: 'new', cameBack: true });
-    expect(back?.reasons).toContainEqual({ label: 'Came back after a fix', points: 6 });
+    expect(back).toMatchObject({ sinceClosed: { reports: 1, peopleSince: 1 } });
     // Taking back the note that brought it back puts it back to Fixed; with a later note still there, it stays open
     const fixedAgain = await fix();
     expect(fixedAgain.status).toBe(200);
@@ -976,7 +989,7 @@ run('Brick reports', () => {
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
     expect(await takeBackReportNote(reopen.json.id as string, reopen.json.takeBackKey as string)).toEqual({ takenBack: true });
     expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', cameBack: false });
-    expect((await reportInbox('new')).problems.some((row) => row.id === problemId)).toBe(false);
+    expect(await listed('new', problemId)).toBe(false);
     await fix();
     const opener = await send(note(saraBrick, 'memory', { area: 'memory' }));
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -1027,7 +1040,6 @@ run('Brick reports', () => {
     expect((await patch({ state: 'working', issue: 'https://example.invalid/1' })).status).toBe(409);
     expect(api).not.toHaveBeenCalled();
     expect((await patch({ state: 'fixed' })).status).toBe(409);
-    expect((await patch({ state: 'fixed', release: 'v1.44.3' })).status).toBe(409);
     api.mockResolvedValueOnce({ ok: true, status: 200, location: null, data: { html_url: issue, title, body, state: 'open', pull_request: {} } });
     expect((await patch({ state: 'working', issue })).status).toBe(409);
     expect((await patch({ state: 'working', issue })).status).toBe(200);
@@ -1120,7 +1132,7 @@ run('Brick reports', () => {
     const payload = () => note(brick, 'crossed');
     const first = await send(payload());
     const problemId = await problemOf(first.json.id);
-    expect(await setReportState(problemId, 'fixed', new Date(), undefined, true)).toBe(true);
+    expect(await setReportState(problemId, 'fixed')).toBe(true);
     const back = await send(payload());
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new', cameBack: true });
     lostReceipt = true;
@@ -1169,12 +1181,12 @@ run('Brick reports', () => {
       expect((await patch({ state: 'not_a_problem' })).status).toBe(200);
       await send(note(omarBrick, 'meant', over));
       expect(await reportProblem(problemId)).toMatchObject({ state: 'not_a_problem', cameBack: false, times: 2 });
-      expect((await reportInbox('fixed')).problems.some((row) => row.id === problemId)).toBe(true);
-      expect((await reportInbox('new')).problems.some((row) => row.id === problemId)).toBe(false);
+      expect(await listed('closed', problemId)).toBe(true);
+      expect(await listed('new', problemId)).toBe(false);
       // Already closed: not a move
       expect((await patch({ state: 'not_a_problem' })).status).toBe(409);
       expect((await patch({ state: 'new' })).status).toBe(200);
-      expect((await reportInbox('new')).problems.some((row) => row.id === problemId)).toBe(true);
+      expect(await listed('new', problemId)).toBe(true);
     }
   });
 
@@ -1235,5 +1247,172 @@ run('Brick reports', () => {
       jest.mocked(existingGitHub).mockReset().mockResolvedValue(null);
       jest.mocked(tokenForRepo).mockReset();
     }
+  });
+
+  // ---------------------------------------------------------------- closing, grouping, levels and what happens by itself
+
+  const boss_ = () => {
+    mockUser.current = { id: boss, email: 'boss@example.test' };
+  };
+  const patcher = (problemId: string) => async (body: object) => {
+    boss_();
+    const response = await problemPatch(request('/api/admin/brick-reports/' + problemId, { method: 'PATCH', body }), params({ id: problemId }));
+    return response.status;
+  };
+  const statusOf = async (sent: { json: Record<string, unknown> }, query = '') => {
+    const response = await readStatus(request('/api/me/brick-reports/status' + query, { method: 'POST', body: { id: sent.json.id, key: sent.json.takeBackKey } }));
+    return ((await response.json()) as { receipt: { status: string } }).receipt.status;
+  };
+  const DAY = 24 * 60 * 60 * 1000;
+  const until = async (done: () => Promise<boolean>) => {
+    for (let i = 0; i < 100 && !(await done()); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  };
+
+  it('ignored and not planned close it; a game that has the new lines reads them, an older one still reads New', async () => {
+    const [brick] = await freshPair();
+    for (const [way, step] of [['ignored', 'ignoreme'], ['not_planned', 'notnow']] as const) {
+      const sent = await send(note(brick, step));
+      const problemId = await problemOf(sent.json.id);
+      expect(await patcher(problemId)({ state: way })).toBe(200);
+      expect(await reportProblem(problemId, new Date(), boss)).toMatchObject({ state: way, tab: 'closed', closedBy: { you: true } });
+      expect(await statusOf(sent, '?states=2')).toBe('not_working');
+      expect(await statusOf(sent)).toBe('new');
+      // Already closed: not a second way, until it is opened again
+      expect(await patcher(problemId)({ state: 'not_a_problem' })).toBe(409);
+      expect(await patcher(problemId)({ state: 'new' })).toBe(200);
+      expect(await reportProblem(problemId)).toMatchObject({ state: 'new', closedAt: null });
+    }
+  });
+
+  it('“Same as another” moves the reports there, the number follows, and Undo brings them back', async () => {
+    const [saraBrick, omarBrick] = await freshPair();
+    // A tool Universe knows, and no other test's
+    const twin = { operation: 'open_file' };
+    const one = await send(note(saraBrick, 'twin', { ...twin, failure: 'timed_out' }));
+    const two = await send(note(omarBrick, 'twin', { ...twin, personKey: `person:omar-${tag}` }));
+    const main = await problemOf(one.json.id);
+    const other = await problemOf(two.json.id);
+    expect(other).not.toBe(main);
+    expect((await reportProblem(main))!.suggestion).toMatchObject({ id: other, times: 1 });
+    expect(await patcher(other)({ state: 'same_as', other: other })).toBe(409);
+    expect(await patcher(other)({ state: 'same_as', other: main })).toBe(200);
+    expect(await reportProblem(main)).toMatchObject({ times: 2, people: 2, suggestion: null });
+    // Its old page and number open the one it was moved into
+    expect((await reportProblem(other))!.id).toBe(main);
+    expect((await reportInbox()).problems.find((row) => row.id === other)).toMatchObject({ tab: 'closed', state: 'same_as', times: 1, into: { id: main } });
+    await patcher(main)({ state: 'working' });
+    expect(await statusOf(two)).toBe('working');
+    // A report that arrives for the grouped one counts on the other
+    await send(note(omarBrick, 'twin', { ...twin, personKey: `person:omar-${tag}` }));
+    expect((await reportProblem(main))!.times).toBe(3);
+    expect(await patcher(other)({ state: 'new' })).toBe(200);
+    expect(await reportProblem(main)).toMatchObject({ times: 1 });
+    expect(await reportProblem(other)).toMatchObject({ id: other, state: 'new', times: 2 });
+  });
+
+  it('keeps every answer to “the same problem?”: grouped, or not asked again', async () => {
+    const [saraBrick, omarBrick] = await freshPair();
+    const make = async (step: string) => {
+      const why = await problemOf((await send(note(saraBrick, step, { operation: step, failure: 'timed_out' }))).json.id);
+      const plain = await problemOf((await send(note(omarBrick, step, { operation: step, personKey: `person:omar-${tag}` }))).json.id);
+      return [why, plain];
+    };
+    const [why, plain] = await make('send_again');
+    // Asked from either side, the one that only says "failed" is the one moved
+    expect(await answerPair(plain, why, true, boss)).toEqual({ into: why });
+    expect(await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: plain } })).toMatchObject({ state: 'same_as', sameAsId: why });
+    const [why2, plain2] = await make('list_artifacts');
+    expect(await patcher(why2)({ pair: plain2, same: false })).toBe(200);
+    expect((await reportProblem(why2))!.suggestion).toBeNull();
+    expect((await reportProblem(plain2))!.suggestion).toBeNull();
+    expect(await prisma.brickReportPair.count({ where: { OR: [{ problemId: { in: [plain, why2] } }] } })).toBe(2);
+  });
+
+  it('a level set by hand stays, says what the rules would, and goes back to automatic', async () => {
+    const [brick] = await freshPair();
+    const problemId = await problemOf((await send(note(brick, 'byhand'))).json.id);
+    const patch = patcher(problemId);
+    expect(await reportProblem(problemId)).toMatchObject({ level: 'medium', rulesLevel: 'medium', levelByHand: false });
+    expect(await patch({ level: 'high' })).toBe(200);
+    expect(await reportProblem(problemId, new Date(), boss)).toMatchObject({ level: 'high', rulesLevel: 'medium', levelByHand: true, levelBy: { you: true } });
+    expect(await patch({ level: null })).toBe(200);
+    expect(await reportProblem(problemId)).toMatchObject({ level: 'medium', levelByHand: false, levelBy: null });
+    const asked = await problemOf((await send(note(brick, 'byhandidea', { kind: 'idea', effect: 'idea', failure: 'idea' }))).json.id);
+    expect(await setLevelByHand(asked, 'high', boss)).toBe(false);
+  });
+
+  it('a fix by a setting or in Orbit needs no game release; a game that can say so tells the owner once, with no version', async () => {
+    const [brick] = await freshPair();
+    await prisma.user.update({ where: { id: sara }, data: { matrixChatId: '@fixture:example.invalid' } });
+    const sent = await send(note(brick, 'setme', { personKey: 'person:sara-' + tag, area: 'computer', operation: 'use_computer', code: 'start_unknown' }));
+    const problemId = await problemOf(sent.json.id);
+    const patch = patcher(problemId);
+    expect(await patch({ state: 'fixed' })).toBe(409);
+    const since = (await reportProblem(problemId))!.stateAt;
+    expect(await patch({ state: 'fixed', by: 'setting', done: 'Raised the limit', since })).toBe(200);
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', fixKind: 'setting', release: null, live: true, tab: 'closed', done: 'Raised the limit' });
+    expect(await statusOf(sent)).toBe('fixed');
+    const claim = async (query: string) => (await (await work(request('/api/bricks/reports/work' + query, { method: 'POST', token: SERVICE_TOKEN, body: { action: 'claim', release: 'v0.0.1' } }))).json()).notice;
+    // Other tests' game fixes are far newer than this release, so only this one could be offered
+    expect(await claim('')).toBeNull();
+    const notice = await claim('?states=2');
+    expect(notice).toMatchObject({ botId: brick });
+    expect(notice).not.toHaveProperty('release');
+    await prisma.brickReportNotice.delete({ where: { key: notice.key } });
+  });
+
+  it('an idea that was built reads Built where the game has the line', async () => {
+    const [brick] = await freshPair();
+    const sent = await send(note(brick, 'builtidea', { kind: 'idea', effect: 'idea', failure: 'idea' }));
+    const problemId = await problemOf(sent.json.id);
+    expect(await patcher(problemId)({ state: 'fixed', by: 'setting' })).toBe(200);
+    expect(await statusOf(sent, '?states=2')).toBe('built');
+    expect(await statusOf(sent)).toBe('fixed');
+  });
+
+  it('closes by itself after 30 quiet days, opens again on a new report, and keeps High open', async () => {
+    const [brick] = await freshPair();
+    const quiet = await send(note(brick, 'hush'));
+    const loud = await send(note(brick, 'loud'));
+    const [quietId, loudId] = [await problemOf(quiet.json.id), await problemOf(loud.json.id)];
+    await setLevelByHand(loudId, 'high', boss);
+    await sweepReports(new Date(Date.now() + 29 * DAY));
+    expect((await reportProblem(quietId))!.state).toBe('new');
+    await sweepReports(new Date(Date.now() + 31 * DAY));
+    expect(await reportProblem(quietId)).toMatchObject({ state: 'quiet', tab: 'closed', closedBy: null });
+    expect((await reportProblem(loudId))!.state).toBe('new');
+    expect(await statusOf(quiet, '?states=2')).toBe('no_longer');
+    await send(note(brick, 'hush'));
+    expect((await reportProblem(quietId))!.state).toBe('new');
+  });
+
+  it('brings an ignored problem back when it gets worse, not before', async () => {
+    const [saraBrick, omarBrick] = await freshPair();
+    const problemId = await problemOf((await send(note(saraBrick, 'worse', { effect: 'slowed' }))).json.id);
+    expect(await patcher(problemId)({ state: 'ignored' })).toBe(200);
+    await send(note(saraBrick, 'worse', { effect: 'slowed' }));
+    expect((await reportProblem(problemId))!.state).toBe('ignored');
+    // It now stops someone: the level goes up
+    await send(note(omarBrick, 'worse', { personKey: `person:omar-${tag}` }));
+    // Looked at right after the report is accepted, without holding up its answer
+    await until(async () => (await reportProblem(problemId))!.state === 'new');
+    expect(await reportProblem(problemId)).toMatchObject({ state: 'new', level: 'medium' });
+  });
+
+  it('drops the words and details 90 days after a problem closes, keeping counts and numbers', async () => {
+    const [brick] = await freshPair();
+    const sent = await send(note(brick, 'forget', { personKey: 'person:sara-' + tag, context: { gameVersion: 'v1.44.3' } }));
+    const problemId = await problemOf(sent.json.id);
+    await addWords(me('/api/me/brick-reports/words', { id: sent.json.id, key: sent.json.takeBackKey, words: 'synthetic words' }));
+    expect(await patcher(problemId)({ state: 'not_a_problem' })).toBe(200);
+    const row = () => prisma.brickReportNote.findUniqueOrThrow({ where: { id: sent.json.id as string } });
+    await forgetOldDetails(new Date(Date.now() + (DETAILS_KEPT_DAYS - 1) * DAY));
+    expect((await row()).words).toBe('synthetic words');
+    const before = await reportProblem(problemId);
+    await forgetOldDetails(new Date(Date.now() + (DETAILS_KEPT_DAYS + 1) * DAY));
+    expect(await row()).toMatchObject({ words: '', wordsAt: null, context: null, ownerHash: null });
+    const after = await reportProblem(problemId);
+    expect(after).toMatchObject({ times: before!.times, people: before!.people, state: 'not_a_problem', withWords: 0 });
+    expect(after!.occurrences[0].reference).toBe(before!.occurrences[0].reference);
   });
 });

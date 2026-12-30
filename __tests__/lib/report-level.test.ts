@@ -3,14 +3,15 @@ import { gotWorse, personOf, quietEnough, rate, type LevelReport } from '@/lib/r
 const now = new Date('2026-12-30T12:00:00Z');
 const ago = (days: number) => new Date(now.getTime() - days * 86_400_000);
 const r = (person: string, effect = 'stopped', days = 1, more: Partial<LevelReport> = {}): LevelReport => ({ person, effect, at: ago(days), ...more });
-const problem = (more: Partial<{ kind: string; cameBack: boolean; firstSeenAt: Date }> = {}) => ({ kind: 'problem', cameBack: false, firstSeenAt: ago(3), ...more });
+const problem = (more: Partial<{ kind: string; cameBack: boolean; firstSeenAt: Date; stoppedEver: boolean }> = {}) => ({ kind: 'problem', cameBack: false, firstSeenAt: ago(3), ...more });
 
 describe('the level rule on made-up cases', () => {
   const cases: [string, LevelReport[], Parameters<typeof rate>[1], string | null][] = [
     ['one person stopped once', [r('a')], problem(), 'medium'],
     ['one person stopped ten times', Array.from({ length: 10 }, () => r('a')), problem(), 'medium'],
     ['three people stopped', [r('a'), r('b'), r('c')], problem(), 'high'],
-    ['three people stopped, two weeks ago', [r('a', 'stopped', 15), r('b', 'stopped', 15), r('c', 'stopped', 15)], problem({ firstSeenAt: ago(15) }), 'low'],
+    ['three people stopped, two weeks ago', [r('a', 'stopped', 15), r('b', 'stopped', 15), r('c', 'stopped', 15)], problem({ firstSeenAt: ago(15) }), 'medium'],
+    ['stopped long ago, only quiet reads since', [r('a', 'slowed')], problem({ stoppedEver: true }), 'medium'],
     ['came back and stopped two', [r('a'), r('b')], problem({ cameBack: true }), 'high'],
     ['came back and stopped one', [r('a')], problem({ cameBack: true }), 'medium'],
     ['two people slowed', [r('a', 'slowed'), r('b', 'slowed')], problem(), 'low'],
@@ -23,10 +24,11 @@ describe('the level rule on made-up cases', () => {
   ];
   it.each(cases)('%s', (_name, reports, of, level) => expect(rate(reports, of, now).level).toBe(level));
 
-  it('counts one person once across one owner’s Bricks, and all guests as one', () => {
+  it('counts one person once across one owner’s Bricks, and the guests of one owner as one', () => {
     expect(personOf({ personKey: null, ownerHash: null, ownerId: 'o1', botId: 'b1' })).toBe(personOf({ personKey: null, ownerHash: null, ownerId: 'o1', botId: 'b2' }));
     expect(personOf({ personKey: 'p:x', ownerHash: 'h', ownerId: 'o1', botId: 'b1' })).toBe('o:o1');
-    expect(personOf({ personKey: 'g:1', ownerHash: null, ownerId: 'o1', botId: 'b1' })).toBe(personOf({ personKey: 'g:2', ownerHash: null, ownerId: 'o2', botId: 'b2' }));
+    expect(personOf({ personKey: 'g:1', ownerHash: null, ownerId: 'o1', botId: 'b1' })).toBe(personOf({ personKey: 'g:2', ownerHash: null, ownerId: 'o1', botId: 'b2' }));
+    expect(personOf({ personKey: 'g:1', ownerHash: null, ownerId: 'o2', botId: 'b3' })).toBe('g:o2');
   });
 
   it('marks Rising without changing the level', () => {
