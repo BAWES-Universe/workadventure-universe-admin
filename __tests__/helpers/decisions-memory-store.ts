@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ChangeEvent, DecisionStore, JobPatch, NewJob, NewRevision, RevisionPatch, SlotPatch } from '@/lib/decisions/store';
-import type { DecisionLogEntry, DecisionSlotId, JobMode, JobRecord, JobStatus, ProviderRef, RevisionRecord, RevisionState, SlotRecord } from '@/lib/decisions/types';
+import { BAD_ANSWERS, BAD_ANSWER_WINDOW_MS, PAID_WINDOW_MS, isPaidReject } from '@/lib/decisions/store';
+import type { DecisionLogEntry, DecisionSlotId, JobMode, JobRecord, JobStatus, ProviderRef, RevisionRecord, RevisionState, SlotRecord, SpendRecord } from '@/lib/decisions/types';
 
 /** The same contract as the Prisma store, in memory, for the engine and settings tests (no database needed). */
 export class MemoryDecisionStore implements DecisionStore {
@@ -31,7 +32,7 @@ export class MemoryDecisionStore implements DecisionStore {
     return turn;
   }
   private async runTransaction<T>(work: (store: DecisionStore) => Promise<T>): Promise<T> {
-    const snapshot = structuredClone({ slots: this.slots, revisions: this.revisions, events: this.events, jobs: this.jobs, logs: this.logs });
+    const snapshot = structuredClone({ slots: this.slots, revisions: this.revisions, events: this.events, jobs: this.jobs, logs: this.logs, month: this.month, spend: this.spend });
     try {
       return await work(this);
     } catch (error) {
@@ -40,6 +41,8 @@ export class MemoryDecisionStore implements DecisionStore {
       this.events = snapshot.events;
       this.jobs = snapshot.jobs;
       this.logs = snapshot.logs;
+      this.month = snapshot.month;
+      this.spend = snapshot.spend;
       throw error;
     }
   }
@@ -47,12 +50,12 @@ export class MemoryDecisionStore implements DecisionStore {
     // Nothing runs between an await and the next in these tests unless a test makes it
   }
   async getSlot(slot: DecisionSlotId): Promise<SlotRecord> {
-    if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null, generation: 0 });
+    if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null, watchRevisionId: null, generation: 0 });
     return { ...(this.slots.get(slot) as SlotRecord) };
   }
   async setSlot(slot: DecisionSlotId, patch: SlotPatch, expected?: SlotPatch): Promise<boolean> {
     // Compare and write with no await in between, as one SQL update would
-    if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null, generation: 0 });
+    if (!this.slots.has(slot)) this.slots.set(slot, { slot, liveRevisionId: null, candidateRevisionId: null, previousLiveRevisionId: null, watchRevisionId: null, generation: 0 });
     const current = this.slots.get(slot) as SlotRecord;
     if (expected) {
       for (const key of Object.keys(expected) as Array<keyof SlotPatch>) if ((expected[key] ?? null) !== current[key]) return false;
@@ -83,10 +86,18 @@ export class MemoryDecisionStore implements DecisionStore {
   async addEvent(event: ChangeEvent) {
     this.events.push({ ...event, id: `ev-${this.events.length + 1}`, createdAt: this.now() });
   }
-  async listEvents(slot: DecisionSlotId, limit: number) {
-    return this.events.filter((event) => event.slot === slot).slice(-limit).reverse();
+  overcharged = new Set<string>();
+  async isOvercharged(connectionId: string) {
+    return this.overcharged.has(connectionId);
   }
-  async getUniverseAiProvider(providerId: string) {
+  async markOvercharged(connectionId: string) {
+    this.overcharged.add(connectionId);
+  }
+
+  async listEvents(slot: DecisionSlotId, limit: number) {
+    return this.events.filter((event) => event.slot === slot && event.action !== 'selftest').slice(-limit).reverse();
+  }
+  async getConnection(providerId: string) {
     return this.providers.get(providerId) ?? null;
   }
   async findJobByKey(dedupeKey: string) {
@@ -107,10 +118,12 @@ export class MemoryDecisionStore implements DecisionStore {
     const found = this.jobs.find((job) => job.id === id);
     if (!found || !from.includes(found.status) || (claim !== undefined && found.claim !== claim) || (expectedRevisionId !== undefined && found.revisionId !== expectedRevisionId)) return false;
     if (patch.verdict !== undefined) found.verdict = patch.verdict;
+    if (patch.firstAnswer !== undefined) found.firstAnswer = patch.firstAnswer;
     if (patch.status) found.status = patch.status;
     if (patch.revisionId !== undefined) found.revisionId = patch.revisionId;
     if (patch.runAfter) found.runAfter = patch.runAfter;
     if (patch.resetAttempts) found.attempts = 0;
+    else if (patch.undoAttempt) found.attempts = Math.max(0, found.attempts - 1);
     if (claim === undefined) found.claim += 1;
     found.updatedAt = this.now();
     return true;
@@ -143,5 +156,52 @@ export class MemoryDecisionStore implements DecisionStore {
   }
   async addLog(entry: DecisionLogEntry) {
     this.logs.push(entry);
+    this.logTimes.set(entry, this.now());
+  }
+  private logTimes = new WeakMap<DecisionLogEntry, Date>();
+  spend = new Map<DecisionSlotId, SpendRecord>();
+  /** Test seam: make the budget unreadable. */
+  spendBroken = false;
+  async lastSelfTest(slot: DecisionSlotId, revisionId: string) {
+    const rows = this.events.filter((event) => event.slot === slot && event.revisionId === revisionId && event.action === 'selftest').reverse();
+    if (!rows.length) return null;
+    const evidence = rows.map((row) => row.evidence as { passed?: unknown; doubt?: boolean } | null);
+    const verdict = evidence.findIndex((found) => typeof found?.passed === 'boolean');
+    const doubt = evidence.findIndex((found) => found?.doubt === true);
+    return { passed: verdict < 0 ? null : (evidence[verdict]?.passed as boolean), finished: typeof evidence[0]?.passed === 'boolean', doubt: doubt >= 0 && (verdict < 0 || doubt < verdict), at: rows[0].createdAt };
+  }
+  async getSpend(slot: DecisionSlotId): Promise<SpendRecord> {
+    if (this.spendBroken) throw new Error('ledger down');
+    return { ...(this.spend.get(slot) ?? { committedMicros: 0, paidRejectRetries: null }) };
+  }
+  month = { spentMicros: 0 };
+  async getMonth() {
+    if (this.spendBroken) throw new Error('ledger down');
+    return { ...this.month };
+  }
+  async reserveSpend(slot: DecisionSlotId, micros: number): Promise<{ period: string }> {
+    const row = await this.getSpend(slot);
+    this.month.spentMicros += micros;
+    this.spend.set(slot, { ...row, committedMicros: row.committedMicros + micros });
+    return { period: '2026-12' };
+  }
+  async settleSpend(slot: DecisionSlotId, _period: string, reserved: number, actual: number | null) {
+    if (actual === null) return;
+    const row = await this.getSpend(slot);
+    this.month.spentMicros = Math.max(0, this.month.spentMicros - reserved + actual);
+    this.spend.set(slot, { ...row, committedMicros: Math.max(0, row.committedMicros - reserved + actual) });
+  }
+  async setSpend(slot: DecisionSlotId, patch: { paidRejectRetries: number | null }) {
+    const row = await this.getSpend(slot);
+    this.spend.set(slot, { ...row, paidRejectRetries: patch.paidRejectRetries });
+  }
+  async countBadAnswers(slot: DecisionSlotId, subjectRef: string, revisionId: string) {
+    const since = this.now().getTime() - BAD_ANSWER_WINDOW_MS;
+    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && log.revisionId === revisionId && BAD_ANSWERS.includes(log.errorCode ?? '') && (this.logTimes.get(log)?.getTime() ?? Infinity) >= since).length;
+  }
+  async countPaidRejects(slot: DecisionSlotId, subjectRef: string) {
+    const since = this.now().getTime() - PAID_WINDOW_MS;
+    // A row a test put straight into the list has no time of its own: it is new
+    return this.logs.filter((log) => log.slot === slot && log.subjectRef === subjectRef && isPaidReject(log.errorCode) && (this.logTimes.get(log)?.getTime() ?? Infinity) >= since).length;
   }
 }
