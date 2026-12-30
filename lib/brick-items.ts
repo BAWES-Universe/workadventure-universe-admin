@@ -579,7 +579,11 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
     if (input.askRun !== undefined && !(row.askKind && row.askRunId === input.askRun)) return { ok: false as const, status: 409 as const, code: 'wrong_state' as const, error: 'That question is not the one open now' };
     const cadence = readCadence(row.cadence) ?? ({ type: 'none' } as Cadence);
     const bump = { ...NOT_HELD, revision: { increment: 1 } };
-    const finish = async (data: Prisma.BrickItemUpdateInput) => ({ ok: true as const, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data })) });
+    const finish = async (data: Prisma.BrickItemUpdateInput) => {
+      // Not for "keep": that is their answer to it, so they had it
+      if (data.askRunId === null && input.action !== 'keep') await dropUnsaidQuestion(tx, row);
+      return { ok: true as const, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data })) };
+    };
 
     switch (input.action) {
       case 'pause': {
@@ -1882,6 +1886,7 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
       const holds = !report.askAgain && kept.includes(FOUND) && !!item.askRunId && now.getTime() - ((await tx.brickItemRun.findUnique({ where: { id: item.askRunId }, select: { finishedAt: true } }))?.finishedAt?.getTime() ?? 0) < FOUND_HOLDS;
       if (!item.askKind || (item.askKind === report.ask && !item.askToldAt && !holds) || (again && !kept.includes(FOUND))) {
         askPerson = report.ask;
+        await dropUnsaidQuestion(tx, item);
         const marks = [...kept.filter((one) => one !== FOUND), ...(report.askAgain ? [FOUND] : [])];
         Object.assign(data, { askKind: report.ask, askRunId: runId, askToldAt: null, askKept: marks.join(',') || null });
       }
@@ -1914,6 +1919,12 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     // super admin sets. Told once as it reaches that number, never again for each failure after it.
     return { ok: true as const, item: viewOf(updated), applied: true, failuresInRow, tellPerson, askPerson };
   });
+}
+
+/** A question thrown away before it was confirmed out told nobody, so its job's ending is still the job's to tell (unless its run said something). */
+async function dropUnsaidQuestion(tx: Tx, item: Pick<ItemRow, 'askKind' | 'askRunId' | 'askToldAt'>): Promise<void> {
+  if (!item.askKind || !item.askRunId || item.askToldAt) return;
+  if (await tx.brickItemRun.count({ where: { id: item.askRunId, deliveredEventId: null } })) await unreadAnswer(tx, item.askRunId);
 }
 
 /** A run that asked to put a question and is not to (it is reported before anything is said) says nothing, so its job's ending is still the job's to tell. */

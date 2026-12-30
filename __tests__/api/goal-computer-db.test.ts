@@ -359,6 +359,14 @@ run('goals and the computer', () => {
     expect(await reportOf(jobId, 67)).toMatchObject({ kind: 'done', answer: 'KWD 96 on Pegasus.' });
   });
 
+  it('leaves the job to say the answer when the goal is changed before its question went out', async () => {
+    const { jobId, runId, who } = await readAnswer('edited');
+    const run = await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', result: 'Which day?', finishedAt: minutes(65) } });
+    await prisma.brickItem.update({ where: { id: run.itemId }, data: { askKind: 'unsure', askRunId: runId, askToldAt: null } });
+    expect((await changeItem(who.brickId, run.itemId, { userId: who.uuid, action: 'done' }, minutes(68))).ok).toBe(true);
+    expect(await reportOf(jobId, 70)).toMatchObject({ kind: 'done', answer: 'KWD 96 on Pegasus.' });
+  });
+
   it('leaves the job to say the answer while the question the check asked is not confirmed out', async () => {
     const { jobId, runId } = await readAnswer('mona');
     const run = await prisma.brickItemRun.update({ where: { id: runId }, data: { state: 'done', result: 'Which day?', finishedAt: minutes(65) } });
