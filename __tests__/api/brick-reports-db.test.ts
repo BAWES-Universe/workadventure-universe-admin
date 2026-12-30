@@ -46,7 +46,7 @@ import {
   takeBackReportNote,
   withdrawUndelivered,
 } from '@/lib/brick-reports';
-import { LIVE_HOLD_MS, NOTICE_HOLD_MS } from '@/lib/report-delivery';
+import { claimFixNotice, LIVE_HOLD_MS, NOTICE_HOLD_MS } from '@/lib/report-delivery';
 import { DETAILS_KEPT_DAYS, forgetOldDetails, sweepReports } from '@/lib/report-triage';
 import { POST as sendNote } from '@/app/api/bricks/reports/route';
 import { POST as takeBack } from '@/app/api/me/brick-reports/take-back/route';
@@ -1409,6 +1409,20 @@ run('Brick reports', () => {
     // Looked at right after the report is accepted, without holding up its answer
     await until(async () => (await reportProblem(problemId))!.state === 'new');
     expect(await reportProblem(problemId)).toMatchObject({ state: 'new', level: 'medium' });
+  });
+
+  it('counts the 90 days of a game fix from its closing, however long the game goes on saying it is live', async () => {
+    const [brick] = await freshPair();
+    const sent = await send(note(brick, 'polled', { personKey: 'person:sara-' + tag, context: { gameVersion: 'v1.44.3' } }));
+    const problemId = await problemOf(sent.json.id);
+    await addWords(me('/api/me/brick-reports/words', { id: sent.json.id, key: sent.json.takeBackKey, words: 'synthetic words' }));
+    await markFixed(problemId, 'v1.44.4');
+    // The game asks all the time, so the fix was last said to be live just now, when the 90 days are over
+    const later = new Date(Date.now() + (DETAILS_KEPT_DAYS + 1) * DAY);
+    await claimFixNotice('v1.44.4', later);
+    expect((await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: problemId } })).liveAt).toEqual(later);
+    await forgetOldDetails(later);
+    expect(await prisma.brickReportNote.findUniqueOrThrow({ where: { id: sent.json.id as string } })).toMatchObject({ words: '', wordsAt: null, context: null, ownerHash: null });
   });
 
   it('drops the words and details 90 days after a problem closes, keeping counts and numbers', async () => {

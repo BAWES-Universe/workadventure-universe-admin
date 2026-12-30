@@ -54,7 +54,8 @@ async function closeQuiet(now: Date): Promise<void> {
 }
 
 /**
- * 90 days after a problem closes, the person's own words, the hidden person code and the details of its older reports go. Counts, dates
+ * 90 days after a problem closes, the person's own words, the hidden person code and the details of its older reports go, whether or not
+ * its fix has gone live: the days count from the closing alone (`liveAt` is renewed for as long as a release has the fix). Counts, dates
  * and report numbers stay: each person code becomes one that nobody can work back from (a random salt, thrown away), the owner's own
  * reports fall back to "one owner", and a report whose step worked later is kept as slowed.
  */
@@ -67,7 +68,6 @@ export async function forgetOldDetails(now: Date): Promise<number> {
         JOIN brick_report_problems m ON COALESCE(m.same_as_id, m.id) = p.id
         JOIN brick_report_notes n ON n.problem_id = m.id
       WHERE p.state IN ('fixed', 'ignored', 'not_planned', 'not_a_problem', 'quiet') AND p.closed_at < ${before} AND n.created_at < ${before}
-        AND (p.state <> 'fixed' OR p.fix_kind IS NULL OR p.release IS NULL OR p.live_at < ${before})
         AND (n.words <> '' OR n.context IS NOT NULL OR n.owner_hash IS NOT NULL OR (n.person_key IS NOT NULL AND n.person_key NOT LIKE 'x:%' AND n.person_key <> 'g:'))
     )
     UPDATE brick_report_notes n SET words = '', words_at = NULL,
