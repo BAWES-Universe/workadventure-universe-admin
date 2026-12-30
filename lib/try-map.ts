@@ -15,17 +15,24 @@ const TRY_SLUG = /^_(try|check)-([A-Za-z0-9-]{1,64})-([0-9a-f]{16})$/;
 
 /**
  * The person part of an address. A 'check' one opens a hidden map, so it is signed with a key only Orbit holds: the game
- * server, which shows no sign-in, can then tell that Orbit issued it to a super admin and nobody made it up.
+ * server, which shows no sign-in, can then tell that Orbit issued it to a super admin and nobody made it up. Without
+ * the key there is no such part: no 'check' address is signed or accepted.
  */
-export const tryTag = (from: TryFrom, mapId: string, userId: string) =>
-  (from === 'check'
-    ? createHmac('sha256', process.env.ENCRYPTION_KEY ?? 'universe-walk-through').update(`walk-through:check:${mapId}:${userId}`)
-    : createHash('sha256').update(`walk-through:${userId}`)
-  )
-    .digest('hex')
-    .slice(0, 16);
+export function tryTag(from: TryFrom, mapId: string, userId: string): string | null {
+  const key = process.env.ENCRYPTION_KEY;
+  if (from === 'check' && !key) return null;
+  const made =
+    from === 'check'
+      ? createHmac('sha256', key as string).update(`walk-through:check:${mapId}:${userId}`)
+      : createHash('sha256').update(`walk-through:${userId}`);
+  return made.digest('hex').slice(0, 16);
+}
 
-export const tryRoomSlug = (from: TryFrom, mapId: string, userId: string) => `_${from}-${mapId}-${tryTag(from, mapId, userId)}`;
+export function tryRoomSlug(from: TryFrom, mapId: string, userId: string) {
+  const tag = tryTag(from, mapId, userId);
+  if (!tag) throw new Error('ENCRYPTION_KEY environment variable is not set');
+  return `_${from}-${mapId}-${tag}`;
+}
 
 /** Whether Orbit issued this 'check' address to somebody who is a super admin now. */
 export async function isSuperAdminsAddress({ mapId, who }: { mapId: string; who: string }) {
