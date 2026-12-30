@@ -171,6 +171,10 @@ export interface ServedLimits {
   fileTextChars: number;
   /** Seconds a Brick waits for someone it is guiding when they fall behind, before it goes back. */
   guideWaitSeconds: number;
+  /** The most a ZIP may unpack to, all its files together. */
+  zipTotalBytes: number;
+  /** The most one file inside a ZIP may be, unpacked. */
+  zipFileBytes: number;
 }
 
 export function servedLimits(reply: ReplyLimits, server: ServerLimits, bot: { maxReplyTokens?: number | null; maxSteps?: number | null }): ServedLimits {
@@ -194,6 +198,8 @@ export function servedLimits(reply: ReplyLimits, server: ServerLimits, bot: { ma
     roomChars: own.room,
     fileTextChars: server.files.text,
     guideWaitSeconds: server.bricks.guideWaitSeconds,
+    zipTotalBytes: server.files.zipTotalMb * 1024 * 1024,
+    zipFileBytes: server.files.zipFileMb * 1024 * 1024,
   };
 }
 
