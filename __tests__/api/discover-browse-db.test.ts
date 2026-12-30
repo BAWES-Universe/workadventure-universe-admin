@@ -218,7 +218,7 @@ run('Discover gallery and private stars', () => {
         expect(selected.items.map((item) => item.listingId)).toContain(listingId);
         if (change === 'held') await holdListing(listingId, 'policy', omar.id);
         else if (change === 'banned') await prisma.ban.create({ data: { userId: sara.id, reason: 'fixture', isActive: true } });
-        else if (brick) await prisma.bot.update({ where: { id: brick.bot }, data: { deletedAt: new Date(), goneAt: new Date(), enabled: false } });
+        else if (brick) await prisma.bot.update({ where: { id: brick.bot }, data: { deletedAt: new Date(), goneAt: new Date(), enabled: false, enabledBeforeDelete: true } });
         else if (change === 'off') await setOnDiscover({ kind: 'artifact', id }, { on: false }, sara.id);
         else
           await prisma.artifact.update({
