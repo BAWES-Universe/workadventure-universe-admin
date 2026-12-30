@@ -199,6 +199,15 @@ describe('How an App’s accounts connect', () => {
     expect(said()).toBe(0);
   });
 
+  it('says setup is needed, not “Working”, after switching back to Composio where its setup is not done', async () => {
+    serve({ page: view({ on: true, address: works.serverUrl, readyMadeNeedsSetup: true }) });
+    await open();
+    expect(await screen.findByTestId('connect-status')).toHaveTextContent(connectWords.working);
+    await click('connect-composio');
+    await waitFor(() => expect(screen.getByTestId('connect-composio')).toHaveAttribute('aria-checked', 'true'));
+    expect(screen.getByTestId('connect-status')).toHaveTextContent(connectWords.needsSetup);
+  });
+
   it('does not turn a saved link on when Composio is picked again while it is being checked', async () => {
     serve({ page: view({ address: works.serverUrl }) });
     let checks = 0;

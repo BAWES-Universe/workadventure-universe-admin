@@ -196,7 +196,9 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
     check?.status === 'none'
       ? { no_link: words.noLink(app), no_sign_in: words.noSignIn(app), takes_key: words.takesKey(app), not_public: words.notPublic }[check.reason]
       : null;
-  const badge = view.on ? (savedChecked && check ? (works ? 'works' : 'broken') : null) : view.readyMadeOn ? 'works' : 'broken';
+  // While Composio is picked, an App that waits for its one-time setup connects nobody new: that is not "Working"
+  const readyMadeBadge = !view.readyMadeOn ? 'broken' : view.readyMadeNeedsSetup ? 'setup' : 'works';
+  const badge = view.on ? (savedChecked && check ? (works ? 'works' : 'broken') : null) : readyMadeBadge;
   const newApp = !!register && !register.ended && view.connected === 0;
   // Where the sign-in of the link being registered finishes, from the check of that same link. No secret is saved before it is known.
   const registerAt = register && check && check.status !== 'none' && check.serverUrl === register.serverUrl ? check : null;
@@ -234,9 +236,9 @@ export default function AppConnectPage({ params }: { params: Promise<{ key: stri
           <p className="text-sm text-muted-foreground" data-testid="connect-people">{newApp ? words.newApp : words.people(view.connected)}</p>
         </div>
         {!register && badge && (
-          <span className={styles.pill} data-status={badge === 'works' ? 'live' : undefined} data-testid="connect-status">
+          <span className={styles.pill} data-status={badge === 'works' ? 'live' : badge === 'setup' ? 'waiting' : undefined} data-testid="connect-status">
             <i className={styles.statusDot} aria-hidden="true" />
-            {badge === 'works' ? words.working : words.notWorking}
+            {badge === 'works' ? words.working : badge === 'setup' ? words.needsSetup : words.notWorking}
           </span>
         )}
       </header>
