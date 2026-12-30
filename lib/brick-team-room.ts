@@ -58,6 +58,18 @@ export async function teamRoom(botId: string): Promise<TeamRoom | null> {
   return { botId, name: bot.name, roomId: bot.teamChat?.roomId ?? null, shared: members.length > 0, people };
 }
 
+/** Whether this account is in this Brick's team chat now: the same list the chat itself is matched to. */
+export async function onBrickTeam(botId: string, userId: string): Promise<boolean> {
+  const [room, user] = await Promise.all([teamRoom(botId), prisma.user.findUnique({ where: { id: userId }, select: { uuid: true } })]);
+  return !!user && !!room?.shared && room.people.some((person) => person.uuid === user.uuid);
+}
+
+/** Whether this account is in the team chat that this room is. A room that is no Brick's team chat has nobody in it here. */
+export async function inTeamRoom(roomId: string, userId: string): Promise<boolean> {
+  const chat = await prisma.brickTeamChat.findUnique({ where: { roomId }, select: { botId: true } });
+  return !!chat && onBrickTeam(chat.botId, userId);
+}
+
 /**
  * Keeps the room the bot server made as this Brick's team chat. The first one kept stays: two servers making one at once
  * both get the same answer. `replaces` swaps out a room that is gone, only while it is still the one kept. Null when there

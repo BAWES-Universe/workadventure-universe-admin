@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { inTeamRoom } from '@/lib/brick-team-room';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ensurePicture, PICTURE_KEY, pictureKeyFor } from '@/lib/artifact-picture';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
@@ -915,9 +916,18 @@ function viewerIsInChat(artifact: { chatKind: string | null; chatRef: string | n
   return viewer.inChat && viewer.chat !== undefined && inThisChat(artifact, viewer.chat);
 }
 
+/**
+ * A Brick's team chat is a chat the game cannot vouch anyone into, so Orbit says who is in it: whoever is on that Brick's team now.
+ */
+async function withTeamChat(who: Who, chat: { kind: string | null; ref: string | null }): Promise<Who> {
+  if (who.inChat || !who.userId || chat.kind !== 'dm' || !chat.ref) return who;
+  return (await inTeamRoom(chat.ref, who.userId)) ? { ...who, inChat: true } : who;
+}
+
 /** The person looking at this artifact: their account, and whether they are in the chat it was made in. */
 async function whoIsLooking(artifact: ArtifactRow, viewer: Viewer): Promise<Who> {
-  return resolvePerson(viewer.person, viewerIsInChat(artifact, viewer));
+  const who = await resolvePerson(viewer.person, viewerIsInChat(artifact, viewer));
+  return withTeamChat(who, { kind: artifact.chatKind, ref: artifact.chatRef });
 }
 
 export interface Opened {
@@ -1989,7 +1999,7 @@ export async function listChatArtifacts(viewer: Viewer, offset = 0, botId?: stri
   if (!chat) return { artifacts: [], total: 0, next: null };
   pruneSometimes(ctx);
   // Every artifact here was made in this chat, so the game's word counts for all of them (see viewerIsInChat)
-  const who = await resolvePerson(viewer.person, viewer.inChat);
+  const who = await withTeamChat(await resolvePerson(viewer.person, viewer.inChat), chat);
   const own: Prisma.ArtifactWhereInput[] = who.userId ? [{ ownerId: who.userId }] : [];
   // In the chat: everything made in it, but someone else's "Just you" is not theirs to open (game #1994). Outside it: only
   // their own and those shared by link.
