@@ -275,6 +275,10 @@ GROUP BY 1 ORDER BY 2 DESC;
 
 `20261217100000_brick_usage_requests` (248) adds two nullable columns with no default and no index: `bots.side_by_side_told_at` and `meter_requests.asked_by_brick_id`. Both are metadata-only changes in Postgres 16 (no table rewrite, no row touched), and it sets a 5 s lock limit around them. An Orbit from before it never names the columns: its inserts leave them null and Prisma selects columns explicitly, so old and new Orbit can run together during a deploy; the routes that use them exist only on the new Orbit, so the game's usage card needs this Orbit deployed first. **If the deploy fails on the lock limit** (a long transaction on `bots` or `meter_requests`), run `prisma migrate resolve --rolled-back 20261217100000_brick_usage_requests` and deploy again in a quieter moment. To roll back the code, remove the callers first, then revert the routes under `/api/bricks/[id]/usage/`; keep the additive columns and the migration history.
 
+`20261218150000_computer_home_replacement` (249 here; 251 once the two migrations before it are in) creates one small table, `computer_home_replacements`, and widens the `brick_computers.machine` check by one word, `renewing`. It runs in one transaction under a 5 s lock limit, and validates the new check inside it. Nothing uses either until the owner runs `scripts/computer-home.ts replace-pre-home`: starting a job and the sweep never replace a machine. An Orbit from before it never writes `renewing`, so old and new Orbit can run together during a deploy **as long as the owner's `replace-pre-home` is not run until the roll-out has finished**: an older worker can claim a job against a `renewing` machine and its failure handler can write `broken` over it (the recovery is in `docs/COMPUTER-HOME-REPLACEMENT.md`). **To roll the code back**, finish or clear every request first (the steps are in `docs/COMPUTER-HOME-REPLACEMENT.md`): old code does not know the state `renewing`. **If the deploy fails on the lock limit** (a long transaction on `brick_computers`), run `prisma migrate resolve --rolled-back 20261218150000_computer_home_replacement` and deploy again in a quieter moment.
+
+**Owner actions and picked reminders, and an Orbit from before `20261217080000_check_item_actions` (rollout order and rollback).** The migration adds the owner's choice on a check's records (`settlement`, `remind_at`, `last_action_id`, `undo_id`, the `brick_check_actions` table), a clear cutoff (`brick_items.records_cleared_at`) and `brick_item_runs.item_reminder`. Only the new Orbit's records routes write a choice or a picked time, and only the game and bot server of the same change call them, so none exists until that game is released. **Rollout order:** this Orbit is fully rolled out (no container of an earlier Orbit left, which is about two minutes with one container) before any game or bot server that calls `/records` or acts on `itemReminder` is released. Until then an earlier Orbit beside this one can do no harm: there is nothing it does not understand. After that point an earlier Orbit must never serve again, because it does not read these columns: it can hand out a picked reminder run again after its lease (`longestRun`, 10 minutes by default) lapses as an ordinary run (a full model run of the check, and its report would then end a watch), report a delivery without leaving the reminder spent (so the new Orbit sends a second one afterwards, after the window), prune a record that carries a picked time, remove an App's grant without clearing its records, and publish a new version while keeping the old version's choice. **Rolling back below this migration:** first end every choice and unsent reminder, so nothing is left for the earlier code to misread: `UPDATE brick_check_records SET settlement = 'open', remind_at = NULL, last_action_id = NULL, undo_id = NULL WHERE settlement <> 'open' OR last_action_id IS NOT NULL;` and `UPDATE brick_item_runs SET state = 'dropped', finished_at = now() WHERE item_reminder AND state = 'claimed' AND delivered_event_id IS NULL;`. Two things to know once it is live: disconnecting one App marks every check that used it as cleared, so an in-flight run of such a check, even one that only read another App, is stopped (its report is "changed") and the next run reads everything again, while the kept records of the other Apps still stop repeats, and a goal run that began before the clear cannot close its goal; and disconnecting does not clear records whose source is a legacy short name (an App from before grants), only Forget does.
+
 `20261224120000_brick_item_held_no_usage` (257) adds `brick_items.held_no_usage` (`NOT NULL` with a constant default), `brick_item_runs.delivered_more` and `brick_item_runs.universe_attempt` (both nullable), so PostgreSQL rewrites nothing and holds its ACCESS EXCLUSIVE lock on each table only until the migration commits. It sets `lock_timeout = '5s'`: when a long transaction holds the table, the deploy stops before the columns exist; run `prisma migrate resolve --rolled-back 20261224120000_brick_item_held_no_usage`, then deploy again. An older Orbit neither reads nor writes any of the three. An Orbit built from `develop` before this change still reads every saved delivery report, and one with news left is saved as `waiting`, so that Orbit keeps the watch on instead of marking it Done. Orbit 0.5.8's format knows neither `held` nor `complete`, so before rolling back to it let runs in flight finish (one sent but not yet reported would be reported as plain "said"). A gift that an earlier Orbit ended does not offer **End it now** again; if its request should be open, wait until the new Orbit is serving everywhere and then send `PATCH /api/admin/grants/gifts/:id { "action": "end" }` once.
 
 **Goals and checks: roll the game back before Orbit.** The game of this release reports two fields an earlier Orbit refuses (`more`, `askAgain`) and asks with `paidBy`, which it ignores. Under an earlier Orbit every goal that finds its outcome is refused: nothing is said and the run is tried again, using AI each time. A watch whose message did not fit is sent and then marked "did not finish in time". So roll forward Orbit first and then the game, and roll back the game first and then Orbit. A game rolled back while runs are in flight needs nothing: Orbit keeps what each delivery said is left.
@@ -626,27 +630,28 @@ the statements it sends keep working against the new columns, which are all null
 250. `20261217111000_discover_facts_actions`
 251. `20261217112000_discover_facts_actions_validate`
 252. `20261217113000_check_records_remind_index`
-253. `20261222120000_bot_rows_without_email`
-254. `20261222120500_bot_memory_forgets_done`
-255. `20261222170000_friend_request_reason`
-256. `20261224090000_bot_file_upload_proven`
-257. `20261224120000_brick_item_held_no_usage`
-258. `20261224160000_artifact_work_identity`
-259. `20261224160050_daily_publication_work_index`
-260. `20261224160100_artifact_version_work_index`
-261. `20261224170000_player_blocks`
-262. `20261224200000_key_refusal_runs`
-263. `20261225220000_artifact_card_pictures`
-264. `20261226160000_held_friend_request_reason`
-265. `20261226160100_held_friend_request_ignored`
-266. `20261226200000_player_block_order`
-267. `20261227140000_bot_file_removal_turns`
-268. `20261227140100_bot_files_file_id_index`
-269. `20261227140200_bot_files_url_file_index`
-270. `20261227140300_nearby_shared_link_file_index`
-271. `20261227140400_nearby_shared_listed_file_index`
-272. `20261227145000_brick_run_told_event`
-273. `20261227150000_bot_file_removal_lists_end`
+253. `20261218150000_computer_home_replacement`
+254. `20261222120000_bot_rows_without_email`
+255. `20261222120500_bot_memory_forgets_done`
+256. `20261222170000_friend_request_reason`
+257. `20261224090000_bot_file_upload_proven`
+258. `20261224120000_brick_item_held_no_usage`
+259. `20261224160000_artifact_work_identity`
+260. `20261224160050_daily_publication_work_index`
+261. `20261224160100_artifact_version_work_index`
+262. `20261224170000_player_blocks`
+263. `20261224200000_key_refusal_runs`
+264. `20261225220000_artifact_card_pictures`
+265. `20261226160000_held_friend_request_reason`
+266. `20261226160100_held_friend_request_ignored`
+267. `20261226200000_player_block_order`
+268. `20261227140000_bot_file_removal_turns`
+269. `20261227140100_bot_files_file_id_index`
+270. `20261227140200_bot_files_url_file_index`
+271. `20261227140300_nearby_shared_link_file_index`
+272. `20261227140400_nearby_shared_listed_file_index`
+273. `20261227145000_brick_run_told_event`
+274. `20261227150000_bot_file_removal_lists_end`
 <!-- migrations:end -->
 
 **Migration 254** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.

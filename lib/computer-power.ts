@@ -138,8 +138,9 @@ export async function pauseWhenRowFree<T>(botId: string, now: Date, run: (clock:
 type Db = Pick<Prisma.TransactionClient, '$executeRaw' | '$queryRaw'>;
 
 /** Writes the operation inside the caller's transaction, which already holds the Brick computer's row (its claim wrote it, or it locked it). */
-export async function recordPowerOpIn(tx: Db, botId: string, ref: string, kind: PowerKind): Promise<string> {
-  const id = randomUUID();
+export async function recordPowerOpIn(tx: Db, botId: string, ref: string, kind: PowerKind, source?: 'home'): Promise<string> {
+  // Repair sleeps also defer admission. Keep normal stops and idle rests on the usual wake-ticket path.
+  const id = source === 'home' ? `home:${randomUUID()}` : randomUUID();
   // The clock of the statement, not of the transaction: `NOW()` is when the transaction began, and one that waited minutes for the computer's row would write an operation that was born stale (its sender seemingly gone, its life cut short).
   // One reading for both columns (`beat_at >= sent_at` is checked)
   await tx.$executeRaw`INSERT INTO "computer_power_ops" ("id", "bot_id", "provider_ref", "kind", "sent_at", "beat_at") SELECT ${id}, ${botId}, ${ref}, ${kind}, t.at, t.at FROM (SELECT (clock_timestamp() AT TIME ZONE 'UTC') AS at) t`;
@@ -201,11 +202,12 @@ export interface OpenPowerOp {
 }
 
 /** The operation of this machine that can still land, if any (a live one first). Read through the caller's transaction when it holds the row lock. Judged by the database's clock. */
-export async function openPowerOpOf(db: Db, ref: string): Promise<OpenPowerOp | null> {
+export async function openPowerOpOf(db: Db, ref: string, source?: 'home'): Promise<OpenPowerOp | null> {
   const rows = await db.$queryRaw<Array<{ id: string; kind: string; live: boolean }>>(Prisma.sql`
     SELECT "id", "kind", ("beat_at" > ((clock_timestamp() AT TIME ZONE 'UTC') - make_interval(secs => ${timing.staleMs / 1000}))) AS "live"
     FROM "computer_power_ops"
     WHERE "provider_ref" = ${ref} AND "done_at" IS NULL AND "beat_at" > ((clock_timestamp() AT TIME ZONE 'UTC') - make_interval(secs => ${timing.deadLifeMs / 1000}))
+    ${source === 'home' ? Prisma.sql`AND "id" LIKE 'home:%'` : Prisma.empty}
     ORDER BY "live" DESC, "beat_at" DESC
     LIMIT 1`);
   const row = rows[0];

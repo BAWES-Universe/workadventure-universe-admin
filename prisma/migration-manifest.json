@@ -175,7 +175,7 @@
   ],
   "shipping": {
     "lastMigration": "20261227150000_bot_file_removal_lists_end",
-    "count": 273,
+    "count": 274,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -429,6 +429,7 @@
       "20261217111000_discover_facts_actions",
       "20261217112000_discover_facts_actions_validate",
       "20261217113000_check_records_remind_index",
+      "20261218150000_computer_home_replacement",
       "20261222120000_bot_rows_without_email",
       "20261222120500_bot_memory_forgets_done",
       "20261222170000_friend_request_reason",
