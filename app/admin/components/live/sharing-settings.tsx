@@ -25,6 +25,8 @@ const KEY: Record<keyof Choices, string> = { room: SHARE_ROOM_KEY, passport: SHA
 function useSharing() {
   const [choices, setChoices] = useState<Choices | null>(null);
   const [failed, setFailed] = useState(false);
+  // The choices with a save on its way
+  const saving = useRef(new Set<keyof Choices>());
 
   useEffect(() => {
     let cancelled = false;
@@ -45,7 +47,9 @@ function useSharing() {
   }, []);
 
   const change = async <K extends keyof Choices>(field: K, value: Choices[K]) => {
-    if (!choices) return;
+    // One save of a choice at a time: two on their way at once can land out of order and keep the older one
+    if (!choices || saving.current.has(field)) return;
+    saving.current.add(field);
     const before = choices[field];
     // Only this choice is set, and only it is put back: another saved meanwhile keeps its own answer
     setChoices((now) => (now ? { ...now, [field]: value } : now));
@@ -59,6 +63,8 @@ function useSharing() {
     } catch {
       setChoices((now) => (now ? { ...now, [field]: before } : now));
       setFailed(true);
+    } finally {
+      saving.current.delete(field);
     }
   };
   return { choices, failed, change };
@@ -216,7 +222,8 @@ function AudiencePick({ id, label, value, disabled, onPick }: { id: string; labe
 export function SharingSettings() {
   const { choices, failed, change } = useSharing();
   const myName = useShownName();
-  const loading = choices === null && !failed;
+  // Only a choice that could not be read is locked: after a failed save it can be tried again
+  const unread = choices === null;
   return (
     <section className={styles.card} aria-label="Sharing" id="sharing">
       <div className={styles.line}>
@@ -228,7 +235,7 @@ export function SharingSettings() {
             Shows in Live now and your friends’ list.
           </p>
         </div>
-        <AudiencePick id="share-room" label="Share which room I’m in with" value={choices?.room ?? null} disabled={loading || failed} onPick={(value) => change('room', value)} />
+        <AudiencePick id="share-room" label="Share which room I’m in with" value={choices?.room ?? null} disabled={unread} onPick={(value) => change('room', value)} />
       </div>
       <div className={styles.line}>
         <div>
@@ -239,7 +246,7 @@ export function SharingSettings() {
             The stamps on your profile.
           </p>
         </div>
-        <AudiencePick id="share-passport" label="Show my passport to" value={choices?.passport ?? null} disabled={loading || failed} onPick={(value) => change('passport', value)} />
+        <AudiencePick id="share-passport" label="Show my passport to" value={choices?.passport ?? null} disabled={unread} onPick={(value) => change('passport', value)} />
       </div>
       <div className={styles.line}>
         <div>
@@ -257,7 +264,7 @@ export function SharingSettings() {
           aria-labelledby="share-name-label"
           aria-describedby="share-name-hint"
           className={styles.switch}
-          disabled={loading || failed}
+          disabled={unread}
           onClick={() => change('name', !choices?.name)}
           data-testid="share-name"
         />

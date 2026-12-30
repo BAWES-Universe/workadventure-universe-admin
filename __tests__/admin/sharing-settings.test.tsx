@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { SharingSettings } from '@/app/admin/components/live/sharing-settings';
 
 const fetchMock = jest.fn();
@@ -124,6 +124,40 @@ describe('Show my name on pages I share', () => {
     await ready();
     fireEvent.click(theSwitch());
     await waitFor(() => expect(screen.getByText(/Couldn’t save that/)).toBeTruthy());
+    expect(theSwitch().getAttribute('aria-checked')).toBe('true');
+  });
+
+  const puts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([, init]) => (JSON.parse(String(init.body)) as { value: unknown }).value);
+
+  it('can be tried again after a failed save', async () => {
+    answer({}, 'Sara', false);
+    await ready();
+    fireEvent.click(theSwitch());
+    await waitFor(() => expect(screen.getByText(/Couldn’t save that/)).toBeTruthy());
+    expect(theSwitch().disabled).toBe(false);
+    answer({});
+    fireEvent.click(theSwitch());
+    await waitFor(() => expect(puts()).toEqual([false, false]));
+    expect(theSwitch().getAttribute('aria-checked')).toBe('false');
+    expect(screen.queryByText(/Couldn’t save that/)).toBeNull();
+  });
+
+  it('sends one save at a time, so an older one can never land last', async () => {
+    let land: () => void = () => {};
+    answer({});
+    await ready();
+    fetchMock.mockImplementation(() => new Promise((resolve) => {
+      land = () => resolve({ ok: true, status: 200, json: async () => ({}) });
+    }));
+    fireEvent.click(theSwitch());
+    fireEvent.click(theSwitch());
+    expect(puts()).toEqual([false]);
+    // What the switch reads is what is being saved
+    expect(theSwitch().getAttribute('aria-checked')).toBe('false');
+    await act(async () => land());
+    fireEvent.click(theSwitch());
+    expect(puts()).toEqual([false, true]);
+    await act(async () => land());
     expect(theSwitch().getAttribute('aria-checked')).toBe('true');
   });
 });
