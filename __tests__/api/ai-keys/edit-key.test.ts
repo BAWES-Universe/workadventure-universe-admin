@@ -19,6 +19,8 @@ jest.mock('@/lib/db', () => {
 });
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: jest.fn((value: string) => value.replace('enc:', '')) }));
+// Kept in the key's row by writes of its own, tested against a real database (key-refusals-db.test.ts)
+jest.mock('@/lib/ai-key-answered', () => ({ noteAnswered: jest.fn() }));
 jest.mock('@/lib/ai-key-lend', () => ({ moveBotsOffKey: jest.fn() }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(), clearNotices: jest.fn() }));
 jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), markWorking: jest.fn() }));
@@ -193,7 +195,7 @@ describe('editSavedKey', () => {
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4o-mini', 'gpt-4.1'], facts: {} });
     await editSavedKey('maker', 'key-2', { model: 'gpt-4.1' });
     const data = db.botsAiProvider.updateMany.mock.calls[0][0].data;
-    expect(data.settings).toEqual({ kind: 'openai', modelFacts: {}, modelCount: 2 });
+    expect(data.settings).toEqual({ kind: 'openai', modelFacts: {}, modelCount: 2, modelIds: ['gpt-4.1', 'gpt-4o-mini'] });
     expect(data.supportsVision).toBeNull();
   });
 
@@ -202,7 +204,7 @@ describe('editSavedKey', () => {
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['other-model'], facts: {} });
     await editSavedKey('maker', 'key-1', { address: 'https://new.trycloudflare.com' });
     const data = db.botsAiProvider.updateMany.mock.calls[0][0].data;
-    expect(data.settings).toEqual({ kind: 'lmstudio', caps: { tools: true }, modelFacts: {}, modelCount: 1 });
+    expect(data.settings).toEqual({ kind: 'lmstudio', caps: { tools: true }, modelFacts: {}, modelCount: 1, modelIds: ['other-model'] });
     expect(data.supportsVision).toBeUndefined();
   });
 
@@ -531,7 +533,7 @@ describe('POST /api/me/ai-keys/:id/models', () => {
     db.botsAiProvider.findUnique.mockResolvedValue({ settings: { kind: 'openai' }, endpoint: older.endpoint });
     (probeModels as jest.Mock).mockResolvedValue({ ok: true, models: ['gpt-4.1', 'gpt-5-mini'], facts: {} });
     await models('key-9', {});
-    expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-9', ownerId: { not: null }, endpoint: older.endpoint, settings: { equals: expect.anything() } }, data: { settings: { kind: 'openai', modelFacts: {}, modelCount: 2 } } });
+    expect(db.botsAiProvider.updateMany).toHaveBeenCalledWith({ where: { providerId: 'key-9', ownerId: { not: null }, endpoint: older.endpoint, settings: { equals: expect.anything() } }, data: { settings: { kind: 'openai', modelFacts: {}, modelCount: 2, modelIds: ['gpt-4.1', 'gpt-5-mini'] } } });
   });
 
   it('lists only the models that can call tools, at the saved address and a new one (#706)', async () => {
