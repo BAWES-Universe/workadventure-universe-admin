@@ -282,6 +282,8 @@ export async function invite(botId: string, actorId: string, invitation: Invitat
  * answered said: a Join for a part that has changed since is refused, so they see the new one first.
  */
 export async function answerInvite(botId: string, userId: string, join: boolean, shown?: BrickPart, now: Date = new Date()): Promise<void> {
+  // The offer answered is the one the card showed, and the card passes over offers from someone they blocked
+  const blocked = await blockedBy(userId);
   await prisma.$transaction(async (tx) => {
     const brick = await heldBrick(tx, botId);
     if (brick.ownerId === userId) return;
@@ -302,9 +304,17 @@ export async function answerInvite(botId: string, userId: string, join: boolean,
       await markShared();
       return;
     }
-    if (row?.state === (join ? 'joined' : 'declined') && (!join || (await activeMember(botId, userId, tx)))) return;
-    const offer = await teamOffer(tx, botId, userId, row);
-    if (!offer) throw new BrickPeopleError('not_found');
+    if (row?.state === 'joined' && (await activeMember(botId, userId, tx))) {
+      if (join) return;
+      // An old card's "Not now" never takes out someone who is in it
+      throw new BrickPeopleError('not_found');
+    }
+    const offer = await teamOffer(tx, botId, userId, row, blocked);
+    if (!offer) {
+      // Turned down already, and nothing newer to turn down. A newer offer is turned down in its own right, below
+      if (!join && row?.state === 'declined') return;
+      throw new BrickPeopleError('not_found');
+    }
     if (join && shown && shown !== 'uses') throw new BrickPeopleError('changed');
     const through = { part: 'uses', universeId: offer.universeId, invitedById: offer.addedById, invitedAt: offer.createdAt, aiKeyId: null, ...answer };
     await tx.brickMember.upsert({ where: { botId_userId: { botId, userId } }, create: { botId, userId, ...through }, update: through });
@@ -322,6 +332,7 @@ async function teamOffer(
   botId: string,
   userId: string,
   row: { state: string; universeId: string | null; endedAt: Date | null } | null,
+  blocked: ReadonlySet<string> = new Set(),
 ): Promise<{ universeId: string; addedById: string | null; createdAt: Date } | null> {
   if (row && (row.state === 'removed' || row.state === 'invited')) return null;
   if (await takenOff(db, botId, userId)) return null;
@@ -332,10 +343,14 @@ async function teamOffer(
     select: { universeId: true, addedById: true, createdAt: true },
     orderBy: [{ createdAt: 'asc' }, { universeId: 'asc' }],
   });
-  if (!row) return teams[0] ?? null;
-  // Joined but no longer counting (they left the universe they came through): another of theirs may still offer it
-  if (row.state === 'joined') return teams.find((team) => team.universeId !== row.universeId) ?? null;
-  return teams.find((team) => !row.endedAt || team.createdAt > row.endedAt) ?? null;
+  const open = !row
+    ? teams
+    : // Joined but no longer counting (they left the universe they came through): another of theirs may still offer it
+      row.state === 'joined'
+      ? teams.filter((team) => team.universeId !== row.universeId)
+      : teams.filter((team) => !row.endedAt || team.createdAt > row.endedAt);
+  // The oldest from someone they have not blocked; a blocked person's only when there is no other
+  return open.find((team) => !team.addedById || !blocked.has(team.addedById)) ?? open[0] ?? null;
 }
 
 /** Someone who runs it changes another person's part. The holder's own place is only theirs to give up. */
@@ -876,12 +891,14 @@ export async function sharedWithMe(userId: string): Promise<SharedWithMe> {
     }
   }
   for (const team of offered) {
-    if (seen.has(team.botId) || (team.addedById && blocked.has(team.addedById))) continue;
+    if (seen.has(team.botId)) continue;
     const row = await prisma.brickMember.findUnique({ where: { botId_userId: { botId: team.botId, userId } }, select: { state: true, universeId: true, endedAt: true } });
-    const offer = await teamOffer(prisma, team.botId, userId, row);
-    if (!offer) continue;
+    const offer = await teamOffer(prisma, team.botId, userId, row, blocked);
+    if (!offer || (offer.addedById && blocked.has(offer.addedById))) continue;
     seen.add(team.botId);
-    result.invites.push({ ...card(team.bot), part: 'uses', invitedBy: team.addedBy?.name ?? null, with: await others(team.botId, team.bot.ownerId!), universe: universeName.get(offer.universeId) ?? null, handOver: false, keyLent: await isKeyLent(team.bot.aiProviderRef) });
+    // Who asked and through which universe are read from the same offer: a Brick can be offered through several
+    const from = offered.find((one) => one.botId === team.botId && one.universeId === offer.universeId);
+    result.invites.push({ ...card(team.bot), part: 'uses', invitedBy: from?.addedBy?.name ?? null, with: await others(team.botId, team.bot.ownerId!), universe: universeName.get(offer.universeId) ?? null, handOver: false, keyLent: await isKeyLent(team.bot.aiProviderRef) });
   }
   for (const bot of own) result.ownShared[bot.id] = await peopleCount(bot.id);
   return result;
