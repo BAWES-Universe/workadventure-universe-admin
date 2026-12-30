@@ -8,6 +8,15 @@ export async function register() {
       missingAnalyticsKeyLogged = true;
       console.info("[Apps] POSTHOG_API_KEY is missing. Orbit will keep its own records without sending App events to PostHog.");
     }
+    // Without CHAT_LINK_PROOF_SECRET (32+ characters, the same value as on the game pusher) no chat link is ever verified, so every team answer to a
+    // paused check waits. The route still works; this only says so at start-up. The value is never logged.
+    try {
+      const { chatLinkProofSetup } = await import("./lib/chat-link-proof");
+      const setup = chatLinkProofSetup();
+      if (setup) console.warn(`[Goals] CHAT_LINK_PROOF_SECRET is ${setup === "proof_secret_missing" ? "missing" : "shorter than 32 characters"}: no chat link can be verified, so team answers to paused checks will wait (setup: ${setup}).`);
+    } catch (error) {
+      console.error("[Goals] Could not check CHAT_LINK_PROOF_SECRET:", error instanceof Error ? error.message : "unknown");
+    }
     await import("./sentry.server.config");
     // The Instant credit door opens on the funding books. A failure here leaves it shut (no Instant run starts), never the server down.
     try {
