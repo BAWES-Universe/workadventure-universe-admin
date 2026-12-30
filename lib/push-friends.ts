@@ -23,8 +23,6 @@ export const FRIEND_IN_ROOM_EVERY_MS = 24 * 60 * 60 * 1000;
 export const FRIEND_LIVE_EVERY_MS = 60 * 60 * 1000;
 /** One person's reports of going live are acted on this often: the rest would tell nobody anything new. */
 export const LIVE_REPORT_EVERY_MS = 60 * 1000;
-/** A claim not confirmed within this long (the server stopped in the middle of sending) frees itself. */
-export const CLAIM_LEASE_MS = 2 * 60 * 1000;
 
 const roomFields = {
   id: true,
@@ -90,16 +88,15 @@ async function claim(userId: string, tag: string, everyMs: number, sentAt: Date)
 }
 
 /**
- * Sends unless the same tag already reached this person within `everyMs`. A send that reached no device (quiet hours,
- * none switched on) does not count. Until the send is known to have gone, the claim only lasts `CLAIM_LEASE_MS`.
+ * Sends unless the same tag already reached this person within `everyMs`. The whole wait is written before sending and
+ * taken back only when no device got it (quiet hours, none switched on), so nothing written after a delivery can fail
+ * and let it go twice. A server that stops in the middle of a send loses that one notification.
  */
 export async function sendPushEvery(everyMs: number, userId: string, kind: PushKind, message: PushMessage, options: PushOptions): Promise<number> {
-  const lease = new Date(Date.now() - everyMs + CLAIM_LEASE_MS);
-  if (!(await claim(userId, message.tag, everyMs, lease))) return 0;
+  const sentAt = new Date();
+  if (!(await claim(userId, message.tag, everyMs, sentAt))) return 0;
   const sent = await sendPush(userId, kind, message, options);
-  const mine = { userId, tag: message.tag, sentAt: lease };
-  if (sent === 0) await prisma.pushSend.deleteMany({ where: mine });
-  else await prisma.pushSend.updateMany({ where: mine, data: { sentAt: new Date() } });
+  if (sent === 0) await prisma.pushSend.deleteMany({ where: { userId, tag: message.tag, sentAt } });
   return sent;
 }
 

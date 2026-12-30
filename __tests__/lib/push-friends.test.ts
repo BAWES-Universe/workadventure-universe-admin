@@ -2,7 +2,7 @@ import { memberWorldIdsOf } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
 import { sendPush } from '@/lib/push';
 import { getActivity } from '@/lib/push-activity';
-import { CLAIM_LEASE_MS, friendCameIn, friendWentLive, FRIEND_IN_ROOM_EVERY_MS } from '@/lib/push-friends';
+import { friendCameIn, friendWentLive, FRIEND_IN_ROOM_EVERY_MS } from '@/lib/push-friends';
 import { DEFAULT_PUSH_SETTINGS, getPushSettings } from '@/lib/push-settings';
 
 jest.mock('@/lib/push', () => ({ sendPush: jest.fn(async () => 1) }));
@@ -101,16 +101,48 @@ describe('a friend in your room', () => {
     expect(prisma.pushSend.createMany).not.toHaveBeenCalled();
   });
 
-  it('holds the claim for a short while until the send is known to have gone', async () => {
-    const day = () => Date.now() - FRIEND_IN_ROOM_EVERY_MS;
+  it('writes the whole day before sending, and nothing after a delivery', async () => {
+    (sendPush as jest.Mock).mockImplementation(async () => {
+      expect(prisma.pushSend.createMany).toHaveBeenCalled();
+      return 1;
+    });
     await friendCameIn('ali', 'r1');
     const [{ sentAt }] = (prisma.pushSend.createMany as jest.Mock).mock.calls[0][0].data;
-    // Written as old enough to free itself after the lease, so a server that stops mid-send costs minutes, not a day.
-    expect(Math.abs(day() + CLAIM_LEASE_MS - sentAt.getTime())).toBeLessThan(5_000);
-    // Then set to now: the day counts from the send.
-    const confirm = (prisma.pushSend.updateMany as jest.Mock).mock.calls[1][0];
-    expect(confirm.where).toEqual({ userId: 'owner', tag: 'friend-here:ali-uuid', sentAt });
-    expect(Math.abs(Date.now() - confirm.data.sentAt.getTime())).toBeLessThan(5_000);
+    expect(Math.abs(Date.now() - sentAt.getTime())).toBeLessThan(5_000);
+    // Only the look for an old row: no later write that could fail and leave the day short.
+    expect(prisma.pushSend.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.pushSend.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('delivers once over two minutes even when every write after the delivery fails', async () => {
+    jest.useFakeTimers({ now: new Date('2026-12-30T08:00:00Z') });
+    let row: Date | null = null;
+    let delivered = false;
+    const refuseAfterDelivery = () => {
+      if (delivered) throw new Error('database away');
+    };
+    (prisma.pushSend.updateMany as jest.Mock).mockImplementation(async ({ where, data }) => {
+      // Renewing an old row matches on age; anything else would be a write about a delivery already made.
+      if (!where.sentAt.lte) refuseAfterDelivery();
+      if (!row || row > where.sentAt.lte) return { count: 0 };
+      row = data.sentAt;
+      return { count: 1 };
+    });
+    (prisma.pushSend.createMany as jest.Mock).mockImplementation(async ({ data }) => {
+      if (row) return { count: 0 };
+      row = data[0].sentAt;
+      return { count: 1 };
+    });
+    (sendPush as jest.Mock).mockImplementation(async () => {
+      delivered = true;
+      return 1;
+    });
+    for (const wait of [0, 60_000, 61_000]) {
+      jest.advanceTimersByTime(wait);
+      await friendCameIn('ali', 'r1');
+    }
+    jest.useRealTimers();
+    expect(sendPush).toHaveBeenCalledTimes(1);
   });
 
   it('does not count a send that reached no device', async () => {
