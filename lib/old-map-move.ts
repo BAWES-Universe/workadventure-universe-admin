@@ -36,6 +36,10 @@ export interface MoveRecord {
   since: string;
   at: string;
   rooms: string[];
+  /** Those of `rooms` written down and not yet switched. Only these, and rooms not written down, are still to move. */
+  pending: string[];
+  /** When every room was first on the copy. */
+  movedAt?: string;
 }
 
 type Db = Prisma.TransactionClient;
@@ -61,6 +65,13 @@ async function updateRecord(change: (record: MoveRecord | null, tx: Db) => Promi
     await tx.appSetting.upsert({ where: { key: MOVE_KEY }, create: { key: MOVE_KEY, value }, update: { value } });
     return value;
   });
+}
+
+/** Those of these rooms that are still on the old map: one that has since been given another is its owner's. */
+async function stillOld(db: Db, ids: string[]) {
+  if (!ids.length) return [];
+  const rooms = await db.room.findMany({ where: { id: { in: ids }, mapUrl: OLD_MAP }, select: { id: true } });
+  return rooms.map((room) => room.id);
 }
 
 /** Still being moved onto the copy: nobody has asked for the rooms back. */
@@ -158,6 +169,13 @@ async function switchRoom(room: MovingRoom, from: string, to: string): Promise<b
         if (to === OWN_MAP ? !forwards(record) : record?.state !== 'returning') return false;
         const deadline = Date.now() + 19_000;
         const changed = await tx.room.updateMany({ where: { id: room.id, mapUrl: from, slug: room.slug, worldId: room.worldId }, data: { mapUrl: to } });
+        // Done with: moved now (rolled back with the switch if it fails), or given another map meanwhile. A room
+        // renamed meanwhile is still on the old map, and stays to be moved.
+        const stays = !changed.count && (await stillOld(tx, [room.id])).length > 0;
+        if (to === OWN_MAP && record && !stays) {
+          const value = { ...record, pending: record.pending.filter((id) => id !== room.id) };
+          await tx.appSetting.update({ where: { key: MOVE_KEY }, data: { value } });
+        }
         if (!changed.count) return false;
         if (!storage || !token || !play) return true; // Without map storage the game opens the row's link.
         const { world } = room;
@@ -225,16 +243,20 @@ export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResu
   if (!entries.length || (!start && !onOld.length)) return { done: true, rooms: 0 };
   const ids = entries.map((entry) => entry.id);
 
-  // Once all are moved, only a room that was being made while the move ran is still picked up: a room somebody has
-  // since pointed at the old page again is their choice.
-  const late: Prisma.RoomWhereInput =
-    start?.state === 'moved'
-      ? {
-          id: { notIn: start.rooms },
-          createdAt: { gte: new Date(Date.parse(start.since) - LATE_MS), lte: new Date(Date.parse(start.at) + LATE_MS) },
-        }
-      : {};
-  const left = () => prisma.room.findMany({ where: { ...late, templateMapId: { in: ids }, mapUrl: OLD_MAP }, select: roomsSelect });
+  // What is left: rooms written down and not yet switched, and rooms not written down. Once all are moved, the latter
+  // only if made while the move ran. A room that did move and was pointed at the old page again is its owner's choice.
+  const left = async () => {
+    const record = await moveRecord();
+    const unwritten: Prisma.RoomWhereInput = { id: { notIn: record?.rooms ?? [] } };
+    if (record?.state === 'moved') {
+      const until = Date.parse(record.movedAt ?? record.at) + LATE_MS;
+      unwritten.createdAt = { gte: new Date(Date.parse(record.since) - LATE_MS), lte: new Date(until) };
+    }
+    return prisma.room.findMany({
+      where: { templateMapId: { in: ids }, mapUrl: OLD_MAP, OR: [{ id: { in: record?.pending ?? [] } }, unwritten] },
+      select: roomsSelect,
+    });
+  };
 
   const rooms = await left();
   if (start?.state === 'moved' && !rooms.length) return { done: true, rooms: 0 };
@@ -250,10 +272,13 @@ export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResu
     updateRecord(async (record, tx) => {
       if (record && !forwards(record)) return null;
       await tx.roomTemplateMap.updateMany({ where: { id: { in: onOld.map((entry) => entry.id) }, mapUrl: OLD_MAP }, data: { mapUrl: OWN_MAP } });
+      const ids = found.map((room) => room.id);
       return {
+        ...record,
         state: record?.state ?? 'moving',
         since: record?.since ?? since,
-        rooms: [...new Set([...(record?.rooms ?? []), ...found.map((room) => room.id)])],
+        rooms: [...new Set([...(record?.rooms ?? []), ...ids])],
+        pending: await stillOld(tx, [...new Set([...(record?.pending ?? []), ...ids])]),
       };
     });
 
@@ -270,7 +295,11 @@ export async function moveOldMapRooms(sha256 = OWN_MAP_SHA256): Promise<MoveResu
     if (result.failed) break;
   }
   if (failed) return { done: false, why: `${failed} of ${switched + failed} rooms could not be moved` };
-  const done = await updateRecord(async (record) => (record && forwards(record) ? { ...record, state: 'moved' } : null));
+  const done = await updateRecord(async (record, tx) =>
+    record && forwards(record)
+      ? { ...record, state: 'moved', movedAt: record.movedAt ?? new Date().toISOString(), pending: await stillOld(tx, record.pending) }
+      : null,
+  );
   if (done) console.info(`[OldMap] ${done.rooms.length} rooms now open our own copy of the old map`);
   return { done: true, rooms: switched };
 }
@@ -301,17 +330,32 @@ export async function moveOldMapRoomsBack(): Promise<MoveResult> {
 
 const AGAIN_MS = 10 * 60 * 1000;
 
-/** From server start: try now, then every ten minutes until it is done. Never takes the server down. */
-export function startOldMapMove() {
+/** How long until a room made while the move ran can no longer arrive; nothing once that has passed. */
+async function lastSweepIn(): Promise<number> {
+  const record = await moveRecord();
+  if (record?.state !== 'moved') return 0;
+  return Math.max(0, Date.parse(record.movedAt ?? record.at) + LATE_MS + 5_000 - Date.now());
+}
+
+/**
+ * From server start: try now, then every ten minutes until it is done, and once more when no room made meanwhile can
+ * still be on its way. Never takes the server down.
+ */
+export function startOldMapMove(sha256 = OWN_MAP_SHA256) {
+  const again = (ms: number) => setTimeout(() => void attempt(), ms).unref?.();
   const attempt = async () => {
     try {
-      const result = await moveOldMapRooms();
-      if (result.done) return;
+      const result = await moveOldMapRooms(sha256);
+      if (result.done) {
+        const wait = await lastSweepIn();
+        if (wait) again(wait);
+        return;
+      }
       console.warn(`[OldMap] Not moved yet: ${result.why}. Trying again in ten minutes.`);
     } catch (error) {
       console.error('[OldMap] The move failed; trying again in ten minutes:', error);
     }
-    setTimeout(() => void attempt(), AGAIN_MS).unref?.();
+    again(AGAIN_MS);
   };
   void attempt();
 }
