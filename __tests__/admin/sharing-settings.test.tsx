@@ -152,12 +152,42 @@ describe('Show my name on pages I share', () => {
     fireEvent.click(theSwitch());
     fireEvent.click(theSwitch());
     expect(puts()).toEqual([false]);
-    // What the switch reads is what is being saved
+    // What the switch reads is what is being saved, and it says so
     expect(theSwitch().getAttribute('aria-checked')).toBe('false');
+    expect(theSwitch().getAttribute('aria-busy')).toBe('true');
+    expect(theSwitch().getAttribute('aria-disabled')).toBe('true');
     await act(async () => land());
+    expect(theSwitch().hasAttribute('aria-busy')).toBe(false);
+    expect(theSwitch().hasAttribute('aria-disabled')).toBe(false);
     fireEvent.click(theSwitch());
     expect(puts()).toEqual([false, true]);
     await act(async () => land());
     expect(theSwitch().getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('keeps the other choices usable while one is being saved, and frees it when the save fails', async () => {
+    const answers: ((ok: boolean) => void)[] = [];
+    answer({});
+    await ready();
+    fetchMock.mockImplementation(() => new Promise((resolve) => {
+      answers.push((ok) => resolve({ ok, status: ok ? 200 : 500, json: async () => ({}) }));
+    }));
+    const room = () => screen.getByTestId('share-room') as HTMLButtonElement;
+    fireEvent.click(room());
+    fireEvent.click(screen.getByRole('option', { name: 'Friends' }));
+    expect(room().getAttribute('aria-busy')).toBe('true');
+    // Its own list stays shut meanwhile
+    fireEvent.click(room());
+    expect(screen.queryAllByRole('listbox')).toHaveLength(0);
+    expect(theSwitch().hasAttribute('aria-busy')).toBe(false);
+    fireEvent.click(theSwitch());
+    expect(puts()).toEqual(['friends', false]);
+    await act(async () => answers[0](false));
+    expect(room().hasAttribute('aria-busy')).toBe(false);
+    expect(room().textContent).toContain('Everyone');
+    expect(theSwitch().getAttribute('aria-busy')).toBe('true');
+    await act(async () => answers[1](true));
+    expect(theSwitch().hasAttribute('aria-busy')).toBe(false);
+    expect(theSwitch().getAttribute('aria-checked')).toBe('false');
   });
 });

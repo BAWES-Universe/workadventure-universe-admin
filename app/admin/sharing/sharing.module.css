@@ -36,3 +36,5 @@
 .switch[aria-checked='true']::after { inset-inline-start: 21px; }
 .switch:focus-visible { outline: 2px solid rgb(196 181 253 / .9); outline-offset: 2px; }
 .switch:disabled { opacity: .6; cursor: default; }
+/* A choice being saved takes no other until it lands */
+.pick[aria-busy='true'], .switch[aria-busy='true'] { opacity: .6; cursor: progress; }
