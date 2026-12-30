@@ -78,3 +78,46 @@ describe('the sign-in return goes back to Orbit’s public address, not the one 
     expect(stateOf(second.authorizeUrl).redirectUrl).toBe('https://orbit.example.test/admin');
   });
 });
+
+describe('the sign-in start asks for lasting access in the way the app’s server expects (OpenID Connect Core §11)', () => {
+  const ask = (oauthConfig: { scopes?: string; scopesSupported?: string[] }, authorizeUrl = 'https://auth.example.test/authorize') => {
+    const result = startOAuth({
+      request: new NextRequest('https://orbit.example.test/api/x'),
+      oauthConfig: { clientId: 'c', authorizeUrl, ...oauthConfig },
+      serverUrl: 'https://mcp.example.test/v1',
+      fallbackPath: '/done',
+      state: { botId: 'b' },
+    });
+    if (!result.ok) throw new Error(result.error);
+    return new URL(result.authorizeUrl).searchParams;
+  };
+
+  it('sends prompt=consent with offline_access, without which such a server gives no refresh token', () => {
+    const params = ask({ scopes: 'posts:write posts:read offline_access' });
+    expect(params.get('scope')).toBe('posts:write posts:read offline_access');
+    expect(params.getAll('prompt')).toEqual(['consent']);
+  });
+
+  it('sends it too when offline_access was added because the server lists it', () => {
+    const params = ask({ scopes: 'read', scopesSupported: ['read', 'offline_access'] });
+    expect(params.get('scope')).toBe('read offline_access');
+    expect(params.get('prompt')).toBe('consent');
+  });
+
+  it('adds nothing for an app that does not ask for offline_access', () => {
+    expect(ask({ scopes: 'read write' }).has('prompt')).toBe(false);
+    expect(ask({}).has('prompt')).toBe(false);
+    expect(ask({ scopes: 'read offline_access', scopesSupported: ['read'] }).has('prompt')).toBe(false);
+  });
+
+  it('leaves a prompt the app’s authorize address already carries', () => {
+    const params = ask({ scopes: 'offline_access' }, 'https://auth.example.test/authorize?prompt=select_account');
+    expect(params.getAll('prompt')).toEqual(['select_account']);
+  });
+
+  it('leaves Microsoft’s sign-in as it was, where prompt=consent stops people who are not admins', () => {
+    const params = ask({ scopes: 'User.Read offline_access' }, 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize');
+    expect(params.get('scope')).toBe('User.Read offline_access');
+    expect(params.has('prompt')).toBe(false);
+  });
+});

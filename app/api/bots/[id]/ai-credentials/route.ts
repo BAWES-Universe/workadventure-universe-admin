@@ -17,7 +17,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     // `asker`: who is about to be answered, by their WorkAdventure id, email or Orbit id. Only a Brick (game #2005) reads it
     const asker = new URL(request.url).searchParams.get('asker')?.trim().slice(0, 320) || null;
     const roomUrl = new URL(request.url).searchParams.get('roomUrl')?.trim().slice(0, 2000) || null;
-    const result = await credentialsForBot(id, { asker, roomUrl });
+    // `nearby`: the reply is said in that room, so only that universe's lend of a key counts for someone a Brick is shared with
+    const nearby = new URL(request.url).searchParams.get('nearby') === '1';
+    const result = await credentialsForBot(id, { asker, roomUrl, nearby });
     if (result.status !== 200) return NextResponse.json({ error: result.error, ...('code' in result ? { code: result.code } : {}) }, { status: result.status });
     return NextResponse.json(result.body);
   } catch (error) {
