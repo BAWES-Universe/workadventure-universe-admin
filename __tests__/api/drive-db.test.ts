@@ -267,6 +267,30 @@ run('the Drive', () => {
     expect((await prisma.botFile.findUniqueOrThrow({ where: { id } })).seenBy).toEqual([people.sara.uuid]);
   });
 
+  it('gives a restored file new days to be found when its own ran out while it was deleted', async () => {
+    const day = 24 * 60 * 60 * 1000;
+    const before = (await getServerLimits()).files.findable;
+    await saveServerLimits({ files: { findable: 7 } }, people.root.id);
+    try {
+      const made = async (name: string) => {
+        const id = await sent('sara', brickId, name, 4);
+        await prisma.botFile.update({ where: { id }, data: { createdAt: new Date(Date.now() - 6 * day) } });
+        const { createdAt } = await prisma.botFile.findUniqueOrThrow({ where: { id } });
+        expect(await deleteSentFile(brickId, people.sara.id, id)).toBe(true);
+        return { id, createdAt };
+      };
+      const soon = await made('soon.pdf');
+      expect(await restoreFile(people.sara.id, soon.id)).toBe(true);
+      expect((await prisma.botFile.findUniqueOrThrow({ where: { id: soon.id } })).createdAt).toEqual(soon.createdAt);
+      const late = await made('late.pdf');
+      const later = new Date(Date.now() + 3 * day);
+      expect(await restoreFile(people.sara.id, late.id, later)).toBe(true);
+      expect((await prisma.botFile.findUniqueOrThrow({ where: { id: late.id } })).createdAt).toEqual(later);
+    } finally {
+      await saveServerLimits({ files: { findable: before } }, people.root.id);
+    }
+  });
+
   const twice = (name: string, fileId: string, bytes: number) =>
     [1, 2].map((n) => ({ id: randomUUID(), ownerId: people.sara.id, botId: brickId, name: `${n}-${name}`, kind: 'document', sizeBytes: bytes, bucket: 'chat', fileId, row: {} }));
 

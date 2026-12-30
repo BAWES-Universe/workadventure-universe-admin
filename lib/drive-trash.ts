@@ -1,6 +1,7 @@
 import { Prisma, type BotFile } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { dropTrashedCopy, goingCopies, idsALinkHolds, inStoredDeletes } from '@/lib/brick-files';
+import { getServerLimits } from '@/lib/bot-limits';
 
 /**
  * Deleted files (the Drive, approved item 28): a file a person deletes is kept 30 days, the usual time of a file manager's
@@ -83,6 +84,7 @@ export async function trashSize(userId: string): Promise<{ bytes: number; count:
 
 /** Puts a deleted file back with its Brick, under its old short id. False when it is not theirs or has gone. */
 export async function restoreFile(userId: string, id: string, now: Date = new Date()): Promise<boolean> {
+  const { findable } = (await getServerLimits()).files;
   // In turn with every delete of a stored file, so none is handed out while it comes back
   return inStoredDeletes(async (tx) => {
     const found = await tx.driveTrash.findFirst({ where: { id, ownerId: userId, deletedAt: { gt: since(now) } } });
@@ -100,8 +102,11 @@ export async function restoreFile(userId: string, id: string, now: Date = new Da
     const { parts = [], ...row } = entry.row as unknown as Kept;
     // Read to the end before it was deleted keeps its text; one still being read starts as unread (those pieces stopped coming)
     const textKept = row.textState === 'kept';
+    // One whose days to be found ran out while it was here starts them again: the next tidy-up would remove it for good
+    const added = new Date(row.createdAt);
+    const createdAt = findable > 0 && now.getTime() - added.getTime() >= findable * DAY_MS ? now : added;
     await tx.botFile.create({
-      data: { ...row, createdAt: new Date(row.createdAt), expiresAt: null, textState: textKept ? 'kept' : 'none', textChars: textKept ? row.textChars : 0 },
+      data: { ...row, createdAt, expiresAt: null, textState: textKept ? 'kept' : 'none', textChars: textKept ? row.textChars : 0 },
     });
     if (textKept && parts.length) await tx.botFilePart.createMany({ data: parts.map((part) => ({ botFileId: row.id, ...part })) });
     return true;
