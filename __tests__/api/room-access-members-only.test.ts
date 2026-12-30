@@ -167,6 +167,8 @@ describe('"Walk through it first": an address with no room behind it', () => {
   const mine = tryRoomSlug('try', 'map-1', 'u-owner');
   beforeAll(() => {
     process.env.ADMIN_API_TOKEN = 'test-token';
+    // A 'check' address of a hidden map is signed with it.
+    process.env.ENCRYPTION_KEY = 'a'.repeat(64);
   });
   beforeEach(() => {
     jest.clearAllMocks();
