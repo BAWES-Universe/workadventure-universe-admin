@@ -148,6 +148,29 @@ run('the team chat of a shared Brick, in a real database', () => {
     }
   });
 
+  it('never gives an address to the person it has just moved away from', async () => {
+    const botId = await newBrick('Moved');
+    await join(botId, omar, 'uses');
+    const read = prisma.user.findMany.bind(prisma.user);
+    // The address moves to another account after the people are read and before it is looked up who holds it
+    const spy = jest.spyOn(prisma.user, 'findMany').mockImplementation(((args: Parameters<typeof read>[0]) => {
+      if (!args?.where?.matrixChatId) return read(args);
+      return prisma
+        .$transaction([
+          prisma.user.update({ where: { id: omar.id }, data: { matrixChatId: null } }),
+          prisma.user.update({ where: { id: adam.id }, data: { matrixChatId: omar.chatId } }),
+        ])
+        .then(() => read(args));
+    }) as never);
+    try {
+      expect((await teamRoom(botId))!.people.map((person) => [person.name, person.chatId])).toEqual([['sara', sara.chatId], ['omar', null]]);
+    } finally {
+      spy.mockRestore();
+      await prisma.user.update({ where: { id: adam.id }, data: { matrixChatId: adam.chatId } });
+      await prisma.user.update({ where: { id: omar.id }, data: { matrixChatId: omar.chatId } });
+    }
+  });
+
   it('keeps one room per Brick, swaps out only the one that was kept, and gives a room to one Brick', async () => {
     const botId = await newBrick('One room');
     const other = await newBrick('Other room');

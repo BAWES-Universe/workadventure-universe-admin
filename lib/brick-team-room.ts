@@ -40,17 +40,18 @@ export async function teamRoom(botId: string): Promise<TeamRoom | null> {
     prisma.ban.findFirst({ where: { userId: bot.ownerId, universeId: null, worldId: null, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }, select: { id: true } }),
   ]);
 
-  // An address two accounts claim belongs to neither here: inviting it could let the wrong person read the team
+  // An address belongs here only to the one account that holds it now: one two accounts claim, or one that moved to another
+  // account since the line above read it, could let the wrong person read the team
   const claimed = users.flatMap((user) => (user.matrixChatId ? [user.matrixChatId] : []));
-  const claims = claimed.length === 0 ? [] : await prisma.user.findMany({ where: { matrixChatId: { in: claimed } }, select: { matrixChatId: true } });
-  const times = new Map<string, number>();
-  for (const claim of claims) times.set(claim.matrixChatId!, (times.get(claim.matrixChatId!) ?? 0) + 1);
+  const claims = claimed.length === 0 ? [] : await prisma.user.findMany({ where: { matrixChatId: { in: claimed } }, select: { id: true, matrixChatId: true } });
+  const heldBy = new Map<string, string | null>();
+  for (const claim of claims) heldBy.set(claim.matrixChatId!, heldBy.has(claim.matrixChatId!) ? null : claim.id);
 
   const byId = new Map(users.map((user) => [user.id, user]));
   const person = (userId: string, part: BrickPart, holder: boolean): TeamRoomPerson[] => {
     const user = byId.get(userId);
     if (!user || user.isGuest) return [];
-    const chatId = user.matrixChatId && times.get(user.matrixChatId) === 1 ? user.matrixChatId : null;
+    const chatId = user.matrixChatId && heldBy.get(user.matrixChatId) === user.id ? user.matrixChatId : null;
     return [{ uuid: user.uuid, name: user.name ?? '', chatId, part, holder }];
   };
   const people = [...(holderBan ? [] : person(bot.ownerId, 'runs', true)), ...members.flatMap((member) => person(member.userId, member.part, false))];
