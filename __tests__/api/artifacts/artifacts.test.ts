@@ -13,7 +13,7 @@ import { POST as copy } from '@/app/api/artifacts/[id]/copy/route';
 import { DELETE as remove } from '@/app/api/artifacts/[id]/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
-import { openByLink, pruneExpired, resetPruneClock } from '@/lib/artifact-service';
+import { openArtifact, openByLink, pruneExpired, resetPruneClock } from '@/lib/artifact-service';
 import { addBot, addUser, db, fakeFiles, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
@@ -1203,6 +1203,25 @@ describe('artifacts', () => {
       expect((await page(id)).byName).toBeNull();
       await sharing(id, { nameOnLink: true });
       expect((await page(id)).byName).toBe('AH(Melon)');
+    });
+
+    it('tells the owner alone the very name the link would show, on or off', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const owner = db.users.find((user) => user.id === db.artifacts.find((a) => a.id === id)!.ownerId)!;
+      const opened = async (who: string) => (await openArtifact(id, viewer(person(who)) as Parameters<typeof openArtifact>[1], null, { files: fakeFiles, now: new Date() })).artifact;
+      owner.name = 'AH(Melon)';
+      expect((await opened('owner')).linkName).toBe('AH(Melon)');
+      // The maker page's name, where one was chosen, is what the link shows
+      const chosen = jest.spyOn(fakePrisma.discoverMaker, 'findMany').mockResolvedValue([{ userId: owner.id, name: 'Melon Studio' }] as never);
+      expect((await opened('owner')).linkName).toBe('Melon Studio');
+      await sharing(id, { openScope: 'link', nameOnLink: true });
+      expect((await page(id)).byName).toBe('Melon Studio');
+      chosen.mockRestore();
+      // An email address is never shown, so there is no name to quote
+      owner.name = 'melon@example.com';
+      expect((await opened('owner')).linkName).toBeNull();
+      expect(await opened('friend')).not.toHaveProperty('linkName');
     });
 
     it('takes a name sent with a share only as the first offer: a window left behind cannot undo what was chosen since', async () => {

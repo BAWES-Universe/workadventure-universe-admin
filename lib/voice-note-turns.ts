@@ -257,6 +257,8 @@ export async function reserveVoiceNote(
     seconds?: unknown;
     adapters?: unknown;
     source?: unknown;
+    /** A turn spoken on a linked device (device link contract v2.2, part 8): that device's id. */
+    deviceId?: unknown;
   },
   now: Date = new Date(),
   // Set only by the call that repeats itself once, when the person turned out to have an account (see below)
@@ -270,6 +272,8 @@ export async function reserveVoiceNote(
   const seconds = wholeOf(input.seconds, 'seconds', 1, LENGTH_CEILING);
   const adapters = readAdapterList(input.adapters);
   const fingerprint = fingerprintOf(contentHash);
+  const deviceId = input.deviceId === undefined || input.deviceId === null ? null : idOf(input.deviceId, 'deviceId', 64);
+  if (deviceId && (scope !== 'bot' || !clientTurnId.startsWith(`dev:${deviceId}:`))) throw new VoiceNoteError('A device turn is a bot turn whose id names the device', 400);
 
   let personKey: string;
   let target: string;
@@ -306,12 +310,13 @@ export async function reserveVoiceNote(
   if (seconds > limits.longestNoteSeconds + MEASURE_SLACK_SECONDS) return { ok: false, reason: 'too-long', longestSeconds: limits.longestNoteSeconds };
 
   // Who pays is fixed here, for this attempt. Throws BotSettingsError(404) for a bot that isn't there
+  // A turn spoken on a device is heard only by what the owner chose: no Universe AI standing in for their key
   // A teammate on a shared Brick is heard on the holder's voice key only where it is lent for them (lib/brick-lend.ts);
   // anyone else is heard as they always were. A note said nearby names its room, a direct message names none
   const teammate = scope === 'bot' ? await teammateOf(botId!, personKey) : null;
   const where = { roomUrl: typeof input.roomUrl === 'string' ? input.roomUrl : null, nearby: typeof input.roomUrl === 'string' && !!input.roomUrl };
   const others = teammate ? { universeIds: await lendUniversesFor(botId!, teammate, where) } : undefined;
-  const hearing = scope === 'bot' ? await botHearing(botId!, adapters, others ? { others } : {}) : await universeAiHearing(adapters);
+  const hearing = scope === 'bot' ? await botHearing(botId!, adapters, { noStandIn: !!deviceId, ...(others ? { others } : {}) }) : await universeAiHearing(adapters);
   // Kept with the turn, so it is heard later on the same lend or not on the holder's key at all
   if (scope === 'bot' && hearing.lentIn) universeKey = hearing.lentIn;
   if (hearing.route === 'none' || !hearing.payer) return { ok: false, reason: 'no-hearing' };
@@ -423,7 +428,7 @@ export async function reserveVoiceNote(
     }
 
     const turn = await tx.voiceNoteTurn.create({
-      data: { scope, personKey, target, botId, universeKey, clientTurnId, fingerprint, payer: hearing.payer!, providerId: hearing.provider?.id ?? null, seconds, state: 'reserved', replySource, createdAt: now },
+      data: { scope, personKey, target, botId, universeKey, clientTurnId, deviceId, fingerprint, payer: hearing.payer!, providerId: hearing.provider?.id ?? null, seconds, state: 'reserved', replySource, createdAt: now },
     });
     return { ok: true, turn: view(turn), replay: false };
   }, SPEECH_LOCK);
@@ -488,7 +493,7 @@ async function teammateOf(botId: string, personKey: string): Promise<string | nu
 
 /** A turn's hearing again. A teammate's, only on the lend it was reserved on: a note on their own allowance stays there. */
 async function turnHearing(turn: VoiceNoteTurn, adapters: Set<string>): Promise<NoteHearing> {
-  if (!(await isTeammate(turn.botId!, turn.personKey))) return botHearing(turn.botId!, adapters);
+  if (!(await isTeammate(turn.botId!, turn.personKey))) return botHearing(turn.botId!, adapters, { noStandIn: !!turn.deviceId });
   const universeIds = turn.payer === 'owner' && turn.universeKey ? [turn.universeKey] : [];
   return botHearing(turn.botId!, adapters, { others: { universeIds } });
 }
@@ -699,7 +704,8 @@ export async function recordVoiceNote(id: string, input: Record<string, unknown>
       holding('answering');
       if (typeof input.answer !== 'string') throw new VoiceNoteError('answer is required', 400);
       const kept = turn.buffer ? openBuffer(turn.id, turn.buffer) : null;
-      const value = { transcript: kept?.transcript ?? '', answer: input.answer };
+      // A device turn's words have done their work once there is an answer: they are not kept beside it
+      const value = { transcript: turn.deviceId ? '' : (kept?.transcript ?? ''), answer: input.answer };
       if (Buffer.byteLength(JSON.stringify(value)) > BUFFER_MAX_BYTES) throw new VoiceNoteError(`The answer and its words are over ${BUFFER_MAX_BYTES / 1024} KB`, 400);
       const buffer = sealBuffer(turn.id, value);
       // Under the lock every reservation counts under (as is the reply's usage row, app/api/bots/ai-usage/route.ts): a reservation reads the notes
