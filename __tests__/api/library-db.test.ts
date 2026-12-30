@@ -2713,13 +2713,13 @@ run('the team Library (real database)', () => {
       await clearTeamCopyReports(copy.id, personOf('editor'));
       expect(await mine()).toHaveLength(1);
       // Universe looked and closed it; a second tap changes nothing until the team's own record is gone
-      const number = (await mine())[0].number;
-      expect(await closePlatformReport(number, people.root.id)).toBe(true);
-      expect(await closePlatformReport(number, people.root.id)).toBe(false);
+      const first = (await mine())[0];
+      expect(await closePlatformReport(first, people.root.id)).toBe(true);
+      expect(await closePlatformReport(first, people.root.id)).toBe(false);
       expect(await mine()).toEqual([]);
       await reportTeamCopy(copy.id, personOf('member'));
       expect(await mine()).toHaveLength(1);
-      await closePlatformReport(number, people.root.id);
+      await closePlatformReport((await mine())[0], people.root.id);
       await reportTeamCopy(copy.id, personOf('member'));
       expect(await mine()).toEqual([]);
       await clearTeamCopyReports(copy.id, personOf('editor'));
@@ -2731,6 +2731,32 @@ run('the team Library (real database)', () => {
       expect(await mine()).toMatchObject([{ copy: 'deleted' }]);
     });
 
+    test('a report sent again goes to the top, and a Close from before it was sent again does nothing', async () => {
+      const send = async () => {
+        const work = await makeArtifact('maker');
+        const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+        await reportTeamCopy(copy.id, personOf('member'), new Date(Date.now() - 60_000));
+        return copy;
+      };
+      const older = await send();
+      const newer = await send();
+      const open = async () => (await openPlatformReports()).reports.filter((row) => [older.id, newer.id].includes(row.itemId));
+      const shown = (await open()).find((row) => row.itemId === older.id)!;
+      expect(await closePlatformReport(shown, people.root.id)).toBe(true);
+      await clearTeamCopyReports(older.id, personOf('editor'));
+      await reportTeamCopy(older.id, personOf('member'));
+      const again = await open();
+      expect(again.map((row) => row.itemId)).toEqual([older.id, newer.id]);
+      expect(again[0].number).toBe(shown.number);
+      expect(await closePlatformReport(shown, people.root.id)).toBe(false);
+      expect(await open()).toHaveLength(2);
+      // The page after a report starts with the one sent before it, whatever their numbers
+      const after = (await openPlatformReports(again[0])).reports.map((row) => row.itemId);
+      expect(after).toContain(newer.id);
+      expect(after).not.toContain(older.id);
+      for (const row of again) await closePlatformReport(row, people.root.id);
+    });
+
     test('only a super admin reads or closes Universe’s reports', async () => {
       const before = process.env.SUPER_ADMINS;
       process.env.SUPER_ADMINS = `root-${tag}@example.test`;
@@ -2740,14 +2766,19 @@ run('the team Library (real database)', () => {
         for (const session of [null, { id: people.owner.id, email: `owner-${tag}@example.test` }]) {
           mockedSession.current = session as typeof mockedSession.current;
           expect((await get()).status).toBe(403);
-          expect((await patch({ number: 1 })).status).toBe(403);
+          expect((await patch({ number: 1, createdAt: new Date().toISOString() })).status).toBe(403);
         }
         mockedSession.current = { id: people.root.id, email: `root-${tag}@example.test` } as unknown as typeof mockedSession.current;
         const listed = await get();
         expect(listed.status).toBe(200);
-        expect((await listed.json()).reports.length).toBeGreaterThan(0);
-        expect((await patch({ number: 2_000_000_000 })).status).toBe(404);
-        expect((await patch({ number: 1, extra: true })).status).toBe(400);
+        const [latest] = (await listed.json()).reports as { number: number; createdAt: string }[];
+        const paged = await reportsRoute(new NextRequest(`http://orbit.test/api/admin/library-reports?before=${latest.number}&beforeAt=${encodeURIComponent(latest.createdAt)}`));
+        expect(paged.status).toBe(200);
+        expect((await reportsRoute(new NextRequest(`http://orbit.test/api/admin/library-reports?before=${latest.number}`))).status).toBe(400);
+        expect((await patch({ number: latest.number })).status).toBe(400);
+        expect((await patch({ number: 2_000_000_000, createdAt: latest.createdAt })).status).toBe(404);
+        expect((await patch({ number: 1, createdAt: latest.createdAt, extra: true })).status).toBe(400);
+        expect((await patch({ number: latest.number, createdAt: latest.createdAt })).status).toBe(200);
       } finally {
         mockedSession.current = null;
         process.env.SUPER_ADMINS = before;

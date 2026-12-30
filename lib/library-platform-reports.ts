@@ -6,10 +6,20 @@ import { prisma } from '@/lib/db';
  */
 export const PAGE = 50;
 
-export async function openPlatformReports(before?: number) {
+/**
+ * One time a report was sent. A report sent again after it was closed keeps its number and takes a new time, so the two together
+ * say which time is meant.
+ */
+export type Occurrence = { number: number; createdAt: Date };
+
+/** The open reports, the latest sent first. `before`: the last one of the page above. */
+export async function openPlatformReports(before?: Occurrence) {
   const rows = await prisma.libraryPlatformReport.findMany({
-    where: { closedAt: null, ...(before ? { number: { lt: before } } : {}) },
-    orderBy: { number: 'desc' },
+    where: {
+      closedAt: null,
+      ...(before ? { OR: [{ createdAt: { lt: before.createdAt } }, { createdAt: before.createdAt, number: { lt: before.number } }] } : {}),
+    },
+    orderBy: [{ createdAt: 'desc' }, { number: 'desc' }],
     take: PAGE + 1,
   });
   const shown = rows.slice(0, PAGE);
@@ -33,12 +43,12 @@ export async function openPlatformReports(before?: number) {
         createdAt: row.createdAt,
       };
     }),
-    next: rows.length > PAGE ? shown[shown.length - 1].number : null,
+    next: rows.length > PAGE ? { number: shown[shown.length - 1].number, createdAt: shown[shown.length - 1].createdAt } : null,
   };
 }
 
-/** Looked at. Says whether there was an open report with that number. */
-export async function closePlatformReport(number: number, adminId: string, now: Date = new Date()): Promise<boolean> {
-  const { count } = await prisma.libraryPlatformReport.updateMany({ where: { number, closedAt: null }, data: { closedAt: now, closedBy: adminId } });
+/** Looked at. Only the time that was looked at is closed: false when it is not open, or was sent again since. */
+export async function closePlatformReport({ number, createdAt }: Occurrence, adminId: string, now: Date = new Date()): Promise<boolean> {
+  const { count } = await prisma.libraryPlatformReport.updateMany({ where: { number, createdAt, closedAt: null }, data: { closedAt: now, closedBy: adminId } });
   return count === 1;
 }

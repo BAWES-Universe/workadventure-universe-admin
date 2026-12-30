@@ -13,9 +13,10 @@ import type { openPlatformReports } from '@/lib/library-platform-reports';
 type Stored = Awaited<ReturnType<typeof openPlatformReports>>;
 type Row = Omit<Stored['reports'][number], 'createdAt'> & { createdAt: string };
 type Removed = Omit<Awaited<ReturnType<typeof removedByUniverse>>['removed'][number], 'removedAt'> & { removedAt: string };
-type Queue = { reports: Row[]; next: number | null; removed: Removed[]; removedNext: number | null };
+type Next = { number: number; createdAt: string };
+type Queue = { reports: Row[]; next: Next | null; removed: Removed[]; removedNext: number | null };
 type Change = { method: 'PATCH' | 'POST' | 'DELETE'; body: Record<string, unknown> };
-type Input = { before?: number; moreRemoved?: number; change?: Change };
+type Input = { before?: Next; moreRemoved?: number; change?: Change };
 // The same limit as the server's REASON_MAX
 const REASON_MAX = 500;
 const url = '/api/admin/library-reports';
@@ -89,7 +90,7 @@ function ReportList() {
         setRemoving(null);
         if (change.method === 'POST' && done?.ok) setUnread(!!(await done.json()).unread);
       }
-      const query = before ? '?before=' + before : moreRemoved !== undefined ? '?removed=' + moreRemoved : '';
+      const query = before ? '?before=' + before.number + '&beforeAt=' + encodeURIComponent(before.createdAt) : moreRemoved !== undefined ? '?removed=' + moreRemoved : '';
       const response = await authenticatedFetch(url + query, { cache: 'no-store' });
       if (!check(response)) return;
       const page: Queue = await response.json();
@@ -170,7 +171,7 @@ function ReportList() {
               </form>
             ) : (
               <div className="flex flex-wrap gap-2">
-                <Button variant="outline" disabled={pending} onClick={() => request({ change: { method: 'PATCH', body: { number: row.number } } })}>{words.close}</Button>
+                <Button variant="outline" disabled={pending} onClick={() => request({ change: { method: 'PATCH', body: { number: row.number, createdAt: row.createdAt } } })}>{words.close}</Button>
                 {/* Also when the universe removed it itself: its managers could still put that back */}
                 {(row.copy === 'there' || row.copy === 'removed') && (
                   <Button variant="destructive" disabled={pending} onClick={() => setRemoving({ number: row.number, reason: '' })}>{words.remove}</Button>

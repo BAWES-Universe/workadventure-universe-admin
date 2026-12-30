@@ -7,6 +7,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 
 export const runtime = 'nodejs';
 
+const time = z.iso.datetime().transform((value) => new Date(value));
 const reply = (body: unknown, status = 200) => NextResponse.json(body, { status, headers: { 'Cache-Control': 'private, no-store' } });
 
 async function admin(request: NextRequest, run: (adminId: string) => Promise<NextResponse>) {
@@ -20,17 +21,19 @@ async function admin(request: NextRequest, run: (adminId: string) => Promise<Nex
 }
 
 /**
- * GET: the open reports of Library copies, newest first (?before=number for the next page), and the copies Universe has
+ * GET: the open reports of Library copies, latest sent first (?before=number&beforeAt=time for the next page), and the copies Universe has
  * removed (?removed=offset for more of those alone). Super admins only.
  */
 export function GET(request: NextRequest) {
   return admin(request, async () => {
     const query = z
-      .object({ before: z.coerce.number().pipe(z.int32().positive()).optional(), removed: z.coerce.number().pipe(z.int32().nonnegative()).optional() })
+      .object({ before: z.coerce.number().pipe(z.int32().positive()).optional(), beforeAt: time.optional(), removed: z.coerce.number().pipe(z.int32().nonnegative()).optional() })
+      .refine((value) => (value.before === undefined) === (value.beforeAt === undefined))
       .safeParse(Object.fromEntries(request.nextUrl.searchParams));
     if (!query.success) return reply({ error: 'Invalid request data' }, 400);
     if (query.data.removed !== undefined) return reply(await removedByUniverse(query.data.removed));
-    const [open, removed] = await Promise.all([openPlatformReports(query.data.before), removedByUniverse()]);
+    const { before, beforeAt } = query.data;
+    const [open, removed] = await Promise.all([openPlatformReports(before && beforeAt ? { number: before, createdAt: beforeAt } : undefined), removedByUniverse()]);
     return reply({ ...open, ...removed });
   });
 }
@@ -45,15 +48,15 @@ function change<T>(request: NextRequest, shape: z.ZodType<T>, run: (body: T, adm
   });
 }
 
-const close = z.object({ number: z.int32().positive() }).strict();
+const close = z.object({ number: z.int32().positive(), createdAt: time }).strict();
 const item = z.string().min(1).max(64);
 const remove = z.object({ itemId: item, reason: z.string().trim().min(1).max(REASON_MAX) }).strict();
 const putBack = z.object({ itemId: item }).strict();
 
-/** PATCH { number }: closes one report. 404 when it is not open. */
+/** PATCH { number, createdAt }: closes one report as it was shown. 404 when it is not open, or was sent again since. */
 export function PATCH(request: NextRequest) {
   return change(request, close, async (body, adminId) =>
-    (await closePlatformReport(body.number, adminId)) ? reply({ closed: true }) : reply({ error: 'not_found' }, 404));
+    (await closePlatformReport(body, adminId)) ? reply({ closed: true }) : reply({ error: 'not_found' }, 404));
 }
 
 /** POST { itemId, reason }: removes a copy and tells the people concerned; `unread` counts pages that could be added again. 404 when it is gone or already removed. */

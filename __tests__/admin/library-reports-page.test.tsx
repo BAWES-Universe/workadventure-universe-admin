@@ -32,14 +32,25 @@ describe('Library reports', () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it('shows a report with its universe and reporter, and closes it by number', async () => {
+  it('shows a report with its universe and reporter, and closes the one that was shown', async () => {
     mockFetch.mockResolvedValueOnce(ok({ reports: [row], next: null, removed: [], removedNext: null })).mockResolvedValueOnce(ok({ closed: true })).mockResolvedValueOnce(ok({ reports: [], next: null, removed: [], removedNext: null }));
     const { container } = render(<LibraryReportsPage />);
     await screen.findByText('Launch plan');
     for (const words of ['Falcon Studio', 'Sara', 'made-up-id', 'Deleted']) expect(container.textContent).toContain(words);
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     await screen.findByText('No reports waiting');
-    await waitFor(() => expect(mockFetch).toHaveBeenNthCalledWith(2, url, { method: 'PATCH', body: JSON.stringify({ number: 8 }) }));
+    await waitFor(() => expect(mockFetch).toHaveBeenNthCalledWith(2, url, { method: 'PATCH', body: JSON.stringify({ number: 8, createdAt: row.createdAt }) }));
+  });
+
+  it('asks for the next page after the last report shown, by its time and number', async () => {
+    mockFetch
+      .mockResolvedValueOnce(ok({ reports: [row], next: { number: 8, createdAt: row.createdAt }, removed: [], removedNext: null }))
+      .mockResolvedValueOnce(ok({ reports: [{ ...row, number: 9, title: 'Older one' }], next: null, removed: [], removedNext: null }));
+    render(<LibraryReportsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'More reports' }));
+    await screen.findByText('Older one');
+    expect(screen.getByText('Launch plan')).toBeTruthy();
+    expect(mockFetch.mock.calls[1][0]).toBe(`${url}?before=8&beforeAt=${encodeURIComponent(row.createdAt)}`);
   });
 
   it('removes a copy only with a reason, keeps what was typed when it fails, and puts it back', async () => {
