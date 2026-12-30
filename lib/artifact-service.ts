@@ -149,6 +149,8 @@ export interface ArtifactView {
   changeScope: string;
   /** Whether the page its link opens names the owner beside the Brick (the owner's choice in Share). */
   nameOnLink: boolean | null;
+  /** Told to its owner alone, on opening: the name that link would show beside the Brick, or null when none may be shown. */
+  linkName?: string | null;
   /** The kind of chat it was made in; a copy has none. */
   chatKind: string | null;
   copiedFromId: string | null;
@@ -952,6 +954,8 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   // Only its owner gets this far with a private one: the address is theirs, for this opening
   const pass = isJustYou(artifact) && who.userId ? await issuePass(artifact, who.userId, now) : null;
   const view = await asSeenBy(viewOf(artifact, shown), artifact, who);
+  // So Share can quote the very line the link will show, before anything is published
+  if (isOwner(artifact, who)) view.linkName = await publicName(artifact.ownerId);
   // Its owner is told whether the published version is still there, so Share can offer to publish again if it is not
   if (view.published && isOwner(artifact, who)) view.published.available = !!(await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: artifact.id, number: view.published.version } }, select: { id: true } }));
   return { artifact: view, version: versionView(row, addressOf(artifact, row, files, pass), pass, shown), you: rightsOf(artifact, who, now) };
@@ -1750,8 +1754,13 @@ export async function openOwned(id: string, userId: string, ctx: Context = defau
 
 /** The owner's name as the link may show it: only while "Show my name" is on, by the credit rule (lib/discover-credit). */
 async function nameShownByLink(artifact: Pick<ArtifactRow, 'nameOnLink' | 'ownerId'>): Promise<string | null> {
-  if (artifact.nameOnLink !== true || !artifact.ownerId) return null;
-  return (await shownPeople(prisma, [artifact.ownerId])).get(artifact.ownerId) ?? null;
+  return artifact.nameOnLink === true ? publicName(artifact.ownerId) : null;
+}
+
+/** The name this person goes by in public (lib/discover-credit), or null when there is none to show. */
+async function publicName(userId: string | null): Promise<string | null> {
+  if (!userId) return null;
+  return (await shownPeople(prisma, [userId])).get(userId) ?? null;
 }
 
 async function viewOfVersion(artifact: ArtifactRow, shown: Shown, row: VersionRow, files: Context['files'], pass: Pass | null = null): Promise<PublicView> {
