@@ -152,6 +152,8 @@ export interface ComputerProvider {
   /** Whatever the provider keeps up between jobs (the real one builds its image). Asked by the sweep; never throws. */
   maintain(): Promise<void>;
   /** Lets it rest after a job: the disk is kept, nothing else is billed. */
+  /** Removes building leftovers from a computer that is on (lib/computer-leftovers.ts), when its owner asked for it in their Drive. */
+  clearLeftovers?(ref: string): Promise<void>;
   rest(ref: string): Promise<void>;
   /** A stop of ours (usage used up, a safety stop, the Brick deleted). The disk is kept. */
   stop(ref: string): Promise<void>;
