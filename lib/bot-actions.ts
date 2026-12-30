@@ -697,17 +697,23 @@ export async function finishAttempt(
   at?: Date,
 ): Promise<ActionView> {
   return prisma.$transaction(async (tx) => {
-    const row = await load(tx, botId, id);
-    const attempt = row.attempts.find((a) => a.id === input.attemptId);
-    if (!attempt) throw new BotActionError(404, 'attempt_not_found', 'No such attempt');
-    if (row.status !== 'running' || attempt.state !== 'claimed') {
-      throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
-    }
+    const running = async () => {
+      const row = await load(tx, botId, id);
+      const attempt = row.attempts.find((a) => a.id === input.attemptId);
+      if (!attempt) throw new BotActionError(404, 'attempt_not_found', 'No such attempt');
+      if (row.status !== 'running' || attempt.state !== 'claimed') {
+        throw new BotActionError(409, 'not_running', 'This attempt is no longer the one running');
+      }
+      return { row, attempt };
+    };
+    let { row, attempt } = await running();
 
     // Lock work before its action, in the same order as Stop. Late provider results
     // cannot resume a stopped job or replace a previously reported uncertain effect.
     const workId = workIdOf(row.conversationKey);
     const work = workId ? await activeWork(tx, row, at) : null;
+    // Read again after that wait: another report of this attempt may have been recorded meanwhile
+    if (workId) ({ row, attempt } = await running());
     const now = at ?? new Date();
     if (workId && (!work || attempt.leaseExpiresAt <= now)) return toView(row);
     const marked = await tx.botActionAttempt.updateMany({

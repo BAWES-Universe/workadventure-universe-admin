@@ -345,7 +345,8 @@ async function receipt(tx: Tx, input: Extract<WorkCommand, { op: 'deliver' | 'de
   if (input.op === 'deliver') {
     const notice = await noticeFor(tx, row);
     if (!notice) await undeliverable(tx, row);
-    return notice ? { ok: true, notice } : denied;
+    // Those checks can wait on other locks. A lease that ended meanwhile gives no permission; the notice is offered again.
+    return notice && row.leaseUntil > new Date() ? { ok: true, notice } : denied;
   }
   await tx.brickWorkCard.update({ where: { id: row.id }, data: { ...release, deliveredAt: new Date(), deliveredEventId: input.eventId } });
   return accepted;

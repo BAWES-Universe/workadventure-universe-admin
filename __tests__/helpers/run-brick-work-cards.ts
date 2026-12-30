@@ -294,6 +294,34 @@ async function main() {
       await mustFail({ op: 'check', ...resumed, action: 'app' });
       await receipt('scope');
 
+      // Two reports of one attempt: the one that waited for the job reads again, and is told it is no longer running
+      if (db.kind === 'postgres') {
+        const { Client } = await import('pg');
+        const holder = new Client({ connectionString: db.url });
+        await holder.connect();
+        try {
+          const twice = await start();
+          const card = await propose(twice);
+          await decide(fromId, card.id, { actorKey: userId, decision: 'approve', revision: 1 });
+          const once = await claim(fromId, card.id, {});
+          assert(once.claimed);
+          await holder.query('BEGIN');
+          await holder.query('SELECT id FROM brick_work_cards WHERE id = $1 FOR UPDATE', [twice.id]);
+          const report = () => finishAttempt(fromId, card.id, { attemptId: once.attemptId, outcome: 'succeeded' })
+            .then(view => view.status, (error: { code?: string }) => error.code);
+          const both = [report(), report()];
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          await holder.query('COMMIT');
+          assert.deepEqual((await Promise.all(both)).sort(), ['done', 'not_running']);
+          const gone_on = await take();
+          await mustPass(model(gone_on));
+          await mustPass(end(gone_on));
+          await receipt(null);
+        } finally {
+          await holder.end();
+        }
+      }
+
       // An approved App step that used the last try still gets its go-on run, with tries of its own, and no second step
       const last = await start();
       await expire(last.id);
@@ -365,6 +393,22 @@ async function main() {
           await holder.query('COMMIT');
           assert.deepEqual(await late_call, { ok: false });
           await receipt('dead_run');
+
+          // Nor is one to tell the outcome, when the lease ends while the Bricks are checked. It is offered again.
+          const told = await start();
+          await mustPass(model(told));
+          await mustPass(end(told));
+          const offered = (await poll()).notice!;
+          assert.equal(offered.id, told.id);
+          await holder.query('BEGIN');
+          await holder.query('SELECT id FROM bots WHERE id = $1 FOR UPDATE', [fromId]);
+          await prisma.brickWorkCard.update({ where: { id: told.id }, data: { leaseUntil: new Date(Date.now() + 800) } });
+          const late_say = send({ op: 'deliver', id: told.id, claim: offered.claim });
+          await soon();
+          await soon();
+          await holder.query('COMMIT');
+          assert.deepEqual(await late_say, { ok: false });
+          await receipt(null);
 
           // The list takes every Brick it needs in id order, so it never holds a higher one while it waits for a lower
           const [low, high] = [randomUUID(), randomUUID()].sort();
