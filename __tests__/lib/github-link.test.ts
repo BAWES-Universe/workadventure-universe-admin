@@ -42,6 +42,8 @@ jest.mock('@/lib/github/judge', () => ({
   })),
 }));
 
+jest.mock('@/lib/map-share', () => ({ isSharedOnMapBot: jest.fn(async () => true) }));
+
 // What a refusal is (lib/github/access.ts, tested on its own): set per test; the rest of the module is the real one
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
 jest.mock('@/lib/github/access', () => ({ ...jest.requireActual('@/lib/github/access'), accessCase: jest.fn(async () => ({ kind: 'unknown' })) }));
@@ -107,6 +109,35 @@ describe('a GitHub tool call', () => {
     jest.mocked(gitHubToken).mockResolvedValue({ status: 'ok', token: 'ghu_old', login: 'sara' });
     await call('call-3', github);
     expect(gitHubTokenRefused).toHaveBeenCalledWith('c', 'ghu_old');
+  });
+
+  describe('whose settings change while it is on its way', () => {
+    const text = (outcome: Awaited<ReturnType<typeof call>>) => JSON.parse((outcome as { answer: { body: string } }).answer.body).result as { content: { text: string }[]; isError: boolean };
+    const commentOn = { name: 'github_create_issue', arguments: { repo: 'acme/tools', title: 'Broken' } };
+
+    it('does not run an action switched off while the token was being got', async () => {
+      const github = answers(201);
+      jest.mocked(gitHubToken).mockImplementationOnce(async () => {
+        choices.set('github_create_issue', 'off');
+        return { status: 'ok', token: 'ghu_x', login: 'sara' };
+      });
+      const result = text(await call('late-1', github, commentOn));
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('off');
+      expect(github).not.toHaveBeenCalled();
+      expect(written.has('github:b:late-1')).toBe(false);
+    });
+
+    it('on a map Brick, sends no change for someone shut out after the call was let in, and keeps nothing', async () => {
+      jest.mocked(gitHubToken).mockResolvedValue({ status: 'ok', token: 'ghu_x', login: 'sara' });
+      jest.mocked(prisma.bot.findUnique).mockResolvedValueOnce({ roomId: 'r', ownerId: null, name: 'Nudge' } as never);
+      const github = answers(201);
+      const stillAllowed = jest.fn().mockResolvedValueOnce(true).mockResolvedValue(false);
+      const outcome = await linkGitHub({ botId: 'b', connectionId: 'c', ownerId: 'o', callId: 'late-2', others: true, stillAllowed, message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: commentOn } }, github);
+      expect(outcome).toEqual({ status: 'not_owner' });
+      expect(github).not.toHaveBeenCalled();
+      expect(written.has('github:b:late-2')).toBe(false);
+    });
   });
 
   describe('that failed', () => {

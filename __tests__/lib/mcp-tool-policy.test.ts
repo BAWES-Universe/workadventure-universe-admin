@@ -10,6 +10,7 @@ type ServerRow = {
   makeSetting: string;
   changeSetting: string;
   deleteSendSetting: string;
+  voiceHeldRows: string[];
   policyRevision: number;
   toolsCut: boolean;
   toolsSeen: number | null;
@@ -155,6 +156,7 @@ const server = (over: Partial<ServerRow> = {}): ServerRow => ({
   makeSetting: 'rightAway',
   changeSetting: 'asksFirst',
   deleteSendSetting: 'asksFirst',
+  voiceHeldRows: [],
   policyRevision: 1,
   toolsCut: false,
   toolsSeen: null,
@@ -236,6 +238,7 @@ describe('a server’s state', () => {
     expect(await readServerTools('bot-1', 'srv-1')).toEqual({
       serverId: 'srv-1',
       kind: 'tools',
+      takesDoes: true,
       state: 'notConfirmedYet',
       policyRevision: 1,
       settings: DEFAULT_SETTINGS,
