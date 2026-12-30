@@ -3,7 +3,6 @@ import { ownsBrick } from '@/lib/brick';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { brickOwnRowsOf, isOwnApp, ownCopyWorks, ownGrantsOf, sameApp } from '@/lib/app-same';
 import { connectedState } from '@/lib/app-connections';
-import { onBrickTeam } from '@/lib/brick-team-room';
 import { INSTANT_APPS } from '@/lib/instant/values';
 
 /**
@@ -18,16 +17,6 @@ export async function ownerAsker(botId: string, input: { forOwner?: boolean; req
   if (!input.requesterKey) return null;
   const asker = await findUserByIdentifier(input.requesterKey);
   return asker && !asker.isGuest && asker.id === bot.ownerId ? bot.ownerId : null;
-}
-
-/**
- * Who an Instant run asked in a shared Brick's team chat is for: whoever asked, on their own Instant Apps credit, while they are
- * in that chat. Returns their id, or null for anyone else.
- */
-export async function teamAsker(botId: string, requesterKey: string | null | undefined): Promise<string | null> {
-  if (!requesterKey) return null;
-  const asker = await findUserByIdentifier(requesterKey);
-  return asker && !asker.isGuest && (await onBrickTeam(botId, asker.id)) ? asker.id : null;
 }
 
 /** An App's name compared loosely, so "google_maps" and "googlemaps" are the same App. */

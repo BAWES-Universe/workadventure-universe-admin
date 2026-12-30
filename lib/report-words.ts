@@ -127,6 +127,14 @@ const CODES: Record<string, { headline: Pair; sentence: Pair }> = {
     headline: ['Changing a page: cut off', 'تعديل صفحة: انقطع'],
     sentence: ['The reply reached the longest length allowed before the change was finished.', 'بلغ الرد أقصى طول مسموح قبل اكتمال التعديل.'],
   },
+  make_artifact_unconfirmed: {
+    headline: ['Making a page: save not confirmed', 'إنشاء صفحة: لم يتأكد الحفظ'],
+    sentence: ['The Brick couldn’t confirm that the page was saved.', 'لم يتمكن Brick من التأكد من حفظ الصفحة.'],
+  },
+  change_artifact_unconfirmed: {
+    headline: ['Changing a page: save not confirmed', 'تعديل صفحة: لم يتأكد الحفظ'],
+    sentence: ['The Brick couldn’t confirm that the change was saved.', 'لم يتمكن Brick من التأكد من حفظ التعديل.'],
+  },
   make_file_cut_off: {
     headline: ['Making a file: cut off', 'إنشاء ملف: انقطع'],
     sentence: ['The reply reached the longest length allowed before the file was finished.', 'بلغ الرد أقصى طول مسموح قبل اكتمال الملف.'],
@@ -161,6 +169,9 @@ export function reportHeadline({ code, tool, failure, area, appName }: WordsOf, 
   const what = tool === 'app' ? app : DOING[tool] ? capital(DOING[tool][at]) : (AREAS[area] ?? AREAS.other)[at];
   return `${what}: ${how}`;
 }
+
+/** A part of the product by its name ("Pages"), as the list's filters and rows say it. */
+export const areaName = (area: string, ar = false): string => (AREAS[area] ?? AREAS.other)[ar ? 1 : 0];
 
 /** What was being done, with no outcome: "Making a page", an App's name, or the area when no step ran. */
 export function reportDoing({ tool, area, appName }: Pick<WordsOf, 'tool' | 'area' | 'appName'>, ar = false): string {

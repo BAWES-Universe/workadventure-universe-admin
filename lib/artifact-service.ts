@@ -4,7 +4,6 @@ import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { inTeamRoom } from '@/lib/brick-team-room';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ensurePicture, PICTURE_KEY, pictureKeyFor } from '@/lib/artifact-picture';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
@@ -150,6 +149,8 @@ export interface ArtifactView {
   changeScope: string;
   /** Whether the page its link opens names the owner beside the Brick (the owner's choice in Share). */
   nameOnLink: boolean | null;
+  /** Told to its owner alone, on opening: the name that link would show beside the Brick, or null when none may be shown. */
+  linkName?: string | null;
   /** The kind of chat it was made in; a copy has none. */
   chatKind: string | null;
   copiedFromId: string | null;
@@ -930,18 +931,9 @@ function viewerIsInChat(artifact: { chatKind: string | null; chatRef: string | n
   return viewer.inChat && viewer.chat !== undefined && inThisChat(artifact, viewer.chat);
 }
 
-/**
- * A Brick's team chat is a chat the game cannot vouch anyone into, so Orbit says who is in it: whoever is on that Brick's team now.
- */
-async function withTeamChat(who: Who, chat: { kind: string | null; ref: string | null }): Promise<Who> {
-  if (who.inChat || !who.userId || chat.kind !== 'dm' || !chat.ref) return who;
-  return (await inTeamRoom(chat.ref, who.userId)) ? { ...who, inChat: true } : who;
-}
-
 /** The person looking at this artifact: their account, and whether they are in the chat it was made in. */
 async function whoIsLooking(artifact: ArtifactRow, viewer: Viewer): Promise<Who> {
-  const who = await resolvePerson(viewer.person, viewerIsInChat(artifact, viewer));
-  return withTeamChat(who, { kind: artifact.chatKind, ref: artifact.chatRef });
+  return resolvePerson(viewer.person, viewerIsInChat(artifact, viewer));
 }
 
 export interface Opened {
@@ -962,6 +954,8 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   // Only its owner gets this far with a private one: the address is theirs, for this opening
   const pass = isJustYou(artifact) && who.userId ? await issuePass(artifact, who.userId, now) : null;
   const view = await asSeenBy(viewOf(artifact, shown), artifact, who);
+  // So Share can quote the very line the link will show, before anything is published
+  if (isOwner(artifact, who)) view.linkName = await publicName(artifact.ownerId);
   // Its owner is told whether the published version is still there, so Share can offer to publish again if it is not
   if (view.published && isOwner(artifact, who)) view.published.available = !!(await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: artifact.id, number: view.published.version } }, select: { id: true } }));
   return { artifact: view, version: versionView(row, addressOf(artifact, row, files, pass), pass, shown), you: rightsOf(artifact, who, now) };
@@ -1760,8 +1754,13 @@ export async function openOwned(id: string, userId: string, ctx: Context = defau
 
 /** The owner's name as the link may show it: only while "Show my name" is on, by the credit rule (lib/discover-credit). */
 async function nameShownByLink(artifact: Pick<ArtifactRow, 'nameOnLink' | 'ownerId'>): Promise<string | null> {
-  if (artifact.nameOnLink !== true || !artifact.ownerId) return null;
-  return (await shownPeople(prisma, [artifact.ownerId])).get(artifact.ownerId) ?? null;
+  return artifact.nameOnLink === true ? publicName(artifact.ownerId) : null;
+}
+
+/** The name this person goes by in public (lib/discover-credit), or null when there is none to show. */
+async function publicName(userId: string | null): Promise<string | null> {
+  if (!userId) return null;
+  return (await shownPeople(prisma, [userId])).get(userId) ?? null;
 }
 
 async function viewOfVersion(artifact: ArtifactRow, shown: Shown, row: VersionRow, files: Context['files'], pass: Pass | null = null): Promise<PublicView> {
@@ -2051,7 +2050,7 @@ export async function listChatArtifacts(viewer: Viewer, offset = 0, botId?: stri
   if (!chat) return { artifacts: [], total: 0, next: null };
   pruneSometimes(ctx);
   // Every artifact here was made in this chat, so the game's word counts for all of them (see viewerIsInChat)
-  const who = await withTeamChat(await resolvePerson(viewer.person, viewer.inChat), chat);
+  const who = await resolvePerson(viewer.person, viewer.inChat);
   const own: Prisma.ArtifactWhereInput[] = who.userId ? [{ ownerId: who.userId }] : [];
   // In the chat: everything made in it, but someone else's "Just you" is not theirs to open (game #1994). Outside it: only
   // their own and those shared by link.
