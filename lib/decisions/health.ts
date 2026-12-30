@@ -1,8 +1,7 @@
 import type { TestEntry } from './config';
 import type { DecisionStore } from './store';
-import type { CheckCalibration, RevisionRecord } from './types';
+import type { RevisionRecord } from './types';
 import { TEST_SETS, usesFixture, validateVoiceRoute, validateWithFallback, type RouteUnderTest, type Samples, type Trial } from './validation';
-import type { VoiceCalibration } from './voice';
 import type { AskVoice } from './voice-routes';
 
 /**
