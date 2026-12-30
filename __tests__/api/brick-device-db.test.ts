@@ -19,6 +19,7 @@ import { changeDevice, disconnectDevice, listDevices, tidyDeviceRows } from '@/l
 import { speechReserved } from '@/lib/speech-reserved';
 import { claimSpeech, recordSpoken, redeemTicket, startTurn, turnIdOf, turnLive, turnStillOn } from '@/lib/brick-device/turns';
 import { reserveVoiceNote } from '@/lib/voice-note-turns';
+import { checkVoiceAllowance, voiceRepliesLeft } from '@/lib/voice-allowance';
 import { deleteBrick, undoBrickDelete } from '@/lib/brick-delete';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -611,6 +612,33 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       expect(await spokenAs({ turnId, seconds: 0, payer: 'universe-ai' })).toBe(true);
       await tidyDeviceRows(new Date(Date.now() + 61 * 60_000));
       expect(await prisma.meterEvent.count({ where: { personId: owner.id, kind: 'speech' } })).toBe(0);
+    });
+
+    it('sound that was certainly not made does not cost them a spoken reply', async () => {
+      const { own, deviceId, seat, token } = await talking('jana');
+      const turns = await Promise.all([spoken(), spoken()].map(async (turn) => {
+        const turned = await redeemTicket(await ticketFor(token, seat, turn));
+        if (!turned) throw new Error('no turn');
+        return { turnId: turnIdOf(deviceId, seat, turn), userId: turned.person.uuid };
+      }));
+      const { userId } = turns[0];
+      const left = async () => (await voiceRepliesLeft(own, { userId }))?.left;
+      const all = await left();
+      expect(all).toBeGreaterThan(0);
+
+      // The place was taken and its answer never reached the bot server, which makes no sound and says so, twice
+      expect(await claim(turns[0].turnId)).toBe(true);
+      expect((await checkVoiceAllowance(own, { userId, turnId: turns[0].turnId })).allowed).toBe(true);
+      expect(await left()).toBe((all as number) - 1);
+      expect(await spokenAs({ turnId: turns[0].turnId, seconds: 0, payer: 'universe-ai' })).toBe(true);
+      expect(await spokenAs({ turnId: turns[0].turnId, seconds: 0, payer: 'universe-ai' })).toBe(true);
+      expect(await left()).toBe(all);
+
+      // The same when the report comes before any claim did
+      await checkVoiceAllowance(own, { userId, turnId: turns[1].turnId });
+      expect(await spokenAs({ turnId: turns[1].turnId, seconds: 0, payer: 'universe-ai' })).toBe(true);
+      expect(await left()).toBe(all);
+      expect(await prisma.voiceReplyUse.count({ where: { botId: own } })).toBe(0);
     });
 
     it('a claim taken back before it arrives is spent, and nothing is ever booked for it', async () => {
