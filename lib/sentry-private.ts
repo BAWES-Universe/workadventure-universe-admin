@@ -36,8 +36,8 @@ const DISCOVER_ROUTE = /\/api\/(?:discover|collections|makers|admin\/discover\/(
 const LOOK_ROUTE = /\/api\/bots\/[^/?#]+\/computer-look(?:[/?#]|$)/;
 const isDiscoverRequest = (value: unknown) => typeof value === 'string' && (DISCOVER_ROUTE.test(value) || LOOK_ROUTE.test(value));
 
-/** Linking a device: digits, secrets, tokens and keys travel only in these requests' bodies and headers. */
-const DEVICE_ROUTE = /\/api\/(?:me\/devices|devices\/gateway)(?:[/?#]|$)/;
+/** Linking and using a device: digits, secrets, tokens, tickets and keys travel only in these requests' bodies and headers. */
+const DEVICE_ROUTE = /\/api\/(?:me\/)?devices(?:[/?#]|$)/;
 const isDeviceRequest = (value: unknown) => typeof value === 'string' && DEVICE_ROUTE.test(value);
 const isUntraced = (value: unknown) => isDiscoverRequest(value) || isDeviceRequest(value);
 
@@ -63,6 +63,9 @@ function scrub(holder: Record<string, unknown> | unknown[], depth: number, seen:
   seen.add(holder);
   const entries: [string | number, unknown][] = Array.isArray(holder) ? holder.map((value, index) => [index, value]) : Object.entries(holder);
   for (const [key, value] of entries) {
+    // The SDK's working notes are not part of the report: they hold the live scopes, the client and its timers. Writing
+    // '[too deep to read]' into those overwrote Node's own timer list and stopped the server (30 Dec 2026)
+    if (depth === 0 && key === 'sdkProcessingMetadata') continue;
     if (typeof value === 'string') {
       if (holdsPrivateAddress(value)) (holder as Record<string | number, unknown>)[key] = withoutPass(value);
     } else if (value !== null && typeof value === 'object') {
@@ -83,6 +86,13 @@ function scrub(holder: Record<string, unknown> | unknown[], depth: number, seen:
  */
 export function scrubPrivateAddress<E extends object>(event: E): E {
   scrub(event as Record<string, unknown>, 0, new WeakSet());
+  // The one text of the SDK's notes that is sent: the trace's name, in the envelope's header. A copy: the SDK holds the other
+  const record = event as { sdkProcessingMetadata?: { dynamicSamplingContext?: { transaction?: string } } };
+  const metadata = record.sdkProcessingMetadata;
+  const trace = metadata?.dynamicSamplingContext;
+  if (trace?.transaction && holdsPrivateAddress(trace.transaction)) {
+    record.sdkProcessingMetadata = { ...metadata, dynamicSamplingContext: { ...trace, transaction: withoutPass(trace.transaction) } };
+  }
   return event;
 }
 

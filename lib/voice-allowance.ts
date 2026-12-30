@@ -6,7 +6,7 @@ import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { textReserve, voiceReplies } from '@/lib/voice-limit-values';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
 import { checkSpeechCap } from '@/lib/speech-cap';
-import { lockSpeech, speechReserved, SPEECH_LOCK } from '@/lib/speech-reserved';
+import { deviceTurnSettled, lockSpeech, SPEECH_LOCK, speechReserved } from '@/lib/speech-reserved';
 
 /**
  * Voice replies inside the Universe AI allowance (game #1669), decided by Khalid 29 Oct 2026: a spoken reply comes out of the
@@ -117,6 +117,7 @@ export async function checkVoiceAllowance(
       if (await tx.voiceReplyUse.findUnique({ where: { botId_turnId: { botId, turnId } }, select: { id: true } })) return { allowed: true };
       const stop = await checkSpeechCap({ personId: null, seconds: replySeconds, inFlight: await speechReserved(tx, { personKey: null, replySeconds, now }) }, now, tx);
       if (stop) return { allowed: false, resetsAt: stop.resetsAt };
+      if (await deviceTurnSettled(tx, turnId)) return { allowed: false, resetsAt: now.toISOString() };
       await tx.voiceReplyUse.create({ data: { botId, turnId, personKey: `anon:${botId}`, seconds: replySeconds, createdAt: now } });
       return { allowed: true };
     }, SPEECH_LOCK);
@@ -155,6 +156,7 @@ export async function checkVoiceAllowance(
     const inFlight = await speechReserved(tx, { personKey, replySeconds: served.limits.replySeconds, now });
     const stop = await checkSpeechCap({ personId: person.personId, seconds: served.limits.replySeconds, inFlight }, now, tx);
     if (stop) return { allowed: false, resetsAt: stop.resetsAt };
+    if (await deviceTurnSettled(tx, turnId)) return { allowed: false, resetsAt };
     await tx.voiceReplyUse.create({ data: { botId, turnId, personKey, seconds: served.limits.replySeconds, createdAt: now } });
     const left = Math.min(byVoice - 1, byText);
     return withLeft(Number.isFinite(left) ? Math.max(0, Math.floor(left)) : null, resetsAt);

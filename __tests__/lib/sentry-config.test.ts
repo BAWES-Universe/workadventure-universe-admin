@@ -18,7 +18,7 @@ const optionsOf = (file: string): Options => {
 const sampled = (context: Record<string, unknown>, options: Options) => options.tracesSampler({ inheritOrSampleWith: () => 1, ...context });
 
 describe.each(['../../sentry.server.config', '../../sentry.edge.config'])('%s', (file) => {
-  it.each(['/api/devices/gateway/start', '/api/devices/gateway/confirm', '/api/me/devices', '/api/me/devices/pairing/digits'])('takes no trace of %s', (path) => {
+  it.each(['/api/devices/gateway/start', '/api/devices/gateway/confirm', '/api/me/devices', '/api/me/devices/pairing/digits', '/api/devices/turns/redeem', '/api/devices/turns/live', '/api/devices/turns/speak', '/api/devices/turns/spoken'])('takes no trace of %s', (path) => {
     const options = optionsOf(file);
     expect(sampled({ name: `POST ${path}` }, options)).toBe(0);
     expect(sampled({ name: 'middleware POST', normalizedRequest: { url: `https://orbit.test${path}` } }, options)).toBe(0);
@@ -38,6 +38,19 @@ describe.each(['../../sentry.server.config', '../../sentry.edge.config'])('%s', 
       spans: [{ data: { 'http.request.header.authorization': 'SECRET', 'http.request.body.data': 'SECRET' } }],
     };
     expect(JSON.stringify(optionsOf(file).beforeSendTransaction(event))).not.toContain('SECRET');
+  });
+
+  it.each(['transaction', undefined])('sends nothing of a turn’s ticket or the service key (%s)', (type) => {
+    const url = 'https://orbit.test/api/devices/turns/redeem';
+    const event = {
+      ...(type ? { type, transaction: 'POST /api/devices/turns/redeem' } : {}),
+      request: { url, headers: { authorization: 'Bearer SECRET' }, data: '{"ticket":"SECRET"}' },
+      contexts: { trace: { data: { 'http.request.header.authorization': 'SECRET', 'http.target': '/api/devices/turns/redeem' } } },
+      spans: [{ data: { 'http.request.header.authorization': 'SECRET' } }],
+      breadcrumbs: [{ data: { url, request_body: 'SECRET' } }],
+    };
+    const options = optionsOf(file) as unknown as Record<string, (e: Record<string, unknown>) => unknown>;
+    expect(JSON.stringify((type ? options.beforeSendTransaction : options.beforeSend)(event))).not.toContain('SECRET');
   });
 
   it('takes a private file’s pass out of a trace', () => {
