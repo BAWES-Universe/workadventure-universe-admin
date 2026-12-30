@@ -5,6 +5,8 @@ import { lockForSelection } from '@/lib/discover';
 import { retryOnDeadlock } from '@/lib/deadlock';
 import { activeAccount, description, GalleryError, id, invalid, signedIn, snapshot, title, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { choice, entry, key, listed, missing, privateItems, withStars, type Choice, type Selection } from './discover-selection';
+import { shownName } from './shown-name';
+import { wokaLayersForMany } from './woka-avatar';
 
 // One atomic, ordered selection fits one full listOnDiscover page. This is also
 // GitHub REST's standard maximum page size (github/docs, using-pagination-in-the-rest-api).
@@ -60,6 +62,8 @@ async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
       for (const item of await privateItems(tx, mine.flatMap(row => row.entries), mine[0].ownerId, owner.viewer)) fallback.set(key(item), item);
     }
   }
+  const names = await ownerNames(tx, rows);
+  const lines = await templateLines(tx, refs);
   return rows.map(row => {
     const entries = row.entries.flatMap(saved => {
       const requiresListing = row.curated || row.state !== 'private';
@@ -85,7 +89,60 @@ async function hydrate(tx: Tx, rows: Collection[], owner?: { viewer: Viewer }) {
       return [own ? entry(own) : missing(saved, requiresListing)];
     });
     const { id, title, intro, state, curated } = row;
-    return { id, title, intro, state, curated, entries, ...(owner && curated ? { pinned: row.pinned } : {}) };
+    // A Universe shelf is credited to Universe, never to the account that made it.
+    const ownerName = curated ? null : names.get(row.ownerId) ?? null;
+    const lined = entries.map(item => {
+      // The saved version's description goes with a template the viewer may see; an unavailable item says nothing.
+      const line = item.unavailable ? undefined : lines.get(item.subjectId + ':' + item.version);
+      return line ? { ...item, line } : item;
+    });
+    return { id, title, intro, state, curated, ownerName, entries: lined, ...(owner && curated ? { pinned: row.pinned } : {}) };
+  });
+}
+
+/** What each member's collection is credited to: the maker page name when they chose one, else the name they go by. */
+async function ownerNames(tx: Tx, rows: Collection[]) {
+  const ids = [...new Set(rows.filter(row => !row.curated).map(row => row.ownerId))];
+  const names = new Map<string, string>();
+  if (!ids.length) return names;
+  const [users, pages] = await Promise.all([
+    tx.user.findMany({ where: { id: { in: ids }, isGuest: false }, select: { id: true, name: true } }),
+    tx.discoverMaker.findMany({ where: { userId: { in: ids }, enabled: true }, select: { userId: true, name: true } }),
+  ]);
+  const chosen = new Map(pages.map(page => [page.userId, page.name]));
+  for (const user of users) {
+    const name = shownName(chosen.get(user.id) ?? user.name);
+    if (name) names.set(user.id, name);
+  }
+  return names;
+}
+
+/** The one public line under a row. Only a Brick template has a public description. */
+async function templateLines(tx: Tx, refs: DiscoverCollectionEntry[]) {
+  const ids = [...new Set(refs.filter(ref => ref.kind === 'brick_template').map(ref => ref.subjectId))];
+  const lines = new Map<string, string>();
+  if (!ids.length) return lines;
+  const versions = await tx.brickTemplateVersion.findMany({ where: { templateId: { in: ids } }, select: { templateId: true, number: true, description: true } });
+  for (const version of versions) {
+    const line = version.description?.trim().split('\n')[0].trim();
+    if (line) lines.set(version.templateId + ':' + version.number, line);
+  }
+  return lines;
+}
+
+/**
+ * The owner's picture beside their name. It is read after the collection's transaction, so no connection is held while pictures are looked up,
+ * and only for a collection that already names its owner. A picture that cannot be read is left out.
+ */
+async function withFaces<T extends { id: string; ownerName: string | null }>(list: T[]): Promise<(T & { ownerPicture?: string[] })[]> {
+  const named = list.filter(row => row.ownerName).map(row => row.id);
+  if (!named.length) return list;
+  const owners = await prisma.discoverCollection.findMany({ where: { id: { in: named }, curated: false }, select: { id: true, ownerId: true } });
+  const faces = await wokaLayersForMany(owners.map(row => row.ownerId)).catch(() => new Map<string, string[]>());
+  const byId = new Map(owners.map(row => [row.id, faces.get(row.ownerId)?.filter(layer => /^https?:\/\//.test(layer))]));
+  return list.map(row => {
+    const ownerPicture = byId.get(row.id);
+    return ownerPicture?.length ? { ...row, ownerPicture } : row;
   });
 }
 
@@ -105,7 +162,8 @@ export async function publicCollections(tx: Tx, filter: { maker: string } | { id
 }
 
 export async function publicCollection(id: string) {
-  return snapshot(async tx => (await publicCollections(tx, { id }))[0] ?? unavailable());
+  const found = await snapshot(async tx => (await publicCollections(tx, { id }))[0] ?? unavailable());
+  return (await withFaces([found]))[0];
 }
 
 async function lock(tx: Tx, id: string) {
@@ -292,6 +350,13 @@ async function change(tx: Tx, ownerId: string, viewer: Viewer, admin: boolean, c
 /** Only the authenticated super-admin route supplies adminId. The strict
  * schemas have no owner, curated, state, revision or verdict fields. */
 export async function collections(viewer: Viewer, input: unknown, adminId?: string) {
+  const answer = await read(viewer, input, adminId);
+  if ('collection' in answer && answer.collection) return { collection: (await withFaces([answer.collection]))[0] };
+  if ('collections' in answer && answer.collections) return { collections: await withFaces(answer.collections) };
+  return answer;
+}
+
+async function read(viewer: Viewer, input: unknown, adminId?: string) {
   const parsed = requestSchema.safeParse(input);
   if (!parsed.success) invalid();
   const command = parsed.data;

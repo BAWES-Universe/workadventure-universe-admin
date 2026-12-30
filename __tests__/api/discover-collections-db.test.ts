@@ -192,6 +192,34 @@ run('Discover collections and makers', () => {
     expect((await admin({ action: 'mine' })).status).toBe(403);
   });
 
+  it('credits a collection to the name its owner goes by, never to an email, and gives a template row its public line', async () => {
+    const owner = await makePerson('Rawan');
+    const named = (input: object) => answer(collection(input, owner));
+    const id = (await named({ action: 'create', title: 'Friday Arcade' })).collection.id as string;
+    const brick = await createBrick({ ownerId: owner.id, name: 'Coach', description: 'Quiz', characterTextureId: 'brick-red', chatInstructions: 'Private text', hello: 'Hi' });
+    bots.push(brick.id);
+    const tpl = await prisma.brickTemplate.create({ data: { makerId: owner.id, botId: brick.id, versions: { create: {
+      number: 1, name: 'Public recipe', description: '  Fast rounds, good for 4 or more\nA second line', contentHash: randomUUID(),
+    } } } });
+    subjects.push(tpl.id);
+    await list({ kind: 'brick_template', id: tpl.id }, owner);
+    const added = (await named({ action: 'add', id, kind: 'brick_template', subjectId: tpl.id })).collection;
+    expect(added).toMatchObject({ ownerName: 'Rawan', entries: [{ line: 'Fast rounds, good for 4 or more' }] });
+    expect(added.ownerPicture.length).toBeGreaterThan(0);
+    expect((await named({ action: 'mine' })).collections[0].ownerName).toBe('Rawan');
+    const answered = JSON.stringify(added);
+    jest.mocked(getSessionUser).mockResolvedValue({ ...sara, isSuperAdmin: true, tags: [] });
+    for (const hidden of [owner.id, owner.email, brick.id, 'A second line', 'Private text']) expect(answered).not.toContain(hidden);
+    await prisma.user.update({ where: { id: owner.id }, data: { name: 'rawan@example.test' } });
+    const unnamed = (await named({ action: 'get', id })).collection;
+    expect(unnamed.ownerName).toBeNull();
+    expect(unnamed).not.toHaveProperty('ownerPicture');
+    const shelf = (await answer(admin({ action: 'create', title: 'Universe picks' }))).collection;
+    expect(shelf.ownerName).toBeNull();
+    expect(shelf).not.toHaveProperty('ownerPicture');
+    await answer(admin({ action: 'delete', id: shelf.id }));
+  });
+
   it('orders private work without widening access, supports many collections, rename, remove and delete', async () => {
     const one = await page(sara, false), two = await page(omar), id = await create(), another = await create('Try next');
     expect((await add(id, one)).collection).toMatchObject({ state: 'private', entries: [{ title: 'Draft title', version: 2 }] });
@@ -1029,7 +1057,9 @@ run('Discover collections and makers', () => {
     expect(visitor.items.map((e: { brickName: string }) => e.brickName)).toEqual(['Public recipe', 'Public recipe']);
     expect(Object.keys(visitor.items[0]).sort()).toEqual(['artifactKind', 'brickName', 'epoch', 'kind', 'listingId', 'makerHandle', 'makerName', 'reviewReplacement', 'subjectId', 'title', 'unavailable', 'version']);
     expect(visitor.collections).toHaveLength(1);
-    expect(Object.keys(visitor.collections[0]).sort()).toEqual(['curated', 'entries', 'id', 'intro', 'state', 'title']);
+    expect(Object.keys(visitor.collections[0]).sort()).toEqual(['curated', 'entries', 'id', 'intro', 'ownerName', 'state', 'title']);
+    // On a maker page the collection goes by the name the maker chose for that page, not by the account's name
+    expect(visitor.collections[0].ownerName).toBe('سارة');
     for (const field of [author.id, author.uuid, author.email, secret, 'Private', 'Draft title', brick.id]) {
       expect(JSON.stringify(visitor)).not.toContain(field);
     }
@@ -1189,7 +1219,7 @@ run('Discover collections and makers', () => {
     expect(await candidates()).not.toContain(artifactId);
   });
 
-  it('shows a maker’s name and handle only while their maker page is on, never the account name', async () => {
+  it('credits an item to a maker page only while it is on, and the collection to the name its owner goes by', async () => {
     const author = await makePerson('Private Account Name');
     const artifactId = await page(author);
     const id = await createFor(author);
@@ -1199,12 +1229,14 @@ run('Discover collections and makers', () => {
     const name = 'shown-' + tag;
     const entry = async () => (await live(id)).entries[0];
     expect(await entry()).toMatchObject({ makerName: 'A Universe member', makerHandle: null });
-    expect(JSON.stringify(await live(id))).not.toContain('Private Account Name');
+    expect(JSON.stringify((await live(id)).entries)).not.toContain('Private Account Name');
+    expect((await live(id)).ownerName).toBe('Private Account Name');
     await answer(maker({ action: 'save', handle: name, name: 'Chosen Name', enabled: true }, author));
+    expect((await live(id)).ownerName).toBe('Chosen Name');
     expect(await entry()).toMatchObject({ makerName: 'Chosen Name', makerHandle: name });
     await answer(maker({ action: 'disable' }, author));
     expect(await entry()).toMatchObject({ makerName: 'A Universe member', makerHandle: null });
-    expect(JSON.stringify(await live(id))).not.toContain('Private Account Name');
+    expect(JSON.stringify((await live(id)).entries)).not.toContain('Private Account Name');
   });
 
   it('checks the opt-in before doing any work for the page, and again after the slow reads', async () => {
