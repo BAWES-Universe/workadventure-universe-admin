@@ -267,9 +267,6 @@ async function candidates(viewer: Viewer, universeId: string, collectionId: stri
     const published = await listed(tx, { maker: userId });
     const onDiscover = new Set(published.map(item => key(item)));
     const rows = await tx.showcaseEntry.findMany({ where: { universeId, makerId: userId }, include: { items: true } });
-    // What is already added for anyone goes into a members collection at the version live on Discover, so it is shown so
-    const live = new Map(published.map(item => [key(item), item]));
-    const followsDiscover = new Set(rows.filter(row => row.addedAt && row.audience === 'anyone').map(row => key(row as Ref)));
     const made = seenBy === 'members'
       ? (await creations(tx, userId)).map(item => (followsDiscover.has(key(item)) && live.get(key(item))) || item)
       : published;
@@ -277,8 +274,13 @@ async function candidates(viewer: Viewer, universeId: string, collectionId: stri
     const taken = new Set(rows.filter(row => {
       const there = collectionId
         ? row.items.some(item => item.collectionId === collectionId)
-        : !!row.addedAt && (seenBy === 'anyone' ? row.audience === 'anyone' : row.audience === 'members' || onDiscover.has(key(row as Ref)));
-      const asked = row.offer === 'waiting' && row.offerCollectionId === (collectionId ?? null) && askedFor(row) === seenBy;
+        : !!row.addedAt && (seenBy === 'anyone' ? row.audience === 'anyon    // What is already added for anyone goes into a members collection at the version live on Discover, so it is shown so
+    const live = new Map(published.map(item => [key(item), item]));
+    const followsDiscover = new Set(rows.filter(row => row.addedAt && row.audience === 'anyone').map(row => key(row as Ref)));
+e' : row.audience === 'members' || onDiscover.has(key(row as Ref)));
+      // Compared with what offer() would store now: for anyone when a members collection would take the live version
+      const stored: Audience = seenBy === 'members' && followsDiscover.has(key(row as Ref)) && live.has(key(row as Ref)) ? 'anyone' : seenBy;
+      const asked = row.offer === 'waiting' && row.offerCollectionId === (collectionId ?? null) && askedFor(row) === stored;
       return there || asked;
     }).map(row => key(row as Ref)));
     return {

@@ -416,6 +416,7 @@ run('Showcase for members', () => {
     const choice = (await answer(call({ action: 'candidates', universeId: place.id, collectionId: team }, place.member))).items[0];
     expect(choice).toMatchObject({ subjectId: id, version: 1, title: 'Color Catch', onDiscover: true });
     await answer(offer(place.id, place.member, id, team, { audience: 'members', version: choice.version }));
+    expect((await answer(call({ action: 'candidates', universeId: place.id, collectionId: team }, place.member))).items).toEqual([]);
     const waiting = (await get(place.id, place.owner)).offered[0].item;
     expect(waiting).toMatchObject({ version: 1, title: 'Color Catch' });
     expect(waiting.membersOnly).toBeUndefined();
