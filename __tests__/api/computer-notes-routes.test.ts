@@ -81,10 +81,10 @@ describe('a note to one job', () => {
 
 describe('a job’s Activity', () => {
   it('answers the job and its lines; a job that is not this owner’s Brick’s is 404', async () => {
-    steps.jobActivity.mockResolvedValue({ ok: true, job: { id: JOB, title: 'Visa form', status: 'running' }, steps: [{ key: 'step:1', seq: 1, kind: 'step', label: 'Opening the visa site', detail: null, at: new Date('2026-11-23T00:00:00Z') }] });
+    steps.jobActivity.mockResolvedValue({ ok: true, job: { id: JOB, title: 'Visa form', status: 'running', endedBy: null }, steps: [{ key: 'step:1', seq: 1, kind: 'step', label: 'Opening the visa site', detail: null, at: new Date('2026-11-23T00:00:00Z') }] });
     const read = await activityRoute(req(activityPath, 'GET'), jobParams);
     expect(read.status).toBe(200);
-    expect(await read.json()).toEqual({ job: { id: JOB, title: 'Visa form', status: 'running' }, steps: [{ key: 'step:1', seq: 1, kind: 'step', label: 'Opening the visa site', detail: null, at: '2026-11-23T00:00:00.000Z' }] });
+    expect(await read.json()).toEqual({ job: { id: JOB, title: 'Visa form', status: 'running', endedBy: null }, steps: [{ key: 'step:1', seq: 1, kind: 'step', label: 'Opening the visa site', detail: null, at: '2026-11-23T00:00:00.000Z' }] });
     expect(steps.jobActivity).toHaveBeenLastCalledWith(BRICK, 'u-sara', JOB);
     steps.jobActivity.mockResolvedValue({ ok: false, reason: 'not_found' });
     expect((await activityRoute(req(activityPath, 'GET'), jobParams)).status).toBe(404);
