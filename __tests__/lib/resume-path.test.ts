@@ -69,4 +69,11 @@ describe('where signing in lands', () => {
     expect(loginDestination(`${LOGIN}&resume=1`, 'https://evil.example/admin')).toBe('/admin');
     expect(loginDestination(`${LOGIN}&resume=1`, '/elsewhere')).toBe('/admin');
   });
+
+  it('carries what sits after the sign-in address’s # to the page asked for, and only to a page asked for', () => {
+    expect(loginDestination(`${LOGIN}&redirect=%2Fadmin%2Fdevices%2Flink#device=abc`, null)).toBe('/admin/devices/link#device=abc');
+    expect(loginDestination(`${LOGIN}&redirect=%2Fadmin%2Fdevices%23device-1#other`, null)).toBe('/admin/devices#device-1');
+    expect(loginDestination(`${LOGIN}#device=abc`, null)).toBe('/admin');
+    expect(loginDestination(`${LOGIN}&redirect=https%3A%2F%2Fevil.example%2Fadmin#device=abc`, null)).toBe('/admin');
+  });
 });
