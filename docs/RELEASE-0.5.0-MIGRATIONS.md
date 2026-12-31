@@ -718,6 +718,7 @@ the statements it sends keep working against the new columns, which are all null
 308. `20261231110000_discover_refusal_kinds`
 309. `20261231120000_discover_categories_and_tags`
 310. `20261231130000_discover_public_stars`
+311. `20261231140000_discover_good_news`
 <!-- migrations:end -->
 
 **Discover reasons and a Library that follows Publish (`20261231102000_discover_reason_causes`, `20261231103000_library_follows`).** The first widens the list of reasons on `discover_listings` and sends the versions refused only for the check's own doubt to be asked again; the second adds two nullable columns to `library_items`, so no row is rewritten. Both wait at most five seconds for their lock and fail rather than hold up writes: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the new columns empty.

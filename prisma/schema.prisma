@@ -37,6 +37,7 @@ model User {
   aiKeys            BotsAiProvider[]  @relation("AiKeyOwner")
   voiceKeys         VoiceProvider[]   @relation("VoiceKeyOwner")
   outfits           UserOutfit[]
+  discoverNews      DiscoverNews[]
   favorites         Favorite[]
   followers         Follow[]          @relation("Follower")
   following         Follow[]          @relation("Following")
@@ -5884,6 +5885,22 @@ model ArtifactStar {
   @@index([userId, createdAt, artifactId])
   @@index([artifactId])
   @@map("artifact_stars")
+}
+
+// Good news a Brick told (or is telling) a person about their own work: said once per subject and kind (lib/discover-news.ts).
+model DiscoverNews {
+  id        String    @id
+  userId    String    @map("user_id")
+  kind      String    @db.VarChar(20)
+  subjectId String    @map("subject_id")
+  news      String    @db.VarChar(20)
+  claimedAt DateTime  @map("claimed_at")
+  toldAt    DateTime? @map("told_at")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([kind, subjectId, news])
+  @@index([userId, claimedAt])
+  @@map("discover_news")
 }
 
 // Private Discover reports. Like DiscoverEvent, a case survives deletion of its subject.
