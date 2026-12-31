@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { acceptCheckResult, type CheckOutcome } from '@/lib/discover';
 import { isNeedsChangesReason } from '@/lib/discover-reasons';
+import { acceptShowcaseWords, isShowcaseWords } from '@/lib/showcase-words';
 import { acceptCollection } from './collections';
 import { inspectSubject, hasVerdict } from './content';
 import { combineSlotVerdicts, StaleHandover } from './outcome';
@@ -35,6 +36,7 @@ export async function failSubject(tx: Tx, subjectRef: string, fingerprint: strin
   const id = subjectRef.slice(2);
   const epoch = epochOf(fingerprint);
   if (subjectRef.startsWith('c:')) return acceptCollection(tx, id, epoch, 'cant_verify', false);
+  if (isShowcaseWords(subjectRef)) return acceptShowcaseWords(tx, subjectRef, epoch, 'cant_verify', false);
   const result = await acceptCheckResult({ listingId: id, epoch, outcome: { kind: 'cant_verify', reason } }, undefined, { tx });
   return result.accepted;
 }
@@ -98,8 +100,13 @@ export async function commitReceipt(tx: Tx, answer: CommittedVerdict, contains: 
     if (applied && !old?.applied) throw new StaleHandover();
     const id = subjectRef.slice(2);
     const epoch = epochOf(fingerprint);
+    const state = next.kind === 'eligible' ? 'public' : 'needs_changes';
     if (subjectRef.startsWith('c:')) {
-      if (waiting || !(await acceptCollection(tx, id, epoch, next.kind === 'eligible' ? 'public' : 'needs_changes', applied))) throw new StaleHandover();
+      if (waiting || !(await acceptCollection(tx, id, epoch, state, applied))) throw new StaleHandover();
+    } else if (isShowcaseWords(subjectRef)) {
+      // A doubt is no finding: organisers are not told their words broke a rule, and they are asked about again
+      const answer = next.kind === 'not_listed' && next.reasonCode === 'doubt' ? 'cant_verify' : state;
+      if (waiting || !(await acceptShowcaseWords(tx, subjectRef, epoch, answer, applied))) throw new StaleHandover();
     } else {
       const result = await acceptCheckResult({ listingId: id, epoch, outcome: outcomeOf(next) }, undefined, {
         tx, ...(applied ? { replace: { jobId, claim, fingerprint, waitForPicture: waiting } } : {}),
