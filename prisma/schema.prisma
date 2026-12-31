@@ -5877,7 +5877,7 @@ model BrickDevice {
   id                 String    @id @default(uuid())
   ownerId            String    @map("owner_id")
   // The device's own public key (SPKI DER, base64url). Its private half never leaves the device
-  publicKey          String    @unique @map("public_key") @db.VarChar(200)
+  publicKey          String    @unique @map("public_key") @db.VarChar(600)
   algorithm          String    @db.VarChar(16)
   // Given by the owner; a name the device gives itself is never shown
   name               String    @db.VarChar(40)
@@ -5927,7 +5927,7 @@ model BrickDevicePairing {
   codeDigest       String   @map("code_digest") @db.VarChar(64)
   deviceCodeDigest String   @unique @map("device_code_digest") @db.VarChar(64)
   // One open pairing per device key
-  publicKey        String   @unique @map("public_key") @db.VarChar(200)
+  publicKey        String   @unique @map("public_key") @db.VarChar(600)
   algorithm        String   @db.VarChar(16)
   model            String   @db.VarChar(80)
   firmwareVersion  String   @map("firmware_version") @db.VarChar(32)
@@ -6014,7 +6014,7 @@ model BrickDeviceEvent {
 // A number a device signs to prove it holds its key now: used once, two minutes.
 model BrickDeviceChallenge {
   digest    String   @id @db.VarChar(64)
-  publicKey String   @map("public_key") @db.VarChar(200)
+  publicKey String   @map("public_key") @db.VarChar(600)
   expiresAt DateTime @map("expires_at")
 
   @@index([expiresAt])
