@@ -1,4 +1,6 @@
 -- The reason a check came to no answer is now told apart (lib/discover-reasons.ts): what was not read, or a possible key.
+SET lock_timeout = '5s';
+
 ALTER TABLE "discover_listings" DROP CONSTRAINT "discover_listings_reason";
 ALTER TABLE "discover_listings" ADD CONSTRAINT "discover_listings_reason" CHECK ("reason_code" IS NULL OR "reason_code" IN (
   'policy', 'does_not_load', 'cover_mismatch', 'details_missing',
@@ -28,3 +30,5 @@ WHERE (
   )
   AND NOT EXISTS (SELECT 1 FROM "discover_events" e WHERE e."item_id" = l."item_id" AND e."kind" = 'hold')
   AND NOT EXISTS (SELECT 1 FROM "discover_cases" c WHERE c."item_id" = l."item_id" AND c."held_at" IS NOT NULL);
+
+RESET lock_timeout;

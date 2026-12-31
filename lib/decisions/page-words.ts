@@ -28,8 +28,12 @@ const BRINGS_WORDS = new Set(['iframe', 'frame', 'frameset', 'object', 'embed', 
 const QUIET_LINKS = new Set(['icon', 'shortcut', 'apple-touch-icon', 'preconnect', 'dns-prefetch', 'canonical', 'author', 'license']);
 
 const FONTS = 'https://fonts.googleapis.com/';
-/** A code library (they serve anyone's files) or a peer connection, named in a page that runs. */
-const OUTSIDE = /cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|RTCPeerConnection|RTCDataChannel/i;
+/** A code library (they serve anyone's files), named in a page that runs. */
+const LIBRARY = /cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com/i;
+/** A peer connection: words can arrive over it, though nothing is loaded from a website. */
+const PEERS = /RTCPeerConnection|RTCDataChannel/i;
+/** The cause a text names by itself: only a library is "code from another website". */
+const outside = (text: string): PageUnread | null => (LIBRARY.test(text) ? 'code' : PEERS.test(text) ? 'other' : null);
 /** The page's code sending itself elsewhere, in the ordinary ways of writing it. */
 const LEAVES = /\b(?:window|document|self|top|parent|globalThis)\s*(?:\.\s*location|\[\s*["'`]location["'`]\s*\])\s*=(?!=)|\blocation\s*(?:\.\s*href\s*|\[\s*["'`]href["'`]\s*\]\s*)=(?!=)|\blocation\s*\.\s*(?:replace|assign)\s*\(|\bnavigation\s*\.\s*navigate\s*\(|\bopen\s*\([^;\n]{0,300}?["'`]_(?:self|top|parent)["'`]|\bhttpEquiv\b|http-equiv[^>]{0,40}refresh/i;
 /** `location = ...` on its own is the page's address, unless the code has its own thing of that name. The look-behinds stand after the word, so they run only where it is found. */
@@ -94,7 +98,8 @@ const elsewhere = (address: string | undefined) => /^\s*(?:https?:)?\/\//i.test(
 /** Why the element itself brings words from outside, or null; what has to be read is put in `found`. */
 function elementBringsWords(element: Element, found: Found): PageUnread | null {
   const tag = element.tagName;
-  if (BRINGS_WORDS.has(tag)) return tag === 'base' ? 'code' : 'embed';
+  // <base> loads nothing by itself: it changes where the page's addresses lead
+  if (BRINGS_WORDS.has(tag)) return tag === 'base' ? 'other' : 'embed';
   found.attributes += element.attrs.length;
   if (found.attributes > MAX_ATTRIBUTES) return 'long';
   const attributes = new Map(element.attrs.map((attr) => [(attr.prefix ? attr.prefix + ':' : '') + attr.name.toLowerCase(), attr.value]));
@@ -117,7 +122,7 @@ function elementBringsWords(element: Element, found: Found): PageUnread | null {
   if (tag === 'link' && !(attributes.get('href') ?? '').startsWith(FONTS) && !(attributes.get('rel') ?? '').toLowerCase().split(/\s+/).filter(Boolean).every((rel) => QUIET_LINKS.has(rel))) {
     return elsewhere(attributes.get('href')) ? 'code' : 'other';
   }
-  if (tag === 'meta' && (attributes.get('http-equiv') ?? '').trim().toLowerCase() === 'refresh') return 'code';
+  if (tag === 'meta' && (attributes.get('http-equiv') ?? '').trim().toLowerCase() === 'refresh') return 'other';
   const style = attributes.get('style');
   if (style !== undefined) found.css.add(style);
   if (tag === 'style') found.css.add(textOf(element));
@@ -180,26 +185,35 @@ function inspect(html: string): PageUnread | null {
       if (cause) return cause;
     }
   }
-  for (const value of found.values) if (OUTSIDE.test(value)) return 'code';
+  for (const value of found.values) {
+    const cause = outside(value);
+    if (cause) return cause;
+  }
   for (const css of found.css) {
-    const cause = OUTSIDE.test(css) ? 'code' : cssBringsWords(css);
+    const cause = outside(css) ?? cssBringsWords(css);
     if (cause) return cause;
   }
   if (!found.code.size) return null;
   // With code on the page, a library named anywhere (a link, the words, a comment) can be what it loads
-  if (OUTSIDE.test(html)) return 'code';
-  for (const text of found.inert) if (OUTSIDE.test(text)) return 'code';
+  const named = outside(html);
+  if (named) return named;
+  for (const text of found.inert) {
+    const cause = outside(text);
+    if (cause) return cause;
+  }
   let clicks = false;
   let address = found.outsideLink;
   for (const code of found.code) {
-    if (OUTSIDE.test(code) || LEAVES.test(code) || LOCATION_TO_ADDRESS.test(code) || (BARE_LOCATION.test(code) && !OWN_LOCATION.test(code))) return 'code';
+    const cause = outside(code);
+    if (cause) return cause;
+    // The page sends itself elsewhere: that loads nothing into it
+    if (LEAVES.test(code) || LOCATION_TO_ADDRESS.test(code) || (BARE_LOCATION.test(code) && !OWN_LOCATION.test(code))) return 'other';
     clicks ||= CLICKS.test(code);
     address ||= ADDRESS.test(code);
   }
-  return clicks && address ? 'code' : null;
+  return clicks && address ? 'other' : null;
 }
 
-/** `length` is that of what will be sent: pictures written into the page are not sent, and are not counted. */
 export function htmlUnreadCause(html: string, length = html.length): PageUnread | null {
   if (length > MAX_TEXT_CHARS) return 'long';
   // A very long unbroken run (a picture written as data) is slow to parse and holds no structure: its middle is left out. Both ends

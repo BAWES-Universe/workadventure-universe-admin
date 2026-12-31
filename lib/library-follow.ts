@@ -42,12 +42,20 @@ export async function followTeamCopy(itemId: string, person: Person, timeZone?: 
   if (await follows(item, who.id, now)) return { follows: true };
   const source = item.sourceArtifactId ? await prisma.artifact.findUnique({ where: { id: item.sourceArtifactId } }) : null;
   if (!source || source.ownerId !== who.id) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
+  const version = versionToShare(source);
   try {
-    await updateTeamCopy({ itemId: item.id, person, version: versionToShare(source), timeZone }, ctx);
+    await updateTeamCopy({ itemId: item.id, person, version, timeZone }, ctx);
   } catch (error) {
     if (!(error instanceof ArtifactError && error.code === 'already_current')) throw error;
   }
   await prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { followsSince: now } });
+  // A publish that landed in between did not see this item as following: take it here. The yes stands whatever comes of it
+  const after = await prisma.artifact.findUnique({ where: { id: source.id } });
+  if (after?.publishedVersion != null && versionToShare(after) !== version) {
+    await updateTeamCopy({ itemId: item.id, person, version: versionToShare(after), timeZone }, ctx).catch((error) => {
+      if (!(error instanceof ArtifactError)) Sentry.captureException(error, { tags: { area: 'library', route: 'followTeamCopy' } });
+    });
+  }
   return { follows: true };
 }
 
@@ -66,6 +74,8 @@ export interface FollowedPlace {
 
 /** Answers of the update that mean "try again", not "no". */
 const PASSING = new Set(['busy', 'stale_version']);
+/** How often one item is tried when another write gets there first. */
+const ATTEMPTS = 3;
 
 /**
  * Brings every item that follows this artifact to the version that was just published, one at a time, and says what happened to
@@ -84,19 +94,26 @@ export async function followPublish(input: { artifactId: string; version: number
     });
     for (const item of items) {
       const place = { itemId: item.id, universeId: item.universeId, name: item.universe.name };
-      try {
-        if (!(await follows(item, who.id, now))) continue;
-        await updateTeamCopy({ itemId: item.id, person: input.person, version: input.version, timeZone: input.timeZone }, ctx);
-        places.push({ ...place, result: 'updated' });
-      } catch (error) {
-        const code = error instanceof ArtifactError ? error.code : undefined;
-        // A second tap may have done it a moment ago
-        if (code === 'already_current' || (code === 'stale_version' && (await hasVersion(item.id, input.version)))) places.push({ ...place, result: 'current' });
-        else if (code && !PASSING.has(code)) places.push({ ...place, result: 'refused', reason: code });
-        else {
-          if (!code) Sentry.captureException(error, { tags: { area: 'library', route: 'followPublish' } });
-          places.push({ ...place, result: 'failed' });
+      for (let attempt = 1; ; attempt++) {
+        try {
+          if (!(await follows(item, who.id, now))) break;
+          await updateTeamCopy({ itemId: item.id, person: input.person, version: input.version, timeZone: input.timeZone }, ctx, { whilePublished: true });
+          places.push({ ...place, result: 'updated' });
+        } catch (error) {
+          const code = error instanceof ArtifactError ? error.code : undefined;
+          // A later publish has taken over, and says what became of this item
+          if (code === 'superseded') break;
+          // A second tap may have done it a moment ago
+          if (code === 'already_current' || (code === 'stale_version' && (await hasVersion(item.id, input.version)))) places.push({ ...place, result: 'current' });
+          // An earlier publish wrote while this one was on its way: go again from what is there now
+          else if (code === 'stale_version' && attempt < ATTEMPTS) continue;
+          else if (code && !PASSING.has(code)) places.push({ ...place, result: 'refused', reason: code });
+          else {
+            if (!code) Sentry.captureException(error, { tags: { area: 'library', route: 'followPublish' } });
+            places.push({ ...place, result: 'failed' });
+          }
         }
+        break;
       }
     }
   } catch (error) {

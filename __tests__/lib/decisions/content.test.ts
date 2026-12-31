@@ -243,6 +243,16 @@ it('says why part of a version was not read, and never what a key was', async ()
   expect(await unread('<p>Plain words</p>')).toBeUndefined();
   expect(await unread('<script src="https://cdn.jsdelivr.net/npm/x.js"></script>')).toBe('code');
   expect(await unread('<iframe src="https://example.invalid/"></iframe>')).toBe('embed');
+  expect(await unread('<link rel="stylesheet" href="https://example.invalid/a.css">')).toBe('code');
+  expect(await unread('<style>@import "https://example.invalid/a.css";</style>')).toBe('code');
+  // Nothing is loaded by these, so "from another website" would be wrong
+  for (const page of [
+    '<meta http-equiv="refresh" content="0;url=https://example.invalid">',
+    '<base href="https://example.invalid/">',
+    '<script>new RTCPeerConnection()</script>',
+    '<script>location.href = "https://example.invalid"</script>',
+    '<a href="https://example.invalid">go</a><script>document.querySelector("a").click()</script>',
+  ]) expect(await unread(page)).toBe('other');
   expect(await unread('M'.repeat(MAX_TEXT_CHARS + 1))).toBe('long');
   // Sound cannot be fixed by a Brick, so it is the cause told even beside one that can
   expect(await unread('<audio></audio><iframe></iframe>')).toBe('media');
