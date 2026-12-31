@@ -93,6 +93,8 @@ export async function claimFixNotice(release: string | undefined, now: Date, pla
       JOIN bots b ON b.id = n.bot_id
       JOIN users u ON b.owner_id = u.id
       WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND (p.closed_at IS NULL OR p.closed_at <= ${settled})
+        -- One grouped into it just now waits the hour too, so a wrong grouping can be undone first
+        AND (m.id = p.id OR m.state_at <= ${settled})
         AND ((p.release = ANY(${held}::text[]) AND COALESCE(p.fix_kind, 'game') = 'game')
           OR (p.fix_kind = 'orbit' AND p.release = ANY(${orbitHeld}::text[])) OR (p.fix_kind = 'setting' AND ${plain}))
         AND n.delivered_at IS NOT NULL AND n.taken_back_at IS NULL
