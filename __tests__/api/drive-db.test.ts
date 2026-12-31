@@ -225,6 +225,35 @@ run('the Drive', () => {
     expect(computer.machine).toBe('resting');
   });
 
+  it('looks at every computer at once, so the answer is not held one after another', async () => {
+    const second = (await createBrick({ ownerId: people.sara.id, name: `Echo ${tag}` })).id;
+    await prisma.brickComputer.create({ data: { botId: second, provider: 'fake', machine: 'resting', filesBytes: 9, filesSavedAt: new Date() } });
+    copies.save(second, rawTar([{ name: './app/package.json', data: '{}' }, { name: './app/node_modules/b.js', data: 'v'.repeat(3) }]));
+    // The test before asked for the first one to be cleared, which would leave it out
+    await prisma.brickComputer.update({ where: { botId: brickId }, data: { clearLeftoversAt: null } });
+    let asked = 0;
+    let atOnce = 0;
+    setCopySourceForTests({
+      ...copies.source,
+      latest: async (botId) => {
+        atOnce = Math.max(atOnce, ++asked);
+        await new Promise((done) => setTimeout(done, 50));
+        asked--;
+        return copies.source.latest(botId);
+      },
+    });
+    try {
+      signIn('sara');
+      const can = await (await clearable(new NextRequest(url('/clear')))).json();
+      expect(atOnce).toBe(2);
+      // Biggest first, however the answers came in
+      expect(can.leftovers.bricks.map((brick: { id: string }) => brick.id)).toEqual([brickId, second]);
+    } finally {
+      setCopySourceForTests(copies.source);
+      await prisma.bot.delete({ where: { id: second } });
+    }
+  });
+
   it('refuses a new upload only once the typed amount is full, and Get more is answered by giving space', async () => {
     expect(await driveRoomCheck(brickId, people.sara.id, 10 ** 12)).toBeNull();
     await saveServerLimits({ files: { drive: 1 } }, people.root.id);
