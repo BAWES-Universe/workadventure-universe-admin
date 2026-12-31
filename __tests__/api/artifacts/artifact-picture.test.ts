@@ -284,7 +284,18 @@ describe('the picture of a page', () => {
       let now = 0;
       const drawn: string[] = [];
       const resized: (() => void)[] = [];
-      const window: Record<string, unknown> = { requestAnimationFrame: (draw: () => string) => drawn.push(draw()) };
+      // As a browser does: a frame asked for while one is drawn comes after it
+      const waiting: (() => string)[] = [];
+      let drawing = false;
+      const window: Record<string, unknown> = {
+        requestAnimationFrame: (draw: () => string) => {
+          waiting.push(draw);
+          if (drawing) return;
+          drawing = true;
+          while (waiting.length) drawn.push(waiting.shift()!());
+          drawing = false;
+        },
+      };
       const context = {
         window,
         location: { protocol, pathname },
@@ -302,6 +313,7 @@ describe('the picture of a page', () => {
           return runInNewContext(captureSettings(kind, 'card', false).waitForExpression, context);
         },
         frame: (name: string) => (window.requestAnimationFrame as (draw: () => string) => unknown)(() => name),
+        ask: (draw: () => string) => (window.requestAnimationFrame as (draw: () => string) => unknown)(draw),
         resize: () => resized.forEach((then) => then()),
       };
     }
@@ -330,6 +342,21 @@ describe('the picture of a page', () => {
       shown.frame('later');
       shown.resize();
       expect(shown.drawn).toEqual(['early', 'late', 'later']);
+    });
+    it('lets a redraw that takes two frames finish after a resize, and nothing further', () => {
+      const shown = page(RENAMED);
+      shown.ready(0);
+      shown.ready(2600);
+      shown.ask(() => {
+        shown.ask(() => {
+          shown.ask(() => 'third');
+          return 'second';
+        });
+        return 'first';
+      });
+      expect(shown.drawn).toEqual([]);
+      shown.resize();
+      expect(shown.drawn).toEqual(['first', 'second']);
     });
   });
   it('pictures a document without the script that reports its height, which would never let it be still', () => {

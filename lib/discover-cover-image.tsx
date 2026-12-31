@@ -41,7 +41,7 @@ const UNWRITTEN = /[^\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Scrip
 async function written(text: string, font: string, most: number) {
   const words = text.replace(UNWRITTEN, ' ').replace(/\s+/g, ' ').trim();
   if (!words) return null;
-  const pango = { text: `<span foreground="#17141f">${escapeHtml(words)}</span>`, font, width: 980, rgba: true };
+  const pango = { text: `<span foreground="#17141f">${escapeHtml(words)}</span>`, font, width: 980, rgba: true, wrap: 'word-char' as const };
   // At its own size, or as large as fits when that is too tall: a height alone would blow a short title up to fill it
   let drawn = await sharp({ text: { ...pango, dpi: 72 } }).png().toBuffer({ resolveWithObject: true });
   if (drawn.info.height > most) drawn = await sharp({ text: { ...pango, height: most } }).png().toBuffer({ resolveWithObject: true });

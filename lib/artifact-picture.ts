@@ -41,7 +41,8 @@ export type PictureSize = 'card' | 'link';
 /**
  * How the page is pictured. The service renames the page (`/tmp/…/<random>.html`), so its name says nothing: only a page that sent
  * itself elsewhere is refused. Once the wait is over the page gets no more frames, or a heavy 3D scene keeps the browser busy until
- * the time is up. The service sets the picture's size only then, and a resized canvas is empty, so each resize gives one frame more.
+ * the time is up. The service sets the picture's size only then, and a resized canvas is empty, so each resize gives one frame more, and
+ * one after it for a page that redraws over two.
  */
 export function captureSettings(kind: ArtifactKind, size: PictureSize, retry: boolean) {
   const app = kind === 'app';
@@ -67,8 +68,12 @@ export function captureSettings(kind: ArtifactKind, size: PictureSize, retry: bo
           .observe(document, { childList:true, subtree:true, characterData:true, attributes:true });
         const next = window.requestAnimationFrame.bind(window);
         const held = [];
-        window.requestAnimationFrame = (draw) => (performance.now() < ${wait} ? next(draw) : (held.push(draw), 0));
-        addEventListener('resize', () => held.splice(0).forEach((draw) => next(draw)));
+        let released = false;
+        window.requestAnimationFrame = (draw) => (released || performance.now() < ${wait} ? next(draw) : (held.push(draw), 0));
+        addEventListener('resize', () => held.splice(0).forEach((draw) => next((at) => {
+          released = true;
+          try { return draw(at); } finally { released = false; }
+        })));
       }
       return performance.now() >= ${wait} && ${ready};
     })()`,

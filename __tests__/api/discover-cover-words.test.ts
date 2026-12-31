@@ -25,6 +25,12 @@ it('writes the title from the left, an Arabic one from the right, and leaves out
   expect(await ink('Tea & <b>')).not.toBeNull();
 });
 
+it('breaks a word too long for one line, rather than failing to draw the cover', async () => {
+  const long = await ink('Donaudampfschifffahrtsgesellschaftskapitaensmuetzenhalterung', 'a'.repeat(120));
+  expect(long!.left).toBeGreaterThanOrEqual(90);
+  expect(long!.right).toBeLessThan(1110);
+});
+
 it('brings the letters along, in the format sharp reads, to where the image looks for them', () => {
   const conf = readFileSync('lib/fonts/fonts.conf', 'utf8');
   expect(conf).toContain('<dir>/app/lib/fonts</dir>');
