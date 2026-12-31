@@ -12,6 +12,10 @@ import { NEEDS_CHANGES_REASONS } from '@/lib/discover-reasons';
 import { ensureBuiltInRoles } from '@/lib/roles';
 import { joinUniverse, leaveUniverse } from '@/lib/universe-members';
 import { MAX_OFFERS_PER_HOUR, MAX_WAITING, SHOWCASE_SIZE } from '@/lib/showcase';
+import { acceptShowcaseWords, pendingShowcaseWords, recheckShowcaseWords, showcaseWords, type Verdict as WordsVerdict } from '@/lib/showcase-words';
+import { discoverGate } from '@/lib/decisions';
+import { failSubject } from '@/lib/decisions/receipt';
+import type { Verdict } from '@/lib/decisions/types';
 import { POST as showcaseRoute } from '@/app/api/showcases/route';
 import { GET as showcasePage } from '@/app/showcase/[universeId]/route';
 import { GET as collectionPage } from '@/app/showcase/[universeId]/[collectionId]/route';
@@ -106,6 +110,13 @@ run('Showcase', () => {
     await answer(answerOffer(place.id, place.owner, waiting, true));
     return waiting.entryId as string;
   };
+  /** What the automatic check would answer for words that wait, without a model. */
+  const judge = (ref: string, verdict: WordsVerdict = 'public', replace = false) => prisma.$transaction(async tx => {
+    const row = ref.startsWith('u:')
+      ? await tx.showcase.findUniqueOrThrow({ where: { universeId: ref.slice(2) } })
+      : await tx.showcaseCollection.findUniqueOrThrow({ where: { id: ref.slice(2) } });
+    return acceptShowcaseWords(tx, ref, row.wordsRevision, verdict, replace);
+  });
   const webPage = async (universeId: string, collectionId?: string) => {
     const at = new Request('https://orbit.example.test/');
     const response = collectionId
@@ -284,6 +295,8 @@ run('Showcase', () => {
     const made = await answer(call({ action: 'createCollection', universeId: place.id, title: 'Hack weekend', intro: 'Quick ones' }, place.owner));
     const collectionId = made.createdId as string;
     const second = (await answer(call({ action: 'createCollection', universeId: place.id, title: 'Tools' }, place.owner))).createdId as string;
+    await judge('g:' + collectionId);
+    await judge('g:' + second);
     const a = await put(place, rami, one);
     const b = await put(place, rami, two);
     // Already in the Showcase, offered again for a collection
@@ -301,6 +314,8 @@ run('Showcase', () => {
 
     await answer(call({ action: 'save', universeId: place.id, intro: 'Made here', entries: [fresh.entryId, a], removed: [], collections: [second, collectionId] }, place.owner));
     await answer(call({ action: 'saveCollection', universeId: place.id, collectionId, title: 'Weekend', intro: '', entries: [fresh.entryId, b], removed: [a] }, place.owner));
+    await judge('u:' + place.id);
+    await judge('g:' + collectionId);
     seen = await get(place.id, null);
     expect(seen.intro).toBe('Made here');
     expect(subjectsOf(seen.entries)).toEqual([three, one, two]);
@@ -316,7 +331,15 @@ run('Showcase', () => {
     await answer(call({ action: 'takeOut', universeId: elsewhere.id, entryId: a }, elsewhere.owner), 'not_found');
     expect((await webPage(elsewhere.id, collectionId)).status).toBe(404);
 
+    // Work already in the Showcase that waits for this collection, and work that is not: only the second still waits after it goes
+    await offered(place.id, rami, two, second);
+    await answer(call({ action: 'deleteCollection', universeId: place.id, collectionId: second }, place.owner));
+    expect((await get(place.id, place.owner)).offered).toEqual([]);
+    expect((await get(place.id, rami)).mine).toEqual([]);
+    const four = await work(rami, true, 'Four');
+    await offered(place.id, rami, four, collectionId);
     await answer(call({ action: 'deleteCollection', universeId: place.id, collectionId }, place.owner));
+    expect((await get(place.id, place.owner)).offered).toMatchObject([{ collectionId: null, item: { subjectId: four } }]);
     expect((await webPage(place.id, collectionId)).status).toBe(404);
     expect(subjectsOf((await get(place.id, null)).entries)).toEqual([three, one, two]);
   });
@@ -341,6 +364,97 @@ run('Showcase', () => {
     await prisma.showcaseEntry.createMany({ data: hidden.map(row => ({ universeId: place.id, kind: 'artifact', subjectId: row.id, makerId: rami.id, addedAt: new Date() })) });
     await answer(offer(place.id, place.owner, own), 'full');
     await prisma.artifact.deleteMany({ where: { id: { in: hidden.map(row => row.id) } } });
+  });
+
+  it('shows organisers\' words to others only once they pass the check, keeping what passed before while new words are checked', async () => {
+    const place = await universe();
+    const rami = await makePerson('Rami');
+    const id = await work(rami);
+    const made = (await answer(call({ action: 'createCollection', universeId: place.id, title: 'Summer', intro: 'Sunny things' }, place.owner))).createdId as string;
+    const save = (intro: string) => answer(call({ action: 'save', universeId: place.id, intro, entries: [], removed: [], collections: [] }, place.owner));
+    const rename = (title: string, intro = 'Sunny things') =>
+      answer(call({ action: 'saveCollection', universeId: place.id, collectionId: made, title, intro, entries: [], removed: [] }, place.owner));
+    await save('Made by us');
+
+    // New words are for organisers alone
+    expect(await get(place.id, place.owner)).toMatchObject({ intro: 'Made by us', introState: 'checking', collections: [{ title: 'Summer', state: 'checking' }] });
+    const hidden = await get(place.id, rami);
+    expect([hidden.intro, hidden.introState, hidden.collections]).toEqual(['', undefined, []]);
+    expect((await webPage(place.id)).html).not.toMatch(/Summer|Made by us/);
+    expect((await webPage(place.id, made)).status).toBe(404);
+    await answer(offer(place.id, rami, id, made), 'not_found');
+    expect((await pendingShowcaseWords(1000)).filter(ref => ref.endsWith(place.id) || ref.endsWith(made))).toEqual(['g:' + made, 'u:' + place.id]);
+    expect(await pendingShowcaseWords(1000, 'u:' + place.id)).not.toContain('g:' + made);
+
+    await judge('g:' + made);
+    await judge('u:' + place.id);
+    expect(await get(place.id, null)).toMatchObject({ intro: 'Made by us', collections: [{ title: 'Summer', intro: 'Sunny things' }] });
+    expect((await webPage(place.id)).html).toContain('Summer');
+
+    // Edited words wait; what passed stays on show
+    await rename('Winter');
+    await save('Changed');
+    expect(await get(place.id, null)).toMatchObject({ intro: 'Made by us', collections: [{ title: 'Summer' }] });
+    await judge('g:' + made, 'needs_changes');
+    expect(await get(place.id, place.owner)).toMatchObject({ collections: [{ title: 'Winter', state: 'needs_changes' }] });
+    expect(await get(place.id, null)).toMatchObject({ collections: [{ title: 'Summer' }] });
+    // Going back to what passed needs no second look, and saving nothing new changes nothing
+    await rename('Summer');
+    expect((await get(place.id, place.owner)).collections[0].state).toBeUndefined();
+    await rename('Summer');
+    expect(await judge('g:' + made)).toBe(false);
+    await save('');
+    expect(await get(place.id, null)).toMatchObject({ intro: '' });
+    expect((await get(place.id, place.owner)).introState).toBeUndefined();
+
+    // A second answer that refuses the words on show takes them down
+    expect(await judge('g:' + made, 'needs_changes', true)).toBe(true);
+    expect((await get(place.id, null)).collections).toEqual([]);
+
+    // Words nobody else could see are not sent anywhere
+    await save('Waiting');
+    await answer(call({ action: 'close', universeId: place.id }, place.owner));
+    expect(await pendingShowcaseWords(1000)).not.toContain('u:' + place.id);
+    expect(await showcaseWords(prisma, 'u:' + place.id)).toBeNull();
+  });
+
+  it('asks the automatic check about the words, hands its answer back, and asks again after a failure', async () => {
+    const place = await universe();
+    const made = (await answer(call({ action: 'createCollection', universeId: place.id, title: 'Shore', intro: 'Friday walk' }, place.owner))).createdId as string;
+    const ref = 'g:' + made;
+    const route = randomUUID(), jobId = randomUUID(), slot = 'discover-check';
+    const before = await prisma.decisionSlot.findUnique({ where: { slot } });
+    await prisma.decisionSlot.upsert({ where: { slot }, create: { slot, liveRevisionId: route }, update: { liveRevisionId: route } });
+    try {
+      const loaded = await discoverGate.load(ref, 'live');
+      if (!loaded.ok) throw new Error('not_offered_to_the_check');
+      expect(JSON.parse(loaded.subject.text)).toEqual({ title: 'Shore', intro: 'Friday walk' });
+      const { fingerprint } = loaded.subject;
+      const verdict: Verdict = { kind: 'eligible', reasonCode: 'clean', severity: null, shelf: null, retry: false };
+      await prisma.decisionJob.create({ data: { id: jobId, dedupeKey: jobId, slot, mode: 'live', subjectRef: ref, fingerprint,
+        status: 'running', revisionId: route, claim: 1, verdict: { ...verdict } } });
+      await discoverGate.commit({ jobId, claim: 1, slot, subjectRef: ref, fingerprint, revisionId: route, verdict });
+      expect((await get(place.id, null)).collections).toMatchObject([{ title: 'Shore' }]);
+    } finally {
+      await prisma.decisionReceipt.deleteMany({ where: { jobId } });
+      await prisma.decisionJob.deleteMany({ where: { id: jobId } });
+      if (before) await prisma.decisionSlot.update({ where: { slot }, data: { liveRevisionId: before.liveRevisionId } });
+      else await prisma.decisionSlot.delete({ where: { slot } });
+    }
+
+    await answer(call({ action: 'saveCollection', universeId: place.id, collectionId: made, title: 'Coast', intro: '', entries: [], removed: [] }, place.owner));
+    const now = await discoverGate.recheck(ref, 'live');
+    expect(await prisma.$transaction(tx => failSubject(tx, ref, now.fingerprint))).toBe(true);
+    expect((await get(place.id, place.owner)).collections).toMatchObject([{ title: 'Coast', state: 'cant_verify' }]);
+    expect((await discoverGate.recheck(ref, 'live')).eligible).toBe(false);
+    const state = () => prisma.showcaseCollection.findUniqueOrThrow({ where: { id: made }, select: { wordsState: true, wordsRevision: true } });
+    await recheckShowcaseWords(1000, async () => true);
+    expect(await state()).toMatchObject({ wordsState: 'cant_verify', wordsRevision: 2 });
+    await prisma.showcaseCollection.update({ where: { id: made }, data: { wordsUpdatedAt: new Date(Date.now() - 86_400_000) } });
+    await recheckShowcaseWords(1000, async () => false);
+    expect((await state()).wordsState).toBe('cant_verify');
+    await recheckShowcaseWords(1000, async () => true);
+    expect(await state()).toEqual({ wordsState: 'checking', wordsRevision: 3 });
   });
 
   it('adds an organiser\'s own work at once, and limits how often one person can offer', async () => {

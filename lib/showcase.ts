@@ -96,6 +96,9 @@ export async function showcaseView(tx: Tx, universeId: string, viewer: Viewer) {
   });
   const open = !!showcase && !showcase.closedAt;
   if (!open && !organiser) return null;
+  // Organisers see what they wrote and where its check stands; everyone else what last passed
+  const checking = (state: string) => (organiser && state !== 'passed' ? (state as 'checking' | 'needs_changes' | 'cant_verify') : undefined);
+  const collections = (showcase?.collections ?? []).filter(collection => organiser || collection.shownTitle !== null);
   const rows = showcase?.entries ?? [];
   // What waits for an answer is for its maker and the organisers only
   const shown = rows.filter(row => row.addedAt || organiser || row.makerId === userId);
@@ -116,10 +119,14 @@ export async function showcaseView(tx: Tx, universeId: string, viewer: Viewer) {
     universeName: universe.name,
     open,
     organiser,
-    intro: showcase?.intro ?? '',
+    intro: (organiser ? showcase?.intro : showcase?.shownIntro) ?? '',
+    introState: checking(showcase?.wordsState ?? 'passed'),
     entries: added,
-    collections: (showcase?.collections ?? []).map(collection => ({
-      id: collection.id, title: collection.title, intro: collection.intro,
+    collections: collections.map(collection => ({
+      id: collection.id,
+      title: organiser ? collection.title : collection.shownTitle!,
+      intro: organiser ? collection.intro : collection.shownIntro,
+      state: checking(collection.wordsState),
       entryIds: collection.items.map(item => item.entryId).filter(entryId => inShowcase.has(entryId)),
     })),
     mine: userId ? offers.filter(row => row.makerId === userId).flatMap(waiting) : [],
@@ -215,6 +222,23 @@ async function putInCollection(tx: Tx, collectionId: string, entryIds: string[])
   await tx.showcaseCollectionItem.createMany({ data: fresh.map((entryId, i) => ({ collectionId, entryId, position: last + 1 + i })) });
 }
 
+/**
+ * What saving these words writes: nothing when they are unchanged. Words that already passed, and no words at all, need no check;
+ * anything else is checked under a new revision, so an answer about earlier words never applies to these.
+ */
+function rewritten(row: { title?: string; intro: string; shownTitle?: string | null; shownIntro: string; wordsRevision: number }, next: { title?: string; intro: string }) {
+  if (row.intro === next.intro && row.title === next.title) return {};
+  const passed = next.intro === row.shownIntro && (next.title === undefined ? true : next.title === row.shownTitle);
+  const nothing = next.title === undefined && !next.intro;
+  return {
+    ...next,
+    ...(nothing ? { shownIntro: '' } : {}),
+    wordsState: passed || nothing ? 'passed' : 'checking',
+    wordsRevision: row.wordsRevision + 1,
+    wordsUpdatedAt: new Date(),
+  };
+}
+
 /** The ids in the order given, then whatever the editor did not have in front of them, in the order it was in. */
 function ordered(current: string[], wanted: string[]) {
   const known = new Set(current);
@@ -234,7 +258,8 @@ async function findEntry(tx: Tx, universeId: string, entryId: string) {
 async function offer(tx: Tx, userId: string, organiser: boolean, command: Extract<Write, { action: 'offer' }>) {
   const { universeId, kind, subjectId } = command;
   const collectionId = command.collectionId ?? null;
-  if (collectionId) await findCollection(tx, universeId, collectionId);
+  // A collection whose words have not passed yet is known to organisers only
+  if (collectionId && (await findCollection(tx, universeId, collectionId)).shownTitle === null && !organiser) unavailable();
   // Someone banned from the universe, or one of its worlds, cannot offer
   if (await shutOut(universeId, userId, new Date(), tx)) unavailable();
   if (!(await activeAccount(tx, userId))) unavailable();
@@ -319,7 +344,7 @@ async function change(tx: Tx, userId: string, command: Write) {
     if (!(await liveWorks(tx, [row])).size) changed();
     await place(tx, row, row.offerCollectionId);
   } else if (command.action === 'save') {
-    await tx.showcase.update({ where: { universeId }, data: { intro: command.intro } });
+    await tx.showcase.update({ where: { universeId }, data: rewritten(showcase, { intro: command.intro }) });
     await tx.showcaseEntry.deleteMany({ where: { universeId, addedAt: { not: null }, id: { in: command.removed } } });
     const entries = await tx.showcaseEntry.findMany({ where: { universeId, addedAt: { not: null } }, orderBy: [{ position: 'asc' }, { offeredAt: 'asc' }, { id: 'asc' }], select: { id: true } });
     for (const [position, entryId] of ordered(entries.map(row => row.id), command.entries).entries()) {
@@ -338,11 +363,16 @@ async function change(tx: Tx, userId: string, command: Write) {
     return made.id;
   } else if (command.action === 'deleteCollection') {
     await findCollection(tx, universeId, command.collectionId);
+    // An offer of work already in the Showcase was only ever for this collection, so it ends with it
+    await tx.showcaseEntry.updateMany({
+      where: { universeId, offerCollectionId: command.collectionId, addedAt: { not: null } },
+      data: { offer: null, offerCollectionId: null },
+    });
     await tx.showcaseCollection.delete({ where: { id: command.collectionId } });
   } else if (command.action === 'saveCollection') {
     const { collectionId } = command;
-    await findCollection(tx, universeId, collectionId);
-    await tx.showcaseCollection.update({ where: { id: collectionId }, data: { title: command.title, intro: command.intro } });
+    const collection = await findCollection(tx, universeId, collectionId);
+    await tx.showcaseCollection.update({ where: { id: collectionId }, data: rewritten(collection, { title: command.title, intro: command.intro }) });
     await tx.showcaseCollectionItem.deleteMany({ where: { collectionId, entryId: { in: command.removed } } });
     // Only what is in the Showcase can be put in one of its collections
     const added = await tx.showcaseEntry.findMany({ where: { universeId, addedAt: { not: null }, id: { in: command.entries } }, select: { id: true } });

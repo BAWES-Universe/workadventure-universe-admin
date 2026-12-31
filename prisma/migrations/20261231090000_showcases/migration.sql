@@ -1,10 +1,16 @@
 -- The Showcase: one public page per universe, of work its makers offered and an organiser added.
 -- Every entry and collection stores who may see it from the start. This release writes only 'anyone'.
+-- The words organisers write pass the automatic check before others see them: "intro" and "title" hold what was typed, the
+-- "shown_" columns what last passed.
 SET lock_timeout = '5s';
 
 CREATE TABLE "showcases" (
     "universe_id" TEXT NOT NULL,
     "intro" VARCHAR(280) NOT NULL DEFAULT '',
+    "shown_intro" VARCHAR(280) NOT NULL DEFAULT '',
+    "words_state" VARCHAR(20) NOT NULL DEFAULT 'passed' CHECK ("words_state" IN ('passed', 'checking', 'needs_changes', 'cant_verify')),
+    "words_revision" INTEGER NOT NULL DEFAULT 1,
+    "words_updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "closed_at" TIMESTAMP(3),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
@@ -16,6 +22,12 @@ CREATE TABLE "showcase_collections" (
     "universe_id" TEXT NOT NULL,
     "title" VARCHAR(120) NOT NULL,
     "intro" VARCHAR(280) NOT NULL DEFAULT '',
+    -- Null until the words have passed once: until then only organisers see the collection
+    "shown_title" VARCHAR(120),
+    "shown_intro" VARCHAR(280) NOT NULL DEFAULT '',
+    "words_state" VARCHAR(20) NOT NULL DEFAULT 'checking' CHECK ("words_state" IN ('passed', 'checking', 'needs_changes', 'cant_verify')),
+    "words_revision" INTEGER NOT NULL DEFAULT 1,
+    "words_updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "audience" VARCHAR(10) NOT NULL DEFAULT 'anyone' CHECK ("audience" IN ('anyone', 'members')),
     "position" INTEGER NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -50,6 +62,8 @@ CREATE TABLE "showcase_collection_items" (
 );
 
 CREATE INDEX "showcase_collections_universe_id_position_idx" ON "showcase_collections" ("universe_id", "position");
+CREATE INDEX "showcases_words_state_idx" ON "showcases" ("words_state");
+CREATE INDEX "showcase_collections_words_state_idx" ON "showcase_collections" ("words_state");
 CREATE UNIQUE INDEX "showcase_entries_universe_id_kind_subject_id_key" ON "showcase_entries" ("universe_id", "kind", "subject_id");
 CREATE INDEX "showcase_entries_maker_id_idx" ON "showcase_entries" ("maker_id");
 CREATE INDEX "showcase_entries_offer_collection_id_idx" ON "showcase_entries" ("offer_collection_id");

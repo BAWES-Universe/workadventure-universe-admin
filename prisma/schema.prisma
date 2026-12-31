@@ -6172,6 +6172,11 @@ model BrickWorkCardLeftover {
 model Showcase {
   universeId String    @id @map("universe_id")
   intro      String    @default("") @db.VarChar(280)
+  // What last passed the automatic check, and where the words above stand: passed | checking | needs_changes | cant_verify
+  shownIntro     String   @default("") @map("shown_intro") @db.VarChar(280)
+  wordsState     String   @default("passed") @map("words_state") @db.VarChar(20)
+  wordsRevision  Int      @default(1) @map("words_revision")
+  wordsUpdatedAt DateTime @default(now()) @map("words_updated_at")
   // Set when an organiser closed it, or its universe turned private (a trigger); cleared when an organiser opens it again
   closedAt   DateTime? @map("closed_at")
   createdAt  DateTime  @default(now()) @map("created_at")
@@ -6180,6 +6185,7 @@ model Showcase {
   collections ShowcaseCollection[]
   entries     ShowcaseEntry[]
 
+  @@index([wordsState])
   @@map("showcases")
 }
 
@@ -6188,6 +6194,12 @@ model ShowcaseCollection {
   universeId String   @map("universe_id")
   title      String   @db.VarChar(120)
   intro      String   @default("") @db.VarChar(280)
+  // As on Showcase. shownTitle is null until the words have passed once: until then only organisers see the collection
+  shownTitle     String?  @map("shown_title") @db.VarChar(120)
+  shownIntro     String   @default("") @map("shown_intro") @db.VarChar(280)
+  wordsState     String   @default("checking") @map("words_state") @db.VarChar(20)
+  wordsRevision  Int      @default(1) @map("words_revision")
+  wordsUpdatedAt DateTime @default(now()) @map("words_updated_at")
   // anyone | members (who may see it; only "anyone" is written yet)
   audience   String   @default("anyone") @db.VarChar(10)
   position   Int
@@ -6198,6 +6210,7 @@ model ShowcaseCollection {
   offers   ShowcaseEntry[]
 
   @@index([universeId, position])
+  @@index([wordsState])
   @@map("showcase_collections")
 }
 
