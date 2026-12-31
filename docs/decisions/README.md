@@ -1,7 +1,7 @@
 # Universe AI "Decisions": the automatic check engine
 
 What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check; the engine also has a Picture check that nothing uses today). It lives in
-`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins see the **Automatic checks** page (`/admin/checks`) or use these routes.
+`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins see the **Automatic checks** section of the Universe AI page (`/admin/ai-providers`) or use these routes.
 
 ## How a setting changes
 
