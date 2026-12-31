@@ -497,15 +497,19 @@ run('Discover decision handover in PostgreSQL', () => {
   });
 
   it.each([
-    ['a clean answer about a page that loads a code library, so only partly read', '<p>Coral</p><script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>'],
-    ['a model that could not say', '<p>Coral [[stand-in:unsure]]</p>'],
-  ])('a doubt is "cannot verify", never a broken rule: %s', async (_case, body) => {
+    ['a clean answer about a page that loads a code library, so only partly read', '<p>Coral</p><script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>', 'partly_read_code'],
+    ['a page that shows another page inside it', '<p>Coral</p><iframe src="https://example.invalid/"></iframe>', 'partly_read_embed'],
+    ['a page that may hold a key', '<p>password: Zx9qLm4TvB7n</p>', 'secret_found'],
+    ['a model that could not say', '<p>Coral [[stand-in:unsure]]</p>', 'coverage_missing'],
+  ])('a doubt is "cannot verify", never a broken rule: %s', async (_case, body, reason) => {
     const w = world();
     await w.live();
     const p = await page(body);
     await w.enqueue(p.subject);
     expect(await w.engine.runNext(discover)).toMatchObject({ kind: 'committed', verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
-    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: 'coverage_missing', heldReason: null, listedAt: null, checkQueuedAt: null });
+    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: reason, heldReason: null, listedAt: null, checkQueuedAt: null });
+    // Never the key itself, anywhere it is kept
+    expect(JSON.stringify([await p.read(), await prisma.discoverEvent.findMany(), await prisma.decisionLog.findMany()])).not.toContain('Zx9qLm4TvB7n');
   });
 
   it('a later clean answer to the same question replaces a doubt', async () => {
