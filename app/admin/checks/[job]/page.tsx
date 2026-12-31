@@ -396,7 +396,7 @@ export default function DecisionJobPage() {
   const { w } = useDecisionWords();
   const job = isJobId(params.job) ? params.job : null;
   const { screen, failed, reload } = useDecisionScreen(isSuperAdmin && !!job);
-  const away = !isSuperAdmin ? '/admin' : job ? null : '/admin/checks';
+  const away = !isSuperAdmin ? '/admin' : job ? null : '/admin/ai-providers';
   useEffect(() => {
     if (away) replacePage(away);
   }, [away, replacePage]);

@@ -9,6 +9,24 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
+## Cutover for 0.5.12: in this order
+
+No server has to stop first. The 9 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261226170000_universe_emojis`, `20261230190000_artifact_name_off_carried_over`, `20261230210000_version_previews`, `20261230211000_file_previews`, `20261230212000_bot_files_owner_index`, `20261230213000_file_origin_copies`, `20261231100000_brick_device_longer_keys`, `20261231101000_file_origin_deleted_files` and `20261231105000_own_cover_moves_with_page`. Read each one's note under "The list" for what it locks and what to do after a lock timeout.
+
+1. Take a database backup.
+2. Deploy Orbit. Its migrations run as it starts. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again. Do not save roles until the old container has stopped (see `universe_emojis`).
+3. Compare the migration names as in step 3 of "Cutover for 0.5.11". Check that the site answers and that no old Orbit container is still running.
+4. Only then deploy the game. To take the release back, take the game back first.
+5. On the preview host, install the name lookup file for the moving-preview service if that service is installed there: see "Owner installation" in `docs/artifact-clips.md`. Without the service there is nothing to do.
+
+Going back to the Orbit before this one, after this one has served:
+
+- It refuses to make a page "Just you" when the page has an uploaded cover (`own_cover_moves_with_page`): the change fails and nothing is lost. Keep this Orbit serving for that.
+- It cannot restore a file from Deleted files that this Orbit put there. The entry stays; restore it once this Orbit serves again. Do not empty Deleted files to go back.
+- It reads the old per-page "Show my name" value, so a name turned off here can show on an older page until this Orbit serves again.
+
+No new server setting is required. Leave `BRICK_DEVICE_GATEWAY_TOKEN`, `BRICK_DEVICE_TEST_ACCOUNTS`, `BRICK_DEVICE_HOST` and `BRICK_DEVICE_SEALED_KEYS` unset in production.
+
 ## Cutover for 0.5.11: in this order
 
 No server has to stop first. The 25 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have, from `20261217120000_discover_collections` to `20261230130000_task_call_counted_once`; they are not one unbroken run of numbers in "The list". They add tables, columns, indexes and triggers. Two also change what was there: `20261223110000_brick_member_key` remakes `bots_ai_usage.provider_id` so that removing an AI key keeps its usage rows, and `20261227150000_brick_report_cases` replaces a unique index on report problems. Read each one's note under "The list" for what it locks.
@@ -188,6 +206,7 @@ already ran part of the 0.5.0 work (development, staging): there they run agains
 | `20261216130000_cold_first_return_guard` | One `BEFORE UPDATE OF machine` trigger on `brick_computers`; no column or row changes (see the paragraph below the table) |
 | `20261216140000_discover_retirement_events` | Two statement-level `AFTER DELETE` triggers (on `discover_listings` and `discover_items`) that write the retirement lines of the Discover log; no column or row changes (see the paragraph below the table) |
 | `20261216150000_computer_files_save_began_at` | Adds one nullable column `brick_computers.files_save_began_at` (no default, no rewrite, no row changes); a save written by an older Orbit leaves it empty (see the paragraph below the table) |
+| `20261226170000_universe_emojis` | Adds the table `universe_emojis` and its trigger, and **sets bit 19 (Add emojis) on every built-in Member and Admin role**. 5 s lock limit; on a timeout `prisma migrate resolve --rolled-back 20261226170000_universe_emojis` and deploy again (see the paragraph below the table about roles saved during a rollout) |
 | `20261227200000_brick_work_cards` | Adds the tables `brick_work_cards` (work cards for one Brick asking another Brick of the same owner) and `brick_work_card_leftovers` (a small queue) and one `AFTER DELETE` trigger on `bots`; no existing column or row changes and nothing is backfilled (see the paragraph below the table) |
 
 Three migrations build an index and say so in their own header: `20261119090001` and `20261119090002` use `CREATE INDEX CONCURRENTLY` (one statement each, so
@@ -229,6 +248,8 @@ ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = now
 `20261216150000_computer_files_save_began_at` adds one nullable column (`brick_computers.files_save_began_at`, metadata-only on PostgreSQL 11 and later, no rewrite) that holds the moment a files save BEGAN. The cold sweep drops the cold copies a later plain save made redundant by comparing each copy's creation time with that moment, not with the time the save was published (`files_saved_at`): a copy made while the save was still going is not older than the save and is kept. A save written by an older Orbit leaves the column empty, and the sweep drops nothing for a Brick whose column is empty (the safe side: a copy is kept, never lost).
 
 `20261217010000_artifact_facts` creates two new tables (`artifact_facts`, `artifact_renders`) and five indexes on the new, empty `artifact_facts`. No existing table or row is touched, it takes no lock on `artifacts` or `users` (no foreign keys), and it ran in about 1.3 s while both were held `ACCESS EXCLUSIVE`. An Orbit from before it ignores the tables; this Orbit on a database without them drops the facts it cannot write and answers every request as before. **Dropping these tables is not a rollback step:** an older Orbit never reads them, so keep them and the migration history as they are. The table keeps who opened, rendered, shared, published or copied an App by Orbit account: an account's rows are deleted by `eraseFactsOfPerson` (lib/artifact-analytics/facts.ts), which account deletion must call, and openings that never rendered are deleted after 30 days.
+
+**Saving a role while an older Orbit still runs can take Add emojis off it (`20261226170000_universe_emojis`).** A save keeps only the permissions that the code, and the screen it came from, know about, so an older container, or a role screen opened before the upgrade, writes a role without bit 19 (Admin is refused instead, so this reaches Member and custom roles). Finish the rollout before anyone saves roles, and reload role screens that were open. Afterwards this counts the built-in Member roles without the bit: `SELECT count(*) FROM "roles" WHERE "built_in" AND "key" = 'member' AND "permissions" & 524288 = 0;` Right after the upgrade it is 0; later, a universe may have turned it off on purpose.
 
 **The 5 s lock timeout of migrations 233 to 243, 245 to 251 and 253.** Every migration from `20261211100000_discover_listing_core` (233) to `20261217010000_artifact_facts` (243), 234-237 included (`artifacts_copy_needs_source`, `discover_holds_released_at`, `discover_check_requested_at`, `discover_release_clock`), `20261217070000_team_library` (245) and `20261217080000_check_item_actions` (246, which adds the owner's choice columns to `brick_check_records`, `brick_items` and `brick_item_runs` and the `brick_check_actions` table) `20261217090000_daily_publishing` (247, four new tables; its foreign key to `users` takes a SHARE ROW EXCLUSIVE lock on `users` while it is added, so a transaction that holds a user row for 5 s or more fails the deploy) and `20261217100000_brick_usage_requests` (248, two nullable columns: `bots.side_by_side_told_at` and `meter_requests.asked_by_brick_id`, each an `ADD COLUMN` that takes an ACCESS EXCLUSIVE lock on its table for the moment it runs), `20261217110000_discover_browse` (249: new tables `artifact_stars` and `discover_cases` with their indexes and no foreign key, plus two `AFTER DELETE` triggers, one on `users` and one on `artifacts`; creating a trigger takes a SHARE ROW EXCLUSIVE lock on that table for the moment it runs, which blocks writes to it), `20261217111000_discover_facts_actions` (250: one `CHECK` on `artifact_facts` swapped as `NOT VALID`, a catalog change under a short ACCESS EXCLUSIVE lock with no scan) and `20261217112000_discover_facts_actions_validate` (251: `VALIDATE CONSTRAINT`, which scans under SHARE UPDATE EXCLUSIVE so reads and writes go on), and `20261217120000_discover_collections` (253: three new tables `discover_makers`, `discover_collections` and `discover_collection_entries` with no foreign key to an existing table, plus one `AFTER DELETE` trigger on `users` that removes a deleted person's maker page and their own collections; the trigger only touches collections an account owns (see 254); creating a trigger takes a SHARE ROW EXCLUSIVE lock on `users` for the moment it runs, which blocks writes to it), sets `lock_timeout = '5s'` around the statements that take a lock. When one of them cannot get its lock in 5 s (a long transaction on `artifacts`, `brick_computers`, `users`, `universes` or the table it changes; `team_library` locks `users` and `universes` for its foreign keys (and alters no existing table: the shared list of old files, `artifact_retired_files`, gets no column, so an Orbit from before it reads that list as it always did; a team copy's files whose write may not have landed are in the new `library_pending_files`), so without the limit every sign-in and profile write would queue behind the wait), the deploy fails before it changes anything it cannot undo: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again in a quieter moment. `20261217060000_decisions_check_engine` (244) is not in that list on purpose: it only creates five new tables and the indexes on them, with no foreign key to an existing table, so it takes no lock on anything that is in use and needs no timeout. `20261217121000_discover_collections_keep_curated` (254) is not in that list either: it replaces one function (the trigger function on `users`), which changes no table and takes no lock on one. `20261217122000_discover_handle_reservations` (255) is not in it either: it creates one new table (no foreign key, no change to an existing table) and replaces the same function again, so it takes no lock on anything in use.
 
@@ -687,23 +708,38 @@ the statements it sends keep working against the new columns, which are all null
 280. `20261226100000_drive`
 281. `20261226160000_held_friend_request_reason`
 282. `20261226160100_held_friend_request_ignored`
-283. `20261226200000_player_block_order`
-284. `20261227140000_bot_file_removal_turns`
-285. `20261227140100_bot_files_file_id_index`
-286. `20261227140200_bot_files_url_file_index`
-287. `20261227140300_nearby_shared_link_file_index`
-288. `20261227140400_nearby_shared_listed_file_index`
-289. `20261227145000_brick_run_told_event`
-290. `20261227150000_bot_file_removal_lists_end`
-291. `20261227150000_brick_report_cases`
-292. `20261227200000_brick_work_cards`
-293. `20261229100000_brick_devices`
-294. `20261229100100_brick_device_turns`
-295. `20261229100200_brick_device_pairing_speech`
-296. `20261229150000_artifact_name_on_link`
-297. `20261230120000_drive_trash_guard`
-298. `20261230130000_task_call_counted_once`
+283. `20261226170000_universe_emojis`
+284. `20261226200000_player_block_order`
+285. `20261227140000_bot_file_removal_turns`
+286. `20261227140100_bot_files_file_id_index`
+287. `20261227140200_bot_files_url_file_index`
+288. `20261227140300_nearby_shared_link_file_index`
+289. `20261227140400_nearby_shared_listed_file_index`
+290. `20261227145000_brick_run_told_event`
+291. `20261227150000_bot_file_removal_lists_end`
+292. `20261227150000_brick_report_cases`
+293. `20261227200000_brick_work_cards`
+294. `20261229100000_brick_devices`
+295. `20261229100100_brick_device_turns`
+296. `20261229100200_brick_device_pairing_speech`
+297. `20261229150000_artifact_name_on_link`
+298. `20261230120000_drive_trash_guard`
+299. `20261230130000_task_call_counted_once`
+300. `20261230190000_artifact_name_off_carried_over`
+301. `20261230210000_version_previews`
+302. `20261230211000_file_previews`
+303. `20261230212000_bot_files_owner_index`
+304. `20261230213000_file_origin_copies`
+305. `20261231100000_brick_device_longer_keys`
+306. `20261231101000_file_origin_deleted_files`
+307. `20261231105000_own_cover_moves_with_page`
 <!-- migrations:end -->
+
+**A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
+
+**An uploaded cover moves with its page (`20261231105000_own_cover_moves_with_page`).** It replaces one trigger function and touches no row. A writer that changes a page's file without naming its pictures is now refused when they include the owner's uploaded cover, so an older Orbit cannot throw the upload away; its change fails and is rolled back whole.
+
+**Pictures of versions and previews of files (`20261230210000_version_previews` to `20261230213000_file_origin_copies`).** The first adds the picture columns to `artifact_versions` and `library_item_versions` and creates `preview_jobs`; its triggers queue a picture for every new version, whichever Orbit saves it, and list a version's pictures for removal with its file. The second adds `from_encrypted_chat` to `bot_files`, false for every row there. `20261230212000_bot_files_owner_index` builds its index concurrently, in a migration of its own. If that build is interrupted it leaves an invalid index behind: run `DROP INDEX CONCURRENTLY IF EXISTS "bot_files_owner_id_idx";`, then `npx prisma migrate resolve --rolled-back 20261230212000_bot_files_owner_index`, and deploy again. The last one passes the mark on to every copy of a file its owner has; it replaces the trigger of the second and changes no row that has no marked copy. The three that alter tables wait at most five seconds for their lock and fail rather than hold up writes; the deploy can then be run again after the same `migrate resolve`, with that migration's name. An older Orbit still serving during the deploy, or after a rollback, keeps working: the new columns have defaults, the triggers do the rest, and nothing needs to be undone.
 
 **Brick reports, old and new Orbit side by side (`20261227150000_brick_report_cases`).** A case of the new kind (it has a code) is Working on only with the issue that was checked, and Fixed only with that issue and the release; it reaches Fixed only through Working on, or by going back there on its own when the report that brought it back is taken back. Only the new Orbit asks for them, so the database holds the rule: a check on `brick_report_problems` refuses those states for a coded case without them, and an older Orbit that moves a coded case by state alone gets an error, not a silent move. An older Orbit finds a report's case without its code, so the database also refuses a report with no code that would join a coded case: during the overlap that report fails and is sent again. A report delivered after its case was Fixed brings the case back whichever Orbit confirms the receipt (a trigger on `brick_report_notes`), and a case that came back starts Working on with no release, so the release of the fix that did not hold is never accepted again. A fix notice goes only for the release the bot service says it is running when it asks: a poll from an older release, or one that names none, gets none. A fix stays marked live for five minutes after the last poll from a release that has it, so bot servers of two releases running side by side do not switch it off and on, and a rollout that was reversed stops showing it. Orbit takes the release from the bot service on its word, as it does the rest of that service: the holder of the bot service token is trusted with these notices and their addresses. Matrix keeps one message for one transaction key within one chat only: the notice for one owner is sent again with the same key if its confirmation is lost, and if the Brick that sends it changes between tries (a note was taken back) it can reach the owner's other chat too. The operator page says "sent again if its confirmation is lost" for that reason.
 

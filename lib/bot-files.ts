@@ -2,6 +2,7 @@ import { purgeOldTrash } from '@/lib/drive-trash';
 import { driveRoomCheck } from '@/lib/drive-room';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { retryOnDeadlock } from '@/lib/deadlock';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
@@ -353,6 +354,7 @@ export interface AddInput extends BotCall {
   pages?: number | null;
   /** The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender. */
   uploadProven?: boolean | null;
+  fromEncryptedChat?: boolean;
   /**
    * Everyone else who was in the bubble or meeting room when it was put in the chat (game #1993), by the ids the bot
    * server names people by. Left out or empty: nobody else was there. The person themselves is always counted.
@@ -399,7 +401,8 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
   // A full Drive takes nothing new from its owner. What is there stays, and what the Brick makes is still kept
   const hasRoom = input.source === 'person' && who.userId ? await driveRoomCheck(input.botId, who.userId, input.sizeBytes ?? null, ctx.now) : null;
   let purged = false;
-  const row = await prisma.$transaction(
+  // Two adds of the same stored file in one moment can meet over its mark (migration file_origin_copies)
+  const row = await retryOnDeadlock(() => prisma.$transaction(
     async (tx) => {
       // The purge's lock, the turn with the deletes, then the Brick and its counter: the order a purge takes them in. A file is added before the purge
       // reads what it has to take out of the uploader, or not at all
@@ -428,6 +431,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
           fileId: 'fileId' in store ? store.fileId : null,
           url: 'url' in store ? store.url : null,
           uploadProven,
+          fromEncryptedChat: input.fromEncryptedChat === true,
           line: cleanLine(input.line, MAX_FILE_LINE_LENGTH),
           ...(madeWith ? { madeWith, madePrompt: cleanPrompt(input.madePrompt, limitsOf(ctx).text) } : {}),
           lengthSeconds: input.lengthSeconds ?? null,
@@ -443,7 +447,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
     },
     // As long as a Forget may take (inStoredDeletes): it waits for one that is under way
     { timeout: 120_000 },
-  );
+  ));
   if (purged) {
     await dropCopyForPurged(copy);
     throw new BotFileError('bot_not_found', 404, 'No such Brick.');
@@ -511,7 +515,7 @@ export async function keepFingerprint(input: BotCall & { ref: string; sha256: st
   if (await isForgotten(input.botId, who)) throw forgotten();
   // Theirs: sent by them or made for them, not one they can only see because they were in the chat
   if (!((who.userId && row.ownerId === who.userId) || row.personRef === who.personRef)) throw notFound();
-  await prisma.botFile.updateMany({ where: { id: row.id }, data: { sha256: input.sha256, ...(row.sizeBytes == null && input.sizeBytes ? { sizeBytes: input.sizeBytes } : {}) } });
+  await retryOnDeadlock(() => prisma.botFile.updateMany({ where: { id: row.id }, data: { sha256: input.sha256, ...(row.sizeBytes == null && input.sizeBytes ? { sizeBytes: input.sizeBytes } : {}) } }));
   return { file: viewOf({ ...row, sizeBytes: row.sizeBytes ?? (input.sizeBytes || null) }, who, input.chat), hidden };
 }
 
