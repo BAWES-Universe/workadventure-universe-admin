@@ -15,6 +15,7 @@ import { gitLoginCommand, jobGitAccess, NO_GIT_COMMAND, relayBase } from '@/lib/
 import { carriedOnFrom } from '@/lib/computer-continue';
 import { getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { checkFileById, copiedPath, copyCommand, failureOfExit, judgeSnapshotFile, linkOk, removeCommand, type CopyFailure, type SnapshotFile } from '@/lib/computer-job-files';
+import { skillsOnMachine } from '@/lib/brick-skills/computer';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
 
 /**
@@ -433,6 +434,8 @@ export async function startTurn(jobId: string, text: unknown, signal?: AbortSign
     await releaseOnJob(job.jobId, 'turnClaimedAt', claim);
     return { ok: false, reason: 'failed' };
   }
+  // Its skills are on the machine before the turn that may follow one; a machine that does not take them does not hold the turn up
+  const skills = await skillsOnMachine(ready.job.botId, ready.provider, ready.job.ref);
   // The runner's connection must not cut the turn off before its id is kept: once the agent has accepted it, it runs on the machine, and
   // an id that was never stored leaves nothing to cancel or reconnect to. So the request's own signal is not handed on; the start has its
   // own limit instead, for the agent's answer only: once it has accepted the turn the limit is lifted, because cutting the stream before its id arrived would leave a turn running on the machine with nothing to cancel.
@@ -501,7 +504,7 @@ export async function startTurn(jobId: string, text: unknown, signal?: AbortSign
       await releaseOnJob(job.jobId, 'turnClaimedAt', claim);
       return { ok: false, reason: 'failed' };
     }
-    events = await provider.openTurn(ready.job.ref, { text: `${jobTagOf(job.jobId)}\n${text}`, sessionId }, own.signal);
+    events = await provider.openTurn(ready.job.ref, { text: `${jobTagOf(job.jobId)}\n${skills ? `${skills}\n\n` : ''}${text}`, sessionId }, own.signal);
     // The agent has answered, so the turn is accepted: the limit was for that answer. Its id follows on the stream, however long that takes.
     clearTimeout(timer);
   } catch (error) {
