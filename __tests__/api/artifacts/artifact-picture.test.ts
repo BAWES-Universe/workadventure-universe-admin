@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { NextRequest } from 'next/server';
 import { POST as make } from '@/app/api/artifacts/route';
 import { POST as change } from '@/app/api/artifacts/[id]/change/route';
@@ -252,6 +253,89 @@ describe('the picture of a page', () => {
     expect((await renderStill('http://pictures', subject, true, fakeFiles))?.blank).toBe(true);
     expect(service.mock.calls[1][1].body.get('waitForExpression')).toContain('6000');
     expect((await ask(id)).body.picture).toBeNull();
+  });
+  it('gives a page too heavy to picture its title on the last try, and one pictured only once that picture for its link too', async () => {
+    await makePage();
+    const busy = await sharp({ create: { width: 740, height: 444, channels: 3, background: '#fff' } })
+      .composite([{ input: { create: { width: 300, height: 300, channels: 3, background: '#123' } }, top: 0, left: 0 }])
+      .png()
+      .toBuffer();
+    const subject = { row: db.versions[0], artifact: db.artifacts[0], title: 'Tea', kind: 'app' } as unknown as Parameters<typeof renderStill>[1];
+    const late = async () => {
+      throw new Error('too late');
+    };
+    const drawn = async () => new Response(new Uint8Array(busy));
+    service.mockImplementationOnce(late);
+    await expect(renderStill('http://pictures', subject, false, fakeFiles)).rejects.toThrow('too late');
+    service.mockClear().mockImplementation(drawn).mockImplementationOnce(late);
+    expect(await renderStill('http://pictures', subject, true, fakeFiles)).toMatchObject({ blank: true });
+    expect(await service.mock.calls[1][1].body.get('files').text()).toContain('<h1 dir="auto">Tea</h1>');
+    service.mockClear().mockImplementationOnce(drawn).mockImplementationOnce(late);
+    const once = await renderStill('http://pictures', subject, true, fakeFiles);
+    expect(once?.blank).toBe(false);
+    expect(await sharp(once!.made.link).metadata()).toMatchObject({ width: 1200, height: 630 });
+    service.mockClear().mockImplementation(late);
+    await expect(renderStill('http://pictures', subject, true, fakeFiles)).rejects.toThrow('too late');
+  });
+  describe('what the service waits for', () => {
+    /** The expression as the service evaluates it, in a page at this address. */
+    function page(address: string) {
+      const { protocol, pathname } = new URL(address);
+      let now = 0;
+      const drawn: string[] = [];
+      const resized: (() => void)[] = [];
+      const window: Record<string, unknown> = { requestAnimationFrame: (draw: () => string) => drawn.push(draw()) };
+      const context = {
+        window,
+        location: { protocol, pathname },
+        document: { fonts: { status: 'loaded' }, images: [] },
+        performance: { now: () => now },
+        MutationObserver: class {
+          observe() {}
+        },
+        addEventListener: (_: string, then: () => void) => resized.push(then),
+      };
+      return {
+        drawn,
+        ready: (at: number, kind: 'app' | 'page' = 'app') => {
+          now = at;
+          return runInNewContext(captureSettings(kind, 'card', false).waitForExpression, context);
+        },
+        frame: (name: string) => (window.requestAnimationFrame as (draw: () => string) => unknown)(() => name),
+        resize: () => resized.forEach((then) => then()),
+      };
+    }
+    // Gotenberg 8 puts the page it is sent under a random name, whatever it was called
+    const RENAMED = 'file:///tmp/b86ccbf3-a6b3-4fef-a1fa-7dded1d446ce/723748f6-aa94-40bb-83c8-d09971b5502a/02e81c0f-6065-4b1f-89c8-816f096ba585.html';
+    it('is ready under the random name the service gives the page, once its wait is over', () => {
+      for (const kind of ['app', 'page'] as const) {
+        const shown = page(RENAMED);
+        expect(shown.ready(100, kind)).toBe(false);
+        expect(shown.ready(9000, kind)).toBe(true);
+      }
+    });
+    it('is never ready for a page that sent itself somewhere else', () => {
+      for (const address of ['https://example.test/index.html', 'file:///etc/passwd', 'file:///tmp/x/tea.png']) expect(page(address).ready(9000)).toBe(false);
+    });
+    it('lets a scene draw until then, and after that only once for each time the picture is resized', () => {
+      const shown = page(RENAMED);
+      shown.ready(0);
+      shown.frame('early');
+      shown.ready(2600);
+      shown.frame('late');
+      expect(shown.drawn).toEqual(['early']);
+      shown.resize();
+      shown.resize();
+      expect(shown.drawn).toEqual(['early', 'late']);
+      shown.frame('later');
+      shown.resize();
+      expect(shown.drawn).toEqual(['early', 'late', 'later']);
+    });
+  });
+  it('pictures a document without the script that reports its height, which would never let it be still', () => {
+    const shown = pictureDocument('# Tea\n\n<script>tea()</script>', 'markdown');
+    expect(shown).not.toContain('<script');
+    expect(shown).toContain('&lt;script&gt;tea()');
   });
   it('rejects an oversized picture service response', async () => {
     service.mockImplementation(async () => new Response(new Uint8Array(2 * 1024 * 1024 + 1)));
