@@ -235,6 +235,33 @@ run('a device with a sealed key, in a real database', () => {
     expect(await device.signIn(copy)).toMatchObject({ ok: false, status: 410 });
   });
 
+  it('refuses a bye sent twice over one challenge', async () => {
+    const owner = await testPerson('rana');
+    const device = sealed();
+    const { deviceId } = await link(owner, device);
+    const nonce = await device.challenge();
+    const digest = digestOf(device.secret);
+    const once = { publicKey: device.publicKey, challenge: nonce, link: digest, signature: device.signed('bye', [nonce, device.publicKey, digest]) };
+    expect(await bye(once)).toEqual({ ok: true });
+    expect(await bye(once)).toMatchObject({ ok: false, status: 409 });
+    expect(await kinds(deviceId)).toEqual(['linked', 'unlinked']);
+  });
+
+  it('with no server name, a start, a press and a bye wait, and the link stays', async () => {
+    const owner = await testPerson('sana');
+    const device = sealed();
+    await link(owner, device);
+    const earlier = await record(device.publicKey);
+    const started = await device.start();
+    await approve(owner, started, [await brick(owner.id)]);
+    const nonce = await device.challenge();
+    process.env.BRICK_DEVICE_HOST = '';
+    expect(await startPairing({ publicKey: device.publicKey, algorithm: 'PS256', model: 'Test Brick', firmwareVersion: '0.9.24', challenge: nonce, signature: device.signed('start', [nonce, device.publicKey, 'Test Brick', '0.9.24']) })).toMatchObject({ ok: false, status: 503 });
+    expect(await device.press(started.deviceCode)).toMatchObject({ ok: false, status: 503 });
+    expect(await device.unlink()).toMatchObject({ ok: false, status: 503 });
+    expect(await record(device.publicKey)).toEqual(earlier);
+  });
+
   it('answers in the order of the table', async () => {
     const owner = await testPerson('eman');
     const device = sealed();
@@ -422,6 +449,41 @@ run('a device with a sealed key, in a real database', () => {
     expect(await record(device.publicKey)).toMatchObject({ revokedAt: null });
     // Unlink still works for it
     expect(await device.unlink()).toEqual({ ok: true });
+  });
+
+  it('counts no malformed entry as a listed key', async () => {
+    const owner = await person('tala');
+    const device = sealed();
+    const started = await device.start();
+    process.env.BRICK_DEVICE_SEALED_KEYS = `x, ${digestOf(device.publicKey).slice(0, 63)}, ${device.publicKey}`;
+    expect(await mayLinkWith(owner, started.secret)).toBe(false);
+    // As with nothing listed: "not allowed", also for a link that doesn't exist
+    expect(await openPairing(owner, 'z'.repeat(43))).toMatchObject({ ok: false, status: 403 });
+    process.env.BRICK_DEVICE_SEALED_KEYS = `x,${digestOf(device.publicKey).toUpperCase()}`;
+    expect(await mayLinkWith(owner, started.secret)).toBe(true);
+  });
+
+  it('a linked device with the other kind of key can’t start over its link', async () => {
+    const owner = await testPerson('wafa');
+    const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const publicKey = text(pair.publicKey);
+    keys.push(publicKey);
+    const signed = (purpose: Purpose, values: string[]) => sign('sha256', Buffer.from(signedText(purpose, values)), pair.privateKey).toString('base64url');
+    const start = async () => {
+      const answer = await issueChallenge(publicKey, null);
+      if (!answer.ok) throw new Error(answer.error);
+      return startPairing({ publicKey, algorithm: 'ES256', model: 'Test Brick', firmwareVersion: '0.6.0', challenge: answer.challenge, signature: signed('start', [answer.challenge, publicKey, 'Test Brick', '0.6.0']) });
+    };
+    const started = await start();
+    if (!started.ok) throw new Error(started.error);
+    await approve(owner, started, [await brick(owner.id)]);
+    const state = await pairingState(started.deviceCode);
+    const approval = state.state === 'confirm' ? state.approval : '';
+    const nextDigest = digestOf(randomBytes(32).toString('base64url'));
+    expect(await confirmPairing({ deviceCode: started.deviceCode, answer: 'link', approval, nextDigest, signature: signed('confirm', [started.deviceCode, 'link', approval, nextDigest]) })).toMatchObject({ ok: true, linked: true });
+    const earlier = await record(publicKey);
+    expect(await start()).toMatchObject({ ok: false, status: 401 });
+    expect(await record(publicKey)).toEqual(earlier);
   });
 
   it('a real account can’t link the other kind of key, with a sealed one listed or not', async () => {

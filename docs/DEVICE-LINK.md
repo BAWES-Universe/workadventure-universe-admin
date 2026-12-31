@@ -13,7 +13,9 @@ A device has one of two kinds of key, and the key itself says which:
 
 **Who may link** is set by two lists, both empty by default, which means nobody. An account named in
 `BRICK_DEVICE_TEST_ACCOUNTS` may link either kind. Any other account may link only a `PS256` key whose SHA-256 is in
-`BRICK_DEVICE_SEALED_KEYS`. The lists are checked when the link's address is opened, at the press, and at each sign-in of
+`BRICK_DEVICE_SEALED_KEYS`. That SHA-256 is of the public key's base64url text as the device sends it, not of the DER bytes:
+`printf %s "$PUBLIC_KEY" | sha256sum`. Entries are comma separated, and one that isn't 64 hex characters is ignored.
+The lists are checked when the link's address is opened, at the press, and at each sign-in of
 a sealed device: a key taken off stops working within the hour, and the device keeps its link.
 
 ## The link
@@ -106,7 +108,8 @@ Only `410 Over` makes a sealed device forget. A wrong secret never ends or chang
 
 `bye` (`POST /api/devices/gateway/bye`, `{ publicKey, challenge, link, signature }`) is what a device sends after Unlink.
 `link` is the digest of the old link's secret. The link ends only if it is the current one. The answer is `{}` either way,
-also for a key Orbit has never seen.
+also for a key Orbit has never seen. A request that can't be taken is refused first: a bad signature `401`, a used or
+expired challenge `409` (ask for a new one and sign again), too many tries `429`, and no `BRICK_DEVICE_HOST` `503`.
 
 A sealed key may `start` while Orbit still has a link for it (a device that was wiped holds none to sign in with). The
 old link stays until the press on the device, which ends it and makes the new one in one step.
