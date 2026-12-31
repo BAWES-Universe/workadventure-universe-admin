@@ -7,6 +7,7 @@ import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
 import { activityFor, type ActivityItem } from '@/lib/task-receipts';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { sharedBrickUse, type SharedBrickUse } from '@/lib/brick-shared-use';
 import { creditUsage, type CreditEntry, type MoneyLine, type Unavailable } from '@/lib/credit-usage';
 
 /**
@@ -71,6 +72,8 @@ export interface MemberUsage {
   apps?: MoneyLine | Unavailable | null;
   /** Extra credit someone has now, one amount for everything it covers. */
   credit?: CreditEntry[] | Unavailable;
+  /** Their own replies on each Brick a team shares, in the last 30 days. Left out when they are in none, or when it could not be read. */
+  shared?: SharedBrickUse[];
 }
 
 /**
@@ -183,5 +186,9 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
     console.error('[Usage] Could not read Activity:', error instanceof Error ? error.message : 'unknown');
     return [];
   });
-  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity };
+  const shared = await sharedBrickUse(personId, now).catch((error) => {
+    console.error('[Usage] Could not read the shared Bricks:', error instanceof Error ? error.message : 'unknown');
+    return [];
+  });
+  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity, ...(shared.length > 0 ? { shared } : {}) };
 }

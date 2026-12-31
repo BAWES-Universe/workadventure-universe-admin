@@ -1,5 +1,5 @@
 import { domainToUnicode } from 'node:url';
-import type { AppConnection } from '@prisma/client';
+import type { AppConnection, Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
@@ -97,6 +97,11 @@ export interface OpenKeyForm {
   source?: string | null;
   botId?: string | null;
   connectionId?: string | null;
+}
+
+/** A person's open key forms for a Brick go with them when they hand it on: a form is this file's record. */
+export async function forgetKeyForms(tx: Prisma.TransactionClient, botId: string, ownerId: string): Promise<void> {
+  await tx.appKeyRequest.deleteMany({ where: { botId, ownerId } });
 }
 
 /** Opens a safe form. For a service the person already has, it replaces that app's key. */

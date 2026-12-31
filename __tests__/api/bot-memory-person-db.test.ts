@@ -19,6 +19,7 @@ import { createBrick } from '@/lib/brick-create';
 import { memoryItemKey } from '@/lib/bot-memory-items';
 import { storedPlayerId } from '@/lib/player-id';
 import { passBotGate, seenByAll } from '@/lib/bot-files';
+import { moveToTrash } from '@/lib/drive-trash';
 import { dropForgottenFrom, sweepForgetNotes } from '@/lib/bot-privacy';
 import { adoptEmailRows, forgetKeys, forgetMyEverything, ITEM_FORGET_BATCH, lockForgetNumbers, lockPeople, lockRowMoves, rememberingOf, saveMemoryRow, takeItemForgets } from '@/lib/bot-memory-person';
 import { findFiles } from '@/lib/bot-file-search';
@@ -114,6 +115,7 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.botMemoryForget.deleteMany({ where: { botId: { in: botIds } } });
     await prisma.botsMemory.deleteMany({ where: { botId: { in: botIds } } });
     await prisma.botFile.deleteMany({ where: { botId: { in: botIds } } });
+    await prisma.driveTrash.deleteMany({ where: { botId: { in: botIds } } });
     if (universeId) await prisma.universe.deleteMany({ where: { id: universeId } });
     await prisma.bot.deleteMany({ where: { id: { in: botIds } } });
     await prisma.user.deleteMany({ where: { id: { in: Object.values(people).map((person) => person.id) } } });
@@ -2340,6 +2342,60 @@ run('what a bot remembers about a person (real database)', () => {
     await adoptEmailRows(melodyId, late.id);
     expect(await prisma.botsMemory.findUnique({ where: { id: late.id }, select: { userUuid: true, emotions: true } })).toEqual({ userUuid: saved, emotions: { mood: 1 } });
     expect(await prisma.botsMemory.count({ where: { botId: melodyId, userUuid: { in: [email, saved] } } })).toBe(1);
+  });
+
+  describe('a manager’s Forget and what waits in Deleted files', () => {
+    let number = 9800;
+    /** A file a Brick holds for an account, then deleted from that person’s Drive. */
+    async function binned(botId: string, owner: 'sara' | 'omar', seenBy: string[], personRef = people[owner].uuid): Promise<string> {
+      number += 1;
+      const data = { botId, number, ownerId: people[owner].id, personRef, source: 'person', kind: 'document', name: `binned-${number}.pdf`, chatKind: 'nearby', chatRef: 'hq', seenBy };
+      const { id } = await prisma.botFile.create({ data });
+      expect(await prisma.$transaction((tx) => moveToTrash(tx, id, people[owner].id, new Date()))).toBe(true);
+      return id;
+    }
+    const waiting = async (botId: string) => (await prisma.driveTrash.findMany({ where: { botId }, select: { id: true } })).map((entry) => entry.id).sort();
+    const seenOn = async (id: string) => ((await prisma.driveTrash.findUniqueOrThrow({ where: { id } })).row as { seenBy: string[] }).seenBy;
+    async function forget(body: unknown): Promise<void> {
+      await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: true } });
+      const answer = await managerForget(as('omar', `/api/bots/${melodyId}/forget`, body), params(melodyId));
+      await prisma.bot.update({ where: { id: melodyId }, data: { hideConversations: null } });
+      expect(answer.status).toBe(200);
+    }
+
+    beforeEach(async () => {
+      await prisma.driveTrash.deleteMany({ where: { botId: { in: [melodyId, saraBrick] } } });
+    });
+
+    it('removes the picked account’s entries of this Brick for good, and nothing else', async () => {
+      await binned(melodyId, 'sara', [people.sara.uuid]);
+      const elsewhere = await binned(saraBrick, 'sara', [people.sara.uuid]);
+      const omars = await binned(melodyId, 'omar', [people.omar.uuid, people.sara.uuid]);
+      await forget({ memoryId: (await rows(melodyId, people.sara.uuid))!.id });
+      expect(await waiting(melodyId)).toEqual([omars]);
+      expect(await waiting(saraBrick)).toEqual([elsewhere]);
+      expect(await seenOn(omars)).toEqual([people.omar.uuid]);
+    });
+
+    it('keeps an account’s entries when the picked row names no account, and takes that person’s name and email off them', async () => {
+      const email = `binned-${tag}@example.test`;
+      const saved = storedPlayerId(email);
+      const row = await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: saved, memories: memoryOf() } });
+      // The email is only in Deleted files: nowhere else in the Brick
+      const omars = await binned(melodyId, 'omar', [people.omar.uuid, email, saved], saved);
+      await forget({ memoryId: row.id });
+      expect(await waiting(melodyId)).toEqual([omars]);
+      expect(await seenOn(omars)).toEqual([people.omar.uuid]);
+    });
+
+    it('removes every entry of this Brick when the manager forgets everyone', async () => {
+      await binned(melodyId, 'sara', [people.sara.uuid]);
+      await binned(melodyId, 'omar', [people.omar.uuid]);
+      const elsewhere = await binned(saraBrick, 'sara', [people.sara.uuid]);
+      await forget({ everyone: true });
+      expect(await waiting(melodyId)).toEqual([]);
+      expect(await waiting(saraBrick)).toEqual([elsewhere]);
+    });
   });
 
   it('waits its turn behind a manager’s Forget that itself waits for a long delete, and still goes through', async () => {
