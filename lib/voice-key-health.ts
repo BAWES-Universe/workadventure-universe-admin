@@ -8,7 +8,6 @@ import { isOwnSpeechAdapter, loadOwnSpeechServer } from '@/lib/voice-own-server'
 import { voiceKeyVersion } from '@/lib/voice-key-version';
 import { RUN_STALE_MS, heldStamp, overdue, whileHeld } from '@/lib/key-recheck';
 import { FAILED_REPLIES_TO_DOWN, RECHECK_MS, REFUSED_IN_A_ROW_TO_DOWN, judgeFailedReply, type DownReason, type ReplyVerdict } from '@/lib/ai-key-health';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Is a person's voice key working (#749), and what do its bots do while it isn't: they carry on in text until it is back (the
@@ -89,7 +88,7 @@ async function countVoiceReply(providerId: string, botId: string, now: Date) {
     });
   } catch (error) {
     // A bot that doesn't exist (P2003) was never this key's to count
-    if ((error as { code?: unknown })?.code !== 'P2003') { console.error('[VoiceKeys] Could not count the voice reply:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/voice-key-health', '[VoiceKeys] Could not count the voice reply', error); }
+    if ((error as { code?: unknown })?.code !== 'P2003') console.error('[VoiceKeys] Could not count the voice reply:', error instanceof Error ? error.message : 'unknown');
   }
 }
 
@@ -137,7 +136,6 @@ const NEEDS_PROOF = 'needs-proof';
 async function withProof<T>(servesJob: () => Promise<boolean>, known: boolean, work: (proven: boolean | null) => Promise<T | typeof NEEDS_PROOF>): Promise<T> {
   const ask = () => servesJob().catch((error: unknown) => {
     console.error('[VoiceKeys] Could not look up the Brick a report named:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/voice-key-health', '[VoiceKeys] Could not look up the Brick a report named', error);
     return false;
   });
   const done = await work(known ? await ask() : null);
@@ -217,7 +215,6 @@ async function refusedCall(id: string, part: VoicePart, row: SavedKey & { downSi
     }
   } catch (error) {
     console.error('[VoiceKeys] The check after a refused call failed:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/voice-key-health', '[VoiceKeys] The check after a refused call failed', error);
   }
 }
 
@@ -360,7 +357,6 @@ export async function reportVoiceKeyCall(
     // health as it was read is answered instead
     if (outcome.ok || (outcome.status !== 402 && outcome.status !== 403)) throw error;
     console.error('[VoiceKeys] Could not read the key after a refused call:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/voice-key-health', '[VoiceKeys] Could not read the key after a refused call', error);
     return healthOf(key);
   }
 }

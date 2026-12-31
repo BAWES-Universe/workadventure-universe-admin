@@ -16,10 +16,6 @@ export const deviceRefused: Refusal = { ok: false, status: 401, error: DEVICE_RE
  */
 export const notGateway: Refusal = { ok: false, status: 403, error: 'Not the gateway' };
 export const badRequest: Refusal = { ok: false, status: 400, error: 'Bad request' };
-/** A sealed device's link is over, or was never made. The only answer it forgets its link on. */
-export const linkOver: Refusal = { ok: false, status: 410, error: 'Over' };
-/** A sealed device asks, and Orbit has no name set that its signatures could be checked against. */
-export const notSetUp: Refusal = { ok: false, status: 503, error: 'Not set up' };
 /** A challenge that ran out or was used: nothing is wrong with the link, the device signs a new one. */
 export const staleChallenge: Refusal = { ok: false, status: 409, error: 'Challenge used or run out' };
 /** Firmware older than the device's lowest allowed one: the link stays, the device needs an update. */

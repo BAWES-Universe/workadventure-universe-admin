@@ -1,6 +1,6 @@
 import type { NextRequest } from 'next/server';
 import { z } from 'zod';
-import { mayLinkWith } from '@/lib/brick-device/allowed';
+import { mayLinkDevice } from '@/lib/brick-device/allowed';
 import { answerOf, failed, linker, refuse, signInAgain, signedInLately } from '@/lib/brick-device/http';
 import { badCode } from '@/lib/brick-device/errors';
 import { openPairing } from '@/lib/brick-device/pairing';
@@ -20,7 +20,7 @@ export async function POST(request: NextRequest) {
     const parsed = bodySchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return refuse(badCode);
     // Someone who may not link at all is told that, not sent to sign in
-    if (!(await signedInLately(request)) && (await mayLinkWith(owner.who, parsed.data.secret))) return signInAgain();
+    if (mayLinkDevice(owner.who) && !(await signedInLately(request))) return signInAgain();
     return answerOf(await openPairing(owner.who, parsed.data.secret));
   } catch (error) {
     return failed('open', error);

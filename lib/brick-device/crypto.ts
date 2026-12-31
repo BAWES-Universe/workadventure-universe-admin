@@ -1,23 +1,7 @@
-import { constants, createHash, createPublicKey, randomBytes, randomInt, timingSafeEqual, verify, type KeyObject } from 'node:crypto';
+import { createHash, createPublicKey, randomBytes, randomInt, timingSafeEqual, verify, type KeyObject } from 'node:crypto';
 
-/** A device key kept by its software: ECDSA on P-256 with SHA-256. */
+/** The one kind of device key: ECDSA on P-256 with SHA-256, which the device's chip library signs with. */
 export const ALGORITHM = 'ES256';
-/**
- * A device key sealed by its chip, one for the device's whole life: RSA 3072, RSASSA-PSS with SHA-256, MGF1 with SHA-256
- * and a salt of exactly 32 bytes. Its link secret never changes, and only the answer "over" ends a link for it.
- */
-export const SEALED_ALGORITHM = 'PS256';
-
-export interface DeviceKey {
-  key: KeyObject;
-  /** The one way this key is written, so that the same key is always found again. */
-  text: string;
-  algorithm: typeof ALGORITHM | typeof SEALED_ALGORITHM;
-}
-
-/** RSA 3072 as SPKI in base64url is 563 characters, and its signature 512. */
-const KEY_TEXT_MAX = 600;
-const SEALED_SIGNATURE = 512;
 
 export const digestOf = (value: string): string => createHash('sha256').update(value).digest('hex');
 
@@ -38,53 +22,34 @@ export function sameText(a: string, b: string): boolean {
   return timingSafeEqual(createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest());
 }
 
-/** The key a device sends (SPKI DER in base64url), or null when it is neither kind of device key. */
-export function readPublicKey(given: unknown): DeviceKey | null {
-  if (typeof given !== 'string' || given.length < 80 || given.length > KEY_TEXT_MAX || !/^[A-Za-z0-9_-]+$/.test(given)) return null;
+/**
+ * The key a device sends (SPKI DER in base64url, as mbedTLS writes it), or null when it is not a P-256 public key.
+ * `text` is the one way this key is written, so that the same key is always found again.
+ */
+export function readPublicKey(given: unknown): { key: KeyObject; text: string } | null {
+  if (typeof given !== 'string' || given.length < 80 || given.length > 200 || !/^[A-Za-z0-9_-]+$/.test(given)) return null;
   try {
     const key = createPublicKey({ key: Buffer.from(given, 'base64url'), format: 'der', type: 'spki' });
-    const details = key.asymmetricKeyDetails;
-    const algorithm =
-      key.asymmetricKeyType === 'ec' && details?.namedCurve === 'prime256v1'
-        ? ALGORITHM
-        : key.asymmetricKeyType === 'rsa' && details?.modulusLength === 3072 && details.publicExponent === BigInt(65537)
-          ? SEALED_ALGORITHM
-          : null;
-    return algorithm ? { key, algorithm, text: key.export({ format: 'der', type: 'spki' }).toString('base64url') } : null;
+    if (key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails?.namedCurve !== 'prime256v1') return null;
+    return { key, text: key.export({ format: 'der', type: 'spki' }).toString('base64url') };
   } catch {
     return null;
   }
 }
 
 /**
- * The name a sealed device knows this server by: the host it connects to, in lower case, without a port. Its signatures
- * name it, and Orbit takes it from its own setting, never from a message. Null when it isn't set, or isn't a host name.
+ * What a device signs: a fixed first line, what the signature is for, then each value on its own line. A value with a
+ * line break in it is refused, so two different requests can never read as the same text.
  */
-export function serverName(): string | null {
-  const name = (process.env.BRICK_DEVICE_HOST || '').trim().toLowerCase();
-  return /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(name) ? name : null;
+export function signedText(purpose: 'start' | 'confirm' | 'signin', values: string[]): string {
+  return ['universe-device:v1', purpose, ...values].join('\n');
 }
 
-export type Purpose = 'start' | 'confirm' | 'signin' | 'bye';
-
-/**
- * What a device signs: a fixed first line, what the signature is for, then each value on its own line. A sealed device's
- * text has its own first line and names the server. A value with a line break in it is refused, so two different
- * requests can never read as the same text.
- */
-export function signedText(purpose: Purpose, values: string[], server?: string): string {
-  return [...(server ? ['universe-device:v2', purpose, server] : ['universe-device:v1', purpose]), ...values].join('\n');
-}
-
-/** Whether `signature` (base64url) is this key's signature of exactly these values. A sealed key's needs the server name. */
-export function signedBy(device: DeviceKey, purpose: Purpose, values: string[], signature: unknown): boolean {
-  if (typeof signature !== 'string' || values.some((value) => /[\r\n]/.test(value))) return false;
-  const sealed = device.algorithm === SEALED_ALGORITHM;
-  const server = sealed ? serverName() : null;
-  if (sealed ? !server || signature.length !== SEALED_SIGNATURE : signature.length > 200) return false;
+/** Whether `signature` (DER, base64url) is this key's signature of exactly these values. */
+export function signedBy(key: KeyObject, purpose: 'start' | 'confirm' | 'signin', values: string[], signature: unknown): boolean {
+  if (typeof signature !== 'string' || signature.length > 200 || values.some((value) => /[\r\n]/.test(value))) return false;
   try {
-    const key = sealed ? { key: device.key, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 } : device.key;
-    return verify('sha256', Buffer.from(signedText(purpose, values, server ?? undefined)), key, Buffer.from(signature, 'base64url'));
+    return verify('sha256', Buffer.from(signedText(purpose, values)), key, Buffer.from(signature, 'base64url'));
   } catch {
     return false;
   }

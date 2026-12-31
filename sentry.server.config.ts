@@ -2,7 +2,6 @@ import * as Sentry from "@sentry/nextjs";
 import { withoutCredentials } from "./lib/sentry-credentials";
 import { isVoiceEvent, scrubKeyRequest, scrubPrivateAddress, tracesSamplerAt } from "./lib/sentry-private";
 import { cleanSentryRequest, withoutConsoleLines } from "./lib/sentry-request";
-import { keepAllowlisted } from "./lib/report-failure";
 
 Sentry.init({
   dsn: process.env.SENTRY_DSN_ADMIN || process.env.SENTRY_DSN,
@@ -13,7 +12,7 @@ Sentry.init({
   beforeBreadcrumb: withoutConsoleLines,
   // Nothing about a voice check leaves at all. Errors and traces alike: a request goes out with its method, path and a few harmless
   // headers, nothing more
-  beforeSend: (event) => isVoiceEvent(event) ? null : keepAllowlisted(withoutCredentials(cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event))))),
+  beforeSend: (event) => isVoiceEvent(event) ? null : withoutCredentials(cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event)))),
   beforeSendTransaction: (event) => isVoiceEvent(event) ? null : withoutCredentials(cleanSentryRequest(scrubKeyRequest(scrubPrivateAddress(event)))),
   debug: false,
 });

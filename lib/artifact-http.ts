@@ -1,4 +1,3 @@
-import { playSchema } from './artifact-play';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
@@ -123,7 +122,7 @@ export function artifactRoute<B extends z.ZodType>(
       if (!parsed.success) return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues.map((issue) => ({ path: issue.path, message: issue.message })) }, { status: 400 });
       // A built app passes `params: undefined` for an address with no [id] in it
       const answer = await handler(parsed.data, (await context?.params) ?? {}, body.media, request.headers);
-      return NextResponse.json(answer, { headers: { 'Cache-Control': name.endsWith('/picture') ? 'private, no-store' : 'no-store' } });
+      return NextResponse.json(answer, { headers: { 'Cache-Control': 'no-store' } });
     } catch (error) {
       if (error instanceof ArtifactError) {
         return NextResponse.json({ error: error.code, message: error.message, ...(error.extra ?? {}) }, { status: error.status });
@@ -158,10 +157,6 @@ export const viewerSchema = z.object({ person: personSchema, inChat: z.boolean()
 
 const botCall = { botId: z.string().trim().min(1).max(255), person: personSchema, chat: chatSchema };
 
-const graphemes = new Intl.Segmenter(undefined,{granularity:'grapheme'});
-export const publicLine = z.string().max(4096).transform(text => text.replace(/\s+/g,' ').trim())
-  .refine(text => [...graphemes.segment(text)].length<=80).transform(text=>text||null).nullish();
-
 export const makeSchema = z
   .object({
     ...botCall,
@@ -170,7 +165,6 @@ export const makeSchema = z
     // A little above the cap so the size rule, not the parser, gives the answer
     content: text(LARGEST_ARTIFACT_BYTES * 2),
     summary: text(1000).nullish(),
-    line: publicLine, play: playSchema.optional(),
   })
   .strict();
 
@@ -202,7 +196,6 @@ export const changeSchema = z
       .nullish(),
     content: text(LARGEST_ARTIFACT_BYTES * 2).nullish(),
     summary: text(1000).nullish(),
-    line: publicLine, play: playSchema.optional(),
     title: text(500).nullish(),
     // Names of media the new version leaves out (#1510); new media come as form parts
     dropMedia: z.array(text(200)).nullish(),
@@ -243,8 +236,7 @@ export const mineSchema = z.object({ person: personSchema }).strict();
 /** Where a page of a list starts: 0 for the first, then the `next` the previous page gave. */
 export const listOffset = z.number().int().min(0).max(1_000_000);
 
-/** `kind: 'music'`: only the person's songs, each with its size, for the player's "Your music" list (game #1643). */
-export const ownedListSchema = z.object({ person: personSchema, offset: listOffset.optional(), kind: z.literal('music').optional() }).strict();
+export const ownedListSchema = z.object({ person: personSchema, offset: listOffset.optional() }).strict();
 
 /** `botId`: a direct chat with a bot also lists what that bot made for this person in other chats (nearby chat, say). */
 export const chatListSchema = z.object({

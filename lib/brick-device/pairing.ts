@@ -1,12 +1,12 @@
 import type { BrickDevicePairing, Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { PLAY_URL } from '@/lib/play-origin';
-import { mayLinkDevice, someSealedKeyListed } from './allowed';
-import { ALGORITHM, digestOf, isDigest, randomDigits, randomSecret, readPublicKey, sameText, SEALED_ALGORITHM, serverName, signedBy } from './crypto';
-import { badCode, badRequest, deviceRefused, notAllowed, notSetUp, staleChallenge, tooMany, type Refusal } from './errors';
+import { mayLinkDevice } from './allowed';
+import { ALGORITHM, digestOf, isDigest, randomDigits, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
+import { badCode, badRequest, deviceRefused, notAllowed, staleChallenge, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
-import { endDevice, holdOwnBricks, lockDevice, lockKey, seatsOf, type SeatView } from './seats';
-import { clearLinkedNotice, tellLinked } from './told';
+import { holdOwnBricks, lockDevice, seatsOf, type SeatView } from './seats';
+import { tellLinked } from './told';
 import { mintToken, takeChallenge } from './tokens';
 import { firmwareText, MAX_WRONG_TRIES, MODEL_MAX, PAIRING_LIFE_MS, POLL_SECONDS } from './values';
 
@@ -60,9 +60,8 @@ export async function startPairing(
   const read = readPublicKey(input.publicKey);
   const model = plain(input.model, MODEL_MAX);
   const firmwareVersion = firmwareText(input.firmwareVersion);
-  if (!read || input.algorithm !== read.algorithm || !model || !firmwareVersion || typeof input.challenge !== 'string') return badRequest;
-  if (read.algorithm === SEALED_ALGORITHM && !serverName()) return notSetUp;
-  if (!signedBy(read, 'start', [input.challenge, read.text, model, firmwareVersion], input.signature)) return deviceRefused;
+  if (!read || input.algorithm !== ALGORITHM || !model || !firmwareVersion || typeof input.challenge !== 'string') return badRequest;
+  if (!signedBy(read.key, 'start', [input.challenge, read.text, model, firmwareVersion], input.signature)) return deviceRefused;
   if (!(await withinLimits([['start', read.text], ['deviceAddress', input.address]], now))) return tooMany;
   if (!(await takeChallenge(read.text, input.challenge, now))) return staleChallenge;
   await forgetOldPairings(now);
@@ -72,10 +71,9 @@ export async function startPairing(
   const code = randomDigits();
   const expiresAt = new Date(now.getTime() + PAIRING_LIFE_MS);
   const made = await prisma.$transaction(async (tx) => {
-    await lockKey(tx, read.text);
-    // A key that is linked now signs in; it does not link again until its owner has disconnected it. A sealed one may:
-    // a device that was wiped holds no link to sign in with, and the old one stays until the press on it
-    if (read.algorithm === ALGORITHM && (await tx.brickDevice.count({ where: { publicKey: read.text, revokedAt: null } })) > 0) return false;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-device-key:${read.text}`}))`;
+    // A key that is linked now signs in; it does not link again until its owner has disconnected it
+    if ((await tx.brickDevice.count({ where: { publicKey: read.text, revokedAt: null } })) > 0) return false;
     // A second start ends the first
     await tx.brickDevicePairing.deleteMany({ where: { publicKey: read.text } });
     await tx.brickDevicePairing.create({
@@ -84,7 +82,7 @@ export async function startPairing(
         codeDigest: digestOf(`${secret}:${code}`),
         deviceCodeDigest: digestOf(deviceCode),
         publicKey: read.text,
-        algorithm: read.algorithm,
+        algorithm: ALGORITHM,
         model,
         firmwareVersion,
         createdAt: now,
@@ -177,8 +175,7 @@ export async function confirmPairing(
   // Link carries the digest of the device's first secret; No carries none
   const nextDigest = answer === 'link' && isDigest(input.nextDigest) ? input.nextDigest : '';
   if (answer === 'link' ? !nextDigest : (input.nextDigest ?? '') !== '') return badRequest;
-  if (read?.algorithm === SEALED_ALGORITHM && !serverName()) return notSetUp;
-  if (!read || !signedBy(read, 'confirm', [input.deviceCode as string, answer, approval, nextDigest], input.signature)) return deviceRefused;
+  if (!read || !signedBy(read.key, 'confirm', [input.deviceCode as string, answer, approval, nextDigest], input.signature)) return deviceRefused;
 
   if (answer === 'refuse') {
     const { count } = await prisma.brickDevicePairing.updateMany({ where: { id: pairing.id, state: { in: ['open', 'claimed', 'approved'] } }, data: { state: 'refused' } });
@@ -190,51 +187,40 @@ export async function confirmPairing(
   const done = await prisma.$transaction(async (tx) => {
     // The Bricks first, then the key and the pairing: the order a Brick delete takes them in
     const owned = await holdOwnBricks(tx, ownerId, pairing.botIds);
-    await lockKey(tx, pairing.publicKey);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-device-key:${pairing.publicKey}`}))`;
     // The row is held, so of two presses that arrive together one links and the other finds it spent
     const [held] = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "brick_device_pairings" WHERE "id" = ${pairing.id} FOR UPDATE`;
     const row = held ? await tx.brickDevicePairing.findUnique({ where: { id: held.id } }) : null;
     if (!row || row.state !== 'approved' || row.expiresAt <= now || row.claimedById !== ownerId || approval !== approvalOf(row)) return null;
     const owner = await tx.user.findUnique({ where: { id: ownerId }, select: { id: true, email: true, isGuest: true } });
-    if (!owner || owner.isGuest || !mayLinkDevice(owner, row)) return null;
+    if (!owner || owner.isGuest || !mayLinkDevice(owner)) return null;
     // Every picked Brick must still be theirs: what the screen showed is what gets linked, or nothing
     if (row.botIds.length === 0 || !row.botIds.every((id) => owned.has(id))) {
       await tx.brickDevicePairing.update({ where: { id: row.id }, data: { state: 'ended' } });
       return null;
     }
 
-    const found = await tx.brickDevice.findUnique({ where: { publicKey: row.publicKey }, select: { id: true } });
-    // Held before it is read, so a disconnect that came first is seen
-    if (found) await lockDevice(tx, found.id);
-    const before = found ? await tx.brickDevice.findUnique({ where: { id: found.id }, select: { id: true, ownerId: true, linkNumber: true, revokedAt: true } }) : null;
-    let number = before?.linkNumber ?? 0;
-    let replaced: { ownerId: string; deviceId: string } | null = null;
-    if (before && before.revokedAt === null) {
-      // Only a sealed device links over its own live link: the press on it ends the old one here
-      if (read.algorithm !== SEALED_ALGORITHM) return null;
-      number = await endDevice(tx, before.id, ownerId, 'replaced', now);
-      replaced = { ownerId: before.ownerId, deviceId: before.id };
-    }
+    const before = await tx.brickDevice.findUnique({ where: { publicKey: row.publicKey }, select: { id: true, ownerId: true, linkNumber: true, revokedAt: true } });
+    if (before && before.revokedAt === null) return null;
     const fields = { ownerId, name: row.deviceName ?? '', model: row.model, firmwareVersion: row.firmwareVersion, algorithm: row.algorithm, speechVersion: row.speechVersion, lastSeenAt: now, revokedAt: null, secretDigest: nextDigest, previousSecretDigest: null };
     let deviceId: string;
     if (before && before.ownerId === ownerId) {
+      await lockDevice(tx, before.id);
       await tx.brickDevice.update({ where: { id: before.id }, data: { ...fields, linkNumber: { increment: 1 } } });
       deviceId = before.id;
     } else {
       // Another person's old record of this key goes, with its log; the link number carries on upward
       if (before) await tx.brickDevice.delete({ where: { id: before.id } });
-      const made = await tx.brickDevice.create({ data: { ...fields, publicKey: row.publicKey, createdAt: now, linkNumber: number + 1 } });
+      const made = await tx.brickDevice.create({ data: { ...fields, publicKey: row.publicKey, createdAt: now, linkNumber: (before?.linkNumber ?? 0) + 1 } });
       deviceId = made.id;
     }
     await tx.brickDeviceSeat.createMany({ data: row.botIds.map((botId, place) => ({ id: randomSecret(), deviceId, botId, place, addedAt: now })) });
     await tx.brickDeviceEvent.create({ data: { deviceId, kind: 'linked', byUserId: ownerId, at: now } });
     const minted = await mintToken(tx, deviceId, now);
     await tx.brickDevicePairing.update({ where: { id: row.id }, data: { state: 'linked', deviceId } });
-    return { replaced, ownerId, deviceId, name: fields.name, ...minted, seats: await seatsOf(tx, deviceId, ownerId) };
+    return { ownerId, deviceId, name: fields.name, ...minted, seats: await seatsOf(tx, deviceId, ownerId) };
   });
   if (!done) return deviceRefused;
-  // The notice of the link that just ended would point at a device that isn't on it
-  if (done.replaced) await clearLinkedNotice(done.replaced.ownerId, done.replaced.deviceId);
   await tellLinked(done.ownerId, done.deviceId, done.name, done.linkNumber);
   return { ok: true, linked: true, token: done.token, expiresAt: done.expiresAt, linkNumber: done.linkNumber, name: done.name, seats: done.seats };
 }
@@ -244,19 +230,10 @@ const bySecret = (secret: unknown) =>
     ? prisma.brickDevicePairing.findUnique({ where: { secretDigest: digestOf(secret) } })
     : Promise.resolve(null);
 
-/**
- * What someone who may not link the device behind this link is told. A link that isn't found says nothing to an account a
- * listed key could let in: it may have run out.
- */
-const notFor = (who: Linker, pairing: BrickDevicePairing | null): Refusal | null =>
-  mayLinkDevice(who, pairing) ? null : !pairing && someSealedKeyListed() ? badCode : notAllowed;
-
-/** The limits and the fence every step of the owner's side passes first. Every try is counted, allowed or not. */
-async function mayTry(who: Linker, secret: unknown, now: Date): Promise<{ refused: Refusal; pairing?: undefined } | { refused?: undefined; pairing: BrickDevicePairing | null }> {
-  if (!(await withinLimits([['account', who.id], ['ownerAddress', who.address]], now))) return { refused: tooMany };
-  const pairing = await bySecret(secret);
-  const refused = notFor(who, pairing);
-  return refused ? { refused } : { pairing };
+/** The fence and the limits every step of the owner's side passes first. */
+async function mayTry(who: Linker, now: Date): Promise<Refusal | null> {
+  if (!mayLinkDevice(who)) return notAllowed;
+  return (await withinLimits([['account', who.id], ['ownerAddress', who.address]], now)) ? null : tooMany;
 }
 
 export type OwnerState = 'open' | 'claimed' | 'approved' | 'linked' | 'refused' | 'ended';
@@ -287,8 +264,9 @@ const theirs = (pairing: BrickDevicePairing | null, userId: string, now: Date): 
 
 /** The owner opens the link: the model and when it started, never a name the device gave itself. */
 export async function openPairing(who: Linker, secret: unknown, now: Date = new Date()): Promise<Opened> {
-  const { refused, pairing } = await mayTry(who, secret, now);
+  const refused = await mayTry(who, now);
   if (refused) return refused;
+  const pairing = await bySecret(secret);
   return theirs(pairing, who.id, now) ? shownView(prisma, pairing) : badCode;
 }
 
@@ -297,9 +275,8 @@ export async function openPairing(who: Linker, secret: unknown, now: Date = new 
  * ended or ran out says so for as long as its record is kept, so the phone claims "nothing was linked" only when told.
  */
 export async function pairingStatus(who: Linker, secret: unknown, now: Date = new Date()): Promise<Opened> {
+  if (!mayLinkDevice(who)) return notAllowed;
   let pairing = await bySecret(secret);
-  const refused = notFor(who, pairing);
-  if (refused) return refused;
   if (!pairing || pairing.claimedById !== who.id) return badCode;
   if (pairing.expiresAt <= now) {
     // Closed before it is read again: a press still under way is either waited for and seen, or finds it closed
@@ -313,9 +290,10 @@ export async function pairingStatus(who: Linker, secret: unknown, now: Date = ne
 
 /** The owner types the six digits from the device's screen. Five wrong tries end the link being made. */
 export async function sendDigits(who: Linker, secret: unknown, code: unknown, now: Date = new Date()): Promise<Opened> {
-  const { refused, pairing: found } = await mayTry(who, secret, now);
+  const refused = await mayTry(who, now);
   if (refused) return refused;
   if (typeof secret !== 'string' || typeof code !== 'string' || !/^\d{6}$/.test(code)) return badCode;
+  const found = await bySecret(secret);
   if (!found) return badCode;
   return prisma.$transaction(async (tx) => {
     // Held, so two people typing at once are answered one after the other and every wrong try is counted
@@ -339,8 +317,9 @@ export async function sendDigits(who: Linker, secret: unknown, code: unknown, no
  * is theirs. Whether their sign-in is recent enough is the route's to check.
  */
 export async function approvePairing(who: Linker, secret: unknown, botIds: string[], name: string, speechVersion = 0, now: Date = new Date()): Promise<Opened> {
-  const { refused, pairing: found } = await mayTry(who, secret, now);
+  const refused = await mayTry(who, now);
   if (refused) return refused;
+  const found = await bySecret(secret);
   if (!found || found.claimedById !== who.id) return badCode;
   const picked = [...new Set(botIds)];
   return prisma.$transaction(async (tx) => {

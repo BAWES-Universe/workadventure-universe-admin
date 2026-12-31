@@ -1,11 +1,10 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { mayLinkDevice } from './allowed';
-import { digestOf, isDeviceSecret, isDigest, randomSecret, readPublicKey, sameText, SEALED_ALGORITHM, serverName, signedBy, type DeviceKey } from './crypto';
-import { badRequest, deviceRefused, linkOver, notSetUp, oldFirmware, staleChallenge, tooMany, type Refusal } from './errors';
+import { digestOf, isDeviceSecret, isDigest, randomSecret, readPublicKey, sameText, signedBy } from './crypto';
+import { badRequest, deviceRefused, oldFirmware, staleChallenge, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
-import { endDevice, lockDevice, lockKey, seatsOf, type SeatView } from './seats';
-import { clearLinkedNotice, tellCopied } from './told';
+import { endDevice, lockDevice, seatsOf, type SeatView } from './seats';
+import { tellCopied } from './told';
 import { CHALLENGE_LIFE_MS, firmwareText, LAST_SEEN_EXACT_MS, TOKEN_LIFE_MS } from './values';
 
 /**
@@ -74,18 +73,12 @@ export async function signIn(
 ): Promise<SignedIn> {
   const read = readPublicKey(input.publicKey);
   const version = firmwareText(input.firmwareVersion);
-  if (!read || !version || typeof input.challenge !== 'string' || !isDeviceSecret(input.secret)) return badRequest;
-  // A sealed device's link secret never changes, so it sends no next one
-  if (read.algorithm === SEALED_ALGORITHM) {
-    if (input.nextDigest !== '') return badRequest;
-    return signInSealed(read, { challenge: input.challenge, version, secret: input.secret, signature: input.signature, address: input.address }, now);
-  }
-  if (!isDigest(input.nextDigest)) return badRequest;
+  if (!read || !version || typeof input.challenge !== 'string' || !isDeviceSecret(input.secret) || !isDigest(input.nextDigest)) return badRequest;
   const given = digestOf(input.secret);
   const next = input.nextDigest;
   // A next secret that is the same one again would not change anything, and a copy would go unnoticed
   if (next === given) return badRequest;
-  if (!signedBy(read, 'signin', [input.challenge, read.text, version, given, next], input.signature)) return deviceRefused;
+  if (!signedBy(read.key, 'signin', [input.challenge, read.text, version, given, next], input.signature)) return deviceRefused;
   if (!(await withinLimits([['deviceKey', read.text], ['deviceAddress', input.address]], now))) return tooMany;
   if (!(await takeChallenge(read.text, input.challenge, now))) return staleChallenge;
   await keepLastSeenToTheDay(now);
@@ -123,71 +116,6 @@ export async function signIn(
     return deviceRefused;
   }
   return { ok: true, ...done.signedIn };
-}
-
-/**
- * A sealed device signs in with its key and its link's secret, which stays the same for the whole link. Nothing rotates,
- * so a lost answer or records put back to an earlier moment of the same link cost nothing. Only `linkOver` makes such a
- * device forget, and another link's secret changes nothing and tells nobody.
- */
-async function signInSealed(
-  read: DeviceKey,
-  input: { challenge: string; version: string; secret: string; signature: unknown; address?: string | null },
-  now: Date,
-): Promise<SignedIn> {
-  if (!serverName()) return notSetUp;
-  const given = digestOf(input.secret);
-  if (!signedBy(read, 'signin', [input.challenge, read.text, input.version, given], input.signature)) return deviceRefused;
-  if (!(await withinLimits([['deviceKey', read.text], ['deviceAddress', input.address]], now))) return tooMany;
-  if (!(await takeChallenge(read.text, input.challenge, now))) return staleChallenge;
-  await keepLastSeenToTheDay(now);
-  return prisma.$transaction(async (tx): Promise<SignedIn> => {
-    // Waits for a press on this key still under way, so the device is never told "over" while its link is being made
-    await lockKey(tx, read.text);
-    const device = await heldByKey(tx, read.text);
-    if (!device || device.revokedAt || !sameText(given, device.secretDigest)) return linkOver;
-    const owner = await tx.user.findUnique({ where: { id: device.ownerId }, select: { id: true, email: true } });
-    // A key taken off the list stops here; the device keeps its link
-    if (!owner || !mayLinkDevice(owner, { publicKey: read.text, algorithm: read.algorithm })) return deviceRefused;
-    if (device.minFirmwareVersion && !atLeast(input.version, device.minFirmwareVersion)) return oldFirmware;
-    await tx.brickDevice.update({ where: { id: device.id }, data: { lastSeenAt: now, firmwareVersion: input.version } });
-    const minted = await mintToken(tx, device.id, now);
-    return { ok: true, ...minted, name: device.name, seats: await seatsOf(tx, device.id, device.ownerId) };
-  });
-}
-
-/** This key's device record, with the device's lock held so that it is read as the change before it left it. */
-async function heldByKey(tx: Tx, publicKey: string) {
-  const found = await tx.brickDevice.findUnique({ where: { publicKey }, select: { id: true } });
-  if (!found) return null;
-  await lockDevice(tx, found.id);
-  return tx.brickDevice.findUnique({ where: { id: found.id } });
-}
-
-/**
- * A sealed device says its link is over (Unlink on the device). The link ends only when the digest it sends is the
- * current link's. The answer is the same whatever Orbit holds, also for a key it has never seen.
- */
-export async function bye(
-  input: { publicKey: unknown; challenge: unknown; link: unknown; signature: unknown; address?: string | null },
-  now: Date = new Date(),
-): Promise<{ ok: true } | Refusal> {
-  const read = readPublicKey(input.publicKey);
-  const link = input.link;
-  if (!read || read.algorithm !== SEALED_ALGORITHM || typeof input.challenge !== 'string' || !isDigest(link)) return badRequest;
-  if (!serverName()) return notSetUp;
-  if (!signedBy(read, 'bye', [input.challenge, read.text, link], input.signature)) return deviceRefused;
-  if (!(await withinLimits([['deviceKey', read.text], ['deviceAddress', input.address]], now))) return tooMany;
-  if (!(await takeChallenge(read.text, input.challenge, now))) return staleChallenge;
-  const ended = await prisma.$transaction(async (tx) => {
-    await lockKey(tx, read.text);
-    const device = await heldByKey(tx, read.text);
-    if (!device || device.revokedAt || !sameText(link, device.secretDigest)) return null;
-    await endDevice(tx, device.id, device.ownerId, 'unlinked', now);
-    return { ownerId: device.ownerId, deviceId: device.id };
-  });
-  if (ended) await clearLinkedNotice(ended.ownerId, ended.deviceId);
-  return { ok: true };
 }
 
 export type DeviceNow = { ok: true; name: string; linkNumber: number; seats: SeatView[] } | Refusal;

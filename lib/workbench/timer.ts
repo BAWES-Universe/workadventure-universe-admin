@@ -1,5 +1,4 @@
 import { sweepCodeJobs } from '@/lib/workbench/executor';
-import { reportFailure } from '@/lib/report-failure';
 
 /** How often Orbit looks after code jobs on its own. A job that is lost is ended within this and the time it takes to see it is lost. */
 const EVERY_MS = 30_000;
@@ -16,7 +15,7 @@ export function startCodeJobSweep(): void {
     if (running) return;
     running = true;
     sweepCodeJobs()
-      .catch((error) => { console.error('[CodeJob] Sweep failed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/workbench/timer', '[CodeJob] Sweep failed', error); })
+      .catch((error) => console.error('[CodeJob] Sweep failed:', error instanceof Error ? error.message : 'unknown'))
       .finally(() => {
         running = false;
       });

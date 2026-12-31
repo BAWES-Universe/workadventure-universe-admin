@@ -5,7 +5,7 @@ import { startPairing } from '@/lib/brick-device/pairing';
 export const runtime = 'nodejs';
 
 /**
- * POST { publicKey, algorithm: 'ES256' | 'PS256', model, firmwareVersion, challenge, signature, address? }
+ * POST { publicKey, algorithm: 'ES256', model, firmwareVersion, challenge, signature, address? }
  * → { deviceCode, secret, code, link, expiresAt, interval }. Ends an earlier open link of the same key. Gateway only.
  */
 export async function POST(request: NextRequest) {

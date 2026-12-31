@@ -15,16 +15,20 @@ export function isSuperAdmin(email: string | null): boolean {
     return false;
   }
 
-  // Case-insensitive comparison
-  return superAdminEmails().includes(email.trim().toLowerCase());
-}
+  const superAdminsEnv = process.env.SUPER_ADMINS;
+  if (!superAdminsEnv) {
+    return false;
+  }
 
-/** The super admins' addresses as configured, in lower case. */
-export function superAdminEmails(): string[] {
   // Parse comma-separated list, trim whitespace, and convert to lowercase for comparison
-  return (process.env.SUPER_ADMINS ?? '')
+  const superAdminEmails = superAdminsEnv
     .split(',')
     .map((email) => email.trim().toLowerCase())
     .filter((email) => email.length > 0);
+
+  // Case-insensitive comparison
+  const normalizedEmail = email.trim().toLowerCase();
+
+  return superAdminEmails.includes(normalizedEmail);
 }
 

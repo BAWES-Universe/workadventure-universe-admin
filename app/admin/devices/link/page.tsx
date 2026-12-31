@@ -207,7 +207,7 @@ export default function LinkDevicePage() {
       return;
     }
     signInWindow.current = popup;
-    const answer = await send<{ url: string }>('/api/me/devices/confirm', { secret: secret.current ?? undefined });
+    const answer = await send<{ url: string }>('/api/me/devices/confirm', {});
     if (answer.ok) popup.location.replace(answer.data.url);
     else {
       popup.close();

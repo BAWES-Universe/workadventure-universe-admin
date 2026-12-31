@@ -49,7 +49,7 @@ export const GITHUB_TOOLS: ToolDefinition[] = [
   look('github_list_repos', 'List repositories', 'Repositories this Brick can work on, most recently changed first.', { query: { type: 'string', description: 'Only names containing this' } }),
   look('github_get_repo', 'Read a repository', 'A repository: its default branch, whether it is private, and its description.', { repo: REPO }, ['repo']),
   look('github_list_branches', 'List branches', 'The branches of a repository.', { repo: REPO }, ['repo']),
-  look('github_read_file', 'Read a file', 'A file of a repository (or the list of a folder), at a branch, tag or commit.', { repo: REPO, path: { type: 'string' }, ref: { type: 'string', description: 'Branch, tag or commit; the default branch when left out' } }, ['repo', 'path']),
+  look('github_read_file', 'Read a file', 'A file of a repository (or the list of a folder), at a branch, tag or commit.', { repo: REPO, path: { type: 'string', description: 'The file or folder, from the top of the repository; the top folder when left out' }, ref: { type: 'string', description: 'Branch, tag or commit; the default branch when left out' } }, ['repo']),
   look('github_list_pull_requests', 'List pull requests', 'Pull requests of a repository.', { repo: REPO, state: { type: 'string', enum: ['open', 'closed', 'all'] } }, ['repo']),
   look('github_get_pull_request', 'Read a pull request', 'One pull request: its text, branches, whether it can be merged, and the files it changes.', { repo: REPO, number: NUMBER }, ['repo', 'number']),
   look('github_list_issues', 'List issues', 'Issues of a repository (not pull requests).', { repo: REPO, state: { type: 'string', enum: ['open', 'closed', 'all'] }, labels: { type: 'string', description: 'Comma-separated label names' } }, ['repo']),
@@ -479,7 +479,9 @@ async function run(request: Request, name: string, args: Record<string, unknown>
     }
     case 'github_read_file': {
       const ref = text(args.ref, 'ref', false);
-      const answer = await request<unknown>(`${repoPath(args.repo)}/contents/${filePath(text(args.path, 'path') as string)}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`);
+      // No path (left out or empty) is the top folder, the same as /
+      const path = filePath(text(args.path, 'path', false) ?? '');
+      const answer = await request<unknown>(`${repoPath(args.repo)}/contents/${path}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`);
       if (!answer.ok) return refusal(answer, 'reading the file');
       if (Array.isArray(answer.data)) return out((answer.data as { name: string; type: string; path: string }[]).map((entry) => ({ path: entry.path, type: entry.type })));
       const file = answer.data as { type?: string; encoding?: string; content?: string; size?: number; sha?: string };

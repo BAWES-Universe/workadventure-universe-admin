@@ -1,5 +1,4 @@
 import { prisma } from '@/lib/db';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Who a bot reply was for, as usage rows keep it (Orbit #491, game #1159).
@@ -43,7 +42,6 @@ export async function resolveUsagePerson(talkedUserId: unknown, isGuest: unknown
     if (user && !user.isGuest) return { personId: user.id, guest: false };
   } catch (err) {
     console.error('Error looking up who talked to a bot:', err);
-    reportFailure('lib/usage-person', 'Error looking up who talked to a bot', err);
     // Nothing was learned: the bot server's own word stands, never a guess that they are a guest
     return { personId: null, guest: typeof isGuest === 'boolean' ? isGuest : null, lookupFailed: true };
   }
