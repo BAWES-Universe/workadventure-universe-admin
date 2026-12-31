@@ -1551,10 +1551,17 @@ run('Discover collections and makers', () => {
     expect(yours.bricks).toEqual([expect.objectContaining({ id: brick.id, name: 'Scout', line: 'Plans trips', made: 2 })]);
     // The pinned creation comes first
     expect(yours.items.map((item: { id: string }) => item.id)).toEqual([listedPage, privatePage]);
-    expect(yours.items[0]).toMatchObject({ discover: { state: 'on_discover', version: 1 }, published: true, teams: [], pin: { version: 1, why: '' } });
+    // No category chosen: the card names "New", as the Share panel does
+    expect(yours.items[0]).toMatchObject({ discover: { state: 'on_discover', version: 1, shelf: { en: 'New', ar: 'جديد' } }, published: true, teams: [], pin: { version: 1, why: '' } });
     expect(yours.items[1]).toMatchObject({ openScope: 'me', published: false, teams: [] });
     expect(yours.items[1].discover).toBeUndefined();
     expect(JSON.stringify(yours)).not.toContain('Private text');
+    // The listed page has a draft (2) saved over what is published (1): its maker is told, so the draft is not taken for what others see
+    expect(yours.items[0]).toMatchObject({ version: 2, newer: true, discover: { version: 1 } });
+    expect(yours.items[1].newer).toBeUndefined();
+    await prisma.artifact.update({ where: { id: listedPage }, data: { latestVersion: 1 } });
+    expect((await answer(maker({ action: 'yours' }, owner))).yours.items[0].newer).toBeUndefined();
+    await prisma.artifact.update({ where: { id: listedPage }, data: { latestVersion: 2 } });
 
     expect((await answer(maker({ action: 'yours', limit: 1 }, owner))).yours).toMatchObject({ total: 2, next: 1, items: [{ id: listedPage }] });
     expect((await answer(maker({ action: 'yours', limit: 1, offset: 1 }, owner))).yours).toMatchObject({ next: null, items: [{ id: privatePage }] });

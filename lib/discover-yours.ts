@@ -2,6 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { linkFollowsLatest } from '@/lib/artifacts';
 import { discoverStatus, type DiscoverStatus } from '@/lib/discover';
+import { playerShelves } from '@/lib/discover-browse';
 import { publicPins } from '@/lib/daily-publishing/read';
 import { libraryAccess } from '@/lib/library-service';
 import { bricksSeenBy } from '@/lib/brick-seen';
@@ -27,6 +28,8 @@ export interface YoursItem {
   openScope: string;
   /** Whether a published version, or an older page whose link shows every change, is what a link opens. */
   published: boolean;
+  /** Something is published and the latest version is newer than it, as the Share panel's "newer changes". */
+  newer?: true;
   /** Where it stands on Discover; absent when it was not put there. */
   discover?: { state: 'on_discover' | 'checking' | 'not_listed'; shelf?: { en: string; ar: string }; version?: number };
   /** The team Libraries that hold it, by name. */
@@ -41,7 +44,8 @@ export function discoverOf(status: DiscoverStatus | undefined, published: boolea
   if (status.held) return { state: 'not_listed' };
   if (status.state === 'checking' || (status.state === 'cant_verify' && status.reason?.code === 'check_unavailable')) return { state: 'checking' };
   if (status.state !== 'on_discover') return { state: 'not_listed' };
-  const shelf = status.shelf.chosen ? shelves.get(status.shelf.chosen) : undefined;
+  // With no category chosen it is shown as new, as the Share panel says
+  const shelf = shelves.get(status.shelf.chosen ?? 'new');
   return { state: 'on_discover', ...(shelf ? { shelf } : {}), ...(status.version ? { version: status.version } : {}) };
 }
 
@@ -100,8 +104,8 @@ export async function yoursFor(userId: string, input: { offset?: number; limit?:
       statuses.set(row.id, await discoverStatus({ kind: 'artifact', id: row.id }, now));
     }));
   }
-  const shelves = new Map((await prisma.discoverShelf.findMany({ where: { retiredAt: null }, select: { id: true, labelEn: true, labelAr: true } }))
-    .map((shelf) => [shelf.id, { en: shelf.labelEn, ar: shelf.labelAr }]));
+  // The same categories the Share panel is given
+  const shelves = new Map((await playerShelves()).shelves.map((shelf) => [shelf.id, shelf.label]));
   const teams = await teamsOf(userId, ids, now);
   const why = new Map(pins.map((pin) => [pin.artifactId, { version: pin.version, why: pin.why }]));
 
@@ -109,9 +113,10 @@ export async function yoursFor(userId: string, input: { offset?: number; limit?:
     const published = row.publishedVersion !== null || linkFollowsLatest(row);
     const discover = discoverOf(statuses.get(row.id), row.publishedVersion !== null, shelves);
     const pin = why.get(row.id);
+    const newer = row.publishedVersion !== null && row.publishedVersion < row.latestVersion ? (true as const) : undefined;
     return {
       id: row.id, title: row.title, kind: row.kind, version: row.latestVersion, botId: row.makerBotId, botName: row.makerName,
-      openScope: row.openScope, published, ...(discover ? { discover } : {}), teams: teams.get(row.id) ?? [], ...(pin ? { pin } : {}),
+      openScope: row.openScope, published, ...(newer ? { newer } : {}), ...(discover ? { discover } : {}), teams: teams.get(row.id) ?? [], ...(pin ? { pin } : {}),
     };
   });
   const end = offset + items.length;

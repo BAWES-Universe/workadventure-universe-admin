@@ -174,7 +174,7 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20261231130000_profile_pin_order",
+    "lastMigration": "20261231132000_profile_pin_order",
     "count": 310,
     "migrations": [
       "20251205145742_init",
@@ -486,7 +486,7 @@
       "20261231102000_discover_reason_causes",
       "20261231103000_library_follows",
       "20261231110000_discover_maker_pages_always_on",
-      "20261231130000_profile_pin_order"
+      "20261231132000_profile_pin_order"
     ]
   }
 }
