@@ -128,15 +128,33 @@ async function published(key: string, size: number): Promise<string> {
   return text.replace(/^\uFEFF/, '');
 }
 
-type Evidence = Pick<DecisionSubject, 'text' | 'textTruncated' | 'unread' | 'contains' | 'media'>;
+type Evidence = Pick<DecisionSubject, 'text' | 'textTruncated' | 'unread' | 'unscanned' | 'contains' | 'media'>;
+
+/** How far back from a piece's end the next one starts, longer than any key and what is read before one. */
+const SCAN_OVERLAP = 4_000;
+
+/**
+ * A key is looked for in all of the words, however far past what the model reads, a piece at a time so no pattern ever runs over more
+ * than that. The next piece starts at a space or a new line when there is one, so a link is not cut into something that looks like a key.
+ */
+function holdsSecret(text: string, options?: { code: boolean }): boolean {
+  for (let from = 0; ; ) {
+    const end = Math.min(text.length, from + MAX_TEXT_CHARS);
+    if (blocksSharing(findInText(text.slice(from, end), 'published', options))) return true;
+    if (end === text.length) return false;
+    const next = end - SCAN_OVERLAP;
+    const space = Math.max(text.lastIndexOf(' ', next), text.lastIndexOf('\n', next));
+    from = space > next - SCAN_OVERLAP ? space + 1 : next;
+  }
+}
 // With `runs`, what stands in a <script> is read for keys as a program: there a name like "token" set to something worked out is no key
 function words(text: string, runs = false): Evidence {
   const truncated = text.length > MAX_TEXT_CHARS;
   const bounded = text.slice(0, MAX_TEXT_CHARS);
   const code: string[] = [];
-  const prose = runs ? bounded.replace(/(<script\b[^<>]*>)([\s\S]*?)(?=<\/script\b|$)/gi, (_all, open: string, body: string) => (code.push(body), open)) : bounded;
-  // A potential credential is never sent. The normalizer forbids a pass over incomplete text.
-  if (blocksSharing(findInText(prose, 'published')) || blocksSharing(findInText(code.join('\n'), 'published', { code: true }))) {
+  const prose = runs ? text.replace(/(<script\b[^<>]*>)([\s\S]*?)(?=<\/script\b|$)/gi, (_all, open: string, body: string) => (code.push(body), open)) : text;
+  // A potential credential is never sent, and one past what the model reads still keeps the page off
+  if (holdsSecret(prose) || holdsSecret(code.join('\n'), { code: true })) {
     // Only that there may be one is kept, never what it was
     return { text: '', textTruncated: true, unread: 'secret', contains: ['text'], media: [] };
   }
@@ -161,8 +179,9 @@ async function evidence(tx: Tx, item: Allowed): Promise<Evidence> {
   // UTF-8 uses at most four bytes per scalar. Inline pictures, which are taken out before reading, get room of their own.
   const wordsShown = item.listing.line ? title + '\n' + item.listing.line : title;
   if (size > MAX_TEXT_CHARS * 4 + DECISION_IMAGE_BYTES) {
+    // Too big to open, so nothing has looked for a key in it: it is never passed on a doubt
     const shown = words(wordsShown);
-    return { ...shown, textTruncated: true, unread: shown.unread ?? 'long' };
+    return { ...shown, textTruncated: true, unread: shown.unread ?? 'long', unscanned: true };
   }
   const body = await published(file, size);
   return pageEvidence(wordsShown, kind, body, file, media);
