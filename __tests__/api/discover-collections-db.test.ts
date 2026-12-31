@@ -1556,12 +1556,8 @@ run('Discover collections and makers', () => {
     expect(yours.items[1]).toMatchObject({ openScope: 'me', published: false, teams: [] });
     expect(yours.items[1].discover).toBeUndefined();
     expect(JSON.stringify(yours)).not.toContain('Private text');
-    // The listed page has a draft (2) saved over what is published (1): its maker is told, so the draft is not taken for what others see
-    expect(yours.items[0]).toMatchObject({ version: 2, newer: true, discover: { version: 1 } });
-    expect(yours.items[1].newer).toBeUndefined();
-    await prisma.artifact.update({ where: { id: listedPage }, data: { latestVersion: 1 } });
-    expect((await answer(maker({ action: 'yours' }, owner))).yours.items[0].newer).toBeUndefined();
-    await prisma.artifact.update({ where: { id: listedPage }, data: { latestVersion: 2 } });
+    // The listed page has a draft (2) saved over what is published (1): Discover keeps the published one
+    expect(yours.items[0]).toMatchObject({ version: 2, discover: { version: 1 } });
     // Listed, then taken back: the published number stays on the row, and nobody else sees it any more
     for (const openScope of ['me', 'chat']) {
       await prisma.$transaction(async tx => {
@@ -1571,7 +1567,6 @@ run('Discover collections and makers', () => {
       const back = (await answer(maker({ action: 'yours' }, owner))).yours.items.find((item: { id: string }) => item.id === listedPage);
       expect(back).toMatchObject({ openScope, published: false, teams: [] });
       expect(back.discover).toBeUndefined();
-      expect(back.newer).toBeUndefined();
     }
     await prisma.$transaction(async tx => {
       await tx.artifact.update({ where: { id: listedPage }, data: { openScope: 'link' } });

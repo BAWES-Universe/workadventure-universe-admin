@@ -28,8 +28,6 @@ export interface YoursItem {
   openScope: string;
   /** Whether a published version, or an older page whose link shows every change, is what a link opens. */
   published: boolean;
-  /** Something is published and the latest version is newer than it, as the Share panel's "newer changes". */
-  newer?: true;
   /** Where it stands on Discover; absent when it was not put there. */
   discover?: { state: 'on_discover' | 'checking' | 'not_listed'; shelf?: { en: string; ar: string }; version?: number };
   /** The team Libraries that hold it, by name. */
@@ -116,10 +114,9 @@ export async function yoursFor(userId: string, input: { offset?: number; limit?:
     const published = release !== null || linkFollowsLatest(row);
     const discover = discoverOf(statuses.get(row.id), release !== null, shelves);
     const pin = why.get(row.id);
-    const newer = release !== null && release < row.latestVersion ? (true as const) : undefined;
     return {
       id: row.id, title: row.title, kind: row.kind, version: row.latestVersion, botId: row.makerBotId, botName: row.makerName,
-      openScope: row.openScope, published, ...(newer ? { newer } : {}), ...(discover ? { discover } : {}), teams: teams.get(row.id) ?? [], ...(pin ? { pin } : {}),
+      openScope: row.openScope, published, ...(discover ? { discover } : {}), teams: teams.get(row.id) ?? [], ...(pin ? { pin } : {}),
     };
   });
   const end = offset + items.length;
