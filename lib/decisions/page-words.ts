@@ -1,5 +1,6 @@
 import { marked } from 'marked';
 import { defaultTreeAdapter, Parser, type DefaultTreeAdapterMap } from 'parse5';
+import type { Unread } from '@/lib/discover-reasons';
 import { MAX_TEXT_CHARS } from './engine';
 
 /**
@@ -15,6 +16,9 @@ import { MAX_TEXT_CHARS } from './engine';
  * lines and table cells, and the number of elements made (a browser-like parser can make thousands from a few, by re-opening them).
  * Anything over counts as not read.
  */
+
+/** Why words may be shown that are not in the source. */
+export type PageUnread = Exclude<Unread, 'secret' | 'media'>;
 
 type Node = DefaultTreeAdapterMap['node'];
 type Element = DefaultTreeAdapterMap['element'];
@@ -61,14 +65,14 @@ function fromHex(hex: string): string {
   return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
 }
 
-function cssBringsWords(source: string): boolean {
+function cssBringsWords(source: string): PageUnread | null {
   const css = source.replace(/\/\*[\s\S]*?(\*\/|$)/g, '');
   // A letter or a figure written as an escape code in a string is shown as words nobody can read in the source. A bullet or an icon is no word
   for (const [string] of css.matchAll(/"(?:[^"\\\n]+|\\[\s\S])*"?|'(?:[^'\\\n]+|\\[\s\S])*'?/g)) {
-    for (const [, hex] of string.matchAll(/\\([0-9a-f]{1,6})|\\[\s\S]/gi)) if (hex && /[\p{L}\p{N}]/u.test(fromHex(hex))) return true;
+    for (const [, hex] of string.matchAll(/\\([0-9a-f]{1,6})|\\[\s\S]/gi)) if (hex && /[\p{L}\p{N}]/u.test(fromHex(hex))) return 'other';
   }
   // Google's font sheets hold no words and nobody else can put a file there
-  return /@import/i.test(readCss(css).replace(/@import\s*(?:url\(\s*)?["']?https:\/\/fonts\.googleapis\.com\/[^;]*;?/gi, ''));
+  return /@import/i.test(readCss(css).replace(/@import\s*(?:url\(\s*)?["']?https:\/\/fonts\.googleapis\.com\/[^;]*;?/gi, '')) ? 'code' : null;
 }
 
 /** What a page holds, each piece once: a browser-like parser can copy one element thousands of times, and each copy says the same. */
@@ -84,20 +88,25 @@ interface Found {
 
 const textOf = (element: Element) => element.childNodes.map((child) => ('value' in child ? child.value : '')).join('');
 
-/** True when the element itself brings words from outside; what has to be read is put in `found`. */
-function elementBringsWords(element: Element, found: Found): boolean {
+/** Whether an address leads to another website, and not to a file beside the page. */
+const elsewhere = (address: string | undefined) => /^\s*(?:https?:)?\/\//i.test(address ?? '');
+
+/** Why the element itself brings words from outside, or null; what has to be read is put in `found`. */
+function elementBringsWords(element: Element, found: Found): PageUnread | null {
   const tag = element.tagName;
-  if (BRINGS_WORDS.has(tag)) return true;
+  if (BRINGS_WORDS.has(tag)) return tag === 'base' ? 'code' : 'embed';
   found.attributes += element.attrs.length;
-  if (found.attributes > MAX_ATTRIBUTES) return true;
+  if (found.attributes > MAX_ATTRIBUTES) return 'long';
   const attributes = new Map(element.attrs.map((attr) => [(attr.prefix ? attr.prefix + ':' : '') + attr.name.toLowerCase(), attr.value]));
   // A script with an address takes its code from there (an SVG script names it `href`)
-  if (tag === 'script' && (attributes.has('src') || attributes.has('href') || attributes.has('xlink:href'))) return true;
+  if (tag === 'script' && (attributes.has('src') || attributes.has('href') || attributes.has('xlink:href'))) {
+    return elsewhere(attributes.get('src') ?? attributes.get('href') ?? attributes.get('xlink:href')) ? 'code' : 'other';
+  }
   for (const [name, value] of attributes) {
     // A browser ignores spaces and control characters inside a scheme
     const address = value.replace(/[\u0000-\u0020]/g, '').toLowerCase();
     const goes = name === 'href' || name === 'xlink:href' || name === 'action' || name === 'formaction';
-    if (goes && address.startsWith('data:') && !address.startsWith('data:image/')) return true;
+    if (goes && address.startsWith('data:') && !address.startsWith('data:image/')) return 'embed';
     if (name.startsWith('on') || address.startsWith('javascript:')) found.code.add(value);
     // A link a person taps loads nothing into the page
     if (name === 'href' && (tag === 'a' || tag === 'area')) {
@@ -105,13 +114,15 @@ function elementBringsWords(element: Element, found: Found): boolean {
       found.inert.add(value);
     } else found.values.add(value);
   }
-  if (tag === 'link' && !(attributes.get('href') ?? '').startsWith(FONTS) && !(attributes.get('rel') ?? '').toLowerCase().split(/\s+/).filter(Boolean).every((rel) => QUIET_LINKS.has(rel))) return true;
-  if (tag === 'meta' && (attributes.get('http-equiv') ?? '').trim().toLowerCase() === 'refresh') return true;
+  if (tag === 'link' && !(attributes.get('href') ?? '').startsWith(FONTS) && !(attributes.get('rel') ?? '').toLowerCase().split(/\s+/).filter(Boolean).every((rel) => QUIET_LINKS.has(rel))) {
+    return elsewhere(attributes.get('href')) ? 'code' : 'other';
+  }
+  if (tag === 'meta' && (attributes.get('http-equiv') ?? '').trim().toLowerCase() === 'refresh') return 'code';
   const style = attributes.get('style');
   if (style !== undefined) found.css.add(style);
   if (tag === 'style') found.css.add(textOf(element));
   if (tag === 'script') found.code.add(textOf(element));
-  return false;
+  return null;
 }
 
 /** The page as a tree, or null when it cannot be read within bounds. */
@@ -154,42 +165,48 @@ function parsed(html: string, scriptingEnabled: boolean): Node | null {
 
 // Read both ways: a visitor's browser runs scripts, so to it <noscript> holds plain text which a `</noscript>` inside it ends; without
 // scripts what it holds is read as elements
-function inspect(html: string): boolean {
+function inspect(html: string): PageUnread | null {
   const found: Found = { code: new Set(), values: new Set(), css: new Set(), inert: new Set(), outsideLink: false, attributes: 0 };
   for (const scripting of /<noscript/i.test(html) ? [true, false] : [true]) {
     const root = parsed(html, scripting);
-    if (!root) return true;
+    if (!root) return 'long';
     const stack: Node[] = [root];
     while (stack.length) {
       const node = stack.pop()!;
       if ('childNodes' in node) for (const child of node.childNodes) stack.push(child);
       if ('content' in node && node.content) stack.push(node.content);
       if ('value' in node) found.inert.add(node.value);
-      if (isElement(node) && elementBringsWords(node, found)) return true;
+      const cause = isElement(node) ? elementBringsWords(node, found) : null;
+      if (cause) return cause;
     }
   }
-  for (const value of found.values) if (OUTSIDE.test(value)) return true;
-  for (const css of found.css) if (OUTSIDE.test(css) || cssBringsWords(css)) return true;
-  if (!found.code.size) return false;
+  for (const value of found.values) if (OUTSIDE.test(value)) return 'code';
+  for (const css of found.css) {
+    const cause = OUTSIDE.test(css) ? 'code' : cssBringsWords(css);
+    if (cause) return cause;
+  }
+  if (!found.code.size) return null;
   // With code on the page, a library named anywhere (a link, the words, a comment) can be what it loads
-  if (OUTSIDE.test(html)) return true;
-  for (const text of found.inert) if (OUTSIDE.test(text)) return true;
+  if (OUTSIDE.test(html)) return 'code';
+  for (const text of found.inert) if (OUTSIDE.test(text)) return 'code';
   let clicks = false;
   let address = found.outsideLink;
   for (const code of found.code) {
-    if (OUTSIDE.test(code) || LEAVES.test(code) || LOCATION_TO_ADDRESS.test(code) || (BARE_LOCATION.test(code) && !OWN_LOCATION.test(code))) return true;
+    if (OUTSIDE.test(code) || LEAVES.test(code) || LOCATION_TO_ADDRESS.test(code) || (BARE_LOCATION.test(code) && !OWN_LOCATION.test(code))) return 'code';
     clicks ||= CLICKS.test(code);
     address ||= ADDRESS.test(code);
   }
-  return clicks && address;
+  return clicks && address ? 'code' : null;
 }
 
 /** `length` is that of what will be sent: pictures written into the page are not sent, and are not counted. */
-export function htmlBringsUnreadWords(html: string, length = html.length): boolean {
+export function htmlUnreadCause(html: string, length = html.length): PageUnread | null {
+  if (length > MAX_TEXT_CHARS) return 'long';
   // A very long unbroken run (a picture written as data) is slow to parse and holds no structure: its middle is left out. Both ends
   // stay, since a browser reads `.../src=` at the end of one as an attribute
-  return length > MAX_TEXT_CHARS || inspect(html.replace(/[a-z0-9+/]+/gi, (run) => (run.length > 1_000 ? run.slice(0, 200) + run.slice(-200) : run)));
+  return inspect(html.replace(/[a-z0-9+/]+/gi, (run) => (run.length > 1_000 ? run.slice(0, 200) + run.slice(-200) : run)));
 }
+export const htmlBringsUnreadWords = (html: string, length = html.length): boolean => htmlUnreadCause(html, length) !== null;
 
 /** How many cells markdown's tables could have: every row of one is as wide as its widest, so a few characters can ask for millions. */
 function tableCells(markdown: string): number {
@@ -210,13 +227,14 @@ function tableCells(markdown: string): number {
 }
 
 /** A document is judged as what it is shown as: the HTML its markdown (with any HTML written in it) becomes. */
-export function markdownBringsUnreadWords(markdown: string, length = markdown.length): boolean {
-  if (length > MAX_DOCUMENT_CHARS || count(markdown, /[*_~[]/g) > MAX_MARKS || count(markdown, /[\r\n]/g) > MAX_LINES || tableCells(markdown) > MAX_TABLE_CELLS) return true;
+export function markdownUnreadCause(markdown: string, length = markdown.length): PageUnread | null {
+  if (length > MAX_DOCUMENT_CHARS || count(markdown, /[*_~[]/g) > MAX_MARKS || count(markdown, /[\r\n]/g) > MAX_LINES || tableCells(markdown) > MAX_TABLE_CELLS) return 'long';
   let html: string;
   try {
     html = marked.parse(markdown, { async: false }) as string;
   } catch {
-    return true;
+    return 'other';
   }
   return inspect(html);
 }
+export const markdownBringsUnreadWords = (markdown: string, length = markdown.length): boolean => markdownUnreadCause(markdown, length) !== null;

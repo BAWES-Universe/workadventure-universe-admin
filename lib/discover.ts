@@ -17,7 +17,7 @@ import {
   type CantVerifyReason,
   type NeedsChangesReason,
   type OffReason,
-  type ReasonCode,
+  type ReasonCode, isUndecidedReason,
 } from '@/lib/discover-reasons';
 
 /**
@@ -1101,7 +1101,7 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     const replacement = handover?.replace;
     if (replacement) {
       const answered = listing.state === 'on_discover' || (listing.state === 'needs_changes' && !!listing.heldReason)
-        || (listing.state === 'cant_verify' && listing.reasonCode === 'coverage_missing');
+        || (listing.state === 'cant_verify' && isUndecidedReason(listing.reasonCode));
       if (!answered) return stale;
       const prior = await tx.decisionReceipt.findUnique({ where: { jobId: replacement.jobId } });
       if (!prior?.applied || prior.subjectRef !== 'l:' + listing.id || prior.fingerprint !== replacement.fingerprint || prior.claim >= replacement.claim) return stale;
@@ -1201,7 +1201,7 @@ export async function approveRefused(listingId: string, revision: string, adminI
  * is too large (asking again would end the same way; a smaller version is a new version); a listing that needs changes waits for a new
  * version, as the maker is told. The wait grows each time (recheckDelayMs).
  */
-export async function recheckListing(listingId: string, askedNow?: Date, expected?: { epoch: number; reason: 'check_unavailable' | 'coverage_missing' }): Promise<boolean> {
+export async function recheckListing(listingId: string, askedNow?: Date, expected?: { epoch: number; reason: CantVerifyReason }): Promise<boolean> {
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) return false;
   const ref = refOf(found.item);
