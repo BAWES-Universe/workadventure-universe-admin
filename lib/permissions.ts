@@ -31,6 +31,7 @@ export type PermissionKey =
   | 'SUMMON_BOTS'
   | 'BOTS_CHANGE_THINGS'
   | 'BOTS_DELETE_OR_SEND'
+  | 'ADD_EMOJIS'
   | 'ADMINISTRATOR';
 
 export type PermissionGroup = 'people' | 'places' | 'broadcast' | 'calls' | 'bots' | 'owner';
@@ -64,6 +65,7 @@ export const PERMISSIONS: readonly PermissionInfo[] = [
   { key: 'SUMMON_BOTS', bit: 16, group: 'bots', label: 'Summon Bricks', description: 'Lets people, including guests, summon a Brick to them in its own room.' },
   { key: 'BOTS_CHANGE_THINGS', bit: 17, group: 'bots', label: 'Ask Bricks to create and edit in Apps', description: "Ask a Brick to create or edit things in its connected Apps, like a Linear issue or a draft post. The Brick's settings decide whether it asks first." },
   { key: 'BOTS_DELETE_OR_SEND', bit: 18, group: 'bots', label: 'Ask Bricks to delete and send in Apps', description: 'Ask a Brick to delete things in its connected Apps, or send email and messages outside Universe.' },
+  { key: 'ADD_EMOJIS', bit: 19, group: 'calls', label: 'Add emojis', description: "Add their own emojis to {universe}, and remove the ones they added. Everyone, guests included, can use the emojis that are there." },
   { key: 'ADMINISTRATOR', bit: 30, group: 'owner', label: 'Administrator', description: "Like owning {universe}: all permissions in every world, gets past every room and area rule, and can't be limited to some worlds." },
 ];
 
