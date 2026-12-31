@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { AdministratorScopeError, leaveWorld, setTagsInWorld } from '@/lib/universe-members';
+import { reportFailure } from '@/lib/report-failure';
 
 const updateMemberSchema = z.object({
   tags: z.array(z.string()).min(1),
@@ -114,6 +115,7 @@ export async function PATCH(
     }
     if (error instanceof AdministratorScopeError) return NextResponse.json({ error: error.message }, { status: 400 });
     console.error('Error updating member:', error);
+    reportFailure('api/admin/worlds/[id]/members/[memberId]', 'Error updating member', error);
     return NextResponse.json(
       { error: 'Failed to update member' },
       { status: 500 }
@@ -192,6 +194,7 @@ export async function DELETE(
   } catch (error) {
     if (error instanceof AdministratorScopeError) return NextResponse.json({ error: error.message }, { status: 400 });
     console.error('Error removing member:', error);
+    reportFailure('api/admin/worlds/[id]/members/[memberId]', 'Error removing member', error);
     return NextResponse.json(
       { error: 'Failed to remove member' },
       { status: 500 }

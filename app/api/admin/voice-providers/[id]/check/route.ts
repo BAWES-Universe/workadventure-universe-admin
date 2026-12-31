@@ -5,6 +5,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { allowKeyAttempt } from '@/lib/ai-key-models';
 import { decryptApiKey } from '@/lib/encryption';
 import { checkVoiceKeyWithCompany } from '@/lib/voice-key-check';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -37,6 +38,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     return result.ok ? NextResponse.json({ ok: true }) : NextResponse.json({ error: result.message }, { status: STATUS[result.reason] });
   } catch (error) {
     console.error('[VoiceProviders] Check key failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/voice-providers/[id]/check', '[VoiceProviders] Check key failed', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

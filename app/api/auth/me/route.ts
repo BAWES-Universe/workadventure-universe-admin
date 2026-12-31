@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionData, getSessionId } from '@/lib/auth-token';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -26,6 +27,7 @@ export async function GET(request: NextRequest) {
     return response({ user: { ...user, tags: session.tags, isSuperAdmin: isSuperAdmin(user.email) } });
   } catch (error) {
     console.error('[Auth Me] Failed:', error);
+    reportFailure('api/auth/me', '[Auth Me] Failed', error);
     return response({ error: 'Internal server error' }, 500);
   }
 }

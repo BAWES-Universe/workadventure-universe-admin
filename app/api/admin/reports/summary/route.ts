@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { playerNames, worldsModeratedBy } from '@/lib/moderation';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Reports and appeals waiting in the worlds this person looks after (worlds in universes they own, worlds they're
@@ -76,7 +75,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ total, worlds: waiting, latest });
   } catch (error) {
     console.error('Error in GET /api/admin/reports/summary:', error);
-    reportFailure('api/admin/reports/summary', 'Error in GET /api/admin/reports/summary', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

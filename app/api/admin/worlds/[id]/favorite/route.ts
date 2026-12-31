@@ -3,6 +3,7 @@ import { requireSession } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeWorld } from '@/lib/room-visibility';
+import { reportFailure } from '@/lib/report-failure';
 
 // POST /api/admin/worlds/[id]/favorite
 // Toggle the current user's star on a world itself (its rooms' stars are separate, and untouched).
@@ -38,6 +39,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error toggling world star:', error);
+    reportFailure('api/admin/worlds/[id]/favorite', 'Error toggling world star', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

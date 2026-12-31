@@ -3,7 +3,6 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/admin/bots/test-results
@@ -81,7 +80,6 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error listing test results:', error);
-    reportFailure('api/admin/bots/test-results', 'Error listing test results', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

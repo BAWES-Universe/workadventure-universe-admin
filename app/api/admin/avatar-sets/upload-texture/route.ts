@@ -16,7 +16,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireSuperAdminSession } from '@/lib/auth';
 import { uploadImageToS3 } from '@/lib/s3-upload';
 import sharp from 'sharp';
-import { reportFailure } from '@/lib/report-failure';
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
 const ALLOWED_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif'];
@@ -106,7 +105,6 @@ export async function POST(request: NextRequest) {
       }
     } catch (err) {
       console.error('Image optimization failed, using original:', err);
-      reportFailure('api/admin/avatar-sets/upload-texture', 'Image optimization failed, using original', err);
       optimizedBuffer = buffer;
     }
 
@@ -130,7 +128,6 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error uploading texture:', error);
-    reportFailure('api/admin/avatar-sets/upload-texture', 'Error uploading texture', error);
     const message = error instanceof Error ? error.message : 'Upload failed';
     return NextResponse.json({ error: message }, { status: 500 });
   }

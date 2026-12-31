@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, viewerUserId, unauthorizedResponse } from '@/lib/access-scope';
 import { CARD_STAMPS, visiblePassport, visibleStamps } from '@/lib/passport';
+import { reportFailure } from '@/lib/report-failure';
 
 export const dynamic = 'force-dynamic';
 
@@ -15,6 +16,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     return NextResponse.json({ stamps, passport }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error('Error fetching passport:', error);
+    reportFailure('api/admin/users/[id]/passport', 'Error fetching passport', error);
     return NextResponse.json({ error: 'Failed to fetch passport' }, { status: 500 });
   }
 }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { recordReply } from '@/lib/ai-key-health';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * POST /api/bots/:id/ai-health { ok: boolean, rejected?: boolean, status?: number, providerId?: string, model?: string, assignment?: number }
@@ -68,6 +69,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     void Promise.resolve(recordReply(bot.aiProviderRef, ok ? { ok: true } : { ok: false, rejected: rejected === true, status: httpStatus }, id, sentOn, choice, { sentModel: asked, keyVersion: typeof keyVersion === 'string' && typeof providerId === 'string' ? keyVersion : undefined })).catch(
       (error: unknown) => {
         console.error('[BotAi] Health report failed:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('api/bots/[id]/ai-health', '[BotAi] Health report failed (recording how a reply went)', error);
       },
     );
     return new NextResponse(null, { status: 204 });
@@ -76,6 +78,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('[BotAi] Health report failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/bots/[id]/ai-health', '[BotAi] Health report failed', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

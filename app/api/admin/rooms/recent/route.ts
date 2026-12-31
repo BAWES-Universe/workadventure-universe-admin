@@ -5,7 +5,6 @@ import { prisma } from '@/lib/db';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId } from '@/lib/system-user';
-import { reportFailure } from '@/lib/report-failure';
 
 const ROOM_SELECT = {
   id: true,
@@ -156,7 +155,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ rooms: recent });
   } catch (error) {
     console.error('Error fetching recent rooms:', error);
-    reportFailure('api/admin/rooms/recent', 'Error fetching recent rooms', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

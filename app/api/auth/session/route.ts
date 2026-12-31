@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { exchangeOidcAccessToken, SessionExchangeError } from '@/lib/oidc-session-exchange';
 import { getPlayOrigin, requestOrigin } from '@/lib/origin-policy';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -36,6 +37,7 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     if (error instanceof SessionExchangeError) return corsResponse(request, { error: error.message }, error.status);
     console.error('[Session Exchange] Failed:', error);
+    reportFailure('api/auth/session', '[Session Exchange] Failed', error);
     return corsResponse(request, { error: 'Internal server error' }, 500);
   }
 }

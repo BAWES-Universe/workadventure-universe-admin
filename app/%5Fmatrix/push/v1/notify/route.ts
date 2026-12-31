@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { handleGatewayNotification } from '@/lib/push-gateway';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -21,7 +20,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(answer);
   } catch (error) {
     console.error('[Push] Gateway failed:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('_matrix/push/v1/notify', '[Push] Gateway failed', error);
     // Synapse tries again later on a server error
     return NextResponse.json({ errcode: 'M_UNKNOWN', error: 'Internal server error' }, { status: 500 });
   }

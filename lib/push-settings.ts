@@ -20,6 +20,7 @@ export interface QuietHours {
 export interface PushSettings {
   /** Notify me about */
   directMessages: boolean;
+  longJobs: boolean;
   friendRequests: boolean;
   memberships: boolean;
   friendInRoom: boolean;
@@ -32,9 +33,10 @@ export interface PushSettings {
   quietHours: QuietHours | null;
 }
 
-/** The approved defaults: messages, friend requests and memberships on; a friend in your room and going live off. */
+/** The approved defaults: messages, long jobs, friend requests and memberships on; a friend in your room and going live off. */
 export const DEFAULT_PUSH_SETTINGS: PushSettings = {
   directMessages: true,
+  longJobs: true,
   friendRequests: true,
   memberships: true,
   friendInRoom: false,
@@ -44,7 +46,7 @@ export const DEFAULT_PUSH_SETTINGS: PushSettings = {
   quietHours: null,
 };
 
-const SWITCHES = ['directMessages', 'friendRequests', 'memberships', 'friendInRoom', 'friendLive', 'previews'] as const;
+const SWITCHES = ['directMessages', 'friendRequests', 'memberships', 'friendInRoom', 'friendLive', 'longJobs', 'previews'] as const;
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 function isTimeZone(value: unknown): value is string {

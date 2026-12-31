@@ -8,6 +8,7 @@ import { dropForgottenFrom, forgetNotice, forgetsNotHeard, isBotHidden, memoryTa
 import { isPurged } from '@/lib/brick-purge';
 import { storable } from '@/lib/storable-text';
 import { isSetAsideId, matchesSavedIds, storedPlayerId } from '@/lib/player-id';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -64,7 +65,10 @@ export async function GET(
     const numbered = from ? await forgetsNotHeard(botId, await botServerAsker(botId, matchesSavedIds(request)), from) : undefined;
 
     // A restore that fails would have the bot server start everybody afresh, so this one answers from what is there
-    if (isServiceToken) await adoptEmailRows(botId).catch((error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown'));
+    if (isServiceToken) await adoptEmailRows(botId).catch((error: unknown) => {
+      console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('api/bots/memory/[id]', 'Error moving earlier memory to the saved id', error);
+    });
 
     const rows = await prisma.botsMemory.findMany({
       where,
@@ -136,6 +140,7 @@ export async function GET(
       );
     }
     console.error('Error in GET /api/bots/memory/:botId:', error);
+    reportFailure('api/bots/memory/[id]', 'Error in GET /api/bots/memory/:botId', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }
@@ -331,6 +336,7 @@ export async function POST(
             // Database error during lookup - log but continue as guest
             // The kind of failure only: a database error can quote what was looked up
             console.error('Error looking up user:', err instanceof Error ? err.name : 'unknown', (err as { code?: string } | null)?.code ?? '');
+            reportFailure('api/bots/memory/[id]', 'Error looking up user', err);
             finalIsGuest = true;
           }
         } else {
@@ -441,6 +447,7 @@ export async function POST(
             // Database error during lookup - log but continue as guest
             // The kind of failure only: a database error can quote what was looked up
             console.error('Error looking up user:', err instanceof Error ? err.name : 'unknown', (err as { code?: string } | null)?.code ?? '');
+            reportFailure('api/bots/memory/[id]', 'Error looking up user', err);
             finalIsGuest = true;
           }
         } else {
@@ -528,6 +535,7 @@ export async function POST(
         await dropForgottenFrom(botId, written);
       } catch (err) {
         console.error('Error checking for a Forget after a memory save:', err instanceof Error ? err.message : 'unknown');
+        reportFailure('api/bots/memory/[id]', 'Error checking for a Forget after a memory save', err);
       }
     }
 
@@ -562,6 +570,7 @@ export async function POST(
     }
 
     console.error('Error saving memory:', error);
+    reportFailure('api/bots/memory/[id]', 'Error saving memory', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

@@ -36,7 +36,7 @@ const bodySchema = z.object({ connectionId: z.string().trim().min(1).max(100) })
  * this is the only way a bot starts using it.
  */
 export async function POST(request: NextRequest, { params }: Params) {
-  return appsRoute(request, METHODS, 'letting a Brick use an app', async (user, respond) => {
+  return appsRoute(request, METHODS, 'giving a Brick a shared app', async (user, respond) => {
     const { id } = await params;
     const parsed = bodySchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return respond({ error: 'Invalid input data' }, 400);

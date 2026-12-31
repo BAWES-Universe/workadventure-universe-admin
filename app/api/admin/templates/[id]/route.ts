@@ -3,7 +3,6 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { z } from 'zod';
-import { reportFailure } from '@/lib/report-failure';
 
 const updateTemplateSchema = z.object({
   categoryId: z.string().uuid().optional(),
@@ -52,7 +51,6 @@ export async function GET(
     return NextResponse.json({ template });
   } catch (error) {
     console.error('Error fetching template:', error);
-    reportFailure('api/admin/templates/[id]', 'Error fetching template', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -143,7 +141,6 @@ export async function PUT(
       );
     }
     console.error('Error updating template:', error);
-    reportFailure('api/admin/templates/[id]', 'Error updating template', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -220,7 +217,6 @@ export async function DELETE(
     });
   } catch (error) {
     console.error('Error deleting template:', error);
-    reportFailure('api/admin/templates/[id]', 'Error deleting template', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

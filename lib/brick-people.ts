@@ -3,7 +3,6 @@ import {
   SEARCH_MAX_LENGTH,
   SEARCH_MIN_LENGTH,
   FriendsError,
-  keptOutByHouseRules,
   listFriends,
   loadPeopleSettingsFor,
   orderedPair,
@@ -17,7 +16,6 @@ import {
   type WokaLayers,
 } from '@/lib/friends';
 import { visibleStamps } from '@/lib/passport';
-import { metWith } from '@/lib/people-met';
 
 /**
  * What a Brick may tell the person it is talking to about someone ("Who is Lina?").
@@ -132,8 +130,6 @@ export async function lookUpPeople(
   ]);
   // Held words count as waiting only while that Block stands: once lifted they have not gone, so asking again must be on offer
   const blocksMe = new Set(theirBlocks.map((one) => one.blockerId));
-  // What a request itself is held to (lib/friends.ts): people they've met, and the house rules where they are now
-  const [met, keptOut] = await Promise.all([metWith(me.id, ids), keptOutByHouseRules(me.id, shown.map((person) => person.uuid))]);
   const notedIds = new Set([
     ...noted.flatMap((row) => [row.user1Id, row.user2Id]),
     ...heldNoted.map((row) => row.toId).filter((id) => blocksMe.has(id)),
@@ -167,8 +163,7 @@ export async function lookUpPeople(
       relationship: person.relationship,
       canAsk:
         person.relationship === 'none' &&
-        !keptOut.has(person.uuid) &&
-        (from === 'anyone' || (from === 'shared_world' && (anyShared.has(id) || met.has(id)))),
+        (from === 'anyone' || (from === 'shared_world' && anyShared.has(id))),
       noteSent: person.relationship === 'request_sent' && notedIds.has(id),
     });
   }

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { FAULT_KINDS, FAULT_SOURCES, isArrivalRow, recordFaults } from '@/lib/computer-faults';
 import { afterArrival, afterLateEvidence } from '@/lib/computer-giveback';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -69,7 +70,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!kept) return NextResponse.json({ error: 'Job not found' }, { status: 404 });
     // A row for a job that is already over can change what was decided about it. A batch of nothing but arrival rows (the relay says a run reached it) judges nothing: it only re-labels a reason
     const judge = rows.every((row) => isArrivalRow(row)) ? afterArrival(jobId) : afterLateEvidence(jobId);
-    await judge.catch((error) => console.error('[Computer] Late evidence could not be judged:', error instanceof Error ? error.message : 'unknown'));
+    await judge.catch((error) => { console.error('[Computer] Late evidence could not be judged:', error instanceof Error ? error.message : 'unknown'); reportFailure('api/bots/[id]/computer-jobs/[jobId]/faults', '[Computer] Late evidence could not be judged', error); });
     return NextResponse.json({ ok: true, stored: kept.stored, conflicts: kept.conflicts, ...(rejected.length > 0 ? { rejected, rejectedCount: rejected.length } : {}) });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'computer', step: 'faults' } });

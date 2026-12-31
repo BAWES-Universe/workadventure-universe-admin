@@ -19,6 +19,7 @@ import { tellKeyOwnerMovedOff } from '@/lib/ai-key-moved-off';
 import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
 import { ROOM_BOTS_ONLY, brickHasNoRoomText } from '@/lib/brick';
+import { reportFailure } from '@/lib/report-failure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -283,6 +284,7 @@ export async function GET(request: NextRequest) {
     return response;
   } catch (error) {
     console.error('Error fetching bot configurations:', error);
+    reportFailure('api/bots/configuration', 'Error fetching bot configurations', error);
     const response = NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -659,6 +661,7 @@ export async function POST(request: NextRequest) {
       return response;
     }
     console.error('Error creating/updating bot configuration:', error);
+    reportFailure('api/bots/configuration', 'Error creating/updating bot configuration', error);
     const response = NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
