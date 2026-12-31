@@ -286,10 +286,53 @@ run('the team Library (real database)', () => {
     const add = async (who: string, artifactId: string, version = 1, follow = true) => (await addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId, version, follow }, ctx())).item;
     const published = (artifactId: string, version: number | null) => prisma.artifact.update({ where: { id: artifactId }, data: { publishedVersion: version } });
     // As the publish route does it: the artifact says which version is published, then the Libraries follow
-    const publish = async (artifactId: string, version: number, who = 'maker') => {
+    const receipt = async (artifactId: string, version: number, who = 'maker') => {
       await published(artifactId, version);
       return followPublish({ artifactId, version, person: personOf(who) }, ctx());
     };
+    const publish = async (artifactId: string, version: number, who = 'maker') => (await receipt(artifactId, version, who)).places;
+
+    test('no Library follows: the receipt is complete and empty', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      expect(await receipt(source.id, 2)).toEqual({ complete: true, places: [] });
+    });
+
+    test('the Libraries cannot be looked up: the receipt says unknown, and the publish stands', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await add('maker', source.id);
+      const down = jest.spyOn(prisma.libraryItem, 'findMany').mockRejectedValueOnce(new Error('the database is busy'));
+      expect(await receipt(source.id, 2)).toEqual({ complete: false, places: [] });
+      down.mockRestore();
+      expect((await prisma.artifact.findUnique({ where: { id: source.id }, select: { publishedVersion: true } }))?.publishedVersion).toBe(2);
+      // What the Share panel reads next says which one is left, without publishing again
+      expect((await listLibraryTeams({ person: personOf('maker'), artifactId: source.id })).teams.find((team) => team.id === universes.a)?.copy).toMatchObject({ follows: true, behind: true });
+      await updateTeamCopy({ itemId: item.id, person: personOf('maker'), version: 2 }, ctx());
+      expect(await versions(item.id)).toEqual([1, 2]);
+    });
+
+    test('a read that fails after one team took it keeps that one and names the other as failed', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const inA = await add('maker', source.id);
+      const inB = (await addTeamCopy({ universeId: universes.b, person: personOf('maker'), artifactId: source.id, version: 1, follow: true }, ctx())).item;
+      const put = fakeFiles.put.bind(fakeFiles);
+      let down: jest.SpyInstance | undefined;
+      // Once team A has its file, the next read of a universe (team B's) fails
+      const first = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+        await put(...args);
+        const real = prisma.universe.findUnique.bind(prisma.universe) as unknown as (args: Prisma.UniverseFindUniqueArgs) => Promise<unknown>;
+        down = jest.spyOn(prisma.universe, 'findUnique').mockImplementation(((args: Prisma.UniverseFindUniqueArgs) =>
+          args.where.id === universes.b ? Promise.reject(new Error('the database is busy')) : real(args)) as unknown as typeof prisma.universe.findUnique);
+      });
+      const answer = await receipt(source.id, 2);
+      first.mockRestore();
+      down?.mockRestore();
+      expect(answer.complete).toBe(true);
+      expect(answer.places.map((place) => [place.itemId, place.result])).toEqual([[inA.id, 'updated'], [inB.id, 'failed']]);
+      // Only the unfinished one is left; the confirmed one is not written again
+      await updateTeamCopy({ itemId: inB.id, person: personOf('maker'), version: 2 }, ctx());
+      expect(await versions(inA.id)).toEqual([1, 2]);
+      expect(await versions(inB.id)).toEqual([1, 2]);
+    });
 
     test('an item added now takes the next published version; asked again it is not done twice', async () => {
       const source = await makeArtifact('maker', { versions: 3 });
@@ -388,7 +431,8 @@ run('the team Library (real database)', () => {
         await put(...args);
         expect(await publish(source.id, 3)).toMatchObject([{ result: 'updated' }]);
       });
-      expect(await publish(source.id, 2)).toEqual([]);
+      // The later publish has taken over: this receipt does not claim to know the Libraries
+      expect(await receipt(source.id, 2)).toEqual({ complete: false, places: [] });
       slow.mockRestore();
       expect(await versions(item.id)).toEqual([1, 3]);
     });

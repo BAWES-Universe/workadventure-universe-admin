@@ -72,6 +72,15 @@ export interface FollowedPlace {
   reason?: string;
 }
 
+export interface FollowReceipt {
+  /**
+   * `places` names every Library that follows this artifact, with what became of each. False: that could not be found out (the
+   * lookup failed, or a later publish took over), so an empty or short list says nothing about the Libraries left out of it.
+   */
+  complete: boolean;
+  places: FollowedPlace[];
+}
+
 /** Answers of the update that mean "try again", not "no". */
 const PASSING = new Set(['busy', 'stale_version']);
 /** How often one item is tried when another write gets there first. */
@@ -79,19 +88,21 @@ const ATTEMPTS = 3;
 
 /**
  * Brings every item that follows this artifact to the version that was just published, one at a time, and says what happened to
- * each. It never throws: the publish has happened, whatever becomes of the Libraries.
+ * each. It never throws: the publish has happened, whatever becomes of the Libraries. What could not be found out is said as such.
  */
-export async function followPublish(input: { artifactId: string; version: number; person: Person; timeZone?: string }, ctx?: Context): Promise<FollowedPlace[]> {
+export async function followPublish(input: { artifactId: string; version: number; person: Person; timeZone?: string }, ctx?: Context): Promise<FollowReceipt> {
   const now = ctx?.now ?? new Date();
   const places: FollowedPlace[] = [];
+  let complete = false;
   try {
     const who = await resolveUser(input.person);
-    if (!who) return places;
+    if (!who) return { complete, places };
     const items = await prisma.libraryItem.findMany({
       where: { sourceArtifactId: input.artifactId, addedById: who.id, withdrawnAt: null, followsSince: { not: null } },
       select: { id: true, universeId: true, addedById: true, followsSince: true, latestVersion: true, universe: { select: { name: true } } },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
+    let superseded = false;
     for (const item of items) {
       const place = { itemId: item.id, universeId: item.universeId, name: item.universe.name };
       for (let attempt = 1; ; attempt++) {
@@ -102,9 +113,12 @@ export async function followPublish(input: { artifactId: string; version: number
         } catch (error) {
           const code = error instanceof ArtifactError ? error.code : undefined;
           // A later publish has taken over, and says what became of this item
-          if (code === 'superseded') break;
+          if (code === 'superseded') {
+            superseded = true;
+            break;
+          }
           // A second tap may have done it a moment ago
-          if (code === 'already_current' || (code === 'stale_version' && (await hasVersion(item.id, input.version)))) places.push({ ...place, result: 'current' });
+          if (code === 'already_current' || (code === 'stale_version' && (await hasVersion(item.id, input.version).catch(() => false)))) places.push({ ...place, result: 'current' });
           // An earlier publish wrote while this one was on its way: go again from what is there now
           else if (code === 'stale_version' && attempt < ATTEMPTS) continue;
           else if (code && !PASSING.has(code)) places.push({ ...place, result: 'refused', reason: code });
@@ -116,10 +130,11 @@ export async function followPublish(input: { artifactId: string; version: number
         break;
       }
     }
+    complete = !superseded;
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'library', route: 'followPublish' } });
   }
-  return places;
+  return { complete, places };
 }
 
 async function hasVersion(itemId: string, sourceVersion: number): Promise<boolean> {
