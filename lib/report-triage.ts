@@ -16,12 +16,32 @@ const DAY = 24 * 60 * 60 * 1000;
 export const DETAILS_KEPT_DAYS = 90;
 export const TRIAGE_SWEEP_MS = 5 * 60 * 1000;
 
-/** A fix in Orbit is live once this Orbit runs it; one a setting made is live as soon as it is said. A game fix waits for the game. */
-export async function markOrbitFixesLive(now: Date): Promise<void> {
+/**
+ * A rolled back Orbit fix stops being marked live once no Orbit that has it has said so for this long. Longer than a rollout with old and
+ * new copies side by side, so one older copy changes nothing.
+ */
+export const ORBIT_HOLD_MS = 3 * TRIAGE_SWEEP_MS;
+const ORBIT_RENEW_MS = 60 * 1000;
+
+/**
+ * A fix in Orbit is live while the running Orbit has it (`liveAt` is when one last said so); one a setting made is live as soon as it is
+ * said. A game fix waits for the game. Returns the releases of Orbit fixes that this Orbit has.
+ */
+export async function markOrbitFixesLive(now: Date): Promise<string[]> {
   const running = runningOrbit();
-  const waiting = await prisma.brickReportProblem.findMany({ where: { state: 'fixed', liveAt: null, fixKind: { in: ['orbit', 'setting'] } }, select: { id: true, fixKind: true, release: true } });
-  const live = waiting.filter((one) => one.fixKind === 'setting' || (!!running && !!one.release && VERSION.test(one.release) && versionAtLeast(running, one.release)));
-  if (live.length > 0) await prisma.brickReportProblem.updateMany({ where: { id: { in: live.map((one) => one.id) }, state: 'fixed' }, data: { liveAt: now } });
+  await prisma.brickReportProblem.updateMany({ where: { state: 'fixed', liveAt: null, fixKind: 'setting' }, data: { liveAt: now } });
+  const named = await prisma.brickReportProblem.groupBy({ by: ['release'], where: { state: 'fixed', fixKind: 'orbit', release: { not: null } } });
+  const held = named.map((one) => one.release as string).filter((fix) => !!running && VERSION.test(fix) && versionAtLeast(running, fix));
+  await prisma.brickReportProblem.updateMany({
+    where: { state: 'fixed', fixKind: 'orbit', release: { in: held }, OR: [{ liveAt: null }, { liveAt: { lt: new Date(now.getTime() - ORBIT_RENEW_MS) } }] },
+    data: { liveAt: now },
+  });
+  // Not said for a while, and this Orbit does not have it: it was rolled back
+  await prisma.brickReportProblem.updateMany({
+    where: { state: 'fixed', fixKind: 'orbit', release: { notIn: held }, liveAt: { lt: new Date(now.getTime() - ORBIT_HOLD_MS) } },
+    data: { liveAt: null },
+  });
+  return held;
 }
 
 /** Ignored until it gets worse: back to New when its level goes up, or when as many new people as before have it, at least 2. */
