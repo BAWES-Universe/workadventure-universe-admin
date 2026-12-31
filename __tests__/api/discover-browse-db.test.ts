@@ -194,6 +194,12 @@ run('Discover gallery and private stars', () => {
     expect(await ids('falcon' + token)).toEqual([a.id, t.id].sort());
     expect(await ids('ألعاب')).toEqual([a.id, t.id].sort());
     for (const secret of ['PrivateDraft', 'PrivateSummary', 'PrivateBot', '%_']) expect(await ids(secret)).toEqual([]);
+    // The one-line description of the listed version is public; a newer draft's is not
+    for (const [number, line] of [[1, 'Lantern' + token], [2, 'Unlisted' + token]] as const) {
+      await prisma.artifactVersion.updateMany({ where: { artifactId: a.id, number }, data: { line } });
+    }
+    expect(await ids('lantern' + token)).toEqual([a.id]);
+    expect(await ids('unlisted' + token)).toEqual([]);
     const filtered = await (await page(request({ shelf, limit: 1, format: 'app' }))).json();
     expect(filtered).toEqual({ items: [expect.objectContaining({ subjectId: a.id })], next: null });
     expect((await discoverPage({ shelf, format: 'brick_template' }, null)).items).toEqual([expect.objectContaining({ subjectId: t.id, brickName: 'Harbor' })]);

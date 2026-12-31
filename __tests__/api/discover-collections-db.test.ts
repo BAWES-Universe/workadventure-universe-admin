@@ -226,6 +226,21 @@ run('Discover collections and makers', () => {
     await answer(admin({ action: 'delete', id: shelf.id }));
   });
 
+  it('says what a page is under its title on the collection page, from the version listed', async () => {
+    const owner = await makePerson('Nora');
+    const named = (input: object) => answer(collection(input, owner));
+    const id = (await named({ action: 'create', title: 'Quick games' })).collection.id as string;
+    const one = await page(owner);
+    await prisma.artifactVersion.updateMany({ where: { artifactId: one, number: 1 }, data: { line: 'Land <before> sunset.' } });
+    await prisma.artifactVersion.updateMany({ where: { artifactId: one, number: 2 }, data: { line: 'Unpublished words.' } });
+    expect((await named({ action: 'add', id, ...ref(one) })).collection.entries[0]).toMatchObject({ line: 'Land <before> sunset.' });
+    await named({ action: 'publish', id });
+    await pass(id, await revision(id));
+    const html = await (await collectionPage(new Request('https://orbit.example.test/'), { params: Promise.resolve({ id }) })).text();
+    expect(html).toContain('Land &lt;before&gt; sunset.</p>');
+    expect(html).not.toContain('Unpublished words.');
+  });
+
   it('saves everything one Done changed at once, and refuses to save over what changed meanwhile', async () => {
     const one = await page(sara), two = await page(sara), three = await page(sara), id = await create('Arcade');
     await add(id, one);
