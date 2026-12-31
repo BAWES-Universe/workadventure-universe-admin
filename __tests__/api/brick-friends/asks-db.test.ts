@@ -61,6 +61,10 @@ async function drafted() {
 const tomorrow = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kuwait' }).format(Date.now() + 24 * 3600000);
 const at = (hour: number) => new Date(`${tomorrow()}T${String(hour).padStart(2, '0')}:00:00+03:00`).toISOString();
 const evening = (only = true): Times => ({ from: tomorrow(), to: tomorrow(), part: 'evening', only });
+const dropCalendarList = async () => {
+  await prisma.appAction.deleteMany({ where: { toolkit: 'googlecalendar' } });
+  await prisma.appActionCatalog.deleteMany({ where: { toolkit: 'googlecalendar' } });
+};
 /** A Google Calendar that Dana connected to their Brick, answering with whatever `busy` holds now. */
 async function calendar(a: { id: string }, b: Awaited<ReturnType<typeof person>>) {
   const google = { busy: [{ start: at(17), end: at(20) }], asked: [] as Record<string, unknown>[] };
@@ -71,6 +75,11 @@ async function calendar(a: { id: string }, b: Awaited<ReturnType<typeof person>>
   await prisma.providerApp.upsert({ where: { key: 'googlecalendar' }, update: {}, create: { key: 'googlecalendar',
     name: 'Google Calendar', nameKey: 'google calendar', slugKey: 'googlecalendar', connect: 'signIn', groups: ['productivity'], providerOrder: 1 } });
   forgetProviderRows();
+  // The App's list, so the grant can be brought over to App actions and judged
+  await dropCalendarList();
+  await prisma.appActionCatalog.create({ data: { toolkit: 'googlecalendar', refreshedAt: new Date(), actionCount: 1 } });
+  await prisma.appAction.create({ data: { toolkit: 'googlecalendar', slug: 'GOOGLECALENDAR_FREE_BUSY_QUERY',
+    title: 'Free busy query', heading: 'looksUp', source: 'tag', position: 0 } });
   await prisma.userPreference.createMany({ data: [
     { userId: a.id, key: 'timeZone', value: 'Europe/London' }, { userId: b.id, key: 'timeZone', value: 'Asia/Kuwait' }] });
   const connection = await prisma.appConnection.create({ data: { ownerId: b.id, name: 'Google Calendar',
@@ -84,6 +93,7 @@ async function calendar(a: { id: string }, b: Awaited<ReturnType<typeof person>>
 db('a single ask between two people', () => {
   afterEach(async () => {
     setAdapterForTests(undefined);
+    await dropCalendarList();
     await prisma.user.deleteMany({ where: { id: { in: people.splice(0) } } });
     jest.resetAllMocks();
   });
@@ -271,6 +281,30 @@ db('a single ask between two people', () => {
     const again = await changeAsk(a.id, { action: 'ask', question, connectionId, requestKey: randomUUID() });
     await prepare(again.id, 'availability', null, evening());
     expect(await read(again.id)).toMatchObject({ draft: null, answer: null });
+  });
+
+  it('brings an older calendar grant over before reading it, and asks the person when it cannot be judged', async () => {
+    const { a, b, id, connectionId } = await setup();
+    const { google, connection } = await calendar(a, b);
+    const grant = () => prisma.botMcpServer.findFirstOrThrow({ where: { botId: b.brick, connectionId: connection.id } });
+    const ask = async (askId: string) => { await prepare(askId, 'availability', null, evening()); return read(askId); };
+    const another = async () => {
+      const created = await changeAsk(a.id, { action: 'ask', question, connectionId, requestKey: randomUUID() });
+      const row = await ask(created.id);
+      await changeAsk(a.id, { action: 'stop', id: created.id });
+      return row;
+    };
+    expect((await grant()).appActionsVersion).toBeNull();
+    expect((await ask(id)).draft).toContain('Dana is free');
+    expect((await grant()).appActionsVersion).not.toBeNull();
+    await changeAsk(a.id, { action: 'stop', id });
+    // The App's list was never read, so there is nothing to judge the read by.
+    await dropCalendarList();
+    await prisma.botMcpTool.deleteMany({ where: { serverId: (await grant()).id } });
+    await prisma.botMcpServer.update({ where: { id: (await grant()).id }, data: { appActionsVersion: null } });
+    google.asked.length = 0;
+    expect(await another()).toMatchObject({ draft: null, answer: null, calendarSeal: null });
+    expect(google.asked).toEqual([]);
   });
 
   it('keeps any other drafted answer for the person to send, and drops one that touches money', async () => {

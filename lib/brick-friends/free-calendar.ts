@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import { runReadyMade } from '@/lib/app-adapter/ready-made';
-import { actionJudgeFor } from '@/lib/app-actions/grant';
+import { actionJudgeFor, ensureAppActionTools } from '@/lib/app-actions/grant';
 import { checkAppUse } from '@/lib/app-connections';
 import { isTimeZone, localParts, TIME_ZONE_KEY, zonedToUtc } from '@/lib/brick-item-time';
 
@@ -112,8 +112,10 @@ async function readBusy(botId: string, start: number, end: number, callId: strin
     if (!grant?.connectionId || !grant.connection?.ownerId) return null;
     const verdict = await checkAppUse(botId, grant.id, { forOwner: true, callId });
     if (!verdict?.allowed || !verdict.readyMade) return null;
+    // A grant not yet brought over to App actions has no judge: bring it over first, and ask the person if there is still none
+    await ensureAppActionTools(grant.id);
     const judge = await actionJudgeFor(botId, grant.connectionId);
-    if (judge && judge.judge(BUSY_TOOL).setting !== 'rightAway') return null;
+    if (!judge || judge.judge(BUSY_TOOL).setting !== 'rightAway') return null;
     const outcome = await runReadyMade({
       botId, connectionId: grant.connectionId, ownerId: grant.connection.ownerId, tool: BUSY_TOOL, callId,
       arguments: { timeMin: new Date(start).toISOString(), timeMax: new Date(end).toISOString(), items: [{ id: 'primary' }] },
