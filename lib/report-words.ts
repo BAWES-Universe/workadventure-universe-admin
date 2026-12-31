@@ -119,6 +119,26 @@ const CODES: Record<string, { headline: Pair; sentence: Pair }> = {
     headline: ['{app} took too long to respond', 'تأخرت استجابة {app}'],
     sentence: ['{app} did not answer in time.', 'لم يرد {app} في الوقت المناسب.'],
   },
+  make_artifact_cut_off: {
+    headline: ['Making a page: cut off', 'إنشاء صفحة: انقطع'],
+    sentence: ['The reply reached the longest length allowed before the page was finished.', 'بلغ الرد أقصى طول مسموح قبل اكتمال الصفحة.'],
+  },
+  change_artifact_cut_off: {
+    headline: ['Changing a page: cut off', 'تعديل صفحة: انقطع'],
+    sentence: ['The reply reached the longest length allowed before the change was finished.', 'بلغ الرد أقصى طول مسموح قبل اكتمال التعديل.'],
+  },
+  make_artifact_unconfirmed: {
+    headline: ['Making a page: save not confirmed', 'إنشاء صفحة: لم يتأكد الحفظ'],
+    sentence: ['The Brick couldn’t confirm that the page was saved.', 'لم يتمكن Brick من التأكد من حفظ الصفحة.'],
+  },
+  change_artifact_unconfirmed: {
+    headline: ['Changing a page: save not confirmed', 'تعديل صفحة: لم يتأكد الحفظ'],
+    sentence: ['The Brick couldn’t confirm that the change was saved.', 'لم يتمكن Brick من التأكد من حفظ التعديل.'],
+  },
+  make_file_cut_off: {
+    headline: ['Making a file: cut off', 'إنشاء ملف: انقطع'],
+    sentence: ['The reply reached the longest length allowed before the file was finished.', 'بلغ الرد أقصى طول مسموح قبل اكتمال الملف.'],
+  },
   none_repeated: {
     headline: ['A check repeated an alert', 'كرر الفحص تنبيهًا'],
     sentence: ['A check sent the same alert more than once.', 'أرسلت المتابعة التنبيه نفسه أكثر من مرة.'],
@@ -148,6 +168,16 @@ export function reportHeadline({ code, tool, failure, area, appName }: WordsOf, 
   // No step ran ("none"): the area says what it was about
   const what = tool === 'app' ? app : DOING[tool] ? capital(DOING[tool][at]) : (AREAS[area] ?? AREAS.other)[at];
   return `${what}: ${how}`;
+}
+
+/** A part of the product by its name ("Pages"), as the list's filters and rows say it. */
+export const areaName = (area: string, ar = false): string => (AREAS[area] ?? AREAS.other)[ar ? 1 : 0];
+
+/** What was being done, with no outcome: "Making a page", an App's name, or the area when no step ran. */
+export function reportDoing({ tool, area, appName }: Pick<WordsOf, 'tool' | 'area' | 'appName'>, ar = false): string {
+  const at = ar ? 1 : 0;
+  if (tool === 'app') return appName ?? (ar ? 'أحد التطبيقات' : 'An App');
+  return DOING[tool] ? capital(DOING[tool][at]) : (AREAS[area] ?? AREAS.other)[at];
 }
 
 export function reportSentence({ code, tool, failure, appName }: WordsOf, ar = false): string {

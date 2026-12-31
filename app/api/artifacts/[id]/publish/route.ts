@@ -15,9 +15,10 @@ export const runtime = 'nodejs';
  * Auth: ADMIN_API_TOKEN (the game's server). Body: { viewer: { person, inChat, chat }, version? }: the version the owner was
  * looking at; the latest when left out. There is no bot route for this: only the owner, in the game, publishes.
  * The Game may send the person's time zone in X-Time-Zone, for the daily record.
- * Response: { artifact, library } with `published: { version, at }`, and in `library` what became of each team Library that
- * follows it: { itemId, universeId, name, result: updated|current|refused|failed, reason? }. A "failed" one is tried again
- * alone with POST /api/library/items/:id/update. Only the owner: someone else who can open it gets 403, someone
+ * Response: { artifact, library } with `published: { version, at }`, and `library: { complete, places }`: what became of each
+ * team Library that follows it, { itemId, universeId, name, result: updated|current|refused|failed, reason? }. A "failed" one
+ * is tried again alone with POST /api/library/items/:id/update. `complete: false` means the Libraries could not all be found
+ * out, never that there are none: POST /api/artifacts/:id/panel says what each one holds. Only the owner: someone else who can open it gets 403, someone
  * who cannot gets 404. 409 not_shared: it is "Just you" or only for its chat, so there is nothing to publish to.
  */
 export const POST = measuredRoute('publish', 'POST /api/artifacts/:id/publish', 'game', publishSchema, async (body, params, _media, headers) => {

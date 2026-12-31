@@ -25,6 +25,10 @@ export const caseWords = {
     more: 'More cases',
     refused: {
       policy: 'The check said no: it does not fit the Discover rules',
+      policy_scam: 'The check said no: it looks like a scam',
+      policy_hate: 'The check said no: hateful or harassing',
+      policy_violence: 'The check said no: graphic violence',
+      policy_sexual: 'The check said no: sexual content',
       does_not_load: 'The check said no: it did not open',
       cover_mismatch: 'The check said no: its picture does not match it',
       details_missing: 'The check said no: its title or description is not clear',
@@ -54,6 +58,10 @@ export const caseWords = {
     more: 'المزيد من البلاغات',
     refused: {
       policy: 'رفضها الفحص: لا تتوافق مع قواعد Discover',
+      policy_scam: 'رفضها الفحص: يبدو أنها احتيال',
+      policy_hate: 'رفضها الفحص: كراهية أو مضايقة',
+      policy_violence: 'رفضها الفحص: عنف صادم',
+      policy_sexual: 'رفضها الفحص: محتوى جنسي',
       does_not_load: 'رفضها الفحص: لم تُفتح',
       cover_mismatch: 'رفضها الفحص: صورتها لا تطابق محتواها',
       details_missing: 'رفضها الفحص: عنوانها أو وصفها غير واضح',

@@ -492,9 +492,15 @@ export async function readResult(botId: string, personId: string, fileId: string
   return open(await prisma.computerJobFile.findFirst({ where: { id: fileId, botId, ownerId: personId } }));
 }
 
-/** One of a person's own results, whichever Brick made it (the Brick may be gone). Null when it is not there or not theirs. */
+/**
+ * One of a person's own results, whichever Brick made it (the Brick may be gone). Null when it is not there or not theirs.
+ * Also one the Drive lists by its own id because no computer job's ledger names it (a code job's file).
+ */
 export async function readOwnResult(personId: string, fileId: string): Promise<Opened | null> {
-  return open(await prisma.computerJobFile.findFirst({ where: { id: fileId, ownerId: personId } }));
+  const row = await prisma.computerJobFile.findFirst({ where: { id: fileId, ownerId: personId } });
+  if (row) return open(row);
+  const kept = await openResult(fileId, personId);
+  return kept ? { name: kept.name, mime: kept.contentType, data: Buffer.from(kept.bytes) } : null;
 }
 
 /** The result of a row is deleted (the copy first, then its record, so one that could not be deleted is still listed and tried again). The ledger row stays, so the file never comes back. */

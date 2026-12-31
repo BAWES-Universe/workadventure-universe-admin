@@ -171,7 +171,7 @@ database('Discover decision consumer with independently deployed collections', (
       expect(await prisma.$transaction(tx => failSubject(tx, ref, now.fingerprint))).toBe(true);
       await recheckCollections(100);
       expect(await read()).toEqual({ state: 'cant_verify', revision: 3 });
-      await prisma.$executeRaw`UPDATE discover_collections SET updated_at = now() - interval '1 day' WHERE id = ${id}`;
+      await prisma.$executeRaw`UPDATE discover_collections SET updated_at = timezone('UTC', now()) - interval '1 day' WHERE id = ${id}`;
       await recheckCollections(100);
       expect(await read()).toEqual({ state: 'checking', revision: 4 });
       expect(await acceptCollection(prisma, id, 3, 'public', false)).toBe(false);
@@ -180,8 +180,8 @@ database('Discover decision consumer with independently deployed collections', (
     it('reaches a due collection behind ones that are still waiting, a page at a time', async () => {
       const waiting = await gallery();
       const due = await gallery();
-      await prisma.$executeRaw`UPDATE discover_collections SET state = 'cant_verify', revision = 40, updated_at = now() - interval '1 hour' WHERE id = ${waiting.id}`;
-      await prisma.$executeRaw`UPDATE discover_collections SET state = 'cant_verify', revision = 1, updated_at = now() - interval '1 minute' WHERE id = ${due.id}`;
+      await prisma.$executeRaw`UPDATE discover_collections SET state = 'cant_verify', revision = 40, updated_at = timezone('UTC', now()) - interval '1 hour' WHERE id = ${waiting.id}`;
+      await prisma.$executeRaw`UPDATE discover_collections SET state = 'cant_verify', revision = 1, updated_at = timezone('UTC', now()) - interval '1 minute' WHERE id = ${due.id}`;
       let next = await recheckCollections(1);
       for (let page = 0; next && page < 50; page += 1) next = await recheckCollections(1, undefined, next);
       expect(next).toBeUndefined();

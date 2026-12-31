@@ -2,7 +2,7 @@ import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { ArtifactError, isOpenByLink } from '@/lib/artifacts';
 import type { Context, Person } from '@/lib/artifact-service';
-import { libraryAccess, loadForMember, resolveUser, updateTeamCopy } from '@/lib/library-service';
+import { libraryAccess, loadForMember, resolveUser, updateTeamCopy, type SharedState } from '@/lib/library-service';
 
 /**
  * The Library follows Publish. An item takes each version its maker publishes, through the same step and the same guards as the
@@ -12,6 +12,9 @@ import { libraryAccess, loadForMember, resolveUser, updateTeamCopy } from '@/lib
  */
 
 const notFound = () => new ArtifactError('not_found', 404, 'No such Library item.');
+
+/** How often one item is tried when another write gets there first. */
+const ATTEMPTS = 3;
 
 /** Is the maker still the unbroken member they were when the item began to follow them? */
 export async function follows(item: { universeId: string; addedById: string | null; followsSince: Date | null }, userId: string, now: Date): Promise<boolean> {
@@ -26,13 +29,13 @@ export async function follows(item: { universeId: string; addedById: string | nu
  * The version an item that starts following takes now: the published one while the link shows a fixed version, else the
  * latest, as the maker's own Update would take.
  */
-export function versionToShare(source: { openScope: string; publishedVersion: number | null; followsLatest: boolean; latestVersion: number }): number {
+export function versionToShare(source: SharedState): number {
   return isOpenByLink(source) && !source.followsLatest && source.publishedVersion !== null ? source.publishedVersion : source.latestVersion;
 }
 
 /**
- * The maker says "Keep it updated": the item takes that version now, through the same guards as any update, and follows from
- * then on. A guard that refuses leaves the item as it was, not following, and says why. Asking again changes nothing.
+ * The maker says "Keep it updated": an item that is behind takes that version now, through the same guards as any update, and
+ * one that holds it or a newer one stays as it is. Either way it follows each publish from then on. A guard that refuses leaves the item as it was, not following, and says why. Asking again changes nothing.
  */
 export async function followTeamCopy(itemId: string, person: Person, timeZone?: string, ctx?: Context): Promise<{ follows: true }> {
   const now = ctx?.now ?? new Date();
@@ -42,21 +45,49 @@ export async function followTeamCopy(itemId: string, person: Person, timeZone?: 
   if (await follows(item, who.id, now)) return { follows: true };
   const source = item.sourceArtifactId ? await prisma.artifact.findUnique({ where: { id: item.sourceArtifactId } }) : null;
   if (!source || source.ownerId !== who.id) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
-  const version = versionToShare(source);
-  try {
-    await updateTeamCopy({ itemId: item.id, person, version, timeZone }, ctx);
-  } catch (error) {
-    if (!(error instanceof ArtifactError && error.code === 'already_current')) throw error;
-  }
+  const taking = { itemId: item.id, artifactId: source.id, person, timeZone };
+  const asked = versionToShare(source);
+  // The tap never takes the Library back: its maker may have put a newer version there by hand than the one they have out
+  await takeShared(taking, ctx, { forwardOnly: true });
   await prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { followsSince: now } });
   // A publish that landed in between did not see this item as following: take it here. The yes stands whatever comes of it
   const after = await prisma.artifact.findUnique({ where: { id: source.id } });
-  if (after?.publishedVersion != null && versionToShare(after) !== version) {
-    await updateTeamCopy({ itemId: item.id, person, version: versionToShare(after), timeZone }, ctx).catch((error) => {
+  if (after && versionToShare(after) !== asked) {
+    await takeShared(taking, ctx).catch((error) => {
       if (!(error instanceof ArtifactError)) Sentry.captureException(error, { tags: { area: 'library', route: 'followTeamCopy' } });
     });
   }
   return { follows: true };
+}
+
+/** Which version of the original an item holds now, and under which of its own numbers. */
+async function heldBy(itemId: string): Promise<{ teamVersion: number; sourceVersion: number | null } | null> {
+  const item = await prisma.libraryItem.findUnique({ where: { id: itemId }, select: { latestVersion: true } });
+  if (!item) return null;
+  const version = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId, number: item.latestVersion } }, select: { sourceVersion: true } });
+  return { teamVersion: item.latestVersion, sourceVersion: version?.sourceVersion ?? null };
+}
+
+/**
+ * Brings one item to the version its maker has out, never to one they have moved past: the write is made only while that is
+ * still the version, and another try reads it again. `forwardOnly`: leave an item that holds that version or a newer one.
+ */
+async function takeShared(input: { itemId: string; artifactId: string; person: Person; timeZone?: string }, ctx?: Context, options: { forwardOnly?: boolean } = {}): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    const source = await prisma.artifact.findUnique({ where: { id: input.artifactId } });
+    if (!source) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
+    const version = versionToShare(source);
+    const held = options.forwardOnly ? await heldBy(input.itemId) : null;
+    if (held?.sourceVersion != null && held.sourceVersion >= version) return;
+    try {
+      await updateTeamCopy({ itemId: input.itemId, person: input.person, version, teamVersion: held?.teamVersion, timeZone: input.timeZone }, ctx, { stillShared: versionToShare });
+      return;
+    } catch (error) {
+      const code = error instanceof ArtifactError ? error.code : undefined;
+      if (code === 'already_current') return;
+      if ((code !== 'superseded' && code !== 'stale_version') || attempt >= ATTEMPTS) throw error;
+    }
+  }
 }
 
 export interface FollowedPlace {
@@ -72,26 +103,35 @@ export interface FollowedPlace {
   reason?: string;
 }
 
+export interface FollowReceipt {
+  /**
+   * `places` names every Library that follows this artifact, with what became of each. False: that could not be found out (the
+   * lookup failed, or a later publish took over), so an empty or short list says nothing about the Libraries left out of it.
+   */
+  complete: boolean;
+  places: FollowedPlace[];
+}
+
 /** Answers of the update that mean "try again", not "no". */
 const PASSING = new Set(['busy', 'stale_version']);
-/** How often one item is tried when another write gets there first. */
-const ATTEMPTS = 3;
 
 /**
  * Brings every item that follows this artifact to the version that was just published, one at a time, and says what happened to
- * each. It never throws: the publish has happened, whatever becomes of the Libraries.
+ * each. It never throws: the publish has happened, whatever becomes of the Libraries. What could not be found out is said as such.
  */
-export async function followPublish(input: { artifactId: string; version: number; person: Person; timeZone?: string }, ctx?: Context): Promise<FollowedPlace[]> {
+export async function followPublish(input: { artifactId: string; version: number; person: Person; timeZone?: string }, ctx?: Context): Promise<FollowReceipt> {
   const now = ctx?.now ?? new Date();
   const places: FollowedPlace[] = [];
+  let complete = false;
   try {
     const who = await resolveUser(input.person);
-    if (!who) return places;
+    if (!who) return { complete, places };
     const items = await prisma.libraryItem.findMany({
       where: { sourceArtifactId: input.artifactId, addedById: who.id, withdrawnAt: null, followsSince: { not: null } },
       select: { id: true, universeId: true, addedById: true, followsSince: true, latestVersion: true, universe: { select: { name: true } } },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
+    let superseded = false;
     for (const item of items) {
       const place = { itemId: item.id, universeId: item.universeId, name: item.universe.name };
       for (let attempt = 1; ; attempt++) {
@@ -102,9 +142,12 @@ export async function followPublish(input: { artifactId: string; version: number
         } catch (error) {
           const code = error instanceof ArtifactError ? error.code : undefined;
           // A later publish has taken over, and says what became of this item
-          if (code === 'superseded') break;
+          if (code === 'superseded') {
+            superseded = true;
+            break;
+          }
           // A second tap may have done it a moment ago
-          if (code === 'already_current' || (code === 'stale_version' && (await hasVersion(item.id, input.version)))) places.push({ ...place, result: 'current' });
+          if (code === 'already_current' || (code === 'stale_version' && (await hasVersion(item.id, input.version).catch(() => false)))) places.push({ ...place, result: 'current' });
           // An earlier publish wrote while this one was on its way: go again from what is there now
           else if (code === 'stale_version' && attempt < ATTEMPTS) continue;
           else if (code && !PASSING.has(code)) places.push({ ...place, result: 'refused', reason: code });
@@ -116,10 +159,11 @@ export async function followPublish(input: { artifactId: string; version: number
         break;
       }
     }
+    complete = !superseded;
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'library', route: 'followPublish' } });
   }
-  return places;
+  return { complete, places };
 }
 
 async function hasVersion(itemId: string, sourceVersion: number): Promise<boolean> {
