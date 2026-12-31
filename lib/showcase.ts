@@ -266,8 +266,13 @@ async function candidates(viewer: Viewer, universeId: string, collectionId: stri
     const seenBy: Audience = collection ? collection.audience : view.membersOnly ? 'members' : 'anyone';
     const published = await listed(tx, { maker: userId });
     const onDiscover = new Set(published.map(item => key(item)));
-    const made = seenBy === 'members' ? await creations(tx, userId) : published;
     const rows = await tx.showcaseEntry.findMany({ where: { universeId, makerId: userId }, include: { items: true } });
+    // What is already added for anyone goes into a members collection at the version live on Discover, so it is shown so
+    const live = new Map(published.map(item => [key(item), item]));
+    const followsDiscover = new Set(rows.filter(row => row.addedAt && row.audience === 'anyone').map(row => key(row as Ref)));
+    const made = seenBy === 'members'
+      ? (await creations(tx, userId)).map(item => (followsDiscover.has(key(item)) && live.get(key(item))) || item)
+      : published;
     // Left out: what is already where it would be offered, and what already waits to go there
     const taken = new Set(rows.filter(row => {
       const there = collectionId
@@ -419,18 +424,22 @@ async function offer(tx: Tx, userId: string, here: Place, command: Extract<Write
   // Someone banned from the universe, or one of its worlds, cannot offer
   if (await shutOut(universeId, userId, new Date(), tx)) unavailable();
   if (!(await activeAccount(tx, userId))) unavailable();
-  if (seenBy === 'anyone') {
+  const found = await tx.showcaseEntry.findUnique({ where: { universeId_kind_subjectId: { universeId, kind, subjectId } }, include: { items: true } });
+  // An entry that was made by someone who no longer owns the work is theirs no longer
+  const existing = found && found.makerId === userId ? found : null;
+  // One entry has one version. One already added for anyone follows the live version on Discover, so a members collection
+  // takes it as it is: it is shown and offered at that version
+  const followsDiscover = seenBy === 'members' && !!existing?.addedAt && existing.audience === 'anyone' && (await liveWorks(tx, [existing])).size > 0;
+  const offeredTo: Audience = followsDiscover ? 'anyone' : seenBy;
+  if (offeredTo === 'anyone') {
     const [published] = await listed(tx, { refs: [{ kind, subjectId }] });
     if (!published || published.ownerId !== userId) throw new GalleryError('not_listed');
   } else {
     if (!work) unavailable();
     await stillOffered(tx, universeId, userId, work);
   }
-  const exact = seenBy === 'members' ? { version: work!.version, contentHash: work!.contentHash } : { version: null, contentHash: null };
+  const exact = offeredTo === 'members' ? { version: work!.version, contentHash: work!.contentHash } : { version: null, contentHash: null };
 
-  const found = await tx.showcaseEntry.findUnique({ where: { universeId_kind_subjectId: { universeId, kind, subjectId } }, include: { items: true } });
-  // An entry that was made by someone who no longer owns the work is theirs no longer
-  const existing = found && found.makerId === userId ? found : null;
   if (found && !existing) await tx.showcaseEntry.delete({ where: { id: found.id } });
   if (existing) {
     const there = collectionId
@@ -439,8 +448,8 @@ async function offer(tx: Tx, userId: string, here: Place, command: Extract<Write
         ? existing.audience === 'anyone'
         : existing.audience === 'members' || (await liveWorks(tx, [existing])).size > 0);
     if (there) return;
-    const same = existing.offer === 'waiting' && existing.offerCollectionId === collectionId && askedFor(existing) === seenBy &&
-      (seenBy === 'anyone' || !!existing.addedAt || existing.version === exact.version);
+    const same = existing.offer === 'waiting' && existing.offerCollectionId === collectionId && askedFor(existing) === offeredTo &&
+      (offeredTo === 'anyone' || existing.version === exact.version);
     if (same && !organiser) return;
   }
 
@@ -453,14 +462,15 @@ async function offer(tx: Tx, userId: string, here: Place, command: Extract<Write
     await tx.discoverEvent.create({ data: { kind: OFFER_EVENT, actorId: userId, data: {} } });
   }
 
-  const asked = { offer: 'waiting', offerCollectionId: collectionId, offerAudience: seenBy, offeredAt: new Date() };
-  // Who sees an entry already added, and its members-only version, stay as they are until an organiser adds the offer
+  const asked = { offer: 'waiting', offerCollectionId: collectionId, offerAudience: offeredTo, offeredAt: new Date() };
+  // Who sees an entry already added stays as it is until an organiser adds the offer. Its members-only version moves to the
+  // one offered, as its maker's own update does: what the organiser looks at is what goes in
   const changes = !existing?.addedAt
-    ? { audience: seenBy, ...exact }
-    : existing.audience === 'anyone' && seenBy === 'members' ? exact : {};
+    ? { audience: offeredTo, ...exact }
+    : offeredTo === 'members' ? exact : {};
   const row = existing
     ? await tx.showcaseEntry.update({ where: { id: existing.id }, data: { ...asked, ...changes } })
-    : await tx.showcaseEntry.create({ data: { universeId, kind, subjectId, makerId: userId, ...asked, audience: seenBy, ...exact } });
+    : await tx.showcaseEntry.create({ data: { universeId, kind, subjectId, makerId: userId, ...asked, audience: offeredTo, ...exact } });
   // An organiser offering their own work has nobody else to ask
   if (organiser) await place(tx, row, collectionId);
 }

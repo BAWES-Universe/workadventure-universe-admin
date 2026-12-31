@@ -374,6 +374,58 @@ run('Showcase for members', () => {
     await answer(offer(place.id, place.member, id), 'removed');
   });
 
+  it('adds to another members collection exactly the version the maker and the organiser looked at', async () => {
+    const place = await universe();
+    const id = await work(place.member);
+    const entryId = await put(place, place.member, id);
+    const night = await create(place, 'Demo Night');
+    await addVersion(id, 2, 'Star Catcher Two');
+    const choice = (await answer(call({ action: 'candidates', universeId: place.id, collectionId: night }, place.member))).items[0];
+    expect(choice).toMatchObject({ subjectId: id, version: 2 });
+    await answer(offer(place.id, place.member, id, night, { audience: 'members', version: choice.version }));
+    expect((await get(place.id, place.owner)).offered[0].item).toMatchObject({ version: 2, title: 'Star Catcher Two' });
+    await addOffer(place, id);
+    expect((await get(place.id, place.owner)).entries).toMatchObject([{ entryId, version: 2 }]);
+    expect((await get(place.id, place.owner)).collections[0].entryIds).toEqual([entryId]);
+  });
+
+  it('keeps a newer template version waiting where the organiser can see it', async () => {
+    const place = await universe();
+    const brick = await createBrick({ ownerId: place.member.id, name: 'Coach', description: 'Quiz', characterTextureId: 'brick-red', chatInstructions: 'Private', hello: 'Hi' });
+    bots.push(brick.id);
+    const template = await prisma.brickTemplate.create({ data: { makerId: place.member.id, botId: brick.id, versions: { create: { number: 1, name: 'Team coach', contentHash: randomUUID() } } } });
+    subjects.push(template.id);
+    const offerIt = (collectionId?: string) => call({ action: 'offer', universeId: place.id, kind: 'brick_template', subjectId: template.id, ...(collectionId ? { collectionId } : {}) }, place.member);
+    await answer(offerIt());
+    await addOffer(place, template.id);
+    const night = await create(place, 'Demo Night');
+    await prisma.brickTemplateVersion.create({ data: { templateId: template.id, number: 2, name: 'Team coach two', contentHash: randomUUID() } });
+    await prisma.brickTemplate.update({ where: { id: template.id }, data: { currentVersion: 2 } });
+    await answer(offerIt(night));
+    expect((await get(place.id, place.owner)).offered).toMatchObject([{ collectionId: night, item: { version: 2, title: 'Team coach two' } }]);
+    await addOffer(place, template.id);
+    expect((await get(place.id, place.owner)).entries).toMatchObject([{ kind: 'brick_template', version: 2 }]);
+  });
+
+  it('offers to a members collection, at its live version, what is already there for anyone', async () => {
+    const place = await universe(true);
+    const id = await work(place.member, 'Color Catch', true);
+    const entryId = await put(place, place.member, id);
+    const team = await create(place, 'Team only', 'members');
+    await addVersion(id, 2, 'Color Catch draft');
+    const choice = (await answer(call({ action: 'candidates', universeId: place.id, collectionId: team }, place.member))).items[0];
+    expect(choice).toMatchObject({ subjectId: id, version: 1, title: 'Color Catch', onDiscover: true });
+    await answer(offer(place.id, place.member, id, team, { audience: 'members', version: choice.version }));
+    const waiting = (await get(place.id, place.owner)).offered[0].item;
+    expect(waiting).toMatchObject({ version: 1, title: 'Color Catch' });
+    expect(waiting.membersOnly).toBeUndefined();
+    await addOffer(place, id);
+    const view = await get(place.id, place.member);
+    expect(view.entries).toMatchObject([{ entryId, version: 1, title: 'Color Catch' }]);
+    expect(view.collections[0].entryIds).toEqual([entryId]);
+    expect((await get(place.id, null)).entries).toMatchObject([{ entryId, version: 1 }]);
+  });
+
   it('shows a members-only Brick template at its newest version only, and waits for its maker after a newer one', async () => {
     const place = await universe();
     const brick = await createBrick({ ownerId: place.member.id, name: 'Coach', description: 'Quiz', characterTextureId: 'brick-red', chatInstructions: 'Private', hello: 'Hi' });
