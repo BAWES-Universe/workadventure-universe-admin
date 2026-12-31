@@ -6,8 +6,6 @@ import { universeColour } from '@/lib/universe-colour';
 import { stampNameLength } from '@/lib/stamps';
 import { PLAY_ORIGIN } from '@/lib/play-origin';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
-import { shownName } from '@/lib/shown-name';
-import { webLinks } from '@/lib/web-links';
 
 export const dynamic = 'force-dynamic';
 
@@ -39,10 +37,10 @@ async function getProfileData(request: NextRequest, uuid: string, limit: number)
   }
   
   return {
-    // The same name rule as the person's maker page
-    name: shownName(user.name) ?? undefined,
+    name: user.name ?? undefined,
     bio: visitCard?.bio ?? undefined,
-    links: webLinks(visitCard?.links),
+    // Web links only, so an old javascript: or data: address never runs for whoever opens the profile.
+    links: ((visitCard?.links || []) as Array<{ label: string; url: string }>).filter((link) => /^https?:\/\//i.test(link.url)),
     stamps,
   };
 }

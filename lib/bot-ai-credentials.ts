@@ -185,9 +185,7 @@ async function withLimits(bot: BotForCredentials, body: ServedProvider): Promise
     getServerLimits(),
     body.source === 'own-key' ? prisma.botsAiProvider.findUnique({ where: { providerId: body.providerId }, select: { replyLimits: true } }) : null,
   ]);
-  const saved = key?.replyLimits;
-  const ownerSet = !!saved && typeof saved === 'object' && !Array.isArray(saved) && typeof saved.reply === 'number';
-  const limits = servedLimits(key ? keyReplyLimits(key) : server.universeAi, server, bot, ownerSet);
+  const limits = servedLimits(key ? keyReplyLimits(key) : server.universeAi, server, bot);
   return { ...body, maxTokens: limits.replyTokens, limits };
 }
 

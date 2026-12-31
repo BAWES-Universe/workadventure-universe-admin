@@ -41,11 +41,10 @@ const subjectId = Prisma.sql`COALESCE(i."artifact_id", i."brick_template_id")`;
 // PostgreSQL simple full text gives Arabic and English the same token semantics without
 // a language-specific stemmer. A literal fallback also handles a prefix or an unsegmented
 // phrase. Bind the search as data and filter *before* LIMIT, never in a click/analytics URL.
-// ArtifactVersion.summary is a private change request and is never searched. A page's public words are its one-line
-// description (checked with its title); a template's are its description.
+// ArtifactVersion.summary is a private change request. Only templates have public descriptions.
 function searchClause(search: string | undefined, name: Prisma.Sql) {
   if (!search) return Prisma.empty;
-  const document = Prisma.sql`concat_ws(' ', l."shown_title", pv.line, ${name}, sh."label_en", sh."label_ar", array_to_string(sh."aliases", ' '),
+  const document = Prisma.sql`concat_ws(' ', l."shown_title", ${name}, sh."label_en", sh."label_ar", array_to_string(sh."aliases", ' '),
     (SELECT tv."description" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = l."version_number"))`;
   return Prisma.sql`AND (to_tsvector('simple', ${document}) @@ plainto_tsquery('simple', ${search})
     OR strpos(lower(${document}), lower(${search})) > 0)`;

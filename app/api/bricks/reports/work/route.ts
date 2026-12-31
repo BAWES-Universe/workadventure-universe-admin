@@ -32,9 +32,7 @@ export async function POST(request: NextRequest) {
       }
       if (data.action === 'claim') {
         const now = new Date();
-        // `states=2`: a game that can say a fix has no version (a setting). A query, so an older Orbit ignores it
-        const plain = request.nextUrl.searchParams.get('states') === '2';
-        const [diagnostic, notice] = await Promise.all([claimDiagnostic(now), claimFixNotice(data.release, now, plain)]);
+        const [diagnostic, notice] = await Promise.all([claimDiagnostic(now), claimFixNotice(data.release, now)]);
         return json(request, { diagnostic, notice });
       }
       if (data.action === 'event') await acknowledgeDiagnostic(data.key);

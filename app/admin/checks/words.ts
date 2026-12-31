@@ -31,7 +31,7 @@ const en = {
   today: (count: string) => `${count} today.`,
   noneUnsure: 'None unsure',
   unsure: {
-    community: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so ${n === 1 ? 'it was' : 'they were'} listed`,
+    community: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so ${n === 1 ? 'it was' : 'they were'} not listed`,
     voice: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so the speaker was asked`,
   } satisfies Record<JobId, unknown>,
   unsureSecond: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so your second model was asked`,
@@ -196,7 +196,7 @@ const ar: Words = {
   today: (count) => `${count} اليوم.`,
   noneUnsure: 'لا شيء منها غير مؤكد',
   unsure: {
-    community: (_n, count) => `${count} غير مؤكدة، فأُدرِجت`,
+    community: (_n, count) => `${count} غير مؤكدة، فلم تُدرَج`,
     voice: (_n, count) => `${count} غير مؤكدة، فسُئل المتحدّث`,
   },
   unsureSecond: (_n, count) => `${count} غير مؤكدة، فسُئل نموذجك الثاني`,
