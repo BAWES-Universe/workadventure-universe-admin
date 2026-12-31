@@ -2,6 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What Universe keeps for a Brick's computer goes into the books as one level (audit F4): the machine's disk (the provider bills a whole disk for
@@ -41,6 +42,7 @@ export async function recordKeptBytes(input: {
     return await writeLevel(prisma, input);
   } catch (error) {
     console.error('[Computer] Could not write what is kept to the books:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-disk', '[Computer] Could not write what is kept to the books', error);
     return false;
   }
 }

@@ -9,6 +9,8 @@ jest.mock('@/lib/me-route', () => ({
   meOriginAllowed: () => true,
   meRespond: (_request: unknown, body: unknown, status: number) => Response.json(body, { status }),
 }));
+const capture = jest.fn();
+jest.mock('@sentry/nextjs', () => ({ captureException: (...args: unknown[]) => capture(...args) }));
 jest.mock('@/lib/bot-memory-person', () => ({ rememberingOf: jest.fn(async () => ({ id: 'u1' })) }));
 
 import { appsRoute } from '@/lib/me-apps-route';
@@ -25,6 +27,15 @@ describe('the apps route shell', () => {
     expect(answer.status).toBe(500);
     expect(await answer.json()).toEqual({ error: 'Internal server error' });
     expect(run).not.toHaveBeenCalled();
+  });
+
+  it('holds back only repeats of the same operation: one app action failing never hides another', async () => {
+    findUser.mockResolvedValue({ isGuest: false });
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    capture.mockClear();
+    const fail = (what: string) => appsRoute(request(), 'GET', what, async () => { throw Object.assign(new Error('pool'), { code: 'P2024' }); });
+    for (const what of ['listing apps', 'adding an app', 'listing payment pages', 'listing apps']) expect((await fail(what)).status).toBe(500);
+    expect(capture.mock.calls.map((call) => call[1].tags.step)).toEqual(['[Apps] listing apps failed', '[Apps] adding an app failed', '[Apps] listing payment pages failed']);
   });
 });
 

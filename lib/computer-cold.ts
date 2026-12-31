@@ -31,6 +31,7 @@ import {
   verifiedArchives,
   type ArchiveRow,
 } from '@/lib/computer-archives';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Cold storage for Brick computers (a Limits setting, `bricks.coldStorageDays`, says how many idle days). A computer nobody has used for that long is
@@ -171,7 +172,7 @@ async function bookRun(id: string, run: { kind: string; botId: string | null; sc
     basis: cost === null ? 'unknown' : provider.kind === 'real' ? 'measured' : 'estimated',
     sourceRef: `computer_cold_runs:${id}`,
     detail: { kind: run.kind, scratch: run.scratch, outcome },
-  }).catch((error) => console.error('[Computer] Could not record cold storage time:', words(error)));
+  }).catch((error) => { console.error('[Computer] Could not record cold storage time:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not record cold storage time', error); });
 }
 
 /**
@@ -267,6 +268,7 @@ async function proveOnScratch(provider: Cold, archive: ArchiveRow, kind: 'pack' 
       } catch (error) {
         // Left behind: its name says what it is and when it was made, so `removeScratches` finds it
         console.error('[Computer] Could not remove a throwaway computer:', words(error));
+        reportFailure('lib/computer-cold', '[Computer] Could not remove a throwaway computer', error);
       }
     }
   }
@@ -417,7 +419,7 @@ async function runPack(botId: string, provider: Cold, claimId: string): Promise<
         // Recorded as a power operation like every stop of ours (post-0.5.0 B); a stop that could not be recorded is not sent (the proof does not need the machine asleep)
         // Only while this run still holds the claim: one that lost it between the move to `stored` and this write must not record or send a stop (CodeRabbit on #1040)
         const op = await recordStopWhilePacking(botId, ref, claimId).catch(() => null);
-        if (op) await underPowerOp(op, () => provider.stop(ref)).catch((error) => console.error('[Computer] Could not put a computer to sleep during its proof:', words(error)));
+        if (op) await underPowerOp(op, () => provider.stop(ref)).catch((error) => { console.error('[Computer] Could not put a computer to sleep during its proof:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not put a computer to sleep during its proof', error); });
       }));
       row = await prisma.brickComputer.findUniqueOrThrow({ where: { botId } });
     }
@@ -509,7 +511,7 @@ async function runPack(botId: string, provider: Cold, claimId: string): Promise<
       if (cold.count !== 1) return 'busy';
       // The two newest proved copies stay; the plain saved copy is replaced by them
       await pruneArchives(botId, null, now);
-      await provider.deleteSavedCopy?.(botId).catch((error) => console.error('[Computer] Could not delete the old saved copy:', words(error)));
+      await provider.deleteSavedCopy?.(botId).catch((error) => { console.error('[Computer] Could not delete the old saved copy:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not delete the old saved copy', error); });
       await recordKeptBytes({ botId, reason: 'gone', machineBytes: null, copyBytes: await archiveBytes(botId), now });
       return 'packed';
     }
@@ -629,7 +631,7 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
       const noted = await prisma.brickComputer.updateMany({ where: { botId, machine: 'restoring', packStage: 'returning', packClaimId: claimId }, data: { providerRef: made.ref, madeAt: new Date(), packClaimedAt: new Date() } });
       if (noted.count !== 1) {
         // Taken over while the computer was being made: removed only when no other return can hold it (see heldByAnotherReturn)
-        await removeUnlessHeld(cold, botId, claimId, made.ref, false).catch((error) => console.error('[Computer] Could not remove a computer of a return that was taken over:', words(error)));
+        await removeUnlessHeld(cold, botId, claimId, made.ref, false).catch((error) => { console.error('[Computer] Could not remove a computer of a return that was taken over:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not remove a computer of a return that was taken over', error); });
         throw new ColdError('The return was taken over', 'busy');
       }
       let result: RestoreResult;
@@ -667,7 +669,7 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
             if (moved.count !== 1) throw new ReturnTakenOver();
           });
           // The copy that was restored has its files on the computer: it is let go if it was held (a held copy that is not this one stays, and so does the hold on it)
-          await releaseHeld(botId, archive.id).catch((error) => console.error('[Computer] Could not end the hold on a Brick\'s cold copy:', words(error)));
+          await releaseHeld(botId, archive.id).catch((error) => { console.error('[Computer] Could not end the hold on a Brick\'s cold copy:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not end the hold on a Brick\'s cold copy', error); });
           if (at > 0) {
             Sentry.captureMessage('A computer came back from the older copy', { level: 'warning', tags: { area: 'computer', step: 'cold_return' }, extra: { botId, newest: archives[0].id, used: archive.id, reason: lastReason } });
           }
@@ -677,6 +679,7 @@ export async function bringBackFromCold(botId: string, provider: ComputerProvide
           if (error instanceof ReturnTakenOver) throw new ColdError('The return was taken over', 'busy');
           // The write that marks the computer back could not be made: the restored computer is not used and the return ends like one whose computer could not be made ready, with both copies kept
           console.error('[Computer] A return could not be written down:', words(error));
+          reportFailure('lib/computer-cold', '[Computer] A return could not be written down', error);
           threw = true;
           result = { ok: false, reason: words(error), ms: 0 };
         }
@@ -717,6 +720,7 @@ export async function dropColdCopiesIfNewer(botId: string, savedFrom: Date = new
     await pruneArchives(botId, null, new Date(), 0, savedFrom);
   } catch (error) {
     console.error('[Computer] Could not drop old cold copies:', words(error));
+    reportFailure('lib/computer-cold', '[Computer] Could not drop old cold copies', error);
   }
 }
 
@@ -874,6 +878,7 @@ export async function settlePendingProofs(limit: number = SETTLE_BATCH): Promise
       }, rowLockWait());
     } catch (error) {
       console.error('[Computer] Could not settle the proof of a return:', words(error));
+      reportFailure('lib/computer-cold', '[Computer] Could not settle the proof of a return', error);
     }
   }
   return settled;
@@ -944,6 +949,7 @@ async function recover(provider: Cold, now: Date): Promise<{ resumed: number; re
       recovered++;
     } catch (error) {
       console.error('[Computer] Could not clean up after a return that stopped:', words(error));
+      reportFailure('lib/computer-cold', '[Computer] Could not clean up after a return that stopped', error);
     }
   }
   return { resumed, recovered };
@@ -991,14 +997,14 @@ export async function coldStep(provider: ComputerProvider | null, now: Date = ne
   try {
     if (now.getTime() - lastScratchSweep > 30 * MIN) {
       lastScratchSweep = now.getTime();
-      await cold.removeScratches(SCRATCH_MAX_AGE_MS).catch((error) => console.error('[Computer] Could not clear old throwaway computers:', words(error)));
+      await cold.removeScratches(SCRATCH_MAX_AGE_MS).catch((error) => { console.error('[Computer] Could not clear old throwaway computers:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not clear old throwaway computers', error); });
     }
     const done = await recover(cold, now);
     out.resumed = done.resumed;
     out.recovered = done.recovered;
-    await closeInterruptedRuns(cold, now).catch((error) => console.error('[Computer] Could not close cold storage runs that stopped:', words(error)));
-    await bookMissingRuns(cold, now).catch((error) => console.error('[Computer] Could not write cold storage time that was missing:', words(error)));
-    await settleColdLevels(now).catch((error) => console.error('[Computer] Could not write what a cold computer keeps:', words(error)));
+    await closeInterruptedRuns(cold, now).catch((error) => { console.error('[Computer] Could not close cold storage runs that stopped:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not close cold storage runs that stopped', error); });
+    await bookMissingRuns(cold, now).catch((error) => { console.error('[Computer] Could not write cold storage time that was missing:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not write cold storage time that was missing', error); });
+    await settleColdLevels(now).catch((error) => { console.error('[Computer] Could not write what a cold computer keeps:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not write what a cold computer keeps', error); });
     // Old copies that could not be deleted before, and ones left half written
     for (const row of await prisma.computerArchive.findMany({ where: { state: { in: ['superseded', 'failed', 'staging'] } }, distinct: ['botId'], select: { botId: true }, take: 50 })) {
       await pruneArchives(row.botId, null, now);
@@ -1011,11 +1017,11 @@ export async function coldStep(provider: ComputerProvider | null, now: Date = ne
     for (const one of saved) await dropColdCopiesIfNewer(one.bot_id, one.files_save_began_at);
     // Copies of a Brick that no longer has a computer record were left by a pack-away that met its Brick's purge: a Brick that is gone keeps nothing
     const orphans = await prisma.$queryRaw<Array<{ bot_id: string }>>(Prisma.sql`SELECT DISTINCT a."bot_id" FROM "computer_archives" a WHERE NOT EXISTS (SELECT 1 FROM "brick_computers" c WHERE c."bot_id" = a."bot_id") LIMIT 50`);
-    for (const orphan of orphans) await deleteAllArchives(orphan.bot_id).catch((error) => console.error('[Computer] Could not delete the copies of a purged Brick:', words(error)));
+    for (const orphan of orphans) await deleteAllArchives(orphan.bot_id).catch((error) => { console.error('[Computer] Could not delete the copies of a purged Brick:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not delete the copies of a purged Brick', error); });
     // Objects no row points at (a write that stopped after a purge took its row) are found by looking at the bucket itself, now and then
     if (now.getTime() - lastStraySweep > 30 * MIN) {
       lastStraySweep = now.getTime();
-      await removeStrayCopies(now).catch((error) => console.error('[Computer] Could not look for copies no row points at:', words(error)));
+      await removeStrayCopies(now).catch((error) => { console.error('[Computer] Could not look for copies no row points at:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not look for copies no row points at', error); });
     }
     // A deletion that has waited more than a day is not a slow bucket: it is said, with how many and since when, and again every few hours while it lasts
     const waiting = await storageDeletionsWaiting(now).catch(() => null);
@@ -1032,7 +1038,7 @@ export async function coldStep(provider: ComputerProvider | null, now: Date = ne
     // The first proof: cold storage removes a computer for good only once a computer has come back from it (a return that used the newest copy), here, for real.
     // Until then it packs one computer at a time and only a deleted Brick's (nobody is using it, and an Undo brings it back through the same return); after that idle ones
     // follow, as before. Nobody turns this on or off: it opens by itself when the first return has worked.
-    await settlePendingProofs().catch((error) => console.error('[Computer] Could not settle the proofs of returns:', words(error)));
+    await settlePendingProofs().catch((error) => { console.error('[Computer] Could not settle the proofs of returns:', words(error)); reportFailure('lib/computer-cold', '[Computer] Could not settle the proofs of returns', error); });
     const proven = await coldReturnProven();
     for (const botId of await candidates(now, coldStorageDays, proven ? PACK_PER_SWEEP : 1, proven)) {
       const result = await packAway(botId, cold, now);

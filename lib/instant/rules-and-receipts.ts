@@ -3,6 +3,7 @@ import { checkSpend } from '@/lib/spend-rules';
 import { settleReceipt, touchLeaseForRun } from '@/lib/task-receipts';
 import type { InstantHooks, RunInput } from '@/lib/instant/executor';
 import type { InstantOutcome } from '@/lib/instant/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Rules people say in chat and task receipts, attached to the Instant executor's seams (paying spec 3, part O4). The executor does not know
@@ -21,7 +22,7 @@ import type { InstantOutcome } from '@/lib/instant/values';
  */
 export const instantRulesAndReceipts: InstantHooks = {
   async beforeRun(input: RunInput, topMicros: number) {
-    if (input.taskKey) await touchLeaseForRun({ botId: input.botId, personId: input.personId, taskKey: input.taskKey }).catch((error) => console.error('[Instant] A receipt lease was not renewed:', error instanceof Error ? error.message : 'unknown'));
+    if (input.taskKey) await touchLeaseForRun({ botId: input.botId, personId: input.personId, taskKey: input.taskKey }).catch((error) => { console.error('[Instant] A receipt lease was not renewed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/rules-and-receipts', '[Instant] A receipt lease was not renewed', error); });
     const ruled = await checkSpend({ payerPersonId: input.personId, botId: input.botId, taskKey: input.taskKey ?? null, chargeClass: 'apps', amountMicros: Math.max(1, topMicros) });
     return ruled.ok ? null : { refuse: true, words: ruled.words };
   },

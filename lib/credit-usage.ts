@@ -3,6 +3,7 @@ import { ensureIssued } from '@/lib/credit-issue';
 import { usableLots } from '@/lib/credit-store';
 import { monthEnd, type MoneyCategory } from '@/lib/credit-values';
 import { openRequestFor } from '@/lib/meter-requests';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The money part of what a person sees on their Usage page, from the server (paying spec v3, sections 1 and 2b): real numbers from the same
@@ -77,6 +78,7 @@ export async function moneyLine(personId: string, category: MoneyCategory, now: 
     };
   } catch (error) {
     console.error('[Usage] Could not read credit:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/credit-usage', '[Usage] Could not read credit', error);
     return { unavailable: true };
   }
 }
@@ -104,6 +106,7 @@ export async function extraCredit(personId: string, now: Date): Promise<CreditEn
     return out.filter((entry) => entry.availableMicros > 0).sort((a, b) => (a.until ?? '9').localeCompare(b.until ?? '9'));
   } catch (error) {
     console.error('[Usage] Could not read extra credit:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/credit-usage', '[Usage] Could not read extra credit', error);
     return { unavailable: true };
   }
 }
@@ -121,6 +124,7 @@ export async function creditUsage(personId: string, now: Date): Promise<CreditUs
   } catch (error) {
     issueFailed = true;
     console.error('[Usage] Could not issue credit:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/credit-usage', '[Usage] Could not issue credit', error);
   }
   const [apps, credit] = await Promise.all([moneyLine(personId, 'instant_apps', now), extraCredit(personId, now)]);
   // Credit that failed to issue is not "no credit": a read that found nothing after a failed issuing says it cannot tell

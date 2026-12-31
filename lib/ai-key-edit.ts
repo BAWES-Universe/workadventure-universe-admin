@@ -9,6 +9,7 @@ import { clearNotices } from '@/lib/notices';
 import { clearBricksRefusals } from '@/lib/ai-key-refusals';
 import { canCallTools, forgetKeyModels, isRefusedModel, keyModels, lendModels, noToolsWords, slimFacts, toolModels, refusedModels } from '@/lib/ai-key-model-list';
 import { noteAnswered } from '@/lib/ai-key-answered';
+import { reportFailure } from '@/lib/report-failure';
 
 /** The most the second, normal-sized ask of a saved key may take, so the person's save is not left waiting on it. */
 const SECOND_ASK_MS = 20_000;
@@ -289,6 +290,7 @@ export async function editSavedKey(ownerId: string, id: string, input: KeyEditIn
     }
   } catch (error) {
     console.error('[AiKeys] Could not clear the model notices:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/ai-key-edit', '[AiKeys] Could not clear the model notices', error);
   }
   // Only a real reply brings a Down key back. A refused request, a busy provider or no answer proves nothing: the next check decides.
   if (key.downSince && again.ok) await markWorking({ providerId: key.providerId, ownerId });

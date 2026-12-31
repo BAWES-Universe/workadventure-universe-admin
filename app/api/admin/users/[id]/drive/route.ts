@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { getServerLimits } from '@/lib/bot-limits';
 import { driveUsage } from '@/lib/drive-usage';
 import { answerRequests, openRequestFor } from '@/lib/meter-requests';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -34,6 +35,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     return drive ? NextResponse.json(drive) : NextResponse.json({ error: 'Person not found' }, { status: 404 });
   } catch (error) {
     console.error('[Drive] Could not read a person’s space:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/users/[id]/drive', '[Drive] Could not read a person’s space', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -60,6 +62,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     return NextResponse.json(await driveOf(id));
   } catch (error) {
     console.error('[Drive] Could not give space:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/users/[id]/drive', '[Drive] Could not give space', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

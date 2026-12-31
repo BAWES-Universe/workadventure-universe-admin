@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { deleteWithBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { bindWam, lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
+import { reportFailure } from '@/lib/report-failure';
 import {
   configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, keepBuiltAddress, reserveRoomAddress, retireRoomWams, RoomAddressError,
   roomBinding, roomWamAddresses,
@@ -139,6 +140,7 @@ export async function GET(
         }
       } catch (error) {
         console.warn('Could not sync the room WAM address:', error);
+        reportFailure('api/admin/rooms/[id]', 'Could not sync the room WAM address', error);
       }
     }
 
@@ -175,6 +177,7 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching room:', error);
+    reportFailure('api/admin/rooms/[id]', 'Error fetching room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -369,6 +372,7 @@ export async function PATCH(
         if (file && !await storedMapMatches(file.url, mapUrl, token)) updateData.mapUrl = mapUrl;
       } catch (error) {
         console.error('Could not check the saved map:', error);
+        reportFailure('api/admin/rooms/[id]', 'Could not check the saved map', error);
         return NextResponse.json({ error: 'Could not check the saved map. Please try again.' }, { status: 503 });
       }
     }
@@ -513,6 +517,7 @@ export async function PATCH(
         if (cause instanceof RoomAddressError) throw cause;
         const changed = cause instanceof Error && 'code' in cause && cause.code === 'P2025';
         console.error('Could not confirm the room record after saving the map:', cause);
+        reportFailure('api/admin/rooms/[id]', 'Could not confirm the room record after saving the map', cause);
         throw new RoomAddressError(changed ? 409 : 503,
           'Storage accepted the map change, but the room record could not be confirmed. Reload and check the selection before retrying.');
       }
@@ -531,6 +536,7 @@ export async function PATCH(
     }
     if (error instanceof MapSwitchError) {
       console.error('Map switch failed:', error);
+      reportFailure('api/admin/rooms/[id]', 'Map switch failed', error);
       return NextResponse.json({ error: error.message }, { status: 503 });
     }
     if (error instanceof Error && 'code' in error && error.code === 'P2025') {
@@ -553,6 +559,7 @@ export async function PATCH(
       );
     }
     console.error('Error updating room:', error);
+    reportFailure('api/admin/rooms/[id]', 'Error updating room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -666,6 +673,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error deleting room:', error);
+    reportFailure('api/admin/rooms/[id]', 'Error deleting room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

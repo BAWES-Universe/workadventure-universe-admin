@@ -25,6 +25,7 @@ import { openSealedStream, savedCopyKey, sealedInfo } from '@/lib/agent37/saved-
 import { contentHoldsSecret, profileFolderOf, shownPath } from '@/lib/computer-file-secrets';
 import { readTar } from '@/lib/tar-reader';
 import { ZipStream } from '@/lib/zip-stream';
+import { reportFailure } from '@/lib/report-failure';
 
 /** A copy to read: `version` names exactly these bytes. */
 export interface Copy {
@@ -541,6 +542,7 @@ export function zipStream(copy: Copy, files: IndexedFile[], folder: string): Rea
     await zip.finish();
   })().catch((error) => {
     console.error('[Computer] A folder could not be sent:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-browse', '[Computer] A folder could not be sent', error);
     // A zip that stops here has no directory at its end: it does not open, and the download shows as failed
     out.destroy(error instanceof Error ? error : new Error('failed'));
   });

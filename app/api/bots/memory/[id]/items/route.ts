@@ -6,6 +6,7 @@ import { corsHeaders } from '@/lib/cors';
 import { adoptEmailRows, forgetItemKey } from '@/lib/bot-memory-person';
 import { MEMORY_ITEM_KINDS } from '@/lib/bot-memory-items';
 import { storedPlayerId } from '@/lib/player-id';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -40,7 +41,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!parsed.success) return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues }, { status: 400, headers: corsHeaders(request) });
     const now = Date.now();
     const at = parsed.data.at === undefined ? undefined : new Date(Math.min(now, parsed.data.at));
-    const failed = (error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown');
+    const failed = (error: unknown) => {
+      console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('api/bots/memory/[id]/items', 'Error moving earlier memory to the saved id', error);
+    };
     let unmoved: unknown;
     await adoptEmailRows(botId).catch((error: unknown) => (unmoved = error));
     // Kept even where the rows could not move, so nothing puts the thing back before the bot server says it again

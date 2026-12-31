@@ -75,6 +75,7 @@ import {
   sameHash,
 } from '@/lib/artifact-pass';
 import { withLinkOpener } from '@/lib/page-links';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Live artifacts (game #1422, Orbit #622): the list of what bots made for people, the versions of each, and who may
@@ -527,7 +528,7 @@ export async function storing<T>(
   // Written down first: if this cannot be, nothing has been stored and nothing is left behind
   if (team) await prisma.libraryPendingFile.createMany({ data: keys.map((key) => ({ key, notBefore: new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS) })), skipDuplicates: true });
   // A row left behind costs nothing: the pass that removes old files finds a file a version names and drops the row
-  const unlist = () => (team ? prisma.libraryPendingFile.deleteMany({ where: { key: { in: keys } } }).then(() => undefined, (listing: unknown) => console.error('Could not clear the list of a team copy’s new files:', fileTag(fileKey), failureCode(listing))) : Promise.resolve());
+  const unlist = () => (team ? prisma.libraryPendingFile.deleteMany({ where: { key: { in: keys } } }).then(() => undefined, (listing: unknown) => { console.error('Could not clear the list of a team copy’s new files:', fileTag(fileKey), failureCode(listing)); reportFailure('lib/artifact-service', 'Could not clear the list of a team copy’s new files', listing); }) : Promise.resolve());
   let writing = false;
   let done: T;
   try {
@@ -556,6 +557,7 @@ export async function storing<T>(
         // Nobody can tell yet: the files stay, and their rows (written before anything was stored) bring them back to be looked at after
         // UNKNOWN_OUTCOME_WAIT_MS, when a write that was going to land has landed
         console.error('Could not tell whether a write landed, so its files are kept for now:', fileTag(fileKey));
+        reportFailure('lib/artifact-service', 'Could not tell whether a write landed, so its files are kept for now');
       }
       if (landed === true) await unlist();
       // The write landed, or nobody can tell: the files stay
@@ -569,7 +571,7 @@ export async function storing<T>(
       if (!neverNamed || team) return;
       await prisma.artifactRetiredFile
         .createMany({ data: keys.map((key) => ({ key })), skipDuplicates: true })
-        .catch((listing: unknown) => console.error('Could not list files that no write names:', fileTag(fileKey), failureCode(listing)));
+        .catch((listing: unknown) => { console.error('Could not list files that no write names:', fileTag(fileKey), failureCode(listing)); reportFailure('lib/artifact-service', 'Could not list files that no write names', listing); });
     });
     if (removed) await unlist();
     throw error;
@@ -626,7 +628,7 @@ export async function makeArtifact(input: MakeInput, ctx: Context = defaultConte
       include: { ...ARTIFACT_INCLUDE, versions: true },
     }),
   );
-  await pruneExpired(ctx).catch((error) => console.error('Could not clear expired artifacts:', error));
+  await pruneExpired(ctx).catch((error) => { console.error('Could not clear expired artifacts:', error); reportFailure('lib/artifact-service', 'Could not clear expired artifacts', error); });
   return { artifact: viewOf(artifact), version: botVersionView(artifact.versions[0]), hidden };
 }
 
@@ -848,7 +850,7 @@ async function changeInACopy(
       });
     }),
   );
-  await pruneExpired(ctx).catch((error) => console.error('Could not clear expired artifacts:', error));
+  await pruneExpired(ctx).catch((error) => { console.error('Could not clear expired artifacts:', error); reportFailure('lib/artifact-service', 'Could not clear expired artifacts', error); });
   return { artifact: viewOf(created), version: botVersionView(created.versions[0]), hidden: call.hidden };
 }
 
@@ -1250,7 +1252,7 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
     if (artifact.publishedVersion === null && !linkFollowsLatest(artifact)) {
       await closeOldAddresses(artifact.id, ctx).catch((error) => {
         // A bucket that refused is already logged (and kept for the next tidy-up); anything else is, so a database fault is not lost
-        if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) console.error('Could not retry the old files of an unpublished artifact:', error instanceof Error ? error.message : 'unknown');
+        if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) { console.error('Could not retry the old files of an unpublished artifact:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/artifact-service', 'Could not retry the old files of an unpublished artifact', error); }
       });
       return { artifact: viewOf(artifact) };
     }
@@ -1431,7 +1433,7 @@ async function moveFiles(
   }
   await closeOldAddresses(artifact.id, ctx);
   // And whatever the bucket would not let go of before, for other artifacts
-  await retireFiles(ctx).catch((error) => console.error('Could not remove old files of private artifacts:', error instanceof Error ? error.message : 'unknown'));
+  await retireFiles(ctx).catch((error) => { console.error('Could not remove old files of private artifacts:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/artifact-service', 'Could not remove old files of private artifacts', error); });
 }
 
 /**
@@ -1523,7 +1525,7 @@ export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_
     const named = await namedByTeamCopies(rows.map((row) => row.key));
     // Its row is of no use while a version names it (the file must stay): dropped, so rows like these can never fill the front of the queue.
     // Checked again by the statement itself: a version deleted a moment ago has had its row renewed by the trigger, and that one stays
-    if (named.size > 0) await forgetNamedRows([...named]).catch((error: unknown) => console.error('Could not drop the rows of files a team copy still names:', failureCode(error)));
+    if (named.size > 0) await forgetNamedRows([...named]).catch((error: unknown) => { console.error('Could not drop the rows of files a team copy still names:', failureCode(error)); reportFailure('lib/artifact-service', 'Could not drop the rows of files a team copy still names', error); });
     const keys = rows.map((row) => row.key).filter((key) => !named.has(key));
     const pending = await prisma.libraryPendingFile.findMany({ where: { notBefore: { lte: ctx.now } }, orderBy: { notBefore: 'asc' }, take: RETIRE_BATCH });
     const pendingNamed = await namedByTeamCopies(pending.map((row) => row.key));
@@ -1536,6 +1538,7 @@ export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_
     } catch (error) {
       // Never the bucket's own words: it names the first file it refused, and a deleted team copy's key is the public address of its file
       console.error('Could not remove the old files of a private artifact, will try again:', failureCode(error), `${keys.length + pendingKeys.length} file(s)`);
+      reportFailure('lib/artifact-service', 'Could not remove the old files of a private artifact, will try again', error);
       return;
     }
     if (keys.length > 0) await prisma.artifactRetiredFile.deleteMany({ where: { key: { in: keys } } });
@@ -1956,6 +1959,7 @@ export async function removeFiles(ctx: Context, keys: string[]): Promise<void> {
     // Another pass may have failed meanwhile and left its own files here: keep both
     unremovedKeys = [...new Set([...unremovedKeys, ...all])].slice(0, MAX_UNREMOVED_KEYS);
     console.error('Could not remove the files of expired artifacts, will try again:', error);
+    reportFailure('lib/artifact-service', 'Could not remove the files of expired artifacts, will try again', error);
   }
 }
 
@@ -1991,7 +1995,7 @@ function pruneSometimes(ctx: Context): void {
   const at = ctx.now.getTime();
   if (at - lastPruneAt < PRUNE_EVERY_MS) return;
   lastPruneAt = at;
-  void pruneExpired(ctx).catch((error) => console.error('Could not clear expired artifacts:', error));
+  void pruneExpired(ctx).catch((error) => { console.error('Could not clear expired artifacts:', error); reportFailure('lib/artifact-service', 'Could not clear expired artifacts', error); });
 }
 
 /** The artifacts a signed-in person owns, the most recently changed first. A guest owns none. */

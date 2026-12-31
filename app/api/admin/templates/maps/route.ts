@@ -6,6 +6,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { z } from 'zod';
 import { moveTempPreviewImage } from '@/lib/s3-upload';
+import { reportFailure } from '@/lib/report-failure';
 
 const createMapSchema = z.object({
   templateId: z.string().uuid(),
@@ -78,6 +79,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ maps });
   } catch (error) {
     console.error('Error fetching maps:', error);
+    reportFailure('api/admin/templates/maps', 'Error fetching maps', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -169,6 +171,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json(updatedMap, { status: 201 });
       } catch (error) {
         console.error('Error moving temp preview image after map creation:', error);
+        reportFailure('api/admin/templates/maps', 'Error moving temp preview image after map creation', error);
         // Continue with original URL if move fails
       }
     }
@@ -182,6 +185,7 @@ export async function POST(request: NextRequest) {
       );
     }
     console.error('Error creating map:', error);
+    reportFailure('api/admin/templates/maps', 'Error creating map', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

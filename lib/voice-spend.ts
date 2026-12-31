@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { countMonth, settleMonth } from '@/lib/decisions/month-spend';
 import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import { VOICE_CALLS_PER_MINUTE } from '@/lib/meter-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The books of the voice check, and its one bug guard. No money limit: a check never runs out. `voiceCallsPerMinute` in the meter settings
@@ -52,6 +53,7 @@ export async function reserveVoiceCall(
   } catch (error) {
     // The lock or the books did not answer in time: nothing is called, never let through unchecked
     console.error('[VoiceSpend] Could not book the call:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/voice-spend', '[VoiceSpend] Could not book the call', error);
     return { status: 'busy' };
   }
 }

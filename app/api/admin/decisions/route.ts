@@ -5,6 +5,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { PRIVATE, decisionChange } from '@/lib/decisions/admin-request';
 import { TERMS_CHECKED } from '@/lib/decisions/companies';
 import { DecisionConfigError } from '@/lib/decisions/config';
+import { reportFailure } from '@/lib/report-failure';
 import { ConnectionError } from '@/lib/decisions/connections';
 import { decisionConfig } from '@/lib/decisions';
 import { decisionScreen } from '@/lib/decisions/screen';
@@ -24,6 +25,7 @@ export async function GET(request: NextRequest) {
   } catch (error) {
     if (error instanceof DecisionConfigError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     console.error('[Decisions] slot_read_failed');
+    reportFailure('api/admin/decisions', '[Decisions] Could not list the slots', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -64,6 +66,7 @@ export async function POST(request: NextRequest) {
     if (error instanceof DecisionConfigError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     // Never the exception: it can quote a request, which carries a key
     console.error('[Decisions] change_failed', { action: body.action });
+    reportFailure('api/admin/decisions', `[Decisions] change_failed (${body.action})`, error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

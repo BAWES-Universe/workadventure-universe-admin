@@ -5,6 +5,7 @@ import { getBrickLimits } from '@/lib/bot-limits';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Other people asking a Brick for a job from its owner's app (game #2006, mock Part 17, plan F4.3 and H3 change 3). Written once
@@ -267,6 +268,7 @@ async function tellOwnerOfLimit(input: { shareId: string; ownerId: string; conne
     return { matrixUserId: owner.matrixChatId, appName: input.appName, botName: input.botName, limit: input.limit, connectionId: input.connectionId, day };
   } catch (error) {
     console.error('[AppShare] Could not tell the owner about the limit:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-share', '[AppShare] Could not tell the owner about the limit', error);
     return undefined;
   }
 }

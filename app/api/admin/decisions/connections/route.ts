@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { PRIVATE, decisionChange } from '@/lib/decisions/admin-request';
 import { COMPANY_IDS } from '@/lib/decisions/companies';
 import { ConnectionError, listModels, removeConnection } from '@/lib/decisions/connections';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -30,6 +31,7 @@ export async function POST(request: NextRequest) {
     if (error instanceof ConnectionError) return NextResponse.json({ code: error.code, error: error.code }, { status: error.status });
     // Never the exception: it can quote the request, which carries the key
     console.error('[Decisions] connection_change_failed', { action: body.action });
+    reportFailure('api/admin/decisions/connections', '[Decisions] connection_change_failed', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

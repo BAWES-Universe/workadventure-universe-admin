@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { isAppKey } from '@/lib/provider-apps/key';
 import { namesOf } from '@/lib/provider-apps/resolve';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Brick reports (mock "Brick reports inbox"): when a Brick can't do something, a tool or App fails, someone corrects it, or it has an idea,
@@ -762,6 +763,7 @@ async function appNamesOf(rows: Array<{ operation: string }>): Promise<Map<strin
     if (rest.length > 0) for (const [key, name] of await namesOf(rest)) names.set(key, cutName(name));
   } catch {
     console.error('[Brick reports] Could not name the Apps');
+    reportFailure('lib/brick-reports', '[Brick reports] Could not name the Apps');
   }
   return names;
 }

@@ -6,9 +6,11 @@ import { UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { readUsagePriceFacts } from '@/lib/ai-usage-cost';
 import { readUsageChannel, resolveUsagePerson } from '@/lib/usage-person';
 import { recordModelCall } from '@/lib/meter';
+import { readFailureFacts } from '@/lib/ai-failure';
 import { runOfBrick } from '@/lib/brick-items';
 import { workUsage } from '@/lib/brick-work-usage';
 import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * POST /api/bots/ai-usage
@@ -105,6 +107,7 @@ export async function POST(request: NextRequest) {
           if (ownerId) person = { personId: ownerId, guest: false };
         } catch (err) {
           console.error('Error looking up whose Brick made a task call:', err);
+          reportFailure('api/bots/ai-usage', 'Error looking up whose Brick made a task call', err);
         }
       }
       const data = {
@@ -118,6 +121,8 @@ export async function POST(request: NextRequest) {
         ...(facts ?? {}),
         latency,
         error,
+        // Why it failed and on which model (lib/ai-failure.ts)
+        ...readFailureFacts(body),
         timestamp: timestamp ? new Date(timestamp) : new Date(),
         // Who talked (as the bot server knows them) and whose key paid; the key's owner comes from the provider row, never from the request
         talkedUserId: talked,
@@ -156,6 +161,7 @@ export async function POST(request: NextRequest) {
           // came after the first write was committed (the answer to the commit was lost), this write meets the row's report key and answers with
           // the row that is there: the reply is in the counts once, exactly, whether or not anything could be looked up.
           console.error('Could not write a reply row under the speech lock, writing it without:', err);
+          reportFailure('api/bots/ai-usage', 'Could not write a reply row under the speech lock, writing it without', err);
         }
       }
       try {
@@ -201,7 +207,11 @@ export async function POST(request: NextRequest) {
       const receipt = await saving;
       if (!receipt || receipt.conflict) throw new Error('Work usage was not recorded');
     } else {
-      void saving.catch((err) => console.error('Error tracking AI usage:', err));
+      // Log it and report it, but don't block the response
+      void saving.catch((err) => {
+        console.error('Error tracking AI usage:', err);
+        reportFailure('api/bots/ai-usage', 'Error tracking AI usage', err);
+      });
     }
 
     return NextResponse.json({
@@ -217,11 +227,13 @@ export async function POST(request: NextRequest) {
 
     if (workCall) {
       console.error('Could not record work usage');
+      reportFailure('api/bots/ai-usage', 'Could not record work usage', error);
       return NextResponse.json({ error: 'Could not save usage' }, { status: 503 });
     }
     // For other errors, still return success (fire-and-forget)
     // Log the error but don't fail the request
     console.error('Error in usage tracking endpoint:', error);
+    reportFailure('api/bots/ai-usage', 'Error in usage tracking endpoint', error);
     return NextResponse.json({
       status: 'tracked', // Return success even on error (fire-and-forget)
     });

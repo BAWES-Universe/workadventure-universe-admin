@@ -4,6 +4,7 @@ import { changeReadyMadeApps, forgetOverrides, readOverrides } from '@/lib/app-a
 import { markAsksReady } from '@/lib/provider-apps/asks';
 import { providerDetail } from '@/lib/provider-apps/detail';
 import { resolveApp } from '@/lib/provider-apps/resolve';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A super admin's one-time sign-in setup for an App that has no managed sign-in (an App whose developer page gives a client id and a
@@ -54,6 +55,7 @@ export async function auditSetup(appKey: string, userId: string, action: 'setup_
     await prisma.appSetupAudit.create({ data: { appKey, userId, action } });
   } catch (error) {
     console.error('[AppSetup] Could not write the audit line:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/provider-apps/setup', '[AppSetup] Could not write the audit line', error);
   }
 }
 
@@ -67,6 +69,7 @@ async function tellAskers(key: string): Promise<{ readyFor: number; readyPending
     return { readyFor: await markAsksReady(key) };
   } catch (error) {
     console.error('[AppSetup] The setup is saved, but the people who asked could not be marked ready yet:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/provider-apps/setup', '[AppSetup] The setup is saved, but the people who asked could not be marked rea…', error);
     return { readyFor: 0, readyPending: true };
   }
 }

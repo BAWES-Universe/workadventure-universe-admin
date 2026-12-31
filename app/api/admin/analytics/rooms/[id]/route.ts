@@ -5,6 +5,7 @@ import { withWokas } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { utcHourBucketsFor } from '@/lib/analytics-hours';
 import { viewerWasLast } from '@/lib/analytics-viewer';
+import { reportFailure } from '@/lib/report-failure';
 
 export async function GET(
   request: NextRequest,
@@ -155,6 +156,7 @@ export async function GET(
     });
   } catch (error) {
     console.error('Error fetching room analytics:', error);
+    reportFailure('api/admin/analytics/rooms/[id]', 'Error fetching room analytics', error);
     return NextResponse.json(
       { error: 'Failed to fetch room analytics' },
       { status: 500 }

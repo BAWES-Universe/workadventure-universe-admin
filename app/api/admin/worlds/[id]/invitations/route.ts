@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
+import { reportFailure } from '@/lib/report-failure';
 
 // Helper function to check if user can manage world members
 async function canManageWorldMembers(worldId: string, userId: string): Promise<boolean> {
@@ -91,6 +92,7 @@ export async function GET(
     });
   } catch (error) {
     console.error('Error fetching world invitations:', error);
+    reportFailure('api/admin/worlds/[id]/invitations', 'Error fetching world invitations', error);
     return NextResponse.json(
       { error: 'Failed to fetch invitations' },
       { status: 500 }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/templates/categories/[slug]
 // Public endpoint - no authentication required
@@ -45,6 +46,7 @@ export async function GET(
     return NextResponse.json({ category });
   } catch (error) {
     console.error('Error fetching category:', error);
+    reportFailure('api/templates/categories/[slug]', 'Error fetching category', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

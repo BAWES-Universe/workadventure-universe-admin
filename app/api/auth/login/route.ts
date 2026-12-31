@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { exchangeOidcAccessToken, SessionExchangeError } from '@/lib/oidc-session-exchange';
 import { resolveExpectedLoginOrigin } from '@/lib/auth';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -54,6 +55,7 @@ export async function POST(request: NextRequest) {
     if (error instanceof SyntaxError) return response({ error: 'Invalid JSON body' }, 400);
     if (error instanceof SessionExchangeError) return response({ error: error.message }, error.status);
     console.error('[Login] Session exchange failed:', error);
+    reportFailure('api/auth/login', '[Login] Session exchange failed', error);
     return response({ error: 'Internal server error' }, 500);
   }
 }

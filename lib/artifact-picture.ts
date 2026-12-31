@@ -11,6 +11,7 @@ import { drawingPolicy } from '@/lib/artifact-pass';
 import type { ArtifactKind, MediaFile } from '@/lib/artifacts';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
 import { prisma } from '@/lib/db';
+import { reportFailure } from '@/lib/report-failure';
 
 /** What `pictureKeyFor` makes, and nothing else in an artifact's folder does. */
 export const PICTURE_KEY = /^artifacts\/[^/]+\/card-[0-9a-f]{32}\.webp$/;
@@ -268,6 +269,7 @@ export function ensurePicture(files: ArtifactFiles, fileKey: string, kind: Artif
       }
       // Never the file's key: it is the address the page is served from
       console.error('Could not picture a page for its card:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/artifact-picture', 'Could not picture a page for its card', error);
       return false;
     })
     .then((has) => {

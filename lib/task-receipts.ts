@@ -35,6 +35,7 @@ import {
 import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, outcomeNote, outcomeTextOf, type NoteFacts } from '@/lib/task-receipt-words';
 import { isOver } from '@/lib/computer-values';
 import { isUnconfirmedRun } from '@/lib/instant/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * One receipt per task (paying spec 3, part O4): the Activity list on the Usage page. A line for each task, and on tap what it used
@@ -475,6 +476,7 @@ export async function settleCheckingReceipts(limit: number, now: Date = new Date
   for (const row of rows) {
     const state = await settleReceipt(row, now, unwatchedBefore).catch((error) => {
       console.error('[Receipts] Could not settle a receipt:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/task-receipts', '[Receipts] Could not settle a receipt', error);
       return null;
     });
     if (state && state !== 'checking' && state !== 'running') settled += 1;

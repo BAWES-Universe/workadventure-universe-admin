@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireSession } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
+import { reportFailure } from '@/lib/report-failure';
 
 // POST /api/admin/rooms/[id]/favorite
 // Toggle favorite status for the current user
@@ -77,6 +78,7 @@ export async function POST(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error toggling favorite:', error);
+    reportFailure('api/admin/rooms/[id]/favorite', 'Error toggling favorite', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

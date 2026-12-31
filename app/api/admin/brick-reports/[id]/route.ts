@@ -5,6 +5,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { VERSION, issuePreview } from '@/lib/report-codes';
 import { verifiedReportIssue } from '@/lib/report-issue';
 import { reportProblem, setReportState } from '@/lib/brick-reports';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -21,8 +22,9 @@ export async function GET(request: NextRequest, { params }: Params) {
     const problem = await reportProblem(id);
     if (!problem) return NextResponse.json({ error: 'Not found' }, { status: 404 });
     return NextResponse.json(problem, { headers: { 'Cache-Control': 'no-store' } });
-  } catch {
+  } catch (error) {
     console.error('[Brick reports] read_failed');
+    reportFailure('api/admin/brick-reports/[id]', '[Brick reports] Could not read a problem', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -67,8 +69,9 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     const evidence = patch.state === 'fixed' ? (release ? { release, ...(patch.since ? { since: new Date(patch.since) } : {}) } : undefined) : patch.state === 'working' && !earlier ? { issue: patch.issue } : undefined;
     if (!(await setReportState(id, patch.state, new Date(), evidence, earlier))) return NextResponse.json({ error: 'Not found' }, { status: 404 });
     return NextResponse.json({ state: body.data.state });
-  } catch {
+  } catch (error) {
     console.error('[Brick reports] Could not move a problem');
+    reportFailure('api/admin/brick-reports/[id]', '[Brick reports] Could not move a problem', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

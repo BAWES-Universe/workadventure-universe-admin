@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireSession } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/admin/stars/rooms
 // Fetch all starred rooms for the current user
@@ -95,6 +96,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching starred rooms:', error);
+    reportFailure('api/admin/stars/rooms', 'Error fetching starred rooms', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

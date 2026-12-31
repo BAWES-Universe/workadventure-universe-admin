@@ -5,6 +5,7 @@ import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { loadVoiceKeyModels } from '@/lib/voice-key-check';
 import { isOwnSpeechAdapter, loadOwnSpeechServer } from '@/lib/voice-own-server';
 import { voiceKeyCompanies } from '@/lib/voice-keys';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -52,6 +53,7 @@ export async function POST(request: NextRequest) {
     return respond(request, { ok: true, models: result.models, ...(result.typed ? { typed: true } : {}) });
   } catch (error) {
     console.error('[VoiceKeys] Load models failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/voice-keys/check', '[VoiceKeys] Load models failed', error);
     return respond(request, { error: 'Something went wrong on our side. Try again.' }, 500);
   }
 }

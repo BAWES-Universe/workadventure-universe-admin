@@ -8,6 +8,7 @@ import { logoPath, type DirectoryApp } from '@/lib/provider-apps/directory';
 import { resolveApp } from '@/lib/provider-apps/resolve';
 import { forgetAfterRefresh } from '@/lib/provider-apps/refresh';
 import type { Connect } from '@/lib/provider-apps/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * One App's page: its card, what it can do under the four headings (from the list Universe already keeps, lib/app-actions: never waited
@@ -61,6 +62,7 @@ export async function providerDetail(key: string): Promise<ProviderAppDetail | n
       })
       .catch((error: unknown) => {
         console.error('[ProviderApps] Could not read how an App signs in:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/provider-apps/detail', '[ProviderApps] Could not read how an App signs in', error);
         return null;
       })
       .finally(() => {

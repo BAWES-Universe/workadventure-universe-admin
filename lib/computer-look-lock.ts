@@ -1,5 +1,6 @@
 import { Client } from 'pg';
 import { prisma } from '@/lib/db';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Who is at a Brick's computer, told to every server through the database (a release runs two for a while). Two marks, each a shared advisory lock:
@@ -155,6 +156,7 @@ function sync(): Promise<void> {
   const step = steps.then(agree);
   steps = step.catch((error) => {
     console.error('[Computer] Could not mark a look:', said(error));
+    reportFailure('lib/computer-look-lock', '[Computer] Could not mark a look', error);
     soon();
   });
   return step;

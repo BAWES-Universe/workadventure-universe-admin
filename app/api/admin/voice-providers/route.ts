@@ -4,6 +4,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { VoiceProviderRefused, createVoiceProvider, createVoiceProviderSchema, listVoiceProviders, voiceProviderBotCounts, voiceProviderView } from '@/lib/voice-providers';
 import { prisma } from '@/lib/db';
 import { discoverVoiceModels } from '@/lib/voice-discovery';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -22,6 +23,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ providers: rows.map((row) => ({ ...voiceProviderView(row), bots: counts.get(row.id) ?? { recognition: 0, speech: 0, total: 0 } })) });
   } catch (error) {
     console.error('[VoiceProviders] Could not list the providers:', error);
+    reportFailure('api/admin/voice-providers', '[VoiceProviders] Could not list the providers', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -41,6 +43,7 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     if (error instanceof VoiceProviderRefused) return NextResponse.json({ error: error.message }, { status: error.status });
     console.error('[VoiceProviders] Could not add the provider:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/voice-providers', '[VoiceProviders] Could not add the provider', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

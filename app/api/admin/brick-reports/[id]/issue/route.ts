@@ -6,6 +6,7 @@ import { prisma } from '@/lib/db';
 import { issuePreview } from '@/lib/report-codes';
 import { createReportIssue } from '@/lib/report-issue';
 import { reportProblem, setReportState } from '@/lib/brick-reports';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -58,6 +59,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     );
   } catch {
     console.error('[Brick reports] Could not open an issue');
+    reportFailure('api/admin/brick-reports/[id]/issue', '[Brick reports] Could not open an issue');
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

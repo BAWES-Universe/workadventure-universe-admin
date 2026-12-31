@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import type { Capabilities } from '@/types/workadventure';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/capabilities
@@ -25,6 +26,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(capabilities);
   } catch (error) {
     console.error('Error in /api/capabilities:', error);
+    reportFailure('api/capabilities', 'Error in /api/capabilities', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

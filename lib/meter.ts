@@ -3,6 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { readMeterSettings, MEMBER_ALLOWANCE_LATER_KEY, basisOfCall, personKeyOf, type MeterEventInput, type MeterSettings } from '@/lib/meter-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The meter's books (game #1998, Brick 7), written. Every writer goes through `recordMeterEvent`: the one write path, once
@@ -20,6 +21,7 @@ export async function getMeterSettings(db: Pick<typeof prisma, 'appSetting'> = p
     return readMeterSettings(row?.value);
   } catch (error) {
     console.error('[Meter] Could not read the settings:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/meter', '[Meter] Could not read the settings', error);
     return readMeterSettings(null);
   }
 }
@@ -256,6 +258,7 @@ export async function recordModelCall(facts: ModelCallFacts, db: Db & Pick<typeo
     return recorded;
   } catch (error) {
     console.error('[Meter] Could not record a model call:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/meter', '[Meter] Could not record a model call', error);
     return null;
   }
 }

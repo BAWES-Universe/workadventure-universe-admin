@@ -5,6 +5,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { withWokas } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { BAN_DURATIONS, banEndsAt, canModerateWorld, playerNames, sendOutOfWorld, type BanDuration } from '@/lib/moderation';
+import { reportFailure } from '@/lib/report-failure';
 
 /** The longest reason an admin can give a banned player. */
 const MAX_REASON = 200;
@@ -137,6 +138,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     });
   } catch (error) {
     console.error('Error in GET /api/admin/worlds/[id]/safety:', error);
+    reportFailure('api/admin/worlds/[id]/safety', 'Error in GET /api/admin/worlds/[id]/safety', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -232,6 +234,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     return NextResponse.json({ ok: true });
   } catch (error) {
     console.error('Error in POST /api/admin/worlds/[id]/safety:', error);
+    reportFailure('api/admin/worlds/[id]/safety', 'Error in POST /api/admin/worlds/[id]/safety', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

@@ -7,6 +7,7 @@ import { lendModels, servedModel } from '@/lib/ai-key-model-list';
 import { keyConfigStillCurrent } from '@/lib/ai-key-refusals';
 
 type KeyAsChecked = Parameters<typeof keyConfigStillCurrent>[0];
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Lending a personal AI key to a universe (#374). A person may lend a key where they have Manage bots: the universe's
@@ -184,6 +185,7 @@ export async function moveBotsOffKey(
       });
     } catch (error) {
       console.error('[AiKeys] Could not tell the universe owner:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/ai-key-lend', '[AiKeys] Could not tell the universe owner (moving Bricks off a key)', error);
     }
   }
   return { count: movedBots.length, universes };
@@ -258,6 +260,7 @@ export async function moveBotsToAllowedModel(
       });
     } catch (error) {
       console.error('[AiKeys] Could not tell the universe owner:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/ai-key-lend', '[AiKeys] Could not tell the universe owner (moving Bricks to an allowed model)', error);
     }
   }
   return { count: moved.length };

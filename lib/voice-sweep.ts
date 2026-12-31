@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Takes the voice check's decision log rows that are older than the window a super admin chose (`voiceLogKeepDays` in the meter settings).
@@ -39,6 +40,7 @@ export function startVoiceSweep(run: () => Promise<unknown> = () => pruneVoiceLo
         await run();
       } catch (error) {
         console.error('[Voice] Could not prune the decision log:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/voice-sweep', '[Voice] Could not prune the decision log', error);
       } finally {
         running = false;
       }

@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { buildLiveView, fetchPresenceSnapshot } from '@/lib/live-presence';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -25,6 +26,7 @@ export async function GET(request: NextRequest) {
     return respond(request, view);
   } catch (error) {
     console.error('[Live] Could not build the view:', error);
+    reportFailure('api/live', '[Live] Could not build the view', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireSuperAdminSession } from '@/lib/auth'
 import { prisma } from '@/lib/db'
+import { reportFailure } from '@/lib/report-failure';
 
 export async function GET(request: NextRequest) {
   try {
@@ -42,6 +43,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
     }
     console.error('Error in /api/admin/texture-usage:', error)
+    reportFailure('api/admin/texture-usage', 'Error in /api/admin/texture-usage', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }

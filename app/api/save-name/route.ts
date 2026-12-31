@@ -12,6 +12,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireAuth } from '@/lib/auth'
 import { prisma } from '@/lib/db'
+import { reportFailure } from '@/lib/report-failure';
 
 export async function POST(request: NextRequest) {
   try {
@@ -52,6 +53,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
     console.error('Error in /api/save-name:', error)
+    reportFailure('api/save-name', 'Error in /api/save-name', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }

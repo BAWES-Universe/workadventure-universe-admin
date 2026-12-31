@@ -4,6 +4,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { getMeterSettings, saveMeterSettings } from '@/lib/meter';
 import { METER_RANGES, checkMeterSettings, missingSettings } from '@/lib/meter-values';
 import { rolloutThisMonth } from '@/lib/credit-funding';
+import { reportFailure } from '@/lib/report-failure';
 
 /** This month against the rollout budget, for its row; null when it cannot be read (the row then says nothing about it). */
 async function rollout() {
@@ -11,6 +12,7 @@ async function rollout() {
     return await rolloutThisMonth();
   } catch (error) {
     console.error('[Meter] Could not read this month against the rollout budget:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/meter-settings', '[Meter] Could not read this month against the rollout budget', error);
     return null;
   }
 }
@@ -30,6 +32,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ settings, missing: missingSettings(settings), ranges: METER_RANGES, rollout: await rollout() });
   } catch (error) {
     console.error('[Meter] Could not read the settings:', error);
+    reportFailure('api/admin/meter-settings', '[Meter] Could not read the settings', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -51,6 +54,7 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({ settings, missing: missingSettings(settings), ranges: METER_RANGES, rollout: await rollout() });
   } catch (error) {
     console.error('[Meter] Could not save the settings:', error);
+    reportFailure('api/admin/meter-settings', '[Meter] Could not save the settings', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

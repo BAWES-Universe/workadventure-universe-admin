@@ -7,6 +7,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 import type { SessionUser } from '@/lib/auth-session';
+import { reportFailure } from '@/lib/report-failure';
 
 export interface UniverseRoomDescription {
   name: string;
@@ -151,6 +152,7 @@ export async function GET(request: NextRequest) {
     }
 
     console.error('Error in /api/room/sameUniverse:', error);
+    reportFailure('api/room/sameUniverse', 'Error in /api/room/sameUniverse', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

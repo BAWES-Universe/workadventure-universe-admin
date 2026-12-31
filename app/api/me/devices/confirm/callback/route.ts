@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { finishSignIn, SignInError } from '@/lib/brick-device/fresh-sign-in';
 import { ownOrigin } from '@/lib/origin-policy';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -33,7 +34,7 @@ export async function GET(request: NextRequest) {
   try {
     return page('Done. You can close this window.', await finishSignIn(request), origin, 200);
   } catch (error) {
-    if (!(error instanceof SignInError)) console.error('[Devices] A sign-in could not be checked:', error instanceof Error ? error.name : 'unknown');
+    if (!(error instanceof SignInError)) console.error('[Devices] A sign-in could not be checked:', error instanceof Error ? error.name : 'unknown'); reportFailure('api/me/devices/confirm/callback', '[Devices] A sign-in could not be checked', error);
     return page(error instanceof SignInError ? error.message : 'The sign-in could not be checked. Close this window and try again.', null, origin, 400);
   }
 }
