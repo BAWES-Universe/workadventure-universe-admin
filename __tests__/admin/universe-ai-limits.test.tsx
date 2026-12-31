@@ -179,6 +179,35 @@ describe('Universe AI limits', () => {
     await waitFor(() => expect(JSON.parse(String(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')?.[1]?.body))).toEqual({ bricks: { guideWaitSeconds: 60 } }));
   });
 
+  it('shows the guide wait in Arabic, checks its bounds and saves only that limit', async () => {
+    const previous = document.documentElement.lang;
+    document.documentElement.lang = 'ar-SA';
+    try {
+      answer();
+      render(<UniverseAiLimits />);
+      const row = await screen.findByTestId('limit-guideWaitSeconds');
+      expect(row.dir).toBe('rtl');
+      expect(row.textContent).toContain('30 ثانية');
+      fireEvent.click(row);
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog.dir).toBe('rtl');
+      expect(dialog.textContent).toContain('موصى به');
+      expect(dialog.textContent).toContain('دقيقة واحدة');
+      fireEvent.click(screen.getByRole('radio', { name: 'قيمة أخرى' }));
+      const field = screen.getByRole('textbox');
+      const save = screen.getByRole('button', { name: 'حفظ' }) as HTMLButtonElement;
+      fireEvent.change(field, { target: { value: '٦٠١' } });
+      expect(save.disabled).toBe(true);
+      expect(screen.getByRole('alert').textContent).toContain('من 5 إلى 600 ثانية');
+      fireEvent.change(field, { target: { value: '٤٥' } });
+      fireEvent.click(save);
+      await waitFor(() => expect(JSON.parse(String(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')?.[1]?.body))).toEqual({ bricks: { guideWaitSeconds: 45 } }));
+      await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith(expect.objectContaining({ description: 'تم الحفظ' })));
+    } finally {
+      document.documentElement.lang = previous;
+    }
+  });
+
   it('turns media in artifacts off with None (#1510)', async () => {
     answer();
     render(<UniverseAiLimits />);

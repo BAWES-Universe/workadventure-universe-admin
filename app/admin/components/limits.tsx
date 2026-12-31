@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { ChevronRight, Info, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -36,6 +36,8 @@ export interface LimitOption {
 }
 export interface Limit {
   id: string;
+  /** Keep the sheet and its controls in the same language as a translated row. */
+  arabic?: boolean;
   label: string;
   hint: string;
   unit: string;
@@ -78,10 +80,10 @@ export function shown(limit: Limit, value = limit.value): string {
 }
 
 /** The neutral pill that marks the recommended value: a fact, so it is neither violet nor gradient. */
-export function RecommendedPill() {
+export function RecommendedPill({ arabic = false }: { arabic?: boolean } = {}) {
   return (
     <span className="inline-flex h-[22px] items-center whitespace-nowrap rounded-full border border-foreground/15 px-2.5 text-[11px] font-semibold text-foreground/85">
-      Recommended
+      {arabic ? 'موصى به' : 'Recommended'}
     </span>
   );
 }
@@ -90,13 +92,15 @@ export function RecommendedPill() {
 export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }) {
   const isRecommended = limit.value === limit.recommended;
   // A limit with no recommended value (a negative one) shows its value alone, and "Not set" while nothing is set
-  const mark = limit.unset || limit.recommended < 0 ? null : isRecommended ? <RecommendedPill /> : <span className="text-[11px] text-muted-foreground">Recommended: {shown(limit, limit.recommended)}</span>;
+  const mark = limit.unset || limit.recommended < 0 ? null : isRecommended ? <RecommendedPill arabic={limit.arabic} /> : <span className="text-[11px] text-muted-foreground">{limit.arabic ? 'الموصى به' : 'Recommended'}: {shown(limit, limit.recommended)}</span>;
   return (
     <button
       type="button"
       onClick={onOpen}
+      lang={limit.arabic ? 'ar-SA' : undefined}
+      dir={limit.arabic ? 'rtl' : undefined}
       data-testid={`limit-${limit.id}`}
-      className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-foreground/20"
+      className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-start transition-colors hover:border-foreground/20"
     >
       <span className="grid min-w-0 flex-1 gap-0.5">
         <strong className="text-sm font-semibold">{limit.label}</strong>
@@ -122,24 +126,26 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
         <span className="text-sm font-bold">{shown(limit)}</span>
         {mark}
       </span>
-      <ChevronRight size={18} aria-hidden="true" className="shrink-0 text-muted-foreground" />
+      <ChevronRight size={18} aria-hidden="true" className="shrink-0 text-muted-foreground rtl:rotate-180" />
     </button>
   );
 }
 
 /** The choices for one limit: radio cards with what each means, the recommended one marked, and Other. */
 export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone: (value: number) => Promise<void> | void; onCancel: () => void }) {
+  const ar = limit.arabic;
   const known = !limit.unset && limit.options.some((option) => option.value === limit.value);
   const [picked, setPicked] = useState<number | 'other' | 'clear'>(limit.unset && limit.clearable ? 'clear' : known ? limit.value : 'other');
   const [other, setOther] = useState(known || limit.unset ? '' : String(limit.value));
   const [saving, setSaving] = useState(false);
   // What was typed is read as it is, with commas and spaces as thousands marks: "-50" or "1e2" is refused, not turned into 50 or 12
-  const typed = other.replace(/[,\s]/g, '');
+  const digits = ar ? other.replace(/[٠-٩]/g, (digit) => String(digit.charCodeAt(0) - 0x660)) : other;
+  const typed = digits.replace(/[,\s]/g, '');
   const value = picked === 'clear' ? -1 : picked === 'other' ? (typed === '' ? 0 : /^\d+(\.\d+)?$/.test(typed) ? Number(typed) : Number.NaN) : picked;
   const range = limit.range;
   // A row that can't go above another says the lower of the two as its most
   const most = range ? Math.min(range.max, limit.atMost?.value ?? range.max) : 0;
-  const rangeLine = range ? `Between ${range.min.toLocaleString('en')} and ${most.toLocaleString('en')} ${limit.unit}.` : null;
+  const rangeLine = !range ? null : ar ? `من ${range.min} إلى ${most} ${limit.unit}.` : `Between ${range.min.toLocaleString('en')} and ${most.toLocaleString('en')} ${limit.unit}.`;
   const outOfRange = picked === 'other' && other.trim() !== '' && !!range && (Number.isNaN(value) || value < range.min || value > range.max || (!!range.whole && !Number.isInteger(value)));
   const aboveOther = !!limit.atMost && value > limit.atMost.value;
   // "Never" (0) is a choice of its own; an empty "Other" is never a choice, and a typed 0 is one only on a row whose range starts at 0
@@ -157,6 +163,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
         {limit.options.map((option) => (
           <PickCard
             key={option.value}
+            className={ar ? 'text-right' : undefined}
             role="radio"
             picked={picked === option.value}
             onClick={() => setPicked(option.value)}
@@ -164,7 +171,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
             title={
               <span className="flex flex-wrap items-center gap-2">
                 {option.label}
-                {option.value === limit.recommended && <RecommendedPill />}
+                {option.value === limit.recommended && <RecommendedPill arabic={ar} />}
               </span>
             }
             description={limit.cap && option.value > limit.cap.at ? `${option.meaning} ${limit.cap.short}` : option.meaning}
@@ -175,7 +182,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
         )}
         {!limit.fixedSteps && (
           <>
-            <PickCard role="radio" picked={picked === 'other'} onClick={() => setPicked('other')} indicator={<Radio checked={picked === 'other'} />} title="Other" />
+            <PickCard role="radio" picked={picked === 'other'} onClick={() => setPicked('other')} indicator={<Radio checked={picked === 'other'} />} title={ar ? 'قيمة أخرى' : 'Other'} className={ar ? 'text-right' : undefined} />
             {picked === 'other' && (
               <span className="grid gap-1.5 px-3.5">
                 <span className="flex items-center gap-2">
@@ -184,7 +191,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
                     value={other}
                     onChange={(event) => setOther(event.target.value)}
                     className="h-11 w-36"
-                    aria-label={`${limit.label}, in ${limit.unit}`}
+                    aria-label={ar ? `${limit.label}، بالثواني` : `${limit.label}, in ${limit.unit}`}
                     aria-invalid={outOfRange || undefined}
                     aria-describedby={rangeLine ? `limit-${limit.id}-range` : undefined}
                   />
@@ -208,7 +215,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
       {limit.note && <p className="text-sm text-muted-foreground">{limit.note}</p>}
       <div className="flex justify-end gap-2">
         <Button variant="outline" className="h-11 px-5" onClick={onCancel} disabled={saving}>
-          Cancel
+          {ar ? 'إلغاء' : 'Cancel'}
         </Button>
         <Button
           className="h-11 px-5"
@@ -223,7 +230,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
           }}
         >
           {saving && <Loader2 size={16} className="animate-spin" aria-hidden="true" />}
-          Save
+          {ar ? 'حفظ' : 'Save'}
         </Button>
       </div>
     </div>
@@ -243,7 +250,7 @@ export function LimitGroup({ title, note, limits, onChange }: { title: string; n
       {limits.map((limit) => (
         <LimitRow key={limit.id} limit={limit} onOpen={() => setOpen(limit)} />
       ))}
-      <FormSheet open={open !== null} onOpenChange={(value) => !value && setOpen(null)} title={open?.label ?? ''} description={open?.hint}>
+      <FormSheet open={open !== null} onOpenChange={(value) => !value && setOpen(null)} title={open?.label ?? ''} description={open?.hint} dir={open?.arabic ? 'rtl' : undefined} lang={open?.arabic ? 'ar-SA' : undefined}>
         {open && (
           <LimitChoices
             key={open.id}
@@ -520,6 +527,15 @@ export function fileLimits(values: FileLimits): Limit[] {
       ],
     },
     {
+      id: 'drive',
+      label: 'Drive space per person',
+      hint: 'The most each person’s Drive holds. When it is full nothing is deleted and everything stays readable; only new uploads stop. Nobody sees a limit until one is set here. One person can be given more on their page.',
+      unit: 'GB',
+      value: values.drive,
+      recommended: recommended.drive,
+      options: [{ value: 0, label: 'No limit', meaning: 'Nobody sees an amount, and nothing is refused.' }],
+    },
+    {
       id: 'guestDays',
       label: 'Guests’ files',
       hint: 'How long the files of someone who isn’t signed in stay, only in the chat they came in.',
@@ -610,7 +626,7 @@ export function fairUsageLimits(values: FairUsage): Limit[] {
  * suggests another. The Brick for guests (game #1997): its own allowance, apart from the replies a guest gets from a
  * host's bots, so a guest who talks to it can still talk to a host's bots as much as before.
  */
-export function brickLimits(values: BrickLimits): Limit[] {
+export function brickLimits(values: BrickLimits, arabic = false): Limit[] {
   const recommended = BRICK_LIMITS_RECOMMENDED;
   return withRanges([
     {
@@ -679,15 +695,18 @@ export function brickLimits(values: BrickLimits): Limit[] {
     },
     {
       id: 'guideWaitSeconds',
-      label: 'Seconds a Brick waits for someone it is guiding',
-      hint: 'How long a Brick waits for the person it is taking somewhere: when they fall behind, or while it cannot get closer on its way to them. Then it goes back and offers them the way.',
-      unit: 'seconds',
+      arabic,
+      label: arabic ? 'عدد الثواني التي ينتظر فيها Brick الشخص الذي يرشده' : 'Seconds a Brick waits for someone it is guiding',
+      hint: arabic
+        ? 'ينتظر Brick هذه المدة إذا تأخّر الشخص الذي يرشده أو تعذّر عليه الاقتراب منه. ثم يعود إليه ويعرض عليه الطريق.'
+        : 'How long a Brick waits for the person it is taking somewhere: when they fall behind, or while it cannot get closer on its way to them. Then it goes back and offers them the way.',
+      unit: arabic ? 'ثانية' : 'seconds',
       value: values.guideWaitSeconds,
       recommended: recommended.guideWaitSeconds,
       options: [
-        { value: 15, label: '15 seconds', meaning: 'Heads back quickly.' },
-        { value: 30, label: '30 seconds', meaning: 'Time to catch up.' },
-        { value: 60, label: '1 minute', meaning: 'Waits out a short distraction.' },
+        { value: 15, label: arabic ? '15 ثانية' : '15 seconds', meaning: arabic ? 'يعود إليه بسرعة.' : 'Heads back quickly.' },
+        { value: 30, label: arabic ? '30 ثانية' : '30 seconds', meaning: arabic ? 'يمنحه وقتًا للحاق به.' : 'Time to catch up.' },
+        { value: 60, label: arabic ? 'دقيقة واحدة' : '1 minute', meaning: arabic ? 'ينتظره إذا انشغل قليلًا.' : 'Waits out a short distraction.' },
       ],
     },
     {
@@ -1714,11 +1733,17 @@ export function useSaveVoiceKeyLimit() {
   };
 }
 
+const listenToLanguage = (notify: () => void) => {
+  window.addEventListener('languagechange', notify);
+  return () => window.removeEventListener('languagechange', notify);
+};
+
 /**
  * The Limits section of the Universe AI page (#666): Universe AI's reply limits, the artifact limits, files in chats,
  * the "Say when nothing was saved" switch and fair usage. Each value is saved as soon as it is picked.
  */
 export function UniverseAiLimits() {
+  const arabic = useSyncExternalStore(listenToLanguage, () => navigator.language.startsWith('ar') || document.documentElement.lang.startsWith('ar'), () => false);
   const { addToast } = useToast();
   const [limits, setLimits] = useState<ServerLimits | null>(null);
   const [voice, setVoice] = useState<VoiceLimits | null>(null);
@@ -1880,13 +1905,14 @@ export function UniverseAiLimits() {
   }
 
   async function save(change: Record<string, unknown>): Promise<boolean> {
+    const guideInArabic = arabic && !!change.bricks && typeof change.bricks === 'object' && 'guideWaitSeconds' in change.bricks;
     const result = await sendLimits('/api/admin/bot-limits', change);
     if (!result.ok) {
-      addToast({ description: result.error, variant: 'error' });
+      addToast({ description: guideInArabic ? 'تعذّر حفظ المدة. حاول مرة أخرى.' : result.error, variant: 'error' });
       return false;
     }
     setLimits((result.data as { limits: ServerLimits }).limits);
-    addToast({ description: 'Saved', variant: 'success', duration: 2000 });
+    addToast({ description: guideInArabic ? 'تم الحفظ' : 'Saved', variant: 'success', duration: 2000 });
     return true;
   }
 
@@ -1929,7 +1955,7 @@ export function UniverseAiLimits() {
             title="Bricks"
             note="Every member starts with these, so nothing is switched on per person. The starting values come from our own test on the dev server."
             // The Bricks limits that were read stay when only the allowance could not be read; its row comes in once it is
-            limits={[...(allowance ? [computerAllowanceLimit(allowance.micros)] : []), ...brickLimits(limits.bricks)]}
+            limits={[...(allowance ? [computerAllowanceLimit(allowance.micros)] : []), ...brickLimits(limits.bricks, arabic)]}
             onChange={(id, value) => (id === COMPUTER_ALLOWANCE_ID ? saveAllowance(value) : save({ bricks: { [id]: value } }))}
           />
           {instant && <LimitGroup title="Instant Apps" note="Apps that work without connecting anything. Universe pays for each run, so each limit is yours to set. Instant Apps do not run until the required ones have a number." limits={instantLimits(instant, instantUsed)} onChange={saveInstant} />}

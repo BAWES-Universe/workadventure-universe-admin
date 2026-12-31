@@ -24,6 +24,12 @@ export async function register() {
     } catch (error) {
       console.error("[Apps] Could not give older connections their kind:", error instanceof Error ? error.message : "unknown");
     }
+    try {
+      const { startOpenReports } = await import("./lib/artifact-analytics/open-sweep");
+      startOpenReports();
+    } catch {
+      console.error("[Apps] Could not start the opening count sweep.");
+    }
     // Code jobs look after themselves: one that outlives its deadline or its process is ended and its workspace deleted by this timer,
     // so nothing depends on another service remembering to ask. A failure here never takes the server down.
     try {
@@ -40,6 +46,13 @@ export async function register() {
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // Deleted files whose 30 days passed leave by this timer. A failure here never takes the server down.
+    try {
+      const { startDriveSweep } = await import("./lib/drive-trash");
+      startDriveSweep();
+    } catch (error) {
+      console.error("[Drive] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
     try {
       const { startDiscoverCaseAlerts } = await import("./lib/discover-case-alerts");
       startDiscoverCaseAlerts();
@@ -53,6 +66,21 @@ export async function register() {
       startLibrarySweep();
     } catch (error) {
       console.error("[Library] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
+    // Decisions have their own clock. A delayed or unavailable check cannot delay publishing or the repair sweep.
+    try {
+      const { startDecisionRunner } = await import("./lib/decisions/runner");
+      startDecisionRunner();
+    } catch {
+      console.warn("[Decisions] runner_start_failed");
+    }
+    // The voice check's decision log rows older than the window a super admin chose are taken by this timer (an empty window keeps every row).
+    // A failure here never takes the server down.
+    try {
+      const { startVoiceSweep } = await import("./lib/voice-sweep");
+      startVoiceSweep();
+    } catch (error) {
+      console.error("[Voice] Could not start the log sweep:", error instanceof Error ? error.message : "unknown");
     }
     // The notes of Forgets a bot server reported go once they are an hour old, also when no later report comes
     try {

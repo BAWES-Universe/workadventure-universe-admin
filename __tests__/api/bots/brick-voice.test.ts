@@ -38,6 +38,7 @@ const fakeDb = () => {
     },
     appSetting: { findUnique: async () => null },
     voiceKeyUsage: { findMany: async () => [] },
+    decisionSlot: { findUnique: async () => null },
     botVoiceDraft: {
       findUnique: async () => draft,
       upsert: async ({ create, update }: { create: Row; update: Row }) => (draft = { ...(draft ?? create), ...update, updatedAt: new Date('2026-11-12T12:00:00Z') }),

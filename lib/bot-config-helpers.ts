@@ -2,6 +2,7 @@ import type { Bot } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { answerPartsChanged, answerSettingOf, withAnswerStamps } from '@/lib/bot-answer-length';
 import { parsePlayUri, buildPlayUri } from '@/lib/utils';
+import type { EnabledSkill } from '@/lib/brick-skills';
 
 /**
  * Resolve a playUri to a roomId
@@ -107,10 +108,16 @@ export async function getAiConfig(aiProviderRef: string | null): Promise<object 
  * @returns Transformed bot configuration for bot-server
  */
 export async function transformBotToServerFormat(
-  bot: any,
+  bot: Pick<Bot, 'id' | 'behaviorType' | 'createdAt' | 'updatedAt'> &
+    Partial<Pick<Bot, 'name' | 'createdById' | 'enabled' | 'characterTextureId' | 'aiProviderRef' | 'chatInstructions' |
+      'movementInstructions' | 'toolTimeoutSeconds' | 'maxReplyTokens' | 'maxSteps' | 'companionTextureId'>> & {
+      room: { slug: string; world: { slug: string; universe: { slug: string } } } | null;
+      behaviorConfig: unknown;
+      voiceEnabled?: unknown;
+    },
   includeSensitive: boolean,
   hasPermission: boolean
-): Promise<any> {
+) {
   const playUrl = process.env.PLAY_URL || 'http://play.workadventure.localhost';
 
   // This shape is a room bot's: it is built around the room's URL. A Brick (game #1992) has none, and the callers answer
@@ -118,7 +125,7 @@ export async function transformBotToServerFormat(
   if (!bot.room) throw new Error('A Brick with no room has no configuration in the room Brick shape');
   
   // Get behaviorConfig and ensure assignedSpace exists
-  const behaviorConfig = bot.behaviorConfig as any;
+  const behaviorConfig = bot.behaviorConfig as Record<string, unknown>;
   
   // Ensure assignedSpace exists in behaviorConfig
   if (!behaviorConfig.assignedSpace) {
@@ -143,7 +150,7 @@ export async function transformBotToServerFormat(
   const universeUrl = `${playUrl}/@/${bot.room.world.universe.slug}`;
   
   // Build base response with required fields
-  const result: any = {
+  const result = {
     botId: bot.id,
     name: bot.name,
     roomUrl,
@@ -157,7 +164,7 @@ export async function transformBotToServerFormat(
       showToolCalls: behaviorConfig.showToolCalls !== false,
       behaviorType: bot.behaviorType,
       assignedSpace: behaviorConfig.assignedSpace,
-    },
+    } as Record<string, unknown> & { showToolCalls: boolean; behaviorType: string; assignedSpace: unknown },
     assignedSpace: behaviorConfig.assignedSpace, // Top-level copy
     enabled: bot.enabled,
     characterTextureIds: bot.characterTextureId ? [bot.characterTextureId] : [],
@@ -177,8 +184,11 @@ export async function transformBotToServerFormat(
   
   // Include parsed AI provider data only if requested and user has permission
   if (includeSensitive && hasPermission && bot.aiProviderRef) {
-    result.aiProvider = parseAiProvider(bot.aiProviderRef);
-    result.aiConfig = await getAiConfig(bot.aiProviderRef);
+    return {
+      ...result,
+      aiProvider: parseAiProvider(bot.aiProviderRef),
+      aiConfig: await getAiConfig(bot.aiProviderRef),
+    };
   }
   
   return result;
@@ -213,7 +223,9 @@ export function transformBrickToServerFormat(
   >,
   isDefault: boolean,
   /** The owner's WorkAdventure uuid (what a chat names a person by); `ownerId` is Orbit's own id for them. */
-  ownerUuid?: string | null
+  ownerUuid?: string | null,
+  /** Its skills that are on: names and when to use each, never a permission. */
+  skills: EnabledSkill[] = []
 ) {
   const config = bot.behaviorConfig;
   const stored: Record<string, unknown> = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
@@ -221,7 +233,7 @@ export function transformBrickToServerFormat(
   return {
     botId: bot.id,
     name: bot.name,
-    brick: { ownerId: bot.ownerId, ...(ownerUuid ? { ownerUuid } : {}), isDefault, deleted: bot.deletedAt !== null },
+    brick: { ownerId: bot.ownerId, ...(ownerUuid ? { ownerUuid } : {}), isDefault, deleted: bot.deletedAt !== null, ...(skills.length ? { skills } : {}) },
     roomUrl: null,
     worldUrl: null,
     universeUrl: null,
@@ -241,6 +253,8 @@ export function transformBrickToServerFormat(
     maxReplyTokens: bot.maxReplyTokens ?? null,
     maxSteps: bot.maxSteps ?? null,
     companionTextureId: null,
+    // Before this is ever true: live talk has no "who is asking", so a teammate on a shared Brick would be heard and answered on
+    // the holder's voice key. Recorded notes already handle it (lib/voice-note-hearing.ts, `others`)
     voiceEnabled: false,
   };
 }
@@ -254,9 +268,10 @@ export function transformVisitingBrickToServerFormat(
   bot: Parameters<typeof transformBrickToServerFormat>[0],
   isDefault: boolean,
   where: { roomUrl: string },
-  owner: { uuid: string; name: string | null }
+  owner: { uuid: string; name: string | null },
+  skills: EnabledSkill[] = []
 ) {
-  const base = transformBrickToServerFormat(bot, isDefault);
+  const base = transformBrickToServerFormat(bot, isDefault, undefined, skills);
   const url = new URL(where.roomUrl);
   const parts = url.pathname.split('/').filter(Boolean);
   const universeUrl = `${url.origin}/${parts.slice(0, 2).join('/')}`;
@@ -298,9 +313,10 @@ export function transformHomedBrickToServerFormat(
   bot: Parameters<typeof transformBrickToServerFormat>[0],
   isDefault: boolean,
   home: { roomUrl: string; behaviorType: string; behaviorConfig: unknown },
-  owner: { uuid: string; name: string | null }
+  owner: { uuid: string; name: string | null },
+  skills: EnabledSkill[] = []
 ) {
-  const base = transformBrickToServerFormat(bot, isDefault);
+  const base = transformBrickToServerFormat(bot, isDefault, undefined, skills);
   const url = new URL(home.roomUrl);
   const parts = url.pathname.split('/').filter(Boolean);
   const stored = homeBehaviorConfig(home.behaviorConfig);

@@ -285,6 +285,18 @@ async function lockPublication(tx: Db, ref: ItemRef): Promise<void> {
   await tx.$queryRaw`SELECT 1 AS "one" FROM "brick_templates" WHERE "id" = ${ref.id} FOR SHARE`;
 }
 
+/**
+ * Hold items still while something else reads them and then writes what it read (a collection that selects listings): the publication rows
+ * FOR SHARE first, then the items' locks, the order every writer of a listing uses (and never an item's lock while a publication row is still
+ * to be waited for). Until the caller's transaction ends, no publication change and no listing step for these items can commit, so what was
+ * read is still true when the write lands. The refs are taken in one sorted order. Held in the caller's transaction.
+ */
+export async function lockForSelection(tx: Db, refs: ItemRef[]): Promise<void> {
+  const sorted = [...refs].sort((a, b) => `${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`));
+  for (const ref of sorted) await lockPublication(tx, ref);
+  for (const ref of sorted) await lockSubject(tx, ref);
+}
+
 /** The tick the question the listing asks (or the approval it carries) belongs to: the clock when it was asked, never lower than a release it saw. */
 function askedAtTick(clock: number, released: ReachingHold[]): number {
   return Math.max(clock, ...released.map((row) => row.releasedGen ?? 1));
@@ -1005,7 +1017,7 @@ export async function reconcileMissingBatch(limit = 100, now: Date = new Date(),
  * The sweep does not depend on this being called: Orbit runs it by itself (lib/discover-sweep.ts, started in instrumentation.ts), so what a failed
  * hold or release left half done is finished whether or not anything is reading the queue.
  */
-export async function listChecking(limit = 50, now: Date = new Date()): Promise<CheckRequest[]> {
+export async function listChecking(limit = 50, now: Date = new Date(), after?: { queuedAt: Date; listingId: string }): Promise<CheckRequest[]> {
   await reconcileMissing(100, now);
   // Only jobs that are still about what the item allows now (the same test as the lists), before the batch is cut: a job for something an older
   // Orbit unpublished or renamed meanwhile never takes the place of a real one
@@ -1020,6 +1032,7 @@ export async function listChecking(limit = 50, now: Date = new Date()): Promise<
       AND ${stillEligibleSql(now)}
       AND ${notHeldSql()}
       AND NOT ${staleSql()}
+    ${after ? Prisma.sql`AND (l."check_queued_at", l."id") > (${after.queuedAt}, ${after.listingId})` : Prisma.empty}
     ORDER BY l."check_queued_at" ASC, l."id" ASC
     LIMIT ${Math.max(1, Math.min(limit, 500))}`);
   return rows.map((row) => {
@@ -1054,12 +1067,16 @@ function checkedOutcome(outcome: unknown): CheckOutcome {
  * else is dropped as stale (and the item is brought in line with what it allows, as every write does). A pass lists the version in New and may
  * set the automatic shelf; it never touches a Pick, the maker's choice or Universe's lock. "Needs changes" sticks to this version and title.
  */
-export async function acceptCheckResult(input: { listingId: string; epoch: number; outcome: CheckOutcome }, askedNow?: Date): Promise<Accepted> {
+export async function acceptCheckResult(input: { listingId: string; epoch: number; outcome: CheckOutcome }, askedNow?: Date, handover?: {
+  tx: Db;
+  // A replacement can only supersede this same job's applied receipt, on the same question.
+  replace?: { jobId: string; claim: number; fingerprint: string; waitForPicture: boolean };
+}): Promise<Accepted> {
   const outcome = checkedOutcome(input.outcome);
-  const found = await prisma.discoverListing.findUnique({ where: { id: input.listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
+  const found = await (handover?.tx ?? prisma).discoverListing.findUnique({ where: { id: input.listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) return { accepted: false, why: 'stale' };
   const ref = refOf(found.item);
-  return prisma.$transaction(async (tx) => {
+  const apply = async (tx: Db): Promise<Accepted> => {
     // The publication is held still first (see lockPublication): an older Orbit that ends and restores it waits until this answer is written, so an answer is never written
     // for a question that belongs to a publication that is gone, and a verdict written before such a change stands
     await lockPublication(tx, ref);
@@ -1073,13 +1090,38 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     const now = askedNow ?? new Date();
     const listing = await tx.discoverListing.findUnique({ where: { id: input.listingId } });
     // Only the question that is open AND due: a check that was held back (recheckDelayMs) cannot be answered early either
-    if (!listing || listing.state !== 'checking' || listing.epoch !== input.epoch || !listing.checkQueuedAt || listing.checkQueuedAt > now) return { accepted: false as const, why: 'stale' as const };
+    const stale = { accepted: false, why: 'stale' } as const;
+    if (!listing || listing.epoch !== input.epoch) return stale;
+    const replacement = handover?.replace;
+    if (replacement) {
+      if (listing.state !== 'on_discover' && !(listing.state === 'needs_changes' && listing.heldReason)) return stale;
+      const prior = await tx.decisionReceipt.findUnique({ where: { jobId: replacement.jobId } });
+      if (!prior?.applied || prior.subjectRef !== 'l:' + listing.id || prior.fingerprint !== replacement.fingerprint || prior.claim >= replacement.claim) return stale;
+    } else if (listing.state !== 'checking' || !listing.checkQueuedAt || listing.checkQueuedAt > now) return stale;
     // One more look at what reaches the item, now that the answer is about to be written: a hold of a page it was copied from that was put on and
     // released while this step ran has committed its own rows by now, and the question it answers is not the open one any more
     await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
     const open = await tx.discoverListing.findUnique({ where: { id: input.listingId }, select: { state: true, epoch: true } });
-    if (!open || open.state !== 'checking' || open.epoch !== input.epoch) return { accepted: false as const, why: 'stale' as const };
+    if (!open || open.state !== listing.state || open.epoch !== input.epoch) return stale;
+    if (handover) {
+      // In particular, a ban hides an otherwise current version without changing its state.
+      const eligible = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+        SELECT l.id FROM discover_listings l JOIN discover_items i ON i.id = l.item_id AND i.on_discover
+        LEFT JOIN artifacts a ON a.id = i.artifact_id
+        LEFT JOIN brick_templates t ON t.id = i.brick_template_id LEFT JOIN bots b ON b.id = t.bot_id
+        WHERE l.id = ${listing.id} AND ${stillEligibleSql(now)} AND ${notHeldSql()} AND NOT ${staleSql()}`);
+      if (!eligible.length) return stale;
+    }
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
+    if (replacement?.waitForPicture) {
+      // A refusal was superseded before the other slot had a chance to run. Keep the same
+      // epoch and the answered slot, without treating the missing evidence as a pass.
+      await tx.discoverListing.update({ where: { id: listing.id }, data: {
+        state: 'checking', reasonCode: null, heldReason: null, checkQueuedAt: now, askedGen: clock, listedAt: null,
+      } });
+      await logListing(tx, item, listing, listing.state, 'checking', null, null);
+      return { accepted: true, state: 'checking' };
+    }
     if (outcome.kind === 'pass') {
       // A shelf is optional: one that was retired since the check began is simply not used (the version is listed in New). One that is not there,
       // or does not fit the item, is still refused
@@ -1092,12 +1134,12 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
         assertShelfFits(asked, ref.kind);
         if (asked.retiredAt) autoShelf = null;
       }
-      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, checkQueuedAt: null, askedGen: clock, listedAt: now } });
+      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt: now } });
       if (outcome.shelfId !== undefined) {
         const saved = await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: autoShelf } });
         await logShelf(tx, item, saved, 'auto', null);
       }
-      await logListing(tx, item, listing, 'checking', 'on_discover', null, null);
+      await logListing(tx, item, listing, listing.state, 'on_discover', null, null);
       return { accepted: true as const, state: 'on_discover' as const };
     }
     const state: ListingState = outcome.kind;
@@ -1105,8 +1147,43 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
       where: { id: listing.id },
       data: { state, reasonCode: outcome.reason, checkQueuedAt: null, askedGen: null, listedAt: null, ...(outcome.kind === 'needs_changes' ? { heldReason: outcome.reason } : {}) },
     });
-    await logListing(tx, item, listing, 'checking', state, outcome.reason, null);
+    await logListing(tx, item, listing, listing.state, state, outcome.reason, null);
     return { accepted: true as const, state };
+  };
+  return handover ? apply(handover.tx) : prisma.$transaction(apply);
+}
+
+/**
+ * A person overrules a check's "no" for the version it refused: it is listed as a pass would list it. Only that answer: a new version, a new
+ * title, a hold or a new question since the person looked makes it another one, and nothing changes. The epoch moves on, so a late answer to
+ * the old question (the picture check, say) can never land on what a person decided.
+ */
+export async function approveRefused(listingId: string, revision: string, adminId: string, record?: RecordCaseAction, askedNow?: Date): Promise<boolean> {
+  const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
+  if (!found) return false;
+  const ref = refOf(found.item);
+  return prisma.$transaction(async (tx) => {
+    await lockPublication(tx, ref);
+    await lockSubject(tx, ref);
+    const clock = await readClock(tx);
+    await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
+    const now = askedNow ?? new Date();
+    const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
+    if (!listing || listing.state !== 'needs_changes' || !listing.heldReason || refusalRevision(listing) !== revision) return false;
+    const eligible = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT l.id FROM discover_listings l JOIN discover_items i ON i.id = l.item_id AND i.on_discover
+      LEFT JOIN artifacts a ON a.id = i.artifact_id
+      LEFT JOIN brick_templates t ON t.id = i.brick_template_id LEFT JOIN bots b ON b.id = t.bot_id
+      WHERE l.id = ${listing.id} AND ${stillEligibleSql(now)} AND ${notHeldSql()} AND NOT ${staleSql()}`);
+    if (!eligible.length) return false;
+    const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
+    const listed = await tx.discoverListing.update({
+      where: { id: listing.id },
+      data: { state: 'on_discover', reasonCode: null, heldReason: null, epoch: listing.epoch + 1, checkQueuedAt: null, askedGen: clock, listedAt: now },
+    });
+    await logListing(tx, item, listed, 'needs_changes', 'on_discover', null, adminId);
+    await record?.(tx);
+    return true;
   });
 }
 
@@ -1116,7 +1193,7 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
  * is too large (asking again would end the same way; a smaller version is a new version); a listing that needs changes waits for a new
  * version, as the maker is told. The wait grows each time (recheckDelayMs).
  */
-export async function recheckListing(listingId: string, askedNow?: Date): Promise<boolean> {
+export async function recheckListing(listingId: string, askedNow?: Date, expected?: { epoch: number; reason: 'check_unavailable' | 'coverage_missing' }): Promise<boolean> {
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) return false;
   const ref = refOf(found.item);
@@ -1130,6 +1207,7 @@ export async function recheckListing(listingId: string, askedNow?: Date): Promis
     const now = askedNow ?? new Date();
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
     if (!listing || listing.state !== 'cant_verify' || listing.reasonCode === 'too_large') return false;
+    if (expected && (listing.epoch !== expected.epoch || listing.reasonCode !== expected.reason)) return false;
     const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
     const epoch = listing.epoch + 1;
     // A new question, asked now: it belongs to the clock as read, or to a release that committed since and that this step can see (the same
@@ -1222,7 +1300,11 @@ async function afterCommit<T>(follow: Promise<T>): Promise<T> {
   }
 }
 
-/** Serialize the maker's request with a hold/release. A failed check is not a human hold. */
+/** A check's "no" as something a person can be asked about: which listing and which answer it was (a new question is another one). */
+export const refusalRevision = (listing: { id: string; epoch: number }): string => `check:${listing.id}:${listing.epoch}`;
+export const isRefusalRevision = (revision: string | null): revision is string => !!revision?.startsWith('check:');
+
+/** Serialize the maker's request with a hold/release. A check that could not finish is not something to review; a check that said no is. */
 export async function reviewableListing(tx: Db, itemId: string, ownerId: string): Promise<{ listingId: string; revision: string | null } | null> {
   const where = { id: itemId, OR: [{ artifact: { ownerId } }, { brickTemplate: { makerId: ownerId } }] };
   const found = await tx.discoverItem.findFirst({ where });
@@ -1250,7 +1332,11 @@ export async function reviewableListing(tx: Db, itemId: string, ownerId: string)
     locked.forEach((row) => taken.add(row.source_id));
     reaching = await reachingHolds(tx, ref);
   }
-  if (!item.universeHold && !heldBy(reaching)) return null;
+  if (!item.universeHold && !heldBy(reaching)) {
+    // Nobody holds it: what is left to ask a person about is a check that said no to what is published now
+    const refused = item.onDiscover ? await tx.discoverListing.findFirst({ where: { itemId, state: 'needs_changes', heldReason: { not: null } }, select: { id: true, epoch: true } }) : null;
+    return refused ? { listingId: refused.id, revision: refusalRevision(refused) } : null;
+  }
   // A listing held back only because of how it was copied (a chain longer than the limit, no hold of anybody on it) has nothing a review could
   // lift: no case is made and nobody is paged. The maker is told why.
   if (!item.universeHold && reaching.rows.length === 0) throw new DiscoverError('not_reviewable', 409, 'This App cannot be listed because the chain of copies it comes from is too long. A review cannot change that.');
@@ -1420,7 +1506,7 @@ export interface ListOptions {
  * a template: shared with everyone, not stopped, its Brick not deleted, its current version), and the maker is not banned from everywhere.
  * Aliases: l listing, i item, a artifact, t template, b its Brick. Shared by the lists, the check queue and the sweep, so they never disagree.
  */
-function stillEligibleSql(now: Date): Prisma.Sql {
+export function stillEligibleSql(now: Date): Prisma.Sql {
   return eligibleSql(now, true);
 }
 
@@ -1497,7 +1583,7 @@ export function notHeldSql(): Prisma.Sql {
  * lists, the check queue and the sweep). Such a listing is never shown and never asked of the check engine;
  * reconcileDiscover makes it a new question.
  */
-function staleSql(): Prisma.Sql {
+export function staleSql(): Prisma.Sql {
   return Prisma.sql`(l."state" IN ('on_discover', 'checking') AND ${reachedSql(Prisma.sql`h."released_at" IS NOT NULL AND COALESCE(h."released_gen", 1) > COALESCE(l."asked_gen", 0)`, false)})`;
 }
 
