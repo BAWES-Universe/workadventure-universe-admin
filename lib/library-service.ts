@@ -532,7 +532,13 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const existing = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } } });
   // What this person added and took out themselves is added again: the same item, with its history, at the version they chose
   if (existing && takenOutByMaker(existing) && existing.addedById === who.id) {
-    return updateTeamCopy({ itemId: existing.id, person: input.person, version: row.number, timeZone: input.timeZone }, ctx, { bringBack: true, follow: input.follow });
+    try {
+      return await updateTeamCopy({ itemId: existing.id, person: input.person, version: row.number, timeZone: input.timeZone }, ctx, { bringBack: true, follow: input.follow, shelfId: input.shelfId });
+    } catch (error) {
+      // The shelf was deleted while this was being added
+      if (input.shelfId && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw new ArtifactError('shelf_not_found', 404, 'No such shelf.');
+      throw error;
+    }
   }
   // A withdrawn copy is hidden from the list and from Update, so where it is is not given out
   if (existing) throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', existing.withdrawnAt ? undefined : { itemId: existing.id });
@@ -652,12 +658,14 @@ export async function updateTeamCopy(
   // `whilePublished`: write only while this is still the artifact's published version, so that a slower, earlier publish never
   // lands on top of a later one
   // `stillShared`: the same for a catch-up, asked of the artifact as it is at the write
-  options: { bringBack?: boolean; follow?: boolean; whilePublished?: boolean; stillShared?: (source: SharedState) => number } = {},
+  // `shelfId`: the shelf picked while adding it back; Organize and the shelf were asked about by the add
+  options: { bringBack?: boolean; follow?: boolean; shelfId?: string | null; whilePublished?: boolean; stillShared?: (source: SharedState) => number } = {},
 ): Promise<{ item: LibraryItemView; version: LibraryVersionView; you: LibraryRights }> {
   const { files, now } = ctx;
   const { item, who, access } = await loadForMember(input.itemId, input.person, now);
   const bringBack = !!options.bringBack && takenOutByMaker(item);
   if (item.withdrawnAt && !bringBack) throw notFound();
+  const shelfId = bringBack ? options.shelfId : null;
   // What an item being brought back becomes beside its version, and what it must still be for this write to land
   const returning = bringBack ? { withdrawnAt: null, withdrawnById: null, makerRemovedAt: null, followsSince: options.follow ? now : null } : {};
   const asRead = { id: item.id, latestVersion: item.latestVersion, ...(bringBack ? { withdrawnById: who.id, platformRemovedAt: null } : { withdrawnAt: null }) };
@@ -679,9 +687,10 @@ export async function updateTeamCopy(
     if (!bringBack) throw new ArtifactError('already_current', 409, 'The team copy is already this version.');
     await requireNotRemoved(item.universeId, await files.get(current.fileKey));
     const back = await inLibrary(item.universeId, async (tx) => {
-      await requireStillIn(tx, item.universeId, who.id, now);
+      await requireStillIn(tx, item.universeId, who.id, now, shelfId ? 'organize' : null);
       const moved = await tx.libraryItem.updateMany({ where: asRead, data: returning });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'The team copy changed at the same moment; look again and update from that.');
+      if (shelfId) await putOnShelf(tx, shelfId, item.id);
       return tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE });
     });
     return { item: viewOf(back), version: versionViewOf(current), you: rightsOf(access) };
@@ -700,7 +709,7 @@ export async function updateTeamCopy(
   const made = await storing(files, fileKey, kind, content, media, () =>
     // Under the Library's lock like every other write, so that "did it land?" (namesFile) can wait for this transaction to end
     inLibrary(item.universeId, async (tx) => {
-      await requireStillIn(tx, item.universeId, who.id, now);
+      await requireStillIn(tx, item.universeId, who.id, now, shelfId ? 'organize' : null);
       await requireNotRemoved(item.universeId, content, tx);
       // The limit as it is now, not as it was before the upload: an administrator may have lowered it in between (read on this
       // transaction's own connection, never through the pool while the Library's lock is held)
@@ -738,6 +747,7 @@ export async function updateTeamCopy(
         destination: 'library', teamId: item.universeId, teamCopyId: item.id, teamCopyVersion: next,
         previouslyPublished, unsureOf: seen.unsureOf, succeededAt: ctx.clock?.() ?? now, timeZone: zoneOf(input.timeZone),
       });
+      if (shelfId) await putOnShelf(tx, shelfId, item.id);
       // Read in the same transaction: the answer shows this write, not whatever a later one made of the item
       return { version, item: await tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE }) };
     }),
@@ -1216,6 +1226,15 @@ export async function deleteShelf(input: { shelfId: string; person: Person }, ct
 }
 
 /** Shows a copy on a shelf (last place). Only where it is shown: who may open it does not change. */
+/** Puts an item at the end of a shelf; nothing to do when it is there already. Called under the Library's lock. */
+async function putOnShelf(tx: Prisma.TransactionClient, shelfId: string, itemId: string): Promise<void> {
+  const already = await tx.libraryShelfItem.findUnique({ where: { shelfId_itemId: { shelfId, itemId } }, select: { itemId: true } });
+  if (already) return;
+  const placed = await tx.libraryShelfItem.aggregate({ where: { shelfId }, _count: { _all: true }, _max: { position: true } });
+  if (placed._count._all >= MAX_SHELF_ITEMS) throw new ArtifactError('shelf_full', 409, `A shelf shows up to ${MAX_SHELF_ITEMS} items.`);
+  await tx.libraryShelfItem.create({ data: { shelfId, itemId, position: (placed._max.position ?? -1) + 1 } });
+}
+
 export async function placeOnShelf(input: { shelfId: string; itemId: string; person: Person }, ctx: Context = defaultContext()): Promise<{ placed: true }> {
   const { shelf, access } = await organizableShelf(input.shelfId, input.person, ctx.now);
   const item = await prisma.libraryItem.findUnique({ where: { id: input.itemId }, select: { universeId: true } });
@@ -1224,11 +1243,7 @@ export async function placeOnShelf(input: { shelfId: string; itemId: string; per
   try {
     await inLibrary(shelf.universeId, async (tx) => {
       await requireStillIn(tx, shelf.universeId, access.userId, ctx.now, 'organize');
-      const already = await tx.libraryShelfItem.findUnique({ where: { shelfId_itemId: { shelfId: shelf.id, itemId: input.itemId } }, select: { itemId: true } });
-      if (already) return;
-      const placed = await tx.libraryShelfItem.aggregate({ where: { shelfId: shelf.id }, _count: { _all: true }, _max: { position: true } });
-      if (placed._count._all >= MAX_SHELF_ITEMS) throw new ArtifactError('shelf_full', 409, `A shelf shows up to ${MAX_SHELF_ITEMS} items.`);
-      await tx.libraryShelfItem.create({ data: { shelfId: shelf.id, itemId: input.itemId, position: (placed._max.position ?? -1) + 1 } });
+      await putOnShelf(tx, shelf.id, input.itemId);
     });
   } catch (error) {
     // The shelf or the item was deleted while this was being placed

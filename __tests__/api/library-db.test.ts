@@ -438,6 +438,22 @@ run('the team Library (real database)', () => {
       expect((await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 3 }, ctx())).item).toMatchObject({ id: item.id, withdrawn: false, latestVersion: 2 });
     });
 
+    test('added back with a shelf picked, it goes on that shelf, at its old version or a new one', async () => {
+      const source = await makeArtifact('owner', { versions: 2 });
+      const item = await add('owner', source.id, 1);
+      const shelfIn = async (name: string) => (await createShelf({ universeId: universes.a, person: personOf('owner'), name }, ctx())).shelf.id;
+      const addBack = async (version: number, shelfId: string) => {
+        await withdrawTeamCopy(item.id, personOf('owner'), ctx());
+        return (await addTeamCopy({ universeId: universes.a, person: personOf('owner'), artifactId: source.id, version, shelfId }, ctx())).item;
+      };
+      const first = await shelfIn('Brought back as it was');
+      expect((await addBack(1, first)).shelfIds).toEqual([first]);
+      const second = await shelfIn('Brought back newer');
+      expect((await addBack(2, second)).shelfIds.sort()).toEqual([first, second].sort());
+      // On it already: nothing is doubled
+      expect((await addBack(2, second)).shelfIds).toHaveLength(2);
+    });
+
     test('an add that does not ask to follow keeps its version, also when it brings an item back', async () => {
       const source = await makeArtifact('maker', { versions: 3 });
       const item = await add('maker', source.id, 1, false);

@@ -713,10 +713,13 @@ the statements it sends keep working against the new columns, which are all null
 303. `20261230212000_bot_files_owner_index`
 304. `20261230213000_file_origin_copies`
 305. `20261231100000_brick_device_longer_keys`
-306. `20261231102000_discover_reason_causes`
-307. `20261231103000_library_follows`
-308. `20261231141000_line_suggestion`
+306. `20261231101000_file_origin_deleted_files`
+307. `20261231102000_discover_reason_causes`
+308. `20261231103000_library_follows`
+309. `20261231141000_line_suggestion`
 <!-- migrations:end -->
+
+**A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
 
 **The Brick's offered description (`20261231141000_line_suggestion`).** Adds two columns to `artifact_versions`, one nullable and one false for every row there, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231141000_line_suggestion`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves them as they are.
 
