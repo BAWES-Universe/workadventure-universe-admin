@@ -1560,6 +1560,10 @@ run('Discover collections and makers', () => {
     expect((await answer(maker({ action: 'yours', limit: 1, offset: 1 }, owner))).yours).toMatchObject({ next: null, items: [{ id: privatePage }] });
     expect((await answer(maker({ action: 'yours' }, other))).yours.items.map((item: { id: string }) => item.id)).not.toContain(privatePage);
     await answer(maker({ action: 'yours' }, null), 404);
+    // "See all" searches titles, whatever their letter case
+    const title = (await prisma.artifact.findUniqueOrThrow({ where: { id: privatePage } })).title;
+    expect((await answer(maker({ action: 'yours', q: title.toUpperCase() }, owner))).yours.items.map((item: { id: string }) => item.id)).toContain(privatePage);
+    expect((await answer(maker({ action: 'yours', q: 'no such title' }, owner))).yours).toMatchObject({ total: 0, items: [], next: null });
 
     await nameSwitch(owner.id, false);
     expect((await answer(maker({ action: 'yours' }, owner))).yours).toMatchObject({ open: false, nameOff: true });

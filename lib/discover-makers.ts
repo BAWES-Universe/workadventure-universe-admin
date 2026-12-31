@@ -35,7 +35,7 @@ const requests = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('visit'), userId: id }),
   z.strictObject({ action: z.literal('preview') }),
   z.strictObject({ action: z.literal('me') }),
-  z.strictObject({ action: z.literal('yours'), offset: z.int().min(0).optional(), limit: z.int().min(1).max(YOURS_PAGE).optional(), bot: id.optional() }),
+  z.strictObject({ action: z.literal('yours'), offset: z.int().min(0).optional(), limit: z.int().min(1).max(YOURS_PAGE).optional(), bot: id.optional(), q: z.string().trim().min(1).max(100).optional() }),
   z.strictObject({ action: z.literal('disable') }),
   // `disable`, and everything in `save` but the address, is what a game from before one profile still sends: taken, and it changes nothing
   z.strictObject({ action: z.literal('save'), handle, name: z.string().optional(), bio: z.string().optional(), enabled: z.boolean().optional() }),
@@ -269,7 +269,7 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
  * The person's own page: their profile as it shows, whether anyone else can open it yet, and whether their name is left off the pages they
  * share; then their Bricks and what they made (lib/discover-yours.ts).
  */
-async function yours(userId: string, input: { offset?: number; limit?: number; bot?: string }) {
+async function yours(userId: string, input: { offset?: number; limit?: number; bot?: string; q?: string }) {
   const picture = await wokaLayersFor(userId);
   const head = await snapshot(async tx => {
     const live = await tx.discoverMaker.findUnique({ where: { userId }, select: { handle: true, name: true, enabled: true } });

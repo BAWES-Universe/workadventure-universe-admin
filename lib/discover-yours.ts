@@ -69,12 +69,14 @@ const fields = {
 } as const;
 type Row = Prisma.ArtifactGetPayload<{ select: typeof fields }>;
 
-export async function yoursFor(userId: string, input: { offset?: number; limit?: number; bot?: string }) {
+export async function yoursFor(userId: string, input: { offset?: number; limit?: number; bot?: string; q?: string }) {
   const now = new Date();
   const offset = input.offset ?? 0;
   const limit = input.limit ?? YOURS_PAGE;
   const where: Prisma.ArtifactWhereInput = {
     ownerId: userId, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }], ...(input.bot ? { makerBotId: input.bot } : {}),
+    // The search in "See all": the title, whatever its letter case
+    ...(input.q ? { title: { contains: input.q, mode: 'insensitive' as const } } : {}),
   };
   const { pins } = await prisma.$transaction((tx) => publicPins(tx, userId));
   // The pinned creation is first, as it is on the page others see
