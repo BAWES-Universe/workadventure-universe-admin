@@ -713,8 +713,11 @@ the statements it sends keep working against the new columns, which are all null
 303. `20261230212000_bot_files_owner_index`
 304. `20261230213000_file_origin_copies`
 305. `20261231100000_brick_device_longer_keys`
-306. `20261231110000_discover_maker_pages_always_on`
+306. `20261231101000_file_origin_deleted_files`
+307. `20261231110000_discover_maker_pages_always_on`
 <!-- migrations:end -->
+
+**A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
 
 **Pictures of versions and previews of files (`20261230210000_version_previews` to `20261230213000_file_origin_copies`).** The first adds the picture columns to `artifact_versions` and `library_item_versions` and creates `preview_jobs`; its triggers queue a picture for every new version, whichever Orbit saves it, and list a version's pictures for removal with its file. The second adds `from_encrypted_chat` to `bot_files`, false for every row there. `20261230212000_bot_files_owner_index` builds its index concurrently, in a migration of its own. If that build is interrupted it leaves an invalid index behind: run `DROP INDEX CONCURRENTLY IF EXISTS "bot_files_owner_id_idx";`, then `npx prisma migrate resolve --rolled-back 20261230212000_bot_files_owner_index`, and deploy again. The last one passes the mark on to every copy of a file its owner has; it replaces the trigger of the second and changes no row that has no marked copy. The three that alter tables wait at most five seconds for their lock and fail rather than hold up writes; the deploy can then be run again after the same `migrate resolve`, with that migration's name. An older Orbit still serving during the deploy, or after a rollback, keeps working: the new columns have defaults, the triggers do the rest, and nothing needs to be undone.
 
