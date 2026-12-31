@@ -113,9 +113,6 @@ model User {
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
   brickTeamsAdded    BrickTeam[]   @relation("BrickTeamAddedBy")
-  showcaseEntries ShowcaseEntry[]
-  showcasePasses  ShowcasePass[]
-
   @@map("users")
   // Drive space given to this person above the server's amount, in GB. Null: the server's.
   driveGb Int? @map("drive_gb")
@@ -637,8 +634,6 @@ model Universe {
   emojis        UniverseEmoji[]
 
   brickTeams BrickTeam[]
-  showcase    Showcase?
-
   @@map("universes")
 }
 
@@ -2334,30 +2329,7 @@ model BrickReportProblem {
   release     String?
   liveAt      DateTime? @map("live_at")
 
-  // Grouped into another problem: its reports count there, and it can be undone
-  sameAsId     String?             @map("same_as_id")
-  sameAs       BrickReportProblem?  @relation("BrickReportSameAs", fields: [sameAsId], references: [id])
-  sameAsOf     BrickReportProblem[] @relation("BrickReportSameAs")
-  // What Undo needs: the problem it was put into itself (`sameAsId` moves on when that one is grouped too), and what it was before
-  groupedInto  String?             @map("grouped_into")
-  groupedFrom  String?             @map("grouped_from") @db.VarChar(10)
-  levelByHand  String?             @map("level_by_hand") @db.VarChar(10)
-  levelByHandId String?   @map("level_by_hand_id")
-  onItId       String?             @map("on_it_id")
-  onItSince    DateTime?           @map("on_it_since")
-  closedById   String?             @map("closed_by_id")
-  closedAt     DateTime?           @map("closed_at")
-  // game | orbit | setting
-  fixKind      String?             @map("fix_kind") @db.VarChar(10)
-  done         String?             @db.VarChar(200)
-  ignoredLevel String?             @map("ignored_level") @db.VarChar(10)
-  highToldAt   DateTime?           @map("high_told_at")
-  backToldAt   DateTime?           @map("back_told_at")
-  pairs        BrickReportPair[]   @relation("BrickReportPairProblem")
-  pairedWith   BrickReportPair[]   @relation("BrickReportPairOther")
-
   @@unique([kind, area, operation, failure, code])
-  @@index([sameAsId])
   @@index([state])
   @@map("brick_report_problems")
 }
@@ -2391,8 +2363,6 @@ model BrickReportNote {
   wordsAt      DateTime?           @map("words_at")
   // stopped | slowed | idea
   effect       String              @db.VarChar(20)
-  // unsaved | lost | private | charged | unasked: what can't wait, for one person
-  fact         String?             @db.VarChar(10)
   // What the bot server already knew, with no words in it: the model, own key or not, the game version, the tools it had
   context      Json?
   // Sent after the latest fix: it took a problem marked fixed back to New, or joined it while it stood reopened by a note. Set under the
@@ -5541,6 +5511,8 @@ model DiscoverShelf {
   autoItems  DiscoverItem[] @relation("DiscoverShelfAuto")
   makerItems DiscoverItem[] @relation("DiscoverShelfMaker")
   lockItems  DiscoverItem[] @relation("DiscoverShelfLock")
+  secondAutoItems  DiscoverItem[] @relation("DiscoverShelfSecondAuto")
+  secondMakerItems DiscoverItem[] @relation("DiscoverShelfSecondMaker")
 
   @@map("discover_shelves")
 }
@@ -5566,6 +5538,14 @@ model DiscoverItem {
   lockShelfId     String?   @map("lock_shelf_id")
   lockedById      String?   @map("locked_by_id")
   lockedAt        DateTime? @map("locked_at")
+  // The optional second category and the tags, each as the check suggested and as the maker answered
+  secondAutoId     String?  @map("second_auto_id")
+  makerSecondState String   @default("unanswered") @map("maker_second_state") @db.VarChar(12)
+  makerSecondId    String?  @map("maker_second_id")
+  autoTags         String[] @default([]) @map("auto_tags")
+  // Once the maker has answered, their list stands, an empty one included
+  tagsByMaker      Boolean  @default(false) @map("tags_by_maker")
+  makerTags        String[] @default([]) @map("maker_tags")
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
@@ -5574,6 +5554,8 @@ model DiscoverItem {
   shelfAuto     DiscoverShelf?  @relation("DiscoverShelfAuto", fields: [shelfAutoId], references: [id], onDelete: Restrict)
   makerShelf    DiscoverShelf?  @relation("DiscoverShelfMaker", fields: [makerShelfId], references: [id], onDelete: Restrict)
   lockShelf     DiscoverShelf?  @relation("DiscoverShelfLock", fields: [lockShelfId], references: [id], onDelete: Restrict)
+  secondAuto    DiscoverShelf?  @relation("DiscoverShelfSecondAuto", fields: [secondAutoId], references: [id], onDelete: Restrict)
+  makerSecond   DiscoverShelf?  @relation("DiscoverShelfSecondMaker", fields: [makerSecondId], references: [id], onDelete: Restrict)
   lockedBy      User?           @relation("DiscoverShelfLockedBy", fields: [lockedById], references: [id], onDelete: SetNull)
   listings      DiscoverListing[]
 
@@ -5667,7 +5649,7 @@ model DiscoverEvent {
   id        String   @id @default(uuid())
   itemId    String?  @map("item_id")
   listingId String?  @map("listing_id")
-  // listing | shelf | lock | shelf_record | setting | hold | showcase_offer (counted against the hourly limit)
+  // listing | shelf | lock | shelf_record | setting | hold
   kind      String   @db.VarChar(20)
   // The person who did it; null when Orbit did it by itself
   actorId   String?  @map("actor_id")
@@ -5675,7 +5657,6 @@ model DiscoverEvent {
   createdAt DateTime @default(now()) @map("created_at")
 
   @@index([itemId, createdAt])
-  @@index([actorId, kind, createdAt])
   @@map("discover_events")
 }
 
@@ -5879,31 +5860,6 @@ model ArtifactRender {
 }
 
 // The transaction key is specific to one problem, release and owner. No address or message is persisted.
-// Every "Group them" and "Not the same" on two problems
-model BrickReportPair {
-  id        String             @id @default(uuid())
-  problemId String             @map("problem_id")
-  problem   BrickReportProblem @relation("BrickReportPairProblem", fields: [problemId], references: [id], onDelete: Cascade)
-  otherId   String             @map("other_id")
-  other     BrickReportProblem @relation("BrickReportPairOther", fields: [otherId], references: [id], onDelete: Cascade)
-  same      Boolean
-  byId      String?            @map("by_id")
-  at        DateTime           @default(now())
-
-  @@index([problemId])
-  @@index([otherId])
-  @@map("brick_report_pairs")
-}
-
-// The game release that last asked for notices
-model BrickReportGame {
-  id      String   @id @db.VarChar(48)
-  release String
-  seenAt  DateTime @map("seen_at")
-
-  @@map("brick_report_game")
-}
-
 model BrickReportNotice {
   key String @id
   lease DateTime
@@ -6274,120 +6230,4 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
-}
-
-// The Showcase of a universe: one public page of work its makers offered and an organiser added (lib/showcase.ts).
-// It points to the maker's own artifact or Brick template, never to a Library team copy, and shows only the version live on Discover.
-model Showcase {
-  universeId String    @id @map("universe_id")
-  intro      String    @default("") @db.VarChar(280)
-  // What last passed the automatic check, and where the words above stand: passed | checking | needs_changes | cant_verify
-  shownIntro     String   @default("") @map("shown_intro") @db.VarChar(280)
-  wordsState     String   @default("passed") @map("words_state") @db.VarChar(20)
-  wordsRevision  Int      @default(1) @map("words_revision")
-  wordsUpdatedAt DateTime @default(now()) @map("words_updated_at")
-  // Set when an organiser closed it, or its universe turned private (a trigger); cleared when an organiser opens it again
-  closedAt   DateTime? @map("closed_at")
-  createdAt  DateTime  @default(now()) @map("created_at")
-
-  universe    Universe             @relation(fields: [universeId], references: [id], onDelete: Cascade)
-  collections ShowcaseCollection[]
-  entries     ShowcaseEntry[]
-
-  @@index([wordsState])
-  @@map("showcases")
-}
-
-model ShowcaseCollection {
-  id         String   @id @default(uuid())
-  universeId String   @map("universe_id")
-  title      String   @db.VarChar(120)
-  intro      String   @default("") @db.VarChar(280)
-  // As on Showcase. shownTitle is null until the words have passed once: until then only organisers see the collection
-  shownTitle     String?  @map("shown_title") @db.VarChar(120)
-  shownIntro     String   @default("") @map("shown_intro") @db.VarChar(280)
-  wordsState     String   @default("checking") @map("words_state") @db.VarChar(20)
-  wordsRevision  Int      @default(1) @map("words_revision")
-  wordsUpdatedAt DateTime @default(now()) @map("words_updated_at")
-  // anyone | members (who may see it), chosen when it is made and never changed. Members' words are never sent to the check
-  audience   String   @default("anyone") @db.VarChar(10)
-  position   Int
-  createdAt  DateTime @default(now()) @map("created_at")
-
-  showcase Showcase                 @relation(fields: [universeId], references: [universeId], onDelete: Cascade)
-  items    ShowcaseCollectionItem[]
-  offers   ShowcaseEntry[]
-
-  @@index([universeId, position])
-  @@index([wordsState])
-  @@map("showcase_collections")
-}
-
-// One work in one Showcase. In it when addedAt is set; offer "waiting" is the maker asking for it to be added (to the Showcase, or to
-// the collection named), "declined" is an organiser's "No thanks" the maker has not dismissed. audience is what the maker agreed to.
-model ShowcaseEntry {
-  id                String    @id @default(uuid())
-  universeId        String    @map("universe_id")
-  kind              String    @db.VarChar(20)
-  subjectId         String    @map("subject_id")
-  makerId           String    @map("maker_id")
-  audience          String    @default("anyone") @db.VarChar(10)
-  addedAt           DateTime? @map("added_at")
-  position          Int       @default(0)
-  offer             String?   @db.VarChar(10)
-  offerCollectionId String?   @map("offer_collection_id")
-  offeredAt         DateTime  @default(now()) @map("offered_at")
-  // The exact version a members-only entry is of; an "anyone" entry follows the live version on Discover and has none
-  version           Int?
-  // Who the waiting offer is for (null: anyone). audience above changes only when an organiser adds it
-  offerAudience     String?   @map("offer_audience") @db.VarChar(10)
-  // SHA-256 of the page a members-only version holds, so a page the Universe team removed stays out
-  contentHash       String?   @map("content_hash") @db.VarChar(64)
-
-  showcase        Showcase                 @relation(fields: [universeId], references: [universeId], onDelete: Cascade)
-  maker           User                     @relation(fields: [makerId], references: [id], onDelete: Cascade)
-  offerCollection ShowcaseCollection?      @relation(fields: [offerCollectionId], references: [id], onDelete: SetNull)
-  items           ShowcaseCollectionItem[]
-  passes          ShowcasePass[]
-
-  @@unique([universeId, kind, subjectId])
-  @@index([makerId])
-  @@index([offerCollectionId])
-  @@map("showcase_entries")
-}
-
-model ShowcaseCollectionItem {
-  collectionId String @map("collection_id")
-  entryId      String @map("entry_id")
-  position     Int
-
-  collection ShowcaseCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
-  entry      ShowcaseEntry      @relation(fields: [entryId], references: [id], onDelete: Cascade)
-
-  @@id([collectionId, entryId])
-  @@index([entryId])
-  @@map("showcase_collection_items")
-}
-
-// One member opening one members-only Showcase entry (lib/showcase-open.ts), at the address /af/<pass>/... Like LibraryPass it is
-// checked against the Universe's members on every request.
-model ShowcasePass {
-  id            String    @id @default(uuid())
-  // SHA-256 of the random part of the address. The address itself is never stored, so this table opens nothing.
-  tokenHash     String    @unique @map("token_hash") @db.VarChar(64)
-  entryId       String    @map("entry_id")
-  userId        String    @map("user_id")
-  versionNumber Int       @map("version_number")
-  cookieHash    String?   @map("cookie_hash") @db.VarChar(64)
-  redeemedAt    DateTime? @map("redeemed_at")
-  expiresAt     DateTime  @map("expires_at")
-  createdAt     DateTime  @default(now()) @map("created_at")
-
-  entry ShowcaseEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
-  user  User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([entryId])
-  @@index([userId])
-  @@index([expiresAt])
-  @@map("showcase_passes")
 }

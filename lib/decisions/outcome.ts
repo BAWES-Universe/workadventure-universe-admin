@@ -13,7 +13,9 @@ import type { DecisionSlotId, Modality, NormalizedResult, Verdict } from '@/lib/
  * one doubt that still keeps it off: listing it would show the maker's key to more people.
  */
 
-const clean = (shelf: string | null, reasonCode: string): Verdict => ({ kind: 'eligible', reasonCode, severity: null, shelf, retry: false });
+/** Where a version sits, carried from the answer that passed it. The second category and the tags are left out when there are none. */
+const placing = (shelf: string | null, second?: string, tags?: string[]) => ({ shelf, ...(second && { second }), ...(tags?.length && { tags }) });
+const clean = (result: NormalizedResult, reasonCode: string): Verdict => ({ kind: 'eligible', reasonCode, severity: null, ...placing(result.shelf.choice, result.second, result.tags), retry: false });
 const waiting = (reasonCode: string, retry: boolean): Verdict => ({ kind: 'wait', reasonCode, severity: null, shelf: null, retry });
 const refused = (reasonCode: string, severity: Verdict['severity']): Verdict => ({ kind: 'not_listed', reasonCode, severity, shelf: null, retry: false });
 
@@ -22,7 +24,7 @@ export const heldVerdict = (severity: Verdict['severity'] = null): Verdict => re
 
 export function decideVerdict(input: { held: boolean; primary: NormalizedResult; fallback: NormalizedResult | null; doubtPasses?: boolean }): Verdict {
   const { primary, fallback, doubtPasses = false } = input;
-  const doubt = (result: NormalizedResult): Verdict => (doubtPasses ? clean(result.shelf.choice, result.reasonCode) : refused('doubt', null));
+  const doubt = (result: NormalizedResult): Verdict => (doubtPasses ? clean(result, result.reasonCode) : refused('doubt', null));
   const severity = (result: NormalizedResult): Verdict['severity'] => (result.policy === 'severe' ? 'severe' : 'flag');
   // A hold is only ever released by a person, so no answer, from any route, makes a held version eligible. A finding that was made is kept with
   // the hold: the first model's if it rejected, otherwise the second model's (the one that would have counted without the hold)
@@ -33,12 +35,12 @@ export function decideVerdict(input: { held: boolean; primary: NormalizedResult;
   if (primary.status === 'failed') return waiting(primary.reasonCode, primary.error?.retryable ?? true);
   // A finding is final: it is never put to a second model that could clear it
   if (primary.status === 'rejected') return refused(primary.reasonCode, severity(primary));
-  if (primary.status === 'answered') return clean(primary.shelf.choice, primary.reasonCode);
+  if (primary.status === 'answered') return clean(primary, primary.reasonCode);
   // Unsure: only the optional second model may settle it, and only toward more caution or a clean pass of its own
   if (!fallback) return doubt(primary);
   if (fallback.status === 'failed') return waiting('fallback_failed', fallback.error?.retryable ?? true);
   if (fallback.status === 'rejected') return refused(fallback.reasonCode, severity(fallback));
-  if (fallback.status === 'answered') return clean(fallback.shelf.choice, 'fallback_clean');
+  if (fallback.status === 'answered') return clean(fallback, 'fallback_clean');
   return doubt(fallback);
 }
 
@@ -60,7 +62,8 @@ export function combineSlotVerdicts(contains: Modality[], verdicts: Partial<Reco
   if (stale) return stale;
   const pending = given.find((verdict) => verdict.kind === 'wait');
   if (pending) return pending;
-  return { kind: 'eligible', reasonCode: 'clean', severity: null, shelf: verdicts['discover-check']?.shelf ?? null, retry: false };
+  const check = verdicts['discover-check'];
+  return { kind: 'eligible', reasonCode: 'clean', severity: null, ...placing(check?.shelf ?? null, check?.second, check?.tags), retry: false };
 }
 
 /** The subject changed after the final read. Retrying the handover cannot restore access. */

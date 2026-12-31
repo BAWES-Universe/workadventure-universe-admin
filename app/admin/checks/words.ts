@@ -22,7 +22,7 @@ interface Terms {
 
 const en = {
   title: 'Automatic checks',
-  subtitle: 'Small decisions Universe makes by itself. You’re told only if one starts getting them wrong.',
+  subtitle: 'Small decisions Universe makes by itself. You’re told only if one stops answering.',
   loadError: 'Automatic checks',
   working: 'Working',
   resting: 'Resting',
@@ -41,8 +41,8 @@ const en = {
   fixedYesterday: 'Fixed by itself yesterday',
   fixedOn: (date: string) => `Fixed by itself on ${date}`,
   fixing: 'Being fixed by itself',
-  fixedText: (job: JobId, why: 'slow' | 'down' | 'wrong', from: string, back: string | null) => {
-    const what = { slow: 'became slow', down: 'stopped answering', wrong: 'started getting test cases wrong' }[why];
+  fixedText: (job: JobId, why: 'slow' | 'down', from: string, back: string | null) => {
+    const what = { slow: 'became slow', down: 'stopped answering' }[why];
     const check = job === 'voice' ? 'The Brick check' : 'The page check';
     const did = job === 'voice' ? 'Bricks asked people instead' : 'New pages waited';
     const after = job === 'voice' ? 'Nothing was sent without asking.' : 'No page was let through unchecked.';
@@ -187,7 +187,7 @@ export type Words = typeof en;
 
 const ar: Words = {
   title: 'الفحوص التلقائية',
-  subtitle: 'قرارات صغيرة تتخذها Universe بنفسها. لا تُخبَر إلا إذا بدأ أحدها يخطئ.',
+  subtitle: 'قرارات صغيرة تتخذها Universe بنفسها. لا تُخبَر إلا إذا توقف أحدها عن الإجابة.',
   loadError: 'الفحوص التلقائية',
   working: 'يعمل',
   resting: 'متوقف مؤقتًا',
@@ -207,7 +207,7 @@ const ar: Words = {
   fixedOn: (date) => `أُصلح من تلقاء نفسه في ${date}`,
   fixing: 'يجري إصلاحه من تلقاء نفسه',
   fixedText: (job, why, from, back) => {
-    const what = { slow: 'صار بطيئًا', down: 'توقف عن الإجابة', wrong: 'بدأ يخطئ في أمثلة الاختبار' }[why];
+    const what = { slow: 'صار بطيئًا', down: 'توقف عن الإجابة' }[why];
     const check = job === 'voice' ? 'فحص الكلام الموجّه إلى الـ Brick' : 'فحص الصفحات';
     const did = job === 'voice' ? 'سألت الـ Bricks الناس بدلًا منه' : 'انتظرت الصفحات الجديدة';
     const after = job === 'voice' ? 'لم يُرسَل شيء دون سؤال.' : 'لم تمرّ أي صفحة دون فحص.';
