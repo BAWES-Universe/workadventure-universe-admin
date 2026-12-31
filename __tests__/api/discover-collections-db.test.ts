@@ -1562,6 +1562,21 @@ run('Discover collections and makers', () => {
     await prisma.artifact.update({ where: { id: listedPage }, data: { latestVersion: 1 } });
     expect((await answer(maker({ action: 'yours' }, owner))).yours.items[0].newer).toBeUndefined();
     await prisma.artifact.update({ where: { id: listedPage }, data: { latestVersion: 2 } });
+    // Listed, then taken back: the published number stays on the row, and nobody else sees it any more
+    for (const openScope of ['me', 'chat']) {
+      await prisma.$transaction(async tx => {
+        await tx.artifact.update({ where: { id: listedPage }, data: { openScope } });
+        await reconcileDiscover(tx, { kind: 'artifact', id: listedPage }, { now: new Date() });
+      });
+      const back = (await answer(maker({ action: 'yours' }, owner))).yours.items.find((item: { id: string }) => item.id === listedPage);
+      expect(back).toMatchObject({ openScope, published: false, teams: [] });
+      expect(back.discover).toBeUndefined();
+      expect(back.newer).toBeUndefined();
+    }
+    await prisma.$transaction(async tx => {
+      await tx.artifact.update({ where: { id: listedPage }, data: { openScope: 'link' } });
+      await reconcileDiscover(tx, { kind: 'artifact', id: listedPage }, { now: new Date() });
+    });
 
     expect((await answer(maker({ action: 'yours', limit: 1 }, owner))).yours).toMatchObject({ total: 2, next: 1, items: [{ id: listedPage }] });
     expect((await answer(maker({ action: 'yours', limit: 1, offset: 1 }, owner))).yours).toMatchObject({ next: null, items: [{ id: privatePage }] });

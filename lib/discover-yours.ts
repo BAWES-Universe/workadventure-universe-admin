@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { linkFollowsLatest } from '@/lib/artifacts';
-import { discoverStatus, type DiscoverStatus } from '@/lib/discover';
+import { discoverStatus, SCOPES_OPEN_BY_LINK, type DiscoverStatus } from '@/lib/discover';
 import { playerShelves } from '@/lib/discover-browse';
 import { publicPins } from '@/lib/daily-publishing/read';
 import { libraryAccess } from '@/lib/library-service';
@@ -110,10 +110,13 @@ export async function yoursFor(userId: string, input: { offset?: number; limit?:
   const why = new Map(pins.map((pin) => [pin.artifactId, { version: pin.version, why: pin.why }]));
 
   const items: YoursItem[] = rows.map((row) => {
-    const published = row.publishedVersion !== null || linkFollowsLatest(row);
-    const discover = discoverOf(statuses.get(row.id), row.publishedVersion !== null, shelves);
+    // Taken back to "Just you" (or the chat), a page keeps its published number but shows nothing to anyone: as the Share
+    // panel does, it counts as published only while its link is on
+    const release = SCOPES_OPEN_BY_LINK.includes(row.openScope) ? row.publishedVersion : null;
+    const published = release !== null || linkFollowsLatest(row);
+    const discover = discoverOf(statuses.get(row.id), release !== null, shelves);
     const pin = why.get(row.id);
-    const newer = row.publishedVersion !== null && row.publishedVersion < row.latestVersion ? (true as const) : undefined;
+    const newer = release !== null && release < row.latestVersion ? (true as const) : undefined;
     return {
       id: row.id, title: row.title, kind: row.kind, version: row.latestVersion, botId: row.makerBotId, botName: row.makerName,
       openScope: row.openScope, published, ...(newer ? { newer } : {}), ...(discover ? { discover } : {}), teams: teams.get(row.id) ?? [], ...(pin ? { pin } : {}),
