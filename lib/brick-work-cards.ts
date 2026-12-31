@@ -463,7 +463,10 @@ export async function readWorkRecord(ownerId: string, id: string, now: Date = ne
   } });
   const ownKey = ((admitted as Prisma.JsonObject)[attempts] as WorkRoute | undefined)?.source === 'own-key';
   const usedUp = row.status === 'ended' && row.reason === 'usage' ? await usedUpNow(ownerId, now) : null;
-  return { ...row, replies, ownKey, ...(usedUp ? { usedUp } : {}) };
+  // False only when no try was ever let in, so nothing was done at all. No replies counted does not say that: a try on
+  // their own key, or one that failed, counts none
+  const started = Object.keys(admitted as Prisma.JsonObject).length > 0;
+  return { ...row, replies, ownKey, started, ...(usedUp ? { usedUp } : {}) };
 }
 
 /**

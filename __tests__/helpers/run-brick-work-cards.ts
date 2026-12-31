@@ -399,6 +399,7 @@ async function main() {
       const whole = (await readWorkRecord(ownerId, pinned.id))!;
       assert.equal(whole.replies, 0);
       assert.equal(whole.ownKey, false);
+      assert.equal(whole.started, false, 'no try was let in');
       assert.deepEqual({ ...whole.usedUp, resumesAt: typeof whole.usedUp?.resumesAt }, { limit: 'replies', resumesAt: 'string', canAsk: true, asked: false });
       assert(!('admitted' in whole) && !('attempts' in whole), 'the running claim is never sent to a screen');
       assert.equal(await askMoreForWork(guest, pinned.id), null, 'another person cannot ask through it');
@@ -416,6 +417,7 @@ async function main() {
       await receipt(null);
       const onKey = (await readWorkRecord(ownerId, own.id))!;
       assert.deepEqual([onKey.replies, onKey.ownKey, onKey.usedUp], [0, true, undefined]);
+      assert.equal(onKey.started, true, 'no reply from the allowance, but it was let in');
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
       // Room again: nothing is used up and there is nothing to ask for
       assert.equal((await readWorkRecord(ownerId, pinned.id))!.usedUp, undefined);
@@ -438,6 +440,7 @@ async function main() {
         { botId: toId, providerId: askRoute.provider, talkedPersonId: ownerId, channel: 'task', brickRunId: again.id, keyOwnerId: ownerId },
       ] });
       assert.equal((await readWorkRecord(ownerId, again.id))!.replies, share);
+      assert.equal((await readWorkRecord(ownerId, again.id))!.started, true);
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
 
       if (db.kind === 'postgres') {
