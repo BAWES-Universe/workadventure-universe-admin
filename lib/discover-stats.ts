@@ -4,22 +4,23 @@
  */
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { countedPerson, madeCount, openedCount, PUBLIC_OPEN_SQL, rankings, starCount } from '@/lib/discover-counts';
+import { countedPerson, countingSince, madeCount, openedCount, PUBLIC_OPEN_SQL, sharedRankings, starCount } from '@/lib/discover-counts';
 import { cardsOf } from '@/lib/discover-browse';
 import { listShelves } from '@/lib/discover-shelves';
-import { aheadOf, frontRows, placeOf, shownNumber } from '@/lib/discover-rank';
+import { aheadOf, frontRows, placeOf, shownNumber, usualWeek } from '@/lib/discover-rank';
 
 const WEEK = 7 * 24 * 60 * 60_000;
 /** This week and the four before it. */
 const WEEKS = 5;
 
 export async function makerStats(userId: string, now = new Date()) {
-  const all = await rankings(now);
+  const all = await sharedRankings(now);
   const mine = all.filter((item) => item.maker === userId).sort((a, b) => b.firstListed.getTime() - a.firstListed.getTime());
   if (!mine.length) return { items: [] };
   const pages = mine.filter((item) => item.kind === 'artifact').map((item) => item.subjectId);
   const templates = mine.filter((item) => item.kind === 'brick_template').map((item) => item.subjectId);
   const maker = Prisma.sql`${userId}`;
+  const since = await countingSince(now);
 
   const totals = await prisma.$queryRaw<{ id: string; stars: number; opened: number; copies: number; made: number }[]>(Prisma.sql`
     SELECT a."id", ${starCount('artifact', Prisma.sql`a."id"`, maker)} AS stars, ${openedCount(Prisma.sql`a."id"`, maker)} AS opened,
@@ -42,6 +43,15 @@ export async function makerStats(userId: string, now = new Date()) {
         GROUP BY 1, 2`)
     : [];
 
+  // Pages anyone but the maker ever had on screen: from a chat, as a guest and before counting all count here
+  const seen = pages.length
+    ? await prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
+        SELECT a."id" FROM "artifacts" a WHERE a."id" = ANY(${pages}::text[])
+          AND (EXISTS (SELECT 1 FROM "artifact_renders" r WHERE r."artifact_id" = a."id" AND r."last_verified_non_owner_render_at" IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM "artifact_facts" f WHERE f."artifact_id" = a."id"
+              AND (f."anonymous_rendered_at" IS NOT NULL OR (f."verified_rendered_at" IS NOT NULL AND f."user_id" IS DISTINCT FROM ${userId}))))`)
+    : [];
+
   const fresh = new Set(frontRows(all, now).fresh.map((item) => item.subjectId));
   const shelves = new Map((await listShelves()).map((shelf) => [shelf.id, shelf.label]));
   const cards = new Map((await cardsOf(mine.map((item) => item.listingId), userId)).map((card) => [card.listingId, card]));
@@ -54,10 +64,8 @@ export async function makerStats(userId: string, now = new Date()) {
     const people = (week: number) => weekly.find((row) => row.id === item.subjectId && row.week === week)?.people ?? 0;
     // Oldest first, as they are drawn
     const counts = Array.from({ length: WEEKS }, (_, i) => people(WEEKS - 1 - i));
-    const age = now.getTime() - item.firstListed.getTime();
-    // The usual week is the earlier whole weeks it has been on Discover
-    const earlier = counts.slice(0, -1).filter((_, i) => (WEEKS - 1 - i + 1) * WEEK <= age);
-    const usual = earlier.length ? shownNumber(Math.floor(earlier.reduce((sum, n) => sum + n, 0) / earlier.length)) : undefined;
+    const average = usualWeek(counts, item.firstListed, since, now);
+    const usual = average === undefined ? undefined : shownNumber(average);
     const thisWeek = counts[WEEKS - 1];
     const place = template ? undefined : placeOf(all, item.subjectId);
     const ahead = template ? undefined : aheadOf(all, item.subjectId, now);
@@ -69,7 +77,9 @@ export async function makerStats(userId: string, now = new Date()) {
       {
         card,
         // Nobody at all is safe to say: it points at no one
-        nobody: (template ? total.made : total.opened) === 0,
+        nobody: template ? total.made === 0 : !seen.some((row) => row.id === item.subjectId),
+        // Listed before counting began and still under five: "fewer than 5" would not be true of it, so say since when
+        ...(!template && opened === undefined && item.firstListed < since ? { since: since.toISOString() } : {}),
         ...(stars === undefined ? {} : { stars }),
         ...(opened === undefined ? {} : { opened }),
         ...(copies === undefined ? {} : { copies }),
@@ -78,10 +88,12 @@ export async function makerStats(userId: string, now = new Date()) {
         ...(template
           ? {}
           : {
-              weeks: counts.map((count, i) => ({
-                start: new Date(now.getTime() - (WEEKS - i) * WEEK).toISOString(),
-                ...(shownNumber(count) === undefined ? {} : { people: count }),
-              })),
+              // A week that ended before counting began is left out, not drawn as a quiet one
+              weeks: counts.flatMap((count, i) => {
+                const start = now.getTime() - (WEEKS - i) * WEEK;
+                if (start + WEEK <= since.getTime()) return [];
+                return [{ start: new Date(start).toISOString(), ...(shownNumber(count) === undefined ? {} : { people: count }) }];
+              }),
             }),
         ...(usual === undefined ? {} : { usual, better: thisWeek > usual }),
         ...(ahead && shelves.has(ahead.shelfId) ? { ahead: { tenths: ahead.tenths, label: shelves.get(ahead.shelfId)! } } : {}),

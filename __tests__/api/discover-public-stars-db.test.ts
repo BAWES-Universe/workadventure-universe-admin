@@ -7,6 +7,7 @@ import { acceptCheckResult, setOnDiscover, type ItemRef } from '@/lib/discover';
 import { createShelf } from '@/lib/discover-shelves';
 import { discoverDetail, discoverPage, discoverRanked, discoverRows } from '@/lib/discover-browse';
 import { discoverStarred, setDiscoverStar } from '@/lib/discover-stars';
+import { share, sharedRankings } from '@/lib/discover-counts';
 import { makerStats } from '@/lib/discover-stats';
 import { acceptRender, recordFact } from '@/lib/artifact-analytics/facts';
 import { POST as star } from '@/app/api/discover/star/route';
@@ -58,6 +59,11 @@ run('Public stars and people who opened it', () => {
     await prisma.discoverGate.deleteMany({ where: { subjectId: { in: subjects.splice(0) } } });
     await prisma.discoverEvent.deleteMany({ where: { OR: [{ itemId: { in: items.splice(0) } }, { data: { path: ['shelfId'], equals: shelf } }] } });
     await prisma.discoverShelf.delete({ where: { id: shelf } });
+  });
+  beforeAll(() => {
+    // Every read here follows a write: nothing is shared between them
+    share.rankingsMs = 0;
+    share.sinceMs = 0;
   });
   afterAll(() => prisma.$disconnect());
 
@@ -268,5 +274,46 @@ run('Public stars and people who opened it', () => {
     expect(await (await stats(request({}, viewer(other.uuid)))).json()).toEqual({ items: [] });
     expect((await stats(request({}))).status).toBe(403);
     expect((await stats(request({ subjectId: id }, viewer(other.uuid)))).status).toBe(400);
+  });
+
+  it('says nobody only when nobody but the maker ever had it on screen, and since when it counts', async () => {
+    const chatted = await page('Opened in chats');
+    const before = await page('Opened before counting');
+    const own = await page('Only its maker');
+    const untouched = await page('Never opened');
+    await prisma.discoverListing.updateMany({
+      where: { item: { artifactId: { in: [chatted.id, before.id, own.id, untouched.id] } } },
+      data: { listedAt: ago(40) },
+    });
+    const [friend] = await crowd(1);
+    await open(chatted.id, friend.id, { fromChat: true });
+    await open(chatted.id, null);
+    await open(before.id, friend.id);
+    await prisma.artifactFact.updateMany({ where: { artifactId: before.id }, data: { publicOpen: null } });
+    await open(own.id, maker.id);
+
+    const { items: mine } = await makerStats(maker.id);
+    const of = (id: string) => mine.find((one) => one.card.subjectId === id)!;
+    expect(of(chatted.id)).toMatchObject({ nobody: false, since: expect.any(String) });
+    expect(of(before.id)).toMatchObject({ nobody: false });
+    expect(of(own.id)).toMatchObject({ nobody: true });
+    expect(of(untouched.id)).toMatchObject({ nobody: true, since: expect.any(String) });
+    // Weeks before counting began are not drawn as quiet ones
+    expect(of(untouched.id).weeks!.length).toBeLessThan(5);
+    expect(of(untouched.id)).not.toHaveProperty('usual');
+  });
+
+  it('shares one read of the ranking for a while, and reads again on another day', async () => {
+    share.rankingsMs = 60_000;
+    try {
+      const day = new Date(Date.now() + 40 * DAY);
+      const first = sharedRankings(day);
+      expect(sharedRankings(day)).toBe(first);
+      await first;
+      expect(sharedRankings(day)).toBe(first);
+      expect(sharedRankings(new Date(day.getTime() + DAY))).not.toBe(first);
+    } finally {
+      share.rankingsMs = 0;
+    }
   });
 });

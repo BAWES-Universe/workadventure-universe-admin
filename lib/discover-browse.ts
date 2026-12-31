@@ -7,7 +7,7 @@ import { notFound } from '@/lib/discover-http';
 import { namesOnPages, personFields } from '@/lib/discover-credit';
 import { CHOSEN_TAGS_SQL, listShelves } from '@/lib/discover-shelves';
 import { TAG_SLUGS, tagCatalogue } from '@/lib/discover-tags';
-import { rankings, withNumbers } from '@/lib/discover-counts';
+import { sharedRankings, withNumbers } from '@/lib/discover-counts';
 import { frontRows, placeOf, sorted, type Language, type Ranked, type Sort } from '@/lib/discover-rank';
 
 type Reader = Pick<Prisma.TransactionClient, '$queryRaw'>;
@@ -127,7 +127,7 @@ export async function cardsOf(listingIds: string[], userId: string | null) {
 
 /** Trending, Fresh finds and Popular on the front page. A row with too little to show is empty. */
 export async function discoverRows(userId: string | null, language?: Language, now = new Date()) {
-  const rows = frontRows(await rankings(now), now, language);
+  const rows = frontRows(await sharedRankings(now), now, language);
   const cards = await cardsOf([...new Set(Object.values(rows).flat().map((item) => item.listingId))], userId);
   const found = new Map(cards.map((card) => [card.listingId, card]));
   const of = (row: Ranked[]) => row.flatMap((item) => found.get(item.listingId) ?? []);
@@ -142,14 +142,14 @@ export async function discoverRanked(
 ) {
   const limit = Math.max(1, Math.min(options.limit ?? 24, 100));
   const offset = options.offset ?? 0;
-  const all = sorted(await rankings(now), options.sort, now, options.shelf === 'new' ? undefined : options.shelf, options.tag, options.language);
+  const all = sorted(await sharedRankings(now), options.sort, now, options.shelf === 'new' ? undefined : options.shelf, options.tag, options.language);
   const items = await cardsOf(all.slice(offset, offset + limit).map((item) => item.listingId), userId);
   return { items, next: all.length > offset + limit ? offset + limit : null };
 }
 
 /** "#3 in Games this week", for the open creation. Absent until its category has enough in it. */
 export async function discoverPlace(subjectId: string, now = new Date()) {
-  const place = placeOf(await rankings(now), subjectId);
+  const place = placeOf(await sharedRankings(now), subjectId);
   if (!place) return undefined;
   const shelf = (await listShelves()).find((item) => item.id === place.shelfId);
   return shelf && { rank: place.rank, shelfId: shelf.id, label: shelf.label };

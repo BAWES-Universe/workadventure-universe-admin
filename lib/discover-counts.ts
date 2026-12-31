@@ -2,7 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { discoverListingSql } from '@/lib/discover';
 import { CHOSEN_TAGS_SQL } from '@/lib/discover-shelves';
-import { isNew, shownNumber, type Ranked } from '@/lib/discover-rank';
+import { isNew, priorWeeks, shownNumber, type Ranked } from '@/lib/discover-rank';
 
 /**
  * Stars and people who opened it (31 Dec 2026). The rules in one place:
@@ -111,12 +111,46 @@ export async function withNumbers<T extends Ref>(items: T[], userId: string | nu
 /** The start of today (UTC): rows and places are worked out over whole days, so they move once a day. */
 export const startOfDay = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 
+/** How long one read is shared by everyone who asks this process: the ranking, and the day counting began. Tests set 0. */
+export const share = { rankingsMs: 60_000, sinceMs: 60 * 60_000 };
+
+let began: { at: Date; until: number } | undefined;
+
+/** When openings began to be counted: nothing before it says how many people opened anything. Now, while there is no opening yet. */
+export async function countingSince(now = new Date(), db: Reader = prisma): Promise<Date> {
+  if (began && began.until > Date.now()) return began.at;
+  const [row] = await db.$queryRaw<{ at: Date | null }[]>(Prisma.sql`SELECT min("occurred_at") AS at FROM "artifact_facts" WHERE "public_open" IS NOT NULL`);
+  if (!row?.at) return now;
+  began = { at: row.at, until: Date.now() + share.sinceMs };
+  return row.at;
+}
+
+let kept: { day: number; until: number; read: Promise<Ranked[]> } | undefined;
+
+/**
+ * The ranking, read once and shared for a minute: its signals move once a day, and it is asked for on every opening. Whoever
+ * reads a card from it reads the listing again, so something withdrawn still disappears at once.
+ */
+export function sharedRankings(now = new Date()): Promise<Ranked[]> {
+  const day = startOfDay(now).getTime();
+  if (kept && kept.day === day && kept.until > Date.now()) return kept.read;
+  const read = rankings(now);
+  const mine = { day, until: Date.now() + share.rankingsMs, read };
+  kept = mine;
+  // A read that failed is not shared
+  read.catch(() => {
+    if (kept === mine) kept = undefined;
+  });
+  return read;
+}
+
 /**
  * Everything On Discover with what Trending, Popular and places are judged by. A person counts once, at their strongest signal:
  * a copy or a Brick made (4), a star (3), an opening (1).
  */
 export async function rankings(now = new Date(), db: Reader = prisma): Promise<Ranked[]> {
   const end = startOfDay(now);
+  const counted = priorWeeks(await countingSince(now, db), end);
   const rows = await db.$queryRaw<Ranked[]>(Prisma.sql`
     WITH listed AS (
       SELECT CASE WHEN a."id" IS NULL THEN 'brick_template' ELSE 'artifact' END AS kind, COALESCE(a."id", t."id") AS "subjectId",
@@ -150,7 +184,7 @@ export async function rankings(now = new Date(), db: Reader = prisma): Promise<R
       FROM (SELECT "subjectId", person, max(weight) AS weight FROM counted GROUP BY 1, 2) one GROUP BY 1
     ), weeks AS (
       SELECT "subjectId", count(*) FILTER (WHERE week = 0)::int AS people, COALESCE(sum(weight) FILTER (WHERE week = 0), 0)::int AS score,
-        (COALESCE(sum(weight) FILTER (WHERE week BETWEEN 1 AND 3), 0) / 3.0)::float8 AS prior
+        (COALESCE(sum(weight) FILTER (WHERE week BETWEEN 1 AND 3), 0) / ${counted}::float8)::float8 AS prior
       FROM (SELECT "subjectId", week, person, max(weight) AS weight FROM counted GROUP BY 1, 2, 3) one GROUP BY 1
     )
     SELECT l.kind, l."subjectId", l."listingId", l.maker, l."shelfId", l."secondShelfId", l.tags, l.title, l.family, l."listedAt", l."firstListed",

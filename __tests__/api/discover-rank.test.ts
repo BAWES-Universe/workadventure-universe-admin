@@ -1,4 +1,4 @@
-import { aheadOf, freshOrder, placeOf, rowOf, sorted, trendingOrder, type Ranked } from '@/lib/discover-rank';
+import { aheadOf, freshOrder, placeOf, rowOf, sorted, trendingOrder, type Ranked, priorWeeks, usualWeek } from '@/lib/discover-rank';
 
 const now = new Date('2026-12-31T12:00:00Z');
 const ago = (days: number) => new Date(now.getTime() - days * 24 * 60 * 60_000);
@@ -52,5 +52,27 @@ describe('Discover ordering', () => {
     expect(freshOrder([known, unseen, fresh], now).map((one) => one.subjectId)).toEqual(['work1', 'work2']);
     expect(sorted([unseen, fresh, known], 'popular', now, 'games').map((one) => one.subjectId)).toEqual(['work3', 'work1', 'work2']);
     expect(sorted([unseen, fresh, known], 'popular', now).map((one) => one.subjectId)).toEqual(['work3']);
+  });
+});
+
+describe('weeks from before counting began', () => {
+  const now = new Date('2027-02-01T00:00:00Z');
+  const ago = (days: number) => new Date(now.getTime() - days * 24 * 60 * 60_000);
+
+  it('are left out of a usual week', () => {
+    // Counting began two weeks ago: only last week was counted whole
+    expect(usualWeek([0, 0, 0, 20, 20], ago(100), ago(14), now)).toBe(20);
+    expect(usualWeek([0, 0, 0, 0, 20], ago(100), ago(6), now)).toBeUndefined();
+    expect(usualWeek([4, 8, 12, 16, 20], ago(100), ago(100), now)).toBe(10);
+    // A new listing has its own start
+    expect(usualWeek([0, 0, 0, 9, 9], ago(14), ago(100), now)).toBe(9);
+  });
+
+  it('are not divided into Trending', () => {
+    expect(priorWeeks(ago(0), now)).toBe(1);
+    expect(priorWeeks(ago(14), now)).toBe(1);
+    expect(priorWeeks(ago(21), now)).toBe(2);
+    expect(priorWeeks(ago(28), now)).toBe(3);
+    expect(priorWeeks(ago(400), now)).toBe(3);
   });
 });

@@ -67,6 +67,24 @@ function turn(value: string): number {
   return hash;
 }
 
+const WEEK_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * How many whole weeks before this one were counted, for Trending's "usual week": counting that began partway through a week
+ * does not make it one. Three at most, and never divided by nothing.
+ */
+export const priorWeeks = (since: Date, end: Date) => Math.max(1, Math.min(3, Math.floor((end.getTime() - since.getTime()) / WEEK_MS) - 1));
+
+/**
+ * A maker's usual week: the average of the earlier whole weeks in which the work was both on Discover and being counted.
+ * `counts` are seven-day totals up to `now`, oldest first, the last being this week. Undefined while there is no such week.
+ */
+export function usualWeek(counts: number[], firstListed: Date, since: Date, now: Date): number | undefined {
+  const counted = now.getTime() - Math.max(firstListed.getTime(), since.getTime());
+  const earlier = counts.slice(0, -1).filter((_, i) => (counts.length - i) * WEEK_MS <= counted);
+  return earlier.length ? Math.floor(earlier.reduce((sum, n) => sum + n, 0) / earlier.length) : undefined;
+}
+
 /** New and little-seen work: what is new first, then what fewest people have seen, taking turns by day. */
 export function freshOrder(items: Ranked[], now: Date): Ranked[] {
   const day = now.toISOString().slice(0, 10);
