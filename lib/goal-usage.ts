@@ -1,9 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, NORMAL_LOOK, ownAccountOf, type GoalsHold } from '@/lib/brick-items';
+import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, ownAccountOf, type GoalsHold } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
-import { repliesPerWindowFor } from '@/lib/credit-replies';
-import { runningExtra } from '@/lib/meter-grants';
 
 /**
  * What a person's Usage page says about goals and tasks (universe-ux #71, step 1): how much of their share is used, what is waiting and
@@ -58,6 +56,8 @@ export interface GoalUsage {
   replies: { perWindow: number; exception: boolean; extra: boolean; windowHours: number };
   runsToday: { used: number; max: number };
   waiting: WaitingItem[];
+  /** How many more wait past the ones in `waiting`. */
+  moreWaiting: number;
   /** Bricks on the person's own key: nothing they do is counted here. */
   ownKeyBricks: { id: string; name: string }[];
   /** The newest runs, up to what a page shows. */
@@ -76,7 +76,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   // The figures and the lines of the runs are read from ONE snapshot, so they add up: a step written while this reads is in both or in neither
   const { standing, since, split, listed } = await prisma.$transaction(
     async (tx) => {
-      const standing = await goalsStanding(personId, now, tx, { signedIn: limits.signedIn, windowHours: limits.windowHours, goalsShare: brickLimits.goalsShare }, false, '', NORMAL_LOOK);
+      const standing = await goalsStanding(personId, now, tx, { signedIn: limits.signedIn, windowHours: limits.windowHours, goalsShare: brickLimits.goalsShare });
       // With no personal limit nothing is held, and the runs are still theirs to see: those of the running window, or of the last window's length
       let since = standing.windowStart;
       let split = { chat: standing.chat, tasks: standing.tasks, inFlight: standing.inFlight };
@@ -93,7 +93,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     // Room for a heavy account: the default 5 s would fail the page where separate reads only took longer
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 10_000, timeout: 30_000 },
   );
-  const [today, ownKeyBricks, held, extra] = await Promise.all([
+  const [today, ownKeyBricks, held] = await Promise.all([
     prisma.brickItemRun.count({ where: countedDayRuns(personId, now) }),
     prisma.bot.findMany({ where: { ...liveBrick, aiProviderRef: { in: ownKeys } }, select: { id: true, name: true, aiProviderRef: true, ownerId: true, aiModel: true }, orderBy: { createdAt: 'asc' } }),
     // What can wait at all: an item that is on, on a Brick that is on, and not a reminder (fixed text, no AI). Which of them
@@ -109,7 +109,6 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
       select: { id: true, botId: true, kind: true, words: true, heldSince: true, heldGoOnRef: true, nextDueAt: true, bot: { select: { name: true, aiProviderRef: true, ownerId: true, aiModel: true } } },
       orderBy: { nextDueAt: 'asc' },
     }),
-    runningExtra(personId, now),
   ]);
   // Who pays is asked once for each provider and model a Brick of theirs is on
   const payer = new Map<string, boolean>();
@@ -120,8 +119,6 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     return payer.get(key) as boolean;
   };
   const dailyFull = today >= brickLimits.runsPerDay;
-  // Behind runs that are going on nothing is held, so nothing is said to be used up
-  const full = standing.busy ? null : standing.hold;
   const freeDay = dailyFull ? await dayRunFreeAt(personId, now, brickLimits.runsPerDay) : null;
   // Who waits for the owner's word is asked once for each provider and model too, by the same rule as the list of a Brick's tasks
   const accounts = new Map<string, Awaited<ReturnType<typeof ownAccountOf>>>();
@@ -133,7 +130,6 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   const forWord: WaitingItem[] = [];
   const forUsage: WaitingItem[] = [];
   for (const item of held) {
-    if (forWord.length + forUsage.length >= LISTED && (forWord.length >= LISTED || item.heldSince === null)) continue;
     const row = { itemId: item.id, brickId: item.botId, brickName: item.bot.name, kind: item.kind, words: item.words };
     if (!(await onUniverse(item.bot))) {
       // It was held on Universe AI and its Brick has since moved to an account of theirs: until "Go on" nothing hands it out
@@ -142,22 +138,22 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
       continue;
     }
     // The window or the share comes first, as it does when a run is handed out. A held item with room again is about to run: not waiting
-    const reason = full ?? (dailyFull ? 'daily_runs' : null);
+    const reason = standing.hold ?? (dailyFull ? 'daily_runs' : null);
     if (!reason) continue;
     // With both used up, the later of the two is when it can run
     const eligible = reason === 'daily_runs' ? freeDay : freeDay && standing.resumesAt && freeDay > standing.resumesAt ? freeDay : standing.resumesAt;
     forUsage.push({ ...row, reason, eligibleAt: standing.noUsage ? null : eligible?.toISOString() ?? null });
   }
   // What needs their word comes first: it is the one thing here that only they can move
-  const waiting = [...forWord, ...forUsage].slice(0, LISTED);
+  const everyWait = [...forWord, ...forUsage];
+  const waiting = everyWait.slice(0, LISTED);
 
   // A Brick whose own key is down and set to use Universe AI is counted here like any other
   const onOwnKey: { id: string; name: string }[] = [];
   for (const bot of ownKeyBricks) if (!(await onUniverse(bot))) onOwnKey.push({ id: bot.id, name: bot.name });
 
-  const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
   return {
-    state: standing.noLimit ? 'no_limit' : full ?? 'ok',
+    state: standing.noLimit ? 'no_limit' : standing.hold ?? 'ok',
     total: standing.total,
     percent: standing.percent,
     share: standing.share,
@@ -165,9 +161,15 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     ...(standing.noUsage ? { noUsage: true as const } : {}),
     resumesAt: standing.noUsage ? null : standing.resumesAt?.toISOString() ?? null,
     windowStartedAt: since?.toISOString() ?? null,
-    replies: { perWindow: perWindow * (extra?.multiplier ?? 1), exception: perWindow !== limits.signedIn, extra: extra !== null && (extra.noLimit || (extra.multiplier ?? 1) > 1), windowHours: limits.windowHours },
+    replies: {
+      perWindow: standing.noLimit ? standing.base : standing.total,
+      exception: standing.base !== limits.signedIn,
+      extra: standing.noLimit || standing.total > standing.base,
+      windowHours: limits.windowHours,
+    },
     runsToday: { used: today, max: brickLimits.runsPerDay },
     waiting,
+    moreWaiting: everyWait.length - waiting.length,
     ownKeyBricks: onOwnKey,
     runs: listed.runs,
     moreRuns: { runs: listed.allRuns - listed.runs.length, steps: listed.allSteps - listed.runs.reduce((sum, run) => sum + run.steps, 0) },

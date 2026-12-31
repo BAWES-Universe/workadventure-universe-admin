@@ -11,7 +11,7 @@ import { createBrick } from '@/lib/brick-create';
 import { saveException } from '@/lib/credit-rules';
 import { recordGrant } from '@/lib/meter-grants';
 import { goalUsage } from '@/lib/goal-usage';
-import { changeItem, claimWork, goalsRoom, NORMAL_LOOK } from '@/lib/brick-items';
+import { changeItem, claimWork, goalsRoom } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { memberUsage } from '@/lib/meter-usage';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
@@ -87,6 +87,7 @@ run('goals and tasks on the Usage page', () => {
     expect(now.runs.reduce((sum, one) => sum + one.steps, 0) + now.split.chat).toBe(now.split.chat + now.split.tasks);
     // The same answer the run check gives
     expect((await goalsRoom(omar.id)).ok).toBe(false);
+    expect(await goalsRoom(omar.id)).not.toHaveProperty('whole');
   });
 
   it('still counts what the window used under a grant with no limit, so the figures add up with the runs', async () => {
@@ -119,6 +120,7 @@ run('goals and tasks on the Usage page', () => {
     await replies(lina, total);
     const now = await goalUsage(lina.id);
     expect(now.state).toBe('window_full');
+    expect(await goalsRoom(lina.id)).toMatchObject({ ok: false, whole: true });
     expect(now.waiting.map((one) => one.reason)).toEqual(['window_full']);
   });
 
@@ -192,6 +194,17 @@ run('goals and tasks on the Usage page', () => {
     expect((await goalUsage(tara.id)).split).toEqual(before);
   });
 
+  it('says how many more wait than the list holds', async () => {
+    const vera = await person('vera');
+    await openWindow(vera);
+    await replies(vera, total);
+    await prisma.brickItem.createMany({
+      data: Array.from({ length: 52 }, () => ({ ownerId: vera.id, botId: vera.brickId, kind: 'watch' as const, words: 'Check my inbox', cadence: { type: 'every', minutes: 60 }, timeZone: 'Asia/Kuwait', nextDueAt: new Date(), heldSince: new Date() })),
+    });
+    const now = await goalUsage(vera.id);
+    expect([now.waiting.length, now.moreWaiting]).toEqual([50, 2]);
+  });
+
   it('lists what needs the person’s word before what only waits for usage', async () => {
     const yara = await person('yara');
     await openWindow(yara);
@@ -203,6 +216,21 @@ run('goals and tasks on the Usage page', () => {
     await prisma.botsAiProvider.create({ data: { providerId: `yara-${tag}`, name: `Yara ${tag}`, type: 'openai', enabled: true, model: 'own-model', ownerId: yara.id } });
     await prisma.bot.update({ where: { id: other.id }, data: { aiProviderRef: `yara-${tag}` } });
     expect((await goalUsage(yara.id)).waiting.map((one) => [one.itemId, one.reason])).toEqual([[mine.id, 'needs_go_on'], [waits.id, 'window_full']]);
+    // Even a full page of earlier scheduled work must leave space for Go on. Calls on that account use none of this window.
+    await replies(yara, 2, { botId: other.id, providerId: `yara-${tag}`, keyOwnerId: yara.id, channel: 'task' });
+    await prisma.brickItem.createMany({
+      data: Array.from({ length: 50 }, () => ({ ownerId: yara.id, botId: yara.brickId, kind: 'schedule' as const, words: 'News', cadence: { type: 'every', minutes: 60 }, timeZone: 'Asia/Kuwait', nextDueAt: new Date(Date.now() - 60_000) })),
+    });
+    try {
+      const goals = (await memberUsage(yara.id)).goals;
+      if (!goals || !('state' in goals)) throw new Error('Missing goals usage');
+      expect(goals).toMatchObject({ moreWaiting: 2, split: { chat: total, tasks: 0, inFlight: 0 } });
+      expect(goals.waiting).toHaveLength(50);
+      expect(goals.waiting[0]).toMatchObject({ itemId: mine.id, reason: 'needs_go_on', eligibleAt: null, goOn: { key: `yara-${tag}` } });
+      expect(goals.waiting.slice(1).every((entry) => entry.reason === 'window_full')).toBe(true);
+    } finally {
+      await prisma.brickItem.deleteMany({ where: { ownerId: yara.id, kind: 'schedule' } });
+    }
   });
 
   it('goes on with what waits when the person says so and the Brick can run it, as the one run that was put off', async () => {
@@ -226,6 +254,7 @@ run('goals and tasks on the Usage page', () => {
     const { runs } = await claimWork(new Date(), 500);
     expect(runs.filter((one) => one.itemId === held.id)).toHaveLength(1);
     expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: held.id } })).toMatchObject({ heldSince: null });
+    expect(await goalUsage(dana.id)).toMatchObject({ split: { chat: total, tasks: 0, inFlight: 0 }, runsToday: { used: 0 }, runs: [] });
   });
 
   it('does not call a server key the person’s own', async () => {
@@ -250,7 +279,7 @@ run('goals and tasks on the Usage page', () => {
     await recordGrant({ personId: lina.id, settlement: 'gift', startsAt: new Date(Date.now() - 1000), endsAt: new Date(Date.now() + 3_600_000), givenById: lina.id, grantKey: `goalusage-none-${randomUUID()}`, noLimit: true });
     const going = await item(lina);
     await ran(going.id, { state: 'claimed', leaseUntil: new Date(Date.now() + 60_000) });
-    expect((await goalUsage(lina.id)).split).toEqual({ chat: 0, tasks: 0, inFlight: NORMAL_LOOK });
+    expect((await goalUsage(lina.id)).split).toEqual({ chat: 0, tasks: 0, inFlight: 1 });
   });
 
   it('gives the later time when the share and the day’s runs are both used up', async () => {
@@ -283,7 +312,7 @@ run('goals and tasks on the Usage page', () => {
     const going = await item(ali);
     const claimed = await ran(going.id, { state: 'claimed', leaseUntil: new Date(Date.now() + 60_000), manual: true });
     const now = await goalUsage(ali.id);
-    expect(now.split).toEqual({ chat: 0, tasks: 0, inFlight: NORMAL_LOOK });
+    expect(now.split).toEqual({ chat: 0, tasks: 0, inFlight: 1 });
     expect(now.runs).toEqual([expect.objectContaining({ id: claimed.id, running: true, manual: true, steps: 0 })]);
   });
 
@@ -367,76 +396,5 @@ run('goals and tasks on the Usage page', () => {
     broken.mockRestore();
     expect(page.goals).toEqual({ unavailable: true });
     expect(page.chat.unavailable).toBeUndefined();
-  });
-
-  /** A goal check that fell due `hoursAgo`; only these tests make this kind, so they ask for it alone. */
-  const dueGoal = (who: Person, hoursAgo: number) => item(who, { kind: 'goal', words: 'Plan the trip', nextDueAt: new Date(Date.now() - hoursAgo * 60 * 60_000) });
-  const claimGoals = (limit = 500) => claimWork(new Date(), limit, undefined, ['goal']);
-  const stateOf = (itemId: string) => prisma.brickItem.findUniqueOrThrow({ where: { id: itemId }, select: { heldSince: true, nextDueAt: true } });
-
-  it('starts one look where the share has room for one, and neither holds nor mentions the other while the first goes on', async () => {
-    const mira = await person('mira');
-    await openWindow(mira);
-    await replies(mira, share - NORMAL_LOOK - 1, { channel: 'task' });
-    const first = await dueGoal(mira, 3);
-    const second = await dueGoal(mira, 2);
-    const asked = await claimGoals();
-    expect(asked.runs.filter((one) => [first.id, second.id].includes(one.itemId)).map((one) => one.itemId)).toEqual([first.id]);
-    expect(asked.held.filter((one) => one.itemId === second.id)).toEqual([]);
-    expect(await stateOf(second.id)).toEqual({ heldSince: null, nextDueAt: second.nextDueAt });
-    const page = await goalUsage(mira.id);
-    expect(page).toMatchObject({ state: 'ok', split: { inFlight: NORMAL_LOOK }, waiting: [] });
-
-    // Each step it writes is counted in place of a held one, so together they stay what a look takes
-    const going = asked.runs.find((one) => one.itemId === first.id)!;
-    await replies(mira, NORMAL_LOOK - 1, { channel: 'task', brickRunId: going.runId });
-    expect((await goalUsage(mira.id)).split).toMatchObject({ tasks: share - 2, inFlight: 1 });
-
-    // Over, having used them all: what is counted now leaves too little, so the second is held and said, as for any other
-    await replies(mira, 1, { channel: 'task', brickRunId: going.runId });
-    await prisma.brickItemRun.update({ where: { id: going.runId }, data: { state: 'done' } });
-    const later = await claimGoals();
-    expect(later.runs.filter((one) => one.itemId === second.id)).toEqual([]);
-    expect(later.held.filter((one) => one.itemId === second.id)).toHaveLength(1);
-  });
-
-  it('starts the second at the next ask when the first is over and left room', async () => {
-    const tala = await person('tala');
-    await openWindow(tala);
-    await replies(tala, share - NORMAL_LOOK - 1, { channel: 'task' });
-    const first = await dueGoal(tala, 3);
-    const second = await dueGoal(tala, 2);
-    const going = (await claimGoals()).runs.find((one) => one.itemId === first.id)!;
-    await replies(tala, 1, { channel: 'task', brickRunId: going.runId });
-    await prisma.brickItemRun.update({ where: { id: going.runId }, data: { state: 'done' } });
-    expect((await claimGoals()).runs.map((one) => one.itemId)).toContain(second.id);
-  });
-
-  it('keeps a run that was asked for queued behind the look that is going on', async () => {
-    const dina = await person('dina');
-    await openWindow(dina);
-    await replies(dina, share - NORMAL_LOOK - 1, { channel: 'task' });
-    const first = await dueGoal(dina, 3);
-    const other = await item(dina, { kind: 'goal' });
-    const going = (await claimGoals()).runs.find((one) => one.itemId === first.id)!;
-    const tap = await changeItem(dina.brickId, other.id, { userId: dina.uuid, action: 'run', key: `tap-${tag}` });
-    expect(tap).toMatchObject({ ok: true });
-    expect((await claimGoals()).runs.filter((one) => one.itemId === other.id)).toEqual([]);
-    expect(await prisma.brickItemRun.findFirstOrThrow({ where: { itemId: other.id }, select: { state: true } })).toEqual({ state: 'queued' });
-    await prisma.brickItemRun.update({ where: { id: going.runId }, data: { state: 'done' } });
-    expect((await claimGoals()).runs.map((one) => one.itemId)).toContain(other.id);
-  });
-
-  it('does not let one person’s looks that cannot start yet fill the batch ahead of everyone else', async () => {
-    const busy = await person('busy');
-    const next = await person('next');
-    await openWindow(busy);
-    await replies(busy, share - NORMAL_LOOK - 1, { channel: 'task' });
-    // Older than anything another test left due, so they are what a small batch meets first
-    const mine = [await dueGoal(busy, 1003), await dueGoal(busy, 1002), await dueGoal(busy, 1001)];
-    const theirs = await dueGoal(next, 1000);
-    const { runs } = await claimGoals(2);
-    expect(runs.map((one) => one.itemId)).toContain(theirs.id);
-    expect(runs.filter((one) => mine.some((own) => own.id === one.itemId))).toHaveLength(1);
   });
 });

@@ -366,8 +366,6 @@ run('goals and tasks, in a real database', () => {
 
   it('ends a watch after its one more look finds nothing, but not while it waits for an OK, and not once it was reopened', async () => {
     const lark = await person('lark');
-    // Four looks at once are more than the usual share holds, and usage is not what is tested here
-    await recordGrant({ personId: lark.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: lark.id, grantKey: `lark-${randomUUID()}`, noLimit: true });
     const told = async (words: string) => {
       const watch = await set(lark, { kind: 'watch', words, condition: 'One arrives', cadence: { type: 'every', minutes: 60 } });
       const [first] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === watch.id);
@@ -629,7 +627,6 @@ run('goals and tasks, in a real database', () => {
 
   it('a run that is handed out again while its server reports does not deadlock or lose what was claimed', async () => {
     const lou = await person('lou');
-    await recordGrant({ personId: lou.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: lou.id, grantKey: `lou-${randomUUID()}`, noLimit: true });
     const items: { id: string }[] = [];
     for (const name of ['a', 'b', 'c', 'd']) items.push(await set(lou, { kind: 'schedule', words: name, cadence: { type: 'every', minutes: 60 } }));
     const claimed = (await claimDueRuns(at(HOUR + MIN))).filter((one) => items.some((item) => item.id === one.itemId));
@@ -1323,8 +1320,8 @@ run('goals and tasks, in a real database', () => {
     it('runs a watch while goals and tasks are inside their share, and leaves live chat its room', async () => {
       const gsabel = await person('gsabel');
       const watch = await set(gsabel, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
-      // 6 of the 9 replies goals and tasks may use (30% of 30) are used: room for a normal look (3) is left
-      await usage(gsabel, 6, 'task');
+      // 8 of the 9 replies goals and tasks may use (30% of 30) are used
+      await usage(gsabel, 8, 'task');
       expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), watch.id)).toHaveLength(1);
       // Chat is far from its limit and still allowed
       expect(await checkReplyAllowance(gsabel.brickId, { userId: gsabel.uuid, isGuest: false, source: 'universe-ai' }, at(HOUR + 2 * MIN))).toEqual({ allowed: true });
@@ -1467,21 +1464,19 @@ run('goals and tasks, in a real database', () => {
       const first = await set(gsbat, { kind: 'watch', words: 'One', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const second = await set(gsbat, { kind: 'watch', words: 'Two', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const third = await set(gsbat, { kind: 'watch', words: 'Three', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
-      // 3 of the 9 calls goals and tasks may use are used: each look that starts holds three, so two start, not three. The third is behind
-      // runs that are going on, so it is not held and nothing is said
-      await usage(gsbat, 3, 'task');
+      // 7 of the 9 calls goals and tasks may use are used: room for two more, not three
+      await usage(gsbat, 7, 'task');
       const work = await claimWork(at(HOUR + 2 * MIN));
       expect(mineIn(work, first.id, second.id, third.id)).toHaveLength(2);
-      expect(work.held.filter((one) => one.userId === gsbat.uuid)).toEqual([]);
-      expect(await prisma.brickItem.count({ where: { ownerId: gsbat.id, heldSince: { not: null } } })).toBe(0);
+      expect(work.held.filter((one) => one.userId === gsbat.uuid)).toHaveLength(1);
     });
 
     it('a run on the owner’s own key is not counted against the Universe AI room of their other Bricks', async () => {
       const gsmix = await person('gsmix');
       const own = await makeBrick(gsmix.id, { name: 'Own key Brick' });
       await prisma.bot.update({ where: { id: own.id }, data: { aiProviderRef: 'my-own-key' } });
-      // 6 of the 9 calls goals and tasks may use are used; the room is one more look
-      await usage(gsmix, 6, 'task');
+      // 8 of the 9 calls goals and tasks may use are used; the room is one more
+      await usage(gsmix, 8, 'task');
       const onOwnKey = await set({ uuid: gsmix.uuid, brickId: own.id }, { kind: 'watch', words: 'Mine', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const onUniverse = await set(gsmix, { kind: 'watch', words: 'Ours', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       // The own-key run is handed out first (it is never held) and takes none of the room: the Universe AI one still runs
@@ -1490,15 +1485,15 @@ run('goals and tasks, in a real database', () => {
       expect(work.held.filter((one) => one.userId === gsmix.uuid)).toEqual([]);
     });
 
-    it('a call a run has written takes one of the places it held, so nothing is counted twice', async () => {
+    it('a run that has written a call holds no place more, so nothing is counted twice', async () => {
       const gspast = await person('gspast');
       const first = await set(gspast, { kind: 'watch', words: 'One', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       // Set a little later, so it falls due after the first one's run has been handed out
       const second = await set(gspast, { kind: 'watch', words: 'Two', condition: 'It drops', cadence: { type: 'every', minutes: 60 } }, at(3 * MIN));
-      // 3 of the 9 calls goals and tasks may use are used
-      await usage(gspast, 3, 'task');
+      // 7 of the 9 calls goals and tasks may use are used
+      await usage(gspast, 7, 'task');
       expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), first.id)).toHaveLength(1);
-      // The run writes one call, naming itself, while it is still open: 4 are counted and it holds 2, which leaves a look's 3
+      // The run writes one call, naming itself, while it is still open: 8 are counted, and it holds no place more
       const started = await prisma.brickItemRun.findFirstOrThrow({ where: { itemId: first.id } });
       await prisma.botsAiUsage.create({ data: { botId: gspast.brickId, providerId: 'universe-ai', talkedPersonId: gspast.id, channel: 'task', brickRunId: started.id, timestamp: at(HOUR + 3 * MIN) } });
       const work = await claimWork(at(HOUR + 5 * MIN));
@@ -1553,9 +1548,9 @@ run('goals and tasks, in a real database', () => {
       // The bot server told them all
       for (const note of first.held.filter((one) => one.userId === gspart.uuid)) expect(await markHeldTold(note.itemId, note.waitId)).toEqual({ ok: true, told: true });
       const before = await prisma.brickItem.findMany({ where: { id: { in: items.map((one) => one.id) } } });
-      // Room for one look comes free: only one of the three can carry on
-      const rows = await prisma.botsAiUsage.findMany({ where: { talkedPersonId: gspart.id }, take: 3 });
-      await prisma.botsAiUsage.deleteMany({ where: { id: { in: rows.map((row) => row.id) } } });
+      // One place comes free: only one of the three can carry on
+      const row = await prisma.botsAiUsage.findFirstOrThrow({ where: { talkedPersonId: gspart.id } });
+      await prisma.botsAiUsage.delete({ where: { id: row.id } });
       const work = await claimWork(at(HOUR + 10 * MIN));
       expect(mineIn(work, ...items.map((one) => one.id))).toHaveLength(1);
       expect(work.held.filter((one) => one.userId === gspart.uuid)).toEqual([]);
@@ -1583,8 +1578,8 @@ run('goals and tasks, in a real database', () => {
       const gsfail = await person('gsfail');
       const a = await set(gsfail, { kind: 'watch', words: 'A', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const b = await set(gsfail, { kind: 'watch', words: 'B', condition: 'It drops', cadence: { type: 'every', minutes: 60 } }, at(3 * MIN));
-      // 6 of the 9 calls goals and tasks may use are used: room for one look
-      await usage(gsfail, 6, 'task');
+      // 8 of the 9 calls goals and tasks may use are used: room for one run
+      await usage(gsfail, 8, 'task');
       const first = await claimWork(at(HOUR + 2 * MIN));
       expect(mineIn(first, a.id)).toHaveLength(1);
       expect(mineIn(first, b.id)).toEqual([]);
@@ -1602,15 +1597,15 @@ run('goals and tasks, in a real database', () => {
       const gsdm = await person('gsdm');
       const a = await set(gsdm, { kind: 'watch', words: 'A', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const b = await set(gsdm, { kind: 'watch', words: 'B', condition: 'It drops', cadence: { type: 'every', minutes: 60 } }, at(3 * MIN));
-      await usage(gsdm, 6, 'task');
+      await usage(gsdm, 8, 'task');
       const first = await claimWork(at(HOUR + 2 * MIN));
       const runA = first.runs.find((one) => one.itemId === a.id)!;
       await prisma.botsAiUsage.create({ data: { botId: gsdm.brickId, providerId: 'universe-ai', talkedPersonId: gsdm.id, channel: 'dm', brickRunId: runA.runId, timestamp: at(HOUR + 3 * MIN) } });
       expect(mineIn(await claimWork(at(HOUR + 5 * MIN)), b.id)).toEqual([]);
     });
 
-    const OLD_SERVER = { itemReminder: false, noUsageNotice: false, slowNotice: false };
-    const NEW_SERVER = { itemReminder: true, noUsageNotice: true, slowNotice: true };
+    const OLD_SERVER = { itemReminder: false, noUsageNotice: false };
+    const NEW_SERVER = { itemReminder: true, noUsageNotice: true };
     /** A super admin's exception: this person's Universe AI replies are `amount`, or none. */
     async function ownNumber(who: { id: string }, amount: number | null) {
       await saveException({ categoryId: 'universe_ai', ...(amount === null ? { schedule: 'none' as const } : { amount, schedule: 'once' as const }), recipients: { kind: 'people', userIds: [who.id] } }, { userId: who.id, superAdmin: true }, NOW);
@@ -1833,7 +1828,7 @@ run('goals and tasks, in a real database', () => {
       // The first Brick was last changed before its wait began; the second one since, so its account may be another one
       await prisma.bot.update({ where: { id: gsoldwait.brickId }, data: { updatedAt: at(0) } });
       await prisma.bot.update({ where: { id: gsmovedwait.brickId }, data: { updatedAt: at(2 * HOUR) } });
-      const updates = readFileSync('prisma/migrations/20261226190000_brick_item_held_again/migration.sql', 'utf8')
+      const updates = readFileSync('prisma/migrations/20270105100600_brick_item_held_again/migration.sql', 'utf8')
         .replace(/^--.*$/gm, '')
         .split(';')
         .map((one) => one.trim())
@@ -2272,14 +2267,15 @@ run('goals and tasks, in a real database', () => {
         },
         replyWindow: { findUnique: async () => (seen.push('window') as unknown, { startedAt: at(0) }) },
         meterGrant: { findMany: async () => (seen.push('extra usage') as unknown, []) },
+        limitExtra: { aggregate: async () => (seen.push('extra replies') as unknown, { _sum: { amount: BigInt(0) } }) },
         grantRule: { findMany: async () => (seen.push('own number') as unknown, []) },
       };
       // The global client must not be touched by either
-      const spies = [jest.spyOn(prisma, '$queryRaw'), jest.spyOn(prisma.replyWindow, 'findUnique'), jest.spyOn(prisma.meterGrant, 'findMany'), jest.spyOn(prisma.botsAiUsage, 'count'), jest.spyOn(prisma.grantRule, 'findMany')];
+      const spies = [jest.spyOn(prisma, '$queryRaw'), jest.spyOn(prisma.replyWindow, 'findUnique'), jest.spyOn(prisma.meterGrant, 'findMany'), jest.spyOn(prisma.limitExtra, 'aggregate'), jest.spyOn(prisma.botsAiUsage, 'count'), jest.spyOn(prisma.grantRule, 'findMany')];
       try {
         expect(await goalsRoom(gstx.id, at(HOUR), db as never, settings)).toEqual({ ok: true });
         expect(await windowStart(`ua:person:${gstx.id}`, 5, at(HOUR), db as never)).toEqual(at(HOUR));
-        expect(seen.sort()).toEqual(['extra usage', 'own number', 'usage', 'window', 'window start']);
+        expect(seen.sort()).toEqual(['extra replies', 'extra usage', 'own number', 'usage', 'window', 'window start']);
         for (const spy of spies) expect(spy).not.toHaveBeenCalled();
       } finally {
         for (const spy of spies) spy.mockRestore();
@@ -2291,18 +2287,18 @@ run('goals and tasks, in a real database', () => {
       const a = await set(gsover, { kind: 'watch', words: 'A', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const b = await set(gsover, { kind: 'watch', words: 'B', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       const c = await set(gsover, { kind: 'watch', words: 'C', condition: 'It drops', cadence: { type: 'every', minutes: 60 } }, at(3 * MIN));
-      // 3 of the 9 calls goals and tasks may use are used: room for two looks to start
-      await usage(gsover, 3, 'task');
+      // 7 of the 9 calls goals and tasks may use are used: room for two runs
+      await usage(gsover, 7, 'task');
       const first = await claimWork(at(HOUR + 2 * MIN));
       expect(mineIn(first, a.id, b.id)).toHaveLength(2);
-      // B writes its call and finishes; A has written nothing yet and still holds its three
+      // B writes its call and finishes; A has written nothing yet and still holds its place
       const runB = first.runs.find((one) => one.itemId === b.id)!;
       await prisma.botsAiUsage.create({ data: { botId: gsover.brickId, providerId: 'universe-ai', talkedPersonId: gsover.id, channel: 'task', brickRunId: runB.runId, timestamp: at(HOUR + 3 * MIN) } });
       await finishRun(runB.runId, { attempt: runB.attempt, state: 'done', outcome: 'quiet' }, at(HOUR + 4 * MIN));
-      // 4 counted plus A's 3 leaves no room for a look: C waits for A, with nothing held or said
+      // 8 counted plus A's place is the whole share: C waits
       const next = await claimWork(at(HOUR + 5 * MIN));
       expect(mineIn(next, c.id)).toEqual([]);
-      expect(next.held.map((one) => one.itemId)).not.toContain(c.id);
+      expect(next.held.map((one) => one.itemId)).toContain(c.id);
     });
 
     it('lets extra usage raise the room goals and tasks have, as it does for chat: a multiple raises it, no limit lifts it, and it is back to the usual when it ends', async () => {

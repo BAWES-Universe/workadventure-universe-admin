@@ -1,6 +1,8 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useAdminLanguage } from '../use-admin-language';
+
+import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, Info, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -8,6 +10,7 @@ import { PickCard, Radio } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from './form-sheet';
 import { ComputersAndMoney } from './computers-money';
+import { SpendingLimits, type MeterSettings } from './spending-limits';
 import { LoadError, LoadingRows, SectionHeader, SettingSwitch, Settings } from './ds';
 import {
   ARTIFACT_LIMITS_RECOMMENDED,
@@ -44,8 +47,6 @@ export interface Limit {
   options: LimitOption[];
   /** Nothing is set yet and no value is suggested (game #1999: a computer's money comes from our own test): the row says "Not set", with no recommended mark. */
   unset?: boolean;
-  /** What an unset row says in place of "Not set". */
-  unsetLabel?: string;
   /** Shown under the choices in the sheet: cost or what it affects. */
   note?: string;
   /** No "Other" box (a choice between fixed steps). */
@@ -69,36 +70,45 @@ export interface ModelCap {
   short: string;
 }
 
-export function shown(limit: Limit, value = limit.value): string {
-  if (limit.unset && value === limit.value) return limit.unsetLabel ?? 'Not set';
+const translatedUnit = (unit: string, ar: boolean) => {
+  const units: Record<string, string> = { dollars: 'دولار', minutes: 'دقيقة', jobs: 'مهمة', seconds: 'ثانية', days: 'يوم', calls: 'مكالمة' };
+  return ar ? units[unit] ?? unit : unit;
+};
+
+export function shown(limit: Limit, value = limit.value, ar = false): string {
+  if (limit.unset && value === limit.value) return ar ? 'غير محدد' : 'Not set';
   const option = limit.options.find((entry) => entry.value === value);
   if (option) return option.label;
   // Money reads as dollars and a share as a percent, not as "0.5 dollars"
   if (limit.unit === 'dollars') return `$${value.toLocaleString('en', { maximumFractionDigits: 6 })}`;
   if (limit.unit === 'percent') return `${value.toLocaleString('en', { maximumFractionDigits: 2 })}%`;
-  return `${value.toLocaleString('en')} ${limit.unit}`;
+  return `${value.toLocaleString('en')} ${translatedUnit(limit.unit, ar)}`;
 }
 
 /** The neutral pill that marks the recommended value: a fact, so it is neither violet nor gradient. */
 export function RecommendedPill() {
+  const { ar } = useAdminLanguage();
   return (
     <span className="inline-flex h-[22px] items-center whitespace-nowrap rounded-full border border-foreground/15 px-2.5 text-[11px] font-semibold text-foreground/85">
-      Recommended
+      {ar ? 'موصى به' : 'Recommended'}
     </span>
   );
 }
 
 /** One row: what it is, what it does, and its value; the whole row opens the choices. */
 export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }) {
+  const { ar } = useAdminLanguage();
   const isRecommended = limit.value === limit.recommended;
   // A limit with no recommended value (a negative one) shows its value alone, and "Not set" while nothing is set
-  const mark = limit.unset || limit.recommended < 0 ? null : isRecommended ? <RecommendedPill /> : <span className="text-[11px] text-muted-foreground">Recommended: {shown(limit, limit.recommended)}</span>;
+  const mark = limit.unset || limit.recommended < 0 ? null : isRecommended ? <RecommendedPill /> : <span className="text-[11px] text-muted-foreground">{ar ? 'الموصى به' : 'Recommended'}: {shown(limit, limit.recommended, ar)}</span>;
   return (
     <button
       type="button"
       onClick={onOpen}
+      // The Budget page links straight to a row
+      id={`limit-${limit.id}`}
       data-testid={`limit-${limit.id}`}
-      className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-foreground/20"
+      className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-start transition-colors hover:border-foreground/20"
     >
       <span className="grid min-w-0 flex-1 gap-0.5">
         <strong className="text-sm font-semibold">{limit.label}</strong>
@@ -116,12 +126,12 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
           </span>
         )}
         <span className="mt-1.5 flex flex-wrap items-center gap-2 sm:hidden">
-          <span className="text-sm font-bold">{shown(limit)}</span>
+          <span className="text-sm font-bold">{shown(limit, limit.value, ar)}</span>
           {mark}
         </span>
       </span>
       <span className="hidden shrink-0 justify-items-end gap-1 sm:grid">
-        <span className="text-sm font-bold">{shown(limit)}</span>
+        <span className="text-sm font-bold">{shown(limit, limit.value, ar)}</span>
         {mark}
       </span>
       <ChevronRight size={18} aria-hidden="true" className="shrink-0 text-muted-foreground" />
@@ -131,6 +141,8 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
 
 /** The choices for one limit: radio cards with what each means, the recommended one marked, and Other. */
 export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone: (value: number) => Promise<void> | void; onCancel: () => void }) {
+  const { ar, dir } = useAdminLanguage();
+  const unit = translatedUnit(limit.unit, ar);
   const known = !limit.unset && limit.options.some((option) => option.value === limit.value);
   const [picked, setPicked] = useState<number | 'other' | 'clear'>(limit.unset && limit.clearable ? 'clear' : known ? limit.value : 'other');
   const [other, setOther] = useState(known || limit.unset ? '' : String(limit.value));
@@ -141,14 +153,14 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
   const range = limit.range;
   // A row that can't go above another says the lower of the two as its most
   const most = range ? Math.min(range.max, limit.atMost?.value ?? range.max) : 0;
-  const rangeLine = range ? `Between ${range.min.toLocaleString('en')} and ${most.toLocaleString('en')} ${limit.unit}.` : null;
+  const rangeLine = range ? ar ? `بين ${range.min} و${most} ${unit}.` : `Between ${range.min.toLocaleString('en')} and ${most.toLocaleString('en')} ${limit.unit}.` : null;
   const outOfRange = picked === 'other' && other.trim() !== '' && !!range && (Number.isNaN(value) || value < range.min || value > range.max || (!!range.whole && !Number.isInteger(value)));
   const aboveOther = !!limit.atMost && value > limit.atMost.value;
   // "Never" (0) is a choice of its own; an empty "Other" is never a choice, and a typed 0 is one only on a row whose range starts at 0
   const zeroAllowed = !!range && range.min <= 0;
   const ready = (picked === 'other' ? typed !== '' && !Number.isNaN(value) && (value > 0 || (zeroAllowed && value === 0)) : true) && !outOfRange && !aboveOther;
   return (
-    <div className="grid gap-4">
+    <div dir={dir} className="grid gap-4">
       {limit.cap?.line && (
         <p className="flex items-start gap-2 rounded-xl bg-foreground/[.04] px-3.5 py-2.5 text-sm">
           <Info size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-muted-foreground" />
@@ -177,7 +189,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
         )}
         {!limit.fixedSteps && (
           <>
-            <PickCard role="radio" picked={picked === 'other'} onClick={() => setPicked('other')} indicator={<Radio checked={picked === 'other'} />} title="Other" />
+            <PickCard role="radio" picked={picked === 'other'} onClick={() => setPicked('other')} indicator={<Radio checked={picked === 'other'} />} title={ar ? 'قيمة أخرى' : 'Other'} />
             {picked === 'other' && (
               <span className="grid gap-1.5 px-3.5">
                 <span className="flex items-center gap-2">
@@ -186,11 +198,11 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
                     value={other}
                     onChange={(event) => setOther(event.target.value)}
                     className="h-11 w-36"
-                    aria-label={`${limit.label}, in ${limit.unit}`}
+                    aria-label={ar ? `${limit.label}، ${unit}` : `${limit.label}, in ${limit.unit}`}
                     aria-invalid={outOfRange || undefined}
                     aria-describedby={rangeLine ? `limit-${limit.id}-range` : undefined}
                   />
-                  <span className="text-sm text-muted-foreground">{limit.unit}</span>
+                  <span className="text-sm text-muted-foreground">{unit}</span>
                 </span>
                 {rangeLine && (
                   <span id={`limit-${limit.id}-range`} role={outOfRange ? 'alert' : undefined} className={outOfRange ? 'text-sm text-destructive' : 'text-sm text-muted-foreground'} data-testid={`limit-${limit.id}-range`}>
@@ -210,7 +222,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
       {limit.note && <p className="text-sm text-muted-foreground">{limit.note}</p>}
       <div className="flex justify-end gap-2">
         <Button variant="outline" className="h-11 px-5" onClick={onCancel} disabled={saving}>
-          Cancel
+          {ar ? 'إلغاء' : 'Cancel'}
         </Button>
         <Button
           className="h-11 px-5"
@@ -225,7 +237,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
           }}
         >
           {saving && <Loader2 size={16} className="animate-spin" aria-hidden="true" />}
-          Save
+          {ar ? 'حفظ' : 'Save'}
         </Button>
       </div>
     </div>
@@ -238,21 +250,32 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
  */
 export function LimitGroup({ title, note, limits, onChange }: { title: string; note?: string; limits: Limit[]; onChange: (id: string, value: number) => Promise<boolean> }) {
   const [open, setOpen] = useState<Limit | null>(null);
+  // Which sheet is on screen, counted: a save that finishes after its sheet was dismissed must not close the one opened since
+  const [opening, setOpening] = useState(0);
+  const onScreen = useRef(0);
   return (
     <section className="grid gap-2" aria-label={title}>
       <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">{title}</h3>
       {note && <p className="-mt-1 text-sm text-muted-foreground">{note}</p>}
       {limits.map((limit) => (
-        <LimitRow key={limit.id} limit={limit} onOpen={() => setOpen(limit)} />
+        <LimitRow
+          key={limit.id}
+          limit={limit}
+          onOpen={() => {
+            onScreen.current += 1;
+            setOpening(onScreen.current);
+            setOpen(limit);
+          }}
+        />
       ))}
       <FormSheet open={open !== null} onOpenChange={(value) => !value && setOpen(null)} title={open?.label ?? ''} description={open?.hint}>
         {open && (
           <LimitChoices
-            key={open.id}
+            key={opening}
             limit={open}
             onCancel={() => setOpen(null)}
             onDone={async (value) => {
-              if (await onChange(open.id, value)) setOpen(null);
+              if ((await onChange(open.id, value)) && onScreen.current === opening) setOpen(null);
             }}
           />
         )}
@@ -520,6 +543,15 @@ export function fileLimits(values: FileLimits): Limit[] {
         { value: 365, label: '1 year', meaning: notFound },
         { value: 0, label: 'Always', meaning: 'Until the person asks the Brick to forget them.' },
       ],
+    },
+    {
+      id: 'drive',
+      label: 'Drive space per person',
+      hint: 'The most each person’s Drive holds. When it is full nothing is deleted and everything stays readable; only new uploads stop. Nobody sees a limit until one is set here. One person can be given more on their page.',
+      unit: 'GB',
+      value: values.drive,
+      recommended: recommended.drive,
+      options: [{ value: 0, label: 'No limit', meaning: 'Nobody sees an amount, and nothing is refused.' }],
     },
     {
       id: 'guestDays',
@@ -1225,35 +1257,6 @@ export function rolloutStatus(micros: number | null, rollout: RolloutStanding | 
   return `${issued} ${people} not given credit this month because it would go past this.${ownNote}`;
 }
 
-export const UNIVERSE_AI_MONTH_ID = 'universeAiMonth';
-export type UniverseAiMonthStanding = { spentMicros: number; unpriced: number };
-
-/** Where this month stands against the total, said on the row only while there is one. */
-function universeAiMonthStatus(micros: number | null, standing: UniverseAiMonthStanding | null | undefined): string | undefined {
-  if (micros === null || !standing) return undefined;
-  const soFar = `${asDollars(standing.spentMicros)} of ${asDollars(micros)} this month.`;
-  if (standing.unpriced === 0) return soFar;
-  return `${soFar} ${standing.unpriced === 1 ? '1 call with no known price is' : `${standing.unpriced.toLocaleString('en')} calls with no known price are`} not in this.`;
-}
-
-/** One monthly total for everyone (approved 26 Dec 2026): no amount is suggested, and empty means no limit. */
-export function universeAiMonthLimit(micros: number | null, standing?: UniverseAiMonthStanding | null): Limit {
-  return {
-    id: UNIVERSE_AI_MONTH_ID,
-    label: 'Universe AI for everyone, a month',
-    hint: 'You get a message at 50%, 75% and 100%. At 100%, watches and tasks run once a day. Chat goes on, so the cost can still go past this.',
-    unit: 'dollars',
-    value: micros === null ? 0 : micros / 1_000_000,
-    recommended: -1,
-    unset: micros === null,
-    unsetLabel: 'No limit yet',
-    options: [],
-    clearable: { label: 'No limit', meaning: 'Watches and tasks are never slowed.' },
-    range: { min: 0.01, max: 1_000_000_000 },
-    status: universeAiMonthStatus(micros, standing),
-  };
-}
-
 export function moneyLimits(settings: MoneyLimitSettings, rollout?: RolloutStanding | null): Limit[] {
   const micros = settings.rolloutBudgetMicros ?? null;
   return [
@@ -1748,9 +1751,10 @@ export function UniverseAiLimits() {
   // The money limits live in the same settings (spec v3 O3): what is given back, and how much Universe funds
   const [money, setMoney] = useState<MoneyLimitSettings>({});
   const [rollout, setRollout] = useState<RolloutStanding | null>(null);
-  // Universe AI's monthly total for everyone, and what this month has cost so far
-  const [universeAiTotal, setUniverseAiTotal] = useState<{ micros: number | null; standing: UniverseAiMonthStanding | null } | null>(null);
   const [allowanceFailed, setAllowanceFailed] = useState(false);
+  // All of the meter's settings, for the limits on Apps, computers and speech; the count makes what is read from them read again
+  const [meter, setMeter] = useState<MeterSettings | null>(null);
+  const [meterSaves, setMeterSaves] = useState(0);
   // Instant Apps' own limits come from their own route; when it is not there (or not readable) the group is simply not shown
   const [instant, setInstant] = useState<InstantLimitViews | null>(null);
   const [instantUsed, setInstantUsed] = useState<number | null>(null);
@@ -1788,11 +1792,11 @@ export function UniverseAiLimits() {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch('/api/admin/meter-settings');
       if (!response.ok) throw new Error('load');
-      const { settings, rollout: standing, universeAi } = (await response.json()) as { settings: { memberAllowanceMicros: number | null; universeAiMonthMicros?: number | null } & MoneyLimitSettings; rollout?: RolloutStanding | null; universeAi?: UniverseAiMonthStanding | null };
-      setUniverseAiTotal({ micros: settings.universeAiMonthMicros ?? null, standing: universeAi ?? null });
+      const { settings, rollout: standing } = (await response.json()) as { settings: { memberAllowanceMicros: number | null } & MoneyLimitSettings; rollout?: RolloutStanding | null };
       setAllowance({ micros: settings.memberAllowanceMicros });
       setMoney(settings);
       setRollout(standing ?? null);
+      setMeter(settings as unknown as MeterSettings);
     } catch {
       setAllowanceFailed(true);
     }
@@ -1832,41 +1836,68 @@ export function UniverseAiLimits() {
     loadCodeJobs();
   }, []);
 
+  // A link to one limit (the Budget page's rows) lands on it once it has been read
+  const landed = useRef(false);
+  useEffect(() => {
+    const id = window.location.hash.slice(1);
+    if (landed.current || !id.startsWith('limit-')) return;
+    const row = document.getElementById(id);
+    if (!row) return;
+    landed.current = true;
+    row.scrollIntoView?.({ block: 'center' });
+    row.focus({ preventScroll: true });
+  });
+
+  // One save of the meter settings at a time, in the order they were made: each answers with all of them, so an older answer arriving
+  // last would put old figures back on screen
+  const meterQueue = useRef<Promise<unknown>>(Promise.resolve());
+  function sendMeter(change: unknown): ReturnType<typeof sendLimits> {
+    const next = meterQueue.current.then(() => sendLimits('/api/admin/meter-settings', change));
+    meterQueue.current = next.catch(() => undefined);
+    return next;
+  }
+
   async function saveAllowance(dollars: number): Promise<boolean> {
-    const result = await sendLimits('/api/admin/meter-settings', { memberAllowanceMicros: dollarsToMicros(dollars) });
+    const result = await sendMeter({ memberAllowanceMicros: dollarsToMicros(dollars) });
     if (!result.ok) {
       addToast({ description: result.error, variant: 'error' });
       return false;
     }
     setAllowance({ micros: (result.data as { settings: { memberAllowanceMicros: number | null } }).settings.memberAllowanceMicros });
-    addToast({ description: 'Saved', variant: 'success', duration: 2000 });
-    return true;
-  }
-
-  async function saveUniverseAiTotal(dollars: number): Promise<boolean> {
-    // A negative value is the "No limit" card: empty is saved as null
-    const result = await sendLimits('/api/admin/meter-settings', { universeAiMonthMicros: dollars < 0 ? null : dollarsToMicros(dollars) });
-    if (!result.ok) {
-      addToast({ description: result.error, variant: 'error' });
-      return false;
-    }
-    const saved = result.data as { settings: { universeAiMonthMicros?: number | null }; universeAi?: UniverseAiMonthStanding | null };
-    setUniverseAiTotal({ micros: saved.settings.universeAiMonthMicros ?? null, standing: saved.universeAi ?? null });
+    setMeter((result.data as { settings: MeterSettings }).settings);
+    setMeterSaves((n) => n + 1);
     addToast({ description: 'Saved', variant: 'success', duration: 2000 });
     return true;
   }
 
   async function saveMoney(id: string, dollars: number): Promise<boolean> {
     if (id !== ROLLOUT_BUDGET_ID) return false;
-    const result = await sendLimits('/api/admin/meter-settings', { rolloutBudgetMicros: dollarsToMicros(dollars) });
+    const result = await sendMeter({ rolloutBudgetMicros: dollarsToMicros(dollars) });
     if (!result.ok) {
       addToast({ description: result.error, variant: 'error' });
       return false;
     }
     const saved = result.data as { settings: MoneyLimitSettings; rollout?: RolloutStanding | null };
     setMoney(saved.settings);
+    setMeter(saved.settings as unknown as MeterSettings);
+    setMeterSaves((n) => n + 1);
     // An answer with no standing (it could not be read) clears the old one, so the row never pairs the new budget with old figures
     if (saved.rollout !== undefined) setRollout(saved.rollout);
+    addToast({ description: 'Saved', variant: 'success', duration: 2000 });
+    return true;
+  }
+
+  async function saveMeter(change: MeterSettings): Promise<boolean> {
+    const result = await sendMeter(change);
+    if (!result.ok) {
+      addToast({ description: result.error, variant: 'error' });
+      return false;
+    }
+    const saved = result.data as { settings: MeterSettings & MoneyLimitSettings; rollout?: RolloutStanding | null };
+    setMeter(saved.settings);
+    setMoney(saved.settings);
+    if (saved.rollout !== undefined) setRollout(saved.rollout);
+    setMeterSaves((n) => n + 1);
     addToast({ description: 'Saved', variant: 'success', duration: 2000 });
     return true;
   }
@@ -1927,9 +1958,8 @@ export function UniverseAiLimits() {
   return (
     <section className="grid min-w-0 gap-5" aria-labelledby="limits" data-testid="universe-ai-limits">
       <SectionHeader id="limits" title="Limits" />
-      {universeAiTotal && (
-        <LimitGroup title="For everyone on Universe" limits={[universeAiMonthLimit(universeAiTotal.micros, universeAiTotal.standing)]} onChange={(_, value) => saveUniverseAiTotal(value)} />
-      )}
+      {/* First, because running out is what people come here about; read on its own, so a failure below never hides it */}
+      <SpendingLimits part="apps" settings={meter} onSave={saveMeter} saves={meterSaves} />
       {failed ? (
         <LoadError label="the limits" retry={load} />
       ) : !limits ? (
@@ -1960,8 +1990,9 @@ export function UniverseAiLimits() {
           <LimitGroup title="Files in chats, for all Bricks" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
           <LimitGroup title="Fair usage" limits={fairUsageLimits(limits.fairUsage)} onChange={(id, value) => save({ fairUsage: { [id]: value } })} />
           {allowanceFailed && <LoadError label="the computer allowance" retry={loadAllowance} />}
-          {/* Read only, and only where the server has it switched on (404 otherwise: nothing renders) */}
-          <ComputersAndMoney />
+          {/* Read only */}
+          <ComputersAndMoney saves={meterSaves} />
+          <SpendingLimits part="computers" settings={meter} onSave={saveMeter} />
           <LimitGroup
             title="Bricks"
             note="Every member starts with these, so nothing is switched on per person. The starting values come from our own test on the dev server."
@@ -1972,6 +2003,7 @@ export function UniverseAiLimits() {
           {instant && <LimitGroup title="Instant Apps" note="Apps that work without connecting anything. Universe pays for each run, so each limit is yours to set. Instant Apps do not run until the required ones have a number." limits={instantLimits(instant, instantUsed)} onChange={saveInstant} />}
           {codeJobs && <LimitGroup title="Apps: code jobs" note="Short pieces of code an App's Brick may run in a separate, temporary workspace with no access to anyone's accounts. They are on by default, with these starting values; change any of them here. A job stops at its time and size limits, whatever it was doing." limits={codeJobLimits(codeJobs)} onChange={saveCodeJobs} />}
           {allowance && <LimitGroup title="Credit and give-backs" note="What Universe funds and returns. None of these has a built-in value: set each one yourself." limits={moneyLimits(money, rollout)} onChange={saveMoney} />}
+          <SpendingLimits part="speech" settings={meter} onSave={saveMeter} saves={meterSaves} />
           {voiceFailed ? (
             <LoadError label="the voice limits" retry={loadVoice} />
           ) : !voice ? (

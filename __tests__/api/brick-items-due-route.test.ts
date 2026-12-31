@@ -17,7 +17,7 @@ beforeEach(() => claim.mockClear());
 describe('POST /api/bricks/items/due', () => {
   it('claims only the kinds it is asked for', async () => {
     expect((await ask(JSON.stringify({ kinds: ['reminder'] }))).status).toBe(200);
-    expect(claim).toHaveBeenCalledWith(expect.any(Date), undefined, undefined, ['reminder'], { itemReminder: false, noUsageNotice: false, slowNotice: false });
+    expect(claim).toHaveBeenCalledWith(expect.any(Date), undefined, undefined, ['reminder'], { itemReminder: false, noUsageNotice: false });
   });
 
   it('claims every kind when it is asked with no kinds, or with no body', async () => {
@@ -31,13 +31,11 @@ describe('POST /api/bricks/items/due', () => {
     await ask(undefined, 'item_reminder');
     await ask(undefined, 'something_new');
     await ask();
-    await ask(undefined, 'slow_notice');
     expect(claim.mock.calls.map((call) => call[4])).toEqual([
-      { itemReminder: true, noUsageNotice: true, slowNotice: false },
-      { itemReminder: true, noUsageNotice: false, slowNotice: false },
-      { itemReminder: false, noUsageNotice: false, slowNotice: false },
-      { itemReminder: false, noUsageNotice: false, slowNotice: false },
-      { itemReminder: false, noUsageNotice: false, slowNotice: true },
+      { itemReminder: true, noUsageNotice: true },
+      { itemReminder: true, noUsageNotice: false },
+      { itemReminder: false, noUsageNotice: false },
+      { itemReminder: false, noUsageNotice: false },
     ]);
   });
 

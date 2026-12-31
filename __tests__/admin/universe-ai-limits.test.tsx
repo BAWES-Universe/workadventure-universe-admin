@@ -1,6 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
+import '@testing-library/jest-dom';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 /** The Limits section of the Universe AI page (#666): every limit a super admin sets, each saved as soon as it is picked. */
@@ -10,7 +11,7 @@ jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[])
 const mockAddToast = jest.fn();
 jest.mock('@/components/ui/toast', () => ({ useToast: () => ({ addToast: mockAddToast }) }));
 
-import { UniverseAiLimits, readInstantLimits, shown, universeAiMonthLimit } from '@/app/admin/components/limits';
+import { UniverseAiLimits, readInstantLimits } from '@/app/admin/components/limits';
 import { SERVER_LIMITS_RECOMMENDED } from '@/lib/bot-limit-values';
 import { VOICE_LIMITS_RECOMMENDED } from '@/lib/voice-limit-values';
 
@@ -22,6 +23,8 @@ const instantViews = () => ({
   maxRunsPerQuestion: { value: instant.maxRunsPerQuestion === undefined ? 8 : instant.maxRunsPerQuestion, range: { min: 1, max: 1000 }, recommended: null, label: 'Most research runs for one question', hint: 'Empty: no bound per question.', unit: 'count', required: false },
 });
 
+const appUse = { month: { start: '2026-12-01T00:00:00.000Z', end: '2027-01-01T00:00:00.000Z' }, everyone: { usedMicros: 0, limitMicros: 10_000_000, atLimit: false }, memberLimitMicros: 500_000, people: [] };
+
 function answer(limits = SERVER_LIMITS_RECOMMENDED, voice = VOICE_LIMITS_RECOMMENDED, memberAllowanceMicros: number | null = null) {
   let allowance = memberAllowanceMicros;
   fetchMock.mockImplementation((url: string, init?: RequestInit) => {
@@ -30,6 +33,7 @@ function answer(limits = SERVER_LIMITS_RECOMMENDED, voice = VOICE_LIMITS_RECOMME
       if (init?.method === 'PATCH') allowance = JSON.parse(String(init.body)).memberAllowanceMicros;
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ settings: { memberAllowanceMicros: allowance }, missing: [] }) });
     }
+    if (url === '/api/admin/app-use') return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(appUse) });
     // Instant Apps' limits (spec v3 O2) come from their own route
     if (url === '/api/admin/instant') {
       if (init?.method === 'PATCH') Object.assign(instant, JSON.parse(String(init.body)));
@@ -304,6 +308,26 @@ describe('Universe AI limits', () => {
     await waitFor(() => expect(screen.getByTestId('limit-maxRunsPerQuestion').textContent).toContain('Not set'));
   });
 
+  it('saves the monthly App limit in the meter’s own units, from dollars, and shows speech in minutes', async () => {
+    answer();
+    const ok = fetchMock.getMockImplementation()!;
+    const settings = { memberAllowanceMicros: null, appUseCeilingMicros: 10_000_000, appUseMemberCeilingMicros: 500_000, speechCeilingSeconds: 36_000, speechMemberCeilingSeconds: null };
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url !== '/api/admin/meter-settings') return ok(url, init);
+      if (init?.method === 'PATCH') Object.assign(settings, JSON.parse(String(init.body)));
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ settings: { ...settings }, missing: [] }) });
+    });
+    render(<UniverseAiLimits />);
+    expect((await screen.findByTestId('limit-speechCeilingSeconds')).textContent).toContain('600 minutes');
+    fireEvent.click(screen.getByTestId('limit-appUseCeilingMicros'));
+    fireEvent.click(await screen.findByRole('radio', { name: /Other/ }));
+    fireEvent.change(screen.getByLabelText(/Apps: monthly limit for everyone together, in dollars/), { target: { value: '40' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.getByTestId('limit-appUseCeilingMicros').textContent).toContain('$40'));
+    const patch = fetchMock.mock.calls.find(([url, init]) => url === '/api/admin/meter-settings' && init?.method === 'PATCH')!;
+    expect(JSON.parse(String(patch[1].body))).toEqual({ appUseCeilingMicros: 40_000_000 });
+  });
+
   it('reads Instant limits only when each row has its value, its recommendation and whether it is required', () => {
     const row = { label: 'L', hint: 'H', range: { min: 0, max: 10 }, unit: 'count' };
     expect(readInstantLimits({ limits: { a: row } })).toBeNull();
@@ -374,19 +398,5 @@ describe('Universe AI limits', () => {
     answer();
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('Replies on Universe AI')).toBeTruthy();
-  });
-});
-
-describe('Universe AI’s monthly total for everyone', () => {
-  it('says there is no limit until one is typed, suggests no amount, and saves it or empties it', () => {
-    const none = universeAiMonthLimit(null, { spentMicros: 3_000_000, unpriced: 2 });
-    expect(shown(none)).toBe('No limit yet');
-    expect(none.options).toEqual([]);
-    expect(none.recommended).toBe(-1);
-    expect(none.status).toBeUndefined();
-    const set = universeAiMonthLimit(40_000_000, { spentMicros: 3_500_000, unpriced: 1 });
-    expect(shown(set)).toBe('$40');
-    expect(set.status).toBe('$3.50 of $40.00 this month. 1 call with no known price is not in this.');
-    expect(universeAiMonthLimit(40_000_000, { spentMicros: 0, unpriced: 0 }).status).toBe('$0.00 of $40.00 this month.');
   });
 });
