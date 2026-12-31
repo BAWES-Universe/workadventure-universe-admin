@@ -1,5 +1,4 @@
 import { prisma } from '@/lib/db';
-import { isSharedOnMapBot } from '@/lib/map-share';
 import { recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
 import type { LinkAnswer } from '@/lib/app-adapter/types';
@@ -12,7 +11,6 @@ import { digestOf } from '@/lib/bot-actions';
 import type { ActionJudge } from '@/lib/app-actions/grant';
 import { gitHubJudgeFor } from '@/lib/github/judge';
 import { offWords, refusalAnswer } from '@/lib/app-actions/link-guard';
-import { askedFirstWords } from '@/lib/app-actions/share-guard';
 import { ACCESS_META_KEY, accessCase, accessWords, cleanRepo, connectionKind, REACHABLE_WORDS, tokenForRepo, tokenRefused, UNKNOWN_WORDS, type GitHubAccessCard } from '@/lib/github/access';
 
 /**
@@ -188,15 +186,8 @@ async function checkCall(
   return answer({ ask: plan.ask });
 }
 
-/** The words that stop an action by the Brick's settings: Off stops anyone, Asks first stops someone who isn't the owner. */
-function stoppedBy(judge: ActionJudge, tool: string, others: boolean, brick: string): string | null {
-  const verdict = judge.judge(tool);
-  if (verdict.setting === 'off') return offWords([verdict], brick, 'GitHub');
-  return others && verdict.setting === 'asksFirst' ? askedFirstWords([verdict], brick, 'GitHub') : null;
-}
-
 export async function linkGitHub(
-  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean; /** The Brick's server row the call goes through (a card's link). */ serverId?: string; /** Someone other than the owner is asking (a map Brick's share). */ others?: boolean; /** On a map Brick: asked again right before the call leaves. */ stillAllowed?: () => Promise<boolean> },
+  input: { botId: string; connectionId: string; ownerId: string; message: Record<string, unknown>; callId: string | null; check?: boolean; /** The Brick's server row the call goes through (a card's link). */ serverId?: string },
   fetchImpl: FetchLike = fetch,
 ): Promise<GitHubLinkOutcome> {
   const method = typeof input.message.method === 'string' ? input.message.method : '';
@@ -204,8 +195,7 @@ export async function linkGitHub(
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: GITHUB_SOURCE }, select: { id: true } });
   if (!connection) return { status: 'gone' };
   const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, name: true } });
-  // A person's own Brick, or a map Brick they let use this App (lib/map-share.ts; the use check before this decided who is asking)
-  if (!bot || (bot.roomId === null ? bot.ownerId !== input.ownerId : !(await isSharedOnMapBot(input.botId, input.connectionId)))) return { status: 'not_owner' };
+  if (!bot || bot.roomId !== null || bot.ownerId !== input.ownerId) return { status: 'not_owner' };
   // What this Brick may do with each GitHub action (lib/github/judge.ts): the second guard after the bot server's gate. An action that is
   // Off is never listed and never runs; Asks first is the gate's to ask (its card), so it runs once the call comes here
   const judge = method === 'tools/list' || method === 'tools/call' ? await gitHubJudgeFor(input.botId, input.connectionId) : null;
@@ -247,8 +237,6 @@ export async function linkGitHub(
       // Off for this Brick: nothing runs, nothing is kept, and the Brick is told so it can say it and offer what it may do
       const verdict = judge!.judge(params.name);
       if (verdict.setting === 'off') return { status: 'done', answer: refusalAnswer(id, offWords([verdict], bot.name, 'GitHub')) };
-      // Someone else's call never runs what asks the owner first: the owner's card runs as the owner
-      if (input.others && verdict.setting === 'asksFirst') return { status: 'done', answer: refusalAnswer(id, askedFirstWords([verdict], bot.name, 'GitHub')) };
       const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
       // The token first: when none can be had (or the owner must sign in again) nothing runs and nothing is kept, so the same call
       // may be asked again once it can work. A key saved for just this repository is used for it, whatever the sign-in's state
@@ -270,25 +258,18 @@ export async function linkGitHub(
       if (token.status === 'reconnect') {
         return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
       }
-      // Getting the token can wait for a renewal, and the owner's choices can change meanwhile: judged again by what they say now
-      const judged = await gitHubJudgeFor(input.botId, input.connectionId);
-      if (!judged) return { status: 'gone' };
-      const stopped = stoppedBy(judged, params.name, input.others === true, bot.name);
-      if (stopped) return { status: 'done', answer: refusalAnswer(id, stopped) };
-      // Who may use it can have been narrowed since this call was let in
-      if (bot.roomId !== null && input.stillAllowed && !(await input.stillAllowed())) return { status: 'not_owner' };
       if (!(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, callId: input.callId, tool: params.name }))) {
         return { status: 'already_asked' };
       }
       // Running again a run that was started by hand (a deploy) is starting it again: it follows Run a workflow's choice, so it is done
       // here only when that is Right away, and otherwise through Run a workflow, which the gate asks for first
-      const workflow = judged.judge('github_run_workflow');
+      const workflow = judge!.judge('github_run_workflow');
       const handStartedRerun =
         params.name === 'github_rerun_ci' && workflow.setting !== 'rightAway'
           ? `This run was started by hand, like a deploy, so running it again is the same as ${workflow.title}, which ${workflow.setting === 'off' ? `is off for ${bot.name} in GitHub` : 'asks first'}. Nothing was run.${workflow.setting === 'off' ? '' : ` Use ${workflow.title} for it instead.`}`
           : undefined;
       // Commit files onto a branch that is not there makes it: that is Make a branch, so it follows Make a branch's choice too
-      const branch = judged.judge('github_create_branch');
+      const branch = judge!.judge('github_create_branch');
       const newBranchStop =
         params.name === 'github_write_files' && branch.setting !== 'rightAway'
           ? `This branch is not there yet, and making it is ${branch.title}, which ${branch.setting === 'off' ? `is off for ${bot.name} in GitHub` : 'asks first'}. Nothing was committed.${branch.setting === 'off' ? ' Commit onto a branch that is already there instead.' : ` Use ${branch.title} first, then commit again.`}`
@@ -299,7 +280,7 @@ export async function linkGitHub(
       try {
         plan = WORKFLOW_TOOLS.has(tool)
           ? await workflowPlan(
-              { token: token.token, usesKey: token.repoKey === true, name: params.name, args, judge: judged, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args) },
+              { token: token.token, usesKey: token.repoKey === true, name: params.name, args, judge: judge!, brick: bot.name, repo, approved: () => approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args) },
               fetchImpl,
             )
           : { pins: {}, ask: false };
@@ -316,21 +297,12 @@ export async function linkGitHub(
               ...(handStartedRerun ? { handStartedRerun } : {}),
               ...(newBranchStop ? { newBranchStop } : {}),
               pins: plan.pins,
-              // Asked once more right before anything changes on GitHub (the reads before it can take a while)
-              beforeChange: async () => {
-                if (bot.roomId !== null && input.stillAllowed && !(await input.stillAllowed())) return { notAllowed: true };
-                const now = await gitHubJudgeFor(input.botId, input.connectionId);
-                if (!now) return { notAllowed: true };
-                const words = stoppedBy(now, tool, input.others === true, bot.name);
-                return words ? { words } : null;
-              },
               // A workflow change was let through by a card: its approval is looked at once more right before the branch moves
               ...(plan.ask ? { stillApproved: async () => !!(await approvedCall(input.botId, input.serverId ?? null, input.callId, tool, args))?.coversWorkflows } : {}),
             });
       // Certain that nothing changed on GitHub (only looked, answered or not, or GitHub turned the change down): the call is let
       // go, so the same call may be asked again. A change GitHub made or may have made stays asked, so it is never made twice.
       if (result.changedNothing) await prisma.meterEvent.deleteMany({ where: { eventId: eventIdOf(input.botId, input.callId) } });
-      if (result.notAllowed) return { status: 'not_owner' };
       // A key for one repository that GitHub no longer takes is forgotten; the sign-in itself is left alone
       const cleanup = result.unauthorized ? await tokenRefused(input.connectionId, repo, token) : null;
       if (result.unauthorized && token.repoKey) {

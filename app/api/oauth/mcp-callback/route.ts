@@ -1,4 +1,3 @@
-import { canManageBotMcpServers } from '@/lib/bot-permissions';
 import { managesConnection } from '@/lib/app-team-access';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
@@ -110,25 +109,14 @@ export async function GET(request: NextRequest) {
     const openerBase = getOpenerBase(redirectUrl);
 
     // Load the config that holds the OAuth provider settings: a person's connection (game #2001), or a bot's own server
-    let mapSigner: string | undefined;
     let server: { id: string; authType: string; authConfig: string | null; serverUrl: string; signInGeneration: number } | null;
     if (connectionId) {
       const connection = await prisma.appConnection.findUnique({
         where: { id: connectionId },
-        select: { id: true, ownerId: true, universeId: true, mapBotId: true, authType: true, authConfig: true, serverUrl: true, signInGeneration: true },
+        select: { id: true, ownerId: true, universeId: true, authType: true, authConfig: true, serverUrl: true, signInGeneration: true },
       });
-      // Recheck the exact grant and room permission on return. Never treat a bot manager
-      // as an owner of any personal, lent or team connection.
-      if (connection?.mapBotId && connection.mapBotId === botId && serverId && personId) {
-        const grant = await prisma.botMcpServer.findFirst({
-          where: { id: serverId, botId, connectionId },
-          select: { bot: { select: { id: true, roomId: true, ownerId: true, createdById: true, deletedAt: true } } },
-        });
-        const person = await prisma.user.findUnique({ where: { id: personId }, select: { email: true } });
-        if (person && grant?.bot.roomId && await canManageBotMcpServers(personId, person.email, grant.bot)) mapSigner = personId;
-      }
-      server = connection && connection.authType === 'oauth' && !!personId &&
-        (connection.mapBotId ? !!mapSigner : await managesConnection(personId, connection)) ? connection : null;
+      // Only the person who owns it can sign it in, and a connection that is gone has nothing to sign in
+      server = connection && connection.authType === 'oauth' && !!personId && (await managesConnection(personId, connection)) ? connection : null;
       // One ticket per sign-in: a replayed return, or the return of a sign-in that a newer one replaced, is refused before
       // the code is spent (check 38)
       if (server && !(await takeSignInNonce(server.id, nonce))) {
@@ -282,7 +270,7 @@ export async function GET(request: NextRequest) {
     //   authorization server: the new tokens are carried onto what the row holds now;
     // - the server URL, an endpoint or the client changed: these tokens are not that
     //   connection's, so nothing is written and the login reports the change.
-    const stored = await storeAuthorizedTokens(!!connectionId, server.id, server.serverUrl, server.authConfig!, updatedOAuthConfig, generation, mapSigner);
+    const stored = await storeAuthorizedTokens(!!connectionId, server.id, server.serverUrl, server.authConfig!, updatedOAuthConfig, generation);
     if (stored === 'busy') {
       // Every attempt lost to another write that kept this connection's settings: nothing
       // changed that invalidates the login, the row was just being written at the time.
@@ -345,15 +333,14 @@ async function storeAuthorizedTokens(
   serverUrl: string,
   expectedAuthConfig: string,
   authorized: OAuthConfig,
-  generation: number,
-  mapSigner?: string
+  generation: number
 ): Promise<'stored' | 'changed' | 'busy' | 'superseded'> {
   let expected = expectedAuthConfig;
   let toStore = authorized;
   for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
     // Only while this is still the newest sign-in: the generation is part of the guard
     const where = { id: serverId, serverUrl, authConfig: expected, signInGeneration: generation };
-    const data = { authConfig: encryptApiKey(JSON.stringify(toStore)), ...(mapSigner ? { connectedById: mapSigner } : {}) };
+    const data = { authConfig: encryptApiKey(JSON.stringify(toStore)) };
     const result = onConnection ? await prisma.appConnection.updateMany({ where, data }) : await prisma.botMcpServer.updateMany({ where, data });
     if (result.count === 1) return 'stored';
 

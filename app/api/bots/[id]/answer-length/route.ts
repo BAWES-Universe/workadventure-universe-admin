@@ -8,11 +8,9 @@ export const runtime = 'nodejs';
 /**
  * POST /api/bots/:id/answer-length
  * The owner of Brick :id tells it in chat how much to say ("details when it's about travel"), or takes that back.
- * Body: { userId, set: { length: 'match' | 'short' | 'full', topic? }, ref? }, { userId, undo: { from, to } } or
- * { userId, receiptOf: ref }.
+ * Body: { userId, set: { length: 'match' | 'short' | 'full', topic? } } or { userId, undo: { from, to } }.
  *
  *   200 { before, after }                 set: the setting as it was and as it is now ({ length, topics })
- *   200 { receipt }                       what the save named `ref` did (kept a day), or null
  *   200 { state: 'undone' | 'changed' }   undo: put back, or left alone because it was changed again since
  *   404                                   not their Brick
  *

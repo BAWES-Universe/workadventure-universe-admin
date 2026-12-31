@@ -33,13 +33,12 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 const tapSchema = itemActionSchema.omit({ userId: true });
 
 /**
- * PATCH /api/bricks/:id/items/:itemId   { action: pause | resume | done | reopen | snooze | run | delete, result?, key? (run), onKey? (run) }
+ * PATCH /api/bricks/:id/items/:itemId   { action: pause | resume | done | reopen | snooze | run | delete, result?, key? (run) }
  * The owner's own tap on their Goals and tasks screen (game #2002): Pause, Resume, Mark done, Reopen, Snooze, Run now, Delete. The same rules as when
  * their Brick does it in chat: every change raises the item's revision, so nothing new starts once it is saved. Changing what it says or
  * when happens in the Brick's chat, in the person's own words (there is no form), so `change` is not taken here.
  * Run now (`run`, with the tap as its own `key`) starts one extra run and answers { item, run: { runId, state, replay } }; the item and its next time are not changed.
- *  "Go on" on the waiting card is `run` with `onKey`, the account the card named (`goOn.key` of the item).
- * Answers { item }, or a refusal with a `code` (wrong_state, off, account_changed, needs_setup, needs_goal, busy, no_room with `until`, runs_a_day with `limit`).
+ * Answers { item }, or a refusal with a `code` (wrong_state, off, needs_setup, needs_goal, busy, no_room with `until`, runs_a_day with `limit`).
  */
 export async function PATCH(request: NextRequest, { params }: { params: Promise<{ id: string; itemId: string }> }) {
   try {

@@ -5,6 +5,7 @@ import { ADMIN_KEY, permissionsForWorld, worldAccessFor } from '@/lib/roles';
 import { verdictFor } from '@/lib/bot-rules';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { ownsBrick } from '@/lib/brick';
+import { isLockedOut } from '@/lib/room-entry';
 
 /**
  * Checks if a user can manage bots in a specific room (#423).
@@ -113,10 +114,13 @@ export async function canManageThisBot(
 ): Promise<boolean> {
   const roomId = bot.roomId;
   if (roomId === null) return ownsBrick(bot, userId);
-  if (options.creatorPasses && bot.createdById === userId) return true;
   if (isSuperAdmin(userEmail)) return true;
 
   const { memo, db = prisma } = options;
+  // A room open to chosen roles keeps out the people who run its Bricks too, when they are not on its list
+  if (await once(memo, `${userId}:locked:${roomId}`, () => isLockedOut(userId, roomId, db))) return false;
+  if (options.creatorPasses && bot.createdById === userId) return true;
+
   const roomManages = () => once(memo, `${userId}:manage:${roomId}`, () => canManageBots(userId, roomId, db));
   const rules = await once(memo, `rules:${bot.id}`, () =>
     db.botAccessRule.findMany({

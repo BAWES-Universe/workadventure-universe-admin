@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { withoutBanned } from '@/lib/banned';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { ADMIN_EVERY_WORLD, tagsGiveAdministrator } from '@/lib/universe-members';
@@ -68,10 +69,12 @@ export async function GET(
       where: { id },
       select: { id: true, isPublic: true, universeId: true, universe: { select: { name: true, isPublic: true, ownerId: true } } },
     });
-    const isMember = !!world && !!(await prisma.worldMember.findUnique({
+    const membership = world && (await prisma.worldMember.findUnique({
       where: { userId_worldId: { userId: sessionUser.id, worldId: id } },
       select: { id: true },
     }));
+    // A ban takes the sight of a private world away too
+    const isMember = !!membership && (await withoutBanned([{ userId: sessionUser.id, worldId: id, world }])).length > 0;
     // A world you can't see has no members you can see
     if (!world || !canSeeWorld(world, sessionUser, new Set(isMember ? [id] : []))) {
       return NextResponse.json({ error: 'World not found' }, { status: 404 });

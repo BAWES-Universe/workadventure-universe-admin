@@ -362,7 +362,6 @@ export function keepAnswerLength(
   if (!('answerLength' in incoming) && typeof saved.answerLength === 'string') kept.answerLength = saved.answerLength;
   if (!('answerTopics' in incoming) && Array.isArray(saved.answerTopics)) kept.answerTopics = saved.answerTopics;
   if (saved.answerChanges !== undefined) kept.answerChanges = saved.answerChanges;
-  if (saved.answerReceipts !== undefined) kept.answerReceipts = saved.answerReceipts;
   // What this save changes was not changed by any card's change
   return withAnswerStamps(kept, answerPartsChanged(answerSettingOf(saved), answerSettingOf(kept)));
 }

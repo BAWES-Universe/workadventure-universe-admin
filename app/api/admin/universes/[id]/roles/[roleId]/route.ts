@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { flag, parsePermissions } from '@/lib/permissions';
 import { ADMIN_KEY, EVERYONE_KEY, MEMBER_KEY, syncWorldMembers } from '@/lib/roles';
+import { turnAwayAfterRoleChange } from '@/lib/room-turn-away';
 import { allows, mayChangePermissions, ranksAbove, roleForJson } from '@/lib/role-access';
 import { badRequest, failed, needs, roleFieldsSchema, universeContext } from '@/lib/universe-route';
 
@@ -64,6 +65,8 @@ export async function PATCH(request: NextRequest, { params }: Params) {
         permissions,
       },
     });
+    // Losing Administrator closes the rooms it got its holders past
+    if (((role.permissions ^ permissions) & flag('ADMINISTRATOR')) !== BigInt(0)) await turnAwayAfterRoleChange({ universeId: id });
     return NextResponse.json({ role: roleForJson(updated) });
   } catch (error) {
     return failed(error, 'update role');
@@ -89,6 +92,7 @@ export async function DELETE(request: NextRequest, { params }: Params) {
       await tx.role.delete({ where: { id: roleId } });
       for (const holder of holders) await syncWorldMembers(tx, id, holder.member.userId);
     }, { timeout: 60_000 });
+    await turnAwayAfterRoleChange({ universeId: id });
     return NextResponse.json({ success: true });
   } catch (error) {
     return failed(error, 'delete role');

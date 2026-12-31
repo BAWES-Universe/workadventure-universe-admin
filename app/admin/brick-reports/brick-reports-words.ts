@@ -95,15 +95,6 @@ const EN = {
   admin: 'Admin',
   reportsThatStoppedWork: 'Reports that stopped work come first, then the most recent.',
   show: 'Show',
-  suggestion: 'Suggestion',
-  whatWouldChange: 'What would change',
-  theirExactWords: 'Their exact words',
-  theSenderAskedToHear: 'The sender asked to hear when it is live.',
-  theSenderDidNotAsk: 'The sender did not ask to hear back.',
-  theSenderIsSent: 'The sender is sent one message once it is live, only if they asked to hear.',
-  finishYouCanNow: 'Finish “You can now …” in the suggestion’s language',
-  sortFilesByDate: 'sort files by date',
-  tryItLink: '“Try it” link (optional, else the Brick’s page)',
   empty: { new: 'No new reports. When a Brick reports a problem, you’ll see it here.', working: 'No reports in progress.', fixed: 'No reports marked as fixed yet.' } as Record<ReportTab, string>,
 };
 const AR: typeof EN = {
@@ -150,15 +141,6 @@ const AR: typeof EN = {
   admin: 'الإدارة',
   reportsThatStoppedWork: 'البلاغات التي أوقفت العمل أولًا، ثم الأحدث.',
   show: 'عرض',
-  suggestion: 'اقتراح',
-  whatWouldChange: 'ما الذي سيتغير',
-  theirExactWords: 'كلمات المرسل كما هي',
-  theSenderAskedToHear: 'المرسل ينتظر أن يعرف عندما يصبح متاحًا.',
-  theSenderDidNotAsk: 'المرسل لم يطلب أن يعرف.',
-  theSenderIsSent: 'تُرسل رسالة واحدة إلى المرسل بعد التأكد من توفره، فقط إن طلب ذلك.',
-  finishYouCanNow: 'أكمل: «يمكنك الآن …» بلغة الاقتراح',
-  sortFilesByDate: 'ترتيب الملفات حسب التاريخ',
-  tryItLink: 'رابط «جرّبه» (اختياري، وإلا تُفتح صفحة Brick)',
   empty: { new: 'لا توجد بلاغات جديدة. عندما يُبلّغ Brick عن مشكلة، سيظهر البلاغ هنا.', working: 'لا توجد بلاغات قيد المتابعة.', fixed: 'لم تُوضع علامة «تم الإصلاح» على أي بلاغ بعد.' } as Record<ReportTab, string>,
 };
 /** Everything the case list, the case summary and the case page say, in the reader's language. */

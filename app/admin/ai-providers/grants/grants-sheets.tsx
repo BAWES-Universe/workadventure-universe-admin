@@ -492,7 +492,7 @@ export function GiftSheet({ open, onClose, onSaved, person }: { open: boolean; o
             {settlement === 'to_bill' && <Input className="h-11" aria-label="What was agreed" placeholder="What was agreed, and the invoice reference" maxLength={1000} value={note} onChange={(event) => setNote(event.target.value)} />}
             <p className="text-sm text-muted-foreground">{settlement === 'gift' ? 'A gift is never owed.' : 'Nothing is charged here. This records what you agreed with them outside Universe, and “Mark as billed” says it was billed.'}</p>
           </Group>
-          {request && <Preview request={request} preview={preview} loading={loading} billed={settlement === 'to_bill'} />}
+          {request && <Preview request={request} preview={preview} loading={loading} />}
           <SheetButtons go={micros !== null ? `Give ${usd(micros)}${shared === 'shared' ? ' in total' : ' each'}` : 'Give credit'} disabled={!ready || loading || !preview?.numbers} saving={saving} onCancel={onClose} />
         </form>
       )}

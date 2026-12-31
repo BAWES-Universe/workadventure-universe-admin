@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { unseenRoomsOfAccount } from '@/lib/room-entry';
 import { prisma } from './db';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
 import { parsePlayUri } from './utils';
@@ -464,10 +465,15 @@ export interface PlaceNames {
   universe: string;
   world: string;
   room: string;
+  /** The person asked for may not go in: the game then says nothing of the place. */
+  restricted?: true;
 }
 
-/** Display names for room links, for showing where friends are. Unknown or malformed links map to null. */
-export async function placeNames(playUris: string[]): Promise<Record<string, PlaceNames | null>> {
+/**
+ * Display names for room links, for showing where friends are. Unknown or malformed links map to null.
+ * `viewerUuid` is who will be shown them; with nobody named, a room open to chosen roles only is kept from all.
+ */
+export async function placeNames(playUris: string[], viewerUuid?: string): Promise<Record<string, PlaceNames | null>> {
   const result: Record<string, PlaceNames | null> = {};
   const slugs = new Map<string, { universe: string; world: string; room: string }>();
   for (const playUri of new Set(playUris)) {
@@ -488,12 +494,22 @@ export async function placeNames(playUris: string[]): Promise<Record<string, Pla
         world: { slug: world, universe: { slug: universe } },
       })),
     },
-    select: { slug: true, name: true, world: { select: { slug: true, name: true, universe: { select: { slug: true, name: true } } } } },
+    select: { id: true, slug: true, name: true, isPublic: true, world: { select: { slug: true, name: true, isPublic: true, universe: { select: { slug: true, name: true, isPublic: true } } } } },
   });
+  // A room that is not public is named only to somebody who may go in
+  const closed = rooms.filter((room) => !room.isPublic || !room.world.isPublic || !room.world.universe.isPublic).map((room) => room.id);
+  const viewer = viewerUuid && closed.length > 0 ? await findAccount(viewerUuid) : null;
+  const kept = viewer
+    ? await unseenRoomsOfAccount(viewer.id, { id: { in: closed } }, { editorsPass: false })
+    : new Set(closed);
   for (const [playUri, wanted] of slugs) {
     const found = rooms.find((room) =>
       room.slug === wanted.room && room.world.slug === wanted.world && room.world.universe.slug === wanted.universe);
-    if (found) result[playUri] = { universe: found.world.universe.name, world: found.world.name, room: found.name };
+    if (!found) continue;
+    // A room kept from the viewer says nothing of where it is: not its world or universe either
+    result[playUri] = kept.has(found.id)
+      ? { universe: '', world: '', room: 'Private room', restricted: true }
+      : { universe: found.world.universe.name, world: found.world.name, room: found.name };
   }
   return result;
 }

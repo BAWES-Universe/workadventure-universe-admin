@@ -97,18 +97,3 @@ export function peopleSettingsFromRows(rows: ReadonlyArray<{ key: string; value:
   settings.friendsSeeLocation = shareRoomFromRows(rows) !== 'nobody';
   return settings;
 }
-
-/**
- * Private calls have their own audience. Their migration seeds a closed door for anyone who had already
- * silenced invites. Reading ringFrom again would couple later edits of the two settings. Keep this outside
- * PEOPLE_PREFERENCE_KEYS so an older game's round-trip of /friends/settings cannot change the choice.
- */
-export const CALL_FROM_KEY = 'people.callFrom';
-export type CallFrom = 'friends' | 'nobody';
-export const isCallFrom = (value: unknown): value is CallFrom => value === 'friends' || value === 'nobody';
-
-/** A missing row is the default. Unexpected stored data must never open calls. */
-export function callFromPreference(row: { value: unknown } | null): CallFrom {
-  if (!row) return 'friends';
-  return isCallFrom(row.value) ? row.value : 'nobody';
-}

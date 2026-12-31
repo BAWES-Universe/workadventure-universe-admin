@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { isLockedOut } from '@/lib/room-entry';
 import { requireAuth } from '@/lib/auth';
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
@@ -20,7 +21,6 @@ import { corsHeaders } from '@/lib/cors';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
-import { holdForRoomSave } from '@/lib/map-share';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -464,7 +464,7 @@ export async function PUT(
 
       // Check permissions for the new room
       if (!isAdminToken && userId) {
-        const hasPermission = await canManageBots(userId, resolvedRoomId);
+        const hasPermission = (await canManageBots(userId, resolvedRoomId)) && !(await isLockedOut(userId, resolvedRoomId));
         if (!hasPermission) {
           const response = NextResponse.json(
             { error: 'You do not have permission to manage Bricks in the target room' },
@@ -571,15 +571,6 @@ export async function PUT(
     // The row is held while it is written, and what is saved in the config is read again under that hold: a save made since the
     // read above is kept
     const bot = await prisma.$transaction(async (tx) => {
-      // A share is never open in a place its owner did not choose (lib/map-share.ts). Narrowed in the move's own transaction with
-      // the Brick held, so a move that fails narrows nothing and nothing is shared in between
-      if (resolvedRoomId) {
-        const moved = await holdForRoomSave(tx, id, resolvedRoomId, userId ?? null);
-        // The Brick may have moved since this save read its room: the privacy check is made again on where it is now
-        if (moved && (await mustStayPrivateAfterMove(id, resolvedRoomId, tx))) {
-          updateData.hideConversations = true;
-        }
-      }
       await tx.$queryRaw`SELECT "id" FROM "bots" WHERE "id" = ${id} FOR NO KEY UPDATE`;
       const stored = (await tx.bot.findUnique({ where: { id }, select: { behaviorConfig: true } }))?.behaviorConfig;
       if (validatedData.behaviorConfig !== undefined) {

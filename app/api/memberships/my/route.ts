@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
+import { lockedRoomCounts } from '@/lib/room-entry';
 
 // GET /api/memberships/my - Get current user's world memberships
 export async function GET(request: NextRequest) {
@@ -88,6 +89,7 @@ export async function GET(request: NextRequest) {
       favoritesByWorld.map((fb) => [fb.worldId!, fb._count.id])
     );
 
+    const kept = await lockedRoomCounts(sessionUser, { worlds: worldIds });
     const membershipsWithLastVisit = memberships.map(membership => ({
       ...membership,
       lastVisited: lastVisitMap.get(membership.worldId) || null,
@@ -96,6 +98,7 @@ export async function GET(request: NextRequest) {
         ...membership.world,
         _count: {
           ...membership.world._count,
+          rooms: membership.world._count.rooms - (kept.get(membership.worldId) ?? 0),
           favorites: favoritesCountMap.get(membership.worldId) || 0,
         },
       },

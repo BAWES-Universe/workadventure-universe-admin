@@ -3,7 +3,8 @@ import { requireAuth, getClientIp } from '@/lib/auth';
 import { parsePlayUri } from '@/lib/utils';
 import { prisma } from '@/lib/db';
 import type { AdminBannedData } from '@/types/workadventure';
-import { bansCoveringWorld } from '@/lib/moderation';
+import { bansCoveringWorld, mayBan } from '@/lib/moderation';
+import { isSuperAdmin } from '@/lib/super-admin';
 
 /** The universe and world a room address names, or null when it isn't a room address (answered with a 400). */
 function worldOf(address: string): { universe: string; world: string } | null {
@@ -159,6 +160,11 @@ export async function POST(request: NextRequest) {
       });
     }
     
+    // Somebody with a role is banned only from above it (the game checks only that the banner may ban at all)
+    if (!(await mayBan(worldData.universeId, bannedBy?.id ?? null, userToBan.id, !!bannedBy && isSuperAdmin(bannedBy.email)))) {
+      return NextResponse.json({ error: 'You can only ban people whose role is below yours' }, { status: 403 });
+    }
+
     // Create ban
     await prisma.ban.create({
       data: {

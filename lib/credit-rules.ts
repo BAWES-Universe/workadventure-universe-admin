@@ -492,7 +492,7 @@ async function saveIn(tx: Tx, kind: ProgramKind, input: GrantInput & { programId
     const budget = preview.budget;
     // A rule that reaches a fixed set of people must fit in what the account has left this month: it is refused now, not half-issued later
     // (a rule that renews with no end date is checked too: the first period is real money whatever comes after it)
-    if (checked.settlement !== 'to_bill' && budget.budgetMicros !== null && preview.mostIssued.firstPeriodMicros !== null) {
+    if (budget.budgetMicros !== null && preview.mostIssued.firstPeriodMicros !== null) {
       // Saving a program again (a new end date, one more person) only adds what it has not issued yet: whoever already holds this period's
       // lot from it is already in the month's issued figure and is not issued a second time, so they are not counted twice against the room
       let covered = 0;

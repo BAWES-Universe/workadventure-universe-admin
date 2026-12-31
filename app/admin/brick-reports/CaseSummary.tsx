@@ -33,13 +33,12 @@ export function CaseSummary({ p, ar, explain = false }: { p: ProblemRow; ar: boo
     <div className={styles.meta}>
       <span className={styles.chip} data-tone={p.stoppedWork ? 'back' : undefined}>{p.stoppedWork ? t.stoppedWork : t.workContinued}</span>
       {p.state === 'not_a_problem' && <span className={styles.chip} data-tone="fixed">{states(ar).not_a_problem}</span>}
-      {p.code === null && !p.suggestion && <span className={styles.chip}>{t.earlierReport}</span>}
-      {p.suggestion && <span className={styles.chip}>{t.suggestion}</span>}
+      {p.code === null && <span className={styles.chip}>{t.earlierReport}</span>}
       {p.cameBack && <span>{t.cameBack}</span>}
       {p.rising && <span>{t.rising}</span>}
-      {!p.suggestion && <bdi dir="ltr">{p.operationKey} · {p.code ?? p.failure}</bdi>}
+      <bdi dir="ltr">{p.operationKey} · {p.code ?? p.failure}</bdi>
     </div>
-    <h2 className={styles.title} dir="auto">{p.code || (ar && !p.suggestion) ? reportHeadline(wordsOf(p), ar) : p.title}</h2>
+    <h2 className={styles.title}>{p.code || ar ? reportHeadline(wordsOf(p), ar) : p.title}</h2>
     {sentence && <p>{sentence}</p>}
     <div className={styles.summary}>
       <div className={styles.meta}>

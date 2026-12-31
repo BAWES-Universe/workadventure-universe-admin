@@ -394,7 +394,7 @@ export default function MemberList({ worldId, onRefresh }: MemberListProps) {
             <AlertDialogDescription>
               Are you sure you want to remove{' '}
               {deletingMember?.user.name || deletingMember?.user.email || 'this member'}? They will
-              lose access to this world.
+              lose access to this world, and leave any private room in it they’re in now.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

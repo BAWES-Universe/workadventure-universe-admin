@@ -2,11 +2,9 @@ import crypto from 'crypto';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { checkShare } from '@/lib/map-share-check';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { findUserByIdentifier } from '@/lib/user-identifier';
-import { lockBotForApps } from '@/lib/bot-limits';
 
 /**
  * A saved record for each bot action that waits for a tap (#739).
@@ -135,8 +133,6 @@ export interface ActionView {
   rememberScope: RememberScope | null;
   /** The card also asked about changing a GitHub Actions workflow (its added line), so its tap is that OK too. */
   coversWorkflows: boolean;
-  /** Set on a card that asks the owner of a shared App: who asked, and in which chat. */
-  asked?: { key: string; in: string; label: string; place: string };
   reviewExpiresAt: Date;
   approvedAt: Date | null;
   startBy: Date | null;
@@ -166,7 +162,6 @@ function toView(row: RequestRow): ActionView {
     argumentsDigest: row.argumentsDigest,
     rememberScope: (row.rememberScope as RememberScope | null) ?? null,
     coversWorkflows: row.coversWorkflows,
-    ...(row.askedByKey ? { asked: { key: row.askedByKey, in: row.askedIn ?? '', label: row.askedByLabel ?? '', place: row.askedPlace ?? '' } } : {}),
     reviewExpiresAt: row.reviewExpiresAt,
     approvedAt: row.approvedAt,
     startBy: row.startBy,
@@ -244,57 +239,9 @@ export const createRequestSchema = z
     /** The card shows the line about changing a GitHub Actions workflow: its tap is that OK too. Never remembered ("allow more"). */
     coversWorkflows: z.boolean().optional(),
     reviewMinutes: z.number().int().min(1).max(24 * 60).optional(),
-    /**
-     * The card asks the owner of an App shared on a map Brick (lib/map-share.ts), not the person talking: `requesterKey` is then that
-     * owner, who alone may answer, and these say who asked and in which chat, so they are told how it ended.
-     */
-    askedByKey: z.string().trim().min(1).max(400).optional(),
-    askedIn: z.string().trim().min(1).max(400).optional(),
   })
   .strict();
 export type CreateRequestInput = z.infer<typeof createRequestSchema>;
-
-/** An owner's card has its own conversation too, `owner:…`: what the owner writes in chat never closes it. */
-const OWNER_KEY = 'owner:';
-
-/** Requests that may wait for an App's owner at once, from one person and on one Brick: the owner is never buried in cards. */
-export const OWNER_CARDS_PER_PERSON = 3;
-export const OWNER_CARDS_PER_BRICK = 20;
-
-/** Whether this is a shared App of someone else's: only its owner's tap can ever stand for it, however a card was made. */
-async function isOthersShare(db: Db, botId: string, connectionRef: string, requesterKey: string): Promise<boolean> {
-  const row = await db.botMcpServer.findFirst({ where: { id: connectionRef, botId, audience: { not: null } }, select: { connection: { select: { ownerId: true } } } });
-  if (!row) return false;
-  const requester = await findUserByIdentifier(requesterKey);
-  return !requester || requester.isGuest || requester.id !== row.connection?.ownerId;
-}
-
-/**
- * A request of someone else's for a shared App stands only while that person may still ask, on an App that is still shared, on,
- * and the same owner's. Answers what the owner is told about them, or null. Read afresh each time: a role taken away, or a Brick
- * that moved, after the card was made counts.
- */
-async function askStands(botId: string, connectionRef: string, askedByKey: string, ownerKey: string) {
-  const row = await prisma.botMcpServer.findFirst({
-    where: { id: connectionRef, botId, audience: { not: null }, enabled: true },
-    select: { botId: true, audience: true, audienceRoles: true, policyRevision: true, connection: { select: { ownerId: true } } },
-  });
-  if (!row?.connection?.ownerId) return null;
-  const verdict = await checkShare(row, row.connection.ownerId, { requesterKey: askedByKey });
-  return verdict.allowed && verdict.askOwner?.ownerUuid === ownerKey ? { ...verdict.askOwner, revision: row.policyRevision } : null;
-}
-
-/** Who asked, for a card that goes to the owner of a shared App. Refused unless that person may ask for it right now. */
-const notAsked = () => new BotActionError(403, 'not_shared_owner', 'This App’s owner is not asked for that');
-
-async function ownerAsk(botId: string, input: CreateRequestInput): Promise<{ asked: { askedByKey: string; askedIn: string; askedByLabel: string; askedPlace: string }; revision: number }> {
-  const refused = notAsked;
-  if (!input.askedByKey || !input.askedIn || !input.conversationKey.startsWith(OWNER_KEY) || !input.connectionRef) throw refused();
-  if (input.rememberScope) throw new BotActionError(400, 'remember_not_allowed', 'Remembering is not offered when the owner is asked');
-  const asker = await askStands(botId, input.connectionRef, input.askedByKey, input.requesterKey);
-  if (!asker) throw refused();
-  return { asked: { askedByKey: input.askedByKey, askedIn: input.askedIn, askedByLabel: asker.askerLabel, askedPlace: asker.place }, revision: asker.revision };
-}
 
 /**
  * A card that a goal or task puts up has its own conversation, `task:{itemId}`, never the chat's: so a person's next message in chat
@@ -302,49 +249,6 @@ async function ownerAsk(botId: string, input: CreateRequestInput): Promise<{ ask
  */
 const TASK_KEY = /^task:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 export const taskConversationKey = (itemId: string) => `task:${itemId}`;
-
-/**
- * A card for an App's owner, in one step: the same thing asked again joins the card that waits, and only so many wait at once.
- * Someone with no account can come back as someone new, so all of them share one person's allowance.
- */
-async function addOwnerCard(data: Prisma.BotActionRequestUncheckedCreateInput, revision: number, now: Date): Promise<{ action: ActionView; created: boolean }> {
-  // Looked up before the Brick is held: a second connection taken inside the transaction can leave the pool with none
-  const asker = await findUserByIdentifier(data.askedByKey ?? '');
-  return prisma.$transaction(async (tx) => {
-    await lockBotForApps(tx, data.botId);
-    // Who may ask was judged before the Brick was held: a share narrowed, taken off or switched off since gets no card
-    const stands = await tx.botMcpServer.findFirst({ where: { id: data.connectionRef ?? '', botId: data.botId, audience: { not: null }, enabled: true, policyRevision: revision }, select: { id: true } });
-    if (!stands) throw notAsked();
-    const open = { botId: data.botId, status: 'waiting', reviewExpiresAt: { gt: now } } as const;
-    const waiting = await tx.botActionRequest.findFirst({
-      where: {
-        ...open,
-        conversationKey: data.conversationKey,
-        requesterKey: data.requesterKey,
-        askedByKey: data.askedByKey,
-        // The card says where to tell them the outcome: the same ask from another chat is its own card
-        askedIn: data.askedIn,
-        argumentsDigest: data.argumentsDigest,
-        heading: data.heading,
-        toolFingerprint: data.toolFingerprint,
-        policyRevision: data.policyRevision,
-        connectionRef: data.connectionRef,
-      },
-      include: { attempts: true },
-    });
-    if (waiting) return { action: toView(waiting), created: false };
-    // Counted by account, not by what was typed: a uuid and an email are one person, and a nameless account is not a guest
-    const held = await tx.botActionRequest.findMany({ where: { ...open, askedByKey: { not: null } }, select: { askedByKey: true } });
-    const keys = held.map((row) => row.askedByKey ?? '');
-    const people = await tx.user.findMany({ where: { isGuest: false, OR: [{ uuid: { in: keys } }, { email: { in: keys } }] }, select: { id: true, uuid: true, email: true } });
-    const accountOf = (key: string) => people.find((person) => person.uuid === key || person.email === key)?.id ?? null;
-    const mine = asker && !asker.isGuest ? asker.id : null;
-    const theirs = keys.filter((key) => accountOf(key) === mine).length;
-    if (theirs >= OWNER_CARDS_PER_PERSON || held.length >= OWNER_CARDS_PER_BRICK) throw new BotActionError(429, 'too_many_waiting', 'Requests are already waiting for the owner');
-    const row = await tx.botActionRequest.create({ data, include: { attempts: true } });
-    return { action: toView(row), created: true };
-  });
-}
 
 /**
  * Save a request that waits for a tap. The same `proposalKey` again returns the request already saved (a bot server that
@@ -380,9 +284,7 @@ export async function createRequest(
       row.toolFingerprint === input.toolFingerprint &&
       row.policyRevision === input.policyRevision &&
       canonicalJson(row.rememberScope ?? null) === canonicalJson(input.rememberScope ?? null) &&
-      row.coversWorkflows === (input.coversWorkflows === true) &&
-      (row.askedByKey ?? null) === (input.askedByKey ?? null) &&
-      (row.askedIn ?? null) === (input.askedIn ?? null);
+      row.coversWorkflows === (input.coversWorkflows === true);
     if (!same) {
       throw new BotActionError(409, 'proposal_key_reused', 'That key was used for a different action');
     }
@@ -434,15 +336,7 @@ export async function createRequest(
   if (!bot) throw new BotActionError(404, 'bot_not_found', 'Brick not found');
 
   let waitMinutes = input.reviewMinutes ?? DEFAULTS.reviewMinutes;
-  // An owner's card waits as a goal's does: they may be away. The same person asking the same thing again joins the waiting card
-  const judged = input.askedByKey || input.askedIn || input.conversationKey.startsWith(OWNER_KEY) ? await ownerAsk(botId, input) : null;
-  const asked = judged?.asked ?? null;
-  if (!asked && connectionRef && (await isOthersShare(prisma, botId, connectionRef, input.requesterKey))) {
-    throw new BotActionError(403, 'not_shared_owner', 'Only the App’s owner can say yes to that');
-  }
-  if (asked) {
-    waitMinutes = (await getBrickLimits()).scheduledCardWait;
-  } else if (input.conversationKey.startsWith('task:')) {
+  if (input.conversationKey.startsWith('task:')) {
     const itemId = TASK_KEY.exec(input.conversationKey)?.[1];
     if (!itemId) throw new BotActionError(400, 'task_key_invalid', 'A task card names its goal or task');
     // Only the person it belongs to is asked, and only for a goal or task of this Brick that is still going
@@ -476,26 +370,26 @@ export async function createRequest(
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
   }
 
-  const data = {
-    botId,
-    proposalKey: input.proposalKey,
-    requesterKey: input.requesterKey,
-    conversationKey: input.conversationKey,
-    connectionRef,
-    toolName: input.toolName,
-    heading: input.heading,
-    toolFingerprint: input.toolFingerprint,
-    policyRevision: input.policyRevision,
-    arguments: encryptApiKey(encoded),
-    argumentsDigest: digest,
-    rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
-    coversWorkflows: input.coversWorkflows === true,
-    ...(asked ?? {}),
-    reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
-  } satisfies Prisma.BotActionRequestUncheckedCreateInput;
   try {
-    if (judged) return await addOwnerCard(data, judged.revision, now);
-    const row = await prisma.botActionRequest.create({ data, include: { attempts: true } });
+    const row = await prisma.botActionRequest.create({
+      data: {
+        botId,
+        proposalKey: input.proposalKey,
+        requesterKey: input.requesterKey,
+        conversationKey: input.conversationKey,
+        connectionRef,
+        toolName: input.toolName,
+        heading: input.heading,
+        toolFingerprint: input.toolFingerprint,
+        policyRevision: input.policyRevision,
+        arguments: encryptApiKey(encoded),
+        argumentsDigest: digest,
+        rememberScope: (input.rememberScope as Prisma.InputJsonValue | null | undefined) ?? undefined,
+        coversWorkflows: input.coversWorkflows === true,
+        reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
+      },
+      include: { attempts: true },
+    });
     return { action: toView(row), created: true };
   } catch (error) {
     // Two saves with the same key at once: the second finds the first
@@ -707,8 +601,8 @@ export async function extendReview(
     const used = (await tx.botActionDecision.findMany({ where: { requestId: row.id, event: 'extend' } })).length;
     if (used >= MAX_EXTENSIONS) throw new BotActionError(409, 'no_more_time', 'This card cannot wait any longer');
 
-  // A card from a goal or task, or one that asks a shared App's owner, has the one wait a super admin set, here too
-  const more = TASK_KEY.test(row.conversationKey) || row.askedByKey || workIdOf(row.conversationKey) ? (await getBrickLimits(tx)).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
+    // A card from a goal or task has the one wait a super admin set, here too
+    const more = TASK_KEY.test(row.conversationKey) || workIdOf(row.conversationKey) ? (await getBrickLimits()).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
     const wait = new Date(now.getTime() + minutes(more));
     const until = wait > row.reviewExpiresAt ? wait : row.reviewExpiresAt;
     const won = await move(tx, row, ['waiting'], { reviewExpiresAt: until }, 'extend', input.actorKey, { reviewExpiresAt: { gt: now } });
@@ -751,11 +645,7 @@ export async function claim(
   input: { leaseSeconds?: number } = {},
   at?: Date,
 ): Promise<ClaimResult> {
-  // The person who asked is checked again now, however long the card waited and whatever restarted since. Before the transaction:
-  // a second connection taken inside it can leave the pool with none
-  const held = await load(prisma, botId, id);
-  const askEnded = !!held.askedByKey && !(held.connectionRef && (await askStands(botId, held.connectionRef, held.askedByKey, held.requesterKey)));
-  const result: ClaimResult = await prisma.$transaction(async (tx) => {
+  return prisma.$transaction(async (tx) => {
     const row = await load(tx, botId, id);
     // As in decide: the work card first, then the clock
     const isWork = row.conversationKey.startsWith('work:');
@@ -770,11 +660,6 @@ export async function claim(
       return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
     }
 
-    if (askEnded || (row.connectionRef && (await isOthersShare(tx, botId, row.connectionRef, row.requesterKey)))) {
-      await move(tx, row, ['approved'], { status: 'closed', closedReason: 'cancelled', finishedAt: now }, 'cancel', null);
-      return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
-    }
-
     const attemptNo = row.attempts.length + 1;
     const won = await move(tx, row, ['approved'], { status: 'running' }, 'claim', null, { startBy: { gt: now } });
     if (!won) return { claimed: false as const, reason: 'approved' as const, action: toView(await load(tx, botId, id)) };
@@ -783,21 +668,6 @@ export async function claim(
       data: { requestId: id, attemptNo, idempotencyKey: id, leaseExpiresAt: new Date(now.getTime() + seconds(input.leaseSeconds ?? DEFAULTS.leaseSeconds)) },
     });
     return { claimed: true as const, action: toView(await load(tx, botId, id)), attemptId: attempt.id, attemptNo, idempotencyKey: id };
-  });
-  // The claim can wait for a connection or a lock: a role taken away meanwhile still stops it, before anyone is told to run it
-  // A lookup that fails counts as no: the claim is committed, so it has to end here as nothing sent rather than stay running
-  const stillAsked = async () =>
-    !!held.connectionRef &&
-    !!(await askStands(botId, held.connectionRef, held.askedByKey ?? '', held.requesterKey).catch((error) => {
-      console.error('[BotActions] Could not check again who asked:', error instanceof Error ? error.message : 'unknown');
-      return null;
-    }));
-  if (!result.claimed || !held.askedByKey || (await stillAsked())) return result;
-  return prisma.$transaction(async (tx) => {
-    const now = at ?? new Date();
-    await tx.botActionAttempt.updateMany({ where: { id: result.attemptId, state: 'claimed' }, data: { state: 'notSent', finishedAt: now } });
-    await move(tx, await load(tx, botId, id), ['running'], { status: 'closed', closedReason: 'cancelled', finishedAt: now }, 'cancel', null);
-    return { claimed: false as const, reason: 'stale' as const, action: toView(await load(tx, botId, id)) };
   });
 }
 
