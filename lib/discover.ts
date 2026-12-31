@@ -1094,7 +1094,9 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     if (!listing || listing.epoch !== input.epoch) return stale;
     const replacement = handover?.replace;
     if (replacement) {
-      if (listing.state !== 'on_discover' && !(listing.state === 'needs_changes' && listing.heldReason)) return stale;
+      const answered = listing.state === 'on_discover' || (listing.state === 'needs_changes' && !!listing.heldReason)
+        || (listing.state === 'cant_verify' && listing.reasonCode === 'coverage_missing');
+      if (!answered) return stale;
       const prior = await tx.decisionReceipt.findUnique({ where: { jobId: replacement.jobId } });
       if (!prior?.applied || prior.subjectRef !== 'l:' + listing.id || prior.fingerprint !== replacement.fingerprint || prior.claim >= replacement.claim) return stale;
     } else if (listing.state !== 'checking' || !listing.checkQueuedAt || listing.checkQueuedAt > now) return stale;

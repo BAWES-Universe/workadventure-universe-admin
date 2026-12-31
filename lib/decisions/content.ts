@@ -75,7 +75,7 @@ async function allowed(tx: Tx, ref: string, purpose: GatePurpose): Promise<Allow
   const { epoch, version, title, state, due } = listing;
   const fingerprint = listingFingerprint(id, epoch, version, title);
   if ((state === 'checking' && due) || (state === 'on_discover' && purpose === 'shadow') ||
-    ((state === 'on_discover' || state === 'needs_changes') && await hasVerdict(tx, ref, fingerprint))) {
+    ((state === 'on_discover' || state === 'needs_changes' || state === 'cant_verify') && await hasVerdict(tx, ref, fingerprint))) {
     return { eligible: true, held: false, fingerprint, listing };
   }
   return refused();
