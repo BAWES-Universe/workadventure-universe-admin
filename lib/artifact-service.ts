@@ -4,9 +4,12 @@ import { prisma } from '@/lib/db';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
+import { inTeamRoom } from '@/lib/brick-team-room';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ensurePicture, PICTURE_KEY, pictureKeyFor } from '@/lib/artifact-picture';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
+import { retryOnDeadlock } from '@/lib/deadlock';
+import { pageOwners } from '@/lib/discover-credit';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { recordPublish, wasShown, zoneOf, type PublishEvent } from '@/lib/daily-publishing/record';
 import { keepTies, reconcileWork } from '@/lib/daily-publishing/reconcile';
@@ -249,6 +252,25 @@ export interface MediaView {
   name: string;
   contentType: string;
   sizeBytes: number;
+}
+
+/**
+ * A view as someone outside reads it (not the owner, not in the chat: they see only what was published): the person is named
+ * only as the link would name them. A guest's page has no owner and stays as it is.
+ */
+async function asSeenBy<T extends ArtifactView>(view: T, artifact: Pick<ArtifactRow, 'ownerId' | 'chatRef' | 'openScope'>, asker: Asker): Promise<T> {
+  if (!artifact.ownerId || !seesPublishedOnly(artifact, asker)) return view;
+  return { ...view, owner: { name: await nameShownByLink(artifact.ownerId) } };
+}
+
+/** `asSeenBy` for a page of a list: the owners' names are read once for all of it. */
+async function allAsSeenBy<T extends ArtifactView>(listed: { artifact: ArtifactRow; view: T }[], asker: Asker): Promise<T[]> {
+  const outside = (artifact: ArtifactRow) => (artifact.ownerId && seesPublishedOnly(artifact, asker) ? artifact.ownerId : null);
+  const names = await pageOwners(prisma, listed.flatMap(({ artifact }) => outside(artifact) ?? []));
+  return listed.map(({ artifact, view }) => {
+    const ownerId = outside(artifact);
+    return ownerId ? { ...view, owner: { name: names.get(ownerId) ?? null } } : view;
+  });
 }
 
 export interface VersionView {
@@ -858,7 +880,7 @@ export async function readArtifact(input: ReadInput, ctx: Context = defaultConte
   // A bot reading what a link pointed it at reads what the owner published, like the person who sent it (game #2115)
   const shown = shownTo(artifact, asker, input.version);
   const row = await findShown(artifact, shown);
-  return { artifact: viewOf(artifact, shown), version: botVersionView(row, shown), content: await files.get(row.fileKey), hidden };
+  return { artifact: await asSeenBy(viewOf(artifact, shown), artifact, asker), version: botVersionView(row, shown), content: await files.get(row.fileKey), hidden };
 }
 
 /**
@@ -915,9 +937,18 @@ function viewerIsInChat(artifact: { chatKind: string | null; chatRef: string | n
   return viewer.inChat && viewer.chat !== undefined && inThisChat(artifact, viewer.chat);
 }
 
+/**
+ * A Brick's team chat is a chat the game cannot vouch anyone into, so Orbit says who is in it: whoever is on that Brick's team now.
+ */
+async function withTeamChat(who: Who, chat: { kind: string | null; ref: string | null }): Promise<Who> {
+  if (who.inChat || !who.userId || chat.kind !== 'dm' || !chat.ref) return who;
+  return (await inTeamRoom(chat.ref, who.userId)) ? { ...who, inChat: true } : who;
+}
+
 /** The person looking at this artifact: their account, and whether they are in the chat it was made in. */
 async function whoIsLooking(artifact: ArtifactRow, viewer: Viewer): Promise<Who> {
-  return resolvePerson(viewer.person, viewerIsInChat(artifact, viewer));
+  const who = await resolvePerson(viewer.person, viewerIsInChat(artifact, viewer));
+  return withTeamChat(who, { kind: artifact.chatKind, ref: artifact.chatRef });
 }
 
 export interface Opened {
@@ -937,7 +968,7 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   const row = await findShown(artifact, shown);
   // Only its owner gets this far with a private one: the address is theirs, for this opening
   const pass = isJustYou(artifact) && who.userId ? await issuePass(artifact, who.userId, now) : null;
-  const view = viewOf(artifact, shown);
+  const view = await asSeenBy(viewOf(artifact, shown), artifact, who);
   // Its owner is told whether the published version is still there, so Share can offer to publish again if it is not
   if (view.published && isOwner(artifact, who)) view.published.available = !!(await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: artifact.id, number: view.published.version } }, select: { id: true } }));
   return { artifact: view, version: versionView(row, addressOf(artifact, row, files, pass), pass, shown), you: rightsOf(artifact, who, now) };
@@ -1030,7 +1061,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     const who = await whoIsLooking(artifact, viewer);
     requireOpen(artifact, who, now);
     requireOwner(artifact, who);
-    const data: { openScope?: OpenScope; changeScope?: ChangeScope; followsLatest?: boolean } = {};
+    const data: { openScope?: OpenScope; changeScope?: ChangeScope; followsLatest?: boolean; updatedAt?: Date } = {};
     if (input.openScope !== undefined) {
       if (!isOneOf(OPEN_SCOPES, input.openScope)) throw new ArtifactError('invalid_open_scope', 422, 'Who can open it is me, chat, link or public.');
       data.openScope = input.openScope;
@@ -1090,7 +1121,8 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // again and the files move.
     const count = await prisma.$transaction(async (tx) => {
       // The published version too: the record names what this change takes away or brings back
-      const { count: written } = await tx.artifact.updateMany({ where: { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion }, data });
+      const where = { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion };
+      const { count: written } = await tx.artifact.updateMany({ where, data });
       // Narrower access takes the listing off in the same step (Discover, D13)
       if (written === 1) {
         await reconcileDiscover(tx, { kind: 'artifact', id: artifact.id }, { now });
@@ -1574,7 +1606,10 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
   requireOwner(artifact, who);
   // While this page is still there to compare with: a copy of it is not new work because it is gone
   if (who.userId !== null) await reconcileWork(who.userId, ctx.files, artifact.id, true);
-  const keys = await prisma.$transaction(async (tx) => {
+  // The deletion holds the page's row and its item's lock, then updates the pages that are copies of it; a collection that selects the page and
+  // one of those copies takes their rows in the other order. The database ends one of the two in a deadlock: when it is this one, nothing was
+  // written, and the whole deletion is made again (a few times at most).
+  const keys = await retryOnDeadlock(() => prisma.$transaction(async (tx) => {
     const held = await tx.artifact.updateMany({ where: { id: artifact.id }, data: { updatedAt: ctx.now } });
     if (held.count !== 1) throw new ArtifactError('not_found', 404, 'No such artifact.');
     const versions = await tx.artifactVersion.findMany({ where: { artifactId: artifact.id } });
@@ -1593,7 +1628,7 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
     // Last, after every other lock this takes: the publisher's row is only read by the key
     if (who.userId !== null) await keepTies(tx, who.userId, versions);
     return keysOf(versions);
-  });
+  }));
   await removeFiles(ctx, keys);
   return { deleted: true };
 }
@@ -1669,6 +1704,8 @@ export interface PublicView {
   title: string;
   kind: ArtifactKind;
   makerName: string;
+  /** The owner's name, shown beside the Brick's; null when there is none to show, or the owner keeps it off the link. */
+  byName: string | null;
   version: number;
   /** Where the file is served from, for the locked box. Null for a "Just you" document, which is drawn from `content`. */
   url: string | null;
@@ -1682,12 +1719,15 @@ export interface PublicView {
  * with nothing published is not available. One answer for every other case (not there, run out, shared only with its
  * chat, a published version that is gone), so the page tells nobody which of them it is.
  */
-export async function openByLink(id: string, ctx: Context = defaultContext()): Promise<PublicView> {
+export async function openByLink(id: string, ctx: Context = defaultContext(), version: number | null = null): Promise<PublicView> {
   const { files, now } = ctx;
   pruneSometimes(ctx);
   const artifact = await loadArtifact(id, now);
   if (!isOpenByLink(artifact)) throw new ArtifactError('not_found', 404, 'No such artifact.');
   const shown = shownTo(artifact, { userId: null, inChat: false });
+  // A link that names a version (a Discover card, which was approved at that version) opens that version or nothing: the version the link shows
+  // is never swapped for it, and no other version is ever reachable this way. The same answer as any other link that is not available.
+  if (version !== null && version !== shown.number) throw new ArtifactError('not_found', 404, 'No such artifact.');
   return viewOfVersion(artifact, shown, await findShown(artifact, shown), files);
 }
 
@@ -1703,12 +1743,19 @@ export async function openOwned(id: string, userId: string, ctx: Context = defau
   return viewOfVersion(artifact, shown, await findShown(artifact, shown), files, isJustYou(artifact) ? await issuePass(artifact, userId, now) : null);
 }
 
+/** The owner's name as the link may show it, by the credit rule (lib/discover-credit), or null when there is none to show. */
+async function nameShownByLink(ownerId: string | null): Promise<string | null> {
+  if (!ownerId) return null;
+  return (await pageOwners(prisma, [ownerId])).get(ownerId) ?? null;
+}
+
 async function viewOfVersion(artifact: ArtifactRow, shown: Shown, row: VersionRow, files: Context['files'], pass: Pass | null = null): Promise<PublicView> {
   const kind = artifact.kind as ArtifactKind;
   return {
     title: shown.title,
     kind,
     makerName: artifact.makerName,
+    byName: await nameShownByLink(artifact.ownerId),
     version: row.number,
     url: addressOf(artifact, row, files, pass),
     content: kind === 'markdown' ? await files.get(row.fileKey) : null,
@@ -1989,7 +2036,7 @@ export async function listChatArtifacts(viewer: Viewer, offset = 0, botId?: stri
   if (!chat) return { artifacts: [], total: 0, next: null };
   pruneSometimes(ctx);
   // Every artifact here was made in this chat, so the game's word counts for all of them (see viewerIsInChat)
-  const who = await resolvePerson(viewer.person, viewer.inChat);
+  const who = await withTeamChat(await resolvePerson(viewer.person, viewer.inChat), chat);
   const own: Prisma.ArtifactWhereInput[] = who.userId ? [{ ownerId: who.userId }] : [];
   // In the chat: everything made in it, but someone else's "Just you" is not theirs to open (game #1994). Outside it: only
   // their own and those shared by link.
@@ -2007,7 +2054,9 @@ export async function listChatArtifacts(viewer: Viewer, offset = 0, botId?: stri
     yours: who.userId !== null && artifact.ownerId === who.userId,
   });
   // Outside the chat, some are shown as published: they are listed by when they were published, so where one sits never tells that its draft changed
-  return who.inChat ? pageOf(where, offset, row) : pageOfAsShown(where, offset, who, row);
+  if (who.inChat) return pageOf(where, offset, row);
+  const page = await pageOfAsShown(where, offset, who, (artifact) => ({ artifact, view: row(artifact) }));
+  return { ...page, artifacts: await allAsSeenBy(page.artifacts, who) };
 }
 
 /**
@@ -2054,5 +2103,12 @@ export async function listOwned(userId: string, offset = 0): Promise<ArtifactPag
 export async function listOwnedBy(person: Person, offset = 0): Promise<ArtifactPage> {
   const who = await resolvePerson(person, false);
   if (!who.userId) return { artifacts: [], total: 0, next: null };
-  return listOwned(who.userId, offset);
+  const page = await listOwned(who.userId, offset);
+  try {
+    const { withOpeningCounts } = await import('./artifact-analytics/open-counts');
+    return await withOpeningCounts(page, who.userId);
+  } catch {
+    // The list stays available during an outage or a rolling migration. Retry on its next refresh.
+    return page;
+  }
 }

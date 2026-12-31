@@ -20,6 +20,9 @@ export const libraryListSchema = z
   })
   .strict();
 
+/** The person's teams; with `artifactId` (their own), also the team copy of it in each. */
+export const libraryTeamsSchema = z.object({ person: personSchema, artifactId: id.nullish() }).strict();
+
 export const libraryAddSchema = z.object({ universeId: id, person: personSchema, artifactId: id, version: versionNumber.nullish(), shelfId: id.nullish() }).strict();
 
 /** The read-only look before Add or Update: the same names as Add, no shelf. */

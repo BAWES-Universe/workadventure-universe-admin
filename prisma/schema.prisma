@@ -8,6 +8,7 @@ datasource db {
 
 // Users
 model User {
+  brickThanksGiven BrickHelp[]
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
@@ -41,6 +42,10 @@ model User {
   following         Follow[]          @relation("Following")
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
+  friendOffers BrickFriendOffer[] @relation("FriendOfferOwner")
+  friendOffersTo BrickFriendOffer[] @relation("FriendOfferTo")
+  brickConnections1 BrickConnection[] @relation("BrickConnectionUser1")
+  brickConnections2 BrickConnection[] @relation("BrickConnectionUser2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
   playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
   blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
@@ -101,13 +106,22 @@ model User {
   artifactPasses   ArtifactPass[]    @relation("ArtifactPassHolder")
   libraryItemsAdded    LibraryItem[]        @relation("LibraryItemAdder")
   libraryItemsWithdrawn LibraryItem[]       @relation("LibraryItemWithdrawer")
+  libraryReports LibraryReport[] @relation("LibraryReporter")
+  libraryPlatformReports LibraryPlatformReport[] @relation("LibraryPlatformReporter")
   libraryVersionsAdded LibraryItemVersion[] @relation("LibraryVersionAdder")
   libraryPasses        LibraryPass[]        @relation("LibraryPassHolder")
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
+  brickDevices        BrickDevice[]
+  brickDevicePairings BrickDevicePairing[]
 
+  brickMemberships   BrickMember[] @relation("BrickMemberOf")
+  brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
+  brickTeamsAdded    BrickTeam[]   @relation("BrickTeamAddedBy")
   @@map("users")
+  // Drive space given to this person above the server's amount, in GB. Null: the server's.
+  driveGb Int? @map("drive_gb")
 }
 
 // Per-user Orbit preferences (intro seen, dismissed guidance, declined invitations).
@@ -234,6 +248,7 @@ model PushActivity {
 // for a day (expiresAt) and is gone after that. Who may open it and who may ask for changes are the two scopes below.
 // Each change is one ArtifactVersion; the file of each version sits in the artifacts bucket under its fileKey.
 model Artifact {
+  visitorHelp BrickHelp?
   id            String    @id @default(uuid())
   // The person who asked for it; null for a guest
   ownerId       String?   @map("owner_id")
@@ -251,6 +266,10 @@ model Artifact {
   openScope     String    @default("chat") @map("open_scope") @db.VarChar(20)
   // Who can ask for changes: owner (only the owner) | openers (everyone who can open it, in its chat)
   changeScope   String    @default("owner") @map("change_scope") @db.VarChar(20)
+  // 0.5.11's per-page "Show my name" choice. No code reads it: one setting per person replaced it (lib/discover-credit), and
+  // a migration turned that setting off for whoever had switched a page off.
+  // The column stays so that a server still on 0.5.11 works while this one is deployed, and after a rollback.
+  nameOnLink    Boolean?  @map("name_on_link") @ignore
   latestVersion Int       @default(1) @map("latest_version")
   // What the owner published (game #2115): the version people who open it by its link see instead of the latest, the title
   // it had then, and when. All three are null until the owner publishes; a link that was never published shows the latest.
@@ -274,6 +293,7 @@ model Artifact {
   passes   ArtifactPass[]
   pageJobs AppPageJob[]
   discover DiscoverItem?
+  openReport ArtifactOpenReport?
 
   @@index([ownerId, updatedAt])
   @@index([makerBotId])
@@ -385,6 +405,10 @@ model LibraryItem {
   // Access withdrawn (its own action, apart from taking it off a shelf): nobody opens it until it is restored
   withdrawnAt      DateTime? @map("withdrawn_at")
   withdrawnById    String?   @map("withdrawn_by_id")
+  // Removed by the Universe team (lib/library-platform-removals.ts): while set, the universe cannot put the copy back or delete it
+  platformRemovedAt     DateTime? @map("platform_removed_at")
+  platformRemovedById   String?   @map("platform_removed_by")
+  platformRemovedReason String?   @map("platform_removed_reason") @db.VarChar(500)
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
@@ -394,6 +418,7 @@ model LibraryItem {
   versions   LibraryItemVersion[]
   shelfItems LibraryShelfItem[]
   passes     LibraryPass[]
+  reports    LibraryReport[]
 
   @@unique([universeId, sourceArtifactId])
   @@index([universeId, createdAt])
@@ -433,6 +458,59 @@ model LibraryItemVersion {
 
 // "Start here" (kind start_here, one per Universe) and the named collections. A shelf only says where a copy is shown: taking a
 // copy off a shelf never changes who may open it.
+// A member's report of a team copy to that team's admins: one per member and copy, gone with either of them.
+model LibraryReport {
+  itemId     String   @map("item_id")
+  reporterId String   @map("reporter_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  item     LibraryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  reporter User        @relation("LibraryReporter", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@id([itemId, reporterId])
+  @@index([reporterId])
+  @@map("library_reports")
+}
+
+// Universe's own record of the same report (lib/library-platform-reports.ts). No relation to the copy or the team: the team clearing
+// its reports, or deleting the copy, does not take it away from Universe.
+model LibraryPlatformReport {
+  number     Int       @id @default(autoincrement())
+  itemId     String    @map("item_id")
+  universeId String    @map("universe_id")
+  reporterId String    @map("reporter_id")
+  title      String    @db.VarChar(120)
+  createdAt  DateTime  @default(now()) @map("created_at")
+  closedAt   DateTime? @map("closed_at")
+  closedBy   String?   @map("closed_by")
+
+  reporter User @relation("LibraryPlatformReporter", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, reporterId])
+  @@index([closedAt, number])
+  @@index([reporterId])
+  @@map("library_platform_reports")
+}
+
+// Each removal of a Library copy by Universe and its undoing (lib/library-platform-removals.ts). No relations: it outlasts them.
+model LibraryPlatformRemoval {
+  number        Int       @id @default(autoincrement())
+  itemId        String    @map("item_id")
+  universeId    String    @map("universe_id")
+  title         String    @db.VarChar(120)
+  reason        String    @db.VarChar(500)
+  // SHA-256 of each version's page: the same page is not added to that Library again while the removal stands
+  contentHashes String[]  @map("content_hashes")
+  removedAt     DateTime  @map("removed_at")
+  removedById   String    @map("removed_by")
+  putBackAt     DateTime? @map("put_back_at")
+  putBackById   String?   @map("put_back_by")
+
+  @@index([universeId, putBackAt])
+  @@index([itemId])
+  @@map("library_platform_removals")
+}
+
 model LibraryShelf {
   id         String   @id @default(uuid())
   universeId String   @map("universe_id")
@@ -531,6 +609,7 @@ model Universe {
   libraryShelves LibraryShelf[]
   ownershipOffer OwnershipOffer?
 
+  brickTeams BrickTeam[]
   @@map("universes")
 }
 
@@ -1096,8 +1175,46 @@ model AppSetting {
   @@map("app_settings")
 }
 
+// The audience is a narrowing of the existing visibility of this Brick.
+model BrickPageSettings {
+  botId        String   @id @map("bot_id")
+  visibility   String   @default("visible")
+  hiddenSkills String[] @default([]) @map("hidden_skills")
+  bot          Bot      @relation(fields: [botId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@map("brick_page_settings")
+}
+
+// A help receipt is also the one place a thank you can be given, hidden or withdrawn.
+model BrickHelp {
+  id         String    @id
+  botId      String    @map("bot_id")
+  giverId    String    @map("giver_id")
+  learnerId  String?   @map("learner_id")
+  artifactId String?   @unique @map("artifact_id")
+  kind       String
+  topic      String?
+  title      String?
+  createdAt  DateTime  @default(now()) @map("created_at")
+  thankedAt  DateTime? @map("thanked_at")
+  revokedAt  DateTime? @map("revoked_at")
+  hidden     Boolean   @default(false)
+  bot        Bot       @relation("HelpingBrick", fields: [botId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  learner    Bot?      @relation("LearningBrick", fields: [learnerId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  giver      User      @relation(fields: [giverId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  artifact   Artifact? @relation(fields: [artifactId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([botId, thankedAt])
+  @@index([giverId, createdAt])
+  @@index([learnerId])
+  @@map("brick_help")
+}
+
 // Bots
 model Bot {
+  brickPageSettings BrickPageSettings?
+  helpGiven BrickHelp[] @relation("HelpingBrick")
+  lessonsReceived BrickHelp[] @relation("LearningBrick")
   id                  String   @id @default(uuid())
   // Where the bot lives. A room bot has a room and no owner. A Brick (game #1992) has an owner and no room: it lives in
   // its owner's chats. The database holds a bot to exactly one of the two (bots_room_or_owner).
@@ -1112,6 +1229,11 @@ model Bot {
   behaviorType        String   @default("idle") @map("behavior_type") @db.VarChar(20)
   behaviorConfig      Json     @default("{}") @map("behavior_config")
   chatInstructions    String?  @map("chat_instructions")
+  // Set once, the first time anyone else is in a Brick, and never cleared: from then on its holder's Apps ask first
+  sharedAt            DateTime? @map("shared_at")
+  // When someone last changed what the Brick is told to do, and who: the others in it are told once (lib/brick-people.ts)
+  instructionsChangedAt   DateTime? @map("instructions_changed_at")
+  instructionsChangedById String?   @map("instructions_changed_by_id")
   movementInstructions String?  @map("movement_instructions")
   aiProviderRef       String?  @map("ai_provider_ref") @db.VarChar(100)
   // The model the bot replies with when it runs on a person's own key (#575): one of that key's models, and one its lend
@@ -1197,6 +1319,9 @@ model Bot {
   voiceReplyUses VoiceReplyUse[]
   voiceListenUses VoiceListenUse[]
   defaultBrickOf  DefaultBrick?
+  friendOffers BrickFriendOffer[]
+  friendConnections1 BrickConnection[] @relation("BrickConnectionBrick1")
+  friendConnections2 BrickConnection[] @relation("BrickConnectionBrick2")
   visit           BrickVisit?
   metBy           BrickMet[]
   computer        BrickComputer?
@@ -1211,13 +1336,80 @@ model Bot {
 
   // When this Brick first delivered the line about working while its owner chats. Independent of devices and computer replacement.
   sideBySideToldAt DateTime? @map("side_by_side_told_at")
+  deviceSeats BrickDeviceSeat[]
 
+  // A shared Brick: the people it is shared with besides its holder (`ownerId`), and the universes everyone of which may join.
+  members        BrickMember[]
+  teams          BrickTeam[]
+  teamChat       BrickTeamChat?
+  driveTrash    DriveTrash[]
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
   @@index([ownerId])
   @@index([goneAt])
   @@index([madeByBrickId])
   @@map("bots")
+}
+
+// A shared Brick (game #1992 follow-up, "A Brick your team shares"): one row for each person a Brick is shared with, besides its holder
+// (`bots.owner_id`), who always runs it and has no row. `part` is `runs` (change it, add and remove people) or `uses` (chat with it,
+// share with it, leave). `state` is `invited` (they have not answered), `joined`, `declined`, `left` or `removed`: only `joined` gives
+// access. `universeId` says they came in through "everyone in <universe>": it then needs their membership there and the Brick still
+// being shared with that universe. Nothing of the holder's (Apps, files, computer, tasks, memory) is ever a member's (lib/brick-people.ts).
+model BrickMember {
+  botId       String    @map("bot_id")
+  userId      String    @map("user_id")
+  part        String    @db.VarChar(10)
+  state       String    @db.VarChar(10)
+  universeId  String?   @map("universe_id")
+  invitedById String?   @map("invited_by_id")
+  invitedAt   DateTime  @default(now()) @map("invited_at")
+  joinedAt    DateTime? @map("joined_at")
+  endedAt     DateTime? @map("ended_at")
+  // The holder is leaving and asked this person, who only uses it, to take it over
+  handOverAt  DateTime? @map("hand_over_at")
+  // The last change of instructions this person was told about, in their own chat with the Brick
+  instructionsToldAt DateTime? @map("instructions_told_at")
+  // An AI key of their own that their chats with the Brick run on (lib/brick-own-key.ts); null is the usual
+  aiKeyId     String?   @map("ai_key_id") @db.VarChar(50)
+
+  // `universeId` has no relation on purpose: a deleted universe must not erase that the person was in the Brick
+  bot       Bot   @relation(fields: [botId], references: [id], onDelete: Cascade)
+  user      User  @relation("BrickMemberOf", fields: [userId], references: [id], onDelete: Cascade)
+  invitedBy User? @relation("BrickInvitedBy", fields: [invitedById], references: [id], onDelete: SetNull)
+
+  @@id([botId, userId])
+  @@index([userId, state])
+  @@index([universeId])
+  @@map("brick_members")
+}
+
+// "Everyone in <universe>": each of its people is offered the Brick and uses it once they join. It follows membership.
+model BrickTeam {
+  botId      String   @map("bot_id")
+  universeId String   @map("universe_id")
+  addedById  String?  @map("added_by_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  bot      Bot      @relation(fields: [botId], references: [id], onDelete: Cascade)
+  universe Universe @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  addedBy  User?    @relation("BrickTeamAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@id([botId, universeId])
+  @@index([universeId])
+  @@map("brick_teams")
+}
+
+// The one team chat of a Brick a team shares (lib/brick-team-room.ts). The game's bot server makes the room; who may be in
+// it is read from the people of the Brick every time, never kept here.
+model BrickTeamChat {
+  botId     String   @id @map("bot_id")
+  roomId    String   @unique @map("room_id") @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@map("brick_team_chats")
 }
 
 // The Brick every signed-in person gets (game #1995). One row per account, written the first time the Brick is made, so
@@ -2142,7 +2334,13 @@ model BrickReportProblem {
   lastSeenAt  DateTime          @default(now()) @map("last_seen_at")
   notes       BrickReportNote[]
 
-  @@unique([kind, area, operation, failure])
+  // Empty on historical groups without a reason.
+  code        String @default("")
+  issue       String?
+  release     String?
+  liveAt      DateTime? @map("live_at")
+
+  @@unique([kind, area, operation, failure, code])
   @@index([state])
   @@map("brick_report_problems")
 }
@@ -2190,6 +2388,12 @@ model BrickReportNote {
   // The day (UTC) it was sent: a Brick sends at most so many a day
   day          DateTime            @db.Date
   createdAt    DateTime            @default(now()) @map("created_at")
+
+  code          String?
+  eventKey      String? @unique @map("event_key")
+  eventLease    DateTime? @map("event_lease")
+  sentryEventId String? @unique @map("sentry_event_id")
+  ownerHash     String? @map("owner_hash")
 
   @@unique([botId, ref])
   @@index([problemId, createdAt])
@@ -2471,7 +2675,8 @@ model AiKeyLend {
 model BotsAiUsage {
   id              Int      @id @default(autoincrement())
   botId           String   @map("bot_id") @db.VarChar(255)
-  providerId      String   @map("provider_id") @db.VarChar(50)
+  // Null once the key or provider it ran on was removed: the reply still happened, so its row stays
+  providerId      String?  @map("provider_id") @db.VarChar(50)
   tokensUsed      Int      @default(0) @map("tokens_used")
   apiCalls        Int      @default(1) @map("api_calls")
   durationSeconds Int?     @map("duration_seconds")
@@ -2523,7 +2728,7 @@ model BotsAiUsage {
   // older rows. Never taken from the request.
   reportKey       String?  @unique @map("report_key") @db.VarChar(36)
 
-  provider        BotsAiProvider @relation(fields: [providerId], references: [providerId], onDelete: Cascade)
+  provider        BotsAiProvider? @relation(fields: [providerId], references: [providerId], onDelete: SetNull)
   talkedPerson    User?          @relation("UsageTalkedPerson", fields: [talkedPersonId], references: [id], onDelete: SetNull)
 
   @@index([botId])
@@ -3321,6 +3526,8 @@ model BotFile {
   // How long a song, voice note or video is, and how many pages a document has, when known
   lengthSeconds Int?  @map("length_seconds")
   pages     Int?
+  // The content's fingerprint, when the bot server read it: how two copies of one file are told apart from two files
+  sha256    String?   @db.VarChar(64)
   // The chat it came in: nearby | dm, and the id the bot server uses for it
   chatKind  String    @map("chat_kind") @db.VarChar(20)
   chatRef   String    @map("chat_ref") @db.VarChar(255)
@@ -3965,6 +4172,8 @@ model BrickComputer {
   restoredFrom  DateTime? @map("restored_from")
   // What was on the computer's home folder when the last job ended (names, sizes, days; newest first), for the Files list. Null until a job has ended.
   filesList     Json?     @map("files_list")
+  // Its owner pressed Clear for building leftovers while it was off: they go the next time it is on (it is never turned on for this)
+  clearLeftoversAt DateTime? @map("clear_leftovers_at")
   // Set while a rest is claimed and not finished, empty once it is done: a rest a stopped server left half way is told apart from a finished one
   restClaimedAt DateTime? @map("rest_claimed_at")
   // Set while the browser is being cleared after a job: a job that starts meanwhile waits for it, so it is never cleared under it
@@ -4639,6 +4848,8 @@ model VoiceNoteTurn {
   // "owner" or "universe-ai", fixed when the note is reserved
   payer        String    @db.VarChar(16)
   providerId   String?   @map("provider_id") @db.VarChar(64)
+  // Set for a turn spoken on a linked device: that device's id
+  deviceId     String?   @map("device_id") @db.VarChar(64)
   seconds      Int
   heardSeconds Int?      @map("heard_seconds")
   // reserved, hearing, heard, answering, answered, delivered, failed, uncertain
@@ -5117,11 +5328,51 @@ model DecisionSlot {
   candidateRevisionId String?  @map("candidate_revision_id")
   // The last live revision before the current one that passed its checks: where Roll back goes
   previousLiveRevisionId String? @map("previous_live_revision_id")
+  // The Candidate a super admin said yes to watching real items (a second yes, after its test). Any other Candidate reads nothing real
+  watchRevisionId     String?  @map("watch_revision_id")
   // Counts up on every change of the three pointers: a settings read compares it, so a change and its undoing between two reads cannot pass as no change
   generation          Int      @default(0)
   updatedAt           DateTime @updatedAt @map("updated_at")
 
   @@map("decision_slots")
+}
+
+// A decision model a super admin added: one company, one model, one key. Only the Decisions jobs use it (a Brick can never pick it)
+// What all decision checks together have cost in a calendar month (UTC): a single row, a count and never a stop
+model DecisionMonth {
+  id              String   @id @db.VarChar(10)
+  // The month ("2026-12") the committed amount belongs to; another month starts from nothing
+  period          String?  @db.VarChar(7)
+  committedMicros BigInt   @default(0) @map("committed_micros")
+  updatedAt       DateTime @default(now()) @map("updated_at")
+
+  @@map("decision_month")
+}
+
+model DecisionConnection {
+  id              String   @id @default(uuid())
+  company         String   @db.VarChar(20)
+  model           String   @db.VarChar(200)
+  // The model's name as people read it
+  name            String   @db.VarChar(200)
+  // The one address the key is sent to
+  url             String   @db.Text
+  apiKeyEncrypted String   @map("api_key_encrypted") @db.Text
+  keyLast4        String   @map("key_last4") @db.VarChar(4)
+  // US dollars per million tokens when it was added, to enforce a typed spending limit
+  priceIn         Float    @map("price_in")
+  priceOut        Float    @map("price_out")
+  // Said to read pictures. A picture job still proves it in its test
+  image           Boolean  @default(false)
+  // The date of the company's terms the super admin saw before adding
+  termsSeen       String   @map("terms_seen") @db.VarChar(10)
+  // Set when a call was charged more than the price allows: not asked again until it is added anew
+  overchargedAt   DateTime? @map("overcharged_at")
+  createdById     String?  @map("created_by_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@unique([company, model, url])
+  @@map("decision_connections")
 }
 
 model DecisionRevision {
@@ -5138,6 +5389,8 @@ model DecisionRevision {
   policyVersion String    @map("policy_version") @db.VarChar(40)
   // Optional "when unsure, ask a second model": { providerId, protocol, model }
   fallback      Json?
+  // What a test of made-up lines measured: how sure the answer must be (and, for voice, how long to wait)
+  calibration   Json?
   // What the route was proven to read (per modality), from its validation
   capabilities  Json?
   // The route tests: when, per test result. No content
@@ -5151,6 +5404,28 @@ model DecisionRevision {
   @@unique([slot, number])
   @@index([slot, state])
   @@map("decision_revisions")
+}
+
+// Synchronous voice decisions have no job, subject, person or content.
+model VoiceDecisionLog {
+  id         String  @id @default(uuid())
+  revisionId String? @map("revision_id")
+  outcome    String  @db.VarChar(10)
+  reason     String  @db.VarChar(30)
+  score      Float?
+  latencyMs  Int     @map("latency_ms")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@map("voice_decision_logs")
+}
+
+// How many paid calls the voice check made in each UTC minute: what its per-minute and per-day ceilings count (lib/voice-spend.ts). Two days are kept.
+model VoiceCallCount {
+  windowStart DateTime @id @map("window_start")
+  count       Int      @map("n")
+
+  @@map("voice_call_counts")
 }
 
 // Every change a super admin made to a slot, with who and when, and the evidence a promotion rested on. Never content.
@@ -5186,6 +5461,8 @@ model DecisionJob {
   claim       Int       @default(0)
   // The verdict once it is settled and waits only to be handed on (a failed hand-over is retried without asking the route again). Codes only, never content
   verdict     Json?
+  // The first model's unsure answer while a second one is still to be asked, so it is never paid for twice
+  firstAnswer Json? @map("first_answer")
   runAfter    DateTime  @default(now()) @map("run_after")
   createdAt   DateTime  @default(now()) @map("created_at")
   updatedAt   DateTime  @updatedAt @map("updated_at")
@@ -5216,6 +5493,7 @@ model DecisionLog {
 
   @@index([jobId])
   @@index([slot, createdAt])
+  @@index([slot, subjectRef])
   @@map("decision_logs")
 }
 
@@ -5423,6 +5701,8 @@ model FileReviewItem {
   // What the Brick found in it, in a few lines (capped in code), and how many problems
   note       String?  @db.VarChar(600)
   findings   Int      @default(0)
+  // Each problem found in this file, with where it is: [{ text, page?, tab?, onComputer? }] (bounds in `lib/file-reviews.ts`). The finished card links each one to its page
+  problems   Json     @default("[]")
   reviewedAt DateTime? @map("reviewed_at")
 
   review FileReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
@@ -5579,6 +5859,15 @@ model ArtifactRender {
   @@map("artifact_renders")
 }
 
+// The transaction key is specific to one problem, release and owner. No address or message is persisted.
+model BrickReportNotice {
+  key String @id
+  lease DateTime
+  sentAt DateTime? @map("sent_at")
+
+  @@map("brick_report_notices")
+}
+
 // One private save. Delete triggers in the migration clean up both ends without
 // changing the shared User or Artifact model. Losing access alone keeps the row.
 model ArtifactStar {
@@ -5699,6 +5988,391 @@ model BrickTeachingMute {
   @@map("brick_teaching_mutes")
 }
 
+// One row per invitation, kept after End so the pair still has its record. Only a live
+// invitation or connection holds the pair's unique key. The recipient's suggested
+// Brick is provisional until acceptance. A refusal is private until the usual deadline.
+model BrickConnection {
+  asks BrickFriendAsk[]
+  notices BrickFriendNotice[]
+  id            String    @id @default(uuid())
+  user1Id       String    @map("user1_id")
+  user2Id       String    @map("user2_id")
+  requestedById String    @map("requested_by_id")
+  brick1Id      String?   @map("brick1_id")
+  brick2Id      String?   @map("brick2_id")
+  share1        String    @default("ask")
+  share2        String    @default("ask")
+  firstQuestion String    @map("first_question") @db.VarChar(300)
+  requestKey    String    @map("request_key")
+  liveKey       String?   @unique @map("live_key")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  expiresAt     DateTime  @map("expires_at")
+  acceptedAt    DateTime? @map("accepted_at")
+  refusedAt     DateTime? @map("refused_at")
+  endedAt       DateTime? @map("ended_at")
+
+  user1  User @relation("BrickConnectionUser1", fields: [user1Id], references: [id], onDelete: Cascade)
+  user2  User @relation("BrickConnectionUser2", fields: [user2Id], references: [id], onDelete: Cascade)
+  brick1 Bot? @relation("BrickConnectionBrick1", fields: [brick1Id], references: [id], onDelete: Cascade)
+  brick2 Bot? @relation("BrickConnectionBrick2", fields: [brick2Id], references: [id], onDelete: Cascade)
+
+  @@unique([requestedById, requestKey])
+  @@index([user1Id])
+  @@index([user2Id])
+  @@index([brick1Id])
+  @@index([brick2Id])
+  @@map("brick_connections")
+}
+
+// A suggestion in the speaker's private DM. A worker can propose, never consent.
+model BrickFriendOffer {
+  id         String   @id @default(uuid())
+  ownerId    String   @map("owner_id")
+  friendId   String   @map("friend_id")
+  brickId    String   @map("brick_id")
+  roomId     String   @map("room_id")
+  eventId    String   @map("event_id")
+  question   String   @db.VarChar(300)
+  createdAt  DateTime @default(now()) @map("created_at")
+  expiresAt  DateTime @map("expires_at")
+  dismissed  Boolean  @default(false)
+
+  owner   User @relation("FriendOfferOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  friend  User @relation("FriendOfferTo", fields: [friendId], references: [id], onDelete: Cascade)
+  brick   Bot @relation(fields: [brickId], references: [id], onDelete: Cascade)
+  notices BrickFriendNotice[]
+
+  @@unique([ownerId, eventId])
+  @@index([friendId])
+  @@index([brickId])
+  @@map("brick_friend_offers")
+}
+
+// An unanswered row holds the pair even when its recipient has privately declined.
+// The public projection never serializes this row or a revision time.
+model BrickFriendAsk {
+  id             String    @id @default(uuid())
+  connectionId   String    @map("connection_id")
+  askerId        String    @map("asker_id")
+  requestKey     String    @map("request_key")
+  openKey        String?   @unique @map("open_key")
+  question       String    @db.VarChar(300)
+  rev1           Int
+  rev2           Int
+  createdAt      DateTime  @default(now()) @map("created_at")
+  expiresAt      DateTime  @map("expires_at")
+  quiet          Boolean   @default(false)
+  stoppedAt      DateTime? @map("stopped_at")
+  topic          String?
+  category       String?
+  draft          String?
+  digest         String?
+  revision       Int       @default(0)
+  calendarSeal   String?   @map("calendar_seal")
+  answer         String?
+  sentAt         DateTime? @map("sent_at")
+  automatic      Boolean   @default(false)
+  remembered     Boolean   @default(false)
+
+  connection BrickConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  notices BrickFriendNotice[]
+
+  @@unique([askerId, requestKey])
+  @@index([connectionId, createdAt])
+  @@map("brick_friend_asks")
+}
+
+// The immutable id doubles as the Matrix transaction id. Notices only carry a pointer.
+model BrickFriendNotice {
+  id            String    @id @default(uuid())
+  offerId       String?   @map("offer_id")
+  connectionId  String?   @map("connection_id")
+  askId         String?   @map("ask_id")
+  kind          String
+  dueAt         DateTime  @default(now()) @map("due_at")
+  lease         String?
+  leaseUntil    DateTime? @map("lease_until")
+  doneAt        DateTime? @map("done_at")
+  eventId       String?   @map("event_id")
+
+  offer      BrickFriendOffer? @relation(fields: [offerId], references: [id], onDelete: Cascade)
+  connection BrickConnection? @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  ask        BrickFriendAsk? @relation(fields: [askId], references: [id], onDelete: Cascade)
+
+  @@unique([offerId, kind])
+  @@unique([connectionId, kind])
+  @@unique([askId, kind])
+  @@index([doneAt, dueAt])
+  @@map("brick_friend_notices")
+}
+
+// A small handheld device a person linked to their own account (device link contract: Orbit's records, never the
+// device's word). `linkNumber` goes up on a disconnect, on a new pairing and whenever a Brick leaves the device (the
+// database does that last one itself, in the same transaction, whatever took the Brick away). A token carries the
+// number it was made under, so raising it ends every token made before.
+model BrickDevice {
+  id                 String    @id @default(uuid())
+  ownerId            String    @map("owner_id")
+  // The device's own public key (SPKI DER, base64url). Its private half never leaves the device
+  publicKey          String    @unique @map("public_key") @db.VarChar(200)
+  algorithm          String    @db.VarChar(16)
+  // Given by the owner; a name the device gives itself is never shown
+  name               String    @db.VarChar(40)
+  model              String    @db.VarChar(80)
+  firmwareVersion    String    @map("firmware_version") @db.VarChar(32)
+  // Older firmware than this may not sign in; null lets any in
+  minFirmwareVersion String?   @map("min_firmware_version") @db.VarChar(32)
+  linkNumber         Int       @default(1) @map("link_number")
+  // The changing secret next to the key: digests of the current one and the one before. No secret is kept
+  secretDigest       String    @map("secret_digest") @db.VarChar(64)
+  previousSecretDigest String? @map("previous_secret_digest") @db.VarChar(64)
+  createdAt          DateTime  @default(now()) @map("created_at")
+  lastSeenAt         DateTime? @map("last_seen_at")
+  revokedAt          DateTime? @map("revoked_at")
+  // What the owner was told when the link was made (lib/brick-device/values.ts SPEECH_CONSENT)
+  speechVersion      Int       @default(0) @map("speech_version")
+
+  owner  User               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  seats  BrickDeviceSeat[]
+  tokens BrickDeviceToken[]
+  events BrickDeviceEvent[]
+
+  @@index([ownerId])
+  @@map("brick_devices")
+}
+
+// One Brick on one device. The device names the seat (a random id), never the Brick.
+model BrickDeviceSeat {
+  id       String   @id @map("seat_id") @db.VarChar(64)
+  deviceId String   @map("device_id")
+  botId    String   @map("bot_id")
+  place    Int
+  addedAt  DateTime @default(now()) @map("added_at")
+
+  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  bot    Bot         @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceId, botId])
+  @@index([botId])
+  @@map("brick_device_seats")
+}
+
+// A link being made, for ten minutes at most. Only digests of what would let someone act are kept.
+model BrickDevicePairing {
+  id               String   @id @default(uuid())
+  secretDigest     String   @unique @map("secret_digest") @db.VarChar(64)
+  codeDigest       String   @map("code_digest") @db.VarChar(64)
+  deviceCodeDigest String   @unique @map("device_code_digest") @db.VarChar(64)
+  // One open pairing per device key
+  publicKey        String   @unique @map("public_key") @db.VarChar(200)
+  algorithm        String   @db.VarChar(16)
+  model            String   @db.VarChar(80)
+  firmwareVersion  String   @map("firmware_version") @db.VarChar(32)
+  wrongTries       Int      @default(0) @map("wrong_tries")
+  // open | claimed | approved | linked | refused | ended
+  state            String   @default("open") @db.VarChar(10)
+  // The account that typed the right digits: only they may go on
+  claimedById      String?  @map("claimed_by_id")
+  botIds           String[] @default([]) @map("bot_ids")
+  deviceName       String?  @map("device_name") @db.VarChar(40)
+  speechVersion    Int      @default(0) @map("speech_version")
+  deviceId         String?  @map("device_id")
+  createdAt        DateTime @default(now()) @map("created_at")
+  expiresAt        DateTime @map("expires_at")
+
+  claimedBy User? @relation(fields: [claimedById], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@index([claimedById])
+  @@map("brick_device_pairings")
+}
+
+model BrickDeviceToken {
+  digest     String    @id @db.VarChar(64)
+  deviceId   String    @map("device_id")
+  linkNumber Int       @map("link_number")
+  expiresAt  DateTime  @map("expires_at")
+  revokedAt  DateTime? @map("revoked_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId])
+  @@map("brick_device_tokens")
+}
+
+// One turn spoken on a device (device link contract v2.2, part 8): which seat, which bytes and under which link number.
+// No words and no sound. Rows are deleted an hour after the turn began.
+model BrickDeviceTurn {
+  id              String    @id @default(uuid())
+  // No relations: a turn whose sound is not in the books yet outlives its Brick, device and account
+  deviceId        String    @map("device_id")
+  ownerId         String    @map("owner_id")
+  // The board's own name for the turn, "dev:<random>"
+  turn            String    @db.VarChar(64)
+  seatId          String    @map("seat_id") @db.VarChar(64)
+  botId           String    @map("bot_id")
+  // The link number the turn began under: once it goes up, nothing more of this turn reaches the device
+  linkNumber      Int       @map("link_number")
+  contentHash     String    @map("content_hash") @db.VarChar(64)
+  seconds         Int
+  // The one ticket the gateway may hand the bot server: a digest only, gone once used
+  ticketDigest    String?   @unique @map("ticket_digest") @db.VarChar(64)
+  ticketExpiresAt DateTime? @map("ticket_expires_at")
+  // Set the one time this turn's answer is made into sound, with the longest it may take and whose key makes it, and what
+  // that sound took once it is in the books. Never taken away while it is not in the books
+  speechAt         DateTime? @map("speech_at")
+  // The bot server's name for that claim: only it may ask again, say what was made, or take it back
+  speechClaim      String?   @map("speech_claim") @db.VarChar(64)
+  speechMaxSeconds Int?      @map("speech_max_seconds")
+  speechPayer      String?   @map("speech_payer") @db.VarChar(12)
+  spokenSeconds    Int?      @map("spoken_seconds")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  @@unique([deviceId, turn])
+  @@index([createdAt])
+  @@map("brick_device_turns")
+}
+
+// A short log per device: linked, disconnected, by whom, when.
+model BrickDeviceEvent {
+  id       String   @id @default(uuid())
+  deviceId String   @map("device_id")
+  kind     String   @db.VarChar(16)
+  byUserId String   @map("by_user_id")
+  at       DateTime @default(now())
+
+  device BrickDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, at])
+  @@map("brick_device_events")
+}
+
+// A number a device signs to prove it holds its key now: used once, two minutes.
+model BrickDeviceChallenge {
+  digest    String   @id @db.VarChar(64)
+  publicKey String   @map("public_key") @db.VarChar(200)
+  expiresAt DateTime @map("expires_at")
+
+  @@index([expiresAt])
+  @@map("brick_device_challenges")
+}
+
+// How often something was tried in the current window, per account, device key or address (each stored as a digest).
+model BrickDeviceLimit {
+  bucket      String   @id @db.VarChar(80)
+  windowStart DateTime @map("window_start")
+  count       Int
+
+  @@index([windowStart])
+  @@map("brick_device_limits")
+}
+
+// A file a person deleted from a Brick's Files, kept 30 days (the Drive's "Deleted files"). The Brick no longer has it: the
+// row in bot_files is gone, and `row` holds what is needed to put it back. The stored file goes when this does.
+model DriveTrash {
+  id        String   @id
+  ownerId   String   @map("owner_id")
+  botId     String   @map("bot_id")
+  name      String   @db.VarChar(255)
+  kind      String   @db.VarChar(20)
+  sizeBytes Int?     @map("size_bytes")
+  bucket    String?  @db.VarChar(255)
+  fileId    String?  @map("file_id") @db.VarChar(255)
+  row       Json
+  deletedAt DateTime @default(now()) @map("deleted_at")
+
+  bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, deletedAt])
+  @@index([deletedAt])
+  @@map("drive_trash")
+}
+
+// Discover galleries. A maker handle survives opting out. No avatar or personal
+// details are copied. The migration removes a person's rows on account deletion.
+model DiscoverMaker {
+  userId   String  @id @map("user_id")
+  handle   String  @unique @db.VarChar(39)
+  name     String  @db.VarChar(100)
+  bio      String  @default("") @db.VarChar(280)
+  enabled  Boolean @default(false)
+
+  @@map("discover_makers")
+}
+
+// A handle an account gave up (changed, or deleted with the account). Only that account can claim it again. No foreign key on purpose.
+model DiscoverHandleReservation {
+  handle    String   @id @db.VarChar(39)
+  userId    String   @map("user_id")
+  retiredAt DateTime @default(now()) @map("retired_at")
+
+  @@index([userId, retiredAt])
+  @@map("discover_handle_reservations")
+}
+
+model DiscoverCollection {
+  id        String   @id @default(uuid())
+  ownerId   String   @map("owner_id")
+  title     String   @db.VarChar(120)
+  intro     String   @default("") @db.VarChar(280)
+  state     String   @default("private") @db.VarChar(20)
+  curated   Boolean  @default(false)
+  pinned    Boolean  @default(false)
+  // Check subject = id + revision. Every edit, withdrawal and replacement
+  // invalidates the previous decision, even if the same text comes back.
+  revision  Int      @default(1)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  entries   DiscoverCollectionEntry[]
+
+  @@index([ownerId, curated])
+  @@index([state, pinned, updatedAt])
+  @@map("discover_collections")
+}
+
+// Save opaque references only. Never keep a copy of someone else's content.
+// The listing and its epoch identify the exact selection across D13 rollback.
+model DiscoverCollectionEntry {
+  collectionId String  @map("collection_id")
+  kind         String  @db.VarChar(20)
+  subjectId    String  @map("subject_id")
+  position     Int
+  version      Int
+  listingId    String? @map("listing_id")
+  epoch        Int?
+  collection   DiscoverCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@id([collectionId, kind, subjectId])
+  @@unique([collectionId, position])
+  @@map("discover_collection_entries")
+}
+
+// What Live and watching checks may spend, per slot, and how often a paid answer that was rejected may be asked for again. Both are typed by a super
+// admin and empty until then (no row, or null: no paid check is made and a rejected paid answer is never asked for again). No code holds a number.
+model DecisionSpend {
+  slot              String   @id @db.VarChar(30)
+  committedMicros   BigInt   @default(0) @map("committed_micros")
+  paidRejectRetries Int?     @map("paid_reject_retries")
+  updatedAt         DateTime @default(now()) @map("updated_at")
+
+  @@map("decision_spend")
+}
+
+// One live handover per slot and exact question. No content, titles or credentials.
+// The last claim survives worker retries, job repinning and lost acknowledgments.
+model DecisionReceipt {
+  jobId       String  @id @map("job_id")
+  slot        String  @db.VarChar(30)
+  subjectRef  String  @map("subject_ref") @db.VarChar(120)
+  fingerprint String  @db.VarChar(120)
+  claim       Int
+  verdict     Json
+  applied     Boolean @default(false)
+
+  @@unique([subjectRef, fingerprint, slot])
+  @@map("decision_receipts")
+}
+
 // A one-hop request from the owner's DM. One row is the job, the two-message
 // record and its delivery outbox. jobKey survives a retry and content deletion.
 // pairKey is occupied only while open. A database trigger removes every trace
@@ -5752,4 +6426,28 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
+}
+
+// Only daily counts and a disclosure-checked answer. No account or opening identifiers.
+model ArtifactOpenReport {
+  artifactId String   @id @map("artifact_id")
+  zone       String
+  untilDay   DateTime @map("until_day") @db.Date
+  report     Json
+  artifact   Artifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  days       ArtifactOpenDay[]
+
+  @@map("artifact_open_reports")
+}
+
+model ArtifactOpenDay {
+  artifactId String   @map("artifact_id")
+  day        DateTime @db.Date
+  game       Int
+  public     Int
+  capped     Boolean
+  rollup     ArtifactOpenReport @relation(fields: [artifactId], references: [artifactId], onDelete: Cascade)
+
+  @@id([artifactId, day])
+  @@map("artifact_open_days")
 }
