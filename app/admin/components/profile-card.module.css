@@ -56,6 +56,12 @@
 .field { display: grid; gap: 8px; min-width: 0; border: 0; padding: 0; margin: 0; }
 .field > span, .field > legend { font-size: 13px; font-weight: 600; padding: 0; margin-bottom: 8px; }
 .hint { font-size: 12px; color: hsl(var(--muted-foreground)); }
+/* The address field: the fixed start of the link, then your part of it, in one box like the other fields. */
+.field > span.address { display: flex; align-items: center; min-width: 0; height: 40px; margin: 0; padding: 0 12px; border: 1px solid hsl(var(--input)); border-radius: calc(var(--radius) - 2px); background: hsl(var(--background)); font-size: 16px; font-weight: 400; }
+.address > span { flex: none; color: hsl(var(--muted-foreground)); }
+.address > input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: hsl(var(--foreground)); font: inherit; }
+.address:focus-within { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+@media (min-width: 768px) { .field > span.address { font-size: 14px; } }
 .linkRow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) 44px; gap: 8px; align-items: center; }
 .remove { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 999px; color: hsl(var(--muted-foreground)); }
 .remove:hover { color: hsl(var(--destructive)); background: hsl(var(--destructive) / .08); }
