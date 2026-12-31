@@ -487,7 +487,7 @@ export function recheckDelayMs(epoch: number): number {
  *      · otherwise (checking, on Discover, needs changes, cannot be verified) it is left as it is.
  *  - A listing entering Checking clears the automatic shelf (it is worked out again); the maker's and Universe's choices stay.
  */
-export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: Date; actorId?: string | null } = {}): Promise<void> {
+export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsChanged?: number; now?: Date; actorId?: string | null } = {}): Promise<void> {
   const actorId = options.actorId ?? null;
   await lockSubject(tx, ref);
   // The moment is taken when this step has the lock, not before waiting for it: every time it writes (a check asked for, an approval) is then
@@ -509,12 +509,18 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'off', reasonCode: leaving, checkQueuedAt: null, askedGen: null, listedAt: null } });
     await logListing(tx, item, listing, listing.state, 'off', leaving, actorId);
   }
+  // The answer about the old line is no answer about this one, also while nothing of this version is on Discover: turning it on asks again
+  if (options.wordsChanged !== undefined && options.wordsChanged !== desired) {
+    await tx.discoverListing.updateMany({ where: { itemId: item.id, versionNumber: options.wordsChanged, heldReason: { not: null } }, data: { heldReason: null } });
+  }
   if (desired === null) return;
   const found = item.listings.find((listing) => listing.versionNumber === desired);
   // A listing whose counter differs from the subject's went through an end of its publication that nothing here saw (an older Orbit, see readGate):
   // it is treated as an Off listing (held back, or asked again with a new epoch) and carries this counter from now on
   const interrupted = !!found && found.state !== 'off' && found.gateGen !== gate;
-  const current = found && interrupted ? { ...found, state: 'off' } : found;
+  // An edited public line follows exactly the same path as a changed published title.
+  const previous = found && options.wordsChanged === desired ? { ...found, shownTitle: '' } : found;
+  const current = previous && interrupted ? { ...previous, state: 'off' } : previous;
   let started: DiscoverListing | null = null;
   const reaching = ownHold ? null : await reachingHolds(tx, ref);
   // What this step asks is stamped with the clock it read, or with a release it can see that is newer (it committed between the two reads)
@@ -1094,7 +1100,9 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     if (!listing || listing.epoch !== input.epoch) return stale;
     const replacement = handover?.replace;
     if (replacement) {
-      if (listing.state !== 'on_discover' && !(listing.state === 'needs_changes' && listing.heldReason)) return stale;
+      const answered = listing.state === 'on_discover' || (listing.state === 'needs_changes' && !!listing.heldReason)
+        || (listing.state === 'cant_verify' && listing.reasonCode === 'coverage_missing');
+      if (!answered) return stale;
       const prior = await tx.decisionReceipt.findUnique({ where: { jobId: replacement.jobId } });
       if (!prior?.applied || prior.subjectRef !== 'l:' + listing.id || prior.fingerprint !== replacement.fingerprint || prior.claim >= replacement.claim) return stale;
     } else if (listing.state !== 'checking' || !listing.checkQueuedAt || listing.checkQueuedAt > now) return stale;
@@ -1593,6 +1601,7 @@ export function discoverListingSql(now: Date): Prisma.Sql {
     FROM "discover_listings" l
     JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover"
     LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
+    LEFT JOIN "artifact_versions" pv ON pv.artifact_id=a.id AND pv.number=l.version_number
     LEFT JOIN "brick_templates" t ON t."id" = i."brick_template_id"
     LEFT JOIN "bots" b ON b."id" = t."bot_id"
     LEFT JOIN "discover_shelves" sh ON sh."id" = ${CHOSEN_SHELF_SQL} AND sh."retired_at" IS NULL
