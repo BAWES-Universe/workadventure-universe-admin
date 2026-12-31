@@ -32,7 +32,8 @@ const requests = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('me') }),
   z.strictObject({ action: z.literal('disable') }),
   // `disable` is what a game from before every page was on still sends: taken, and it changes nothing. `enabled` never decides whether a page
-  // exists, only whether this text was saved for a page that is on: that older game saves `false` while its page is not shown.
+  // exists, only whether this text was saved for a page that is on: that older game saves `false` while its page is not shown. A row made
+  // automatically stores `false` too, so an Orbit from before never opens it; with nothing written on it, its owner is answered `true`.
   z.strictObject({ action: z.literal('save'), handle, name: displayName, bio: description.optional(), enabled: z.boolean().optional() }),
 ]);
 
@@ -259,9 +260,12 @@ export async function makers(viewer: Viewer, input: unknown) {
   });
 }
 
-/** What the owner edits: the stored words, also those not shown yet, so they are there to be saved. */
+/**
+ * What the owner edits: the stored words, also those not shown yet, so they are there to be saved. `enabled: false` in the answer means some
+ * of them are not shown yet; a page with no words of its own has none waiting, whatever its row stores.
+ */
 async function shownProfile(tx: Tx, userId: string, profile: { handle: string; name: string; ownName: boolean; bio: string; enabled: boolean }) {
   const { handle: address, name, ownName, bio, enabled } = profile;
   const account = ownName ? null : await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
-  return { handle: address, name: ownName ? name : copied(account?.name ?? null), bio, enabled };
+  return { handle: address, name: ownName ? name : copied(account?.name ?? null), bio, enabled: enabled || (!ownName && !bio) };
 }

@@ -1313,6 +1313,9 @@ run('Discover collections and makers', () => {
     const before = await address(first);
     expect(await ensureMakerPage(first.id)).toBe(false);
     expect(await address(first)).toBe(before);
+    // Nothing is written on a page made automatically, so nothing waits to be saved; the row itself stays off for an Orbit from before
+    expect((await answer(maker({ action: 'me' }, first))).profile.enabled).toBe(true);
+    expect((await prisma.discoverMaker.findUniqueOrThrow({ where: { userId: first.id } })).enabled).toBe(false);
     // The page goes by the Arabic name; an account named by an email address has no name to show
     expect((await answer(maker({ action: 'preview' }, arabic))).maker.name).toBe('سارة المطوع');
     const nameless = (await answer(maker({ action: 'preview' }, mail))).maker;
