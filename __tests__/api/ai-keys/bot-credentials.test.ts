@@ -121,7 +121,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     const body = await (await ask()).json();
     expect(body.maxTokens).toBe(32000);
     expect(body.limits).toEqual({
-      replyTokens: 32000, steps: 30, continuations: 2, messages: 20, readChars: 50000, waitSeconds: 60,
+      replyTokens: 32000, replyBy: 'universe', steps: 30, continuations: 2, messages: 20, readChars: 50000, waitSeconds: 60,
       artifactBytes: 2 * 1024 * 1024, artifactVersions: 0, artifactSaveSeconds: 30, artifactMediaBytes: 50 * 1024 * 1024, artifactMediaFiles: 50, guard: true,
       recentFiles: 5, findResults: 10, partChars: 8000, roomChars: 80000, fileTextChars: 2_000_000,
       zipTotalBytes: 50 * 1024 * 1024, zipFileBytes: 5 * 1024 * 1024,
@@ -142,7 +142,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     bot.findUnique.mockResolvedValue(botOn('universe-ai', { maxReplyTokens: 8000, maxSteps: 50 }));
     const body = await (await ask()).json();
     expect(body.maxTokens).toBe(8000);
-    expect(body.limits).toMatchObject({ replyTokens: 8000, steps: 20, messages: 8, artifactBytes: 1024 * 1024, artifactVersions: 200, guard: false });
+    expect(body.limits).toMatchObject({ replyTokens: 8000, replyBy: 'brick', steps: 20, messages: 8, artifactBytes: 1024 * 1024, artifactVersions: 200, guard: false });
   });
 
   it('serves a personal key’s own limits, not Universe AI’s', async () => {
@@ -151,7 +151,7 @@ describe('GET /api/bots/:id/ai-credentials', () => {
     provider.findUnique.mockResolvedValue({ ...ownKey, replyLimits: { reply: 64000, wait: 120 } });
     verdict.mockResolvedValue({ ok: true });
     const body = await (await ask()).json();
-    expect(body).toMatchObject({ source: 'own-key', maxTokens: 64000, limits: { replyTokens: 64000, waitSeconds: 120, steps: 30 } });
+    expect(body).toMatchObject({ source: 'own-key', maxTokens: 64000, limits: { replyTokens: 64000, replyBy: 'key', waitSeconds: 120, steps: 30 } });
   });
 
   it('serves the number the Brick has AFTER a recheck brought its key back, read together with the key (never the older number with the recovered model)', async () => {

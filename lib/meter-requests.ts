@@ -8,8 +8,11 @@ import { prisma } from '@/lib/db';
  * it. Nothing the person said is kept, only that they asked and when.
  */
 
-/** What a person can ask for more of: computer time, Instant Apps credit, Universe AI replies, or Drive space. Chat and voice keep their own fair usage. */
-export type AskedFor = 'computer' | 'apps' | 'replies' | 'storage';
+/**
+ * What a person can ask for more of: computer time, Instant Apps credit, Universe AI replies, Drive space, or the replies goals and
+ * tasks may use (`tasks`: chat still has room then, so a chat reply must not close this ask as it closes one for `replies`).
+ */
+export type AskedFor = 'computer' | 'apps' | 'replies' | 'storage' | 'tasks';
 
 export interface OpenRequest {
   id: string;
