@@ -291,6 +291,8 @@ export async function POST(
     // Soft cap: reject if bot already has 5 servers (atomic check+create)
     const server = await prisma.$transaction(async (tx) => {
       await claimAppSlot(tx, botId);
+      // Asked again with the Brick's row held: one handed over a moment ago gets nothing of the old owner's
+      if (!isAdminToken && (await tx.bot.findUnique({ where: { id: botId }, select: { ownerId: true } }))?.ownerId !== bot.ownerId) return null;
 
       return tx.botMcpServer.create({
         data: {
@@ -306,6 +308,10 @@ export async function POST(
         },
       });
     });
+
+    if (!server) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
+    }
 
     return NextResponse.json(
       {

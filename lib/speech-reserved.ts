@@ -14,6 +14,8 @@ import { monthOf } from '@/lib/meter-values';
  *   hearing that may have been charged, or was lost, stays counted here: nothing says it was free.
  * - Spoken replies admitted for a person (`voice_reply_uses`): the longest a reply may be, from admission until the usage of what was said
  *   has had time to arrive (`REPLY_HOLD_MS`), or the reply is given back (its row is deleted).
+ * - Sound claimed for a turn spoken on a linked device (`brick_device_turns`) on Universe AI and still not in the books when that time
+ *   is over: the longest it may have been, until it is reported or counted (lib/brick-device/turns.ts `settleSpeech`).
  *
  * Every writer that moves seconds between these two states, or admits a new use, takes `lockSpeech` first.
  */
@@ -28,10 +30,25 @@ export const REPLY_HOLD_MS = 10 * 60_000;
 /** A note reserved and never started stops counting as one waiting to be heard after this long: it is given back at its next lease or sweep. */
 export const NOTE_START_MS = 2 * 60_000;
 
-type Tx = Pick<Prisma.TransactionClient, '$executeRaw' | 'voiceNoteTurn' | 'voiceReplyUse'>;
+type Tx = Pick<Prisma.TransactionClient, '$executeRaw' | 'voiceNoteTurn' | 'voiceReplyUse' | 'brickDeviceTurn'>;
 
 /** The one lock every speech reservation and every move of pending speech into the books is made under. Held to the end of the transaction. */
 export const lockSpeech = (tx: Pick<Prisma.TransactionClient, '$executeRaw'>) => tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('voice-note-reserve'))`);
+
+/** A device turn's own name for its voice reply (lib/brick-device/turns.ts `turnIdOf`). */
+const DEVICE_REPLY = /^dev:([0-9a-f-]{36}):([^:]{1,64}):([A-Za-z0-9_-]{22})$/;
+
+/**
+ * Whether this names a device turn whose sound is already settled, or that is gone. No voice reply is taken for it then: an ask
+ * that arrives after "nothing was made" would use up a reply for silence. Call it under `lockSpeech`, before admitting the reply.
+ */
+export async function deviceTurnSettled(tx: Pick<Prisma.TransactionClient, 'brickDeviceTurn'>, turnId: string): Promise<boolean> {
+  const named = DEVICE_REPLY.exec(turnId);
+  if (!named) return false;
+  const [, deviceId, seatId, random] = named;
+  const row = await tx.brickDeviceTurn.findUnique({ where: { deviceId_turn: { deviceId, turn: `dev:${random}` } }, select: { seatId: true, spokenSeconds: true } });
+  return !row || row.seatId !== seatId || row.spokenSeconds !== null;
+}
 
 /** Notes Universe AI hears whose speech is not in the books yet (and not given back). */
 export const pendingNotes = (now: Date): Prisma.VoiceNoteTurnWhereInput => ({
@@ -55,14 +72,24 @@ export async function speechReserved(tx: Tx, input: { personKey: string | null; 
     const [kept, unkept] = await Promise.all([tx.voiceReplyUse.aggregate({ _sum: { seconds: true }, where }), tx.voiceReplyUse.count({ where: { ...where, seconds: null } })]);
     return (kept._sum.seconds ?? 0) + unkept * replySeconds;
   };
-  const [allNotes, myNotes, allReplies, myReplies] = await Promise.all([
+  // A device's claim counts only once a reply's hold would have ended. The bot server claims first, takes the voice reply right
+  // after and makes sound only once it has it, so that reply's hold covers the claim until then; counted sooner, it would be twice.
+  const unreported: Prisma.BrickDeviceTurnWhereInput = {
+    speechPayer: 'universe-ai',
+    spokenSeconds: null,
+    speechAt: { lte: new Date(now.getTime() - REPLY_HOLD_MS), gte: monthOf(now).start },
+  };
+  const ownerId = personKey?.startsWith('person:') ? personKey.slice('person:'.length) : null;
+  const [allNotes, myNotes, allReplies, myReplies, allDevice, myDevice] = await Promise.all([
     tx.voiceNoteTurn.aggregate({ _sum: { seconds: true }, where: notes }),
     personKey ? tx.voiceNoteTurn.aggregate({ _sum: { seconds: true }, where: { ...notes, personKey } }) : null,
     held(replies),
     personKey ? held({ ...replies, personKey }) : 0,
+    tx.brickDeviceTurn.aggregate({ _sum: { speechMaxSeconds: true }, where: unreported }),
+    ownerId ? tx.brickDeviceTurn.aggregate({ _sum: { speechMaxSeconds: true }, where: { ...unreported, ownerId } }) : null,
   ]);
   return {
-    all: (allNotes._sum.seconds ?? 0) + allReplies,
-    mine: (myNotes?._sum.seconds ?? 0) + myReplies,
+    all: (allNotes._sum.seconds ?? 0) + allReplies + (allDevice._sum.speechMaxSeconds ?? 0),
+    mine: (myNotes?._sum.seconds ?? 0) + myReplies + (myDevice?._sum.speechMaxSeconds ?? 0),
   };
 }
