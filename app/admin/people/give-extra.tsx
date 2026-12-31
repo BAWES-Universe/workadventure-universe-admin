@@ -3,14 +3,15 @@
 // "Give Lina extra": which limit, how much, and until when. It costs the person nothing and ends by itself.
 
 import { useRef, useState } from 'react';
-import { endDayWords } from './words';
+import { useAdminLanguage } from '../use-admin-language';
+import { endDayWords, saveProblem } from './words';
 import { Button } from '@/components/ui/button';
 import { Segmented } from '@/components/ui/choice';
 import { Input } from '@/components/ui/input';
 import { useToast } from '@/components/ui/toast';
 import { WokaAvatar } from '../components/profile-card';
 import { sendJson } from '../ai-providers/grants/grants-parts';
-import { GIVE_KINDS, GIVE_WORDS, type GiveKind, type PersonDetail } from '@/lib/people-overview-view';
+import { GIVE_KINDS, GIVE_WORDS, GIVE_WORDS_AR, type GiveKind, type PersonDetail } from '@/lib/people-overview-view';
 
 type Until = 'month' | 'next' | 'day';
 
@@ -25,6 +26,8 @@ export function endOf(until: Until, day: string, now: Date = new Date()): string
 }
 
 export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kind: GiveKind; onGiven: () => void }) {
+  const { ar, dir, lang } = useAdminLanguage();
+  const words = ar ? GIVE_WORDS_AR : GIVE_WORDS;
   const { addToast } = useToast();
   const [what, setWhat] = useState<GiveKind>(kind);
   const [amount, setAmount] = useState('');
@@ -32,7 +35,7 @@ export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kin
   const [day, setDay] = useState('');
   const [saving, setSaving] = useState(false);
   // What they already have, when that is why nothing was given: shown with a way to give it anyway
-  const [already, setAlready] = useState<{ sig: string; words: string } | null>(null);
+  const [already, setAlready] = useState<{ sig: string; end: string } | null>(null);
   // One key for what is being given: a double tap, or a second try after an answer that never came back, gives it once
   const pending = useRef<{ key: string; sig: string } | null>(null);
   const first = person.name.split(/\s+/)[0];
@@ -49,12 +52,12 @@ export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kin
     if (!result.ok) {
       // A plain "no" gave nothing, so the next try is a new one. No answer, or a server fault, keeps the key: it may have been given
       if (result.status === 400 || result.status === 409) pending.current = null;
-      if (result.data?.code === 'already') return setAlready({ sig, words: `${first} already has this extra until ${endDayWords(endsAt as string)}. Nothing was added.` });
-      return addToast({ description: result.error ?? 'That didn’t save.', variant: 'error' });
+      if (result.data?.code === 'already') return setAlready({ sig, end: endsAt as string });
+      return addToast({ description: saveProblem(result.error, ar), variant: 'error' });
     }
     pending.current = null;
     setAlready(null);
-    addToast({ description: 'Given', variant: 'success', duration: 2000 });
+    addToast({ description: ar ? 'تم المنح' : 'Given', variant: 'success', duration: 2000 });
     onGiven();
   }
 
@@ -62,6 +65,8 @@ export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kin
     <form
       className="grid gap-5 rounded-[18px] border bg-card p-6"
       data-testid="people-give"
+      lang={lang}
+      dir={dir}
       onSubmit={(event) => {
         event.preventDefault();
         give();
@@ -70,45 +75,45 @@ export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kin
       <div className="flex items-center gap-3">
         <WokaAvatar layers={person.woka} name={person.name} size={56} round />
         <div className="min-w-0">
-          <h1 className="text-2xl font-bold">Give {first} extra</h1>
-          <select aria-label="Extra for" className="w-fit cursor-pointer bg-transparent pe-1 text-sm text-muted-foreground [field-sizing:content]" value={what} onChange={(event) => setWhat(event.target.value as GiveKind)}>
+          <h1 className="text-2xl font-bold">{ar ? `منح ${first} المزيد` : `Give ${first} extra`}</h1>
+          <select aria-label={ar ? 'نوع الإضافة' : 'Extra for'} className="w-fit cursor-pointer bg-transparent pe-1 text-sm text-muted-foreground [field-sizing:content]" value={what} onChange={(event) => setWhat(event.target.value as GiveKind)}>
             {GIVE_KINDS.map((option) => (
               <option key={option} value={option} className="bg-card text-foreground">
-                {GIVE_WORDS[option].name}
+                {words[option].name}
               </option>
             ))}
           </select>
         </div>
       </div>
       <label className="grid gap-2 font-semibold">
-        How much?
-        <Input className="h-14 text-base font-normal" inputMode="decimal" placeholder="Type an amount" value={amount} onChange={(event) => setAmount(event.target.value)} autoFocus />
-        <span className="text-sm font-normal text-muted-foreground">{GIVE_WORDS[what].unit(person.windowHours)}</span>
+        {ar ? 'ما المقدار؟' : 'How much?'}
+        <Input className="h-14 text-base font-normal" inputMode="decimal" placeholder={ar ? 'اكتب المقدار' : 'Type an amount'} value={amount} onChange={(event) => setAmount(event.target.value)} autoFocus />
+        <span className="text-sm font-normal text-muted-foreground">{words[what].unit(person.windowHours)}</span>
       </label>
       <div className="grid gap-2">
-        <span className="font-semibold">Until when?</span>
+        <span className="font-semibold">{ar ? 'حتى متى؟' : 'Until when?'}</span>
         <Segmented<Until>
-          aria-label="Until when?"
+          aria-label={ar ? 'حتى متى؟' : 'Until when?'}
           value={until}
           onChange={setUntil}
           options={[
-            { value: 'month', label: 'End of this month' },
-            { value: 'next', label: 'One more month' },
-            { value: 'day', label: 'Pick a day' },
+            { value: 'month', label: ar ? 'نهاية هذا الشهر' : 'End of this month' },
+            { value: 'next', label: ar ? 'شهر إضافي' : 'One more month' },
+            { value: 'day', label: ar ? 'اختيار يوم' : 'Pick a day' },
           ]}
         />
-        {until === 'day' && <Input className="h-11" type="date" aria-label="Day it ends" value={day} onChange={(event) => setDay(event.target.value)} />}
+        {until === 'day' && <Input className="h-11" type="date" aria-label={ar ? 'تاريخ الانتهاء' : 'Day it ends'} value={day} onChange={(event) => setDay(event.target.value)} />}
       </div>
       {already?.sig === sig ? (
         <div className="grid gap-3" role="alert">
-          <p className="text-sm">{already.words}</p>
+          <p className="text-sm">{ar ? `لدى ${first} هذه الإضافة حتى ${endDayWords(already.end, true)}. لم تُضف أي زيادة.` : `${first} already has this extra until ${endDayWords(already.end)}. Nothing was added.`}</p>
           <Button type="button" variant="outline" className="h-12" disabled={saving} onClick={() => give(true)}>
-            Add a second one
+            {ar ? 'منح إضافة ثانية' : 'Add a second one'}
           </Button>
         </div>
       ) : (
         <Button type="submit" className="h-12" disabled={!ready || saving}>
-          Give extra
+          {ar ? 'منح المزيد' : 'Give extra'}
         </Button>
       )}
     </form>

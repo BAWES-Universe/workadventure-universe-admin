@@ -175,3 +175,45 @@ describe('People page', () => {
     expect(endOf('day', '2026-12-01', now)).toBeNull();
   });
 });
+
+describe('People requests and language', () => {
+  it.each([
+    ['storage', 'Asked for more Drive space'],
+    ['tasks', 'Universe AI replies for goals and tasks are used up for now'],
+  ])('keeps a %s request distinct and declines only the exact request', async (kind, label) => {
+    const stop = { ...person.stop, kind };
+    fetchMock.mockImplementation((url: string) => ok(url.startsWith('/api/admin/people?')
+      ? { ...list, people: [{ ...list.people[0], stop }] }
+      : { ...person, stop, askId: `waiting-${kind}` }));
+    await open();
+    expect(screen.getByTestId('people-stop').textContent).toContain(label);
+    expect(screen.getByTestId('people-row').textContent).toContain(label);
+    expect(screen.queryByRole('button', { name: 'Give extra' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Say no' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/say-no',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ ask: `waiting-${kind}` }) })));
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/extra'))).toBe(false);
+  });
+
+  it('shows the Arabic request and Gregorian end date in RTL, and waits for the tap before granting', async () => {
+    const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
+    try {
+      await open();
+      expect(screen.getByTestId('people-stop').textContent).toContain('نفدت ردود الذكاء الاصطناعي');
+      fireEvent.click(screen.getByRole('button', { name: 'منح المزيد' }));
+      const form = screen.getByTestId('people-give');
+      expect(form.getAttribute('dir')).toBe('rtl');
+      expect(form.getAttribute('lang')).toBe('ar-SA');
+      expect(endDayWords('2026-12-31T23:59:59Z', true)).toContain('ديسمبر');
+      fireEvent.change(within(form).getByPlaceholderText('اكتب المقدار'), { target: { value: '20' } });
+      expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/extra'))).toBe(false);
+      fireEvent.click(within(form).getByRole('button', { name: 'منح المزيد' }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/extra', expect.objectContaining({ method: 'POST' })));
+      const writes = fetchMock.mock.calls.filter(([url]) => url.endsWith('/extra'));
+      expect(writes).toHaveLength(1);
+      expect(JSON.parse(writes[0][1].body)).toMatchObject({ what: 'replies', amount: '20', endsAt: endOf('month', '') });
+    } finally {
+      language.mockRestore();
+    }
+  });
+});

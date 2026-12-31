@@ -576,10 +576,7 @@ export async function saveExceptionIn(tx: Tx, input: GrantInput & { programId?: 
   return saveIn(tx, 'exception', input, issuer, now);
 }
 
-/**
- * A gift: a one-time extra, to people you pick or a universe's members (or everyone), each or shared, one dollar amount for what it covers.
- * `after` runs in the same commit, under the same locks: what it refuses is not saved. It does not run for a request key already used.
- */
+/** A gift: a one-time extra, to people you pick or a universe's members (or everyone), each or shared, one dollar amount for what it covers. */
 export async function createGift(input: GrantInput, issuer: Issuer, now: Date = new Date(), after?: (tx: Tx) => Promise<void>): Promise<ProgramView> {
   return save('gift', input, issuer, now, after);
 }

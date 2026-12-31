@@ -1,6 +1,5 @@
 import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
-import { PLATFORM_ACCOUNT_ID } from '@/lib/meter-values';
 import { asNumber, CreditRefused, monthEnd, monthStart } from '@/lib/credit-values';
 import { lockAll, lockOfAccount, lotBalances, type Db } from '@/lib/credit-store';
 import type { MeterSettings } from '@/lib/meter-values';
@@ -11,7 +10,7 @@ import type { MeterSettings } from '@/lib/meter-values';
  * are here now so personal, lent and universe-owned things keep working, and "Paid by BAWES Universe" is a real name.
  */
 
-export { PLATFORM_ACCOUNT_ID };
+export const PLATFORM_ACCOUNT_ID = 'funding-platform';
 
 export type AccountKind = 'platform' | 'person' | 'universe';
 export type AccountStatus = 'active' | 'paused' | 'closed';

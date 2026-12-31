@@ -2,7 +2,6 @@ import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 import { checkPriceDrift, type DriftReport } from '@/lib/instant/drift';
-import { instantPauseNow } from '@/lib/instant/recover';
 import { evaluatePause, lateRunsDueWhere, reconcileRun, sweepGoodwill, type GoodwillSweep } from '@/lib/instant/executor';
 import { getInstantFunds, type InstantFunds } from '@/lib/instant/funds';
 import { denyInstantOnSessions, type SessionSweep } from '@/lib/instant/sessions';
@@ -19,6 +18,8 @@ import { sweepPageOrders, type OrderSweep } from '@/lib/app-direct/pay';
 const BATCH = 50;
 const DRIFT_EVERY_MS = 6 * 60 * 60 * 1000;
 let lastDriftAt = 0;
+
+export { checkPriceDrift, type DriftReport };
 
 export interface SweepResult {
   looked: number;
@@ -39,8 +40,6 @@ export async function sweepInstant(deps: { funds?: InstantFunds; adapter?: Ready
   const funds = deps.funds ?? getInstantFunds();
   const adapter = deps.adapter === undefined ? getAdapter() : deps.adapter;
   const now = deps.now ?? new Date();
-  // A stop whose wait is over is tried again here as well as on the next ask. First, so a fault this very pass finds is never lifted by it
-  await instantPauseNow(now, adapter).catch((error) => console.error('[Instant] Could not try to come back:', error instanceof Error ? error.message : 'unknown'));
   const open = await prisma.instantRun.findMany({
     where: {
       OR: [
@@ -64,8 +63,7 @@ export async function sweepInstant(deps: { funds?: InstantFunds; adapter?: Ready
     select: { id: true },
   });
   for (const row of [...open, ...lateRuns.filter((late) => !open.some((one) => one.id === late.id))]) {
-    // Each run is judged by the time its own turn comes, not by when the sweep began: the ones before it may have taken long
-    await reconcileRun(row.id, { funds, adapter, now: deps.now ?? new Date() }).catch((error) => console.error('[Instant] Could not look a run up:', error instanceof Error ? error.message : 'unknown'));
+    await reconcileRun(row.id, { funds, adapter, now }).catch((error) => console.error('[Instant] Could not look a run up:', error instanceof Error ? error.message : 'unknown'));
   }
   // A receipt still in checking whose runs have all ended is settled here too, so one the run's own pass could not move (a crash, a failed
   // write) never stays behind. Nothing here is asked of a person or a model.

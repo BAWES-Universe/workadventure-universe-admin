@@ -6,10 +6,10 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { prisma } from '@/lib/db';
 import { tellPerson } from '@/lib/brick-tell';
 import { getCapabilityPause, resumeCapability } from '@/lib/capability-pause';
-import { liftWindDown } from '@/lib/computer';
-import { instantPauseNow, startHeldInstant } from '@/lib/instant/recover';
+import { isWindingDown, liftWindDown } from '@/lib/computer';
+import { restartInstant } from '@/lib/instant/recover';
 import { getInstantPause } from '@/lib/instant/state';
-import { readOverview, readStops, type Stop } from '@/lib/stops';
+import { localizeStop, readOverview, readStops, type Stop } from '@/lib/stops';
 import { stopWords } from '@/lib/stops/announce';
 import { getCodeJobPause, resumeCodeJobs } from '@/lib/workbench/state';
 
@@ -25,7 +25,7 @@ export const runtime = 'nodejs';
  *     explain      have my own Brick tell me about it in our chat
  * Nothing here can stop anything that is running: there is no switch.
  */
-const bodySchema = z.object({ key: z.enum(['instant', 'instant-price', 'code-jobs', 'computer-route', 'apps', 'computers']), action: z.enum(['try-again', 'start-again', 'explain']) }).strict();
+const bodySchema = z.object({ key: z.enum(['instant', 'code-jobs', 'computer-route', 'apps', 'computers']), action: z.enum(['try-again', 'start-again', 'explain']) }).strict();
 
 const noStore = { headers: { 'Cache-Control': 'no-store' } };
 
@@ -34,85 +34,81 @@ async function superAdmin(request: NextRequest): Promise<{ id: string; email: st
   return user && isSuperAdmin(user.email) ? { id: user.id, email: user.email as string } : null;
 }
 
-const refused = () => NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
+const arabic = (request: NextRequest) => request.nextUrl.searchParams.get('lang') === 'ar-SA';
+const refused = (ar: boolean) => NextResponse.json({ error: ar ? 'يتطلب هذا الإجراء صلاحيات المشرف العام.' : 'Unauthorized: Super admin access required' }, { status: 403 });
 
 async function answer(request: NextRequest, said: string | null = null) {
   const now = new Date();
   const today = new Date(request.nextUrl.searchParams.get('today') ?? '');
-  return NextResponse.json({ checkedAt: now.toISOString(), ...(await readOverview(now, Number.isNaN(today.getTime()) ? null : today)), said }, noStore);
+  return NextResponse.json({ checkedAt: now.toISOString(), ...(await readOverview(now, Number.isNaN(today.getTime()) ? null : today, arabic(request))), said }, noStore);
 }
 
-function failed(what: string, error: unknown) {
+function failed(what: string, error: unknown, ar: boolean) {
   Sentry.captureException(error, { tags: { area: 'stops' } });
   console.error(`[Stops] ${what}:`, error instanceof Error ? error.message : 'unknown');
-  return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+  return NextResponse.json({ error: ar ? 'حدث خطأ في الخادم.' : 'Internal server error' }, { status: 500 });
 }
 
 export async function GET(request: NextRequest) {
   try {
-    if (!(await superAdmin(request))) return refused();
+    if (!(await superAdmin(request))) return refused(arabic(request));
     return await answer(request);
   } catch (error) {
-    return failed('Could not read what has stopped', error);
+    return failed('Could not read what has stopped', error, arabic(request));
   }
 }
 
-async function explain(userId: string, stop: Stop): Promise<string> {
+async function explain(userId: string, stop: Stop, ar: boolean): Promise<string> {
   const [user, brick] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { matrixChatId: true } }),
     prisma.bot.findFirst({ where: { ownerId: userId, roomId: null, deletedAt: null, enabled: true }, select: { id: true } }),
   ]);
-  if (!user?.matrixChatId || !brick) return 'You need a Brick you have chatted with before it can tell you.';
-  const { text, buttons } = stopWords(stop);
+  if (!user?.matrixChatId || !brick) return ar ? 'تحتاج إلى Brick سبق أن تحدّثت معه ليشرح لك ما حدث.' : 'You need a Brick you have chatted with before it can tell you.';
+  const { text, buttons } = stopWords(localizeStop(stop, ar), ar);
   await tellPerson({ userId, key: `explain:${stop.key}:${new Date().toISOString().slice(0, 16)}`, text, card: { buttons }, expiresAt: new Date(Date.now() + 60 * 60_000) });
-  return 'Your Brick is telling you in your chat.';
+  return ar ? 'سيشرح لك Brick ما حدث في محادثتكما.' : 'Your Brick is telling you in your chat.';
 }
 
 export async function POST(request: NextRequest) {
+  const ar = arabic(request);
   try {
     const by = await superAdmin(request);
-    if (!by) return refused();
+    if (!by) return refused(ar);
     const parsed = bodySchema.safeParse(await request.json().catch(() => null));
-    if (!parsed.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
+    if (!parsed.success) return NextResponse.json({ error: ar ? 'البيانات غير صالحة.' : 'Invalid input data' }, { status: 400 });
     const { key, action } = parsed.data;
 
     if (action === 'explain') {
       const stop = (await readStops()).find((one) => one.key === key);
-      return await answer(request, stop ? await explain(by.id, stop) : 'It is working again.');
+      return await answer(request, stop ? await explain(by.id, stop, ar) : ar ? 'لم يعد هذا التوقف قائمًا.' : 'It is no longer stopped.');
     }
-    if (action === 'try-again') {
-      if (key === 'instant') {
-        const pause = await getInstantPause();
-        if (pause.paused && pause.reason !== 'manual') {
-          const after = await instantPauseNow(new Date(), undefined, true);
-          return await answer(request, after.paused ? 'It still can’t start.' : 'Started. It stops again if the fault is still there.');
-        }
+
+    const manual = action === 'start-again';
+    const started = manual
+      ? ar ? 'أُعيد التشغيل.' : 'Started again.'
+      : ar ? 'بدأ التشغيل. سيتوقف من جديد إذا استمرت المشكلة.' : 'Started. It stops again if the fault is still there.';
+    const blocked = ar ? 'ما زال التشغيل متعذرًا.' : 'It still can’t start.';
+    if (key === 'instant' || key === 'code-jobs') {
+      const pause = key === 'instant' ? await getInstantPause() : await getCodeJobPause();
+      if (!pause.paused || pause.reason === 'unreadable' || (pause.reason === 'manual') !== manual) return await answer(request);
+      const after = key === 'instant' ? await restartInstant(by.id, pause) : await resumeCodeJobs(by.id, pause);
+      if (after.paused && key === 'instant' && manual && after.reason === 'manual') {
+        return await answer(request, ar ? 'تعذّر التحقق من أحد الأسعار، وسيبقى التشغيل متوقفًا حتى يتأكد السعر.' : 'A price does not check out, so it stays stopped until it does.');
       }
-      if (key === 'code-jobs') {
-        const pause = await getCodeJobPause();
-        if (pause.paused && pause.reason !== 'manual') {
-          await resumeCodeJobs(by.id, pause);
-          return await answer(request, 'Started. It stops again if the fault is still there.');
-        }
-      }
-      return await answer(request);
+      return await answer(request, after.paused ? blocked : started);
     }
-    // start-again: only what a person stopped
-    if (key === 'instant') {
-      const after = await startHeldInstant(by.id);
-      if (after.paused) return await answer(request, 'A price does not check out, so it stays stopped until it does.');
+
+    // Only legacy manual stops can be lifted here. An automatic computer-route stop follows its existing failure window.
+    if (manual && (key === 'apps' || key === 'computers')) {
+      const pause = await getCapabilityPause(key);
+      if (pause.reason === 'unreadable') return await answer(request, blocked);
+      const winding = key === 'computers' && (await isWindingDown());
+      if (pause.paused && (await resumeCapability(key, by.id)).paused) return await answer(request, blocked);
+      if (winding) await liftWindDown(by.email);
+      if (pause.paused || winding) return await answer(request, started);
     }
-    if (key === 'code-jobs') {
-      const pause = await getCodeJobPause();
-      if (pause.paused && pause.reason === 'manual') await resumeCodeJobs(by.id, pause);
-    }
-    if (key === 'apps' && (await getCapabilityPause('apps')).paused) await resumeCapability('apps', by.id);
-    if (key === 'computers') {
-      await resumeCapability('computers', by.id);
-      await liftWindDown(by.email);
-    }
-    return await answer(request, 'Started again.');
+    return await answer(request);
   } catch (error) {
-    return failed('The action failed', error);
+    return failed('The action failed', error, ar);
   }
 }

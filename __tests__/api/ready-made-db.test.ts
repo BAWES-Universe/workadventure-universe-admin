@@ -879,7 +879,7 @@ run('ready-made apps through the adapter, in a real database', () => {
 
   describe('the spending stop on what the universe pays for (audit F3): held back before the call, never after', () => {
     /** The meter setting is shared with other suites: what was there is put back, never deleted */
-    async function withLimits(limits: { appUseCeilingMicros: number | null; appUseMemberCeilingMicros: number | null }, run: () => Promise<void>) {
+    async function withLimits(limits: { appUseMicros?: number; appUseCeilingMicros: number | null; appUseMemberCeilingMicros: number | null }, run: () => Promise<void>) {
       const before = await prisma.appSetting.findUnique({ where: { key: 'meter' } });
       try {
         await saveMeterSettings(limits, boss);
@@ -890,6 +890,17 @@ run('ready-made apps through the adapter, in a real database', () => {
       }
     }
     const paidUses = () => prisma.meterEvent.count({ where: { personId: sara, kind: 'app_use', route: 'app' } });
+
+    it('a saved price of zero keeps a normally paid App step free even when both ceilings are zero', async () => {
+      const { adapter, serverId } = await connectedAndGranted();
+      await withLimits({ appUseMicros: 0, appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
+        const callId = `call-${randomUUID()}`;
+        expect(await (await useIt({ serverId, callId })).json()).toMatchObject({ ok: true });
+        expect(adapter.use).toHaveBeenCalledTimes(1);
+        const event = await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `app:${saraBrick}:${callId}` } });
+        expect(event).toMatchObject({ kind: 'app_use', quantity: BigInt(1), costMicros: BigInt(0), detail: { listMicros: 400 } });
+      });
+    });
 
     it('lets a person use it until their own month’s limit would be passed, then says so in plain words and does not call the App', async () => {
       const { adapter, serverId } = await connectedAndGranted();

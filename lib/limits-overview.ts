@@ -1,3 +1,4 @@
+import { PLATFORM_ACCOUNT_ID } from '@/lib/credit-funding';
 import { prisma } from '@/lib/db';
 import { overview as grantsOverview } from '@/lib/grants-admin';
 import { REPLY_AMOUNT_SINCE_KEY, getServerLimitsOrThrow } from '@/lib/bot-limits';
@@ -61,7 +62,10 @@ async function sameComputerAmountSince(from: Date, now: Date, amount: number | n
 export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsOverview> {
   // Every saved value is read strictly: a read that fails fails the page, so it never says "Not set" or a recommended number for a saved one
   const [limits, settings, code] = await Promise.all([getServerLimitsOrThrow(), getMeterSettingsStrict(prisma), getCodeJobLimitsStrict()]);
-  const grants = await grantsOverview(now, { limits, settings });
+  const [grants, platform] = await Promise.all([
+    grantsOverview(now, { limits, settings }),
+    prisma.fundingAccount.findUnique({ where: { id: PLATFORM_ACCOUNT_ID }, select: { budgetMicros: true } }),
+  ]);
   const month = monthOf(now);
   const last = monthOf(new Date(month.start.getTime() - 1));
 
@@ -126,7 +130,7 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
       // Without what is held for jobs still running, as the warnings at 50, 75 and 100% count it: the bar and the message agree
       { key: 'computers', limit: settings.poolCeilingMicros, used: envelope.totalMicros - envelope.reservedMicros },
       { key: 'voice', limit: settings.speechCeilingSeconds, used: Number(spoken._sum.quantity ?? 0) },
-      { key: 'gifts', limit: grants.totals.budgetMicros, used: grants.totals.issuedMonthMicros },
+      { key: 'gifts', limit: grants.totals.budgetMicros, used: grants.totals.issuedMonthMicros, ...(platform?.budgetMicros != null ? { accountBudget: true } : {}) },
     ],
     stats: {
       // Only those turned away are known for replies; nothing is said when the records hold none

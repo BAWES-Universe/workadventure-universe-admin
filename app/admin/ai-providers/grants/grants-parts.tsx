@@ -1,5 +1,7 @@
 'use client';
 
+import { useAdminLanguage } from '../../use-admin-language';
+
 // The parts the Grants sheets share (spec v3 sections 2, 7a and 11): a labelled group, the three-part preview, the "Give credit to…"
 // recipients picker and the save helpers. Built only from Orbit's own parts. Nothing here knows an amount: they all come from a super admin.
 
@@ -62,14 +64,15 @@ export function Clash({ clash, choice, onChoose }: { clash: ClashView; choice: '
 }
 
 export function SheetButtons({ go, disabled, saving, onCancel }: { go: string; disabled?: boolean; saving?: boolean; onCancel: () => void }) {
+  const { ar } = useAdminLanguage();
   return (
     <div className="flex justify-end gap-2">
       <Button type="button" variant="outline" className="h-11 px-5" onClick={onCancel} disabled={saving}>
-        Cancel
+        {ar ? 'إلغاء' : 'Cancel'}
       </Button>
       <Button type="submit" className="h-11 px-5" disabled={disabled || saving} data-testid="grants-save">
         {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />}
-        {go}
+        {ar && go === 'Save' ? 'حفظ' : go}
       </Button>
     </div>
   );

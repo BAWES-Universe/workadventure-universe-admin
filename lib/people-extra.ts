@@ -3,7 +3,9 @@ import { createGiftFor, endGift, issuerFor } from '@/lib/grants-admin';
 import { ensureIssued, type SkipReason } from '@/lib/credit-issue';
 import { endLotIn } from '@/lib/credit-spend';
 import { lockOfPerson } from '@/lib/credit-store';
-import { EXTRA_KINDS, ExtraAlreadyRunning, MOST, endExtra, giveExtra, type ExtraKind } from '@/lib/limit-extras';
+import { EXTRA_KINDS, ExtraAlreadyRunning, endExtra, giveExtra, type ExtraKind } from '@/lib/limit-extras';
+import { LIMIT_RANGES } from '@/lib/bot-limit-values';
+import { METER_RANGES } from '@/lib/meter-values';
 import { answerRequests } from '@/lib/meter-requests';
 import { microsOfDollars } from '@/lib/grants-view';
 import { GIVE_KINDS, LOT_KEY, type GiveKind } from '@/lib/people-overview-view';
@@ -48,17 +50,18 @@ export const aloneFor = (personId: string) => ({
   rules: { every: { recipientType: 'people', recipients: { every: { userId: personId } } } },
 });
 
-/** The typed amount in the unit it is stored in, or null when it is not one that can be given. */
+/** Validate each extra in the same unit and range as the existing per-person setting. */
 export function storedAmount(what: GiveKind, text: string): number | null {
   if (what === 'computer' || what === 'instant') return microsOfDollars(text);
   if (what === 'apps') {
     const micros = microsOfDollars(text);
-    return micros !== null && micros <= MOST.apps ? micros : null;
+    return micros !== null && micros <= METER_RANGES.appUseMemberCeilingMicros.max ? micros : null;
   }
   const count = whole(text);
   if (count === null) return null;
   const amount = what === 'voice' ? count * 60 : count;
-  return amount > 0 && amount <= MOST[what] ? amount : null;
+  const max = what === 'voice' ? METER_RANGES.speechMemberCeilingSeconds.max : LIMIT_RANGES.fairUsage.signedIn.max;
+  return amount > 0 && amount <= max ? amount : null;
 }
 
 export const isGiveKind = (value: unknown): value is GiveKind => GIVE_KINDS.includes(value as GiveKind);

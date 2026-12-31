@@ -1,5 +1,7 @@
 'use client';
 
+import { useAdminLanguage } from '../use-admin-language';
+
 import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, Info, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -68,36 +70,43 @@ export interface ModelCap {
   short: string;
 }
 
-export function shown(limit: Limit, value = limit.value): string {
-  if (limit.unset && value === limit.value) return 'Not set';
+const translatedUnit = (unit: string, ar: boolean) => {
+  const units: Record<string, string> = { dollars: 'دولار', minutes: 'دقيقة', jobs: 'مهمة', seconds: 'ثانية', days: 'يوم', calls: 'مكالمة' };
+  return ar ? units[unit] ?? unit : unit;
+};
+
+export function shown(limit: Limit, value = limit.value, ar = false): string {
+  if (limit.unset && value === limit.value) return ar ? 'غير محدد' : 'Not set';
   const option = limit.options.find((entry) => entry.value === value);
   if (option) return option.label;
   // Money reads as dollars and a share as a percent, not as "0.5 dollars"
   if (limit.unit === 'dollars') return `$${value.toLocaleString('en', { maximumFractionDigits: 6 })}`;
   if (limit.unit === 'percent') return `${value.toLocaleString('en', { maximumFractionDigits: 2 })}%`;
-  return `${value.toLocaleString('en')} ${limit.unit}`;
+  return `${value.toLocaleString('en')} ${translatedUnit(limit.unit, ar)}`;
 }
 
 /** The neutral pill that marks the recommended value: a fact, so it is neither violet nor gradient. */
 export function RecommendedPill() {
+  const { ar } = useAdminLanguage();
   return (
     <span className="inline-flex h-[22px] items-center whitespace-nowrap rounded-full border border-foreground/15 px-2.5 text-[11px] font-semibold text-foreground/85">
-      Recommended
+      {ar ? 'موصى به' : 'Recommended'}
     </span>
   );
 }
 
 /** One row: what it is, what it does, and its value; the whole row opens the choices. */
 export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }) {
+  const { ar } = useAdminLanguage();
   const isRecommended = limit.value === limit.recommended;
   // A limit with no recommended value (a negative one) shows its value alone, and "Not set" while nothing is set
-  const mark = limit.unset || limit.recommended < 0 ? null : isRecommended ? <RecommendedPill /> : <span className="text-[11px] text-muted-foreground">Recommended: {shown(limit, limit.recommended)}</span>;
+  const mark = limit.unset || limit.recommended < 0 ? null : isRecommended ? <RecommendedPill /> : <span className="text-[11px] text-muted-foreground">{ar ? 'الموصى به' : 'Recommended'}: {shown(limit, limit.recommended, ar)}</span>;
   return (
     <button
       type="button"
       onClick={onOpen}
       data-testid={`limit-${limit.id}`}
-      className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-foreground/20"
+      className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-start transition-colors hover:border-foreground/20"
     >
       <span className="grid min-w-0 flex-1 gap-0.5">
         <strong className="text-sm font-semibold">{limit.label}</strong>
@@ -115,12 +124,12 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
           </span>
         )}
         <span className="mt-1.5 flex flex-wrap items-center gap-2 sm:hidden">
-          <span className="text-sm font-bold">{shown(limit)}</span>
+          <span className="text-sm font-bold">{shown(limit, limit.value, ar)}</span>
           {mark}
         </span>
       </span>
       <span className="hidden shrink-0 justify-items-end gap-1 sm:grid">
-        <span className="text-sm font-bold">{shown(limit)}</span>
+        <span className="text-sm font-bold">{shown(limit, limit.value, ar)}</span>
         {mark}
       </span>
       <ChevronRight size={18} aria-hidden="true" className="shrink-0 text-muted-foreground" />
@@ -130,6 +139,8 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
 
 /** The choices for one limit: radio cards with what each means, the recommended one marked, and Other. */
 export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone: (value: number) => Promise<void> | void; onCancel: () => void }) {
+  const { ar, dir } = useAdminLanguage();
+  const unit = translatedUnit(limit.unit, ar);
   const known = !limit.unset && limit.options.some((option) => option.value === limit.value);
   const [picked, setPicked] = useState<number | 'other' | 'clear'>(limit.unset && limit.clearable ? 'clear' : known ? limit.value : 'other');
   const [other, setOther] = useState(known || limit.unset ? '' : String(limit.value));
@@ -140,14 +151,14 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
   const range = limit.range;
   // A row that can't go above another says the lower of the two as its most
   const most = range ? Math.min(range.max, limit.atMost?.value ?? range.max) : 0;
-  const rangeLine = range ? `Between ${range.min.toLocaleString('en')} and ${most.toLocaleString('en')} ${limit.unit}.` : null;
+  const rangeLine = range ? ar ? `بين ${range.min} و${most} ${unit}.` : `Between ${range.min.toLocaleString('en')} and ${most.toLocaleString('en')} ${limit.unit}.` : null;
   const outOfRange = picked === 'other' && other.trim() !== '' && !!range && (Number.isNaN(value) || value < range.min || value > range.max || (!!range.whole && !Number.isInteger(value)));
   const aboveOther = !!limit.atMost && value > limit.atMost.value;
   // "Never" (0) is a choice of its own; an empty "Other" is never a choice, and a typed 0 is one only on a row whose range starts at 0
   const zeroAllowed = !!range && range.min <= 0;
   const ready = (picked === 'other' ? typed !== '' && !Number.isNaN(value) && (value > 0 || (zeroAllowed && value === 0)) : true) && !outOfRange && !aboveOther;
   return (
-    <div className="grid gap-4">
+    <div dir={dir} className="grid gap-4">
       {limit.cap?.line && (
         <p className="flex items-start gap-2 rounded-xl bg-foreground/[.04] px-3.5 py-2.5 text-sm">
           <Info size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-muted-foreground" />
@@ -176,7 +187,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
         )}
         {!limit.fixedSteps && (
           <>
-            <PickCard role="radio" picked={picked === 'other'} onClick={() => setPicked('other')} indicator={<Radio checked={picked === 'other'} />} title="Other" />
+            <PickCard role="radio" picked={picked === 'other'} onClick={() => setPicked('other')} indicator={<Radio checked={picked === 'other'} />} title={ar ? 'قيمة أخرى' : 'Other'} />
             {picked === 'other' && (
               <span className="grid gap-1.5 px-3.5">
                 <span className="flex items-center gap-2">
@@ -185,11 +196,11 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
                     value={other}
                     onChange={(event) => setOther(event.target.value)}
                     className="h-11 w-36"
-                    aria-label={`${limit.label}, in ${limit.unit}`}
+                    aria-label={ar ? `${limit.label}، ${unit}` : `${limit.label}, in ${limit.unit}`}
                     aria-invalid={outOfRange || undefined}
                     aria-describedby={rangeLine ? `limit-${limit.id}-range` : undefined}
                   />
-                  <span className="text-sm text-muted-foreground">{limit.unit}</span>
+                  <span className="text-sm text-muted-foreground">{unit}</span>
                 </span>
                 {rangeLine && (
                   <span id={`limit-${limit.id}-range`} role={outOfRange ? 'alert' : undefined} className={outOfRange ? 'text-sm text-destructive' : 'text-sm text-muted-foreground'} data-testid={`limit-${limit.id}-range`}>
@@ -209,7 +220,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
       {limit.note && <p className="text-sm text-muted-foreground">{limit.note}</p>}
       <div className="flex justify-end gap-2">
         <Button variant="outline" className="h-11 px-5" onClick={onCancel} disabled={saving}>
-          Cancel
+          {ar ? 'إلغاء' : 'Cancel'}
         </Button>
         <Button
           className="h-11 px-5"
@@ -224,7 +235,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
           }}
         >
           {saving && <Loader2 size={16} className="animate-spin" aria-hidden="true" />}
-          Save
+          {ar ? 'حفظ' : 'Save'}
         </Button>
       </div>
     </div>
@@ -532,6 +543,15 @@ export function fileLimits(values: FileLimits): Limit[] {
       ],
     },
     {
+      id: 'drive',
+      label: 'Drive space per person',
+      hint: 'The most each person’s Drive holds. When it is full nothing is deleted and everything stays readable; only new uploads stop. Nobody sees a limit until one is set here. One person can be given more on their page.',
+      unit: 'GB',
+      value: values.drive,
+      recommended: recommended.drive,
+      options: [{ value: 0, label: 'No limit', meaning: 'Nobody sees an amount, and nothing is refused.' }],
+    },
+    {
       id: 'guestDays',
       label: 'Guests’ files',
       hint: 'How long the files of someone who isn’t signed in stay, only in the chat they came in.',
@@ -794,20 +814,6 @@ export function brickLimits(values: BrickLimits): Limit[] {
         { value: 4, label: '4 hours', meaning: 'Keeps sign-ins for the shortest time.' },
         { value: 24, label: '1 day', meaning: 'Time to come back to it.' },
         { value: 72, label: '3 days', meaning: 'For people who step away.' },
-      ],
-    },
-    {
-      id: 'checkRounds',
-      label: 'Steps one check may take',
-      hint: 'A reminder, briefing, watch or goal thinks and uses Apps in steps. On its last one it reports what it found and what is left.',
-      unit: 'steps',
-      value: values.checkRounds,
-      recommended: recommended.checkRounds,
-      note: 'Applies from the next check. More steps use more of the person’s usage.',
-      options: [
-        { value: 8, label: '8 steps', meaning: 'A short check.' },
-        { value: 20, label: '20 steps', meaning: 'Several lookups.' },
-        { value: 40, label: '40 steps', meaning: 'Long checks.' },
       ],
     },
     {

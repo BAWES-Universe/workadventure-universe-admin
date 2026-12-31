@@ -3,7 +3,7 @@
  */
 import '@testing-library/jest-dom';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import StatusPage, { afterWords, statusTitle } from '@/app/admin/status/page';
+import StatusPage from '@/app/admin/status/page';
 
 const fetchMock = jest.fn();
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
@@ -19,7 +19,7 @@ const stop = {
   since: new Date().toISOString(),
   people: 4,
   fix: 'Add credit at that service.',
-  after: 'It tries again every 5 minutes and starts by itself.',
+  after: 'Try again once you have added credit.',
   retryAt: null,
   link: { label: 'Open the service’s account page', href: 'https://dashboard.composio.dev' },
   action: 'try-again',
@@ -34,18 +34,85 @@ beforeEach(() => {
   addToast.mockReset();
 });
 
-it('counts the things that stopped in its title', () => {
-  expect(statusTitle(0)).toBe('No problems found');
-  expect(statusTitle(1)).toBe('One problem found');
-  expect(statusTitle(2)).toBe('Two problems found');
-  expect(statusTitle(0, true)).toBe('Status incomplete');
+it('counts the things that stopped without offering to pause them', async () => {
+  const jobs = { ...stop, key: 'computers', title: 'Brick computers are stopped', action: 'start-again', jobsWaiting: 2, link: null, fix: 'Nothing is broken. Start it when you want it back.', after: 'It stays stopped until you do.' };
+  fetchMock.mockResolvedValue(answer({ checkedAt: new Date().toISOString(), stops: [stop, jobs], working: [] }));
+  render(<StatusPage />);
+  expect(await screen.findByText('Two problems found')).toBeInTheDocument();
+  expect(screen.getByText(/2 jobs are waiting and will carry on/)).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Start again' })).toBeEnabled();
+  expect(screen.queryByText(/next try|tries again every|tomorrow/i)).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /pause|stop/i })).not.toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
-it('says "later today" once the "tomorrow" it promised has come', () => {
-  const now = new Date(2027, 0, 2, 9, 0);
-  const after = 'It tries again tomorrow. Still too much? Then after 7 days, then 30.';
-  expect(afterWords({ after, tomorrowAt: new Date(2027, 0, 3, 9, 0).toISOString() }, now)).toBe(after);
-  expect(afterWords({ after, tomorrowAt: new Date(2027, 0, 2, 22, 0).toISOString() }, now)).toBe('It tries again later today. Still too much? Then after 7 days, then 30.');
+it('refreshes across midnight without promising a retry or starting one', async () => {
+  jest.useFakeTimers({ now: new Date(2027, 0, 2, 23, 59, 45) });
+  try {
+    fetchMock.mockImplementation(() => answer({ checkedAt: new Date().toISOString(), stops: [stop], working }));
+    render(<StatusPage />);
+    expect(await screen.findByText(stop.after)).toBeVisible();
+    await act(() => jest.advanceTimersByTimeAsync(30_000));
+    expect(screen.getByText(stop.after)).toBeVisible();
+    expect(screen.queryByText(/tomorrow|later today|next try/i)).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [first, next] = fetchMock.mock.calls;
+    expect(first[0]).not.toBe(next[0]);
+    expect(next[1].method).toBeUndefined();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it('does not let a delayed English check replace a newer Arabic result', async () => {
+  const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('en-US');
+  try {
+    let resolveFirst: (value: unknown) => void = () => undefined;
+    fetchMock.mockImplementationOnce(() => new Promise((resolve) => (resolveFirst = resolve)));
+    fetchMock.mockResolvedValueOnce(answer({ checkedAt: new Date().toISOString(), checked: [], stops: [], working: [] }));
+    render(<StatusPage />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    language.mockReturnValue('ar-SA');
+    act(() => { window.dispatchEvent(new Event('languagechange')); });
+    expect(await screen.findByText('لم نعثر على أي مشكلة')).toBeVisible();
+    await act(async () => resolveFirst(answer({ checkedAt: new Date().toISOString(), stops: [stop], working })));
+    expect(screen.getByText('لم نعثر على أي مشكلة')).toBeVisible();
+    expect(screen.queryByText(stop.title)).not.toBeInTheDocument();
+  } finally {
+    language.mockRestore();
+  }
+});
+
+it('uses Arabic for the check, action and outcome in RTL, with no action until tapped', async () => {
+  const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
+  try {
+    const incident = { ...stop, title: 'التطبيقات الفورية متوقفة', cause: 'نفد الرصيد.', fix: 'أضف رصيدًا.', after: 'حاول مجددًا بعد إضافة الرصيد.', link: null };
+    const data = { checked: ['التطبيقات الفورية'], checkedAt: new Date().toISOString(), working: [] };
+    fetchMock.mockResolvedValueOnce(answer({ ...data, stops: [incident] }));
+    fetchMock.mockResolvedValueOnce(answer({ ...data, stops: [], said: 'بدأ التشغيل.' }));
+    render(<StatusPage />);
+    const title = await screen.findByText('عثرنا على مشكلة واحدة');
+    expect(title.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+    expect(title.closest('[lang]')).toHaveAttribute('lang', 'ar-SA');
+    expect(screen.getByText('تم التحقق الآن · التطبيقات الفورية')).toBeVisible();
+    expect(screen.getByText('من يتأثر')).toBeVisible();
+    expect(screen.getByText('كيفية إصلاح المشكلة')).toBeVisible();
+    expect(screen.getByText('ما يحدث بعد ذلك')).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'حاول مجددًا الآن' }));
+    expect(await screen.findByText('لم نعثر على أي مشكلة')).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [path] of fetchMock.mock.calls) {
+      const params = new URL(path, 'https://example.com').searchParams;
+      expect(params.get('lang')).toBe('ar-SA');
+      expect(params.get('today')).toBeTruthy();
+    }
+    expect(fetchMock.mock.calls[1][1].method).toBe('POST');
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ key: 'instant', action: 'try-again' });
+    expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ description: 'بدأ التشغيل.' }));
+  } finally {
+    language.mockRestore();
+  }
 });
 
 it('says what broke, who notices, the fix and what happens next, with one link to the fix and the rest as working', async () => {

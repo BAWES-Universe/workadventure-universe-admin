@@ -183,10 +183,6 @@ export const INSTANT_APPS: Record<string, InstantAppInfo> = {
   tavily: { name: 'Tavily', kind: 'research', strength: 'Fresh news and quick facts' },
 };
 
-/** What one action of an App is called where people read about it. */
-const ACTION_NAMES: Record<string, string> = { EXA_SEARCH: 'Exa search', EXA_ANSWER: 'Exa answers', EXA_GET_CONTENTS_ACTION: 'Exa page reading', TAVILY_SEARCH: 'Tavily search' };
-export const instantActionName = (tool: string): string => ACTION_NAMES[tool] ?? tool;
-
 /** The App a toolkit of the table belongs to, or null when it has none (a row without an App is never offered). */
 export const instantAppOf = (toolkit: string): InstantAppInfo | null => (Object.prototype.hasOwnProperty.call(INSTANT_APPS, toolkit) ? INSTANT_APPS[toolkit] : null);
 
@@ -372,23 +368,11 @@ export interface InstantLimits {
   unreachableWaitMinutes: number;
   /** How long a charge not yet reported is waited for before it is settled at the top price, in minutes. */
   chargeWaitMinutes: number;
-  /** How long failures are read over for the pause check, in minutes. */
+  /** How long failures are read over for the failure check, in minutes. */
   pauseWindowMinutes: number;
-  /** How long after the service’s balance ran out before Instant is tried again, in minutes. */
-  emptyRetryMinutes: number;
-  /** The longest a stop that keeps coming back waits before the next try, in minutes. */
-  longestWaitMinutes: number;
-  /** How long an App action that cost too much rests before its price is read again: the first time, the second, and every one after. */
-  heldFirstMinutes: number;
-  heldSecondMinutes: number;
-  heldLaterMinutes: number;
-  /** A stop this long after the last one is the first again, in minutes. */
-  forgetStopsMinutes: number;
-  /** A stop that lifted and has had nothing to prove it since is called working after this long, in minutes. */
-  quietMinutes: number;
 }
 
-export const INSTANT_LIMITS_RECOMMENDED = { sentWaitMinutes: 5, unclearWaitMinutes: 30, unreachableWaitMinutes: 1_440, chargeWaitMinutes: 60, pauseWindowMinutes: 60, emptyRetryMinutes: 5, longestWaitMinutes: 1_440, forgetStopsMinutes: 10_080, quietMinutes: 1_440, heldFirstMinutes: 1_440, heldSecondMinutes: 10_080, heldLaterMinutes: 43_200 };
+export const INSTANT_LIMITS_RECOMMENDED = { sentWaitMinutes: 5, unclearWaitMinutes: 30, unreachableWaitMinutes: 1_440, chargeWaitMinutes: 60, pauseWindowMinutes: 60 };
 
 export const INSTANT_LIMITS_EMPTY: InstantLimits = {
   maxRunMicros: null,
@@ -416,16 +400,9 @@ export const INSTANT_LIMIT_LABELS: Record<keyof InstantLimits, { label: string; 
   maxRunsPerQuestion: { label: 'Most research runs for one question', hint: 'A Brick may try another research App when the first answer is thin; it stops here. Counts every run of one chat turn. Empty: no bound per question.', unit: 'count' },
   sentWaitMinutes: { label: 'Wait before looking up a run with no answer', hint: 'Minutes.', unit: 'minutes' },
   unclearWaitMinutes: { label: 'How long an unclear run is looked up for', hint: 'Minutes, from when it went out. After that it is closed on what is known and the person’s hold goes back.', unit: 'minutes' },
-  unreachableWaitMinutes: { label: 'How long to wait when Composio’s log cannot be reached', hint: 'Minutes, from when the run went out. After that the person’s hold is given back (they are never charged for it later), the cost is ours, and the Costs report says it was released unconfirmed. A run is never charged once it is a day old, whatever this says.', unit: 'minutes' },
+  unreachableWaitMinutes: { label: 'How long to wait when Composio’s log cannot be reached', hint: 'Minutes, from when the run went out. After that the person’s hold is given back (they are never charged for it later), the cost is ours, and the Costs report says it was released unconfirmed.', unit: 'minutes' },
   chargeWaitMinutes: { label: 'Wait for Composio’s charge', hint: 'Minutes. After that the top price stands as an estimate until the monthly check.', unit: 'minutes' },
-  pauseWindowMinutes: { label: 'Failure window and wait before trying again', hint: 'Minutes of recent runs the failure check reads. After Instant stops itself, it waits this long, then tries again, and longer each time it has to stop again. Code jobs that stopped themselves wait this long too, and computer work reads its failures over it.', unit: 'minutes' },
-  emptyRetryMinutes: { label: 'Wait before trying again when the balance ran out', hint: 'Minutes. A try while the balance is still empty is refused and costs nothing.', unit: 'minutes' },
-  longestWaitMinutes: { label: 'Longest wait before trying again', hint: 'Minutes. Each stop in a row doubles the wait, up to this. Instant Apps and code jobs.', unit: 'minutes' },
-  forgetStopsMinutes: { label: 'Start the waits over after this long without a stop', hint: 'Minutes. 10,080 is a week.', unit: 'minutes' },
-  heldFirstMinutes: { label: 'First rest for an App action that cost too much', hint: 'Minutes. 1,440 is a day. Only that action rests. Its price is read before it is offered again.', unit: 'minutes' },
-  heldSecondMinutes: { label: 'Rest when it costs too much a second time', hint: 'Minutes. 10,080 is a week.', unit: 'minutes' },
-  heldLaterMinutes: { label: 'Rest every time after that', hint: 'Minutes. 43,200 is 30 days. A run within its price starts the count over.', unit: 'minutes' },
-  quietMinutes: { label: 'Call it working after this long with nothing to show it', hint: 'Minutes. After a stop lifts, the Brick says it works once something has worked, or after this long. Computer work: after this long with no new stop.', unit: 'minutes' },
+  pauseWindowMinutes: { label: 'Failure window', hint: 'Minutes of recent runs the failure check reads.', unit: 'minutes' },
 };
 
 export const INSTANT_LIMIT_RANGES: Record<keyof InstantLimits, { min: number; max: number }> = {
@@ -445,13 +422,6 @@ export const INSTANT_LIMIT_RANGES: Record<keyof InstantLimits, { min: number; ma
   unreachableWaitMinutes: { min: 60, max: 43_200 },
   chargeWaitMinutes: { min: 1, max: 10_080 },
   pauseWindowMinutes: { min: 1, max: 10_080 },
-  emptyRetryMinutes: { min: 1, max: 1_440 },
-  longestWaitMinutes: { min: 1, max: 43_200 },
-  forgetStopsMinutes: { min: 60, max: 525_600 },
-  heldFirstMinutes: { min: 60, max: 525_600 },
-  heldSecondMinutes: { min: 60, max: 525_600 },
-  heldLaterMinutes: { min: 60, max: 525_600 },
-  quietMinutes: { min: 1, max: 43_200 },
 };
 
 /** The settings a run cannot start without. */
@@ -504,7 +474,6 @@ export type InstantReason =
   | 'not_offered' // no such tool in the table
   | 'unbounded' // these arguments cannot be held to a price
   | 'too_costly' // the top price is above the most one run may cost
-  | 'price_held' // a run of the tool cost more than our price, and it rests (lib/instant/held)
   | 'exposure_full' // our own limit with the provider is reached
   | 'credit_used_up' // the person's Instant Apps credit does not cover it
   | 'credit_not_given' // the person was not given Instant Apps credit this period (the month's budget ran out) and has none
@@ -534,7 +503,6 @@ export const REASON_WORDS: Record<InstantReason, string> = {
   not_offered: 'That is not something I can run for you.',
   unbounded: 'I cannot say what that would cost, so I did not run it.',
   too_costly: 'That would cost more than one run may.',
-  price_held: 'This is not available right now.',
   exposure_full: 'This is not available right now.',
   credit_used_up: 'Your Instant Apps credit does not cover it.',
   credit_not_given: 'Research on Universe’s account isn’t available right now. Your own free account on Apps has no Universe limit.',

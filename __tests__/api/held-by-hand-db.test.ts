@@ -26,6 +26,7 @@ import { createBrick } from '@/lib/brick-create';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { finishJob, giveComputer, isWindingDown, startJob, startWindDown, sweepComputers } from '@/lib/computer';
 import { computerReadiness } from '@/lib/computer-readiness';
+import { instantListedPrices } from '@/lib/instant/values';
 import { getInstantPause, pauseInstant } from '@/lib/instant/state';
 import { getCapabilityPause } from '@/lib/capability-pause';
 
@@ -81,6 +82,9 @@ run('what was stopped by hand stays stopped until it is started again, in a real
   beforeEach(async () => {
     provider = new FakeComputerProvider();
     setComputerProviderForTests(provider);
+    // An explicit restart must be able to read all listed prices from the test adapter.
+    const tool = async (name: string) => ({ instantSupported: true, priceWords: instantListedPrices().find((row) => row.tool === name)!.listed });
+    setAdapterForTests({ ...fake(), instant: { tool } } as unknown as ReadyMadeAdapter);
     await saveMeterSettings({ memberAllowanceMicros: 1_000_000, poolCeilingMicros: 100_000_000, reserveMicros: 0, storageMicrosPerGbMonth: 0, atOnceMember: 100, atOnceAll: 100, renewMinutes: 10, appUseCeilingMicros: 100_000_000, appUseMemberCeilingMicros: 50_000_000 }, 'admin');
   });
   afterEach(async () => {

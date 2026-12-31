@@ -1,5 +1,7 @@
 'use client';
 
+import { useAdminLanguage } from '../use-admin-language';
+
 // The short Limits page: what each person gets, what everyone shares, and the technical limits behind one line.
 // A row shows what is saved (nothing here has a built-in amount) and opens the sheet that changes it.
 
@@ -44,12 +46,12 @@ const gigabytesText = (gigabytes: number) => String(gigabytes > 0 && gigabytes <
 /** A limit may be 0 (it stops that thing), which `microsOfDollars` does not take: it reads amounts to give. */
 const dollarsOrZero = (text: string) => (/^\$?0+(\.0{1,2})?$/.test(text.trim()) ? 0 : microsOfDollars(text));
 
-function typedRows(data: LimitsOverview): Partial<Record<Exclude<Open, null>, Typed>> {
+function typedRows(data: LimitsOverview, ar: boolean): Partial<Record<Exclude<Open, null>, Typed>> {
   const shared = (key: SharedKey) => data.together.find((row) => row.key === key)?.limit ?? null;
   const money = (title: string, description: string, micros: number | null, field: string, after: string, stat?: RanOut): Typed => ({
     title,
     description,
-    unit: 'US dollars a month',
+    unit: ar ? 'دولار أمريكي شهريًا' : 'US dollars a month',
     saved: dollarsText(micros),
     read: dollarsOrZero,
     url: '/api/admin/meter-settings',
@@ -59,44 +61,46 @@ function typedRows(data: LimitsOverview): Partial<Record<Exclude<Open, null>, Ty
   });
   const gigabyte = 1024 ** 3;
   return {
-    appUses: money('App uses for each person', 'The most Universe pays in a month for one person’s steps in Apps connected by sign-in. Apps connected with their own key aren’t counted.', data.each.appUses, 'appUseMemberCeilingMicros', 'When someone runs out, their Brick says so and those Apps wait for the 1st.', data.stats.appUses),
+    appUses: money(ar ? 'استخدام التطبيقات لكل شخص' : 'App uses for each person', ar ? 'أقصى ما تدفعه Universe شهريًا لخطوات شخص واحد في التطبيقات المرتبطة بتسجيل الدخول. لا تُحتسب التطبيقات المرتبطة بمفتاح الشخص نفسه.' : 'The most Universe pays in a month for one person’s steps in Apps connected by sign-in. Apps connected with their own key aren’t counted.', data.each.appUses, 'appUseMemberCeilingMicros', ar ? 'عند نفاد الحصة، يبلغ Brick الشخص وتنتظر التطبيقات حتى أول الشهر.' : 'When someone runs out, their Brick says so and those Apps wait for the 1st.', data.stats.appUses),
     files: {
-      title: 'Files for each person',
-      description: 'How much one person may keep of the files their Bricks’ jobs made.',
-      unit: 'GB',
+      title: ar ? 'الملفات لكل شخص' : 'Files for each person',
+      description: ar ? 'المساحة المتاحة لكل شخص للاحتفاظ بالملفات التي أنشأها Brick أثناء المهام.' : 'How much one person may keep of the files their Bricks’ jobs made.',
+      unit: ar ? 'غيغابايت' : 'GB',
       saved: data.each.files === null ? '' : gigabytesText(data.each.files / gigabyte),
       read: wholeOf(gigabyte),
       url: '/api/admin/workbench',
       field: 'maxKeptBytesPerPerson',
-      after: 'A file that would take someone over this isn’t kept, and their Brick says so.',
+      after: ar ? 'إذا تجاوز الملف الحد فلن يُحفظ، وسيخبر Brick الشخص بذلك.' : 'A file that would take someone over this isn’t kept, and their Brick says so.',
     },
-    apps: money('Apps, everyone together', 'The most Universe pays in a month for steps in Apps connected by sign-in.', shared('apps'), 'appUseCeilingMicros', 'When it is used up, those Apps wait for the 1st. 0 stops them.'),
-    computers: money('Computers, everyone together', 'The most all computer work may cost in a month.', shared('computers'), 'poolCeilingMicros', 'When it is used up, computer jobs wait.'),
+    apps: money(ar ? 'التطبيقات للجميع' : 'Apps, everyone together', ar ? 'أقصى ما تدفعه Universe شهريًا للخطوات في التطبيقات المرتبطة بتسجيل الدخول.' : 'The most Universe pays in a month for steps in Apps connected by sign-in.', shared('apps'), 'appUseCeilingMicros', ar ? 'عند نفاد الحصة تنتظر التطبيقات حتى أول الشهر. يوقفها الصفر.' : 'When it is used up, those Apps wait for the 1st. 0 stops them.'),
+    computers: money(ar ? 'أجهزة الكمبيوتر للجميع' : 'Computers, everyone together', ar ? 'أقصى تكلفة شهرية لجميع مهام الكمبيوتر.' : 'The most all computer work may cost in a month.', shared('computers'), 'poolCeilingMicros', ar ? 'عند نفاد الحصة تنتظر مهام الكمبيوتر.' : 'When it is used up, computer jobs wait.'),
     voice: {
-      title: 'Voice, everyone together',
-      description: 'Audio heard and voice spoken on Universe AI in a month.',
-      unit: 'minutes a month',
+      title: ar ? 'الصوت للجميع' : 'Voice, everyone together',
+      description: ar ? 'الصوت الوارد والمنطوق عبر ذكاء Universe الاصطناعي في الشهر.' : 'Audio heard and voice spoken on Universe AI in a month.',
+      unit: ar ? 'دقيقة شهريًا' : 'minutes a month',
       saved: shared('voice') === null ? '' : String(Math.round((shared('voice') as number) / 60)),
       read: wholeOf(60),
       url: '/api/admin/meter-settings',
       field: 'speechCeilingSeconds',
-      after: 'When it is used up, Bricks carry on in text. 0 stops voice.',
+      after: ar ? 'عند نفاد الحصة يواصل Brick بالكتابة. يوقف الصفر الصوت.' : 'When it is used up, Bricks carry on in text. 0 stops voice.',
     },
-    gifts: money('Gifts and extra', 'What Universe funds in a month for credit it gives: defaults, renewals and gifts.', shared('gifts'), 'rolloutBudgetMicros', 'When it is used up, nothing more is given until the 1st.'),
+    gifts: money(ar ? 'الهدايا والإضافات' : 'Gifts and extra', ar ? 'ما تموّله Universe شهريًا من الرصيد الأساسي والتجديدات والهدايا.' : 'What Universe funds in a month for credit it gives: defaults, renewals and gifts.', shared('gifts'), 'rolloutBudgetMicros', ar ? 'عند نفاد الميزانية تتوقف الإضافات حتى أول الشهر.' : 'When it is used up, nothing more is given until the 1st.'),
   };
 }
 
 function RanOutBox({ stat }: { stat?: RanOut }) {
+  const { ar } = useAdminLanguage();
   if (!stat) return null;
   return (
     <div className="rounded-2xl bg-foreground/[.04] px-4 py-3" data-testid="limits-ran-out">
-      <strong className="text-sm font-semibold">With the amount you have now</strong>
-      <p className="text-sm text-muted-foreground">{ranOutWords(stat)}</p>
+      <strong className="text-sm font-semibold">{ar ? 'بناءً على الحصة الحالية' : 'With the amount you have now'}</strong>
+      <p className="text-sm text-muted-foreground">{ranOutWords(stat, ar)}</p>
     </div>
   );
 }
 
 function TypedSheet({ row, onClose, onSaved }: { row: Typed | null; onClose: () => void; onSaved: () => void }) {
+  const { ar, dir } = useAdminLanguage();
   const { addToast } = useToast();
   const [text, setText] = useState(row?.saved ?? '');
   const [saving, setSaving] = useState(false);
@@ -110,17 +114,17 @@ function TypedSheet({ row, onClose, onSaved }: { row: Typed | null; onClose: () 
     const result = await sendJson(row.url, 'PATCH', { [row.field]: value });
     setSaving(false);
     if (!result.ok) {
-      addToast({ description: result.error ?? 'That didn’t save.', variant: 'error' });
+      addToast({ description: ar ? 'تعذّر الحفظ.' : result.error ?? 'That didn’t save.', variant: 'error' });
       return;
     }
-    addToast({ description: 'Saved', variant: 'success', duration: 2000 });
+    addToast({ description: ar ? 'تم الحفظ' : 'Saved', variant: 'success', duration: 2000 });
     onSaved();
   }
 
   return (
     <FormSheet open={row !== null} onOpenChange={(next) => !next && onClose()} title={row?.title ?? ''} description={row?.description}>
       {row && (
-        <form
+        <form dir={dir}
           className="grid gap-4"
           onSubmit={(event) => {
             event.preventDefault();
@@ -128,7 +132,7 @@ function TypedSheet({ row, onClose, onSaved }: { row: Typed | null; onClose: () 
           }}
         >
           <div className="flex items-center gap-3">
-            <Input className="h-12" inputMode="decimal" aria-label={row.title} placeholder="Type an amount" value={text} onChange={(event) => setText(event.target.value)} />
+            <Input className="h-12" inputMode="decimal" aria-label={row.title} placeholder={ar ? 'أدخل المبلغ' : 'Type an amount'} value={text} onChange={(event) => setText(event.target.value)} />
             <span className="whitespace-nowrap text-sm text-muted-foreground">{row.unit}</span>
           </div>
           <RanOutBox stat={row.stat} />
@@ -152,14 +156,15 @@ function Card({ icon, title, children }: { icon: ReactNode; title: string; child
   );
 }
 
-function Row({ label, value, share, onOpen }: { label: string; value: string; share?: number | null; onOpen: () => void }) {
+function Row({ label, value, share, onOpen, readOnly }: { readOnly?: boolean; label: string; value: string; share?: number | null; onOpen: () => void }) {
+  const { ar } = useAdminLanguage();
   return (
-    <button type="button" className="block w-full border-t border-border py-3.5 text-start" onClick={onOpen} aria-label={`Change ${label}: ${value}`}>
+    <button type="button" disabled={readOnly} className="block w-full border-t border-border py-3.5 text-start" onClick={onOpen} aria-label={readOnly ? `${label}: ${value}` : ar ? `تعديل ${label}: ${value}` : `Change ${label}: ${value}`}>
       <span className="flex items-center justify-between gap-3">
         <span className="text-sm">{label}</span>
         <span className="flex items-center gap-3 text-sm text-muted-foreground">
           {value}
-          <Pencil className="h-4 w-4 shrink-0" aria-hidden />
+          {!readOnly && <Pencil className="h-4 w-4 shrink-0" aria-hidden />}
         </span>
       </span>
       {share !== undefined && share !== null && (
@@ -172,6 +177,8 @@ function Row({ label, value, share, onOpen }: { label: string; value: string; sh
 }
 
 export default function LimitsPage() {
+  const { ar, dir, lang } = useAdminLanguage();
+  const sharedNames = ar ? { apps: 'التطبيقات', computers: 'أجهزة الكمبيوتر', voice: 'الصوت', gifts: 'الهدايا والإضافات' } : SHARED_NAME;
   const replacePage = useReplacePage();
   const [data, setData] = useState<LimitsOverview | null>(null);
   const [failed, setFailed] = useState(false);
@@ -232,30 +239,30 @@ export default function LimitsPage() {
     load();
   };
   const edited = openedWith ?? data;
-  const typed = edited && open ? typedRows(edited)[open] : undefined;
-  const sharedTyped = edited && sharedOpen ? typedRows(edited)[sharedOpen] : undefined;
+  const typed = edited && open ? typedRows(edited, ar)[open] : undefined;
+  const sharedTyped = edited && sharedOpen ? typedRows(edited, ar)[sharedOpen] : undefined;
 
   return (
-    <div className="grid min-w-0 gap-5" data-testid="limits-page">
-      <PageHeader kind="provider" title="Limits" context={<span className="text-sm text-muted-foreground">What everyone gets each month. To change one person, open them in <Link className="underline" href="/admin/people">People</Link>.</span>} />
+    <div className="grid min-w-0 gap-5" data-testid="limits-page" dir={dir} lang={lang}>
+      <PageHeader kind="provider" title={ar ? 'الحدود' : 'Limits'} context={<span className="text-sm text-muted-foreground">{ar ? 'حصة الجميع كل شهر. لتعديل حصة شخص واحد، افتح صفحته في ' : 'What everyone gets each month. To change one person, open them in '}<Link className="underline" href="/admin/people">{ar ? 'الأشخاص' : 'People'}</Link>.</span>} />
       {failed ? (
-        <LoadError label="the limits" retry={load} />
+        <LoadError label={ar ? 'الحدود' : 'the limits'} retry={load} />
       ) : !data ? (
-        <LoadingRows label="the limits" rows={3} />
+        <LoadingRows label={ar ? 'الحدود' : 'the limits'} rows={3} />
       ) : (
         <>
           <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2">
-            <Card icon={<User className="h-5 w-5" />} title="Each person">
-              <Row label="AI replies" value={`${data.each.aiReplies.signedIn.toLocaleString('en')} every ${data.each.aiReplies.windowHours} hours`} onOpen={() => edit('aiReplies')} />
-              <Row label="Computer time" value={moneyEachWords(data.each.computers)} onOpen={() => edit('computers')} />
-              <Row label="Files" value={bytesWords(data.each.files)} onOpen={() => edit('files')} />
-              <Row label="App uses" value={data.each.appUses === null ? 'Not set' : `${usd(data.each.appUses)} a month`} onOpen={() => edit('appUses')} />
-              <Row label="Instant Apps" value={moneyEachWords(data.each.instant)} onOpen={() => edit('instant')} />
+            <Card icon={<User className="h-5 w-5" />} title={ar ? 'لكل شخص' : 'Each person'}>
+              <Row label={ar ? 'ردود الذكاء الاصطناعي' : 'AI replies'} value={ar ? `${data.each.aiReplies.signedIn} كل ${data.each.aiReplies.windowHours} ساعات` : `${data.each.aiReplies.signedIn.toLocaleString('en')} every ${data.each.aiReplies.windowHours} hours`} onOpen={() => edit('aiReplies')} />
+              <Row label={ar ? 'وقت الكمبيوتر' : 'Computer time'} value={moneyEachWords(data.each.computers, ar)} onOpen={() => edit('computers')} />
+              <Row label={ar ? 'الملفات' : 'Files'} value={bytesWords(data.each.files, ar)} onOpen={() => edit('files')} />
+              <Row label={ar ? 'استخدام التطبيقات' : 'App uses'} value={data.each.appUses === null ? (ar ? 'غير محدد' : 'Not set') : `${usd(data.each.appUses)} ${ar ? 'شهريًا' : 'a month'}`} onOpen={() => edit('appUses')} />
+              <Row label={ar ? 'التطبيقات الفورية' : 'Instant Apps'} value={moneyEachWords(data.each.instant, ar)} onOpen={() => edit('instant')} />
             </Card>
-            <Card icon={<Users className="h-5 w-5" />} title="Everyone together">
+            <Card icon={<Users className="h-5 w-5" />} title={ar ? 'للجميع' : 'Everyone together'}>
               {data.together.map((row) => {
-                const state = sharedState(row);
-                return <Row key={row.key} label={SHARED_NAME[row.key]} value={state.words} share={state.share} onOpen={() => editShared(row.key)} />;
+                const state = sharedState(row, ar);
+                return <Row key={row.key} label={sharedNames[row.key]} readOnly={row.accountBudget} value={state.words} share={state.share} onOpen={() => editShared(row.key)} />;
               })}
             </Card>
           </div>
@@ -264,8 +271,8 @@ export default function LimitsPage() {
               <Settings className="h-5 w-5" aria-hidden />
             </span>
             <span className="min-w-0 flex-1">
-              <strong className="orbit-display block text-base font-bold">Safety limits</strong>
-              <span className="block text-sm text-muted-foreground">File sizes, how long a job may run, how many at once. Set to common values. Most people never open this.</span>
+              <strong className="orbit-display block text-base font-bold">{ar ? 'حدود الأمان' : 'Safety limits'}</strong>
+              <span className="block text-sm text-muted-foreground">{ar ? 'أحجام الملفات ومدة المهام وعدد المهام المتزامنة. القيم الشائعة مضبوطة مسبقًا، ونادرًا ما يحتاج أحد إلى فتحها.' : 'File sizes, how long a job may run, how many at once. Set to common values. Most people never open this.'}</span>
             </span>
             <ChevronRight className="h-5 w-5 shrink-0 rtl:rotate-180" aria-hidden />
           </Link>

@@ -1,5 +1,7 @@
 'use client';
 
+import { useAdminLanguage } from '../use-admin-language';
+
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -11,6 +13,7 @@ import { EnabledPill, providerTypeLabel } from './components/provider-state';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { useToast } from '@/components/ui/toast';
 import { VoiceSection } from './voice-section';
+import { ChecksSection } from '../checks/section';
 
 interface AiProvider {
   providerId: string;
@@ -33,6 +36,7 @@ interface AiProvider {
 }
 
 export default function AiProvidersPage() {
+  const { ar } = useAdminLanguage();
   const router = useRouter();
   const replacePage = useReplacePage();
   const [providers, setProviders] = useState<AiProvider[]>([]);
@@ -192,6 +196,8 @@ export default function AiProvidersPage() {
         }
       />
 
+      {allowed && <ChecksSection />}
+
       {error && <LoadError label="AI providers" retry={fetchProviders} />}
 
       {loading && providers.length === 0 ? (
@@ -269,7 +275,7 @@ export default function AiProvidersPage() {
 
 
       <div className="grid min-w-0 gap-0.5">
-        <EntityRow href="/admin/limits" kind="provider" title="Limits" chevron context={<StatLine items={['What each person gets, what everyone shares, and the safety limits']} />} />
+        <EntityRow href="/admin/limits" kind="provider" title={ar ? 'الحدود' : 'Limits'} chevron context={<StatLine items={[ar ? 'حصة كل شخص، والموارد المشتركة، وحدود الأمان' : 'What each person gets, what everyone shares, and the safety limits']} />} />
       </div>
 
       <FormSheet

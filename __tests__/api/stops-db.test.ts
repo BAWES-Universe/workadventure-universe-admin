@@ -23,14 +23,13 @@ import { prisma } from '@/lib/db';
 import { setAdapterForTests } from '@/lib/app-adapter';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 import { tellPerson, tellingState, tellingsToSay } from '@/lib/brick-tell';
-import { clearInstantHold, heldInstantTools, holdInstantTool } from '@/lib/instant/held';
-import { INSTANT_PRICE_VERSION, instantCallFeeMicros, instantListedPrices } from '@/lib/instant/values';
+import { INSTANT_PRICE_VERSION, instantListedPrices } from '@/lib/instant/values';
 import { createBrick } from '@/lib/brick-create';
 import { getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
 import { readOverview, readStops, readWorking } from '@/lib/stops';
 import { announceStops } from '@/lib/stops/announce';
 import { noteStopped } from '@/lib/stops/noticed';
-import { codeJobPauseNow, getCodeJobPause, pauseCodeJobs } from '@/lib/workbench/state';
+import { getCodeJobPause, pauseCodeJobs, resumeCodeJobs } from '@/lib/workbench/state';
 import { GET as stopsGet, POST as stopsPost } from '@/app/api/admin/stops/route';
 import { GET as tellingsGet, POST as tellingsPost } from '@/app/api/brick-tellings/route';
 
@@ -54,11 +53,18 @@ let people: string[] = [];
 const envBefore = { service: process.env.BOT_SERVICE_TOKEN, admins: process.env.SUPER_ADMINS };
 
 const clean = async () => {
-  await prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state', 'code-job-state', 'stops-told', 'apps-pause', 'computer-pause', 'computer-wind-down', 'instant-held-tools', 'status-checked-at'] } } });
+  await prisma.appSetting.deleteMany({ where: { key: { in: ['instant-limits', 'instant-state', 'code-job-state', 'stops-told', 'apps-pause', 'computer-pause', 'computer-wind-down', 'status-checked-at'] } } });
   mockRoutes.current = null;
+  await prisma.instantRun.deleteMany({ where: { personId: boss } });
   await prisma.brickTelling.deleteMany({});
   await prisma.stopSeen.deleteMany({});
 };
+const success = (finishedAt = new Date()) => prisma.instantRun.create({ data: {
+  runKey: randomUUID(), botId: brick, personId: boss, toolSlug: 'EXA_SEARCH', toolkit: 'exa', argsHash: 'x', priceVersion: INSTANT_PRICE_VERSION,
+  topMicros: 7_600, holdMicros: 7_600, providerUserId: boss, state: 'succeeded', sentAt: finishedAt, finishedAt,
+} });
+const action = async (key: string, name: string, ar = false) =>
+  (await stopsPost(request(ar ? '/api/admin/stops?lang=ar-SA' : '/api/admin/stops', { method: 'POST', body: { key, action: name } }))).json();
 const tellings = () => prisma.brickTelling.findMany({ where: { userId: boss }, orderBy: [{ createdAt: 'asc' }, { key: 'asc' }] });
 
 run('what stopped, and what an admin’s Brick tells them', () => {
@@ -91,8 +97,8 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     await noteStopped('instant', people[1], later(1));
     await noteStopped('instant', people[0], later(5));
     const [stop] = await readStops();
-    expect(stop).toMatchObject({ key: 'instant', title: 'Instant Apps are resting', people: 2, action: 'try-again', fix: 'Add credit at that service.', after: 'It tries again every 5 minutes and starts by itself.', link: { href: 'https://dashboard.composio.dev' } });
-    expect(stop.retryAt).not.toBeNull();
+    expect(stop).toMatchObject({ key: 'instant', title: 'Instant Apps are resting', people: 2, action: 'try-again', fix: 'Add credit at that service.', after: 'Try again once you have added credit.', link: { href: 'https://dashboard.composio.dev' } });
+    expect(stop.retryAt).toBeNull();
   });
 
   it('a person’s Brick is told once when it stops, with the fix and Try again, and once when it is working again', async () => {
@@ -107,18 +113,42 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect(rows[0].card).toMatchObject({ buttons: [{ href: 'https://dashboard.composio.dev' }, { label: 'Try again now', href: '#status' }] });
 
     // Lifted, but nothing has run yet: not called working, so an empty balance that stops it again says nothing new
-    await resumeInstant();
+    await resumeInstant(boss);
     await announceStops();
     await pauseInstant('provider_empty');
     await announceStops();
     expect(await tellings()).toHaveLength(1);
 
-    await resumeInstant();
+    await resumeInstant(boss);
     await announceStops(later(25 * 60));
+    expect(await tellings()).toHaveLength(1);
+    await success();
+    await announceStops();
     rows = await tellings();
     expect(rows.map((row) => row.text).pop()).toBe('Instant Apps are working again.');
     // What was not said yet is no longer true, so it is not said
     expect(rows[0].failedWhy).toBe('stale');
+  });
+
+  it('uses the recipient’s Arabic preference and withdraws a queued recovery on a new stop', async () => {
+    const preference = await prisma.userPreference.create({ data: { userId: boss, key: 'language', value: 'ar-SA' } });
+    try {
+      await pauseInstant('provider_empty');
+      await announceStops();
+      const [message] = await tellings();
+      expect(message.text).toMatch(/[ا-ي]/);
+      expect(message.text).not.toContain('out of credit');
+      expect(message.card).toMatchObject({ buttons: [{ label: 'افتح صفحة الحساب' }, { label: 'حاول مجددًا الآن', href: '#status' }] });
+      await resumeInstant(boss);
+      await success();
+      await announceStops();
+      expect((await tellings()).some((row) => row.text === 'عادت التطبيقات الفورية للعمل.' && !row.failedWhy)).toBe(true);
+      await pauseInstant('failure_rate');
+      await announceStops();
+      expect((await tellings()).find((row) => row.text === 'عادت التطبيقات الفورية للعمل.')?.failedWhy).toBe('stale');
+    } finally {
+      await prisma.userPreference.delete({ where: { id: preference.id } });
+    }
   });
 
   it('the bot server reads them with the person’s chat and Bricks, and says which were said', async () => {
@@ -142,23 +172,29 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect((await tellings())[0].text).toContain('Instant Apps are resting.');
   });
 
-  it('an empty balance is tried again after 5 minutes, and stays on the page, with when it began, until a run works', async () => {
+  it('an empty balance stays stopped until an explicit retry and stays visible until a run works', async () => {
     await pauseInstant('provider_empty');
     const began = (await getInstantPause()).at;
     expect((await readStops(later(4)))[0].title).toBe('Instant Apps are resting');
+    expect((await readStops(later(100_000)))[0].action).toBe('try-again');
+    expect((await getInstantPause()).paused).toBe(true);
+    await success(later(-1));
+    await action('instant', 'try-again');
     const [tried] = await readStops(later(6));
     expect(tried).toMatchObject({ title: 'Instant Apps are being tried again', since: began });
     // Still empty: the run that tried it stops it again, and it is the same stop
     await pauseInstant('provider_empty');
     expect((await readStops())[0]).toMatchObject({ title: 'Instant Apps are resting', since: began });
-    // A quiet day after a try, it is no longer said
-    await resumeInstant();
-    expect(await readStops(later(25 * 60))).toEqual([]);
+    await resumeInstant(boss);
+    expect(await readStops(later(25 * 60))).toMatchObject([{ since: began, action: null }]);
+    await success();
+    expect(await readStops()).toEqual([]);
   });
 
   it('a stop that changes its reason is told again, and what was not yet said of the old one is dropped', async () => {
     await pauseInstant('provider_empty');
     await announceStops();
+    await resumeInstant(boss);
     await pauseInstant('price_drift');
     await announceStops();
     await announceStops();
@@ -167,16 +203,14 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect(rows[1].text).toContain('prices went above');
   });
 
-  it('Start again on a stop made by hand reads the prices first, and stays stopped as a price stop when one does not check out', async () => {
+  it('Start again on a stop made by hand reads the prices first, and retains the stop when one does not check out', async () => {
     let higher = true;
     setAdapterForTests({ instant: { tool: async (tool: string) => ({ instantSupported: true, priceWords: higher ? '$999 per call' : instantListedPrices().find((row) => row.tool === tool)!.listed }) } } as unknown as ReadyMadeAdapter);
     const start = async () => (await (await stopsPost(request('/api/admin/stops', { method: 'POST', body: { key: 'instant', action: 'start-again' } }))).json()) as { said: string };
     try {
       await pauseInstant('manual');
       expect((await start()).said).toBe('A price does not check out, so it stays stopped until it does.');
-      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_drift' });
-      await resumeInstant();
-      await pauseInstant('manual');
+      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'manual' });
       higher = false;
       expect((await start()).said).toBe('Started again.');
       expect((await getInstantPause()).paused).toBe(false);
@@ -198,19 +232,21 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect((await stopsGet(request('/api/admin/stops'))).status).toBe(403);
   });
 
-  it('code jobs that stopped themselves try again by themselves, waiting twice as long the next time', async () => {
-    await pauseCodeJobs('provider_ran_tools');
-    expect((await codeJobPauseNow(later(29))).paused).toBe(true);
-    expect((await codeJobPauseNow(later(31))).paused).toBe(false);
-    await pauseCodeJobs('provider_ran_tools');
-    expect((await codeJobPauseNow(later(59))).paused).toBe(true);
-    expect((await codeJobPauseNow(later(61))).paused).toBe(false);
-    await pauseCodeJobs('manual');
-    expect((await codeJobPauseNow(later(100_000))).paused).toBe(true);
-    expect((await getCodeJobPause()).reason).toBe('manual');
+  it('code jobs never restart from reading the page or from an action for a different type of stop', async () => {
+    const first = await pauseCodeJobs('provider_ran_tools');
+    expect(await readStops(later(100_000))).toMatchObject([{ key: 'code-jobs', action: 'try-again', retryAt: null }]);
+    await action('code-jobs', 'start-again');
+    expect(await getCodeJobPause()).toEqual(first);
+    await action('code-jobs', 'try-again');
+    expect((await getCodeJobPause()).paused).toBe(false);
+    const manual = await pauseCodeJobs('manual');
+    await action('code-jobs', 'try-again');
+    expect(await resumeCodeJobs(boss, first)).toEqual(manual);
+    await action('code-jobs', 'start-again');
+    expect((await getCodeJobPause()).paused).toBe(false);
   });
 
-  it('computer work that stops and starts at its failure limit is told once, and called working only after the quiet time', async () => {
+  it('computer work at its failure limit is announced once and requires a later answer from Universe AI', async () => {
     const failing = [{ route: 'chat', failedPeople: 3, paused: true }];
     for (let turn = 0; turn < 3; turn += 1) {
       mockRoutes.current = failing;
@@ -222,7 +258,22 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     await announceStops(later(25 + 24 * 60 - 1));
     expect(await tellings()).toHaveLength(1);
     await announceStops(later(25 + 24 * 60 + 1));
-    expect((await tellings()).map((row) => row.text).pop()).toBe('Computer work is going again.');
+    expect(await tellings()).toHaveLength(1);
+    const job = await prisma.computerJob.create({ data: { botId: brick, personId: boss, title: 'Example' } });
+    try {
+      const answer = (source: string, at: Date) => prisma.computerJobFault.create({ data: {
+        jobId: job.id, kind: 'answered', source, at, reason: 'answered', callId: randomUUID(), route: 'chat',
+      } });
+      await answer('universe-ai', later(-5));
+      await answer('own-key', later(26));
+      await announceStops(later(28));
+      expect(await tellings()).toHaveLength(1);
+      await answer('universe-ai', later(29));
+      await announceStops(later(30));
+      expect((await tellings()).map((row) => row.text).pop()).toBe('Computer work is going again.');
+    } finally {
+      await prisma.computerJob.delete({ where: { id: job.id } });
+    }
   });
 
   it('counts a run that went out and did not work, without calling it working', async () => {
@@ -268,102 +319,78 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     expect(await tellings()).toHaveLength(1);
   });
 
-  const overran = (toolSlug: string, sentAt = new Date(), at = sentAt, charged = 900_000_000) =>
-    prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug, topMicros: 8_600, priceVersion: INSTANT_PRICE_VERSION, units: 1, sentAt }, charged, at));
-  const resting = async (at = new Date()) => Object.keys(await heldInstantTools(at, priceList.adapter));
-  const priceList = {
-    higher: false,
-    adapter: { instant: { tool: async (tool: string) => ({ instantSupported: true, priceWords: priceList.higher ? '$999 per call' : instantListedPrices().find((row) => row.tool === tool)!.listed }) } } as unknown as ReadyMadeAdapter,
-  };
-  const DAY = 24 * 60;
-  beforeEach(() => {
-    priceList.higher = false;
+  it.each(['price_over_top', 'price_drift'])('a %s fault stops all of Instant until the admin asks and every available price checks out', async (why) => {
+    let higher = true;
+    const tool = jest.fn(async (slug: string) => ({ instantSupported: true, priceWords: higher ? '$999 per call' : instantListedPrices().find((row) => row.tool === slug)!.listed }));
+    setAdapterForTests({ instant: { tool } } as unknown as ReadyMadeAdapter);
+    try {
+      await pauseInstant(why);
+      const overview = await readOverview(later(100_000));
+      expect(overview.stops).toMatchObject([{ key: 'instant', why, action: 'try-again', retryAt: null }]);
+      expect(overview.working.map((one) => one.key)).not.toContain('instant');
+      await action('instant', 'start-again');
+      expect(tool).not.toHaveBeenCalled();
+      expect((await action('instant', 'try-again')).stops).toMatchObject([{ key: 'instant', why }]);
+      expect(tool).toHaveBeenCalledTimes(instantListedPrices().length);
+      higher = false;
+      expect((await action('instant', 'try-again')).stops).toEqual([]);
+      expect(tool).toHaveBeenCalledTimes(instantListedPrices().length * 2);
+      expect((await getInstantPause()).paused).toBe(false);
+    } finally {
+      setAdapterForTests(undefined);
+    }
   });
 
-  it('only the action that cost too much rests, and it says what happens next', async () => {
-    expect(await overran('TAVILY_SEARCH')).toBe(false);
-    expect((await getInstantPause()).paused).toBe(false);
-    await noteStopped('instant-price', people[0]);
-    const [stop] = await readStops();
-    expect(stop).toMatchObject({
-      key: 'instant-price',
-      title: 'Tavily search is resting',
-      cause: 'It cost more than expected, so Universe stopped it. All other Apps still work.',
-      who: '1 person. Their Brick uses something else for now.',
-      fix: 'Nothing for you to do. Universe checks the price by itself.',
-      after: 'It tries again tomorrow. Still too much? Then after 7 days, then 30.',
-      retryAt: null,
-      action: null,
-    });
-    expect(stop.tomorrowAt).toBeDefined();
+  it('a run before the restart does not prove a restarted service works', async () => {
+    setAdapterForTests({ instant: { tool: async () => null } } as unknown as ReadyMadeAdapter);
+    try {
+      await success(later(-2));
+      await pauseInstant('failure_rate');
+      const after = await action('instant', 'try-again');
+      expect(after.working).toContainEqual(expect.objectContaining({ key: 'instant', proven: false }));
+      await success();
+      expect(await readWorking([])).toContainEqual(expect.objectContaining({ key: 'instant', proven: true }));
+    } finally {
+      setAdapterForTests(undefined);
+    }
   });
 
-  it('it is offered again after a day with a clean price read, then waits a week, then 30 days, until a run stays within its price', async () => {
-    const start = new Date();
-    await overran('TAVILY_SEARCH', start);
-    expect(await resting(later(DAY - 1))).toEqual(['TAVILY_SEARCH']);
-    expect(await resting(later(DAY + 1))).toEqual([]);
-    // It costs too much again: a week
-    await overran('TAVILY_SEARCH', later(DAY + 2));
-    expect((await readStops(later(DAY + 3)))[0].after).toBe('It tries again after 7 days. Still too much? Then after 30.');
-    // One that went out before that wait began is the same fault
-    await overran('TAVILY_SEARCH', later(DAY + 1), later(DAY + 4));
-    expect(await resting(later(8 * DAY))).toEqual(['TAVILY_SEARCH']);
-    expect(await resting(later(8 * DAY + 3))).toEqual([]);
-    await overran('TAVILY_SEARCH', later(8 * DAY + 4));
-    expect((await readStops(later(8 * DAY + 5)))[0].after).toBe('It tries again after 30 days.');
-    expect(await resting(later(38 * DAY))).toEqual(['TAVILY_SEARCH']);
-    expect(await resting(later(38 * DAY + 5))).toEqual([]);
-    // A run within its price, sent after the wait began, starts the count over
-    await prisma.$transaction((tx) => clearInstantHold(tx, { toolSlug: 'TAVILY_SEARCH', sentAt: later(38 * DAY + 6) }));
-    await overran('TAVILY_SEARCH', later(39 * DAY));
-    expect((await readStops(later(39 * DAY + 1)))[0].after).toBe('It tries again tomorrow. Still too much? Then after 7 days, then 30.');
+  it('returns Arabic checks, explanations, buttons and action responses in Arabic', async () => {
+    mockRoutes.current = [];
+    await pauseInstant('provider_empty');
+    const overview = await (await stopsGet(request('/api/admin/stops?lang=ar-SA'))).json();
+    expect(overview.checked).toEqual(expect.arrayContaining(['التطبيقات الفورية', 'أجهزة Brick']));
+    expect(overview.stops).toMatchObject([{ title: 'التطبيقات الفورية متوقفة مؤقتًا', fix: 'أضف رصيدًا لدى تلك الخدمة.', link: { label: 'افتح صفحة الحساب لدى الخدمة' } }]);
+    expect(overview.working).toContainEqual(expect.objectContaining({ name: 'أجهزة Brick', detail: expect.stringMatching(/[ا-ي]/) }));
+    expect((await action('instant', 'explain', true)).said).toContain('سيشرح');
+    const [telling] = await tellings();
+    expect(telling.text).toContain('رصيد');
+    expect(telling.card).toMatchObject({ buttons: [{ label: 'افتح صفحة الحساب' }, { label: 'حاول مجددًا الآن' }] });
+    const after = await action('instant', 'try-again', true);
+    expect(after.said).toContain('بدأ التشغيل');
+    expect(after.stops).toMatchObject([{ title: 'بانتظار تجربة التطبيقات الفورية من جديد' }]);
   });
 
-  it('the price is read before it is offered again: a rise keeps it resting and rests every action', async () => {
-    await overran('TAVILY_SEARCH');
-    priceList.higher = true;
-    expect(await resting(later(DAY + 1))).toEqual(['TAVILY_SEARCH']);
-    expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_drift' });
+  it('forbids unauthenticated and ordinary users from reading or restarting and refuses a pause command', async () => {
+    const stop = await pauseInstant('failure_rate');
+    const post = (name: string) => stopsPost(request('/api/admin/stops', { method: 'POST', body: { key: 'instant', action: name } }));
+    expect((await post('pause')).status).toBe(400);
+    for (const user of [null, { id: people[0], email: 'person@example.test' }]) {
+      mockUser.current = user;
+      expect((await stopsGet(request('/api/admin/stops'))).status).toBe(403);
+      expect((await post('try-again')).status).toBe(403);
+    }
+    expect(await getInstantPause()).toEqual(stop);
   });
 
-  it('a second action costing too much says to rest every one, and none is then called working', async () => {
-    await overran('TAVILY_SEARCH');
-    expect(await overran('EXA_SEARCH')).toBe(true);
-    await pauseInstant('price_over_top');
-    const stops = await readStops();
-    expect(stops.map((stop) => stop.key)).toEqual(['instant', 'instant-price']);
-    expect(stops[0].cause).toBe('A second App action cost more than expected.');
-    expect(stops[1]).toMatchObject({ title: 'Exa search and Tavily search are resting', cause: 'They cost more than expected, so Universe stopped them.' });
-    expect(stops[1].who).toBeUndefined();
-  });
-
-  it('a charge our price covers holds nothing', async () => {
-    expect(await overran('TAVILY_SEARCH', new Date(), new Date(), 1)).toBe(false);
-    expect(await heldInstantTools()).toEqual({});
-  });
-
-  it('a resting page reader is compared page for page, and the latest try says what it costs', async () => {
-    const hold = (pages: number, charged: number, at = new Date(), priceVersion = INSTANT_PRICE_VERSION, units: number | null = pages) =>
-      prisma.$transaction((tx) => holdInstantTool(tx, { toolSlug: 'EXA_GET_CONTENTS_ACTION', topMicros: pages * 1_000 + instantCallFeeMicros(), priceVersion, units, sentAt: at }, charged, at));
-    const tenPages = 10_000 + instantCallFeeMicros();
-    // Ten pages within today's price for ten pages: not held, though far above the price of one
-    await hold(10, tenPages);
-    expect(await heldInstantTools()).toEqual({});
-    await hold(10, tenPages + 1);
-    expect(Object.keys(await heldInstantTools())).toEqual(['EXA_GET_CONTENTS_ACTION']);
-    await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
-    await hold(1, 43_000, later(-30 * 24 * 60));
-    await hold(1, 8_601);
-    expect((await heldInstantTools()).EXA_GET_CONTENTS_ACTION).toMatchObject({ chargedMicros: 8_601, units: 1 });
-    await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
-    // A run sent before the table was changed still holds when today's price for its pages does not cover it
-    await hold(1, 43_000, new Date(), 'an-older-table');
-    expect(Object.keys(await heldInstantTools())).toEqual(['EXA_GET_CONTENTS_ACTION']);
-    await prisma.appSetting.deleteMany({ where: { key: 'instant-held-tools' } });
-    // One saved before units were kept, under another table: its pages are not guessed
-    await hold(1, 43_000, new Date(), 'an-older-table', null);
-    expect(await heldInstantTools()).toEqual({});
+  it('only Start again lifts old Apps and computer stops', async () => {
+    for (const key of ['apps-pause', 'computer-pause']) {
+      await prisma.appSetting.create({ data: { key, value: { paused: true, reason: 'manual', at: new Date().toISOString() } } });
+    }
+    for (const key of ['apps', 'computers']) {
+      expect((await action(key, 'try-again')).stops).toContainEqual(expect.objectContaining({ key, action: 'start-again' }));
+      expect((await action(key, 'start-again')).stops.map((row: { key: string }) => row.key)).not.toContain(key);
+    }
   });
 
   it('counts who met a stop from when it began, never people from earlier stops', async () => {
