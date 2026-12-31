@@ -159,8 +159,11 @@ export const viewerSchema = z.object({ person: personSchema, inChat: z.boolean()
 const botCall = { botId: z.string().trim().min(1).max(255), person: personSchema, chat: chatSchema };
 
 const graphemes = new Intl.Segmenter(undefined,{granularity:'grapheme'});
-export const publicLine = z.string().max(4096).transform(text => text.replace(/\s+/g,' ').trim())
-  .refine(text => [...graphemes.segment(text)].length<=80).transform(text=>text||null).nullish();
+const oneLine = z.string().max(4096).transform(text => text.replace(/\s+/g,' ').trim());
+const fits = (text: string) => [...graphemes.segment(text)].length<=80;
+export const publicLine = oneLine.refine(fits).transform(text=>text||null).nullish();
+/** A Brick's: one that is too long is left out, so a description never costs the person what was made. */
+const brickLine = oneLine.transform(text=>(fits(text) && text) || undefined).optional().nullable();
 
 export const makeSchema = z
   .object({
@@ -170,7 +173,7 @@ export const makeSchema = z
     // A little above the cap so the size rule, not the parser, gives the answer
     content: text(LARGEST_ARTIFACT_BYTES * 2),
     summary: text(1000).nullish(),
-    line: publicLine, play: playSchema.optional(),
+    line: brickLine, play: playSchema.optional(),
   })
   .strict();
 
@@ -202,7 +205,7 @@ export const changeSchema = z
       .nullish(),
     content: text(LARGEST_ARTIFACT_BYTES * 2).nullish(),
     summary: text(1000).nullish(),
-    line: publicLine, play: playSchema.optional(),
+    line: brickLine, play: playSchema.optional(),
     title: text(500).nullish(),
     // Names of media the new version leaves out (#1510); new media come as form parts
     dropMedia: z.array(text(200)).nullish(),

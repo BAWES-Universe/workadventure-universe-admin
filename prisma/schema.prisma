@@ -316,6 +316,9 @@ model PreviewJob {
 model ArtifactVersion {
   line         String?
   lineEdited   Boolean @default(false) @map("line_edited")
+  // The Brick's newer description of a creation whose owner had written or cleared theirs: offered in Share, never put in
+  lineSuggestion     String? @map("line_suggestion")
+  lineSuggestionSeen Boolean @default(false) @map("line_suggestion_seen")
   play         Json @default("[]")
   pictures     Json @default("{}")
   choice       String @default("auto")
