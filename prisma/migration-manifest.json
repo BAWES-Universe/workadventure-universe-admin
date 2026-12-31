@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20270103090400_brick_friend_asks",
-    "count": 302,
+    "lastMigration": "20270103090500_brick_skills",
+    "count": 303,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -478,7 +478,8 @@
       "20270103090100_brick_team_chat",
       "20270103090200_file_review_item_problems",
       "20270103090300_brick_connections",
-      "20270103090400_brick_friend_asks"
+      "20270103090400_brick_friend_asks",
+      "20270103090500_brick_skills"
     ]
   }
 }
