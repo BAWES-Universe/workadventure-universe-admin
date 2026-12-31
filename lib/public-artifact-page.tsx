@@ -3,7 +3,7 @@ import { cache } from 'react';
 import * as Sentry from '@sentry/nextjs';
 import { LinkNotAvailable, PublicArtifact } from '@/components/public-artifact';
 import { measurePublicPage } from '@/lib/artifact-analytics/public';
-import { artifactCredit, artifactKindName } from '@/lib/artifact-labels';
+import { artifactCredit } from '@/lib/artifact-labels';
 import { ArtifactError } from '@/lib/artifacts';
 import { openByLink, type PublicView } from '@/lib/artifact-service';
 import { configuredOrigin, getPlayOrigin } from '@/lib/origin-policy';
@@ -42,9 +42,9 @@ const load = cache(async (id: string, version: number): Promise<PublicView | 'go
 export async function publicArtifactMetadata(id: string, version?: string): Promise<Metadata> {
   const found = await load(id, askedVersion(version));
   if (typeof found !== 'object') return { title: 'Universe', ...PRIVATE };
-  const description = `${artifactKindName(found.kind)} by ${artifactCredit(found)}`;
+  const description = [found.line, `By ${artifactCredit(found)}`].filter(Boolean).join(' ');
   // The same cover the Discover card has, for the version this address shows
-  const picture = `${configuredOrigin() ?? ''}/a/${encodeURIComponent(id)}/cover.png${version === undefined ? '' : `?v=${encodeURIComponent(version)}`}`;
+  const picture = `${configuredOrigin() ?? ''}/a/${encodeURIComponent(id)}/cover.jpg?v=${version ?? found.version}&p=${found.pictureId ?? 'pending'}`;
   return {
     title: found.title,
     description,
