@@ -214,6 +214,7 @@ function inspect(html: string): PageUnread | null {
   return clicks && address ? 'other' : null;
 }
 
+/** `length` is that of what will be sent: pictures written into the page are not sent, and are not counted. */
 export function htmlUnreadCause(html: string, length = html.length): PageUnread | null {
   if (length > MAX_TEXT_CHARS) return 'long';
   // A very long unbroken run (a picture written as data) is slow to parse and holds no structure: its middle is left out. Both ends

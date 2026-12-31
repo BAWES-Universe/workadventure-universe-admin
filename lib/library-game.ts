@@ -22,6 +22,8 @@ export interface LibraryTeamCopy {
   sourceVersion: number | null;
   /** The person added it, so they may update it. */
   mine: boolean;
+  /** When it was first added: "In the Library since". */
+  addedAt: string;
   /** The next version the person publishes goes here by itself. */
   follows: boolean;
   /** The person has a newer version than this one: the published one, or their latest while no link shows a fixed version. */
@@ -62,6 +64,7 @@ async function copyOf(universeId: string, source: Own, userId: string, now: Date
   if (!version) return undefined;
   return {
     itemId: item.id, latestVersion: item.latestVersion, updatedAt: version.createdAt.toISOString(), sourceVersion: version.sourceVersion, mine: item.addedById === userId,
+    addedAt: item.createdAt.toISOString(),
     follows: await follows(item, userId, now),
     behind: version.sourceVersion !== null && version.sourceVersion < versionToShare(source),
   };

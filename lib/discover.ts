@@ -809,6 +809,8 @@ export interface DiscoverStatus {
   held?: true;
   /** The Discover item (null until the setting or the shelf was first set): what an admin lock names. */
   itemId: string | null;
+  /** When the listed version went on Discover. */
+  listedAt?: string;
   /** The maker's setting. */
   on: boolean;
   /**
@@ -908,7 +910,9 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
   // An approval or a question asked before a hold that reached this item was released (the release is in this snapshot, its fan-out to this item has not run yet) is not the one the queue will answer: it is asked again
   // by the next step, and until then it is not listed (a question asked after the release says "Checking" as before)
   if (releasedAfter(listing, released) !== null) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
-  return { itemId: item.id, on: true, state: listing.state as ListingState, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf };
+  // "On Discover since": told only while it is listed
+  const since = listing.state === 'on_discover' && listing.listedAt ? { listedAt: listing.listedAt.toISOString() } : {};
+  return { itemId: item.id, on: true, state: listing.state as ListingState, ...since, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf };
 }
 
 // ---- The check engine's side --------------------------------------------------------------------------------------
