@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
-import { readMeterSettings, MEMBER_ALLOWANCE_LATER_KEY, PLATFORM_ACCOUNT_ID, basisOfCall, personKeyOf, type MeterEventInput, type MeterSettings } from '@/lib/meter-values';
+import { readMeterSettings, MEMBER_ALLOWANCE_LATER_KEY, basisOfCall, personKeyOf, type MeterEventInput, type MeterSettings } from '@/lib/meter-values';
 
 /**
  * The meter's books (game #1998, Brick 7), written. Every writer goes through `recordMeterEvent`: the one write path, once
@@ -62,10 +62,6 @@ export async function saveMeterSettings(change: Partial<MeterSettings>, userId: 
     if (Object.prototype.hasOwnProperty.call(change, 'appUseMemberCeilingMicros') && saved.appUseMemberCeilingMicros !== next.appUseMemberCeilingMicros) {
       const at = new Date().toISOString();
       await tx.appSetting.upsert({ where: { key: APP_AMOUNT_SINCE_KEY }, create: { key: APP_AMOUNT_SINCE_KEY, value: at, updatedById: userId }, update: { value: at, updatedById: userId } });
-    }
-    // The platform funding account's own budget would be gone by instead of this number (`budgetOf`): saving the number takes its place
-    if (Object.prototype.hasOwnProperty.call(change, 'rolloutBudgetMicros')) {
-      await tx.fundingAccount.updateMany({ where: { id: PLATFORM_ACCOUNT_ID, NOT: { budgetMicros: null } }, data: { budgetMicros: null } });
     }
     return readMeterSettings(next);
   });

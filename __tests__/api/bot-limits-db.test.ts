@@ -40,21 +40,18 @@ run('the saved limits read inside a transaction', () => {
     }
   });
 
-  it('keeps the steps one check may take when an older Orbit saves the limits without them', async () => {
-    const keys = { key: { in: ['bot-limits', 'bot-limits.check-rounds'] } };
-    const before = await prisma.appSetting.findMany({ where: keys });
+  it('preserves the current Brick limits across an unrelated save without introducing a check step setting', async () => {
+    const key = 'bot-limits';
+    const before = await prisma.appSetting.findUnique({ where: { key } });
     try {
-      await saveServerLimits({ bricks: { checkRounds: 20 } }, 'admin');
-      // What an Orbit that does not know the value writes back
-      const row = await prisma.appSetting.findUniqueOrThrow({ where: { key: 'bot-limits' } });
-      const value = row.value as { bricks: Record<string, number> };
-      delete value.bricks.checkRounds;
-      await prisma.appSetting.update({ where: { key: 'bot-limits' }, data: { value } });
-      expect((await getServerLimits()).bricks.checkRounds).toBe(20);
-      expect((await saveServerLimits({ bricks: { undoDays: 8 } }, 'admin')).bricks.checkRounds).toBe(20);
+      const current = await getServerLimits();
+      const stored = await saveServerLimits({ guard: current.guard }, 'admin');
+      expect(stored.bricks).toEqual(current.bricks);
+      expect(stored.bricks).not.toHaveProperty('checkRounds');
+      expect((await getServerLimits()).fairUsage).toEqual(current.fairUsage);
     } finally {
-      await prisma.appSetting.deleteMany({ where: keys });
-      for (const row of before) await prisma.appSetting.create({ data: { key: row.key, value: row.value as object, updatedById: row.updatedById } });
+      if (before) await prisma.appSetting.update({ where: { key }, data: { value: before.value as object, updatedById: before.updatedById } });
+      else await prisma.appSetting.deleteMany({ where: { key } });
     }
   });
 

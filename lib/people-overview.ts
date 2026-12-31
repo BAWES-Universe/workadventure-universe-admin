@@ -86,7 +86,7 @@ async function withExtra(now: Date): Promise<Map<string, Date>> {
 
 /** What a person who waits is shown as stopped by: what they asked for, so "Say no" and "Give extra" are about that. */
 function askedStop(what: string, askedAt: Date, newest: Stop | undefined): { kind: StopKind; at: Date } {
-  const kind: StopKind = what === 'apps' ? 'instant' : what === 'replies' ? 'replies' : 'computer';
+  const kind: StopKind = what === 'apps' ? 'instant' : what === 'replies' || what === 'storage' || what === 'tasks' ? what : 'computer';
   return { kind, at: newest?.kind === kind ? newest.at : askedAt };
 }
 
@@ -145,12 +145,13 @@ async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['g
     prisma.grantProgram.findMany({ where: aloneFor(personId), select: { id: true } }),
   ]);
   const fromHere = new Set(mine.map((program) => program.id));
-  const rows: { words: string; until: Date | null; endKey?: string }[] = [
-    ...grants.map((grant) => ({ words: grant.noLimit ? 'No limit on usage' : `${grant.multiplier}× usage`, until: grant.endsAt })),
+  const rows: { words: string; wordsAr: string; until: Date | null; endKey?: string }[] = [
+    ...grants.map((grant) => ({ words: grant.noLimit ? 'No limit on usage' : `${grant.multiplier}× usage`, wordsAr: grant.noLimit ? 'استخدام بلا حدّ' : `الاستخدام × ${grant.multiplier}`, until: grant.endsAt })),
     // What still runs can be ended here
-    ...counted.map((extra) => ({ words: extraWords(extra.what as ExtraKind, Number(extra.amount)), until: extra.endedAt ?? extra.endsAt, ...(!extra.endedAt && extra.endsAt > now && { endKey: extra.grantKey }) })),
+    ...counted.map((extra) => ({ words: extraWords(extra.what as ExtraKind, Number(extra.amount)), wordsAr: extraWordsAr(extra.what as ExtraKind, Number(extra.amount)), until: extra.endedAt ?? extra.endsAt, ...(!extra.endedAt && extra.endsAt > now && { endKey: extra.grantKey }) })),
     ...lots.map((lot) => ({
       words: `${usd(Number(lot.amountMicros))} for ${lot.covers.includes('computers') ? (lot.covers.includes('instant_apps') ? 'computers or Instant Apps' : 'computers') : 'Instant Apps'}`,
+      wordsAr: `${usd(Number(lot.amountMicros))} ${lot.covers.includes('computers') ? (lot.covers.includes('instant_apps') ? 'للكمبيوتر أو التطبيقات الفورية' : 'للكمبيوتر') : 'للتطبيقات الفورية'}`,
       until: lot.expiresAt,
       ...(lot.programId && fromHere.has(lot.programId) && (!lot.expiresAt || lot.expiresAt > now) && { endKey: `${LOT_KEY}${lot.id}` }),
     })),
@@ -162,6 +163,9 @@ async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['g
 
 const extraWords = (what: ExtraKind, amount: number) =>
   what === 'replies' ? `${amount} more AI replies each window` : what === 'apps' ? `${usd(amount)} more for App uses` : `${Math.round(amount / 60)} more voice minutes`;
+
+const extraWordsAr = (what: ExtraKind, amount: number) =>
+  what === 'replies' ? `ردود ذكاء اصطناعي إضافية لكل فترة (${amount})` : what === 'apps' ? `${usd(amount)} إضافية لاستخدام التطبيقات` : `دقائق صوت إضافية (${Math.round(amount / 60)})`;
 
 export async function personDetail(id: string, viewerId: string, now: Date = new Date()): Promise<PersonDetail | null> {
   const person = await prisma.user.findFirst({ where: { id, isGuest: false }, select: { id: true, name: true, email: true, createdAt: true } });

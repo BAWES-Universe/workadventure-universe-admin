@@ -1,7 +1,7 @@
 /** The People page's words and shapes, with no database in them: the page and its routes read the same ones. */
 
 export type PeopleTab = 'stopped' | 'extra' | 'everyone';
-export type StopKind = 'replies' | 'computer' | 'apps' | 'apps_shared' | 'instant' | 'voice';
+export type StopKind = 'replies' | 'computer' | 'apps' | 'apps_shared' | 'instant' | 'voice' | 'tasks' | 'storage';
 
 export interface PersonRow {
   id: string;
@@ -35,7 +35,7 @@ export interface PersonDetail {
   /** How much of each limit is used, 0 to 1; null when there is no limit on it. */
   used: { replies: number | null; computer: number | null; files: number | null; apps: number | null };
   /** Every extra they were given: what, and until when (null for one that doesn't end). `endKey` is there while it can be ended. */
-  given: { words: string; until: string | null; endKey?: string }[];
+  given: { words: string; wordsAr?: string; until: string | null; endKey?: string }[];
   /** The hours in one window of AI replies. */
   windowHours: number;
 }
@@ -47,6 +47,19 @@ export const STOP_WORDS: Record<StopKind, string> = {
   apps_shared: 'The App limit for everyone was reached',
   instant: 'Instant Apps credit ran out',
   voice: 'Voice minutes ran out',
+  tasks: 'Universe AI replies for goals and tasks are used up for now',
+  storage: 'Asked for more Drive space',
+};
+
+export const STOP_WORDS_AR: Record<StopKind, string> = {
+  replies: 'نفدت ردود الذكاء الاصطناعي',
+  computer: 'نفد وقت الكمبيوتر',
+  apps: 'تم بلوغ حدّ استخدام التطبيقات',
+  apps_shared: 'تم بلوغ حدّ استخدام التطبيقات للجميع',
+  instant: 'نفد رصيد التطبيقات الفورية',
+  voice: 'نفدت دقائق الصوت',
+  tasks: 'نفدت مؤقتًا ردود Universe AI للأهداف والمهام',
+  storage: 'طلب مساحة إضافية في Drive',
 };
 
 /** How the page names money given from it when it asks to end it (a counted extra is named by its grant key). */
@@ -64,5 +77,17 @@ export const GIVE_WORDS: Record<GiveKind, { name: string; unit: (windowHours: nu
   voice: { name: 'Voice', unit: () => 'minutes more a month' },
 };
 
+export const GIVE_WORDS_AR: typeof GIVE_WORDS = {
+  replies: { name: 'ردود الذكاء الاصطناعي', unit: (hours) => `ردود إضافية كل ${hours} ساعات` },
+  computer: { name: 'وقت الكمبيوتر', unit: () => 'بالدولار الأمريكي' },
+  apps: { name: 'استخدام التطبيقات', unit: () => 'دولارات أمريكية إضافية شهريًا' },
+  instant: { name: 'التطبيقات الفورية', unit: () => 'بالدولار الأمريكي' },
+  voice: { name: 'الصوت', unit: () => 'دقائق إضافية شهريًا' },
+};
+
 /** The extra that answers a stop. The limit everyone shares isn't lifted by giving one person more. */
-export const giveKindOf = (stop: StopKind | null): GiveKind => (stop === null || stop === 'apps_shared' ? 'replies' : stop);
+export function giveKindOf(stop: StopKind | null): GiveKind | null {
+  // No extra on this form grants Drive space or changes the share reserved for goals and tasks.
+  if (stop === 'storage' || stop === 'tasks') return null;
+  return stop === null || stop === 'apps_shared' ? 'replies' : stop;
+}

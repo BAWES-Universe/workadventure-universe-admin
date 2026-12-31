@@ -10,9 +10,6 @@ import { answerRequests } from '@/lib/meter-requests';
 export const EXTRA_KINDS = ['replies', 'apps', 'voice'] as const;
 export type ExtraKind = (typeof EXTRA_KINDS)[number];
 
-/** The most one extra may be, so a slip of the keyboard is refused: 100,000 replies, $100,000, or a month of voice. */
-export const MOST: Record<ExtraKind, number> = { replies: 100_000, apps: 100_000_000_000, voice: 31 * 24 * 60 * 60 };
-
 type Db = Pick<Prisma.TransactionClient, 'limitExtra'>;
 
 /** What is running for this person now, added up, for showing it: a read that fails throws, so a page never shows none for unknown. */

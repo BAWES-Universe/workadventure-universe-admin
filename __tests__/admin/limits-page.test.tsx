@@ -35,6 +35,33 @@ beforeEach(() => {
 });
 
 describe('Limits page', () => {
+  it('leaves an account-controlled gifts budget alone, even on a click', async () => {
+    fetchMock.mockImplementation(() => ok({ ...overview, together: overview.together.map((row) => ({ ...row, accountBudget: row.key === 'gifts' })) }));
+    render(<LimitsPage />);
+    const button = await screen.findByRole('button', { name: 'Gifts and extra: 99% used' });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(button);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses Arabic labels and right-to-left layout without changing the stored units', async () => {
+    const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
+    try {
+      render(<LimitsPage />);
+      const button = await screen.findByRole('button', { name: 'تعديل التطبيقات: استُخدم 61٪' });
+      expect(screen.getByTestId('limits-page').dir).toBe('rtl');
+      fireEvent.click(button);
+      const field = await screen.findByRole('textbox', { name: 'التطبيقات للجميع' });
+      expect(Number((field as HTMLInputElement).value)).toBe(10);
+      fireEvent.click(screen.getByRole('button', { name: 'حفظ' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      language.mockRestore();
+    }
+  });
+
   it('shows what each person gets as saved, and what everyone shares as a part used', async () => {
     render(<LimitsPage />);
     expect(await screen.findByRole('button', { name: 'Change AI replies: 30 every 5 hours' })).toBeTruthy();

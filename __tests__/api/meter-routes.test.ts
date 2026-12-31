@@ -204,6 +204,13 @@ describe('the meter’s settings', () => {
     expect(body.missing).not.toContain('memberAllowanceMicros');
   });
 
+  it('forwards a zero App price unchanged and returns it as a saved amount', async () => {
+    const response = await patch({ appUseMicros: 0 });
+    expect(response.status).toBe(200);
+    expect(save).toHaveBeenCalledWith({ appUseMicros: 0 }, 'admin-1');
+    expect((await response.json()).settings.appUseMicros).toBe(0);
+  });
+
   it('turn down a value that is not one, with the line that says why', async () => {
     const response = await patch({ atOnceMember: 0 });
     expect(response.status).toBe(400);

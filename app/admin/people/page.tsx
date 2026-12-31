@@ -36,19 +36,22 @@ import { sendJson } from "../ai-providers/grants/grants-parts";
 import type { ExceptionView, GrantsOverview } from "@/lib/grants-view";
 import {
   STOP_WORDS,
+  STOP_WORDS_AR,
   giveKindOf,
   type PeopleList,
   type PeopleTab,
   type PersonDetail,
   type PersonRow,
 } from "@/lib/people-overview-view";
+import { useAdminLanguage } from "../use-admin-language";
 import { GiveExtra } from "./give-extra";
-import { askedWords, dayWords, endDayWords, momentWords } from "./words";
+import { saveProblem, askedWords, dayWords, endDayWords, momentWords } from "./words";
 
 const card = "rounded-[18px] border bg-card";
 
 /** One limit's bar: how much of it is used, "All used" at the end. */
 function Bar({ label, used }: { label: string; used: number | null }) {
+  const { ar } = useAdminLanguage();
   if (used === null) return null;
   const all = used >= 1;
   const percent = all ? 100 : Math.floor(used * 100);
@@ -57,7 +60,7 @@ function Bar({ label, used }: { label: string; used: number | null }) {
       <div className="flex justify-between gap-3 text-sm">
         <span>{label}</span>
         <span className="text-muted-foreground">
-          {all ? "All used" : `${percent}%`}
+          {all ? (ar ? "استُخدم بالكامل" : "All used") : `${percent}%`}
         </span>
       </div>
       <div
@@ -81,10 +84,12 @@ function Bar({ label, used }: { label: string; used: number | null }) {
 }
 
 function Row({
+  ar,
   person,
   selected,
   onOpen,
 }: {
+  ar: boolean;
   person: PersonRow;
   selected: boolean;
   onOpen: () => void;
@@ -96,7 +101,7 @@ function Row({
         onClick={onOpen}
         aria-current={selected || undefined}
         className={cn(
-          "flex w-full items-center gap-3 rounded-[14px] px-3 py-3 text-start",
+          "grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 rounded-[14px] px-3 py-3 text-start sm:flex",
           selected && "bg-primary/15",
         )}
         data-testid="people-row"
@@ -105,30 +110,30 @@ function Row({
         <span className="min-w-0 flex-1">
           <span className="block truncate font-semibold">{person.name}</span>
           {person.stop && (
-            <span className="block truncate text-sm text-muted-foreground">
-              {STOP_WORDS[person.stop.kind]}
+            <span className="block text-sm text-muted-foreground">
+              {(ar ? STOP_WORDS_AR : STOP_WORDS)[person.stop.kind]}
             </span>
           )}
         </span>
-        <span className="grid shrink-0 justify-items-end gap-0.5 text-sm text-muted-foreground">
+        <span className="col-start-2 row-start-2 grid shrink-0 justify-items-start gap-0.5 text-sm text-muted-foreground sm:justify-items-end">
           {person.askedAt ? (
             <>
               <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-semibold text-amber-500">
-                Waiting for you
+                {ar ? "بانتظارك" : "Waiting for you"}
               </span>
-              <span>{askedWords(person.askedAt)}</span>
+              <span>{askedWords(person.askedAt, undefined, ar)}</span>
             </>
           ) : (
             <>
-              {person.stop && <span>{momentWords(person.stop.at)}</span>}
+              {person.stop && <span>{momentWords(person.stop.at, undefined, ar)}</span>}
               {person.extraUntil && (
-                <span>Has extra until {endDayWords(person.extraUntil)}</span>
+                <span>{ar ? "لديه إضافة حتى" : "Has extra until"} {endDayWords(person.extraUntil, ar)}</span>
               )}
             </>
           )}
         </span>
         <ChevronRight
-          className="h-4 w-4 shrink-0 text-muted-foreground rtl:rotate-180"
+          className="col-start-3 row-span-2 row-start-1 h-4 w-4 shrink-0 text-muted-foreground rtl:rotate-180"
           aria-hidden="true"
         />
       </button>
@@ -148,6 +153,7 @@ function Panel({
   onGive: () => void;
   onChanged: () => void;
 }) {
+  const { ar, lang, dir } = useAdminLanguage();
   const { addToast } = useToast();
   const [saying, setSaying] = useState(false);
   const [showGiven, setShowGiven] = useState(false);
@@ -170,7 +176,7 @@ function Panel({
     setSaying(false);
     if (!result.ok)
       return addToast({
-        description: result.error ?? "That didn’t save.",
+        description: saveProblem(result.error, ar),
         variant: "error",
       });
     onChanged();
@@ -182,10 +188,10 @@ function Panel({
     setEnding(false);
     if (!result.ok)
       return addToast({
-        description: result.error ?? "That didn’t save.",
+        description: saveProblem(result.error, ar),
         variant: "error",
       });
-    addToast({ description: "Ended. What was already used stays used.", variant: "success", duration: 3000 });
+    addToast({ description: ar ? "انتهت الإضافة. ما استُخدم منها يبقى محسوبًا." : "Ended. What was already used stays used.", variant: "success", duration: 3000 });
     onChanged();
   }
 
@@ -194,7 +200,7 @@ function Panel({
     const result = await sendJson("/api/admin/grants", "GET");
     if (!result.ok)
       return addToast({
-        description: result.error ?? "Couldn’t open their limits.",
+        description: ar ? "تعذّر فتح حدود الاستخدام." : result.error ?? "Couldn’t open their limits.",
         variant: "error",
       });
     const own = (result.data as unknown as GrantsOverview).exceptions.find(
@@ -216,12 +222,11 @@ function Panel({
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-xl font-bold">{person.name}</h2>
           <p className="text-sm text-muted-foreground">
-            Joined {dayWords(person.joined)}. {person.bricks}{" "}
-            {person.bricks === 1 ? "Brick" : "Bricks"}
+            {ar ? `تاريخ الانضمام ${dayWords(person.joined, true)}. عدد وحدات بريك ${person.bricks}` : `Joined ${dayWords(person.joined)}. ${person.bricks} ${person.bricks === 1 ? "Brick" : "Bricks"}`}
           </p>
         </div>
         <Button asChild variant="outline" className="h-11 px-4">
-          <Link href={profile}>Profile</Link>
+          <Link href={profile}>{ar ? "الملف الشخصي" : "Profile"}</Link>
         </Button>
       </div>
       {person.stop && (
@@ -229,20 +234,22 @@ function Panel({
           className="rounded-[14px] bg-amber-500/10 px-4 py-3"
           data-testid="people-stop"
         >
-          <p className="font-semibold">{STOP_WORDS[person.stop.kind]}</p>
+          <p className="font-semibold">{(ar ? STOP_WORDS_AR : STOP_WORDS)[person.stop.kind]}</p>
           <p className="text-sm text-muted-foreground">
-            {momentWords(person.stop.at)}
+            {momentWords(person.stop.at, undefined, ar)}
             {person.stop.kind === "computer" &&
-              ". Work that stopped goes on by itself if you give more."}
+              (ar ? ". يستأنف العمل المتوقف تلقائيًا عند منح المزيد." : ". Work that stopped goes on by itself if you give more.")}
             {person.stop.kind === "apps_shared" &&
-              ". Raise it on the Limits page: it is shared by everyone."}
+              (ar ? ". ارفع الحدّ من صفحة الحدود فهو مشترك بين الجميع." : ". Raise it on the Limits page: it is shared by everyone.")}
           </p>
         </div>
       )}
       <div className="grid grid-cols-[repeat(auto-fit,minmax(9rem,1fr))] gap-2">
-        <Button className="h-12" onClick={onGive}>
-          Give extra
-        </Button>
+        {giveKindOf(person.stop?.kind ?? null) !== null && (
+          <Button className="h-12" onClick={onGive}>
+            {ar ? "منح المزيد" : "Give extra"}
+          </Button>
+        )}
         {person.askedAt && (
           <Button
             variant="outline"
@@ -250,15 +257,15 @@ function Panel({
             onClick={sayNo}
             disabled={saying}
           >
-            Say no
+            {ar ? "رفض الطلب" : "Say no"}
           </Button>
         )}
       </div>
       <div className="grid gap-3">
-        <Bar label="AI replies" used={person.used.replies} />
-        <Bar label="Computer time" used={person.used.computer} />
-        <Bar label="Files" used={person.used.files} />
-        <Bar label="App uses" used={person.used.apps} />
+        <Bar label={ar ? "ردود الذكاء الاصطناعي" : "AI replies"} used={person.used.replies} />
+        <Bar label={ar ? "وقت الكمبيوتر" : "Computer time"} used={person.used.computer} />
+        <Bar label={ar ? "الملفات" : "Files"} used={person.used.files} />
+        <Bar label={ar ? "استخدام التطبيقات" : "App uses"} used={person.used.apps} />
       </div>
       <div className="grid">
         <button type="button" className={actionRow} onClick={changeLimits}>
@@ -266,7 +273,7 @@ function Panel({
             className="h-4 w-4 text-primary"
             aria-hidden="true"
           />
-          <span className="flex-1">Change {first}’s limits</span>
+          <span className="flex-1">{ar ? `تغيير حدود ${first}` : `Change ${first}’s limits`}</span>
           <ChevronRight
             className="h-4 w-4 text-muted-foreground rtl:rotate-180"
             aria-hidden="true"
@@ -282,8 +289,8 @@ function Panel({
           <Gift className="h-4 w-4 text-primary" aria-hidden="true" />
           <span className="flex-1">
             {person.given.length === 0
-              ? "No extra given yet"
-              : `Extra given, ${person.given.length} ${person.given.length === 1 ? "time" : "times"}`}
+              ? (ar ? "لم تُمنح أي إضافة بعد" : "No extra given yet")
+              : ar ? `عدد الإضافات الممنوحة ${person.given.length}` : `Extra given, ${person.given.length} ${person.given.length === 1 ? "time" : "times"}`}
           </span>
           {person.given.length > 0 && (
             <ChevronDown
@@ -300,12 +307,12 @@ function Panel({
             {person.given.map((extra, index) => (
               <li key={extra.endKey ?? index} className="flex items-center justify-between gap-3">
                 <span>
-                  {extra.words}
-                  {extra.until && `, until ${endDayWords(extra.until)}`}
+                  {ar ? extra.wordsAr ?? extra.words : extra.words}
+                  {extra.until && (ar ? `، حتى ${endDayWords(extra.until, true)}` : `, until ${endDayWords(extra.until)}`)}
                 </span>
                 {extra.endKey && (
                   <Button variant="outline" className="h-9 shrink-0 px-3" disabled={ending} onClick={() => setEndAsked(extra)}>
-                    End it now
+                    {ar ? "إنهاء الآن" : "End it now"}
                   </Button>
                 )}
               </li>
@@ -314,7 +321,7 @@ function Panel({
         )}
         <Link className={actionRow} href={profile}>
           <ReceiptText className="h-4 w-4 text-primary" aria-hidden="true" />
-          <span className="flex-1">Billing and own keys</span>
+          <span className="flex-1">{ar ? "الفوترة والمفاتيح الخاصة" : "Billing and own keys"}</span>
           <ChevronRight
             className="h-4 w-4 text-muted-foreground rtl:rotate-180"
             aria-hidden="true"
@@ -322,18 +329,19 @@ function Panel({
         </Link>
       </div>
       <AlertDialog open={endAsked !== null} onOpenChange={(next) => !next && setEndAsked(null)}>
-        <AlertDialogContent className="w-[calc(100%-2rem)] rounded-[22px]">
+        <AlertDialogContent lang={lang} dir={dir} className="w-[calc(100%-2rem)] rounded-[22px]">
           <AlertDialogHeader className="text-start">
-            <AlertDialogTitle>End {first}’s extra now?</AlertDialogTitle>
+            <AlertDialogTitle>{ar ? `إنهاء إضافة ${first} الآن؟` : `End ${first}’s extra now?`}</AlertDialogTitle>
             <AlertDialogDescription>
-              {first} keeps what is already used. The rest of the {endAsked?.words} goes away today
-              {endAsked?.until ? ` instead of ${endDayWords(endAsked.until)}` : ""}.
+              {ar
+                ? `يحتفظ ${first} بما استُخدم. ينتهي الباقي من الإضافة (${endAsked?.wordsAr ?? endAsked?.words}) اليوم${endAsked?.until ? ` بدلًا من ${endDayWords(endAsked.until, true)}` : ""}.`
+                : `${first} keeps what is already used. The rest of the ${endAsked?.words} goes away today${endAsked?.until ? ` instead of ${endDayWords(endAsked.until)}` : ""}.`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter className="flex-row gap-3 sm:space-x-0">
-            <AlertDialogCancel className="mt-0 h-11 flex-1 rounded-full">Keep it</AlertDialogCancel>
+            <AlertDialogCancel className="mt-0 h-11 flex-1 rounded-full">{ar ? "الإبقاء عليها" : "Keep it"}</AlertDialogCancel>
             <AlertDialogAction className="h-11 flex-1 rounded-full" onClick={() => endExtra(endAsked?.endKey as string)}>
-              End it now
+              {ar ? "إنهاء الآن" : "End it now"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -353,6 +361,7 @@ function Panel({
 }
 
 export default function PeoplePage() {
+  const { ar, lang, dir } = useAdminLanguage();
   const replace = useReplacePage();
   const [tab, setTab] = useState<PeopleTab>("stopped");
   const [search, setSearch] = useState("");
@@ -425,9 +434,10 @@ export default function PeoplePage() {
     if (openNow.current) readPerson(openNow.current);
   };
 
-  if (giving && person) {
+  const kind = giveKindOf(person?.stop?.kind ?? null);
+  if (giving && person && kind !== null) {
     return (
-      <div className="mx-auto grid w-full max-w-xl gap-4">
+      <div lang={lang} dir={dir} className="mx-auto grid w-full max-w-xl gap-4">
         <Button
           variant="outline"
           className="h-11 justify-self-start px-4"
@@ -437,12 +447,12 @@ export default function PeoplePage() {
             className="me-1 h-4 w-4 rtl:rotate-180"
             aria-hidden="true"
           />
-          People
+          {ar ? "الأشخاص" : "People"}
         </Button>
         <GiveExtra
           key={form}
           person={person}
-          kind={giveKindOf(person.stop?.kind ?? null)}
+          kind={kind}
           onGiven={() => {
             if (formNow.current === form) setGiving(false);
             changed();
@@ -454,16 +464,16 @@ export default function PeoplePage() {
 
   const stopped = list?.counts.thisWeek ?? 0;
   return (
-    <div className="grid gap-4">
+    <div lang={lang} dir={dir} className="grid grid-cols-1 gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <PageHeader
           kind="people"
-          title="People"
+          title={ar ? "الأشخاص" : "People"}
           context={
             list
               ? stopped === 0
-                ? "Nobody was stopped by a limit this week"
-                : `${stopped} ${stopped === 1 ? "was" : "were"} stopped by a limit this week`
+                ? (ar ? "لم يتوقف أحد بسبب حدود الاستخدام هذا الأسبوع" : "Nobody was stopped by a limit this week")
+                : ar ? `عدد من توقفوا بسبب حدود الاستخدام هذا الأسبوع ${stopped}` : `${stopped} ${stopped === 1 ? "was" : "were"} stopped by a limit this week`
               : undefined
           }
         />
@@ -475,8 +485,8 @@ export default function PeoplePage() {
           <Input
             className="h-11 ps-9"
             type="search"
-            aria-label="Name or email"
-            placeholder="Name or email"
+            aria-label={ar ? "الاسم أو البريد الإلكتروني" : "Name or email"}
+            placeholder={ar ? "الاسم أو البريد الإلكتروني" : "Name or email"}
             value={search}
             onChange={(event) => {
               setSearch(event.target.value);
@@ -488,7 +498,7 @@ export default function PeoplePage() {
       </div>
       <div className="w-full sm:w-fit">
         <Segmented<PeopleTab>
-          aria-label="Which people"
+          aria-label={ar ? "عرض الأشخاص" : "Which people"}
           value={tab}
           onChange={(next) => {
             setTab(next);
@@ -497,42 +507,41 @@ export default function PeoplePage() {
           options={[
             {
               value: "stopped",
-              label: list
-                ? `Stopped by a limit ${list.counts.stopped}`
-                : "Stopped by a limit",
+              label: (ar ? "بلغوا الحدّ" : "Stopped by a limit") + (list ? ` ${list.counts.stopped}` : ""),
             },
             {
               value: "extra",
-              label: list ? `Has extra ${list.counts.extra}` : "Has extra",
+              label: (ar ? "لديهم إضافة" : "Has extra") + (list ? ` ${list.counts.extra}` : ""),
             },
-            { value: "everyone", label: "Everyone" },
+            { value: "everyone", label: ar ? "الجميع" : "Everyone" },
           ]}
         />
       </div>
       {failed && (
         <LoadError
-          label="Couldn’t load people."
+          label={ar ? "الأشخاص" : "Couldn’t load people."}
           retry={() => readList().then(showList)}
         />
       )}
-      {!failed && !list && <LoadingRows label="Loading people" rows={3} />}
+      {!failed && !list && <LoadingRows label={ar ? "الأشخاص" : "Loading people"} rows={3} />}
       {list && (
         <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,24rem)]">
           <div className={cn(card, "p-2", open && "hidden lg:block")}>
             {list.people.length === 0 ? (
               <p className="p-4 text-sm text-muted-foreground">
                 {search
-                  ? "Nobody by that name or email."
+                  ? (ar ? "لا أحد بهذا الاسم أو البريد الإلكتروني." : "Nobody by that name or email.")
                   : tab === "stopped"
-                    ? "Nobody was stopped."
+                    ? (ar ? "لم يتوقف أحد." : "Nobody was stopped.")
                     : tab === "extra"
-                      ? "Nobody has extra now."
-                      : "Nobody yet."}
+                      ? (ar ? "لا أحد لديه إضافة الآن." : "Nobody has extra now.")
+                      : (ar ? "لا أحد بعد." : "Nobody yet.")}
               </p>
             ) : (
               <ul className="grid gap-1">
                 {list.people.map((row) => (
                   <Row
+                    ar={ar}
                     key={row.id}
                     person={row}
                     selected={row.id === open}
@@ -543,7 +552,7 @@ export default function PeoplePage() {
             )}
             {list.more && (
               <p className="p-3 text-sm text-muted-foreground">
-                Search to find someone else.
+                {ar ? "ابحث للعثور على شخص آخر." : "Search to find someone else."}
               </p>
             )}
           </div>
@@ -561,7 +570,7 @@ export default function PeoplePage() {
                   className="me-1 h-4 w-4 rtl:rotate-180"
                   aria-hidden="true"
                 />
-                All people
+                {ar ? "كل الأشخاص" : "All people"}
               </Button>
               {person ? (
                 <Panel
@@ -575,9 +584,9 @@ export default function PeoplePage() {
                   onChanged={changed}
                 />
               ) : personFailed ? (
-                <LoadError label="this person" retry={() => readPerson(open)} />
+                <LoadError label={ar ? "بيانات هذا الشخص" : "this person"} retry={() => readPerson(open)} />
               ) : (
-                <LoadingRows label="Loading" rows={2} />
+                <LoadingRows label={ar ? "بيانات هذا الشخص" : "Loading"} rows={2} />
               )}
             </div>
           )}
