@@ -34,8 +34,8 @@ export function versionToShare(source: SharedState): number {
 }
 
 /**
- * The maker says "Keep it updated": the item takes that version now, through the same guards as any update, and follows from
- * then on. A guard that refuses leaves the item as it was, not following, and says why. Asking again changes nothing.
+ * The maker says "Keep it updated": an item that is behind takes that version now, through the same guards as any update, and
+ * one that holds it or a newer one stays as it is. Either way it follows each publish from then on. A guard that refuses leaves the item as it was, not following, and says why. Asking again changes nothing.
  */
 export async function followTeamCopy(itemId: string, person: Person, timeZone?: string, ctx?: Context): Promise<{ follows: true }> {
   const now = ctx?.now ?? new Date();
@@ -45,26 +45,42 @@ export async function followTeamCopy(itemId: string, person: Person, timeZone?: 
   if (await follows(item, who.id, now)) return { follows: true };
   const source = item.sourceArtifactId ? await prisma.artifact.findUnique({ where: { id: item.sourceArtifactId } }) : null;
   if (!source || source.ownerId !== who.id) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
-  const take = () => takeShared({ itemId: item.id, artifactId: source.id, person, timeZone }, ctx);
-  await take();
+  const taking = { itemId: item.id, artifactId: source.id, person, timeZone };
+  const asked = versionToShare(source);
+  // The tap never takes the Library back: its maker may have put a newer version there by hand than the one they have out
+  await takeShared(taking, ctx, { forwardOnly: true });
   await prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { followsSince: now } });
   // A publish that landed in between did not see this item as following: take it here. The yes stands whatever comes of it
-  await take().catch((error) => {
-    if (!(error instanceof ArtifactError)) Sentry.captureException(error, { tags: { area: 'library', route: 'followTeamCopy' } });
-  });
+  const after = await prisma.artifact.findUnique({ where: { id: source.id } });
+  if (after && versionToShare(after) !== asked) {
+    await takeShared(taking, ctx).catch((error) => {
+      if (!(error instanceof ArtifactError)) Sentry.captureException(error, { tags: { area: 'library', route: 'followTeamCopy' } });
+    });
+  }
   return { follows: true };
+}
+
+/** Which version of the original an item holds now, and under which of its own numbers. */
+async function heldBy(itemId: string): Promise<{ teamVersion: number; sourceVersion: number | null } | null> {
+  const item = await prisma.libraryItem.findUnique({ where: { id: itemId }, select: { latestVersion: true } });
+  if (!item) return null;
+  const version = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId, number: item.latestVersion } }, select: { sourceVersion: true } });
+  return { teamVersion: item.latestVersion, sourceVersion: version?.sourceVersion ?? null };
 }
 
 /**
  * Brings one item to the version its maker has out, never to one they have moved past: the write is made only while that is
- * still the version, and another try reads it again.
+ * still the version, and another try reads it again. `forwardOnly`: leave an item that holds that version or a newer one.
  */
-async function takeShared(input: { itemId: string; artifactId: string; person: Person; timeZone?: string }, ctx?: Context): Promise<void> {
+async function takeShared(input: { itemId: string; artifactId: string; person: Person; timeZone?: string }, ctx?: Context, options: { forwardOnly?: boolean } = {}): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     const source = await prisma.artifact.findUnique({ where: { id: input.artifactId } });
     if (!source) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
+    const version = versionToShare(source);
+    const held = options.forwardOnly ? await heldBy(input.itemId) : null;
+    if (held?.sourceVersion != null && held.sourceVersion >= version) return;
     try {
-      await updateTeamCopy({ itemId: input.itemId, person: input.person, version: versionToShare(source), timeZone: input.timeZone }, ctx, { stillShared: versionToShare });
+      await updateTeamCopy({ itemId: input.itemId, person: input.person, version, teamVersion: held?.teamVersion, timeZone: input.timeZone }, ctx, { stillShared: versionToShare });
       return;
     } catch (error) {
       const code = error instanceof ArtifactError ? error.code : undefined;
