@@ -12,6 +12,7 @@ import { acceptCheckResult, reconcileDiscover, setOnDiscover, type ItemRef } fro
 import { createBrick } from '@/lib/brick-create';
 import { deleteArtifact, openArtifact, openByLink } from '@/lib/artifact-service';
 import { POST as profileRoute } from '@/app/api/daily-publishing/profile/route';
+import { publicPins, savePin } from '@/lib/daily-publishing/read';
 import { acceptCollectionCheck, collectionCheckSubject, COLLECTION_SIZE, MAX_COLLECTIONS } from '@/lib/discover-collections';
 import { addressFrom, ensureMakerPage, handle, MAX_RESERVED_HANDLES, runMakerPageStep } from '@/lib/discover-makers';
 import { POST as collectionRoute } from '@/app/api/collections/route';
@@ -1611,6 +1612,50 @@ run('Discover collections and makers', () => {
     const guestView = (await answer(maker(get, null))).maker;
     expect(guestView.person).toBeUndefined();
     expect(guestView.bricks).toBeUndefined();
+  });
+
+  it('puts the creation pinned last at the top, and pins from before that was recorded after the others', async () => {
+    const owner = await makePerson('PinOrder');
+    const first = await page(owner);
+    const second = await page(owner);
+    const pin = (artifactId: string, why: string) => prisma.$transaction(tx => savePin(tx, owner.id, artifactId, 1, why));
+    const order = async () => (await pin(second, 'Two')).pins.map(one => one.artifactId);
+    await prisma.dailyPublisher.upsert({ where: { userId: owner.id }, create: { userId: owner.id, timeZone: 'UTC' }, update: {} });
+    await pin(first, 'One');
+    expect(await order()).toEqual([second, first]);
+    expect((await answer(maker({ action: 'yours' }, owner))).yours.items[0].id).toBe(second);
+    // Saving a pin's words again pins it anew
+    expect((await pin(first, 'One again')).pins.map(one => one.artifactId)).toEqual([first, second]);
+    expect((await answer(maker({ action: 'yours' }, owner))).yours.items[0].id).toBe(first);
+    await prisma.dailyProfilePin.update({ where: { userId_artifactId: { userId: owner.id, artifactId: first } }, data: { pinnedAt: null } });
+    expect((await prisma.$transaction(tx => publicPins(tx, owner.id))).pins.map(one => one.artifactId)).toEqual([second, first]);
+  });
+
+  it('shows every Brick a person has, and offers nobody to add across a block', async () => {
+    const owner = await makePerson('ManyOwner');
+    const visitor = await makePerson('ManyVisitor');
+    await page(owner);
+    await ensureMakerPage(owner.id);
+    const { handle: address } = await prisma.discoverMaker.findFirstOrThrow({ where: { userId: owner.id } });
+    const many = 31;
+    for (let n = 0; n < many; n++) {
+      const brick = await createBrick({ ownerId: owner.id, name: 'Helper ' + n, chatInstructions: 'Private text', hello: 'Hi' });
+      bots.push(brick.id);
+      // Each one met and written to by the visitor, so each may be seen by them
+      await prisma.brickMet.create({ data: { botId: brick.id, userId: visitor.id, metAt: new Date(), lastMetAt: new Date(), dmAt: new Date() } });
+    }
+    expect((await answer(maker({ action: 'yours' }, owner))).yours.bricks).toHaveLength(many);
+    const get = { action: 'get', handle: address };
+    const before = (await answer(maker(get, visitor))).maker;
+    expect(before.bricks).toHaveLength(many);
+    expect(before.person).toBe(owner.uuid);
+    for (const [blockerId, blockedId] of [[owner.id, visitor.id], [visitor.id, owner.id]]) {
+      await prisma.playerBlock.create({ data: { blockerId, blockedId } });
+      const across = (await answer(maker(get, visitor))).maker;
+      expect(across.person).toBeUndefined();
+      expect(across.bricks).toEqual([]);
+      await prisma.playerBlock.deleteMany({ where: { blockerId, blockedId } });
+    }
   });
 
   it('limits how many collections one member can make, but not another member or a curator', async () => {

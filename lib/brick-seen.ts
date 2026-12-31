@@ -13,9 +13,6 @@ import { has } from '@/lib/permissions';
  * opens a room: the Brick must be in a room this person may read, or they have met and may still write to it.
  */
 
-// GitHub's default page size for a list: https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api
-export const BRICKS_ON_A_PAGE = 30;
-
 export interface SeenBrick {
   id: string;
   name: string;
@@ -23,7 +20,8 @@ export interface SeenBrick {
   line?: string;
 }
 
-async function blocked(a: string, b: string): Promise<boolean> {
+/** Whether either of two people has blocked the other. */
+export async function blocked(a: string, b: string): Promise<boolean> {
   const [block, pair] = await Promise.all([
     prisma.playerBlock.findFirst({ where: { OR: [{ blockerId: a, blockedId: b }, { blockerId: b, blockedId: a }] }, select: { blockerId: true } }),
     prisma.friendship.findUnique({ where: { user1Id_user2Id: orderedPair(a, b) }, select: { status: true } }),
@@ -79,7 +77,6 @@ export async function bricksSeenBy(ownerId: string, viewerId: string): Promise<S
     where: { ownerId, roomId: null, deletedAt: null, ...(own ? {} : { enabled: true }) },
     select: { id: true, name: true, description: true, characterTextureId: true },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    take: BRICKS_ON_A_PAGE,
   });
   const out: SeenBrick[] = [];
   // One at a time: each answer reads several tables, and a page must not take every database connection

@@ -12,7 +12,7 @@ import { shownName } from './shown-name';
 import { NOT_SYSTEM_USER, NOT_SYSTEM_USER_SQL } from './system-user';
 import { webLinks } from './web-links';
 import { NAME_ON_PAGES_KEY } from './people-settings';
-import { bricksSeenBy } from './brick-seen';
+import { blocked, bricksSeenBy } from './brick-seen';
 import { yoursFor, YOURS_PAGE } from './discover-yours';
 
 // github.com/shinnn/github-username-regex documents GitHub's single internal
@@ -231,7 +231,9 @@ async function forViewer(userId: string, preview: boolean, viewer?: Viewer) {
   const other = !preview && account.id !== userId;
   // A stranger: an account id no row has, so only what anyone may see is let through
   const bricks = await bricksSeenBy(userId, preview ? '' : account.id);
-  const person = other ? (await prisma.user.findUnique({ where: { id: userId }, select: { uuid: true } }))?.uuid : undefined;
+  // Nobody is offered Message or Add friend across a block, whichever of the two made it
+  const person = other && !(await blocked(account.id, userId))
+    ? (await prisma.user.findUnique({ where: { id: userId }, select: { uuid: true } }))?.uuid : undefined;
   return { bricks, ...(person ? { person } : {}) };
 }
 
