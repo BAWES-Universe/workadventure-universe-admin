@@ -294,7 +294,31 @@ model Artifact {
   @@map("artifacts")
 }
 
+model PreviewJob {
+  target String
+  kind String
+  method Int
+  owner String
+  state String @default("waiting")
+  tries Int @default(0)
+  notBefore DateTime @default(now()) @map("not_before")
+  priority Int @default(1)
+  lease String?
+  leaseUntil DateTime? @map("lease_until")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([target, kind, method])
+  @@index([kind, state, priority, createdAt])
+  @@map("preview_jobs")
+}
+
 model ArtifactVersion {
+  line         String?
+  lineEdited   Boolean @default(false) @map("line_edited")
+  play         Json @default("[]")
+  pictures     Json @default("{}")
+  choice       String @default("auto")
+  blank        Boolean @default(false)
   id           String   @id @default(uuid())
   artifactId   String   @map("artifact_id")
   number       Int
@@ -419,6 +443,8 @@ model LibraryItem {
 // One version of a team copy: its own files in the bucket, at addresses that are never handed out (Orbit serves them for a
 // member, lib/library-service.ts), so a member who is removed cannot keep opening an old link.
 model LibraryItemVersion {
+  pictures      Json @default("{}")
+  line          String?
   id            String   @id @default(uuid())
   itemId        String   @map("item_id")
   number        Int
@@ -3474,6 +3500,8 @@ model BotFile {
   url       String?   @db.VarChar(2048)
   // The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender
   uploadProven Boolean @default(false) @map("upload_proven")
+  // Encrypted chat files and their copies stay on-device for previews.
+  fromEncryptedChat Boolean @default(false) @map("from_encrypted_chat")
   // One line about it, for the bot's notes and for search
   line      String?   @db.VarChar(300)
   // For a file a bot made: the tool it used and what it asked that tool for, so it can make one like it again
@@ -3509,6 +3537,7 @@ model BotFile {
   @@index([botId, personRef])
   @@index([expiresAt])
   @@index([fileId])
+  @@index([ownerId])
   @@map("bot_files")
 }
 
