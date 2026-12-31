@@ -1,6 +1,6 @@
 import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
-import { appKeyOf, brickOwnResearch, personOwnResearch } from '@/lib/instant/asker';
+import { appKeyOf, brickOwnResearch, personOwnResearch, teamAsker } from '@/lib/instant/asker';
 import { instantFundsAreWired } from '@/lib/instant/funds';
 import { getInstantLimits, getInstantPause } from '@/lib/instant/state';
 import { holdFor, instantAllowedArguments, instantAppOf, instantCatalog, missingInstantLimits, type InstantAppInfo } from '@/lib/instant/values';
@@ -137,19 +137,25 @@ function standingFor({ standing, covers }: ResearchCredit, tools: readonly Offer
   return { state: standing.notGiven ? 'not_given' : 'used_up', renewsAt: standing.notGiven ? null : (standing.renewsAt?.toISOString() ?? null) };
 }
 
-export async function offeredInstantTools(botId: string | null): Promise<InstantListing> {
+/** `team`: who asked in the Brick's team chat (the bot server's id for them), for the list that chat is offered. */
+export async function offeredInstantTools(botId: string | null, team: string | null = null): Promise<InstantListing> {
   // Only a person's own Brick runs Instant (no room, an owner, not deleted, switched on), exactly as the executor refuses everything else:
   // nothing is offered to any other bot, so a model is never invited to call what would only be refused
   const bot = botId ? await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true, enabled: true } }) : null;
   const ownerId = bot && bot.roomId === null && bot.deletedAt === null && bot.enabled && bot.ownerId ? bot.ownerId : null;
-  // A Brick's owner's own App of the same service is on for it: the Universe-paid one is not offered beside it
-  const own = botId && ownerId ? await brickOwnResearch(botId) : new Set<string>();
-  const offered = await instantToolsWhere((toolkit) => !!ownerId && !own.has(appKeyOf(toolkit)));
-  if (offered.tools.length === 0 || !ownerId) return offered;
+  // Who would pay: the Brick's owner, or whoever asked in its team chat
+  const payerId = !botId || !ownerId ? null : team !== null ? await teamAsker(botId, team) : ownerId;
+  // A Brick's owner's own App of the same service is on for it: the Universe-paid one is not offered beside it. A team chat uses
+  // nobody's own Apps
+  const own = botId && payerId && team === null ? await brickOwnResearch(botId) : new Set<string>();
+  const offered = await instantToolsWhere((toolkit) => !!payerId && !own.has(appKeyOf(toolkit)));
+  if (offered.tools.length === 0 || !payerId) return offered;
   // No credit that pays for even the cheapest run: nothing is offered (every search would be refused), and the Brick is told why, once
-  const research = await researchStanding(ownerId, offered.tools);
+  const research = await researchStanding(payerId, offered.tools);
   if (research) return { ...offered, tools: [], research };
-  const used = await appsUsedBy(ownerId);
+  // The line about their own free account is said once per App, in their own chat only: an account of theirs is not used in a team chat
+  if (team !== null) return offered;
+  const used = await appsUsedBy(payerId);
   return { ...offered, tools: offered.tools.map((tool) => ({ ...tool, firstUse: !used.has(tool.toolkit) })) };
 }
 
