@@ -5,10 +5,11 @@ import { recheckDelayMs } from '@/lib/discover';
 /**
  * The words organisers write on a Showcase (its introduction, and each collection's title and introduction) pass the same automatic
  * check as a public collection's words before anyone else sees them. What last passed stays on show while new words are checked.
- * The works need no check here: each is shown only while it is on Discover.
+ * The works need no check here: each is shown only while it is on Discover, or to the universe's members alone.
  *
  * A subject is "u:<universe>" for a Showcase's introduction and "g:<collection>" for a collection. Words are asked about only while
- * the Showcase is open in a public universe: nobody else can see them otherwise.
+ * the Showcase is open and people outside the universe could see them: a public universe's introduction, and an "Anyone"
+ * collection, in a private universe too. Words only members see are never sent anywhere.
  */
 type Tx = Prisma.TransactionClient;
 type State = 'checking' | 'needs_changes' | 'cant_verify';
@@ -29,8 +30,7 @@ async function read(tx: Tx, ref: string, hold = false): Promise<Row | null> {
     : Prisma.sql`SELECT w.title, w.intro, w.shown_title AS "shownTitle", w.shown_intro AS "shownIntro", w.words_state AS state,
         w.words_revision AS revision
       FROM showcase_collections w JOIN showcases s ON s.universe_id = w.universe_id AND s.closed_at IS NULL
-      JOIN universes u ON u.id = w.universe_id AND u.is_public
-      WHERE w.id = ${id} ${lock}`);
+      WHERE w.id = ${id} AND w.audience = 'anyone' ${lock}`);
   return row ?? null;
 }
 
@@ -65,11 +65,13 @@ export async function acceptShowcaseWords(tx: Tx, ref: string, revision: number,
 export async function pendingShowcaseWords(limit: number, after?: string): Promise<string[]> {
   const rows = await prisma.$queryRaw<{ ref: string }[]>(Prisma.sql`
     SELECT ref FROM (
-      SELECT 'u:' || universe_id AS ref, universe_id FROM showcases WHERE words_state = 'checking' AND closed_at IS NULL
+      SELECT 'u:' || s.universe_id AS ref FROM showcases s JOIN universes u ON u.id = s.universe_id AND u.is_public
+        WHERE s.words_state = 'checking' AND s.closed_at IS NULL
       UNION ALL
-      SELECT 'g:' || c.id, c.universe_id FROM showcase_collections c
-        JOIN showcases s ON s.universe_id = c.universe_id AND s.closed_at IS NULL WHERE c.words_state = 'checking'
-    ) waiting JOIN universes u ON u.id = waiting.universe_id AND u.is_public
+      SELECT 'g:' || c.id FROM showcase_collections c
+        JOIN showcases s ON s.universe_id = c.universe_id AND s.closed_at IS NULL
+        WHERE c.words_state = 'checking' AND c.audience = 'anyone'
+    ) waiting
     ${after ? Prisma.sql`WHERE ref > ${after}` : Prisma.empty}
     ORDER BY ref LIMIT ${limit}`);
   return rows.map(row => row.ref);
@@ -85,7 +87,7 @@ export async function recheckShowcaseWords(limit: number, allowed: (ref: string)
       SELECT 'u:' || universe_id AS ref, words_revision AS revision, words_updated_at AS "updatedAt" FROM showcases
         WHERE words_state = 'cant_verify'
       UNION ALL
-      SELECT 'g:' || id, words_revision, words_updated_at FROM showcase_collections WHERE words_state = 'cant_verify'
+      SELECT 'g:' || id, words_revision, words_updated_at FROM showcase_collections WHERE words_state = 'cant_verify' AND audience = 'anyone'
     ) failed
     ${after ? Prisma.sql`WHERE ref > ${after}` : Prisma.empty}
     ORDER BY ref LIMIT ${limit}`);

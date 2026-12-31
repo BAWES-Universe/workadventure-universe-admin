@@ -3,7 +3,8 @@ import { coverImage } from '@/lib/discover-cover-image';
 
 async function shown(page: ShowcaseAddress) {
   const { view, collection, items } = await publicShowcase(page);
-  return { title: collection?.title ?? view.universeName, items };
+  // A private universe's "Anyone" collection has no view, only its own title
+  return { title: collection?.title ?? view!.universeName, items };
 }
 
 /** The four covers a shared Showcase or collection link previews with. Only while it is open to anyone, asked again after drawing. */
