@@ -46,8 +46,8 @@ import {
   takeBackReportNote,
   withdrawUndelivered,
 } from '@/lib/brick-reports';
-import { claimFixNotice, LIVE_HOLD_MS, NOTICE_HOLD_MS } from '@/lib/report-delivery';
-import { DETAILS_KEPT_DAYS, forgetOldDetails, sweepReports } from '@/lib/report-triage';
+import { acknowledgeFix, claimFixNotice, LIVE_HOLD_MS, NOTICE_HOLD_MS } from '@/lib/report-delivery';
+import { DETAILS_KEPT_DAYS, forgetOldDetails, markOrbitFixesLive, ORBIT_HOLD_MS, sweepReports } from '@/lib/report-triage';
 import { POST as sendNote } from '@/app/api/bricks/reports/route';
 import { POST as takeBack } from '@/app/api/me/brick-reports/take-back/route';
 import { POST as addWords } from '@/app/api/me/brick-reports/words/route';
@@ -1247,6 +1247,16 @@ run('Brick reports', () => {
       const late = await post({ title: draft.title, body: draft.body });
       expect(late.status).toBe(409);
       expect(await late.json()).toEqual({ error: 'moved', issue });
+      // Pressed on the page of a report grouped into it: the issue is linked to the problem it was written from
+      await setReportState(problemId, 'new');
+      const grouped = await problemOf((await send(note(brick, 'groupedhere', { area: 'apps', failure: 'timed_out' }))).json.id);
+      expect(await moveProblem(grouped, { to: 'same_as', other: problemId }, boss)).toBe(true);
+      const whole = issuePreview((await reportProblem(problemId))!);
+      api.mockImplementation((async (_token: string, path: string, init?: { method?: string }) => ok(init?.method === 'POST' ? { html_url: issue } : path.startsWith('/search/') ? none : [])) as never);
+      const onGrouped = await openIssue(request(`/api/admin/brick-reports/${grouped}/issue`, { method: 'POST', body: { title: whole.title, body: whole.body } }), params({ id: grouped }));
+      expect(onGrouped.status).toBe(200);
+      expect(await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: problemId } })).toMatchObject({ state: 'working', issue });
+      expect(await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: grouped } })).toMatchObject({ state: 'same_as', sameAsId: problemId });
     } finally {
       await prisma.appCatalogEntry.deleteMany({ where: { key } });
       api.mockReset();
@@ -1316,6 +1326,53 @@ run('Brick reports', () => {
     expect(await reportProblem(other)).toMatchObject({ id: other, state: 'new', times: 2 });
   });
 
+  it('Undo brings back what was grouped along with it, and one that was being worked on still is', async () => {
+    const [brick] = await freshPair();
+    const make = async (step: string) => problemOf((await send(note(brick, step))).json.id);
+    const [first, second, third, last] = [await make('chain_a'), await make('chain_b'), await make('chain_c'), await make('chain_d')];
+    const where = async (id: string) => prisma.brickReportProblem.findUniqueOrThrow({ where: { id }, select: { state: true, sameAsId: true, onItId: true } });
+    // first into second, second (being worked on) into third, third into last: everything is counted on last
+    expect(await moveProblem(first, { to: 'same_as', other: second }, boss)).toBe(true);
+    expect(await moveProblem(second, { to: 'working' }, boss)).toBe(true);
+    expect(await moveProblem(second, { to: 'same_as', other: third }, boss)).toBe(true);
+    expect(await moveProblem(third, { to: 'same_as', other: last }, boss)).toBe(true);
+    expect(await where(first)).toMatchObject({ sameAsId: last });
+    // Undo of second takes first back with it, and leaves third where it is
+    expect(await patcher(second)({ state: 'new' })).toBe(200);
+    expect(await where(second)).toEqual({ state: 'working', sameAsId: null, onItId: boss });
+    expect(await where(first)).toMatchObject({ state: 'same_as', sameAsId: second });
+    expect(await where(third)).toMatchObject({ state: 'same_as', sameAsId: last });
+    expect((await reportProblem(second))!.times).toBe(2);
+    expect((await reportProblem(last))!.times).toBe(2);
+    // And then of first alone, which was New
+    expect(await patcher(first)({ state: 'new' })).toBe(200);
+    expect(await where(first)).toEqual({ state: 'new', sameAsId: null, onItId: null });
+  });
+
+  it('a report grouped into a live fix just now waits the hour before its owner is told, and Undo in that time stops it', async () => {
+    const [brick] = await freshPair();
+    await prisma.user.update({ where: { id: sara }, data: { matrixChatId: '@fixture:example.invalid' } });
+    const fixed = await problemOf((await send(note(brick, 'holdfix', { personKey: `person:sara-${tag}` }))).json.id);
+    expect(await moveProblem(fixed, { to: 'fixed', by: 'setting' }, boss)).toBe(true);
+    await anHourOn(fixed);
+    // The owner of the fixed one is told first, and has it
+    const claimAll = async () => {
+      const given: string[] = [];
+      for (let notice = await claimFixNotice('v0.0.1', new Date(), true); notice; notice = await claimFixNotice('v0.0.1', new Date(), true)) given.push(notice.botId);
+      return given;
+    };
+    expect(await claimAll()).toContain(brick);
+    const [, omarBrick] = await freshPair();
+    await prisma.user.update({ where: { id: omar }, data: { matrixChatId: '@fixture:omar.invalid' } });
+    const grouped = await problemOf((await send(note(omarBrick, 'holdgroup', { personKey: `person:omar-${tag}` }))).json.id);
+    expect(await moveProblem(grouped, { to: 'same_as', other: fixed }, boss)).toBe(true);
+    expect(await claimAll()).not.toContain(omarBrick);
+    await prisma.brickReportProblem.update({ where: { id: grouped }, data: { stateAt: new Date(Date.now() - NOTICE_HOLD_MS - 1000) } });
+    expect(await claimAll()).toContain(omarBrick);
+    // Not left for the tests after this one to be offered
+    await prisma.brickReportProblem.update({ where: { id: fixed }, data: { state: 'quiet' } });
+  });
+
   it('keeps every answer to “the same problem?”: grouped, or not asked again', async () => {
     const [saraBrick, omarBrick] = await freshPair();
     const make = async (step: string) => {
@@ -1371,6 +1428,57 @@ run('Brick reports', () => {
     await claim('?states=2');
     expect(await prisma.brickReportGame.findUniqueOrThrow({ where: { id: 'first:v0.0.1' } })).toEqual(first);
     await prisma.brickReportNotice.delete({ where: { key: notice.key } });
+  });
+
+  it('a rolled back Orbit fix stops reading Fixed and holds its notice, one older copy changes nothing, and a re-release brings it back', async () => {
+    const [brick] = await freshPair();
+    await prisma.user.update({ where: { id: sara }, data: { matrixChatId: '@fixture:example.invalid' } });
+    const sent = await send(note(brick, 'rolled', { personKey: 'person:sara-' + tag }));
+    const problemId = await problemOf(sent.json.id);
+    const before = process.env.RELEASE_VERSION;
+    const runs = (version: string) => { process.env.RELEASE_VERSION = version; };
+    const liveAt = async () => (await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: problemId }, select: { liveAt: true } })).liveAt;
+    const later = (ms: number) => new Date(Date.now() + ms);
+    try {
+      runs('v0.9.2');
+      expect(await patcher(problemId)({ state: 'fixed', by: 'orbit', release: 'v0.9.2', since: (await reportProblem(problemId))!.stateAt })).toBe(200);
+      await anHourOn(problemId);
+      expect(await statusOf(sent)).toBe('fixed');
+      // An older copy beside a newer one, during a rollout: nothing changes
+      runs('v0.9.1');
+      await markOrbitFixesLive(new Date());
+      expect(await liveAt()).not.toBeNull();
+      // And it never gives the notice itself
+      for (let other = await claimFixNotice('v0.0.1', new Date(), true); other; other = await claimFixNotice('v0.0.1', new Date(), true)) expect(other.botId).not.toBe(brick);
+      // Rolled back: no copy that has it has said so for the whole hold
+      await markOrbitFixesLive(later(ORBIT_HOLD_MS + 60_000));
+      expect(await liveAt()).toBeNull();
+      expect(await statusOf(sent)).toBe('working');
+      // The closing decision stays as history; only the live mark goes
+      expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', release: 'v0.9.2', fixKind: 'orbit', live: false, tab: 'working' });
+      // Released again: Fixed again, and the notice goes once
+      runs('v0.9.3');
+      const again = later(ORBIT_HOLD_MS + 120_000);
+      // Other tests' fixes may be offered first: each claim holds one, so the next call gives the next
+      let notice = await claimFixNotice('v0.0.1', again, true);
+      while (notice && notice.botId !== brick) notice = await claimFixNotice('v0.0.1', again, true);
+      expect(notice).toMatchObject({ botId: brick, release: 'v0.9.2' });
+      expect(await statusOf(sent)).toBe('fixed');
+      // Once the chat has it, another rollback and release never sends it again
+      await acknowledgeFix(notice!.key);
+      runs('v0.9.1');
+      await markOrbitFixesLive(later(3 * ORBIT_HOLD_MS));
+      expect(await statusOf(sent)).toBe('working');
+      runs('v0.9.3');
+      const after = later(4 * ORBIT_HOLD_MS);
+      for (let other = await claimFixNotice('v0.0.1', after, true); other; other = await claimFixNotice('v0.0.1', after, true)) expect(other.key).not.toBe(notice!.key);
+      expect(await statusOf(sent)).toBe('fixed');
+      await prisma.brickReportNotice.delete({ where: { key: notice!.key } });
+    } finally {
+      if (before === undefined) delete process.env.RELEASE_VERSION;
+      else process.env.RELEASE_VERSION = before;
+      await prisma.brickReportProblem.update({ where: { id: problemId }, data: { state: 'quiet' } });
+    }
   });
 
   it('an idea that was built reads Built where the game has the line', async () => {
