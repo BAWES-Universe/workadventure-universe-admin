@@ -144,7 +144,7 @@ function holdsSecret(source: string, { code = false } = {}): boolean {
   let open: Lexical = '';
   for (let from = 0; ; ) {
     const end = Math.min(text.length, from + MAX_TEXT_CHARS);
-    if (blocksSharing(findInText(text.slice(from, end), 'published', { code, open }))) return true;
+    if (blocksSharing(findInText(text.slice(from, end), 'published', { code, open, secretsOnly: true }))) return true;
     if (end === text.length) return false;
     const next = end - SCAN_OVERLAP;
     const space = Math.max(text.lastIndexOf(' ', next), text.lastIndexOf('\n', next));
