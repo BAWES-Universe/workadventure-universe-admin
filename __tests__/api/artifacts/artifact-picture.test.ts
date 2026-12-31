@@ -284,17 +284,25 @@ describe('the picture of a page', () => {
       let now = 0;
       const drawn: string[] = [];
       const resized: (() => void)[] = [];
-      // As a browser does: a frame asked for while one is drawn comes after it
-      const waiting: (() => string)[] = [];
-      let drawing = false;
-      const window: Record<string, unknown> = {
-        requestAnimationFrame: (draw: () => string) => {
-          waiting.push(draw);
-          if (drawing) return;
-          drawing = true;
-          while (waiting.length) drawn.push(waiting.shift()!());
-          drawing = false;
+      // As a browser does: a frame has a number above zero, can be taken back, and comes after the one that asked for it
+      const waiting = new Map<number, () => string>();
+      let last = 0;
+      const window = {
+        requestAnimationFrame: (draw: () => string): number => {
+          waiting.set(++last, draw);
+          return last;
         },
+        cancelAnimationFrame: (frame: number): void => void waiting.delete(frame),
+      };
+      let drawing = false;
+      const flush = () => {
+        if (drawing) return;
+        drawing = true;
+        for (const [frame, draw] of waiting) {
+          waiting.delete(frame);
+          drawn.push(draw());
+        }
+        drawing = false;
       };
       const context = {
         window,
@@ -312,9 +320,18 @@ describe('the picture of a page', () => {
           now = at;
           return runInNewContext(captureSettings(kind, 'card', false).waitForExpression, context);
         },
-        frame: (name: string) => (window.requestAnimationFrame as (draw: () => string) => unknown)(() => name),
-        ask: (draw: () => string) => (window.requestAnimationFrame as (draw: () => string) => unknown)(draw),
-        resize: () => resized.forEach((then) => then()),
+        ask: (draw: () => string) => {
+          const frame = window.requestAnimationFrame(draw);
+          flush();
+          return frame;
+        },
+        cancel: (frame: number) => window.cancelAnimationFrame(frame),
+        /** What else the page does at a resize comes before the frames it lets go. */
+        resize: (meanwhile = () => {}) => {
+          resized.forEach((then) => then());
+          meanwhile();
+          flush();
+        },
       };
     }
     // Gotenberg 8 puts the page it is sent under a random name, whatever it was called
@@ -332,14 +349,14 @@ describe('the picture of a page', () => {
     it('lets a scene draw until then, and after that only once for each time the picture is resized', () => {
       const shown = page(RENAMED);
       shown.ready(0);
-      shown.frame('early');
+      shown.ask(() => 'early');
       shown.ready(2600);
-      shown.frame('late');
+      shown.ask(() => 'late');
       expect(shown.drawn).toEqual(['early']);
       shown.resize();
       shown.resize();
       expect(shown.drawn).toEqual(['early', 'late']);
-      shown.frame('later');
+      shown.ask(() => 'later');
       shown.resize();
       expect(shown.drawn).toEqual(['early', 'late', 'later']);
     });
@@ -357,6 +374,16 @@ describe('the picture of a page', () => {
       expect(shown.drawn).toEqual([]);
       shown.resize();
       expect(shown.drawn).toEqual(['first', 'second']);
+    });
+    it('never draws a frame the page took back, whether it was still held or already let go', () => {
+      const shown = page(RENAMED);
+      shown.ready(0);
+      shown.ready(2600);
+      const [held, given, kept] = ['held', 'given', 'kept'].map((name) => shown.ask(() => name));
+      expect(new Set([held, given, kept]).size).toBe(3);
+      shown.cancel(held);
+      shown.resize(() => shown.cancel(given));
+      expect(shown.drawn).toEqual(['kept']);
     });
   });
   it('pictures a document without the script that reports its height, which would never let it be still', () => {

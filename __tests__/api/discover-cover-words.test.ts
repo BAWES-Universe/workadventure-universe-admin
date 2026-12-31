@@ -4,7 +4,7 @@ jest.mock('@/lib/artifact-service', () => ({ openByLink: jest.fn() }));
 jest.mock('@/lib/discover-browse', () => ({ discoverDetail: jest.fn() }));
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import sharp from 'sharp';
-import { fallback } from '@/lib/discover-cover-image';
+import { fallback, UNWRITTEN } from '@/lib/discover-cover-image';
 
 /** Where there is ink: the box around the words, or null for bare paper. */
 async function ink(title: string, line?: string) {
@@ -23,6 +23,11 @@ it('writes the title from the left, an Arabic one from the right, and leaves out
   expect(await ink('🎆 Tea')).toEqual(await ink('Tea'));
   expect(await ink('🎆')).toBeNull();
   expect(await ink('Tea & <b>')).not.toBeNull();
+});
+
+it('keeps the signs it has letters for, and the ones that hold an Arabic or Persian word together', () => {
+  for (const title of ['20°C', '2×3 ÷ 4 ±1', 'Tea™ © ®', 'مـــرحبا', 'می\u200Cخواهم']) expect(title.replace(UNWRITTEN, ' ')).toBe(title);
+  expect('👩\u200D🚀 日本 Tea ❤\uFE0F'.replace(UNWRITTEN, ' ').trim()).toBe('Tea');
 });
 
 it('breaks a word too long for one line, rather than failing to draw the cover', async () => {

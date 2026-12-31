@@ -67,13 +67,20 @@ export function captureSettings(kind: ArtifactKind, size: PictureSize, retry: bo
         new MutationObserver(() => { window.__stillSince = performance.now() })
           .observe(document, { childList:true, subtree:true, characterData:true, attributes:true });
         const next = window.requestAnimationFrame.bind(window);
-        const held = [];
-        let released = false;
-        window.requestAnimationFrame = (draw) => (released || performance.now() < ${wait} ? next(draw) : (held.push(draw), 0));
-        addEventListener('resize', () => held.splice(0).forEach((draw) => next((at) => {
-          released = true;
-          try { return draw(at); } finally { released = false; }
-        })));
+        const stop = window.cancelAnimationFrame.bind(window);
+        // A held frame has a number of its own, below zero as no browser's is, and the page can take it back, let go or not
+        const held = new Map(), given = new Map();
+        let last = 0, released = false;
+        window.requestAnimationFrame = (draw) => (released || performance.now() < ${wait} ? next(draw) : (held.set(--last, draw), last));
+        window.cancelAnimationFrame = (frame) => { if (!held.delete(frame)) stop(given.get(frame) ?? frame); };
+        addEventListener('resize', () => [...held].forEach(([frame, draw]) => {
+          held.delete(frame);
+          given.set(frame, next((at) => {
+            given.delete(frame);
+            released = true;
+            try { return draw(at); } finally { released = false; }
+          }));
+        }));
       }
       return performance.now() >= ${wait} && ${ready};
     })()`,
