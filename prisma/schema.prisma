@@ -41,6 +41,8 @@ model User {
   following         Follow[]          @relation("Following")
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
+  friendOffers BrickFriendOffer[] @relation("FriendOfferOwner")
+  friendOffersTo BrickFriendOffer[] @relation("FriendOfferTo")
   brickConnections1 BrickConnection[] @relation("BrickConnectionUser1")
   brickConnections2 BrickConnection[] @relation("BrickConnectionUser2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
@@ -1272,6 +1274,7 @@ model Bot {
   voiceReplyUses VoiceReplyUse[]
   voiceListenUses VoiceListenUse[]
   defaultBrickOf  DefaultBrick?
+  friendOffers BrickFriendOffer[]
   friendConnections1 BrickConnection[] @relation("BrickConnectionBrick1")
   friendConnections2 BrickConnection[] @relation("BrickConnectionBrick2")
   visit           BrickVisit?
@@ -5864,6 +5867,8 @@ model DiscoverCase {
 // invitation or connection holds the pair's unique key. The recipient's suggested
 // Brick is provisional until acceptance. A refusal is private until the usual deadline.
 model BrickConnection {
+  asks BrickFriendAsk[]
+  notices BrickFriendNotice[]
   id            String    @id @default(uuid())
   user1Id       String    @map("user1_id")
   user2Id       String    @map("user2_id")
@@ -5892,6 +5897,88 @@ model BrickConnection {
   @@index([brick1Id])
   @@index([brick2Id])
   @@map("brick_connections")
+}
+
+// A suggestion in the speaker's private DM. A worker can propose, never consent.
+model BrickFriendOffer {
+  id         String   @id @default(uuid())
+  ownerId    String   @map("owner_id")
+  friendId   String   @map("friend_id")
+  brickId    String   @map("brick_id")
+  roomId     String   @map("room_id")
+  eventId    String   @map("event_id")
+  question   String   @db.VarChar(300)
+  createdAt  DateTime @default(now()) @map("created_at")
+  expiresAt  DateTime @map("expires_at")
+  dismissed  Boolean  @default(false)
+
+  owner   User @relation("FriendOfferOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  friend  User @relation("FriendOfferTo", fields: [friendId], references: [id], onDelete: Cascade)
+  brick   Bot @relation(fields: [brickId], references: [id], onDelete: Cascade)
+  notices BrickFriendNotice[]
+
+  @@unique([ownerId, eventId])
+  @@index([friendId])
+  @@index([brickId])
+  @@map("brick_friend_offers")
+}
+
+// An unanswered row holds the pair even when its recipient has privately declined.
+// The public projection never serializes this row or a revision time.
+model BrickFriendAsk {
+  id             String    @id @default(uuid())
+  connectionId   String    @map("connection_id")
+  askerId        String    @map("asker_id")
+  requestKey     String    @map("request_key")
+  openKey        String?   @unique @map("open_key")
+  question       String    @db.VarChar(300)
+  rev1           Int
+  rev2           Int
+  createdAt      DateTime  @default(now()) @map("created_at")
+  expiresAt      DateTime  @map("expires_at")
+  quiet          Boolean   @default(false)
+  stoppedAt      DateTime? @map("stopped_at")
+  topic          String?
+  category       String?
+  draft          String?
+  digest         String?
+  revision       Int       @default(0)
+  calendarSeal   String?   @map("calendar_seal")
+  answer         String?
+  sentAt         DateTime? @map("sent_at")
+  automatic      Boolean   @default(false)
+  remembered     Boolean   @default(false)
+
+  connection BrickConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  notices BrickFriendNotice[]
+
+  @@unique([askerId, requestKey])
+  @@index([connectionId, createdAt])
+  @@map("brick_friend_asks")
+}
+
+// The immutable id doubles as the Matrix transaction id. Notices only carry a pointer.
+model BrickFriendNotice {
+  id            String    @id @default(uuid())
+  offerId       String?   @map("offer_id")
+  connectionId  String?   @map("connection_id")
+  askId         String?   @map("ask_id")
+  kind          String
+  dueAt         DateTime  @default(now()) @map("due_at")
+  lease         String?
+  leaseUntil    DateTime? @map("lease_until")
+  doneAt        DateTime? @map("done_at")
+  eventId       String?   @map("event_id")
+
+  offer      BrickFriendOffer? @relation(fields: [offerId], references: [id], onDelete: Cascade)
+  connection BrickConnection? @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  ask        BrickFriendAsk? @relation(fields: [askId], references: [id], onDelete: Cascade)
+
+  @@unique([offerId, kind])
+  @@unique([connectionId, kind])
+  @@unique([askId, kind])
+  @@index([doneAt, dueAt])
+  @@map("brick_friend_notices")
 }
 
 // A small handheld device a person linked to their own account (device link contract: Orbit's records, never the
