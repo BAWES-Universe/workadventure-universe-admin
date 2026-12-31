@@ -3,7 +3,7 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within, cleanup } from '@testing-library/react';
 
-/** The Costs page (game #1999): what Universe AI costs us, from the meter's books, in the words the mock uses. */
+/** The detail behind the Budget page's "By person, Brick and day" (game #1999, the former Costs page): what Universe AI costs us, from the meter's books. */
 
 const fetchMock = jest.fn();
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
@@ -11,7 +11,7 @@ const replace = jest.fn();
 jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace }));
 jest.mock('next/link', () => ({ __esModule: true, default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => <a href={href} {...rest}>{children}</a> }));
 
-import CostsPage from '@/app/admin/ai-providers/costs/page';
+import { CostsDetail as CostsPage } from '@/app/admin/components/costs-detail';
 import type { CostsReport } from '@/lib/meter-costs';
 
 // A day at midday where the reader is: it shows as that day in any time zone (the page shows days in the reader's own time)
@@ -122,7 +122,8 @@ describe('the Costs page', () => {
   });
 
   it('never calls an ask computer time when the answer does not say what was asked for', async () => {
-    const { category: _category, ...row } = report().asked[0] as CostsReport['asked'][number] & { category?: string };
+    const row = { ...report().asked[0] };
+    delete row.category;
     answer(report({ asked: [row] }));
     render(<CostsPage />);
     const asked = await screen.findByTestId('costs-asked');
@@ -303,4 +304,22 @@ it('separates Apps from computer requests and names the asking Brick only on its
   expect(panel.textContent).not.toContain('for you');
   expect(panel.textContent).toContain('Computer time is used up for this month');
   expect(panel.textContent?.match(/Asked by/g)).toHaveLength(1);
+});
+
+it('keeps tasks and Drive requests distinct in the Arabic cost details', async () => {
+  const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
+  try {
+    const person = { personId: 'a', name: 'سارة', askedAt: TODAY.toISOString(), woka: [] };
+    answer(report({ asked: [{ ...person, category: 'tasks' }, { ...person, category: 'storage' }] }));
+    render(<CostsPage />);
+    const asked = await screen.findByTestId('costs-asked');
+    expect(screen.getByTestId('costs-page').getAttribute('dir')).toBe('rtl');
+    expect(asked.textContent).toContain('نفدت ردود Universe AI للأهداف والمهام مؤقتًا');
+    expect(asked.textContent).toContain('طلب مساحة إضافية في Drive');
+    expect(asked.textContent).not.toContain('نفد وقت الكمبيوتر');
+    expect(screen.getByTestId('costs-goes-voice').textContent).toContain('مرات استخدام بلا سعر حتى الآن 3');
+    expect(screen.getByTestId('costs-goes-computers').textContent).toContain('لم تتوفر حصيلتنا بعد');
+  } finally {
+    language.mockRestore();
+  }
 });

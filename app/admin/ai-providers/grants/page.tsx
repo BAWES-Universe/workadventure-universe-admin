@@ -4,6 +4,7 @@
 // The super admin sets each default (amount, how often, who), the exceptions for people or a universe, and gifts. All amounts are
 // typed by the super admin: nothing here has a built-in value. Nothing needs a payment gateway.
 
+import { useAdminLanguage } from '../../use-admin-language';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Gift, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -54,6 +55,7 @@ const faces = (audience: ExceptionView['audience']) =>
 type Sheet = { kind: 'ai' } | { kind: 'default'; category: MoneyCategory } | { kind: 'exception'; editing: ExceptionView | null } | { kind: 'gift' } | null;
 
 export default function GrantsPage() {
+  const { ar } = useAdminLanguage();
   const replacePage = useReplacePage();
   const { addToast } = useToast();
   const [overview, setOverview] = useState<GrantsOverview | null>(null);
@@ -273,7 +275,7 @@ export default function GrantsPage() {
               </Button>
             </div>
             <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-              A gift is a one-time extra with an end date. Separate gifts add up. When someone’s credit runs out, they can ask for more, and it shows on the Costs page under “Asked for more”.
+              {ar ? 'الهدية إضافة لمرة واحدة بتاريخ انتهاء. تتراكم الهدايا المنفصلة. عند نفاد رصيد شخص يمكنه طلب المزيد، ويظهر طلبه في صفحة الميزانية ضمن «طلبات المزيد».' : 'A gift is a one-time extra with an end date. Separate gifts add up. When someone’s credit runs out, they can ask for more, and it shows on the Budget page under “Asked for more”.'}
             </p>
           </section>
         </>

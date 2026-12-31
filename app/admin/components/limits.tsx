@@ -105,6 +105,8 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
     <button
       type="button"
       onClick={onOpen}
+      // The Budget page links straight to a row
+      id={`limit-${limit.id}`}
       data-testid={`limit-${limit.id}`}
       className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-start transition-colors hover:border-foreground/20"
     >
@@ -1833,6 +1835,18 @@ export function UniverseAiLimits() {
     loadInstant();
     loadCodeJobs();
   }, []);
+
+  // A link to one limit (the Budget page's rows) lands on it once it has been read
+  const landed = useRef(false);
+  useEffect(() => {
+    const id = window.location.hash.slice(1);
+    if (landed.current || !id.startsWith('limit-')) return;
+    const row = document.getElementById(id);
+    if (!row) return;
+    landed.current = true;
+    row.scrollIntoView?.({ block: 'center' });
+    row.focus({ preventScroll: true });
+  });
 
   // One save of the meter settings at a time, in the order they were made: each answers with all of them, so an older answer arriving
   // last would put old figures back on screen

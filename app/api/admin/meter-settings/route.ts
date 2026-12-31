@@ -4,6 +4,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { getMeterSettingsStrict, saveMeterSettings } from '@/lib/meter';
 import { METER_RANGES, checkMeterSettings, missingSettings } from '@/lib/meter-values';
 import { rolloutThisMonth } from '@/lib/credit-funding';
+import { checkAfterSave } from '@/lib/budget/check';
 
 /** This month against the rollout budget, for its row; null when it cannot be read (the row then says nothing about it). */
 async function rollout() {
@@ -49,6 +50,8 @@ export async function PATCH(request: NextRequest) {
   if (!checked.ok) return NextResponse.json({ error: checked.error }, { status: 400 });
   try {
     const settings = await saveMeterSettings(checked.value, user.id);
+    // A raised or lowered limit is warned about (or no longer) now, not at the next quarter hour
+    await checkAfterSave();
     return NextResponse.json({ settings, missing: missingSettings(settings), ranges: METER_RANGES, rollout: await rollout() });
   } catch (error) {
     console.error('[Meter] Could not save the settings:', error);
