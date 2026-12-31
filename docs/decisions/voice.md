@@ -18,8 +18,8 @@ deploys no service. The address is held to the rules for any address a person ty
 addresses, the connection going to the address that was checked, never a private network or a company in the list. No redirects, personal keys,
 content logging, second route or cross-route retries.
 
-There is no per-Brick setting: while a model is in use, a line spoken to any Brick in a group is checked for being
-meant for it. The bot server reads that as `sideTalkCheck` from `GET /api/bots/:id/voice/active` and only then calls `POST /api/voice/addressed`.
+There is no per-Brick setting: while a model is in use, a line spoken to any Brick is checked for being meant for it,
+also when its speaker is the only player: others in the same room or car can be heard through one microphone. The bot server reads that as `sideTalkCheck` from `GET /api/bots/:id/voice/active` and only then calls `POST /api/voice/addressed`.
 A lookup that fails reads true, so a line is asked about and never posted unchecked for that reason. Without a model it reads false and voice works as it did before. `GET /api/bots/:id/voice` names the company the words go to.
 
 ## Calibration and timing

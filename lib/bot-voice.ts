@@ -329,8 +329,8 @@ export async function readBotVoice(botId: string) {
   const parsed = speaking ? voiceProfileSchema.safeParse(speaking.profile) : null;
   return {
     enabled: bot.voiceEnabled,
-    // Who a group's spoken lines go to, to be checked for being meant for this Brick (null: no check is in use). It is not a setting:
-    // while a check is in use, every Brick in a group is checked
+    // Who spoken lines go to, to be checked for being meant for this Brick (null: no check is in use). It is not a setting:
+    // while a check is in use, every Brick is checked
     sideTalk: { company: (await voiceCheckCompany()) ?? null },
     universeAllows: room ? room.world.universe.allowVoiceBots : true,
     ...(await payersOf(parsed?.success ? parsed.data : null)),
@@ -488,7 +488,7 @@ export async function effectiveBotVoice(botId: string, options: { ignoreSwitch?:
   ) => ({
     speaks: reason === null,
     reason,
-    // Whether the bot server asks Orbit (POST /api/voice/addressed) before sending a line spoken in a group
+    // Whether the bot server asks Orbit (POST /api/voice/addressed) before sending a spoken line
     // With no check to use (no model, or no monthly amount), voice works as it does today
     sideTalkCheck: (await voiceCheckCompany()) !== null,
     ...(await payersOf(profile)),
