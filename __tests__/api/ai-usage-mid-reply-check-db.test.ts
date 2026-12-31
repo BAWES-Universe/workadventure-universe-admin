@@ -67,4 +67,21 @@ run('the check of a message sent mid-reply, in a real database', () => {
     expect(shown.totals).toMatchObject({ replies: 1, people: 1, tokens: 270 });
     expect(await prisma.botsAiUsage.count({ where: { talkedPersonId: user.id, keyOwnerId: null, error: false, greeting: false, imageRead: false } })).toBe(1);
   });
+
+  it('keeps what a check used where no reply finished, and says when its price is unknown', async () => {
+    const user = await prisma.user.create({ data: { uuid: `noor-${tag}`, email: `noor-${tag}@example.test`, name: 'Noor' } });
+    people.push(user.id);
+    const brick = await createBrick({ ownerId: user.id, name: 'Brick' });
+
+    // Only a check ran: the reply it was weighed against is not in yet
+    expect((await report(brick.id, user.uuid, check)).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const alone = await botUsageReport({ id: brick.id, createdById: user.id }, { range: '7d', timeZone: 'UTC' });
+    expect(alone.totals).toMatchObject({ replies: 0, people: 0, tokens: 90 });
+
+    // The same check on the owner's own key, with no price
+    await prisma.botsAiUsage.updateMany({ where: { botId: brick.id }, data: { keyOwnerId: user.id, costMicros: null, costBasis: null } });
+    const own = await botUsageReport({ id: brick.id, createdById: user.id }, { range: '7d', timeZone: 'UTC' });
+    expect(own.ranOn).toEqual([expect.objectContaining({ kind: 'own-key', replies: 0, tokens: 90, costMicros: null, unpricedReplies: 0, unpricedChecks: 1 })]);
+  });
 });
