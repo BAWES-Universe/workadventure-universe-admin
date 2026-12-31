@@ -213,9 +213,13 @@ run('pictures and origins, in a real database', () => {
     startPreviews();
     const until = Date.now() + 8000;
     while ((await still(target)) && Date.now() < until) await new Promise((done) => setTimeout(done, 100));
-    const timers = globalThis as { universePreviews?: ReturnType<typeof setInterval> };
+    const timers = globalThis as { universePreviews?: ReturnType<typeof setInterval>; previewWorkers?: number };
     clearInterval(timers.universePreviews);
     delete timers.universePreviews;
+    // A worker still busy holds this owner's turn, and the next test could not have it
+    await prisma.previewJob.deleteMany({ where: { target: { not: target } } });
+    while (timers.previewWorkers && Date.now() < until + 8000) await new Promise((done) => setTimeout(done, 100));
+    expect(timers.previewWorkers).toBe(0);
     expect(await still(target)).toBeNull();
     await backfillPreviews();
     expect(await still(target)).toBeNull();
