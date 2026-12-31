@@ -12,6 +12,7 @@ Use the service host with Docker 25 or newer, the installed `runsc` runtime and 
    docker build -t orbit/artifact-clips:1 services/artifact-clips
    install -m 755 services/preview-host/preview-up /usr/local/sbin/preview-up
    install -m 644 services/preview-host/preview-relay.py /usr/local/lib/preview-relay.py
+   install -m 644 services/preview-host/preview-resolv.conf /usr/local/lib/preview-resolv.conf
    install -m 644 services/preview-host/*.service /etc/systemd/system/
    systemctl daemon-reload
    ```
@@ -28,9 +29,10 @@ Use the service host with Docker 25 or newer, the installed `runsc` runtime and 
    systemctl enable --now orbit-preview@artifact-clips orbit-relay@artifact-clips
    systemctl is-active orbit-preview@artifact-clips orbit-relay@artifact-clips
    docker inspect --format '{{.HostConfig.Runtime}} {{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}' artifact-clips
+   docker exec artifact-clips getent hosts cdn.jsdelivr.net
    ```
 
-   Require active units, `runsc`, 1073741824 bytes, 1500000000 nanocpus, 512 processes, ALL capabilities dropped and no new privileges. Recheck after a planned host restart.
+   Require active units, `runsc`, 1073741824 bytes, 1500000000 nanocpus, 512 processes, ALL capabilities dropped, no new privileges, and an address for cdn.jsdelivr.net. Without that address, apps that load their code from the web are recorded as their own error screen. Recheck after a planned host restart.
 
 4. Before connecting Orbit, run the synthetic samples with the worker otherwise idle. These only use local scripts and files.
 
