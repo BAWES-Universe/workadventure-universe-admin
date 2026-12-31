@@ -1,0 +1,130 @@
+import * as Sentry from '@sentry/nextjs';
+import { prisma } from '@/lib/db';
+import { ArtifactError, isOpenByLink } from '@/lib/artifacts';
+import type { Context, Person } from '@/lib/artifact-service';
+import { libraryAccess, loadForMember, resolveUser, updateTeamCopy } from '@/lib/library-service';
+
+/**
+ * The Library follows Publish. An item takes each version its maker publishes, through the same step and the same guards as the
+ * maker's own Update: only what they asked for themselves, never a page Universe removed, within the version limit, and only
+ * while they are a member. Following is asked for once per item (items added from now on start with it) and ends by itself when
+ * the maker leaves: the team keeps the last version, also if the maker joins again later.
+ */
+
+const notFound = () => new ArtifactError('not_found', 404, 'No such Library item.');
+
+/** Is the maker still the unbroken member they were when the item began to follow them? */
+export async function follows(item: { universeId: string; addedById: string | null; followsSince: Date | null }, userId: string, now: Date): Promise<boolean> {
+  if (!item.followsSince || item.addedById !== userId || !(await libraryAccess(item.universeId, userId, now))) return false;
+  const universe = await prisma.universe.findUnique({ where: { id: item.universeId }, select: { ownerId: true } });
+  if (universe?.ownerId === userId) return true;
+  const member = await prisma.universeMember.findUnique({ where: { universeId_userId: { universeId: item.universeId, userId } }, select: { joinedAt: true } });
+  return !!member && member.joinedAt <= item.followsSince;
+}
+
+/**
+ * The version an item that starts following takes now: the published one while the link shows a fixed version, else the
+ * latest, as the maker's own Update would take.
+ */
+export function versionToShare(source: { openScope: string; publishedVersion: number | null; followsLatest: boolean; latestVersion: number }): number {
+  return isOpenByLink(source) && !source.followsLatest && source.publishedVersion !== null ? source.publishedVersion : source.latestVersion;
+}
+
+/**
+ * The maker says "Keep it updated": the item takes that version now, through the same guards as any update, and follows from
+ * then on. A guard that refuses leaves the item as it was, not following, and says why. Asking again changes nothing.
+ */
+export async function followTeamCopy(itemId: string, person: Person, timeZone?: string, ctx?: Context): Promise<{ follows: true }> {
+  const now = ctx?.now ?? new Date();
+  const { item, who } = await loadForMember(itemId, person, now);
+  if (item.withdrawnAt) throw notFound();
+  if (item.addedById !== who.id) throw new ArtifactError('maker_only', 403, 'Only the person who added it can decide this.');
+  if (await follows(item, who.id, now)) return { follows: true };
+  const source = item.sourceArtifactId ? await prisma.artifact.findUnique({ where: { id: item.sourceArtifactId } }) : null;
+  if (!source || source.ownerId !== who.id) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
+  const version = versionToShare(source);
+  try {
+    await updateTeamCopy({ itemId: item.id, person, version, timeZone }, ctx);
+  } catch (error) {
+    if (!(error instanceof ArtifactError && error.code === 'already_current')) throw error;
+  }
+  await prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { followsSince: now } });
+  // A publish that landed in between did not see this item as following: take it here. The yes stands whatever comes of it
+  const after = await prisma.artifact.findUnique({ where: { id: source.id } });
+  if (after?.publishedVersion != null && versionToShare(after) !== version) {
+    await updateTeamCopy({ itemId: item.id, person, version: versionToShare(after), timeZone }, ctx).catch((error) => {
+      if (!(error instanceof ArtifactError)) Sentry.captureException(error, { tags: { area: 'library', route: 'followTeamCopy' } });
+    });
+  }
+  return { follows: true };
+}
+
+export interface FollowedPlace {
+  itemId: string;
+  universeId: string;
+  /** The team's name, to say which one. */
+  name: string;
+  /**
+   * updated: it has the published version now. current: it had it already. refused: a rule kept the version it has (`reason`
+   * says which; trying again changes nothing until that changes). failed: something broke; updating this one item may work.
+   */
+  result: 'updated' | 'current' | 'refused' | 'failed';
+  reason?: string;
+}
+
+/** Answers of the update that mean "try again", not "no". */
+const PASSING = new Set(['busy', 'stale_version']);
+/** How often one item is tried when another write gets there first. */
+const ATTEMPTS = 3;
+
+/**
+ * Brings every item that follows this artifact to the version that was just published, one at a time, and says what happened to
+ * each. It never throws: the publish has happened, whatever becomes of the Libraries.
+ */
+export async function followPublish(input: { artifactId: string; version: number; person: Person; timeZone?: string }, ctx?: Context): Promise<FollowedPlace[]> {
+  const now = ctx?.now ?? new Date();
+  const places: FollowedPlace[] = [];
+  try {
+    const who = await resolveUser(input.person);
+    if (!who) return places;
+    const items = await prisma.libraryItem.findMany({
+      where: { sourceArtifactId: input.artifactId, addedById: who.id, withdrawnAt: null, followsSince: { not: null } },
+      select: { id: true, universeId: true, addedById: true, followsSince: true, latestVersion: true, universe: { select: { name: true } } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    for (const item of items) {
+      const place = { itemId: item.id, universeId: item.universeId, name: item.universe.name };
+      for (let attempt = 1; ; attempt++) {
+        try {
+          if (!(await follows(item, who.id, now))) break;
+          await updateTeamCopy({ itemId: item.id, person: input.person, version: input.version, timeZone: input.timeZone }, ctx, { whilePublished: true });
+          places.push({ ...place, result: 'updated' });
+        } catch (error) {
+          const code = error instanceof ArtifactError ? error.code : undefined;
+          // A later publish has taken over, and says what became of this item
+          if (code === 'superseded') break;
+          // A second tap may have done it a moment ago
+          if (code === 'already_current' || (code === 'stale_version' && (await hasVersion(item.id, input.version)))) places.push({ ...place, result: 'current' });
+          // An earlier publish wrote while this one was on its way: go again from what is there now
+          else if (code === 'stale_version' && attempt < ATTEMPTS) continue;
+          else if (code && !PASSING.has(code)) places.push({ ...place, result: 'refused', reason: code });
+          else {
+            if (!code) Sentry.captureException(error, { tags: { area: 'library', route: 'followPublish' } });
+            places.push({ ...place, result: 'failed' });
+          }
+        }
+        break;
+      }
+    }
+  } catch (error) {
+    Sentry.captureException(error, { tags: { area: 'library', route: 'followPublish' } });
+  }
+  return places;
+}
+
+async function hasVersion(itemId: string, sourceVersion: number): Promise<boolean> {
+  const item = await prisma.libraryItem.findUnique({ where: { id: itemId }, select: { latestVersion: true } });
+  if (!item) return false;
+  const current = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId, number: item.latestVersion } }, select: { sourceVersion: true } });
+  return current?.sourceVersion === sourceVersion;
+}

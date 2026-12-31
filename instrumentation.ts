@@ -24,6 +24,12 @@ export async function register() {
     } catch (error) {
       console.error("[Apps] Could not give older connections their kind:", error instanceof Error ? error.message : "unknown");
     }
+    try {
+      const { startOpenReports } = await import("./lib/artifact-analytics/open-sweep");
+      startOpenReports();
+    } catch {
+      console.error("[Apps] Could not start the opening count sweep.");
+    }
     // Code jobs look after themselves: one that outlives its deadline or its process is ended and its workspace deleted by this timer,
     // so nothing depends on another service remembering to ask. A failure here never takes the server down.
     try {
@@ -40,12 +46,11 @@ export async function register() {
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
-    // Every signed-in account has a maker page: accounts without one are given theirs at start and on a timer
     try {
-      const { startMakerPageSweep } = await import("./lib/discover-makers");
-      startMakerPageSweep();
-    } catch (error) {
-      console.error("[Discover] Could not start maker pages:", error instanceof Error ? error.message : "unknown");
+      const { startFilePreviewSweep } = await import("./lib/file-preview");
+      startFilePreviewSweep();
+    } catch {
+      console.error("[Drive] Could not start the file preview sweep");
     }
     // Deleted files whose 30 days passed leave by this timer. A failure here never takes the server down.
     try {
@@ -53,6 +58,12 @@ export async function register() {
       startDriveSweep();
     } catch (error) {
       console.error("[Drive] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
+    }
+    try {
+      const { startBrickReportSweep } = await import("./lib/report-triage");
+      startBrickReportSweep();
+    } catch {
+      console.error("[Brick reports] Could not start the sweep.");
     }
     try {
       const { startDiscoverCaseAlerts } = await import("./lib/discover-case-alerts");
@@ -63,6 +74,8 @@ export async function register() {
     // The files of deleted team copies and Universes (and of team copies whose write never landed) leave the bucket by this timer, not only
     // when somebody next deletes something. A failure here never takes the server down.
     try {
+      const { startPreviews } = await import("./lib/version-previews");
+      startPreviews();
       const { startLibrarySweep } = await import("./lib/library-sweep");
       startLibrarySweep();
     } catch (error) {

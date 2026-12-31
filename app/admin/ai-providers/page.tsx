@@ -13,7 +13,6 @@ import { useToast } from '@/components/ui/toast';
 import { UniverseAiLimits } from '../components/limits';
 import { CapabilityPauses } from '../components/pauses';
 import { VoiceSection } from './voice-section';
-import { ChecksSection } from '../checks/section';
 
 interface AiProvider {
   providerId: string;
@@ -194,8 +193,6 @@ export default function AiProvidersPage() {
           </>
         }
       />
-
-      {allowed && <ChecksSection />}
 
       {error && <LoadError label="AI providers" retry={fetchProviders} />}
 

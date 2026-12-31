@@ -114,6 +114,7 @@ export const addSchema = z
     pages: z.number().int().min(0).max(2147483647).nullish(),
     // The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender
     uploadProven: z.boolean().nullish(),
+    fromEncryptedChat: z.boolean().optional(),
     // Everyone else who was in the bubble or meeting room when it was put in the chat (game #1993)
     others: peopleThere,
   })

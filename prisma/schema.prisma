@@ -112,8 +112,6 @@ model User {
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
   brickTeamsAdded    BrickTeam[]   @relation("BrickTeamAddedBy")
-  showcaseEntries ShowcaseEntry[]
-
   @@map("users")
   // Drive space given to this person above the server's amount, in GB. Null: the server's.
   driveGb Int? @map("drive_gb")
@@ -287,6 +285,7 @@ model Artifact {
   passes   ArtifactPass[]
   pageJobs AppPageJob[]
   discover DiscoverItem?
+  openReport ArtifactOpenReport?
 
   @@index([ownerId, updatedAt])
   @@index([makerBotId])
@@ -296,7 +295,31 @@ model Artifact {
   @@map("artifacts")
 }
 
+model PreviewJob {
+  target String
+  kind String
+  method Int
+  owner String
+  state String @default("waiting")
+  tries Int @default(0)
+  notBefore DateTime @default(now()) @map("not_before")
+  priority Int @default(1)
+  lease String?
+  leaseUntil DateTime? @map("lease_until")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([target, kind, method])
+  @@index([kind, state, priority, createdAt])
+  @@map("preview_jobs")
+}
+
 model ArtifactVersion {
+  line         String?
+  lineEdited   Boolean @default(false) @map("line_edited")
+  play         Json @default("[]")
+  pictures     Json @default("{}")
+  choice       String @default("auto")
+  blank        Boolean @default(false)
   id           String   @id @default(uuid())
   artifactId   String   @map("artifact_id")
   number       Int
@@ -402,6 +425,11 @@ model LibraryItem {
   platformRemovedAt     DateTime? @map("platform_removed_at")
   platformRemovedById   String?   @map("platform_removed_by")
   platformRemovedReason String?   @map("platform_removed_reason") @db.VarChar(500)
+  // Since when it takes each version its maker publishes (lib/library-follow.ts). Null: it changes only when its maker updates it.
+  // It only counts while the maker has been a member without a break since that moment.
+  followsSince     DateTime? @map("follows_since")
+  // The time of its maker's own withdrawal, when they took it out: only they put it back, also once their account is gone.
+  makerRemovedAt   DateTime? @map("maker_removed_at")
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
@@ -421,6 +449,8 @@ model LibraryItem {
 // One version of a team copy: its own files in the bucket, at addresses that are never handed out (Orbit serves them for a
 // member, lib/library-service.ts), so a member who is removed cannot keep opening an old link.
 model LibraryItemVersion {
+  pictures      Json @default("{}")
+  line          String?
   id            String   @id @default(uuid())
   itemId        String   @map("item_id")
   number        Int
@@ -603,8 +633,6 @@ model Universe {
   ownershipOffer OwnershipOffer?
 
   brickTeams BrickTeam[]
-  showcase    Showcase?
-
   @@map("universes")
 }
 
@@ -2278,7 +2306,30 @@ model BrickReportProblem {
   release     String?
   liveAt      DateTime? @map("live_at")
 
+  // Grouped into another problem: its reports count there, and it can be undone
+  sameAsId     String?             @map("same_as_id")
+  sameAs       BrickReportProblem?  @relation("BrickReportSameAs", fields: [sameAsId], references: [id])
+  sameAsOf     BrickReportProblem[] @relation("BrickReportSameAs")
+  // What Undo needs: the problem it was put into itself (`sameAsId` moves on when that one is grouped too), and what it was before
+  groupedInto  String?             @map("grouped_into")
+  groupedFrom  String?             @map("grouped_from") @db.VarChar(10)
+  levelByHand  String?             @map("level_by_hand") @db.VarChar(10)
+  levelByHandId String?   @map("level_by_hand_id")
+  onItId       String?             @map("on_it_id")
+  onItSince    DateTime?           @map("on_it_since")
+  closedById   String?             @map("closed_by_id")
+  closedAt     DateTime?           @map("closed_at")
+  // game | orbit | setting
+  fixKind      String?             @map("fix_kind") @db.VarChar(10)
+  done         String?             @db.VarChar(200)
+  ignoredLevel String?             @map("ignored_level") @db.VarChar(10)
+  highToldAt   DateTime?           @map("high_told_at")
+  backToldAt   DateTime?           @map("back_told_at")
+  pairs        BrickReportPair[]   @relation("BrickReportPairProblem")
+  pairedWith   BrickReportPair[]   @relation("BrickReportPairOther")
+
   @@unique([kind, area, operation, failure, code])
+  @@index([sameAsId])
   @@index([state])
   @@map("brick_report_problems")
 }
@@ -2312,6 +2363,8 @@ model BrickReportNote {
   wordsAt      DateTime?           @map("words_at")
   // stopped | slowed | idea
   effect       String              @db.VarChar(20)
+  // unsaved | lost | private | charged | unasked: what can't wait, for one person
+  fact         String?             @db.VarChar(10)
   // What the bot server already knew, with no words in it: the model, own key or not, the game version, the tools it had
   context      Json?
   // Sent after the latest fix: it took a problem marked fixed back to New, or joined it while it stood reopened by a note. Set under the
@@ -2658,9 +2711,6 @@ model BotsAiUsage {
   // opened an image). Universe pays for it and it is that person's Universe AI use, but it is not a reply: it is never counted in their
   // Universe AI window, a bot's own limit per person, the guests' pool or a goal's share, and it never limits anyone's own key.
   imageRead       Boolean  @default(false) @map("image_read")
-  // The check of a message sent while the bot was still writing (game #315): its cost, never a reply. Stored with `greeting` true, so no
-  // reply limit counts it; the pages that count replies leave it out by this.
-  midReplyCheck   Boolean  @default(false) @map("mid_reply_check")
   // The run of a goal or task this call was made for (game #2002), when the bot server says. A run with a call here has started using its
   // room, so it no longer holds a place in it. Null for chat and for a bot server that does not send it.
   brickRunId      String?  @map("brick_run_id") @db.VarChar(36)
@@ -3459,6 +3509,8 @@ model BotFile {
   url       String?   @db.VarChar(2048)
   // The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender
   uploadProven Boolean @default(false) @map("upload_proven")
+  // Encrypted chat files and their copies stay on-device for previews.
+  fromEncryptedChat Boolean @default(false) @map("from_encrypted_chat")
   // One line about it, for the bot's notes and for search
   line      String?   @db.VarChar(300)
   // For a file a bot made: the tool it used and what it asked that tool for, so it can make one like it again
@@ -3494,6 +3546,7 @@ model BotFile {
   @@index([botId, personRef])
   @@index([expiresAt])
   @@index([fileId])
+  @@index([ownerId])
   @@map("bot_files")
 }
 
@@ -5586,7 +5639,7 @@ model DiscoverEvent {
   id        String   @id @default(uuid())
   itemId    String?  @map("item_id")
   listingId String?  @map("listing_id")
-  // listing | shelf | lock | shelf_record | setting | hold | showcase_offer (counted against the hourly limit)
+  // listing | shelf | lock | shelf_record | setting | hold
   kind      String   @db.VarChar(20)
   // The person who did it; null when Orbit did it by itself
   actorId   String?  @map("actor_id")
@@ -5594,7 +5647,6 @@ model DiscoverEvent {
   createdAt DateTime @default(now()) @map("created_at")
 
   @@index([itemId, createdAt])
-  @@index([actorId, kind, createdAt])
   @@map("discover_events")
 }
 
@@ -5798,6 +5850,31 @@ model ArtifactRender {
 }
 
 // The transaction key is specific to one problem, release and owner. No address or message is persisted.
+// Every "Group them" and "Not the same" on two problems
+model BrickReportPair {
+  id        String             @id @default(uuid())
+  problemId String             @map("problem_id")
+  problem   BrickReportProblem @relation("BrickReportPairProblem", fields: [problemId], references: [id], onDelete: Cascade)
+  otherId   String             @map("other_id")
+  other     BrickReportProblem @relation("BrickReportPairOther", fields: [otherId], references: [id], onDelete: Cascade)
+  same      Boolean
+  byId      String?            @map("by_id")
+  at        DateTime           @default(now())
+
+  @@index([problemId])
+  @@index([otherId])
+  @@map("brick_report_pairs")
+}
+
+// The game release that last asked for notices
+model BrickReportGame {
+  id      String   @id @db.VarChar(48)
+  release String
+  seenAt  DateTime @map("seen_at")
+
+  @@map("brick_report_game")
+}
+
 model BrickReportNotice {
   key String @id
   lease DateTime
@@ -5856,7 +5933,7 @@ model BrickDevice {
   id                 String    @id @default(uuid())
   ownerId            String    @map("owner_id")
   // The device's own public key (SPKI DER, base64url). Its private half never leaves the device
-  publicKey          String    @unique @map("public_key") @db.VarChar(200)
+  publicKey          String    @unique @map("public_key") @db.VarChar(600)
   algorithm          String    @db.VarChar(16)
   // Given by the owner; a name the device gives itself is never shown
   name               String    @db.VarChar(40)
@@ -5906,7 +5983,7 @@ model BrickDevicePairing {
   codeDigest       String   @map("code_digest") @db.VarChar(64)
   deviceCodeDigest String   @unique @map("device_code_digest") @db.VarChar(64)
   // One open pairing per device key
-  publicKey        String   @unique @map("public_key") @db.VarChar(200)
+  publicKey        String   @unique @map("public_key") @db.VarChar(600)
   algorithm        String   @db.VarChar(16)
   model            String   @db.VarChar(80)
   firmwareVersion  String   @map("firmware_version") @db.VarChar(32)
@@ -5993,7 +6070,7 @@ model BrickDeviceEvent {
 // A number a device signs to prove it holds its key now: used once, two minutes.
 model BrickDeviceChallenge {
   digest    String   @id @db.VarChar(64)
-  publicKey String   @map("public_key") @db.VarChar(200)
+  publicKey String   @map("public_key") @db.VarChar(600)
   expiresAt DateTime @map("expires_at")
 
   @@index([expiresAt])
@@ -6031,16 +6108,14 @@ model DriveTrash {
   @@map("drive_trash")
 }
 
-// Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). No avatar is copied; `name` is the page's own only when
-// `ownName`, else readers take the account's. `enabled` decides nothing and stays one release for the Orbit before this one.
-// The migration removes a person's rows on account deletion.
+// Discover galleries. A maker handle survives opting out. No avatar or personal
+// details are copied. The migration removes a person's rows on account deletion.
 model DiscoverMaker {
   userId   String  @id @map("user_id")
   handle   String  @unique @db.VarChar(39)
   name     String  @db.VarChar(100)
   bio      String  @default("") @db.VarChar(280)
   enabled  Boolean @default(false)
-  ownName  Boolean @default(true) @map("own_name")
 
   @@map("discover_makers")
 }
@@ -6172,88 +6247,26 @@ model BrickWorkCardLeftover {
   @@map("brick_work_card_leftovers")
 }
 
-// The Showcase of a universe: one public page of work its makers offered and an organiser added (lib/showcase.ts).
-// It points to the maker's own artifact or Brick template, never to a Library team copy, and shows only the version live on Discover.
-model Showcase {
-  universeId String    @id @map("universe_id")
-  intro      String    @default("") @db.VarChar(280)
-  // What last passed the automatic check, and where the words above stand: passed | checking | needs_changes | cant_verify
-  shownIntro     String   @default("") @map("shown_intro") @db.VarChar(280)
-  wordsState     String   @default("passed") @map("words_state") @db.VarChar(20)
-  wordsRevision  Int      @default(1) @map("words_revision")
-  wordsUpdatedAt DateTime @default(now()) @map("words_updated_at")
-  // Set when an organiser closed it, or its universe turned private (a trigger); cleared when an organiser opens it again
-  closedAt   DateTime? @map("closed_at")
-  createdAt  DateTime  @default(now()) @map("created_at")
+// Only daily counts and a disclosure-checked answer. No account or opening identifiers.
+model ArtifactOpenReport {
+  artifactId String   @id @map("artifact_id")
+  zone       String
+  untilDay   DateTime @map("until_day") @db.Date
+  report     Json
+  artifact   Artifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  days       ArtifactOpenDay[]
 
-  universe    Universe             @relation(fields: [universeId], references: [id], onDelete: Cascade)
-  collections ShowcaseCollection[]
-  entries     ShowcaseEntry[]
-
-  @@index([wordsState])
-  @@map("showcases")
+  @@map("artifact_open_reports")
 }
 
-model ShowcaseCollection {
-  id         String   @id @default(uuid())
-  universeId String   @map("universe_id")
-  title      String   @db.VarChar(120)
-  intro      String   @default("") @db.VarChar(280)
-  // As on Showcase. shownTitle is null until the words have passed once: until then only organisers see the collection
-  shownTitle     String?  @map("shown_title") @db.VarChar(120)
-  shownIntro     String   @default("") @map("shown_intro") @db.VarChar(280)
-  wordsState     String   @default("checking") @map("words_state") @db.VarChar(20)
-  wordsRevision  Int      @default(1) @map("words_revision")
-  wordsUpdatedAt DateTime @default(now()) @map("words_updated_at")
-  // anyone | members (who may see it; only "anyone" is written yet)
-  audience   String   @default("anyone") @db.VarChar(10)
-  position   Int
-  createdAt  DateTime @default(now()) @map("created_at")
+model ArtifactOpenDay {
+  artifactId String   @map("artifact_id")
+  day        DateTime @db.Date
+  game       Int
+  public     Int
+  capped     Boolean
+  rollup     ArtifactOpenReport @relation(fields: [artifactId], references: [artifactId], onDelete: Cascade)
 
-  showcase Showcase                 @relation(fields: [universeId], references: [universeId], onDelete: Cascade)
-  items    ShowcaseCollectionItem[]
-  offers   ShowcaseEntry[]
-
-  @@index([universeId, position])
-  @@index([wordsState])
-  @@map("showcase_collections")
-}
-
-// One work in one Showcase. In it when addedAt is set; offer "waiting" is the maker asking for it to be added (to the Showcase, or to
-// the collection named), "declined" is an organiser's "No thanks" the maker has not dismissed. audience is what the maker agreed to.
-model ShowcaseEntry {
-  id                String    @id @default(uuid())
-  universeId        String    @map("universe_id")
-  kind              String    @db.VarChar(20)
-  subjectId         String    @map("subject_id")
-  makerId           String    @map("maker_id")
-  audience          String    @default("anyone") @db.VarChar(10)
-  addedAt           DateTime? @map("added_at")
-  position          Int       @default(0)
-  offer             String?   @db.VarChar(10)
-  offerCollectionId String?   @map("offer_collection_id")
-  offeredAt         DateTime  @default(now()) @map("offered_at")
-
-  showcase        Showcase                 @relation(fields: [universeId], references: [universeId], onDelete: Cascade)
-  maker           User                     @relation(fields: [makerId], references: [id], onDelete: Cascade)
-  offerCollection ShowcaseCollection?      @relation(fields: [offerCollectionId], references: [id], onDelete: SetNull)
-  items           ShowcaseCollectionItem[]
-
-  @@unique([universeId, kind, subjectId])
-  @@index([makerId])
-  @@index([offerCollectionId])
-  @@map("showcase_entries")
-}
-
-model ShowcaseCollectionItem {
-  collectionId String @map("collection_id")
-  entryId      String @map("entry_id")
-  position     Int
-
-  collection ShowcaseCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
-  entry      ShowcaseEntry      @relation(fields: [entryId], references: [id], onDelete: Cascade)
-
-  @@id([collectionId, entryId])
-  @@index([entryId])
-  @@map("showcase_collection_items")
+  @@id([artifactId, day])
+  @@map("artifact_open_days")
 }

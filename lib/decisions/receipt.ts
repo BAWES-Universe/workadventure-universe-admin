@@ -1,7 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { acceptCheckResult, type CheckOutcome } from '@/lib/discover';
-import { isNeedsChangesReason } from '@/lib/discover-reasons';
-import { acceptShowcaseWords, isShowcaseWords } from '@/lib/showcase-words';
+import { isNeedsChangesReason, undecidedReason, type CantVerifyReason, type Unread } from '@/lib/discover-reasons';
 import { acceptCollection } from './collections';
 import { inspectSubject, hasVerdict } from './content';
 import { combineSlotVerdicts, StaleHandover } from './outcome';
@@ -31,12 +30,11 @@ const epochOf = (fingerprint: string) => Number(fingerprint.split('.')[0]);
 
 /** Called only for a locked, exhausted live job without a verdict. Failure is never a veto
  * and cannot undo a previous answer after a route change or an interrupted acknowledgement. */
-export async function failSubject(tx: Tx, subjectRef: string, fingerprint: string, reason: 'check_unavailable' | 'coverage_missing' = 'check_unavailable') {
+export async function failSubject(tx: Tx, subjectRef: string, fingerprint: string, reason: CantVerifyReason = 'check_unavailable') {
   if (!(await lockQuestion(tx, { subjectRef, fingerprint })) || await hasVerdict(tx, subjectRef, fingerprint)) return false;
   const id = subjectRef.slice(2);
   const epoch = epochOf(fingerprint);
   if (subjectRef.startsWith('c:')) return acceptCollection(tx, id, epoch, 'cant_verify', false);
-  if (isShowcaseWords(subjectRef)) return acceptShowcaseWords(tx, subjectRef, epoch, 'cant_verify', false);
   const result = await acceptCheckResult({ listingId: id, epoch, outcome: { kind: 'cant_verify', reason } }, undefined, { tx });
   return result.accepted;
 }
@@ -45,9 +43,9 @@ function sameDecision(a: Verdict, b: Verdict) {
   return a.kind === b.kind && a.reasonCode === b.reasonCode && a.shelf === b.shelf && a.severity === b.severity;
 }
 
-function outcomeOf(verdict: Verdict): CheckOutcome {
+function outcomeOf(verdict: Verdict, unread: Unread | undefined): CheckOutcome {
   // A doubt is no finding (the page was only partly read, or the model could not say): the maker is never told it broke a rule
-  if (verdict.kind === 'not_listed' && verdict.reasonCode === 'doubt') return { kind: 'cant_verify', reason: 'coverage_missing' };
+  if (verdict.kind === 'not_listed' && verdict.reasonCode === 'doubt') return { kind: 'cant_verify', reason: undecidedReason(unread) };
   if (verdict.kind === 'not_listed') {
     return { kind: 'needs_changes', reason: isNeedsChangesReason(verdict.reasonCode) ? verdict.reasonCode : 'policy' };
   }
@@ -56,7 +54,7 @@ function outcomeOf(verdict: Verdict): CheckOutcome {
 
 /** The caller has fenced this job and Live revision inside tx. Match the stored answer as well
  * as the token, so a watching job, different subject or substituted payload has no write path. */
-export async function commitReceipt(tx: Tx, answer: CommittedVerdict, contains: Modality[]) {
+export async function commitReceipt(tx: Tx, answer: CommittedVerdict, contains: Modality[], unread?: Unread) {
   const { jobId, slot, claim, subjectRef, fingerprint, verdict } = answer;
   const question = { subjectRef, fingerprint };
   const job = await tx.decisionJob.findUnique({ where: { id: jobId } });
@@ -100,13 +98,10 @@ export async function commitReceipt(tx: Tx, answer: CommittedVerdict, contains: 
     if (applied && !old?.applied) throw new StaleHandover();
     const id = subjectRef.slice(2);
     const epoch = epochOf(fingerprint);
-    const state = next.kind === 'eligible' ? 'public' : 'needs_changes';
     if (subjectRef.startsWith('c:')) {
-      if (waiting || !(await acceptCollection(tx, id, epoch, state, applied))) throw new StaleHandover();
-    } else if (isShowcaseWords(subjectRef)) {
-      if (waiting || !(await acceptShowcaseWords(tx, subjectRef, epoch, state, applied))) throw new StaleHandover();
+      if (waiting || !(await acceptCollection(tx, id, epoch, next.kind === 'eligible' ? 'public' : 'needs_changes', applied))) throw new StaleHandover();
     } else {
-      const result = await acceptCheckResult({ listingId: id, epoch, outcome: outcomeOf(next) }, undefined, {
+      const result = await acceptCheckResult({ listingId: id, epoch, outcome: outcomeOf(next, unread) }, undefined, {
         tx, ...(applied ? { replace: { jobId, claim, fingerprint, waitForPicture: waiting } } : {}),
       });
       if (!result.accepted) throw new StaleHandover();

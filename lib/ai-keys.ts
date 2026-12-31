@@ -124,7 +124,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
   if (rows.length === 0) return [];
   // A failed reply is not one of the replies, but the tokens its finished calls used were still spent on the key
   const usage = await prisma.botsAiUsage.groupBy({
-    by: ['providerId', 'error', 'midReplyCheck'],
+    by: ['providerId', 'error'],
     where: { providerId: { in: rows.map((row) => row.providerId) }, timestamp: { gte: startOfMonth() } },
     _sum: { apiCalls: true, tokensUsed: true },
   });
@@ -133,8 +133,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     // Never null here: the filter names the keys
     if (!entry.providerId) continue;
     const sum = spent.get(entry.providerId) ?? { apiCalls: 0, tokensUsed: 0 };
-    // Nor is the check of a message sent mid-reply a reply: its tokens were spent on the key all the same
-    if (!entry.error && !entry.midReplyCheck) sum.apiCalls += Number(entry._sum.apiCalls ?? 0);
+    if (!entry.error) sum.apiCalls += Number(entry._sum.apiCalls ?? 0);
     sum.tokensUsed += Number(entry._sum.tokensUsed ?? 0);
     spent.set(entry.providerId, sum);
   }
@@ -159,7 +158,7 @@ export async function listAiKeys(ownerId: string): Promise<AiKeySummary[]> {
     }),
     prisma.botsAiUsage.groupBy({
       by: ['providerId', 'botId'],
-      where: { providerId: { in: ids }, error: false, midReplyCheck: false, timestamp: { gte: startOfMonth() } },
+      where: { providerId: { in: ids }, error: false, timestamp: { gte: startOfMonth() } },
       _sum: { apiCalls: true },
     }),
   ]);
