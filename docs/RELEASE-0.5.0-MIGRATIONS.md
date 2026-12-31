@@ -714,6 +714,7 @@ the statements it sends keep working against the new columns, which are all null
 304. `20261230213000_file_origin_copies`
 305. `20261231100000_brick_device_longer_keys`
 306. `20261231101000_file_origin_deleted_files`
+307. `20261231110000_discover_maker_pages_always_on`
 <!-- migrations:end -->
 
 **A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.

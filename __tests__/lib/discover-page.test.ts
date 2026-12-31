@@ -20,8 +20,8 @@ describe.each(['collection', 'maker'])('unavailable %s links', (kind) => {
   const reader = () => (kind === 'collection' ? publicCollection : publicMaker) as jest.Mock;
   beforeEach(() => (discoverPage as jest.Mock).mockResolvedValue({ items: [], next: null }));
   it.each([
-    ['en-US', 404, 'ltr', kind === 'collection' ? 'This collection isn’t available' : 'This maker page isn’t available', 'The link may be old, or its maker made it private.', 'Explore Discover'],
-    ['ar-KW', 404, 'rtl', kind === 'collection' ? 'هذه المجموعة غير متاحة' : 'صفحة الصانع هذه غير متاحة', 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', 'تصفّح «اكتشف»'],
+    ['en-US', 404, 'ltr', kind === 'collection' ? 'This collection isn’t available' : 'This maker page isn’t available', kind === 'collection' ? 'The link may be old, or its maker made it private.' : 'The link may be old, or nothing on it is public right now.', 'Explore Discover'],
+    ['ar-KW', 404, 'rtl', kind === 'collection' ? 'هذه المجموعة غير متاحة' : 'صفحة الصانع هذه غير متاحة', kind === 'collection' ? 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.' : 'قد يكون الرابط قديمًا، أو لا يوجد فيها شيء عام الآن.', 'تصفّح «اكتشف»'],
     ['en-US', 503, 'ltr', 'Something went wrong on our side', 'The page didn’t load this time. Try again in a moment.', 'Try again'],
     ['ar-KW', 503, 'rtl', 'حدث خطأ من جهتنا', 'لم تُحمّل الصفحة هذه المرة. حاول مرة أخرى بعد قليل.', 'حاول مجددًا'],
   ] as const)('renders %s status %i with one way forward', async (locale, status, dir, title, why, button) => {
