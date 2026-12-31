@@ -335,11 +335,18 @@ export interface LibraryItemView {
   withdrawn: boolean;
   /** The Universe team removed it: only they can put it back. */
   removedByUniverse?: { reason: string };
+  /** The person who added it took it out: only they can put it back, by adding it again. */
+  removedByMaker?: true;
   shelfIds: string[];
   /** The person looking added it themselves (they may update it). */
   mine?: boolean;
   /** How many members reported it to the team. Only those who arrange or manage the Library are told. */
   reports?: number;
+}
+
+/** Its own maker took it out (and Universe did not remove it): nobody else puts it back. */
+function takenOutByMaker(item: { withdrawnAt: Date | null; withdrawnById: string | null; addedById: string | null; platformRemovedAt: Date | null }): boolean {
+  return item.withdrawnAt !== null && item.addedById !== null && item.withdrawnById === item.addedById && item.platformRemovedAt === null;
 }
 
 function viewOf(item: ItemRow): LibraryItemView {
@@ -354,6 +361,7 @@ function viewOf(item: ItemRow): LibraryItemView {
     createdAt: item.createdAt.toISOString(),
     updatedAt: item.updatedAt.toISOString(),
     withdrawn: item.withdrawnAt !== null,
+    ...(takenOutByMaker(item) ? { removedByMaker: true as const } : {}),
     ...(item.platformRemovedAt ? { removedByUniverse: { reason: item.platformRemovedReason ?? '' } } : {}),
     shelfIds: item.shelfItems.map((row) => row.shelfId),
   };
@@ -516,7 +524,11 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: sourceVersion } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
-  const existing = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } }, select: { id: true, withdrawnAt: true } });
+  const existing = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } } });
+  // What this person added and took out themselves is added again: the same item, with its history, at the version they chose
+  if (existing && takenOutByMaker(existing) && existing.addedById === who.id) {
+    return updateTeamCopy({ itemId: existing.id, person: input.person, version: row.number, timeZone: input.timeZone }, ctx, { bringBack: true });
+  }
   // A withdrawn copy is hidden from the list and from Update, so where it is is not given out
   if (existing) throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', existing.withdrawnAt ? undefined : { itemId: existing.id });
 
@@ -558,6 +570,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
             addedById: who.id,
             addedByName: who.name,
             sourceArtifactId: source.id,
+            followsSince: now,
             versions: {
               create: {
                 number: 1,
@@ -619,10 +632,19 @@ export interface UpdateInput {
  * automatic: the original can change, and the team copy does not follow it. Nobody else updates it: only the person who gave
  * it, from their own artifact, while they are still in the Library.
  */
-export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView; version: LibraryVersionView; you: LibraryRights }> {
+export async function updateTeamCopy(
+  input: UpdateInput,
+  ctx: Context = defaultContext(),
+  // Adding again what its maker took out: the version and its return are written in one step, so the old one is never back by itself
+  options: { bringBack?: boolean } = {},
+): Promise<{ item: LibraryItemView; version: LibraryVersionView; you: LibraryRights }> {
   const { files, now } = ctx;
   const { item, who, access } = await loadForMember(input.itemId, input.person, now);
-  if (item.withdrawnAt) throw notFound();
+  const bringBack = !!options.bringBack && takenOutByMaker(item);
+  if (item.withdrawnAt && !bringBack) throw notFound();
+  // What an item being brought back becomes beside its version, and what it must still be for this write to land
+  const returning = bringBack ? { withdrawnAt: null, withdrawnById: null, followsSince: now } : {};
+  const asRead = { id: item.id, latestVersion: item.latestVersion, ...(bringBack ? { withdrawnById: who.id, platformRemovedAt: null } : { withdrawnAt: null }) };
   if (item.addedById !== who.id) throw new ArtifactError('maker_only', 403, 'Only the person who added it can update this team copy.');
   if (input.teamVersion != null && input.teamVersion !== item.latestVersion) {
     throw new ArtifactError('stale_version', 409, 'The team copy has changed since you looked; look again and update from that.', { teamVersion: item.latestVersion });
@@ -636,8 +658,18 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
   const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: source.id, number: input.version } } });
   if (!row) throw new ArtifactError('version_not_found', 404, 'No such version.');
   await requireAskedByThem(source, row.number, who.id);
-  const current = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } }, select: { sourceVersion: true } });
-  if (current?.sourceVersion === row.number) throw new ArtifactError('already_current', 409, 'The team copy is already this version.');
+  const current = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } } });
+  if (current?.sourceVersion === row.number) {
+    if (!bringBack) throw new ArtifactError('already_current', 409, 'The team copy is already this version.');
+    await requireNotRemoved(item.universeId, await files.get(current.fileKey));
+    const back = await inLibrary(item.universeId, async (tx) => {
+      await requireStillIn(tx, item.universeId, who.id, now);
+      const moved = await tx.libraryItem.updateMany({ where: asRead, data: returning });
+      if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'The team copy changed at the same moment; look again and update from that.');
+      return tx.libraryItem.findUniqueOrThrow({ where: { id: item.id }, include: ITEM_INCLUDE });
+    });
+    return { item: viewOf(back), version: versionViewOf(current), you: rightsOf(access) };
+  }
   checkVersionRoom(item.latestVersion, (await getServerLimits()).artifacts.versions);
 
   const kind = item.kind as ArtifactKind;
@@ -659,7 +691,7 @@ export async function updateTeamCopy(input: UpdateInput, ctx: Context = defaultC
       checkVersionRoom(item.latestVersion, (await getServerLimits(tx)).artifacts.versions);
       // The one who gets here first moves it on; a second update from the same version fails here, and so does one that lands
       // after the item was withdrawn
-      const moved = await tx.libraryItem.updateMany({ where: { id: item.id, latestVersion: item.latestVersion, withdrawnAt: null }, data: { latestVersion: next, title } });
+      const moved = await tx.libraryItem.updateMany({ where: asRead, data: { latestVersion: next, title, ...returning } });
       if (moved.count !== 1) throw new ArtifactError('stale_version', 409, 'The team copy changed at the same moment; look again and update from that.');
       const version = await tx.libraryItemVersion.create({
         data: {
@@ -747,7 +779,7 @@ export async function checkTeamCopy(input: CheckInput, ctx: Context = defaultCon
   let named: { itemId?: string; teamVersion?: number } = {};
   try {
     const item = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId: input.universeId, sourceArtifactId: source.id } } });
-    if (!item) {
+    if (!item || (takenOutByMaker(item) && item.addedById === who.id)) {
       // Add's own questions
       if (!access.add) throw new ArtifactError('add_not_allowed', 403, 'You cannot add to this Library.');
       if (!(await ownsWholeChain(source, who.id))) {
@@ -756,7 +788,7 @@ export async function checkTeamCopy(input: CheckInput, ctx: Context = defaultCon
       await requireAskedByThem(source, number, who.id);
       await refuseRemoved();
       // Counted only up to the limit: a Library near it is not read whole on every answer (Add's own locked write is the final word)
-      if ((await prisma.libraryItem.count({ where: { universeId: input.universeId }, take: MAX_LIBRARY_ITEMS })) >= MAX_LIBRARY_ITEMS) {
+      if (!item && (await prisma.libraryItem.count({ where: { universeId: input.universeId }, take: MAX_LIBRARY_ITEMS })) >= MAX_LIBRARY_ITEMS) {
         throw new ArtifactError('library_full', 409, `A Library keeps up to ${MAX_LIBRARY_ITEMS.toLocaleString('en-US')} items. Delete some to add more.`);
       }
       return { action: 'add', version: number, you };
@@ -975,13 +1007,15 @@ export async function readTeamCopyForBrick(input: { itemId: string; person: Pers
  */
 export async function withdrawTeamCopy(itemId: string, person: Person, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView }> {
   const { item, who, access } = await loadForMember(itemId, person, ctx.now);
-  requireManage(access);
+  // Its maker may take it out while they are a member; otherwise only those who manage the Library
+  const maker = item.addedById === who.id;
+  if (!maker) requireManage(access);
   // Under the Library's lock, asking again who may do this just before it is done (a manager removed a moment ago must not finish it).
   // The answer is read in the transaction that wrote it: a restore, or a delete, that comes a moment later changes what the item is,
   // not what this withdrawal did
   const left = await inLibrary(item.universeId, async (tx) => {
-    await requireStillIn(tx, item.universeId, who.id, ctx.now, 'manage');
-    await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { withdrawnAt: ctx.now, withdrawnById: who.id } });
+    await requireStillIn(tx, item.universeId, who.id, ctx.now, maker ? null : 'manage');
+    await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { withdrawnAt: ctx.now, withdrawnById: who.id, ...(maker ? { followsSince: null } : {}) } });
     await tx.libraryPass.deleteMany({ where: { itemId: item.id } });
     return tx.libraryItem.findUnique({ where: { id: item.id }, include: ITEM_INCLUDE });
   });
@@ -995,6 +1029,11 @@ export async function restoreTeamCopy(itemId: string, person: Person, ctx: Conte
   requireManage(access);
   const left = await inLibrary(item.universeId, async (tx) => {
     await requireStillIn(tx, item.universeId, who.id, ctx.now, 'manage');
+    // Asked under the lock: what its maker took out, only its maker puts back
+    const now = await tx.libraryItem.findUnique({ where: { id: item.id } });
+    if (now && takenOutByMaker(now) && now.addedById !== who.id) {
+      throw new ArtifactError('removed_by_maker', 403, 'The person who added it took it out. Only they can put it back.');
+    }
     await tx.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: { not: null }, platformRemovedAt: null }, data: { withdrawnAt: null, withdrawnById: null } });
     return tx.libraryItem.findUnique({ where: { id: item.id }, include: ITEM_INCLUDE });
   });

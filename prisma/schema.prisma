@@ -424,6 +424,9 @@ model LibraryItem {
   platformRemovedAt     DateTime? @map("platform_removed_at")
   platformRemovedById   String?   @map("platform_removed_by")
   platformRemovedReason String?   @map("platform_removed_reason") @db.VarChar(500)
+  // Since when it takes each version its maker publishes (lib/library-follow.ts). Null: it changes only when its maker updates it.
+  // It only counts while the maker has been a member without a break since that moment.
+  followsSince     DateTime? @map("follows_since")
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 

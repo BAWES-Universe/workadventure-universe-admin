@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { ArtifactError } from '@/lib/artifacts';
 import { libraryAccess, shutOut, loadForMember, resolveUser } from '@/lib/library-service';
 import type { Person } from '@/lib/artifact-service';
+import { follows, versionToShare } from '@/lib/library-follow';
 
 /**
  * What the game's Library screens need beside lib/library-service.ts: which teams a person is in (the switcher, the number
@@ -21,6 +22,10 @@ export interface LibraryTeamCopy {
   sourceVersion: number | null;
   /** The person added it, so they may update it. */
   mine: boolean;
+  /** The next version the person publishes goes here by itself. */
+  follows: boolean;
+  /** The person has a newer version than this one: the published one, or their latest while no link shows a fixed version. */
+  behind: boolean;
 }
 
 export interface LibraryTeam {
@@ -47,13 +52,19 @@ async function memberCount(universeId: string, ownerId: string): Promise<number>
   return members + 1;
 }
 
+type Own = { id: string; openScope: string; followsLatest: boolean; publishedVersion: number | null; latestVersion: number };
+
 /** The team copy of this person's own artifact in one Library. A withdrawn copy is not named (as in Add and Update). */
-async function copyOf(universeId: string, artifactId: string, userId: string): Promise<LibraryTeamCopy | undefined> {
-  const item = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId, sourceArtifactId: artifactId } } });
+async function copyOf(universeId: string, source: Own, userId: string, now: Date): Promise<LibraryTeamCopy | undefined> {
+  const item = await prisma.libraryItem.findUnique({ where: { universeId_sourceArtifactId: { universeId, sourceArtifactId: source.id } } });
   if (!item || item.withdrawnAt) return undefined;
   const version = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } }, select: { sourceVersion: true, createdAt: true } });
   if (!version) return undefined;
-  return { itemId: item.id, latestVersion: item.latestVersion, updatedAt: version.createdAt.toISOString(), sourceVersion: version.sourceVersion, mine: item.addedById === userId };
+  return {
+    itemId: item.id, latestVersion: item.latestVersion, updatedAt: version.createdAt.toISOString(), sourceVersion: version.sourceVersion, mine: item.addedById === userId,
+    follows: await follows(item, userId, now),
+    behind: version.sourceVersion !== null && version.sourceVersion < versionToShare(source),
+  };
 }
 
 export async function listLibraryTeams(input: { person: Person; artifactId?: string | null }, now: Date = new Date()): Promise<LibraryTeams> {
@@ -66,12 +77,12 @@ export async function listLibraryTeams(input: { person: Person; artifactId?: str
   });
   // Only an artifact of their own can have a copy to name: anything else is answered as if none was asked about
   const own = input.artifactId
-    ? await prisma.artifact.findFirst({ where: { id: input.artifactId, ownerId: who.id }, select: { id: true } })
+    ? await prisma.artifact.findFirst({ where: { id: input.artifactId, ownerId: who.id }, select: { id: true, openScope: true, followsLatest: true, publishedVersion: true, latestVersion: true } })
     : null;
   const teams: LibraryTeam[] = [];
   for (const universe of universes) {
     if (!(await libraryAccess(universe.id, who.id, now))) continue;
-    const copy = own ? await copyOf(universe.id, own.id, who.id) : undefined;
+    const copy = own ? await copyOf(universe.id, own, who.id, now) : undefined;
     teams.push({ id: universe.id, name: universe.name, slug: universe.slug, members: await memberCount(universe.id, universe.ownerId), ...(copy ? { copy } : {}) });
   }
 

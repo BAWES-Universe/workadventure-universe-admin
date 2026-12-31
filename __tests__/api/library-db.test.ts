@@ -45,6 +45,7 @@ import {
   withdrawTeamCopy,
 } from '@/lib/library-service';
 import { clearTeamCopyReports, listLibraryTeams, reportTeamCopy } from '@/lib/library-game';
+import { followPublish, followTeamCopy } from '@/lib/library-follow';
 import { POST as teamsRoute } from '@/app/api/library/teams/route';
 import { closePlatformReport, openPlatformReports } from '@/lib/library-platform-reports';
 import { DELETE as putBackRoute, GET as reportsRoute, PATCH as closeRoute, POST as removeRoute } from '@/app/api/admin/library-reports/route';
@@ -277,6 +278,95 @@ run('the team Library (real database)', () => {
       await prisma.ban.delete({ where: { id: everywhere.id } });
       expect(await libraryAccess(universes.a, people.banned.id, now)).not.toBeNull();
       await prisma.ban.deleteMany({ where: { id: { in: [lifted.id, old.id, elsewhere.id, elsewhereWorld.id] } } });
+    });
+  });
+
+  describe('the Library follows Publish', () => {
+    const versions = async (itemId: string) => (await prisma.libraryItemVersion.findMany({ where: { itemId }, orderBy: { number: 'asc' }, select: { sourceVersion: true } })).map((row) => row.sourceVersion);
+    const add = async (who: string, artifactId: string, version = 1) => (await addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId, version }, ctx())).item;
+    const publish = (artifactId: string, version: number, who = 'maker') => followPublish({ artifactId, version, person: personOf(who) }, ctx());
+
+    test('an item added now takes the next published version; asked again it is not done twice', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id);
+      expect(await publish(source.id, 2)).toEqual([{ itemId: item.id, universeId: universes.a, name: 'Team a', result: 'updated' }]);
+      expect(await publish(source.id, 2)).toMatchObject([{ result: 'current' }]);
+      const both = await Promise.all([publish(source.id, 3), publish(source.id, 3)]);
+      expect(both.flat().map((place) => place.result).filter((result) => result === 'updated')).toHaveLength(1);
+      expect(both.flat().every((place) => place.result === 'updated' || place.result === 'current')).toBe(true);
+      expect(await versions(item.id)).toEqual([1, 2, 3]);
+    });
+
+    test('an item from before stays as it is until its maker says so, and then takes the published version at once', async () => {
+      const source = await makeArtifact('maker', { versions: 3, openScope: 'link' });
+      const item = await add('maker', source.id);
+      await prisma.libraryItem.update({ where: { id: item.id }, data: { followsSince: null } });
+      await prisma.artifact.update({ where: { id: source.id }, data: { publishedVersion: 2 } });
+      expect(await publish(source.id, 2)).toEqual([]);
+      expect(await versions(item.id)).toEqual([1]);
+      expect((await listLibraryTeams({ person: personOf('maker'), artifactId: source.id })).teams.find((team) => team.id === universes.a)?.copy).toMatchObject({ follows: false, behind: true });
+
+      expect(await refused(followTeamCopy(item.id, personOf('owner'), undefined, ctx()))).toBe('maker_only');
+      expect(await followTeamCopy(item.id, personOf('maker'), undefined, ctx())).toEqual({ follows: true });
+      expect(await versions(item.id)).toEqual([1, 2]);
+      expect((await listLibraryTeams({ person: personOf('maker'), artifactId: source.id })).teams.find((team) => team.id === universes.a)?.copy).toMatchObject({ follows: true, behind: false });
+    });
+
+    test('a rule that refuses keeps the Library’s version and says which', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id);
+      await prisma.artifactVersion.update({ where: { artifactId_number: { artifactId: source.id, number: 2 } }, data: { askedById: people.member.id } });
+      expect(await publish(source.id, 2)).toMatchObject([{ itemId: item.id, result: 'refused', reason: 'no_authority' }]);
+      await prisma.libraryItem.update({ where: { id: item.id }, data: { followsSince: null } });
+      expect(await refused(followTeamCopy(item.id, personOf('maker'), undefined, ctx()))).toBe('no_authority');
+      expect(await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { followsSince: true, latestVersion: true } })).toEqual({ followsSince: null, latestVersion: 1 });
+    });
+
+    test('following ends when the maker leaves, and does not come back with them', async () => {
+      await makeUser('leaver');
+      await join('a', 'leaver');
+      const source = await makeArtifact('leaver', { versions: 3 });
+      const item = await add('leaver', source.id);
+      await leaveUniverse(prisma, universes.a, people.leaver.id);
+      expect(await publish(source.id, 2, 'leaver')).toEqual([]);
+      await join('a', 'leaver');
+      expect(await publish(source.id, 3, 'leaver')).toEqual([]);
+      expect(await versions(item.id)).toEqual([1]);
+    });
+
+    test('one team failing does not stop another, and only that one is left to do', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const inA = await add('maker', source.id);
+      const inB = (await addTeamCopy({ universeId: universes.b, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx())).item;
+      const failing = jest.spyOn(fakeFiles, 'put').mockRejectedValueOnce(new Error('the bucket is down'));
+      const places = await publish(source.id, 2);
+      failing.mockRestore();
+      expect(places.map((place) => [place.itemId, place.result])).toEqual([[inA.id, 'failed'], [inB.id, 'updated']]);
+      await updateTeamCopy({ itemId: inA.id, person: personOf('maker'), version: 2 }, ctx());
+      expect(await versions(inA.id)).toEqual([1, 2]);
+      expect(await versions(inB.id)).toEqual([1, 2]);
+    });
+
+    test('its maker takes it out and adds it again; nobody else puts it back', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id);
+      expect((await withdrawTeamCopy(item.id, personOf('maker'), ctx())).item).toMatchObject({ withdrawn: true, removedByMaker: true });
+      expect(await publish(source.id, 2)).toEqual([]);
+      expect(await refused(restoreTeamCopy(item.id, personOf('owner'), ctx()))).toBe('removed_by_maker');
+      expect((await checkTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 3 }, ctx())).action).toBe('add');
+      const again = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 3 }, ctx());
+      expect(again.item).toMatchObject({ id: item.id, withdrawn: false, latestVersion: 2 });
+      expect(await versions(item.id)).toEqual([1, 3]);
+      // Taken out again and added at the version it holds: the same item comes back, with no new version
+      await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+      expect((await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 3 }, ctx())).item).toMatchObject({ id: item.id, withdrawn: false, latestVersion: 2 });
+    });
+
+    test('what the team withdrew is not the maker’s to bring back', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await add('maker', source.id);
+      await withdrawTeamCopy(item.id, personOf('owner'), ctx());
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 2 }, ctx()))).toBe('already_in_library');
     });
   });
 
@@ -991,8 +1081,8 @@ run('the team Library (real database)', () => {
       await deleteShelf({ shelfId: shelf.id, person: personOf('editor') }, ctx());
       expect((await openTeamCopy(item.id, personOf('member'), null, ctx())).item.shelfIds).toEqual([]);
 
-      // Withdrawing: its own action, organizers only
-      for (const who of ['member', 'maker', 'editor', 'admin', 'scopededitor']) {
+      // Withdrawing: its own action, for who manages the Library (and the maker of this one item, tested with following)
+      for (const who of ['member', 'editor', 'admin', 'scopededitor']) {
         expect(await refused(withdrawTeamCopy(item.id, personOf(who), ctx()))).toBe('manage_required');
       }
       const held = tokenOf((await openTeamCopy(item.id, personOf('second'), null, ctx())).version.url as string);
