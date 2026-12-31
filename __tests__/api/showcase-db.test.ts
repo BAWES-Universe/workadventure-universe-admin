@@ -22,6 +22,7 @@ import { GET as collectionPage } from '@/app/showcase/[universeId]/[collectionId
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../helpers/artifacts-db').fakeFiles }));
 
 it('keeps the migration\'s locks inside the 5 second window and stores who may see each entry and collection', () => {
   const sql = readFileSync('prisma/migrations/20261231090000_showcases/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
@@ -265,16 +266,17 @@ run('Showcase', () => {
     expect((await get(place.id, place.owner)).entries).toEqual([]);
   });
 
-  it('closes when the universe turns private, shows nothing there, and stays closed until an organiser opens it', async () => {
+  it('closes when the universe turns private, shows outsiders nothing, and stays closed until an organiser opens it', async () => {
     const place = await universe();
     const rami = await makePerson('Rami');
     const id = await work(rami), later = await work(rami, true, 'Later');
     const entryId = await put(place, rami, id);
     await prisma.universe.update({ where: { id: place.id }, data: { isPublic: false } });
-    for (const person of [null, rami, place.owner]) expect(await get(place.id, person)).toBeNull();
+    for (const person of [null, rami]) expect(await get(place.id, person)).toBeNull();
+    expect(await get(place.id, place.owner)).toMatchObject({ membersOnly: true, open: false });
     expect((await webPage(place.id)).status).toBe(404);
     await answer(offer(place.id, rami, later), 'not_found');
-    await answer(call({ action: 'open', universeId: place.id }, place.owner), 'not_found');
+    await answer(call({ action: 'open', universeId: place.id }, rami), 'not_found');
     await prisma.universe.update({ where: { id: place.id }, data: { isPublic: true } });
     expect(await get(place.id, rami)).toBeNull();
     expect((await webPage(place.id)).status).toBe(404);

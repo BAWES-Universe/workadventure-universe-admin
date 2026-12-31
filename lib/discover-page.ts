@@ -1,6 +1,6 @@
 import { discoverPage } from './discover-browse';
 import { publicCollection, withFaces } from './discover-collections';
-import { readShowcase } from './showcase';
+import { collectionForAnyone, readShowcase } from './showcase';
 import { COVER_TONES, coverTone } from './discover-cover';
 import { publicMaker } from './discover-makers';
 import { GalleryError, noStore } from './discover-gallery';
@@ -73,6 +73,11 @@ export type ShowcaseAddress = { showcase: string; collectionId?: string };
 /** A universe's Showcase, or one of its collections, as anyone with the link sees it. */
 export async function publicShowcase({ showcase, collectionId }: ShowcaseAddress) {
   const view = await readShowcase(showcase, { person: { signedIn: false }, inChat: false });
+  if (!view && collectionId) {
+    // A private universe's "Anyone" collection stands alone: nothing about the universe, its name included
+    const alone = await collectionForAnyone(showcase, collectionId);
+    if (alone) return { view: undefined, collection: { id: collectionId, ...alone }, items: alone.items };
+  }
   if (!view?.open) throw new GalleryError('not_found', 404);
   if (!collectionId) return { view, collection: undefined, items: view.entries };
   const collection = view.collections.find(one => one.id === collectionId);
@@ -83,20 +88,21 @@ export async function publicShowcase({ showcase, collectionId }: ShowcaseAddress
 
 async function showcaseContent(w: Words, page: ShowcaseAddress) {
   const { view, collection, items } = await publicShowcase(page);
-  const name = w.showcaseOf.replace('{name}', () => view.universeName);
+  const name = view ? w.showcaseOf.replace('{name}', () => view.universeName) : '';
   const title = collection ? collection.title : name;
-  const intro = collection ? collection.intro : view.intro;
+  const intro = collection ? collection.intro : view!.intro;
   const base = `/showcase/${encodeURIComponent(page.showcase)}`;
-  // Offering happens in Universe, signed in: the game reads this part of its address once it has loaded
+  // Offering happens in Universe, signed in: the game reads this part of its address once it has loaded. A private universe takes
+  // offers from its members, inside it
   const offer = `${getPlayOrigin()}/#discover=1&showcase=${encodeURIComponent(page.showcase)}${collection ? `&collection=${encodeURIComponent(collection.id)}` : ''}`;
-  const rows = collection ? '' : view.collections.map(c => `<a class="collection" href="${base}/${encodeURIComponent(c.id)}">
+  const rows = collection || !view ? '' : view.collections.map(c => `<a class="collection" href="${base}/${encodeURIComponent(c.id)}">
     <strong dir="auto">${escape(c.title)}</strong><small dir="auto">${escape(c.intro)}</small></a>`).join('');
-  const head = `${collection ? `<p><a href="${base}" dir="auto">${escape(name)}</a></p>` : ''}<h1 dir="auto">${escape(title)}</h1><p dir="auto">${escape(intro)}</p>
-    <a class="offer" href="${escape(offer)}">${w.offer}</a>`;
+  const head = `${collection && view ? `<p><a href="${base}" dir="auto">${escape(name)}</a></p>` : ''}<h1 dir="auto">${escape(title)}</h1><p dir="auto">${escape(intro)}</p>
+    ${view ? `<a class="offer" href="${escape(offer)}">${w.offer}</a>` : ''}`;
   const list = items.length ? `<h2>${collection ? w.work : w.everything}</h2>${grid(w, items)}` : '';
   return {
     title,
-    preview: items.length ? { by: name, path: `${base}${collection ? `/${encodeURIComponent(collection.id)}` : ''}/cover.png` } : undefined,
+    preview: items.length ? { by: name || w.collection, path: `${base}${collection ? `/${encodeURIComponent(collection.id)}` : ''}/cover.png` } : undefined,
     html: head + (rows ? `<h2>${w.collections}</h2><section>${rows}</section>` : '') + list,
   };
 }

@@ -247,6 +247,7 @@ const client: Row = {
   },
   // The team Library's passes (lib/library-service.ts): the artifact tests make none, so an address that is no artifact pass is looked for here and not found
   libraryPass: { findUnique: async () => null },
+  showcasePass: { findUnique: async () => null },
   artifactPass: {
     create: async ({ data }: Row) => {
       if (db.passes.some((pass) => pass.tokenHash === data.tokenHash)) throw new Error('unique violation');
