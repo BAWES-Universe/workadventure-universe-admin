@@ -31,7 +31,8 @@ const requests = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('preview') }),
   z.strictObject({ action: z.literal('me') }),
   z.strictObject({ action: z.literal('disable') }),
-  // `disable` and `enabled` are what a game from before every page was on still sends: taken, and they change nothing
+  // `disable` is what a game from before every page was on still sends: taken, and it changes nothing. `enabled` never decides whether a page
+  // exists, only whether this text was saved for a page that is on: that older game saves `false` while its page is not shown.
   z.strictObject({ action: z.literal('save'), handle, name: displayName, bio: description.optional(), enabled: z.boolean().optional() }),
 ]);
 
@@ -53,10 +54,16 @@ const SPELLED: Record<string, string> = { ß: 'ss', æ: 'ae', œ: 'oe', ø: 'o',
 const BASE_LENGTH = 34;
 const NEUTRAL = 'member';
 
-/** A name as an address: its Latin letters and numbers joined by single hyphens, or null where it has no letter to give. */
-export function addressFrom(name: string | null | undefined): string | null {
+/**
+ * A name as an address: its Latin letters and numbers joined by single hyphens, or null where it has no letter to give. A new account's name can
+ * be its sign-in username, often the part of the email before the @: one that is exactly that part and reads like a username (a digit, dot,
+ * underscore, plus or hyphen in it) gives no address. A plain word such as a first name does.
+ */
+export function addressFrom(name: string | null | undefined, email?: string | null): string | null {
   const shown = shownName(name);
   if (!shown || shown.includes('@')) return null;
+  const local = email?.trim().split('@')[0];
+  if (local && shown.toLowerCase() === local.toLowerCase() && /[0-9._+-]/.test(shown)) return null;
   const spelled = shown.normalize('NFKD').replace(/[\p{M}'’]/gu, '').toLowerCase().replace(/[ßæœøđðłþı]/g, letter => SPELLED[letter]);
   const address = spelled.replace(/[^a-z0-9]+/g, '-').replace(/^-/, '').slice(0, BASE_LENGTH).replace(/-$/, '');
   return /[a-z]/.test(address) ? address : null;
@@ -78,9 +85,9 @@ export async function ensureMakerPage(userId: string): Promise<boolean> {
     if (await tx.discoverMaker.findUnique({ where: { userId }, select: { userId: true } })) return false;
     // The account is held while its page is written: a deletion waits, then takes the page with it
     await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR KEY SHARE`;
-    const user = await tx.user.findFirst({ where: { AND: [{ id: userId, isGuest: false }, NOT_SYSTEM_USER] }, select: { name: true } });
+    const user = await tx.user.findFirst({ where: { AND: [{ id: userId, isGuest: false }, NOT_SYSTEM_USER] }, select: { name: true, email: true } });
     if (!user) return false;
-    const base = addressFrom(user.name);
+    const base = addressFrom(user.name, user.email);
     for (let attempt = 0; attempt < 12; attempt++) {
       const candidate = attempt === 0 && base ? base : `${base ?? NEUTRAL}-${ending(attempt < 8 ? 4 : 5)}`;
       if (!handle.safeParse(candidate).success) continue;
@@ -165,12 +172,15 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
   // No open connection while the picture is read. The handle is read again after it.
   const picture = await wokaLayersFor(userId);
   return snapshot(async tx => {
-    const live = await tx.discoverMaker.findFirst({ where: { ...where, userId }, select: { handle: true, name: true, ownName: true, bio: true } });
+    const live = await tx.discoverMaker.findFirst({ where: { ...where, userId }, select: { handle: true, name: true, ownName: true, bio: true, enabled: true } });
     if (!live || !await activeAccount(tx, userId)) unavailable();
-    const { handle: address, bio } = live;
+    const { handle: address } = live;
+    // What was written while the page was not shown stays private until it is saved again
+    const bio = live.enabled ? live.bio : '';
+    const written = live.ownName && live.enabled;
     // The name its owner wrote for the page, else the name they go by now
-    const account = live.ownName ? null : await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
-    const name = (live.ownName ? live.name : copied(account?.name ?? null)) || address;
+    const account = written ? null : await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
+    const name = (written ? live.name : copied(account?.name ?? null)) || address;
     // Work whose "Show my name" is off is not put under the maker's name, here either
     const items = (await listed(tx, { maker: userId }))
       .filter(item => item.named)
@@ -206,7 +216,7 @@ export async function makers(viewer: Viewer, input: unknown) {
   return prisma.$transaction(async tx => {
     const userId = await signedIn(tx, viewer);
     const where = { userId };
-    const select = { handle: true, name: true, ownName: true, bio: true };
+    const select = { handle: true, name: true, ownName: true, bio: true, enabled: true };
     if (command.action === 'save') {
       // One person's saves one at a time (so the handle they hold is the one that is read below), then the handles this save touches (the new
       // one, and the one it gives up) in one sorted order: serialized before checking, so neither a duplicate handle nor a losing request's
@@ -228,7 +238,7 @@ export async function makers(viewer: Viewer, input: unknown) {
       if (kept) await tx.discoverHandleReservation.deleteMany({ where: { handle: command.handle, userId } });
       // A name that is the account's own goes on following it; any other is kept as written
       const account = await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
-      const data = { handle: command.handle, name: command.name, ownName: command.name !== copied(account?.name ?? null), ...(command.bio === undefined ? {} : { bio: command.bio }) };
+      const data = { handle: command.handle, name: command.name, ownName: command.name !== copied(account?.name ?? null), enabled: command.enabled ?? true, ...(command.bio === undefined ? {} : { bio: command.bio }) };
       const profile = await tx.discoverMaker.upsert({ where, create: { userId, ...data }, update: data, select });
       if (current && current.handle !== command.handle) {
         // The order handles were given up in is explicit: each one is stamped later than every other this account kept (never earlier than the
@@ -249,9 +259,9 @@ export async function makers(viewer: Viewer, input: unknown) {
   });
 }
 
-/** What the owner edits. `enabled` is always true: a game from before every page was on still reads it. */
-async function shownProfile(tx: Tx, userId: string, profile: { handle: string; name: string; ownName: boolean; bio: string }) {
-  const { handle: address, name, ownName, bio } = profile;
+/** What the owner edits: the stored words, also those not shown yet, so they are there to be saved. */
+async function shownProfile(tx: Tx, userId: string, profile: { handle: string; name: string; ownName: boolean; bio: string; enabled: boolean }) {
+  const { handle: address, name, ownName, bio, enabled } = profile;
   const account = ownName ? null : await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
-  return { handle: address, name: ownName ? name : copied(account?.name ?? null), bio, enabled: true };
+  return { handle: address, name: ownName ? name : copied(account?.name ?? null), bio, enabled };
 }

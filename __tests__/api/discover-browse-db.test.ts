@@ -153,7 +153,7 @@ run('Discover gallery and private stars', () => {
       await tx.$executeRaw`CREATE TEMP TABLE discover_makers(user_id text, name text, handle text, enabled boolean, own_name boolean) ON COMMIT DROP`;
       await tx.$executeRaw`CREATE TEMP TABLE discover_collections(id text, owner_id text, title text, curated boolean) ON COMMIT DROP`;
       await tx.$executeRaw`CREATE TEMP TABLE discover_collection_entries(collection_id text, kind text, subject_id text) ON COMMIT DROP`;
-      await tx.$executeRaw`INSERT INTO discover_makers VALUES (${sara.id}, 'Lina', 'lina', false, true)`;
+      await tx.$executeRaw`INSERT INTO discover_makers VALUES (${sara.id}, 'Lina', 'lina', true, true)`;
       await tx.$executeRaw`INSERT INTO discover_collections VALUES
         ('a', ${sara.id}, 'Other account', false), ('b', ${omar.id}, 'Mine', false), ('c', ${omar.id}, 'Team', true)`;
       await tx.$executeRaw`INSERT INTO discover_collection_entries SELECT id, 'artifact', ${a.id} FROM discover_collections`;
@@ -360,7 +360,7 @@ run('Discover gallery and private stars', () => {
     try {
       for (const card of await shown()) expect(card).toMatchObject({ makerName: sara.name, makerHandle: null });
       expect(await ids('Sara' + token)).toEqual([a.id, t.id].sort());
-      await prisma.$executeRaw`INSERT INTO discover_makers (user_id, name, handle, enabled, own_name) VALUES (${sara.id}, ${'Lina' + token}, ${'lina' + token}, FALSE, TRUE)`;
+      await prisma.$executeRaw`INSERT INTO discover_makers (user_id, name, handle, enabled, own_name) VALUES (${sara.id}, ${'Lina' + token}, ${'lina' + token}, TRUE, TRUE)`;
       for (const card of await shown()) expect(card).toMatchObject({ makerName: 'Lina' + token, makerHandle: 'lina' + token });
       expect(await ids('Lina' + token)).toEqual([a.id, t.id].sort());
       expect(await ids('Sara' + token)).toEqual([]);

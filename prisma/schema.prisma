@@ -6024,7 +6024,8 @@ model DriveTrash {
 }
 
 // Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). No avatar is copied; `name` is the page's own only when
-// `ownName`, else readers take the account's. `enabled` decides nothing and stays one release for the Orbit before this one.
+// `ownName`, else readers take the account's. `enabled` never decides whether the page exists: it says `name` and `bio` were saved for a page
+// that is on, so words written while a page was not shown stay private until saved again.
 // The migration removes a person's rows on account deletion.
 model DiscoverMaker {
   userId   String  @id @map("user_id")

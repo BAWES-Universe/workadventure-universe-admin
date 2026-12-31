@@ -9,13 +9,15 @@ import { getPlayOrigin, ownOrigin } from './origin-policy';
 // signed-in profile are part of a maker address.
 const headings = {
   en: { goneCollection: 'This collection isn’t available', goneMaker: 'This maker page isn’t available',
-    goneWhy: 'The link may be old, or its maker made it private.', explore: 'Explore Discover', now: 'On Discover now',
+    goneWhy: 'The link may be old, or its maker made it private.', goneMakerWhy: 'The link may be old, or nothing on it is public right now.',
+    explore: 'Explore Discover', now: 'On Discover now',
     collectionBy: 'Collection by {name}', collection: 'Collection', team: 'Collection by the Universe team',
     failed: 'Something went wrong on our side', retry: 'The page didn’t load this time. Try again in a moment.', again: 'Try again',
     withBrick: '{person} with {brick}', pinned: 'Pinned', work: 'Work', collections: 'Collections', brick_template: 'Brick template',
     app: 'App', page: 'Page', markdown: 'Doc', svg: 'Picture' },
   ar: { goneCollection: 'هذه المجموعة غير متاحة', goneMaker: 'صفحة الصانع هذه غير متاحة',
-    goneWhy: 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', explore: 'تصفّح «اكتشف»', now: 'الآن في «اكتشف»',
+    goneWhy: 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', goneMakerWhy: 'قد يكون الرابط قديمًا، أو لا يوجد فيها شيء عام الآن.',
+    explore: 'تصفّح «اكتشف»', now: 'الآن في «اكتشف»',
     collectionBy: 'مجموعة من {name}', collection: 'مجموعة', team: 'مجموعة من فريق Universe',
     failed: 'حدث خطأ من جهتنا', retry: 'لم تُحمّل الصفحة هذه المرة. حاول مرة أخرى بعد قليل.', again: 'حاول مجددًا',
     withBrick: '{person} مع {brick}', pinned: 'مثبّت', work: 'الأعمال', collections: 'المجموعات', brick_template: 'قالب بريك',
@@ -169,9 +171,10 @@ export async function galleryPage(request: Request, page: { handle: string } | {
     } else {
       // Gone, private and deleted are one page: it never says which, so a private collection stays private
       const title = 'id' in page ? words.goneCollection : words.goneMaker;
+      const why = 'id' in page ? words.goneWhy : words.goneMakerWhy;
       // Universe opens on Discover: the game reads this part of its address once it has loaded
       const universe = `${getPlayOrigin()}/#discover=1`;
-      body = { title, styles: emptyStyles, html: `${logo}<div class="middle">${lost}<h1>${title}</h1><p>${words.goneWhy}</p><a class="button" href="${escape(universe)}">${words.explore}</a></div>${await onDiscoverNow(words, universe)}` };
+      body = { title, styles: emptyStyles, html: `${logo}<div class="middle">${lost}<h1>${title}</h1><p>${why}</p><a class="button" href="${escape(universe)}">${words.explore}</a></div>${await onDiscoverNow(words, universe)}` };
     }
   }
   return new Response(`<!doctype html><html lang="${lang}" dir="${lang === 'ar' ? 'rtl' : 'ltr'}"><head>

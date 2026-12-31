@@ -1327,6 +1327,22 @@ run('Discover collections and makers', () => {
     for (const none of [null, '', '   ', '1234', 'محمد', 'me@host', 'Sara <sara@example.test>']) expect(addressFrom(none)).toBeNull();
   });
 
+  it('gives no address from a sign-in username that is the first part of the email, and keeps a plain first name', async () => {
+    // makePerson gives the account the email `<name><tag>@example.test`
+    const username = await makePerson('Mohd.ali92'), firstName = await makePerson('Sarita');
+    await prisma.user.update({ where: { id: username.id }, data: { name: username.email.split('@')[0].toUpperCase() } });
+    await prisma.user.update({ where: { id: firstName.id }, data: { name: 'Sarita', email: 'sarita@' + tag + '.example.test' } });
+    for (const person of [username, firstName]) await ensureMakerPage(person.id);
+    const address = async (person: Person) => (await prisma.discoverMaker.findUniqueOrThrow({ where: { userId: person.id } })).handle;
+    expect(await address(username)).toMatch(/^member-[a-z0-9]{4}$/);
+    expect(await address(firstName)).toMatch(/^sarita(-[a-z0-9]{4})?$/);
+    // The name on the page is the one the credit already shows
+    expect((await answer(maker({ action: 'preview' }, username))).maker.name).toBe(username.email.split('@')[0].toUpperCase());
+    for (const name of ['mohd.ali92', 'mohd_ali', 'ali+x', 'ali-b', 'ali92']) expect(addressFrom(name, name + '@example.test')).toBeNull();
+    expect(addressFrom('mohd.ali92', 'someone@example.test')).toBe('mohd-ali92');
+    expect(addressFrom('Sara', 'sara@example.test')).toBe('sara');
+  });
+
   it('gives every account that has no page one, at start and again with nothing left to do, and guests none', async () => {
     const person = await makePerson('Existing' + tag), visitor = await makePerson('Passing' + tag);
     await prisma.user.update({ where: { id: visitor.id }, data: { isGuest: true } });
@@ -1360,6 +1376,7 @@ run('Discover collections and makers', () => {
     };
     await status(404);
     expect(await html(address)).toEqual(await html('nobody-' + tag));
+    expect((await html(address)).body).toContain('nothing on it is public right now');
     // A link-only page is not on Discover, pinned or not: it puts nothing on the page
     const linkOnly = await page(author, false);
     await prisma.artifact.update({ where: { id: linkOnly }, data: { openScope: 'link', publishedVersion: 1, publishedTitle: 'Link only', publishedAt: new Date() } });
@@ -1379,18 +1396,36 @@ run('Discover collections and makers', () => {
     expect((await answer(maker({ action: 'preview' }, author))).maker).toMatchObject({ items: [], pin: null });
   });
 
-  it('keeps a page on whatever an older game or the Orbit before this one wrote', async () => {
+  it('keeps words written while a page was not shown private until they are saved again, and the page itself always on', async () => {
     const author = await makePerson('Older');
-    await page(author);
+    const artifactId = await page(author);
+    const id = await createFor(author);
+    await answer(collection({ action: 'add', id, ...ref(artifactId) }, author));
+    await answer(collection({ action: 'publish', id }, author));
+    expect(await pass(id, await revision(id))).toBe(true);
     const address = 'older-' + tag;
     // The Orbit before this one writes a row switched off, without saying whose name it is
-    await prisma.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, enabled) VALUES (${author.id}, ${address}, 'Written', false)`;
+    await prisma.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, bio, enabled) VALUES (${author.id}, ${address}, 'Pen name', 'Private line', false)`;
     const get = { action: 'get', handle: address };
-    expect((await answer(maker(get, null))).maker.name).toBe('Written');
-    // A game from before sends enabled, or asks to hide: neither hides anything
-    await answer(maker({ action: 'save', handle: address, name: 'Written', enabled: false }, author));
-    expect((await answer(maker({ action: 'disable' }, author))).profile).toMatchObject({ handle: address, enabled: true });
-    await answer(maker(get, null));
+    const hidden = async () => {
+      expect((await answer(maker(get, null))).maker).toMatchObject({ name: 'Older', bio: '' });
+      expect((await live(id)).entries[0]).toMatchObject({ makerName: 'Older', makerHandle: address });
+      expect((await live(id)).ownerName).toBe('Older');
+      expect(JSON.stringify((await answer(maker(get, null))).maker)).not.toContain('Pen name');
+      expect((await answer(maker({ action: 'me' }, author))).profile).toEqual({ handle: address, name: 'Pen name', bio: 'Private line', enabled: false });
+    };
+    await hidden();
+    // Today's game saves with `enabled: false` until its page is shown, and can ask to hide: neither takes the page away
+    await answer(maker({ action: 'save', handle: address, name: 'Pen name', bio: 'Private line', enabled: false }, author));
+    await answer(maker({ action: 'disable' }, author));
+    await hidden();
+    await answer(maker({ action: 'save', handle: address, name: 'Pen name', bio: 'Private line' }, author));
+    expect((await answer(maker(get, null))).maker).toMatchObject({ name: 'Pen name', bio: 'Private line' });
+    expect((await live(id)).entries[0]).toMatchObject({ makerName: 'Pen name' });
+    expect((await answer(maker({ action: 'me' }, author))).profile.enabled).toBe(true);
+    // Asking to hide changes nothing
+    await answer(maker({ action: 'disable' }, author));
+    expect((await answer(maker(get, null))).maker.bio).toBe('Private line');
   });
 
   it('limits how many collections one member can make, but not another member or a curator', async () => {
