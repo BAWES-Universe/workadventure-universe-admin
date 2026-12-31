@@ -1,5 +1,6 @@
 'use client';
 
+import { useAdminLanguage } from '../use-admin-language';
 import Link from 'next/link';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { ArrowUpRight, ChevronDown, ChevronRight } from 'lucide-react';
@@ -27,26 +28,26 @@ const limitHref = (id: string) => `/admin/limits/safety#limit-${id}`;
 
 /** The limit each thing opens. */
 const LIMIT_OF: Record<'limit_computers' | 'limit_apps' | 'limit_speech', string> = { limit_computers: 'poolCeilingMicros', limit_apps: 'appUseCeilingMicros', limit_speech: 'speechCeilingSeconds' };
-const AREAS: Record<AreaKey, { title: string; limit: string }> = {
-  chat: { title: 'Chat', limit: 'signedIn' },
-  computers: { title: 'Computers', limit: 'poolCeilingMicros' },
-  apps: { title: 'Connected Apps', limit: 'appUseCeilingMicros' },
-  instant: { title: 'Instant Apps', limit: 'exposureCeilingMicros' },
-  speech: { title: 'Speech', limit: 'speechCeilingSeconds' },
-  files: { title: 'Files we keep', limit: 'storageMicrosPerGbMonth' },
+const AREAS: Record<AreaKey, { title: string; arabic: string; limit: string }> = {
+  chat: { title: 'Chat', arabic: 'الدردشة', limit: 'signedIn' },
+  computers: { title: 'Computers', arabic: 'أجهزة الكمبيوتر', limit: 'poolCeilingMicros' },
+  apps: { title: 'Connected Apps', arabic: 'التطبيقات المتصلة', limit: 'appUseCeilingMicros' },
+  instant: { title: 'Instant Apps', arabic: 'التطبيقات الفورية', limit: 'exposureCeilingMicros' },
+  speech: { title: 'Speech', arabic: 'الصوت', limit: 'speechCeilingSeconds' },
+  files: { title: 'Files we keep', arabic: 'الملفات المحفوظة', limit: 'storageMicrosPerGbMonth' },
 };
 
 /** The viewer's own clock: "4:05 PM" today, the day before that. */
-function when(iso: string): string {
+function when(iso: string, ar: boolean): string {
   const at = new Date(iso);
-  const time = at.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-  return at.toDateString() === new Date().toDateString() ? time : `${dayWords(at)}, ${time}`;
+  const time = at.toLocaleTimeString(ar ? 'ar-SA' : 'en-US', { hour: 'numeric', minute: '2-digit' });
+  return at.toDateString() === new Date().toDateString() ? time : `${dayWords(at, ar ? 'ar' : 'en')}${ar ? '،' : ','} ${time}`;
 }
 
-const changedWhen = (iso: string) => {
+const changedWhen = (iso: string, ar: boolean) => {
   const at = new Date(iso);
-  const time = at.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-  return at.toDateString() === new Date().toDateString() ? `today, ${time}` : `${dayWords(at)}, ${time}`;
+  const time = at.toLocaleTimeString(ar ? 'ar-SA' : 'en-US', { hour: 'numeric', minute: '2-digit' });
+  return at.toDateString() === new Date().toDateString() ? (ar ? `اليوم، ${time}` : `today, ${time}`) : `${dayWords(at, ar ? 'ar' : 'en')}${ar ? '،' : ','} ${time}`;
 };
 
 /** A money figure never wraps or flips, whichever way the page reads. */
@@ -95,7 +96,21 @@ function Bar({ share, warn }: { share: number; warn?: boolean }) {
 }
 
 /** What a row says about running out, when it is not simply "about N days left". */
-function outlookWords(outlook: Outlook, renewsAt: string | null): string {
+function outlookWords(outlook: Outlook, renewsAt: string | null, ar: boolean): string {
+  if (ar) {
+    if (outlook.why === 'free') return 'تكلفة استخدام التطبيقات صفر';
+    if (outlook.out) return 'نفد الرصيد';
+    if (outlook.lasts === 'renews') return renewsAt ? `تتجدد الباقة في ${dayWords(new Date(renewsAt), 'ar')} قبل نفادها` : 'تتجدد الباقة قبل نفادها';
+    if (outlook.lasts === 'resets') return 'بهذا المعدّل تكفي حتى نهاية الشهر';
+    if (outlook.days !== null) return outlook.atMost ? atMostWords(outlook.days, 'ar') : daysWords(outlook.days, 'ar');
+    if (outlook.why === 'no_use') return 'لم تُستخدم مؤخرًا';
+    if (outlook.why === 'refills') return 'يُشحن الرصيد تلقائيًا فلا ينفد';
+    if (outlook.why === 'not_set') return 'غير محدد';
+    if (outlook.why === 'paused') return 'متوقفة لأن الحد صفر';
+    if (outlook.why === 'unpriced') return 'لم يُحدَّد سعر بعض الاستخدامات بعد';
+    return 'لا توجد بيانات كافية بعد';
+  }
+  if (outlook.why === 'free') return 'App use costs 0';
   if (outlook.out) return 'Used up';
   if (outlook.lasts === 'renews') return renewsAt ? `Renews on ${dayWords(new Date(renewsAt))}, before it runs out` : 'Renews before it runs out';
   if (outlook.lasts === 'resets') return 'On pace to last the month';
@@ -112,27 +127,28 @@ function outlookWords(outlook: Outlook, renewsAt: string | null): string {
 const estimated = (outlook: Outlook) => !outlook.out && outlook.days !== null && !outlook.lasts;
 
 function Running({ report }: { report: BudgetReport }) {
+  const { ar } = useAdminLanguage();
   if (!report.running.length) return null;
   return (
     <section aria-labelledby="budget-running" className="min-w-0" data-testid="budget-running">
-      <SectionHeader id="budget-running" title="Running out soon" />
+      <SectionHeader id="budget-running" title={ar ? 'أوشك على النفاد' : 'Running out soon'} />
       <div className="grid min-w-0 gap-2">
         {report.running.map((warning) => (
           <article key={warning.item} className="grid gap-2 rounded-[18px] border border-amber-500/60 bg-card bg-[linear-gradient(160deg,rgb(245_158_11/0.10),transparent_60%)] p-4" data-testid={`budget-running-${warning.item}`}>
             <h3 className="flex flex-wrap items-center gap-2 text-[15px] font-semibold leading-snug">
-              <Words>{warningTitle(warning)}</Words>
+              <Words>{warningTitle(warning, ar ? 'ar' : 'en')}</Words>
               {!warning.out && warning.days !== null && <SurePill how="Estimated" />}
             </h3>
-            <p className="text-sm leading-relaxed text-foreground/90"><Words>{warningBody(warning)}</Words></p>
+            <p className="text-sm leading-relaxed text-foreground/90"><Words>{warningBody(warning, ar ? 'ar' : 'en')}</Words></p>
             {warning.fix === 'limit' ? (
               <Button asChild className="justify-self-start">
-                <Link href={limitHref(LIMIT_OF[warning.item as keyof typeof LIMIT_OF])}>Change this limit</Link>
+                <Link href={limitHref(LIMIT_OF[warning.item as keyof typeof LIMIT_OF])}>{ar ? 'غيّر هذا الحد' : 'Change this limit'}</Link>
               </Button>
             ) : (
               warning.topUpUrl && (
                 <Button asChild className="justify-self-start">
                   <a href={warning.topUpUrl} target="_blank" rel="noopener noreferrer">
-                    Top up <ArrowUpRight aria-hidden="true" className="rtl:-scale-x-100" />
+                    {ar ? 'اشحن الرصيد' : 'Top up'} <ArrowUpRight aria-hidden="true" className="rtl:-scale-x-100" />
                   </a>
                 </Button>
               )
@@ -144,65 +160,74 @@ function Running({ report }: { report: BudgetReport }) {
   );
 }
 
-function areaContext(area: AreaRow, report: BudgetReport, limit: BudgetLimit | undefined): ReactNode {
-  if (area.key === 'chat') return <Sub><Words>Fair usage for each person</Words></Sub>;
-  if (area.key === 'instant') return <Sub><Words>Has its own limits</Words></Sub>;
-  if (area.key === 'files') return <Sub><Words>Goes on every month</Words></Sub>;
+function areaContext(area: AreaRow, report: BudgetReport, limit: BudgetLimit | undefined, ar: boolean): ReactNode {
+  if (area.key === 'chat') return <Sub><Words>{ar ? 'استخدام عادل لكل شخص' : 'Fair usage for each person'}</Words></Sub>;
+  if (area.key === 'instant') return <Sub><Words>{ar ? 'لها حدود خاصة بها' : 'Has its own limits'}</Words></Sub>;
+  if (area.key === 'files') return <Sub><Words>{ar ? 'تتكرر التكلفة شهريًا' : 'Goes on every month'}</Words></Sub>;
   if (area.key === 'speech') {
     const hours = (seconds: number) => (seconds / 3600).toLocaleString('en', { maximumFractionDigits: 1 });
     const { used, ceiling } = report.speechSeconds;
+    if (ar) return <Sub><Words>{ceiling === null ? `استُخدمت ${hours(used)} ساعة. لم يُحدّد حدّ، فتوقفت الخدمة` : `استُخدمت ${hours(used)} من أصل ${hours(ceiling)} ساعة`}</Words></Sub>;
     return <Sub><Words>{ceiling === null ? `${hours(used)} hours used. No limit is set, so it is stopped` : `${hours(used)} of ${hours(ceiling)} hours used`}</Words></Sub>;
   }
   if (area.key === 'computers') {
     const { heldMicros, setAsideMicros } = report.computers;
+    if (ar && (heldMicros > 0 || setAsideMicros > 0)) return (
+      <Sub><Words>
+        {heldMicros > 0 && <>حُجز مبلغ إضافي قدره <Money>{usd(heldMicros)}</Money> للمهام الجارية</>}
+        {heldMicros > 0 && setAsideMicros > 0 && '. '}
+        {setAsideMicros > 0 && <>خُصص <Money>{usd(setAsideMicros)}</Money> للأقراص والاحتياطي</>}
+      </Words></Sub>
+    );
     const parts = [heldMicros > 0 && `${usd(heldMicros)} more is held for running jobs`, setAsideMicros > 0 && `${usd(setAsideMicros)} is set aside for disks and reserve`].filter(Boolean);
-    return <Sub><Words>{parts.length ? parts.join('. ') : limit ? outlookWords(limit.outlook, null) : ''}</Words></Sub>;
+    return <Sub><Words>{parts.length ? parts.join('. ') : limit ? outlookWords(limit.outlook, null, ar) : ''}</Words></Sub>;
   }
-  return <Sub><Words>{limit ? outlookWords(limit.outlook, null) : ''}</Words></Sub>;
+  return <Sub><Words>{limit ? outlookWords(limit.outlook, null, ar) : ''}</Words></Sub>;
 }
 
 function Month({ report }: { report: BudgetReport }) {
+  const { ar } = useAdminLanguage();
   const { month } = report;
-  const endsOn = dayWords(new Date(new Date(month.end).getTime() - 1), 'en', 'UTC');
+  const endsOn = dayWords(new Date(new Date(month.end).getTime() - 1), ar ? 'ar' : 'en', 'UTC');
   const limitOf = (area: AreaKey) => report.limits.find((row) => row.item === (area === 'computers' ? 'limit_computers' : area === 'apps' ? 'limit_apps' : area === 'speech' ? 'limit_speech' : null));
   const running = new Set(report.running.map((row) => row.item));
   return (
     <section aria-labelledby="budget-month" className="min-w-0" data-testid="budget-month">
-      <SectionHeader id="budget-month" title="This month" />
+      <SectionHeader id="budget-month" title={ar ? 'هذا الشهر' : 'This month'} />
       <div className="grid gap-4 rounded-[18px] border border-border bg-card p-4">
         <div>
           <p className="text-3xl font-bold tabular-nums" data-testid="budget-spent">
             {month.spentMicros === null ? (
-              'Unknown'
+              ar ? 'غير معروف' : 'Unknown'
             ) : (
               <Words>
-                {month.incomplete ? 'at least ' : ''}
+                {month.incomplete ? (ar ? 'على الأقل ' : 'at least ') : ''}
                 <Money>{usd(month.spentMicros)}</Money>
               </Words>
             )}
           </p>
           <p className="text-xs text-muted-foreground">
             <Words>
-              spent so far{month.estimated ? ', part estimated' : ''}
-              {month.incomplete ? '. Some of it has no price yet' : ''}
+              {ar ? 'المبلغ المنفق حتى الآن' : 'spent so far'}{month.estimated ? (ar ? '، وبعضه تقديري' : ', part estimated') : ''}
+              {month.incomplete ? (ar ? '. لم يُحدّد سعر بعض الاستخدامات بعد' : '. Some of it has no price yet') : ''}
             </Words>
           </p>
         </div>
         <div>
           {month.forecastMicros === null ? (
             <p className="text-sm text-muted-foreground" data-testid="budget-forecast">
-              {month.spentMicros === null ? 'Where the month ends is unknown until there is a price.' : 'Not enough data yet to say where the month ends.'}
+              {ar ? (month.spentMicros === null ? 'يتعذّر تقدير إنفاق نهاية الشهر حتى يتوفر سعر.' : 'لا توجد بيانات كافية بعد لتقدير إنفاق نهاية الشهر.') : month.spentMicros === null ? 'Where the month ends is unknown until there is a price.' : 'Not enough data yet to say where the month ends.'}
             </p>
           ) : (
             <>
               <p className="text-3xl font-bold tabular-nums" data-testid="budget-forecast">
                 <Words>
-                  {month.forecastPartial ? 'at least ' : 'about '}
+                  {ar ? (month.forecastPartial ? 'على الأقل ' : 'نحو ') : month.forecastPartial ? 'at least ' : 'about '}
                   <Money>{usd(month.forecastMicros)}</Money>
                 </Words>
               </p>
               <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <Words>by {endsOn}</Words> <SurePill how="Estimated" />
+                <Words>{ar ? 'بحلول' : 'by'} {endsOn}</Words> <SurePill how="Estimated" />
               </p>
             </>
           )}
@@ -212,28 +237,28 @@ function Month({ report }: { report: BudgetReport }) {
         {month.areas.map((area) => {
           const limit = limitOf(area.key);
           const share = limit && limit.ceiling ? (area.key === 'speech' ? report.speechSeconds.used / limit.ceiling : limit.counted / limit.ceiling) : null;
-          const { title, limit: opens } = AREAS[area.key];
+          const { title, arabic, limit: opens } = AREAS[area.key];
           return (
             <RowLink key={area.key} href={limitHref(opens)} testId={`budget-area-${area.key}`}>
               <div className={styles.rowText}>
                 <Title>
-                  {title}
+                  {ar ? arabic : title}
                   {area.sure === 'Estimated' && (area.micros ?? 0) > 0 && <SurePill how="Estimated" />}
                 </Title>
                 {share !== null && <Bar share={share} warn={limit ? running.has(limit.item) : false} />}
-                {areaContext(area, report, limit)}
+                {areaContext(area, report, limit, ar)}
               </div>
               <Aside
-                value={area.micros === null ? 'Unknown' : <Money>{usd(area.micros)}</Money>}
+                value={area.micros === null ? (ar ? 'غير معروف' : 'Unknown') : <Money>{usd(area.micros)}</Money>}
                 under={
                   limit && limit.ceiling !== null && area.key !== 'speech' ? (
                     // Own sign-in fees are in the amount and not in the Apps limit, so what counts is said by itself
                     area.key === 'apps' && area.micros !== null && limit.counted !== area.micros ? (
                       <Words>
-                        <Money>{usd(limit.counted)}</Money> of <Money>{usd(limit.ceiling)}</Money> counted
+                        {ar && 'احتُسب '}<Money>{usd(limit.counted)}</Money> {ar ? 'من' : 'of'} <Money>{usd(limit.ceiling)}</Money>{!ar && ' counted'}
                       </Words>
                     ) : (
-                      <Words>of <Money>{usd(limit.ceiling)}</Money></Words>
+                      <Words>{ar ? 'من' : 'of'} <Money>{usd(limit.ceiling)}</Money></Words>
                     )
                   ) : undefined
                 }
@@ -247,20 +272,21 @@ function Month({ report }: { report: BudgetReport }) {
 }
 
 function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onKey: () => void }) {
-  const name = itemName(row.item, row.nth);
+  const { ar } = useAdminLanguage();
+  const name = itemName(row.item, row.nth, ar ? 'ar' : 'en');
   if (row.state === 'read') {
-    const value = row.percentLeft !== null ? <Money>{row.percentLeft === 0 && row.remaining ? '<1' : row.percentLeft}%</Money> : row.remaining !== null && row.unit ? <Money>{amountOf(row.remaining, row.unit)}</Money> : 'Unknown';
+    const value = row.percentLeft !== null ? <Money>{row.percentLeft === 0 && row.remaining ? '<1' : row.percentLeft}%</Money> : row.remaining !== null && row.unit ? <Money>{amountOf(row.remaining, row.unit, ar ? 'ar' : 'en')}</Money> : ar ? 'غير معروف' : 'Unknown';
     return (
       <Row testId={`budget-service-${row.item}`}>
         <div className={styles.rowText}>
           <Title>{name}</Title>
           <Sub warn={warn || row.blocked}>
-            <Words>{row.blocked ? 'Stopped until its billing is sorted' : outlookWords(row.outlook, row.renewsAt)}</Words>
+            <Words>{row.blocked ? (ar ? 'توقفت حتى تُسوّى فاتورتها' : 'Stopped until its billing is sorted') : outlookWords(row.outlook, row.renewsAt, ar)}</Words>
             {estimated(row.outlook) && <SurePill how="Estimated" />}
-            {row.checkedAt && <bdi className="font-normal text-muted-foreground">Checked {when(row.checkedAt)}</bdi>}
+            {row.checkedAt && <bdi className="font-normal text-muted-foreground">{ar ? 'تم التحقق' : 'Checked'} {when(row.checkedAt, ar)}</bdi>}
           </Sub>
         </div>
-        <Aside value={value} under={row.percentLeft !== null ? <Words>of the plan</Words> : undefined} />
+        <Aside value={value} under={row.percentLeft !== null ? <Words>{ar ? 'من الباقة' : 'of the plan'}</Words> : undefined} />
         <KeyButton row={row} onKey={onKey} />
       </Row>
     );
@@ -270,10 +296,10 @@ function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onK
       <Row testId={`budget-service-${row.item}`}>
         <div className={styles.rowText}>
           <Title>{name}</Title>
-          <Sub><Words>Its balance needs one more key, added once</Words></Sub>
+          <Sub><Words>{ar ? 'تحتاج قراءة الرصيد إلى مفتاح آخر تضيفه مرة واحدة' : 'Its balance needs one more key, added once'}</Words></Sub>
         </div>
         <Button variant="outline" onClick={onKey}>
-          Add key
+          {ar ? 'أضف مفتاحًا' : 'Add key'}
         </Button>
       </Row>
     );
@@ -283,7 +309,7 @@ function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onK
       <Row testId={`budget-service-${row.item}`}>
         <div className={styles.rowText}>
           <Title>{name}</Title>
-          <Sub><Words>Billed after use, so nothing runs out</Words></Sub>
+          <Sub><Words>{ar ? 'تُدفع الفاتورة بعد الاستخدام فلا ينفد الرصيد' : 'Billed after use, so nothing runs out'}</Words></Sub>
         </div>
         <KeyButton row={row} onKey={onKey} />
       </Row>
@@ -294,17 +320,17 @@ function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onK
       <div className={styles.rowText}>
         <Title>{name}</Title>
         <Sub>
-          <Words>{row.state === 'counted' || !row.topUpUrl ? 'This service does not share its balance' : 'Could not be read just now'}</Words>
-          {row.checkedAt && <bdi>Tried {when(row.checkedAt)}</bdi>}
+          <Words>{row.state === 'counted' || !row.topUpUrl ? (ar ? 'لا تفصح هذه الخدمة عن رصيدها' : 'This service does not share its balance') : (ar ? 'تعذّرت قراءة الرصيد الآن' : 'Could not be read just now')}</Words>
+          {row.checkedAt && <bdi>{ar ? 'جرت المحاولة' : 'Tried'} {when(row.checkedAt, ar)}</bdi>}
         </Sub>
       </div>
       <Aside
-        value="Unknown"
+        value={ar ? 'غير معروف' : 'Unknown'}
         under={
           row.state === 'counted' && row.ourMicros !== null ? (
             <>
               <Words>
-                <Money>{usd(row.ourMicros)}</Money> by our count
+                <Money>{usd(row.ourMicros)}</Money> {ar ? 'بحسب حسابنا' : 'by our count'}
               </Words>{' '}
               <SurePill how="Estimated" />
             </>
@@ -318,35 +344,37 @@ function ServiceLine({ row, warn, onKey }: { row: ServiceRow; warn: boolean; onK
 
 /** A saved Listening key can be changed or taken away. */
 function KeyButton({ row, onKey }: { row: ServiceRow; onKey: () => void }) {
+  const { ar } = useAdminLanguage();
   if (!row.topUpUrl?.includes('soniox')) return null;
   return (
     <Button variant="ghost" size="sm" onClick={onKey}>
-      Key
+      {ar ? 'المفتاح' : 'Key'}
     </Button>
   );
 }
 
 function Changes({ report }: { report: BudgetReport }) {
+  const { ar } = useAdminLanguage();
   const [all, setAll] = useState(false);
-  const lines = changeLines(report.changes);
+  const lines = changeLines(report.changes, ar);
   const shownLines = all ? lines : lines.slice(0, 10);
   return (
     <section aria-labelledby="budget-changes" className="min-w-0" data-testid="budget-changes">
-      <SectionHeader id="budget-changes" title="Changes" />
+      <SectionHeader id="budget-changes" title={ar ? 'التغييرات' : 'Changes'} />
       {lines.length === 0 ? (
-        <p className="text-sm text-muted-foreground"><Words>No limit has been changed yet. The list starts with this release.</Words></p>
+        <p className="text-sm text-muted-foreground"><Words>{ar ? 'لم يتغيّر أي حدّ بعد. يبدأ السجل من هذا الإصدار.' : 'No limit has been changed yet. The list starts with this release.'}</Words></p>
       ) : (
         <ul className="grid gap-3 rounded-[18px] border border-border bg-card p-4">
           {shownLines.map((line) => (
             <li key={line.key} className="grid gap-0.5">
               <p className="text-sm leading-snug">
                 <Words>
-                  <strong className="font-semibold">{line.label}:</strong> {line.from} to {line.to}
+                  <strong className="font-semibold">{line.label}:</strong> <bdi>{line.from}</bdi> {ar ? 'إلى' : 'to'} <bdi>{line.to}</bdi>
                 </Words>
               </p>
               <p className="text-xs text-muted-foreground">
                 <Words>
-                  {line.by ?? 'Universe'} · {changedWhen(line.at)}
+                  {line.by ?? 'Universe'} · {changedWhen(line.at, ar)}
                 </Words>
               </p>
             </li>
@@ -355,14 +383,34 @@ function Changes({ report }: { report: BudgetReport }) {
       )}
       {lines.length > shownLines.length && (
         <Button variant="ghost" size="sm" className="mt-2" onClick={() => setAll(true)}>
-          Show more
+          {ar ? 'عرض المزيد' : 'Show more'}
         </Button>
       )}
     </section>
   );
 }
 
+function warnDays(days: number, ar: boolean): string {
+  if (!ar) return `${days} ${days === 1 ? 'day' : 'days'}`;
+  if (days === 1) return 'يوم واحد';
+  if (days === 2) return 'يومين';
+  return `${days} ${days < 11 ? 'أيام' : 'يومًا'}`;
+}
+
+function problemWords(problem: string, ar: boolean): string {
+  if (!ar) return problem;
+  switch (problem) {
+    case 'The urgent warning cannot come before the first one.': return 'لا يمكن أن يسبق التنبيه العاجل التنبيه الأول.';
+    case `Each must be a whole number of days from ${WARN_RANGE.min} to ${WARN_RANGE.max}.`: return `أدخل عددًا صحيحًا من الأيام بين ${WARN_RANGE.min} و${WARN_RANGE.max} في كل خانة.`;
+    case 'Paste the whole key.': return 'ألصق المفتاح كاملًا.';
+    case 'That key was refused. It needs to be an organization key.': return 'رُفض المفتاح. يجب أن يكون مفتاح مؤسسة.';
+    case 'The service did not answer, so the key was not saved. Try again.': return 'لم تستجب الخدمة فلم يُحفظ المفتاح. حاول مجددًا.';
+    default: return 'لم تنجح المحاولة. حاول مجددًا.';
+  }
+}
+
 export function Budget() {
+  const { ar, lang, dir } = useAdminLanguage();
   const replacePage = useReplacePage();
   const { addToast } = useToast();
   const [report, setReport] = useState<BudgetReport | null>(null);
@@ -414,7 +462,7 @@ export function Budget() {
       }
       setReport(answer);
       setSheet(null);
-      addToast({ description: 'Saved', variant: 'success', duration: 2000 });
+      addToast({ description: ar ? 'تم الحفظ' : 'Saved', variant: 'success', duration: 2000 });
     } catch {
       setProblem('That didn’t work. Try again.');
     } finally {
@@ -425,13 +473,13 @@ export function Budget() {
   const running = new Set(report?.running.map((row) => row.item as ItemId) ?? []);
 
   return (
-    <div className="grid min-w-0 gap-6" data-testid="budget-page">
-      <PageHeader kind="provider" title="Budget" context={<span className="text-sm text-muted-foreground"><Words>What Universe pays for this month. People’s own keys are not counted.</Words></span>} />
+    <div lang={lang} dir={dir} className="grid min-w-0 gap-6" data-testid="budget-page">
+      <PageHeader kind="provider" title={ar ? 'الميزانية' : 'Budget'} context={<span className="text-sm text-muted-foreground"><Words>{ar ? 'ما تدفعه Universe هذا الشهر. لا يشمل ذلك استخدام الأشخاص لمفاتيحهم الخاصة.' : 'What Universe pays for this month. People’s own keys are not counted.'}</Words></span>} />
 
       {failed ? (
-        <LoadError label="the budget" retry={load} />
+        <LoadError label={ar ? 'الميزانية' : 'the budget'} retry={load} />
       ) : !report ? (
-        <LoadingRows label="the budget" rows={4} />
+        <LoadingRows label={ar ? 'الميزانية' : 'the budget'} rows={4} />
       ) : (
         <>
           <Running report={report} />
@@ -442,8 +490,8 @@ export function Budget() {
       <section className="min-w-0">
         <button type="button" className={`${styles.row} w-full text-start`} aria-expanded={detail} onClick={() => setDetail(!detail)} data-testid="budget-detail-row">
           <div className={styles.rowText}>
-            <Title>By person, Brick and day</Title>
-            <Sub><Words>What Costs showed, unchanged</Words></Sub>
+            <Title>{ar ? 'حسب الشخص ووحدة Brick واليوم' : 'By person, Brick and day'}</Title>
+            <Sub><Words>{ar ? 'نفس ما كانت تعرضه صفحة التكاليف' : 'What Costs showed, unchanged'}</Words></Sub>
           </div>
           {detail ? <ChevronDown size={18} aria-hidden="true" className="shrink-0 text-muted-foreground" /> : <ChevronRight size={18} aria-hidden="true" className="shrink-0 text-muted-foreground rtl:rotate-180" />}
         </button>
@@ -458,7 +506,7 @@ export function Budget() {
         <>
           {report.services.length > 0 && (
             <section aria-labelledby="budget-services" className="min-w-0" data-testid="budget-services">
-              <SectionHeader id="budget-services" title="Left at each paid service" />
+              <SectionHeader id="budget-services" title={ar ? 'المتبقي لدى كل خدمة مدفوعة' : 'Left at each paid service'} />
               <div className="grid min-w-0">
                 {report.services.map((row) => (
                   <ServiceLine key={row.item} row={row} warn={running.has(row.item)} onKey={() => openSheet('key')} />
@@ -468,17 +516,19 @@ export function Budget() {
           )}
 
           <section aria-labelledby="budget-warn" className="min-w-0" data-testid="budget-warn">
-            <SectionHeader id="budget-warn" title="Warn me" />
+            <SectionHeader id="budget-warn" title={ar ? 'نبّهني' : 'Warn me'} />
             <button type="button" className={`${styles.row} w-full text-start`} onClick={() => openSheet('warn')}>
               <div className={styles.rowText}>
-                <Title>Before something runs out</Title>
+                <Title>{ar ? 'قبل نفاد الرصيد أو بلوغ الحد' : 'Before something runs out'}</Title>
                 <Sub>
                   <Words>
-                    {report.inChat ? 'On Orbit home and in your Universe chat' : 'On Orbit home'}, and again at {report.warn.urgentDays} {report.warn.urgentDays === 1 ? 'day' : 'days'}
+                    {ar
+                      ? `${report.inChat ? 'على صفحة Orbit الرئيسية وفي محادثتك في Universe' : 'على صفحة Orbit الرئيسية'}، ومجددًا عند تبقّي ${warnDays(report.warn.urgentDays, ar)}`
+                      : `${report.inChat ? 'On Orbit home and in your Universe chat' : 'On Orbit home'}, and again at ${warnDays(report.warn.urgentDays, ar)}`}
                   </Words>
                 </Sub>
               </div>
-              <Aside value={<Words>{`${report.warn.warnDays} ${report.warn.warnDays === 1 ? 'day' : 'days'}`}</Words>} />
+              <Aside value={<Words>{warnDays(report.warn.warnDays, ar)}</Words>} />
               <ChevronRight size={18} aria-hidden="true" className="shrink-0 text-muted-foreground rtl:rotate-180" />
             </button>
           </section>
@@ -487,8 +537,8 @@ export function Budget() {
         </>
       )}
 
-      <FormSheet open={sheet === 'warn'} onOpenChange={(open) => !open && setSheet(null)} title="Before something runs out" description="How many days ahead to warn you.">
-        <form
+      <FormSheet open={sheet === 'warn'} onOpenChange={(open) => !open && setSheet(null)} title={ar ? <span lang={lang} dir={dir} className="block text-start">قبل نفاد الرصيد أو بلوغ الحد</span> : 'Before something runs out'} description={ar ? <span lang={lang} dir={dir} className="block text-start">قبل كم يوم تريد تلقّي التنبيه؟</span> : 'How many days ahead to warn you.'}>
+        <form dir={dir} lang={lang}
           className="grid gap-4"
           onSubmit={(event) => {
             event.preventDefault();
@@ -496,31 +546,31 @@ export function Budget() {
           }}
         >
           <div className="grid gap-2">
-            <Label htmlFor="warn-days">Warn me this many days before</Label>
+            <Label htmlFor="warn-days">{ar ? 'عدد الأيام المتبقية عند التنبيه الأول' : 'Warn me this many days before'}</Label>
             <Input id="warn-days" type="number" inputMode="numeric" min={WARN_RANGE.min} max={WARN_RANGE.max} step={1} required className="h-11" value={warn.warnDays} onChange={(event) => setWarn({ ...warn, warnDays: event.target.value })} />
           </div>
           <div className="grid gap-2">
-            <Label htmlFor="urgent-days">Warn me again at</Label>
+            <Label htmlFor="urgent-days">{ar ? 'عدد الأيام المتبقية عند التنبيه الثاني' : 'Warn me again at'}</Label>
             <Input id="urgent-days" type="number" inputMode="numeric" min={WARN_RANGE.min} max={WARN_RANGE.max} step={1} required className="h-11" value={warn.urgentDays} onChange={(event) => setWarn({ ...warn, urgentDays: event.target.value })} />
           </div>
           {problem && (
             <p role="alert" className="text-sm text-destructive">
-              {problem}
+              {problemWords(problem, ar)}
             </p>
           )}
           <div className="flex justify-end gap-2">
             <Button type="button" variant="ghost" onClick={() => setSheet(null)}>
-              Cancel
+              {ar ? 'إلغاء' : 'Cancel'}
             </Button>
             <Button type="submit" disabled={saving}>
-              Save
+              {ar ? 'حفظ' : 'Save'}
             </Button>
           </div>
         </form>
       </FormSheet>
 
-      <FormSheet open={sheet === 'key'} onOpenChange={(open) => !open && setSheet(null)} title="Key for the Listening balance" description="An organization key from the Listening service. It is stored encrypted and never shown again.">
-        <form
+      <FormSheet open={sheet === 'key'} onOpenChange={(open) => !open && setSheet(null)} title={ar ? <span lang={lang} dir={dir} className="block text-start">مفتاح رصيد الاستماع</span> : 'Key for the Listening balance'} description={ar ? <span lang={lang} dir={dir} className="block text-start">مفتاح مؤسسة من خدمة الاستماع. يُحفظ مشفّرًا ولا يُعرض مجددًا.</span> : 'An organization key from the Listening service. It is stored encrypted and never shown again.'}>
+        <form dir={dir} lang={lang}
           className="grid gap-4"
           onSubmit={(event) => {
             event.preventDefault();
@@ -528,28 +578,28 @@ export function Budget() {
           }}
         >
           <div className="grid gap-2">
-            <Label htmlFor="listening-key">Organization key</Label>
-            <Input id="listening-key" type="password" autoComplete="off" required minLength={8} className="h-11" value={key} placeholder={report?.listeningKey ? `Saved, ends in ${report.listeningKey.last4}` : ''} onChange={(event) => setKey(event.target.value)} />
+            <Label htmlFor="listening-key">{ar ? 'مفتاح المؤسسة' : 'Organization key'}</Label>
+            <Input id="listening-key" type="password" autoComplete="off" required minLength={8} className="h-11" value={key} placeholder={report?.listeningKey ? (ar ? `محفوظ، ينتهي بـ ${report.listeningKey.last4}` : `Saved, ends in ${report.listeningKey.last4}`) : ''} onChange={(event) => setKey(event.target.value)} />
             <a href="https://console.soniox.com/" target="_blank" rel="noopener noreferrer" className="text-sm underline underline-offset-4">
-              Get it from the service
+              {ar ? 'احصل عليه من الخدمة' : 'Get it from the service'}
             </a>
           </div>
           {problem && (
             <p role="alert" className="text-sm text-destructive">
-              {problem}
+              {problemWords(problem, ar)}
             </p>
           )}
           <div className="flex flex-wrap justify-end gap-2">
             {report?.listeningKey && (
               <Button type="button" variant="ghost" className="me-auto text-destructive" disabled={saving} onClick={() => send('PUT', { listeningKey: null })}>
-                Remove key
+                {ar ? 'إزالة المفتاح' : 'Remove key'}
               </Button>
             )}
             <Button type="button" variant="ghost" onClick={() => setSheet(null)}>
-              Cancel
+              {ar ? 'إلغاء' : 'Cancel'}
             </Button>
             <Button type="submit" disabled={saving}>
-              Save
+              {ar ? 'حفظ' : 'Save'}
             </Button>
           </div>
         </form>

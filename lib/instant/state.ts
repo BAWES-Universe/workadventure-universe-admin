@@ -58,14 +58,23 @@ export interface InstantPause {
   at: string | null;
   /** When a super admin last turned it back on: the failure rate only counts runs that finished after this. */
   resumedAt?: string | null;
+  /** First report of an empty balance, until a run after the restart succeeds. */
+  emptySince?: string;
+  since?: string;
 }
 
 export async function getInstantPause(db: SettingsDb = prisma): Promise<InstantPause> {
   try {
     const row = await db.appSetting.findUnique({ where: { key: STATE_KEY } });
     const value = isRecord(row?.value) ? row.value : {};
-    if (value.paused !== true) return { paused: false, reason: null, at: null, resumedAt: typeof value.resumedAt === 'string' ? value.resumedAt : null };
-    return { paused: true, reason: typeof value.reason === 'string' ? value.reason : 'manual', at: typeof value.at === 'string' ? value.at : null };
+    if (value.paused !== true) {
+      return {
+        paused: false, reason: null, at: null,
+        resumedAt: typeof value.resumedAt === 'string' ? value.resumedAt : null,
+        ...(typeof value.emptySince === 'string' ? { emptySince: value.emptySince } : {}),
+      };
+    }
+    return { paused: true, reason: typeof value.reason === 'string' ? value.reason : 'manual', at: typeof value.at === 'string' ? value.at : null, ...(typeof value.since === 'string' ? { since: value.since } : {}) };
   } catch (error) {
     // A pause that cannot be read is a pause: nothing runs on a guess
     console.error('[Instant] Could not read the pause:', error instanceof Error ? error.message : 'unknown');
@@ -82,7 +91,9 @@ export async function pauseInstant(reason: string, userId: string | null = null,
     if (current.paused) return current;
     // Decided from what was read before a resume: the resume came later and wins (see evaluatePause)
     if (ifResumedAt !== undefined && (current.resumedAt ?? null) !== ifResumedAt) return current;
-    const state = { paused: true, reason, at: new Date().toISOString() };
+    const stillEmpty = reason === 'provider_empty' && current.emptySince && current.resumedAt &&
+      !(await tx.instantRun.findFirst({ where: { state: 'succeeded', finishedAt: { gte: new Date(current.resumedAt) } }, select: { id: true } }));
+    const state = { paused: true, reason, at: new Date().toISOString(), ...(stillEmpty ? { since: current.emptySince } : {}) };
     const value = state as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: STATE_KEY }, create: { key: STATE_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
     console.error(`[Instant] Paused: ${reason}`);
@@ -92,11 +103,15 @@ export async function pauseInstant(reason: string, userId: string | null = null,
 }
 
 /** A super admin turns Instant back on after looking at why it stopped. */
-export async function resumeInstant(userId: string): Promise<InstantPause> {
+export async function resumeInstant(userId: string, only?: InstantPause): Promise<InstantPause> {
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('instant:state'))`;
-    const value = { paused: false, resumedAt: new Date().toISOString() } as Prisma.InputJsonValue;
+    // A price check can take time. It may only lift the same stop the admin asked about.
+    const current = await getInstantPause(tx);
+    if (current.reason === 'unreadable' || (only && (!current.paused || current.reason !== only.reason || current.at !== only.at))) return current;
+    const emptySince = current.reason === 'provider_empty' ? current.since ?? current.at : null;
+    const value = { paused: false, resumedAt: new Date().toISOString(), ...(emptySince ? { emptySince } : {}) };
     await tx.appSetting.upsert({ where: { key: STATE_KEY }, create: { key: STATE_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
-    return { paused: false, reason: null, at: null, resumedAt: (value as { resumedAt: string }).resumedAt };
+    return { ...value, reason: null, at: null };
   });
 }

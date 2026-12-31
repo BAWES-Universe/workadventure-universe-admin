@@ -189,3 +189,44 @@ it('sends someone who is not a super admin away', async () => {
   render(<BudgetPage />);
   await waitFor(() => expect(replace).toHaveBeenCalledWith('/admin'));
 });
+
+it.each(['en-US', 'ar-SA'])('keeps the previous Apps spend visible when new steps cost zero in %s', async (locale) => {
+  const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue(locale);
+  try {
+    const limits = report().limits.map((limit) => limit.item === 'limit_apps' ? { ...limit, outlook: noOutlook('free') } : limit);
+    fetchMock.mockResolvedValue(ok(report({ limits })));
+    render(<BudgetPage />);
+    const row = await screen.findByTestId('budget-area-apps');
+    expect(row.textContent).toContain(locale === 'ar-SA' ? 'تكلفة استخدام التطبيقات صفر' : 'App use costs 0');
+    expect(row.textContent).toContain('$12.40');
+    expect(row.getAttribute('href')).toBe('/admin/limits/safety#limit-appUseCeilingMicros');
+  } finally {
+    language.mockRestore();
+  }
+});
+
+it('uses Arabic for warnings, history, the sheet and a rejected change, without changing amounts', async () => {
+  const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
+  try {
+    render(<BudgetPage />);
+    const changes = await screen.findByTestId('budget-changes');
+    const page = screen.getByTestId('budget-page');
+    expect(page.getAttribute('dir')).toBe('rtl');
+    expect(page.getAttribute('lang')).toBe('ar-SA');
+    expect(changes.textContent).toContain('أجهزة الكمبيوتر: الميزانية الشهرية للجميع');
+    expect(changes.textContent).toContain('$25 إلى $30');
+    expect(screen.getByTestId('budget-running-speaking').textContent).toContain('بقي نحو يومين');
+    expect(screen.getByTestId('budget-forecast').textContent).toBe('نحو $88.00');
+    fireEvent.click(screen.getByText('قبل نفاد الرصيد أو بلوغ الحد'));
+    const days = screen.getByLabelText('عدد الأيام المتبقية عند التنبيه الثاني');
+    expect(days.closest('form')?.dir).toBe('rtl');
+    fireEvent.change(days, { target: { value: '9' } });
+    expect(fetchMock.mock.calls.some(([, options]) => options?.method === 'PATCH')).toBe(false);
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({ error: 'The urgent warning cannot come before the first one.' }) });
+    fireEvent.click(screen.getByRole('button', { name: 'حفظ' }));
+    expect((await screen.findByRole('alert')).textContent).toBe('لا يمكن أن يسبق التنبيه العاجل التنبيه الأول.');
+    expect(JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body)).toEqual({ warnDays: 7, urgentDays: 9 });
+  } finally {
+    language.mockRestore();
+  }
+});

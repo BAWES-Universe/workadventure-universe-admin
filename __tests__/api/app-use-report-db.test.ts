@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { prisma } from '@/lib/db';
 import { appUseHasRoom, recordAppUseWithinCap } from '@/lib/app-use-cap';
+import { getMeterSettingsStrict, saveMeterSettings } from '@/lib/meter';
 import { getAppUseReport } from '@/lib/app-use-report';
 import { recordLimitStop } from '@/lib/limit-stops';
 import type { MeterEventInput } from '@/lib/meter-values';
@@ -106,29 +107,40 @@ run('App limits on the Limits page', () => {
     expect(await prisma.limitStop.count()).toBe(0);
   });
 
-  it('drops an App price of 0 written by any version, and keeps the rest of what it writes', async () => {
+  it('keeps an App price of 0 written by any version along with the rest of what it writes', async () => {
     const value = async () => (await prisma.appSetting.findUniqueOrThrow({ where: { key: 'meter' } })).value;
     await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 0, appUseCeilingMicros: 0 } } });
-    expect(await value()).toEqual({ appUseCeilingMicros: 0 });
+    expect(await value()).toEqual({ appUseMicros: 0, appUseCeilingMicros: 0 });
+    expect((await getMeterSettingsStrict()).appUseMicros).toBe(0);
+    expect((await saveMeterSettings({ speechCeilingSeconds: 60 }, anna)).appUseMicros).toBe(0);
+    expect(await value()).toEqual({ appUseMicros: 0, appUseCeilingMicros: 0, speechCeilingSeconds: 60 });
     await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 5 } } });
     expect(await value()).toEqual({ appUseMicros: 5 });
   });
 
-  it('the migration removes a saved App price of 0 and nothing else', async () => {
-    const statement = readFileSync('prisma/migrations/20261222150000_limit_stops/migration.sql', 'utf8').split('\n').find((line) => line.startsWith('UPDATE "app_settings"')) as string;
-    const value = async () => (await prisma.appSetting.findUniqueOrThrow({ where: { key: 'meter' } })).value;
-    // A row saved before the migration: written with its trigger off
-    await prisma.$executeRawUnsafe('ALTER TABLE "app_settings" DISABLE TRIGGER "meter_drop_zero_app_price"');
-    try {
-      await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 0, appUseCeilingMicros: 0 } } });
-    } finally {
-      await prisma.$executeRawUnsafe('ALTER TABLE "app_settings" ENABLE TRIGGER "meter_drop_zero_app_price"');
+  it('keeps historical spending visible without reporting a free next step as stopped', async () => {
+    expect(await send(use(anna, 500))).toMatchObject({ recorded: true });
+    await saveMeterSettings({ appUseMicros: 0, appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, anna);
+    expect(await send(use(anna, 0))).toMatchObject({ recorded: true });
+    const report = await getAppUseReport(now);
+    expect(report.everyone).toEqual({ usedMicros: 500, limitMicros: 0, atLimit: false });
+    expect(report.people).toMatchObject([{ id: anna, usedMicros: 500, atLimit: false, stopped: [] }]);
+    expect(await prisma.limitStop.count()).toBe(0);
+  });
+
+  it('the stops migration preserves both a free and a paid App price and leaves the other settings alone', async () => {
+    const migration = readFileSync('prisma/migrations/20270105100000_limit_stops/migration.sql', 'utf8');
+    expect(migration).not.toMatch(/app_settings|appUseMicros|CREATE TRIGGER/i);
+    // Run the migration in the temporary schema so the real table and its data stay in place.
+    const statement = migration.replace('CREATE TABLE "limit_stops"', 'CREATE TEMP TABLE "limit_stops"').trim().replace(/;$/, ' ON COMMIT DROP;');
+    for (const price of [0, 5]) {
+      const before = { appUseMicros: price, appUseCeilingMicros: 0 };
+      await prisma.$transaction(async (tx) => {
+        await tx.appSetting.update({ where: { key: 'meter' }, data: { value: before } });
+        await tx.$executeRawUnsafe(statement);
+        expect((await tx.appSetting.findUniqueOrThrow({ where: { key: 'meter' } })).value).toEqual(before);
+      });
     }
-    await prisma.$executeRawUnsafe(statement);
-    expect(await value()).toEqual({ appUseCeilingMicros: 0 });
-    await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseMicros: 5 } } });
-    await prisma.$executeRawUnsafe(statement);
-    expect(await value()).toEqual({ appUseMicros: 5 });
   });
 
   it('counts the speech used and turned away apart from the Apps', async () => {

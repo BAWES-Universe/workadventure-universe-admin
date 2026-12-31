@@ -157,22 +157,21 @@ export async function holdCredit(input: HoldInput, now: Date = new Date()): Prom
     if (parent?.category === 'computers' && input.category !== 'computers') return { ok: false, reason: 'wrong_class' };
   }
 
-  const startedAt = Date.now();
   const settings = await getMeterSettings();
   const issued = await ensureIssued(input.personId, now);
   // The pools a person can draw on can change between reading them and holding their locks (a person is added to or leaves a pool); when the
   // lots counted under the locks include a pool that was not locked, nothing is taken and the whole thing is tried again with the full set
   for (let attempt = 0; attempt < 4; attempt++) {
-    const held = await holdOnce(input, now, () => new Date(now.getTime() + (Date.now() - startedAt)), settings, issued);
+    const held = await holdOnce(input, now, settings, issued);
     if (held !== 'again') return held;
   }
   throw new Error('Could not hold credit: the shared pools kept changing');
 }
 
-async function holdOnce(input: HoldInput, now: Date, clock: () => Date, settings: MeterSettings, issued: IssueResult): Promise<Held | 'again'> {
+async function holdOnce(input: HoldInput, now: Date, settings: MeterSettings, issued: IssueResult): Promise<Held | 'again'> {
   return prisma.$transaction(async (tx): Promise<Held | 'again'> => {
     // The execution's own lock too: two asks for one execution under different keys (even for different people) meet here, not at the unique index
-    const locked = [lockOfPerson(input.personId), lockOfHoldKey(input.holdKey), ...(input.effectKey ? [lockOfEffect(input.effectKey)] : []), ...(await poolNames(tx, input.personId, input.category, clock(), input.onlyAccountId, input.lotFilter))];
+    const locked = [lockOfPerson(input.personId), lockOfHoldKey(input.holdKey), ...(input.effectKey ? [lockOfEffect(input.effectKey)] : []), ...(await poolNames(tx, input.personId, input.category, now, input.onlyAccountId, input.lotFilter))];
     await lockAll(tx, locked);
     const again = await loadHold(tx, input.holdKey);
     if (again) return alreadyHeld(again, input, now);
@@ -185,8 +184,7 @@ async function holdOnce(input: HoldInput, now: Date, clock: () => Date, settings
       const stopped = await input.guard(tx);
       if (stopped) return stopped;
     }
-    // Which lots still pay is judged by the time now that the locks are held: a lot ended while this waited for them pays nothing
-    const lots = (await usableLots(tx, input.personId, input.category, clock(), { onlyAccountId: input.onlyAccountId })).filter((lot) => !input.lotFilter || input.lotFilter(lot.lot));
+    const lots = (await usableLots(tx, input.personId, input.category, now, { onlyAccountId: input.onlyAccountId })).filter((lot) => !input.lotFilter || input.lotFilter(lot.lot));
     const lockedSet = new Set(locked);
     const unlocked = lots.some((lot) => lot.lot.subjectKey.startsWith('pool:') && !lockedSet.has(lockOfPool(lot.lot.programId ?? lot.lot.subjectKey)));
     if (unlocked) return 'again';
@@ -257,7 +255,7 @@ async function holdLocks(tx: Tx, holdId: string, personId: string): Promise<stri
  * The step ran: it is charged `customerMicros` (up to what was held), in the order the room was taken, and the rest goes back. Safe to
  * say twice: once it ended it stays as it ended, and a second word, even a different one, changes nothing.
  */
-export async function settleHold(input: { holdKey: string; customerMicros: number; provider?: ProviderCost; notAfter?: Date }, now: Date = new Date()): Promise<HoldView | null> {
+export async function settleHold(input: { holdKey: string; customerMicros: number; provider?: ProviderCost }, now: Date = new Date()): Promise<HoldView | null> {
   if (!Number.isSafeInteger(input.customerMicros) || input.customerMicros < 0) throw new RangeError('customerMicros must be a whole number, 0 or more');
   const head = await prisma.creditHold.findUnique({ where: { holdKey: input.holdKey }, select: { id: true, personId: true } });
   if (!head) return null;
@@ -267,9 +265,7 @@ export async function settleHold(input: { holdKey: string; customerMicros: numbe
     if (!row) return null;
     if (row.state !== 'held') return holdView(row);
     if (input.customerMicros > asNumber(row.amountMicros)) throw new RangeError('A step cannot be charged more than was held for it');
-    // The deadline is judged here, under the hold's lock, by the clock as it reads now: however long the asker took to get here, nothing is taken late
-    const customerMicros = input.notAfter && Date.now() >= input.notAfter.getTime() ? 0 : input.customerMicros;
-    let left = customerMicros;
+    let left = input.customerMicros;
     for (const allocation of row.allocations) {
       const amount = asNumber(allocation.amountMicros);
       const charged = Math.min(amount, left);
@@ -280,7 +276,7 @@ export async function settleHold(input: { holdKey: string; customerMicros: numbe
       where: { id: row.id },
       data: {
         state: 'settled',
-        customerMicros: BigInt(customerMicros),
+        customerMicros: BigInt(input.customerMicros),
         closedAt: now,
         ...(input.provider ? { providerCostMicros: input.provider.costMicros === null ? null : BigInt(input.provider.costMicros), providerCostBasis: input.provider.basis } : {}),
       },
@@ -456,18 +452,7 @@ export async function refundHold(input: { holdKey: string; refundKey: string; am
   });
 }
 
-/**
- * Takes back what is left of one person's lot: it pays for nothing new from now. What was used stays used, and work already holding
- * some of it settles as usual. Under the person's spending lock, so nothing is taken from it while it is being ended.
- */
-export async function endLot(input: { lotId: string; personId: string; note: string }, now: Date = new Date()): Promise<boolean> {
-  return prisma.$transaction(async (tx) => {
-    await lockAll(tx, [lockOfPerson(input.personId)]);
-    return endLotIn(tx, input, now);
-  });
-}
-
-/** `endLot` inside the caller's transaction, which already holds the person's spending lock. */
+/** End the unused part of a People gift while the caller holds the person's spending lock. Existing holds can still settle. */
 export async function endLotIn(tx: Tx, input: { lotId: string; personId: string; note: string }, now: Date): Promise<boolean> {
   const lot = await tx.creditLot.findFirst({ where: { id: input.lotId, personId: input.personId, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }, select: { startsAt: true } });
   if (!lot) return false;

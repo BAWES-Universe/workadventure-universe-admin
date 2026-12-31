@@ -16,6 +16,8 @@ export interface SharedLimit {
   used: number;
   /** No room for one more use, though the sum may say a little is left. */
   full?: boolean;
+  /** Only the funding account can edit this budget. */
+  accountBudget?: boolean;
 }
 
 /** How much most people used of what each gets. */
@@ -55,31 +57,37 @@ export interface LimitsOverview {
 
 export const SHARED_NAME: Record<SharedKey, string> = { apps: 'Apps', computers: 'Computers', voice: 'Voice', gifts: 'Gifts and extra' };
 
-/** "61% used", "Not set", or "Stopped" for a limit of 0. Never says 100% while something is left. */
-export function sharedState(row: SharedLimit): { words: string; share: number | null } {
-  if (row.limit === null) return { words: 'Not set', share: null };
-  if (row.limit === 0) return { words: 'Set to 0', share: null };
+/** "61% used", "Not set", or "Set to 0" for a limit of 0. Never says 100% while something is left. */
+export function sharedState(row: SharedLimit, ar = false): { words: string; share: number | null } {
+  if (row.limit === null) return { words: ar ? 'غير محدد' : 'Not set', share: null };
+  if (row.limit === 0) return { words: ar ? 'محدد بصفر' : 'Set to 0', share: null };
   const share = row.full ? 1 : Math.min(1, Math.max(0, row.used / row.limit));
-  // Rounded down, so it never says 50% before the 50% warning does
-  const percent = share >= 1 ? 100 : Math.min(99, Math.floor(share * 100));
-  return { words: `${percent}% used`, share };
+  // Rounded down, so it never reads 100% while something is left, and agrees with the warnings
+  const percent = Math.floor(share * 100);
+  return { words: ar ? `استُخدم ${percent}٪` : `${percent}% used`, share };
 }
 
-export function moneyEachWords(view: MoneyDefaultView): string {
-  if (!view.set) return 'Not set';
-  if (view.interval === 'none' || view.amountMicros === null) return 'None';
+export function moneyEachWords(view: MoneyDefaultView, ar = false): string {
+  if (!view.set) return ar ? 'غير محدد' : 'Not set';
+  if (view.interval === 'none' || view.amountMicros === null) return ar ? 'لا شيء' : 'None';
   const who = view.recipients && view.recipients.kind !== 'all' ? ', for some people' : '';
+  if (ar) return `${usd(view.amountMicros)} ${view.interval === 'monthly' ? 'شهريًا' : 'لمرة واحدة'}${who ? '، لبعض الأشخاص' : ''}`;
   return `${usd(view.amountMicros)} ${view.interval === 'monthly' ? 'a month' : 'once'}${who}`;
 }
 
-export function bytesWords(bytes: number | null): string {
-  if (bytes === null) return 'Not set';
-  if (bytes >= 1024 ** 3) return `${+(bytes / 1024 ** 3).toFixed(1)} GB`;
-  return `${+(bytes / 1024 ** 2).toFixed(1)} MB`;
+export function bytesWords(bytes: number | null, ar = false): string {
+  if (bytes === null) return ar ? 'غير محدد' : 'Not set';
+  if (bytes >= 1024 ** 3) return `${+(bytes / 1024 ** 3).toFixed(1)} ${ar ? 'غيغابايت' : 'GB'}`;
+  return `${+(bytes / 1024 ** 2).toFixed(1)} ${ar ? 'ميغابايت' : 'MB'}`;
 }
 
 /** "2 of 140 people ran out last month." and how much most used; "1 person ran out this month."; or only how much most used. */
-export function ranOutWords(stat: RanOut): string {
+export function ranOutWords(stat: RanOut, ar = false): string {
+  if (ar) {
+    const most = { under_a_third: 'استخدم معظمهم أقل من الثلث.', under_half: 'استخدم معظمهم أقل من النصف.', over_half: 'استخدم معظمهم أكثر من النصف.', all: 'استخدم معظمهم كامل الحصة.' };
+    const first = stat.count === null ? null : `نفدت حصة ${stat.count}${stat.of === null ? '' : ' من ' + stat.of} ${stat.period === 'last month' ? 'الشهر الماضي' : 'هذا الشهر'}.`;
+    return [first, stat.most && most[stat.most]].filter(Boolean).join(' ');
+  }
   const who = (count: number) => (stat.of === null ? `${count.toLocaleString('en')} ${count === 1 ? 'person' : 'people'}` : `${count.toLocaleString('en')} of ${stat.of.toLocaleString('en')} people`);
   const first = stat.count === null ? null : `${who(stat.count)} ran out ${stat.period}.`;
   return [first, stat.most === null ? null : MOST_WORDS[stat.most]].filter(Boolean).join(' ');

@@ -5,8 +5,8 @@ import { getMeterSettingsStrict } from '@/lib/meter';
 import { INSTANT_ROUTE, sureOf, type Sure } from '@/lib/meter-costs';
 import { monthOf, type MeterSettings } from '@/lib/meter-values';
 import { getAppLimitPace, getAppUseReport } from '@/lib/app-use-report';
-import { USUAL_CALL_ROOM_MICROS, envelopeIn } from '@/lib/meter-allowance';
-import { monthKeyOf, rolloutThisMonth } from '@/lib/credit-funding';
+import { USUAL_CALL_ROOM_MICROS, envelopeIn, storageMonthMicros } from '@/lib/meter-allowance';
+import { PLATFORM_ACCOUNT_ID, monthKeyOf, rolloutThisMonth } from '@/lib/credit-funding';
 import { servedVoiceLimits } from '@/lib/voice-limits';
 import { TOP_UP_URLS, accountOf, readBalance, servicesInUse, type FetchLike, type Service, type Source } from './providers';
 import { DAY_MS, MIN_FORECAST_DAYS, PACE_DAYS, noOutlook, outlookOf, paceOfReadings, paceOfUse, shareReached, type ItemId, type Outlook, type ShareItem, type ShareStep, type Unit, type WarningFacts } from './values';
@@ -125,7 +125,7 @@ async function largestLeftOut(now: Date): Promise<number> {
   if (!skips.length) return 0;
   // Only a grant still being given: nobody is due one whose claim period has ended (the same test `rolloutThisMonth` makes)
   const giving = { claimStartsAt: { lte: now }, OR: [{ claimEndsAt: null }, { claimEndsAt: { gt: now } }] };
-  const rules = await prisma.grantRule.findMany({ where: { programId: { in: skips.map((skip) => skip.programId) }, state: 'current', program: { status: 'active' }, ...giving }, select: { amount: true } });
+  const rules = await prisma.grantRule.findMany({ where: { fundingAccountId: PLATFORM_ACCOUNT_ID, programId: { in: skips.map((skip) => skip.programId) }, state: 'current', program: { status: 'active' }, ...giving }, select: { amount: true } });
   return Math.max(0, ...rules.map((rule) => Number(rule.amount ?? 0)));
 }
 
@@ -271,8 +271,12 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
       GROUP BY 1`),
     prisma.$queryRaw<{ area: AreaKey; first: Date }[]>(Prisma.sql`
       SELECT ${AREA} AS area, MIN(occurred_at) AS first FROM meter_events WHERE payer_kind = 'universe' AND kind <> 'stored_bytes' GROUP BY 1`),
-    prisma.$queryRaw<{ cost: bigint }[]>(Prisma.sql`SELECT COALESCE(SUM(cost_micros), 0)::bigint AS cost FROM guest_brick_replies WHERE failed = false AND created_at >= ${month.start} AND created_at < ${month.end}`),
-    prisma.$queryRaw<{ cost: bigint }[]>(Prisma.sql`SELECT COALESCE(SUM(cost_micros), 0)::bigint AS cost FROM guest_brick_replies WHERE failed = false AND created_at >= ${since} AND created_at <= ${now}`),
+    prisma.$queryRaw<{ cost: bigint; priced: number; unpriced: number }[]>(Prisma.sql`
+      SELECT COALESCE(SUM(cost_micros), 0)::bigint AS cost, COUNT(cost_micros)::int AS priced, (COUNT(*) FILTER (WHERE cost_micros IS NULL))::int AS unpriced
+      FROM guest_brick_replies WHERE failed = false AND created_at >= ${month.start} AND created_at < ${month.end}`),
+    prisma.$queryRaw<{ cost: bigint; unpriced: number }[]>(Prisma.sql`
+      SELECT COALESCE(SUM(cost_micros), 0)::bigint AS cost, (COUNT(*) FILTER (WHERE cost_micros IS NULL))::int AS unpriced
+      FROM guest_brick_replies WHERE failed = false AND created_at >= ${since} AND created_at <= ${now}`),
     prisma.$queryRaw<{ first: Date | null }[]>(Prisma.sql`SELECT MIN(created_at) AS first FROM guest_brick_replies WHERE failed = false`),
     // A disk is a level: the newest size recorded for each Brick
     prisma.$queryRaw<{ bytes: bigint | null }[]>(Prisma.sql`
@@ -283,38 +287,41 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
       ) latest`),
   ]);
   const byArea = new Map(groups.map((group) => [group.area, group]));
-  const bytes = num(kept[0]?.bytes);
+  const bytes = kept[0]?.bytes ?? BigInt(0);
   const perGb = settings.storageMicrosPerGbMonth;
   const guestMicros = num(guests[0]?.cost);
   const areas: AreaRow[] = (['chat', 'computers', 'apps', 'instant', 'speech'] as const).map((key) => {
     const group = byArea.get(key);
     const measured = group?.measured ?? 0;
-    const estimated = group?.estimated ?? 0;
-    const unpriced = group?.unpriced ?? 0;
+    const estimated = (group?.estimated ?? 0) + (key === 'chat' ? guests[0]?.priced ?? 0 : 0);
+    const unpriced = (group?.unpriced ?? 0) + (key === 'chat' ? guests[0]?.unpriced ?? 0 : 0);
     const extra = key === 'chat' ? guestMicros : 0;
-    const known = measured + estimated > 0 || extra > 0;
+    const known = measured + estimated > 0;
     // Nothing at all is a true zero; only unpriced lines are unknown
     const micros = known || unpriced === 0 ? num(group?.ours) + extra : null;
-    const sure: Sure = measured + estimated + unpriced === 0 ? (extra > 0 ? 'Estimated' : 'Measured') : sureOf({ measured, estimated: estimated + (extra > 0 ? 1 : 0), unpriced, others: 0 });
+    const sure: Sure = measured + estimated + unpriced === 0 ? 'Measured' : sureOf({ measured, estimated, unpriced, others: 0 });
     return { key, micros, sure, unpriced };
   });
   areas.push(
     perGb === null
-      ? { key: 'files', micros: bytes === 0 ? 0 : null, sure: bytes === 0 ? 'Measured' : 'Unknown', unpriced: 0 }
-      : { key: 'files', micros: Math.ceil((bytes * perGb) / 1_000_000_000), sure: 'Estimated', unpriced: 0 },
+      ? { key: 'files', micros: bytes === BigInt(0) ? 0 : null, sure: bytes === BigInt(0) ? 'Measured' : 'Unknown', unpriced: 0 }
+      : { key: 'files', micros: storageMonthMicros(bytes, settings), sure: 'Estimated', unpriced: 0 },
   );
 
   const paceByArea = new Map<AreaKey, Pace>();
   for (const key of ['chat', 'computers', 'apps', 'instant', 'speech'] as const) {
-    let used = num(recent.find((row) => row.area === key)?.used);
+    const group = recent.find((row) => row.area === key);
+    let used = num(group?.used);
+    let unpriced = group?.unpriced ?? 0;
     let firstAt = firsts.find((row) => row.area === key)?.first ?? null;
     if (key === 'chat') {
       used += num(guestRecent[0]?.cost);
+      unpriced += guestRecent[0]?.unpriced ?? 0;
       const guest = guestFirst[0]?.first ?? null;
       if (guest && (!firstAt || guest < firstAt)) firstAt = guest;
     }
     // Speech is stopped on seconds, not money, and has no price of its own to miss here
-    paceByArea.set(key, { used, unpriced: recent.find((row) => row.area === key)?.unpriced ?? 0, firstAt });
+    paceByArea.set(key, { used, unpriced, firstAt });
   }
 
   const known = areas.reduce((sum, area) => sum + (area.micros ?? 0), 0);
@@ -339,9 +346,11 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
   };
 }
 
-function limitRow(item: LimitRow['item'], input: { used: number; counted: number; held?: number; ceiling: number | null; pace: number | null; unpriced?: boolean; now: Date; out?: boolean }): LimitRow {
+function limitRow(item: LimitRow['item'], input: { used: number; counted: number; held?: number; ceiling: number | null; pace: number | null; unpriced?: boolean; now: Date; out?: boolean; free?: boolean }): LimitRow {
   const { ceiling, now } = input;
   const base = { item, used: input.used, counted: input.counted, ceiling, runsOutAt: null as string | null };
+  // A saved zero price bypasses the cap, even when paid steps already reached this month's limit.
+  if (input.free) return { ...base, outlook: noOutlook('free') };
   if (ceiling === null) return { ...base, outlook: noOutlook('not_set') };
   // 0 is a super admin's own choice to stop it, not something running out
   if (ceiling === 0) return { ...base, outlook: noOutlook('paused') };
@@ -387,7 +396,7 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
       now,
       out: settings.poolCeilingMicros !== null && computersOut(envelope, settings.poolCeilingMicros),
     }),
-    limitRow('limit_apps', { used: apps.everyone.usedMicros, counted: apps.everyone.usedMicros, ceiling: apps.everyone.limitMicros, pace: paceOfUse(appPace.used, appPace.firstAt, now), unpriced: appPace.unpriced > 0, now, out: apps.everyone.atLimit }),
+    limitRow('limit_apps', { used: apps.everyone.usedMicros, counted: apps.everyone.usedMicros, ceiling: apps.everyone.limitMicros, pace: paceOfUse(appPace.used, appPace.firstAt, now), unpriced: appPace.unpriced > 0, now, out: apps.everyone.atLimit, free: settings.appUseMicros === 0 }),
     limitRow('limit_speech', {
       used: apps.speech.usedSeconds,
       counted: apps.speech.usedSeconds,
@@ -404,7 +413,8 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
     computers: { heldMicros: envelope.reservedMicros, setAsideMicros: envelope.keptStorageMicros + envelope.reserveMicros },
     speechSeconds: { used: apps.speech.usedSeconds, ceiling: settings.speechCeilingSeconds },
     // Their own reads failing leaves the balances and the days-left warnings working
-    shares: await sharedLimits(now).catch((error) => {
+    // Leave historical use on the Limits page. Only the warnings end when App steps become free.
+    shares: await sharedLimits(now).then((shares) => settings.appUseMicros === 0 ? shares.filter((share) => share.item !== 'share_apps') : shares).catch((error) => {
       // Reported, since the check carries on: the 50%, 75% and 100% warnings would otherwise stop unseen
       Sentry.captureException(error, { tags: { area: 'budget' } });
       console.error('[Budget] The shared limits could not be read:', error instanceof Error ? error.name : 'unknown');

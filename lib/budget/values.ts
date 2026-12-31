@@ -68,6 +68,7 @@ export function paceOfUse(usedInWindow: number, firstAt: Date | null, now: Date,
 export type WhyNoDays =
   | 'not_enough' // too little history
   | 'no_use' // nothing used lately, so nothing runs out
+  | 'free' // App use has an explicit zero price, even if earlier steps this month cost money
   | 'refills' // the service tops itself up or bills after use
   | 'unpriced' // some recent use has no price, so the pace is not known
   | 'unknown' // could not be read
@@ -117,7 +118,7 @@ export function recovered(outlook: Outlook, settings: WarnSettings, now: Date, r
   // With use that has no price, the true figure may be worse than this one: no warning is closed on it
   if (outlook.out || outlook.atMost) return false;
   // A limit that was emptied or paused, or a key that was taken away, leaves nothing to warn about
-  if (outlook.why) return outlook.why === 'no_use' || outlook.why === 'refills' || outlook.why === 'paused' || outlook.why === 'not_set';
+  if (outlook.why) return outlook.why === 'no_use' || outlook.why === 'free' || outlook.why === 'refills' || outlook.why === 'paused' || outlook.why === 'not_set';
   if (outlook.days === null) return false;
   if (outlook.days > settings.warnDays + Math.max(2, Math.ceil(settings.warnDays / 2))) return true;
   return outlook.lasts !== null && !!resetsAt && outlook.days >= (resetsAt.getTime() - now.getTime()) / DAY_MS + 1;
@@ -144,10 +145,10 @@ export type Lang = 'en' | 'ar';
 
 export const usd = (micros: number): string => `$${(micros / 1_000_000).toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-export function amountOf(value: number, unit: Unit): string {
+export function amountOf(value: number, unit: Unit, lang: Lang = 'en'): string {
   if (unit === 'usd') return usd(value);
   if (unit === 'cny') return `¥${(value / 1_000_000).toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  return `${Math.round(value).toLocaleString('en')} characters`;
+  return `${Math.round(value).toLocaleString('en')} ${lang === 'ar' ? 'حرفًا' : 'characters'}`;
 }
 
 /** "3 January", in the given time zone (the viewer's on a page; UTC in a message, which has no viewer). */
@@ -320,7 +321,7 @@ export function warningBody(facts: WarningFacts, lang: Lang = 'en', timeZone?: s
   // A share that rounds to nothing is not nothing
   if (facts.percentLeft === 0) return ar ? `بقي أقل من 1% من باقة الخدمة.${renews}` : `Less than 1% of the service’s plan is left.${renews}`;
   if (facts.percentLeft !== null) return ar ? `بقي ${facts.percentLeft}% من باقة الخدمة.${renews}` : `${facts.percentLeft}% of the service’s plan is left.${renews}`;
-  const left = facts.remaining !== null && facts.unit ? amountOf(facts.remaining, facts.unit) : null;
+  const left = facts.remaining !== null && facts.unit ? amountOf(facts.remaining, facts.unit, lang) : null;
   return ar ? `بقي ${left ?? ''} لدى الخدمة.${renews}` : `${left} is left at the service.${renews}`;
 }
 

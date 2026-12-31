@@ -1,6 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
+import '@testing-library/jest-dom';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 /** The Limits section of the Universe AI page (#666): every limit a super admin sets, each saved as soon as it is picked. */

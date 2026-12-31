@@ -11,11 +11,13 @@ import { checkSpeechCap } from '@/lib/speech-cap';
 import { ExtraAlreadyRunning, extraFor, ExtraKeyUsed } from '@/lib/limit-extras';
 import { recordLimitStop } from '@/lib/limit-stops';
 import { listPeople, personDetail, sayNo } from '@/lib/people-overview';
-import { endPersonExtra, GiveRefused, givePersonExtra } from '@/lib/people-extra';
+import { endPersonExtra, GiveRefused, givePersonExtra, storedAmount } from '@/lib/people-extra';
 import { holdCredit, settleHold } from '@/lib/credit-spend';
 import { createGiftFor, issuerFor } from '@/lib/grants-admin';
 import { ensureIssued } from '@/lib/credit-issue';
-import { getFundingAccount, platformAccount, PLATFORM_ACCOUNT_ID } from '@/lib/credit-funding';
+import { budgetOf, getFundingAccount, platformAccount, PLATFORM_ACCOUNT_ID } from '@/lib/credit-funding';
+import { LIMIT_RANGES } from '@/lib/bot-limit-values';
+import { METER_RANGES } from '@/lib/meter-values';
 import { saveMeterSettings } from '@/lib/meter';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { memberUsage } from '@/lib/meter-usage';
@@ -200,6 +202,18 @@ run('the People page', () => {
     expect((await personDetail(lina, admin.id, new Date()))?.given.map((row) => row.words).sort()).toEqual(['$1 more for App uses', '2 more voice minutes']);
   });
 
+  it('validates counted extras against the existing per-person ranges in their stored units', () => {
+    const replies = LIMIT_RANGES.fairUsage.signedIn.max;
+    const apps = METER_RANGES.appUseMemberCeilingMicros.max;
+    const minutes = Math.floor(METER_RANGES.speechMemberCeilingSeconds.max / 60);
+    expect(storedAmount('replies', String(replies))).toBe(replies);
+    expect(storedAmount('replies', String(replies + 1))).toBeNull();
+    expect(storedAmount('apps', String(apps / 1_000_000))).toBe(apps);
+    expect(storedAmount('apps', String(apps / 1_000_000 + 1))).toBeNull();
+    expect(storedAmount('voice', String(minutes))).toBe(minutes * 60);
+    expect(storedAmount('voice', String(minutes + 1))).toBeNull();
+  });
+
   it('refuses an amount or a day that cannot be given', async () => {
     const give = (amount: string, endsAt: string) => givePersonExtra({ grantKey: 'k3', personId: lina, what: 'replies', amount, endsAt }, admin, new Date());
     await expect(give('0', soon)).rejects.toBeInstanceOf(GiveRefused);
@@ -304,13 +318,21 @@ run('the People page', () => {
     expect(await prisma.meterRequest.count({ where: { personId: person, answeredAt: null } })).toBe(1);
   });
 
-  it('saving “Gifts and extra” takes the place of a budget kept on the platform’s funding account', async () => {
-    await platformAccount();
-    await prisma.fundingAccount.update({ where: { id: PLATFORM_ACCOUNT_ID }, data: { budgetMicros: BigInt(5_000_000) } });
-    await saveMeterSettings({ speechCeilingSeconds: 9_000 }, admin.id);
-    expect((await getFundingAccount(PLATFORM_ACCOUNT_ID))?.budgetMicros).toBe(5_000_000);
-    await saveMeterSettings({ rolloutBudgetMicros: 9_000_000 }, admin.id);
-    expect((await getFundingAccount(PLATFORM_ACCOUNT_ID))?.budgetMicros).toBeNull();
+  it('saving “Gifts and extra” keeps the platform funding account’s own budget in force', async () => {
+    const before = await platformAccount();
+    const where = { id: PLATFORM_ACCOUNT_ID };
+    try {
+      await prisma.fundingAccount.update({ where, data: { budgetMicros: BigInt(5_000_000) } });
+      await saveMeterSettings({ speechCeilingSeconds: 9_000 }, admin.id);
+      expect((await getFundingAccount(PLATFORM_ACCOUNT_ID))?.budgetMicros).toBe(5_000_000);
+      const settings = await saveMeterSettings({ rolloutBudgetMicros: 9_000_000 }, admin.id);
+      expect(settings.rolloutBudgetMicros).toBe(9_000_000);
+      const account = (await getFundingAccount(PLATFORM_ACCOUNT_ID))!;
+      expect(account.budgetMicros).toBe(5_000_000);
+      expect(budgetOf(account, settings)).toBe(5_000_000);
+    } finally {
+      await prisma.fundingAccount.update({ where, data: { budgetMicros: before.budgetMicros === null ? null : BigInt(before.budgetMicros) } });
+    }
   });
 
   it('computer money is a gift to that person, and answers their ask', async () => {
@@ -441,8 +463,10 @@ run('the People page', () => {
 
   it('money given from the Grants screen is not ended from here', async () => {
     const person = await someone('grants');
+    const ask = await prisma.meterRequest.create({ data: { personId: person, what: 'computer' } });
     await createGiftFor({ what: 'gift', audience: { kind: 'people', userIds: [person] }, scope: 'computers', amountMicros: 1_000_000, shared: false, endsAt: soon, settlement: 'gift', note: null, grantKey: randomUUID() }, issuerFor(admin, true), new Date());
     await ensureIssued(person, new Date());
+    expect((await prisma.meterRequest.findUniqueOrThrow({ where: { id: ask.id } })).answeredAt).toBeNull();
     const [row] = (await personDetail(person, admin.id, new Date()))!.given;
     expect(row.words).toBe('$1 for computers');
     expect(row.endKey).toBeUndefined();
@@ -450,8 +474,10 @@ run('the People page', () => {
 
   it('a gift made under their name that reaches others too is not ended from their page', async () => {
     const [person, other] = [await someone('shared'), await someone('other')];
+    const ask = await prisma.meterRequest.create({ data: { personId: person, what: 'computer' } });
     await createGiftFor({ what: 'gift', audience: { kind: 'people', userIds: [person, other] }, scope: 'computers', amountMicros: 1_000_000, shared: false, endsAt: soon, settlement: 'gift', note: null, grantKey: `${person}:${randomUUID()}` }, issuerFor(admin, true), new Date());
     await ensureIssued(person, new Date());
+    expect((await prisma.meterRequest.findUniqueOrThrow({ where: { id: ask.id } })).answeredAt).toBeNull();
     const [row] = (await personDetail(person, admin.id, new Date()))!.given;
     expect(row.endKey).toBeUndefined();
     const [lot] = await lotsOf(person);

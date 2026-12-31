@@ -7,7 +7,7 @@ import { textReserve, voiceReplies } from '@/lib/voice-limit-values';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
 import { checkSpeechCap, type SpeechStop } from '@/lib/speech-cap';
 import { recordLimitStop } from '@/lib/limit-stops';
-import { lockSpeech, speechReserved, SPEECH_LOCK } from '@/lib/speech-reserved';
+import { deviceTurnSettled, lockSpeech, SPEECH_LOCK, speechReserved } from '@/lib/speech-reserved';
 import { extraFor as givenExtraFor } from '@/lib/limit-extras';
 
 /**
@@ -127,6 +127,7 @@ export async function checkVoiceAllowance(
         capped = stop;
         return { allowed: false, resetsAt: stop.resetsAt };
       }
+      if (await deviceTurnSettled(tx, turnId)) return { allowed: false, resetsAt: now.toISOString() };
       await tx.voiceReplyUse.create({ data: { botId, turnId, personKey: `anon:${botId}`, seconds: replySeconds, createdAt: now } });
       return { allowed: true };
     }, SPEECH_LOCK);
@@ -171,6 +172,7 @@ export async function checkVoiceAllowance(
       capped = stop;
       return { allowed: false, resetsAt: stop.resetsAt };
     }
+    if (await deviceTurnSettled(tx, turnId)) return { allowed: false, resetsAt };
     await tx.voiceReplyUse.create({ data: { botId, turnId, personKey, seconds: served.limits.replySeconds, createdAt: now } });
     const left = Math.min(byVoice - 1, byText);
     return withLeft(Number.isFinite(left) ? Math.max(0, Math.floor(left)) : null, resetsAt);

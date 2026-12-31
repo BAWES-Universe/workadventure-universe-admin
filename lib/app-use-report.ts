@@ -77,7 +77,8 @@ export async function getAppUseReport(now: Date = new Date()): Promise<AppUseRep
   for (const stop of stops) if (stop.person_id) ids.add(stop.person_id);
   // Everyone who has used theirs up is listed and counted, however many: the page says how many ran out
   const step = cheapestStep(settings.appUseMicros);
-  const out = (limit: number | null, total: number) => limit !== null && total + step > limit;
+  // A saved zero price lets calls continue even if an earlier paid step used the whole allowance.
+  const out = (limit: number | null, total: number) => step > 0 && limit !== null && total + step > limit;
   // Each person's own limit: the usual, plus any extra they were given
   const extras = await extrasByPerson('apps', now);
   const theirs = (id: string) => (settings.appUseMemberCeilingMicros === null ? null : settings.appUseMemberCeilingMicros + (extras.get(id) ?? 0));

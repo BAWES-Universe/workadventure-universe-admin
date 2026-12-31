@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { monthOf } from '@/lib/meter-values';
 import { addNotice, clearNotices } from '@/lib/notices';
+import { LANGUAGE_KEY } from '@/lib/user-preferences';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { factsOf, readBudgetState, type BudgetState, type ShareRow } from './state';
 import { levelOf, readWarnSettings, recovered, toppedUp, warningBody, warningTitle, type WarnSettings, type WarningFacts } from './values';
@@ -37,7 +38,7 @@ async function claimCheck(now: Date): Promise<boolean> {
 }
 
 /** The people who are told: super admins, and nobody else. */
-export async function superAdmins(): Promise<{ id: string; email: string | null; matrixChatId: string | null }[]> {
+export async function superAdmins(): Promise<{ id: string; email: string | null; matrixChatId: string | null; ar: boolean }[]> {
   const emails = (process.env.SUPER_ADMINS ?? '')
     .split(',')
     .map((email) => email.trim())
@@ -45,10 +46,12 @@ export async function superAdmins(): Promise<{ id: string; email: string | null;
   if (!emails.length) return [];
   const users = await prisma.user.findMany({
     where: { isGuest: false, OR: emails.map((email) => ({ email: { equals: email, mode: 'insensitive' as const } })) },
-    select: { id: true, email: true, matrixChatId: true },
+    select: { id: true, email: true, matrixChatId: true, preferences: { where: { key: LANGUAGE_KEY }, select: { value: true } } },
   });
   // The same test every other super admin door uses has the last word
-  return users.filter((user) => isSuperAdmin(user.email));
+  return users.filter((user) => isSuperAdmin(user.email)).map(({ preferences, ...user }) => ({
+    ...user, ar: /^ar(-|$)/i.test(String(preferences[0]?.value)),
+  }));
 }
 
 /** A step of a warning: 'soon' or 'urgent' by days left, or the share of a limit reached. */
@@ -74,7 +77,11 @@ export function toTell<T extends { id: string; item: string; urgentAt: Date | nu
   return { tell, instead };
 }
 
-function noticeWords(facts: WarningFacts) {
+function noticeWords(facts: WarningFacts, ar: boolean) {
+  if (ar) {
+    const next = facts.fix === 'topup' ? 'اضغط لإضافة رصيد.' : 'اضغط لتغيير الحد.';
+    return { title: warningTitle(facts, 'ar'), body: `${warningBody(facts, 'ar', 'UTC')} ${next}` };
+  }
   return { title: warningTitle(facts), body: `${warningBody(facts, 'en', 'UTC')} ${facts.fix === 'topup' ? 'Tap to top up.' : 'Tap to change the limit.'}` };
 }
 
@@ -189,9 +196,9 @@ export async function tellOnHome(): Promise<void> {
   const { tell, instead } = toTell(open);
   for (const warning of instead) await prisma.userNotice.updateMany({ where: { kind: NOTICE_KIND, dedupeKey: { startsWith: `budget:${warning.id}:` }, dismissedAt: null }, data: { dismissedAt: new Date() } });
   for (const { warning, level } of tell) {
-    const words = noticeWords(warning.facts as unknown as WarningFacts);
     const href = level === 'soon' || level === 'urgent' ? BUDGET_PATH : LIMITS_PATH;
     for (const admin of admins) {
+      const words = noticeWords(warning.facts as unknown as WarningFacts, admin.ar);
       const dedupeKey = noticeKey(warning.id, level);
       // Looked up first: this runs every quarter of an hour, and adding one that is there already would log a database error each time
       const there = await prisma.userNotice.findUnique({ where: { userId_dedupeKey: { userId: admin.id, dedupeKey } }, select: { dismissedAt: true } });

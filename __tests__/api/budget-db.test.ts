@@ -20,6 +20,7 @@ import { readBudgetState, sharedLimits, type ShareRow } from '@/lib/budget/state
 import { accountOf, balanceFrom, servicesInUse, type Service } from '@/lib/budget/providers';
 import { getLimitsOverview } from '@/lib/limits-overview';
 import { sharedState } from '@/lib/limits-overview-view';
+import { LANGUAGE_KEY } from '@/lib/user-preferences';
 import { warningBody, type WarningFacts } from '@/lib/budget/values';
 
 jest.mock('@sentry/nextjs', () => ({ ...jest.requireActual('@sentry/nextjs'), captureException: jest.fn() }));
@@ -41,6 +42,9 @@ run('the Budget page and its warnings', () => {
     other: { id: '', email: `other-${tag}@example.test`, matrix: `@other-${tag}:example.test` },
   };
   let bossBrick = '';
+  const fetchBefore = global.fetch;
+  const offline = async () => new Response('offline', { status: 503 });
+  const fetchSpy = jest.fn(offline);
 
   /** A service that says what is left, as dollars. */
   let left = 25;
@@ -57,6 +61,7 @@ run('the Budget page and its warnings', () => {
     await prisma.budgetWarning.deleteMany();
     await prisma.budgetReading.deleteMany();
     await prisma.meterEvent.deleteMany();
+    await prisma.guestBrickReply.deleteMany({ where: { guestKey: tag } });
     await prisma.meterReservation.deleteMany();
     await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'budget-check', 'budget-soniox-key'] } } });
     await prisma.creditIssueSkip.deleteMany();
@@ -67,6 +72,8 @@ run('the Budget page and its warnings', () => {
   };
 
   beforeAll(async () => {
+    // The real GET and save routes discover configured services. All their requests stay local to this suite.
+    global.fetch = fetchSpy;
     process.env.SUPER_ADMINS = `${people.boss.email.toUpperCase()}, ${people.quiet.email}`;
     process.env.BOT_SERVICE_TOKEN = 'service-token';
     process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example.test/';
@@ -77,11 +84,13 @@ run('the Budget page and its warnings', () => {
     await prisma.bot.create({ data: { ownerId: people.other.id, createdById: people.other.id, name: 'Brick', behaviorConfig: {} } });
   });
   beforeEach(async () => {
+    fetchSpy.mockReset().mockImplementation(offline);
     left = 25;
     mockUser.current = null;
     await clear();
   });
   afterAll(async () => {
+    global.fetch = fetchBefore;
     await clear();
     await prisma.bot.deleteMany({ where: { ownerId: { in: [people.boss.id, people.other.id] } } });
     await prisma.user.deleteMany({ where: { id: { in: Object.values(people).map((person) => person.id) } } });
@@ -204,6 +213,18 @@ run('the Budget page and its warnings', () => {
     expect((await superAdmins()).map((user) => user.id).sort()).toEqual([people.boss.id, people.quiet.id].sort());
   });
 
+  it('uses each super admin’s language for the same warning on their home page', async () => {
+    const preference = await prisma.userPreference.create({ data: { userId: people.quiet.id, key: LANGUAGE_KEY, value: 'ar-SA' } });
+    try {
+      await reading(at(-3), 40);
+      await check(now);
+      expect(await openNotices(people.boss.id)).toMatchObject([{ title: 'Computer machines: about 5 days left', body: expect.stringContaining('Tap to top up.') }]);
+      expect(await openNotices(people.quiet.id)).toMatchObject([{ title: expect.stringContaining('أجهزة الكمبيوتر السحابية'), body: expect.stringContaining('اضغط لإضافة رصيد.') }]);
+    } finally {
+      await prisma.userPreference.delete({ where: { id: preference.id } });
+    }
+  });
+
   it('gives the page to super admins only, and never gives a key back', async () => {
     const request = (method: string, body?: unknown) => new NextRequest('https://orbit.example.test/api/admin/budget', { method, ...(body ? { body: JSON.stringify(body) } : {}) });
     for (const user of [null, { id: people.other.id, email: people.other.email }]) {
@@ -213,7 +234,7 @@ run('the Budget page and its warnings', () => {
       expect((await PUT(request('PUT', { listeningKey: 'org-key-1234567890' }))).status).toBe(403);
     }
     mockUser.current = { id: people.boss.id, email: people.boss.email };
-    const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('{}', { status: 401 }));
+    fetchSpy.mockImplementation(async () => new Response('{}', { status: 401 }));
     try {
       const turnedDown = await PUT(request('PUT', { listeningKey: 'org-key-1234567890' }));
       expect(turnedDown.status).toBe(400);
@@ -233,7 +254,7 @@ run('the Budget page and its warnings', () => {
       const stored = await prisma.appSetting.findUniqueOrThrow({ where: { key: 'budget-soniox-key' } });
       expect(JSON.stringify(stored.value)).not.toContain('org-key-1234567890');
     } finally {
-      fetchSpy.mockRestore();
+      fetchSpy.mockImplementation(offline);
     }
     expect((await PATCH(request('PATCH', { warnDays: 2, urgentDays: 5 }))).status).toBe(400);
     const changed = await PATCH(request('PATCH', { warnDays: 10, urgentDays: 3 }));
@@ -373,6 +394,50 @@ run('the Budget page and its warnings', () => {
     expect(state.limits[1]).toMatchObject({ counted: 600_000, outlook: { lasts: 'resets' } });
     await look(now);
     expect(await openWarnings()).toEqual([]);
+  });
+
+  it.each([0, 1_000_000])('an explicit zero App price ends both warnings while keeping paid history, with ceiling %i', async (ceiling) => {
+    const limits = { appUseCeilingMicros: 1_000_000, appUseMemberCeilingMicros: 1_000_000 };
+    await meter(limits);
+    await used('app_use', 'chat', 'app', 1_000_000, at(-1));
+    await look(now);
+    expect(await openWarnings()).toEqual(['limit_apps:urgent']);
+    expect(await prisma.budgetWarning.count({ where: { item: 'share_apps', closedAt: null } })).toBe(1);
+
+    await meter({ ...limits, appUseMicros: 0, appUseCeilingMicros: ceiling });
+    const state = await readBudgetState({ now, services: [] });
+    expect(state.limits.find((row) => row.item === 'limit_apps')).toMatchObject({ used: 1_000_000, counted: 1_000_000, ceiling, outlook: { out: false, why: 'free' } });
+    expect(state.month.areas.find((row) => row.key === 'apps')?.micros).toBe(1_000_000);
+    expect(state.shares?.some((row) => row.item === 'share_apps')).toBe(false);
+    if (ceiling) expect((await sharedLimits(now)).find((row) => row.item === 'share_apps')?.used).toBe(1_000_000);
+    await look(now);
+    expect(await prisma.budgetWarning.count({ where: { closedAt: null } })).toBe(0);
+    expect(await openNotices(people.boss.id)).toEqual([]);
+    expect(await claimMessages(now)).toEqual([]);
+  });
+
+  it('counts unpriced guest replies in the month and pace, excludes failures and keeps priced replies', async () => {
+    const reply = (costMicros: number | null, failed = false) => prisma.guestBrickReply.create({
+      data: { guestKey: tag, universeKey: 'outside', turnId: randomUUID(), createdAt: at(-4), costMicros, failed },
+    });
+    await reply(null);
+    await reply(null, true);
+    await reply(1_000_000, true);
+    const first = await readBudgetState({ now, services: [] });
+    expect(first.month.areas.find((row) => row.key === 'chat')).toMatchObject({ micros: null, sure: 'Unknown', unpriced: 1 });
+    expect(first.month).toMatchObject({ spentMicros: null, forecastMicros: null, incomplete: true, forecastPartial: true });
+    await reply(500_000);
+    const next = await readBudgetState({ now, services: [] });
+    expect(next.month.areas.find((row) => row.key === 'chat')).toMatchObject({ micros: 500_000, sure: 'Estimated', unpriced: 1 });
+    expect(next.month).toMatchObject({ spentMicros: 500_000, incomplete: true, forecastPartial: true });
+  });
+
+  it('uses the computer envelope’s exact storage rounding for large disks', async () => {
+    await meter({ storageMicrosPerGbMonth: 1_000_000 });
+    await used('stored_bytes', 'computer', null, 0, at(-1), { quantity: BigInt('10000000000000001'), unit: 'byte' });
+    const state = await readBudgetState({ now, services: [] });
+    expect(state.month.areas.find((row) => row.key === 'files')?.micros).toBe(10_000_000_000_001);
+    expect(state.computers.setAsideMicros).toBe(10_000_000_000_001);
   });
 
   it('keeps a billing block apart from what is left, so it is not counted as use', async () => {
@@ -758,6 +823,15 @@ run('the Budget page and its warnings', () => {
     expect(await homeTitles()).toEqual([]);
     await prisma.grantRule.updateMany({ where: { programId: program.id }, data: { claimEndsAt: at(5) } });
     expect(await gifts()).toMatchObject({ reached: 100 });
+    // A program that now draws on a different account cannot exhaust the platform's budget.
+    const account = await prisma.fundingAccount.create({ data: { kind: 'person', ownerKey: people.other.id, name: 'Other' } });
+    try {
+      await prisma.grantRule.updateMany({ where: { programId: program.id }, data: { fundingAccountId: account.id } });
+      expect(await gifts()).toMatchObject({ percent: 90, reached: 75 });
+    } finally {
+      await prisma.grantRule.updateMany({ where: { programId: program.id }, data: { fundingAccountId: 'funding-platform' } });
+      await prisma.fundingAccount.delete({ where: { id: account.id } });
+    }
     // A raised budget leaves enough for it
     await meter({ rolloutBudgetMicros: 20_000_000 });
     expect(await gifts()).toMatchObject({ percent: 45, reached: 0 });

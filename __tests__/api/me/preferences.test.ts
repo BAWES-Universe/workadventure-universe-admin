@@ -9,6 +9,7 @@ const rows: Row[] = [];
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/computer-screen-home', () => ({ showOwnersScreens: jest.fn(async () => undefined) }));
+jest.mock('@/lib/discover-credit', () => ({ shownPeople: jest.fn(async (_db: unknown, ids: string[]) => new Map(ids.filter((id) => id === 'user-a').map((id) => [id, 'Alice']))) }));
 jest.mock('@/lib/db', () => ({
   prisma: {
     userPreference: {
@@ -156,6 +157,20 @@ describe('/api/me/preferences', () => {
       expect((await put({ key: 'people.shareRoom', value })).status).toBe(200);
       expect((await put({ key: 'people.sharePassport', value })).status).toBe(200);
     }
+  });
+
+  it('accepts the name switch only as true or false', async () => {
+    for (const value of ['false', 0, {}]) expect((await put({ key: 'sharing.nameOnPages', value })).status).toBe(400);
+    expect(prisma.userPreference.upsert).not.toHaveBeenCalled();
+    expect((await put({ key: 'sharing.nameOnPages', value: false })).status).toBe(200);
+  });
+
+  it('asked for the name switch alone, says the name your shared pages would show', async () => {
+    expect(await (await get('?key=sharing.nameOnPages')).json()).toEqual({ preferences: {}, shownName: 'Alice' });
+    (getSessionUser as jest.Mock).mockResolvedValue({ ...alice, id: 'user-nameless' });
+    expect(await (await get('?key=sharing.nameOnPages')).json()).toEqual({ preferences: {}, shownName: null });
+    // Any other question stays as it was
+    expect(await (await get('?key=orbit.introSeen')).json()).toEqual({ preferences: {} });
   });
 
   it('rejects a missing value and invalid JSON', async () => {

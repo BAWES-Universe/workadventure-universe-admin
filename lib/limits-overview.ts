@@ -1,3 +1,4 @@
+import { PLATFORM_ACCOUNT_ID } from '@/lib/credit-funding';
 import { prisma } from '@/lib/db';
 import { overview as grantsOverview } from '@/lib/grants-admin';
 import { REPLY_AMOUNT_SINCE_KEY, getServerLimitsOrThrow } from '@/lib/bot-limits';
@@ -62,7 +63,10 @@ async function sameComputerAmountSince(from: Date, now: Date, amount: number | n
 export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsOverview> {
   // Every saved value is read strictly: a read that fails fails the page, so it never says "Not set" or a recommended number for a saved one
   const [limits, settings, code] = await Promise.all([getServerLimitsOrThrow(), getMeterSettingsStrict(prisma), getCodeJobLimitsStrict()]);
-  const grants = await grantsOverview(now, { limits, settings });
+  const [grants, platform] = await Promise.all([
+    grantsOverview(now, { limits, settings }),
+    prisma.fundingAccount.findUnique({ where: { id: PLATFORM_ACCOUNT_ID }, select: { budgetMicros: true } }),
+  ]);
   const month = monthOf(now);
   const last = monthOf(new Date(month.start.getTime() - 1));
 
@@ -125,7 +129,7 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
       shared('apps', 'share_apps', settings.appUseCeilingMicros),
       shared('computers', 'share_computers', settings.poolCeilingMicros),
       shared('voice', 'share_speech', settings.speechCeilingSeconds),
-      shared('gifts', 'share_gifts', grants.totals.budgetMicros),
+      { ...shared('gifts', 'share_gifts', grants.totals.budgetMicros), ...(platform?.budgetMicros != null ? { accountBudget: true } : {}) },
     ],
     stats: {
       // Only those turned away are known for replies; nothing is said when the records hold none
