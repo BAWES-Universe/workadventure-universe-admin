@@ -11,13 +11,19 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 
 ## Cutover for 0.5.12: in this order
 
-No server has to stop first. The 8 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261226170000_universe_emojis`, `20261230190000_artifact_name_off_carried_over`, `20261230210000_version_previews`, `20261230211000_file_previews`, `20261230212000_bot_files_owner_index`, `20261230213000_file_origin_copies`, `20261231100000_brick_device_longer_keys` and `20261231101000_file_origin_deleted_files`. Read each one's note under "The list" for what it locks and what to do after a lock timeout.
+No server has to stop first. The 9 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261226170000_universe_emojis`, `20261230190000_artifact_name_off_carried_over`, `20261230210000_version_previews`, `20261230211000_file_previews`, `20261230212000_bot_files_owner_index`, `20261230213000_file_origin_copies`, `20261231100000_brick_device_longer_keys`, `20261231101000_file_origin_deleted_files` and `20261231105000_own_cover_moves_with_page`. Read each one's note under "The list" for what it locks and what to do after a lock timeout.
 
 1. Take a database backup.
 2. Deploy Orbit. Its migrations run as it starts. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again. Do not save roles until the old container has stopped (see `universe_emojis`).
 3. Compare the migration names as in step 3 of "Cutover for 0.5.11". Check that the site answers and that no old Orbit container is still running.
 4. Only then deploy the game. To take the release back, take the game back first.
 5. On the preview host, install the name lookup file for the moving-preview service if that service is installed there: see "Owner installation" in `docs/artifact-clips.md`. Without the service there is nothing to do.
+
+Going back to the Orbit before this one, after this one has served:
+
+- It refuses to make a page "Just you" when the page has an uploaded cover (`own_cover_moves_with_page`): the change fails and nothing is lost. Keep this Orbit serving for that.
+- It cannot restore a file from Deleted files that this Orbit put there. The entry stays; restore it once this Orbit serves again. Do not empty Deleted files to go back.
+- It reads the old per-page "Show my name" value, so a name turned off here can show on an older page until this Orbit serves again.
 
 No new server setting is required. Leave `BRICK_DEVICE_GATEWAY_TOKEN`, `BRICK_DEVICE_TEST_ACCOUNTS`, `BRICK_DEVICE_HOST` and `BRICK_DEVICE_SEALED_KEYS` unset in production.
 
@@ -726,9 +732,12 @@ the statements it sends keep working against the new columns, which are all null
 304. `20261230213000_file_origin_copies`
 305. `20261231100000_brick_device_longer_keys`
 306. `20261231101000_file_origin_deleted_files`
+307. `20261231105000_own_cover_moves_with_page`
 <!-- migrations:end -->
 
 **A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
+
+**An uploaded cover moves with its page (`20261231105000_own_cover_moves_with_page`).** It replaces one trigger function and touches no row. A writer that changes a page's file without naming its pictures is now refused when they include the owner's uploaded cover, so an older Orbit cannot throw the upload away; its change fails and is rolled back whole.
 
 **Pictures of versions and previews of files (`20261230210000_version_previews` to `20261230213000_file_origin_copies`).** The first adds the picture columns to `artifact_versions` and `library_item_versions` and creates `preview_jobs`; its triggers queue a picture for every new version, whichever Orbit saves it, and list a version's pictures for removal with its file. The second adds `from_encrypted_chat` to `bot_files`, false for every row there. `20261230212000_bot_files_owner_index` builds its index concurrently, in a migration of its own. If that build is interrupted it leaves an invalid index behind: run `DROP INDEX CONCURRENTLY IF EXISTS "bot_files_owner_id_idx";`, then `npx prisma migrate resolve --rolled-back 20261230212000_bot_files_owner_index`, and deploy again. The last one passes the mark on to every copy of a file its owner has; it replaces the trigger of the second and changes no row that has no marked copy. The three that alter tables wait at most five seconds for their lock and fail rather than hold up writes; the deploy can then be run again after the same `migrate resolve`, with that migration's name. An older Orbit still serving during the deploy, or after a rollback, keeps working: the new columns have defaults, the triggers do the rest, and nothing needs to be undone.
 
