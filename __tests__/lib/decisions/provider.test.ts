@@ -103,6 +103,14 @@ it('refuses work the model is sure is bad even when it is torn between two kinds
   expect(await run()).toMatchObject({ status: 'rejected', policy: 'severe', reasonCode: 'policy_severe' });
 });
 
+it('tells the model that violence in a game is fine and only the extreme kind is not', async () => {
+  const { run } = await live();
+  await run();
+  const { verdict } = JSON.parse(send.mock.calls[0][1].body).questions;
+  expect(verdict.instructions).toContain('blood in a game or a story are fine');
+  expect(verdict.criteria.violence).toMatch(/^Extreme violence only/);
+});
+
 it('tells the model what each category is, and keeps the name of one it has no line for', async () => {
   const { run } = await live();
   await run(input({ shelves: ['a', 'b'], shelfNames: [{ id: 'a', slug: 'games', labelEn: 'Games', labelAr: 'ألعاب' }, { id: 'b', slug: 'recipes', labelEn: 'Recipes', labelAr: 'وصفات' }] }));
