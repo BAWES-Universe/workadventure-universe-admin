@@ -10,7 +10,7 @@ routes each page calls.
 | Column | Meaning |
 | --- | --- |
 | **View** | Where the workflow belongs inside the game. **compact view**: fits Orbit's right-hand panel (the game opens Orbit with `position: "right"`), a glance or a single decision. **full-screen view**: dense editors, tables and multi-step forms that need Orbit expanded (`allowFullScreen`). **both**: works in either. |
-| **Mobile path** | How to reach it on a phone. **Home**, **Space** and **You** are on the bottom bar (`app/admin/components/shell/bottom-nav.tsx`). Everything else is in the **Orbit menu**, the button at the top-left beside the game's own close and maximise buttons (`app/admin/components/shell/menu-sheet.tsx`), grouped as *Tools*, *Personalize*, *Discover* and *Admin*; in the full-screen view on a desktop the same groups are the sidebar. "Menu → Discover → Worlds" means open the Orbit menu, then the Discover group, then Worlds. |
+| **Mobile path** | How to reach it on a phone. **Home**, **Space** and **You** are on the bottom bar (`app/admin/components/shell/bottom-nav.tsx`). Everything else is in the **Orbit menu**, the button at the top-left beside the game's own close and maximise buttons (`app/admin/components/shell/menu-sheet.tsx`), grouped as *Tools*, *Personalize*, *Space* and *Admin*; in the full-screen view on a desktop the same groups are the sidebar. "Menu → Space → Worlds" means open the Orbit menu, then the Space group, then Worlds. |
 | **Authorisation test** | The test file that proves who may do it, or **none — needs one**. |
 | **Status** | **preserve**, **repair** (unsafe today; fix, do not carry forward), **fixed in 0A (#208)** (tightened by `fix/orbit-authorisation-hardening`, covered by `__tests__/api/authorisation-scope.test.ts` on that branch), or **fixed in #222** (covered by `__tests__/api/admin/entity-visibility.test.ts`). |
 
@@ -50,10 +50,10 @@ routes each page calls.
 | My Visit Card | `/admin/profile` | `requiresAuth` | compact view | Menu → Personalize → My Visit Card | none — needs one | preserve |
 | AI keys | `/admin/you/ai-keys` | `requiresAuth` | compact view | You → Settings → AI keys, or Menu → Personalize → AI keys | `__tests__/api/ai-keys/me-routes.test.ts` (own keys only) | preserve (added in #374) |
 | AI keys: lend to a universe (`POST /api/me/ai-keys/:id/lend`, `GET /api/me/ai-keys/universes`), pull from it (`DELETE /api/me/ai-keys/:id/lend/:universeId`; bots there move to Universe AI), revoke (same) | `/admin/you/ai-keys` | key owner; Manage bots (or owner) in the universe to lend | compact view | AI keys page | `__tests__/api/ai-keys/lend-routes.test.ts` | new (#374) |
-| Discover Universes | `/admin/discover/universes` | everyone signed in | both | Menu → Discover → Universes | none — needs one | preserve |
-| Discover Worlds | `/admin/discover/worlds` | everyone signed in | both | Menu → Discover → Worlds | none — needs one | preserve |
-| Discover Rooms | `/admin/discover/rooms` | everyone signed in | both | Menu → Discover → Rooms | none — needs one | preserve |
-| Users | `/admin/users` | everyone signed in | both | Menu → Discover → Users | `__tests__/api/authorisation-scope.test.ts` (#208) | fixed in 0A (#208) |
+| Universes | `/admin/discover/universes` | everyone signed in | both | Menu → Space → Universes | none — needs one | preserve |
+| Worlds | `/admin/discover/worlds` | everyone signed in | both | Menu → Space → Worlds | none — needs one | preserve |
+| Rooms | `/admin/discover/rooms` | everyone signed in | both | Menu → Space → Rooms | none — needs one | preserve |
+| Users | `/admin/users` | everyone signed in | both | Menu → Space → Users | `__tests__/api/authorisation-scope.test.ts` (#208) | fixed in 0A (#208) |
 | Avatar Sets | `/admin/avatars` | super admin | full-screen view | Menu → Admin → Avatar Sets | none — needs one | preserve |
 | Bots | `/admin/bots` | super admin | full-screen view | Menu → Admin → Bots | none — needs one | preserve |
 | AI Providers | `/admin/ai-providers` | super admin | full-screen view | Menu → Admin → Universe AI | `__tests__/api/admin/ai-providers.test.ts` (validation only; always mocked as super admin) → **none — needs one** for the 403 | preserve |
@@ -80,7 +80,7 @@ The menu only hides entries; every API route enforces its own check.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | List my universes | `/admin/universes` | `GET /api/admin/universes?scope=my` | signed in | both | Menu → Personalize → My Universes | `__tests__/api/admin/universes.test.ts` | preserve |
 | Create universe | `/admin/universes/new` | `POST /api/admin/universes` | signed in (owner = self) | full-screen view | My Universes → New | none — needs one | preserve |
-| View universe | `/admin/universes/[id]` | `GET /api/admin/universes/:id` | any signed-in user | both | My Universes / Discover → card | `__tests__/api/admin/entity-visibility.test.ts` | **fixed in #222** |
+| View universe | `/admin/universes/[id]` | `GET /api/admin/universes/:id` | any signed-in user | both | My Universes / Universes → card | `__tests__/api/admin/entity-visibility.test.ts` | **fixed in #222** |
 | Edit / delete universe | `/admin/universes/[id]` | `PATCH`/`DELETE /api/admin/universes/:id` | owner | full-screen view | universe → Edit / Delete | none — needs one | preserve |
 | Universe visitors (analytics) | `/admin/universes/[id]` | `/api/admin/analytics/universes/:id` | scoped | full-screen view | universe → Visitors | `authorisation-scope.test.ts` (#208) | fixed in 0A (#208) |
 | Create world | `/admin/worlds/new` | `POST /api/admin/worlds` | universe owner | full-screen view | universe → New world | none — needs one | preserve |
@@ -90,12 +90,12 @@ The menu only hides entries; every API route enforces its own check.
 | World invitations: list, cancel | `/admin/worlds/[id]` | `/api/admin/worlds/:id/invitations[/cancel]` | owner / world admin | full-screen view | world → Members | none — needs one | preserve |
 | World visitors (analytics) | `/admin/worlds/[id]` | `/api/admin/analytics/worlds/:id` | scoped | full-screen view | world → Visitors | `authorisation-scope.test.ts` (#208) | fixed in 0A (#208) |
 | Create room (optionally from template map) | `/admin/rooms/new` | `POST /api/admin/rooms`, `/api/admin/templates/maps/:id`, `/api/templates/:slug` | owner / world editor | full-screen view | world → New room; or template map → Create room | none — needs one | preserve |
-| View room | `/admin/rooms/[id]` | `GET /api/admin/rooms/:id` | any signed-in user | both | world → room; Discover → Rooms | `__tests__/api/admin/entity-visibility.test.ts` | **fixed in #222** |
+| View room | `/admin/rooms/[id]` | `GET /api/admin/rooms/:id` | any signed-in user | both | world → room; Menu → Space → Rooms | `__tests__/api/admin/entity-visibility.test.ts` | **fixed in #222** |
 | Edit room / switch template / delete | `/admin/rooms/[id]` | `PATCH`/`DELETE /api/admin/rooms/:id` | owner / world editor | full-screen view | room → Edit / Delete | none — needs one | preserve |
 | Star / unstar room | `/admin/rooms/[id]`, `/admin/stars` | `POST /api/admin/rooms/:id/favorite` | signed in (own stars) | compact view | room → star; My Stars | none — needs one | preserve (check it refuses private rooms the user cannot see) |
 | Room visitors (analytics) | `/admin/rooms/[id]`, cards | `/api/admin/analytics/rooms/:id` | scoped | both | room → Visitors | `authorisation-scope.test.ts` (#208) | fixed in 0A (#208) |
 | My stars | `/admin/stars` | `GET /api/admin/stars/rooms` | signed in (own) | compact view | Menu → Personalize → My Stars | none — needs one | preserve |
-| Discover universes / worlds / rooms | `/admin/discover/*` | `GET /api/admin/{universes,worlds,rooms}?scope=discover` | signed in (public only) | both | Menu → Discover → … | none — needs one | preserve |
+| Universes / worlds / rooms | `/admin/discover/*` | `GET /api/admin/{universes,worlds,rooms}?scope=discover` | signed in (public only) | both | Menu → Space → … | none — needs one | preserve |
 
 ## Memberships, users, visit card
 
@@ -104,7 +104,7 @@ The menu only hides entries; every API route enforces its own check.
 | My memberships | `/admin/memberships` | `GET /api/memberships/my` | signed in (own) | compact view | Menu → Personalize → My Memberships | none — needs one | preserve |
 | Accept / reject invitation | `/admin/memberships` | `POST /api/memberships/invitations/:id/{accept,reject}` | invited user only (403 otherwise) | compact view | My Memberships → Invitations | none — needs one | preserve |
 | Leave world | `/admin/memberships` | `DELETE /api/memberships/my/world/:id` | signed in (own) | compact view | My Memberships → Leave | none — needs one | preserve |
-| Users list | `/admin/users` | `GET /api/admin/users` | scoped | both | Menu → Discover → Users | `authorisation-scope.test.ts` (#208) | fixed in 0A (#208) |
+| Users list | `/admin/users` | `GET /api/admin/users` | scoped | both | Menu → Space → Users | `authorisation-scope.test.ts` (#208) | fixed in 0A (#208) |
 | User detail + access history | `/admin/users/[id]` | `GET /api/admin/users/:id`, `/api/admin/analytics/users/:id` | scoped | both | Users → user | `authorisation-scope.test.ts` (#208) | fixed in 0A (#208) |
 | User's starred rooms | `/admin/users/[id]` | `GET /api/admin/users/:id/starred-rooms` | any signed-in user | both | Users → user → Stars | `__tests__/api/admin/entity-visibility.test.ts` | **fixed in #222** |
 | Invite user to a world | `/admin/users/[id]` (`invite-to-world-dialog`) | `GET /api/admin/users/:id/worlds`, `POST /api/admin/users/:id/invite` | owner / world admin | compact view | Users → user → Invite | none — needs one | preserve |
