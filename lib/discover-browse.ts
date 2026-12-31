@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import type { ArtifactKind } from '@/lib/artifacts';
 import { discoverListingSql, listOnDiscover, type ItemRef, type ListedItem, type ListOptions } from '@/lib/discover';
 import { notFound } from '@/lib/discover-http';
-import { personFields } from '@/lib/discover-credit';
+import { namesOnPages, personFields } from '@/lib/discover-credit';
 import { listShelves } from '@/lib/discover-shelves';
 
 type Reader = Pick<Prisma.TransactionClient, '$queryRaw'>;
@@ -50,9 +50,9 @@ function searchClause(search: string | undefined, name: Prisma.Sql) {
     OR strpos(lower(${document}), lower(${search})) > 0)`;
 }
 
-// A template names its maker; a page names them only while its owner's "Show my name" is on. Search reads the same name, so it never
+// A template names its maker; a page names them unless its owner turned their name off. Search reads the same name, so it never
 // reaches one that is not shown.
-const listedPerson = (profiles: boolean) => personFields(makerId, Prisma.sql`(a."id" IS NULL OR a."name_on_link" IS TRUE)`, profiles);
+const listedPerson = (profiles: boolean) => personFields(makerId, Prisma.sql`(a."id" IS NULL OR ${namesOnPages(Prisma.sql`a."owner_id"`)})`, profiles);
 
 function cardFields(userId: string | null, profile: ReturnType<typeof listedPerson>) {
   const starred = !userId

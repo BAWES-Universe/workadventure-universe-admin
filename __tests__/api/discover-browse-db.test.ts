@@ -59,6 +59,12 @@ run('Discover gallery and private stars', () => {
   });
   afterAll(() => prisma.$disconnect());
 
+  /** "Show my name on pages I share" on Orbit's Sharing page. */
+  const nameSwitch = (value: boolean) => prisma.userPreference.upsert({
+    where: { userId_key: { userId: sara.id, key: 'sharing.nameOnPages' } },
+    create: { userId: sara.id, key: 'sharing.nameOnPages', value }, update: { value },
+  });
+
   async function list(ref: ItemRef) {
     subjects.push(ref.id);
     const status = await setOnDiscover(ref, { on: true }, sara.id);
@@ -78,7 +84,6 @@ run('Discover gallery and private stars', () => {
         openScope: 'link',
         makerBotId: 'brick-' + token,
         makerName: 'Lina',
-        nameOnLink: true,
         publishedVersion: 1,
         latestVersion: 2,
         publishedTitle: title,
@@ -162,17 +167,15 @@ run('Discover gallery and private stars', () => {
     });
   });
 
-  it('credits a page to its Brick, and to the person only while Show my name is on', async () => {
+  it('credits a page to its Brick, and to the person until they turn Show my name off', async () => {
     const a = await artifact();
     await setDiscoverStar(art(a.id), omar.id, true);
     const credits = async () => [(await discoverDetail(a.listingId, null)).item, (await discoverStarred({}, omar.id)).items[0]];
     for (const card of await credits()) expect(card).toMatchObject({ makerName: sara.name, brickName: 'Lina' });
-    for (const nameOnLink of [false, null]) {
-      await prisma.artifact.update({ where: { id: a.id }, data: { nameOnLink } });
-      for (const card of await credits()) expect(card).toMatchObject({ makerName: null, makerHandle: null, brickName: 'Lina' });
-    }
+    await nameSwitch(false);
+    for (const card of await credits()) expect(card).toMatchObject({ makerName: null, makerHandle: null, brickName: 'Lina' });
     // An account that never picked a name can carry its email over from sign-in
-    await prisma.artifact.update({ where: { id: a.id }, data: { nameOnLink: true } });
+    await nameSwitch(true);
     await prisma.user.update({ where: { id: sara.id }, data: { name: 'sara@example.test' } });
     for (const card of await credits()) expect(card).toMatchObject({ makerName: null, brickName: 'Lina' });
     await prisma.user.update({ where: { id: sara.id }, data: { name: sara.name } });
@@ -185,9 +188,9 @@ run('Discover gallery and private stars', () => {
     expect(await ids('rocket moon')).toEqual([a.id]);
     expect(await ids('fish')).toEqual([t.id]);
     expect(await ids('Sara' + token)).toEqual([a.id, t.id].sort());
-    await prisma.artifact.update({ where: { id: a.id }, data: { nameOnLink: false } });
+    await nameSwitch(false);
     expect(await ids('Sara' + token)).toEqual([t.id]); // search never reaches a name that is not shown
-    await prisma.artifact.update({ where: { id: a.id }, data: { nameOnLink: true } });
+    await nameSwitch(true);
     expect(await ids('falcon' + token)).toEqual([a.id, t.id].sort());
     expect(await ids('ألعاب')).toEqual([a.id, t.id].sort());
     for (const secret of ['PrivateDraft', 'PrivateSummary', 'PrivateBot', '%_']) expect(await ids(secret)).toEqual([]);

@@ -2,7 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { bannedSql, discoverListingSql, notHeldSql, type ListOptions } from '@/lib/discover';
 import { hasMakerTables, type DiscoverCard, type Target } from '@/lib/discover-browse';
-import { personFields } from '@/lib/discover-credit';
+import { namesOnPages, personFields } from '@/lib/discover-credit';
 import { notFound } from '@/lib/discover-http';
 
 // A save is private and can outlive a listing. Respect the direct opener's rules
@@ -34,7 +34,7 @@ function accessible(kind: Target['kind'], userId: string, now: Date, subjectId?:
   const details = page
     ? Prisma.sql`
     CASE WHEN ${mineOrLegacy} THEN a."title" ELSE COALESCE(a."published_title", a."title") END AS title,
-    a."kind" AS "artifactKind", a."maker_name" AS brick, a."name_on_link" IS TRUE AS named`
+    a."kind" AS "artifactKind", a."maker_name" AS brick, ${namesOnPages(Prisma.sql`a."owner_id"`)} AS named`
     : Prisma.sql`
     v."name" AS title, NULL::text AS "artifactKind", NULL::text AS brick, TRUE AS named`;
   const stars = page ? Prisma.sql`"artifact_stars" s ON s."artifact_id" = a."id"` : Prisma.sql`"brick_template_stars" s ON s."template_id" = t."id"`;

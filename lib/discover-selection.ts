@@ -2,7 +2,7 @@ import { listedMedia, type ListingMedia, type PublicMedia } from './listing-prev
 import { Prisma, type DiscoverCollectionEntry } from '@prisma/client';
 import { canOpen, linkFollowsLatest, seesPublishedOnly } from '@/lib/artifacts';
 import { discoverListingSql, type ItemRef } from '@/lib/discover';
-import { personFields, shownPeople } from '@/lib/discover-credit';
+import { namesOnPages, pageOwners, personFields, shownPeople } from '@/lib/discover-credit';
 import type { Tx, Viewer } from '@/lib/discover-gallery';
 
 export type Ref = { kind: ItemRef['kind']; subjectId: string };
@@ -78,7 +78,7 @@ export async function listed(tx: Tx, request: { refs: Choice[] | Ref[] } | { mak
                COALESCE(a.id, t.id) AS "subjectId", COALESCE(a.owner_id, t.maker_id) AS "ownerId",
                l.id AS "listingId", l.epoch, l.version_number AS version, l.shown_title AS title,
                pv.pictures AS "mediaKeys", pv.choice AS pick, pv.blank AS "blankTitle", pv.line AS introduction,
-               a.kind AS "artifactKind", a.maker_name AS brick, (a.id IS NULL OR a.name_on_link IS TRUE) AS named, l.listed_at
+               a.kind AS "artifactKind", a.maker_name AS brick, (a.id IS NULL OR ${namesOnPages(Prisma.sql`a.owner_id`)}) AS named, l.listed_at
           ${discoverListingSql(now)}
           ${where}
       ) d
@@ -97,9 +97,9 @@ export async function privateItems(tx: Tx, refs: Choice[] | Ref[], ownerId: stri
   if (pages.length) {
     const rows = await tx.artifact.findMany({ where: { id: { in: pages } }, select: {
       id: true, kind: true, title: true, ownerId: true, openScope: true, changeScope: true, expiresAt: true, chatKind: true, chatRef: true,
-      followsLatest: true, latestVersion: true, publishedVersion: true, publishedTitle: true, makerName: true, nameOnLink: true,
+      followsLatest: true, latestVersion: true, publishedVersion: true, publishedTitle: true, makerName: true,
     } });
-    const people = await shownPeople(tx, rows.flatMap(page => (page.nameOnLink === true && page.ownerId ? [page.ownerId] : [])));
+    const people = await pageOwners(tx, rows.flatMap(page => (page.ownerId ? [page.ownerId] : [])));
     const candidates: Selection[] = [];
     for (const page of rows) {
       const inChat = viewer.inChat && !!viewer.chat && viewer.chat.kind === page.chatKind && viewer.chat.ref === page.chatRef;
@@ -109,7 +109,7 @@ export async function privateItems(tx: Tx, refs: Choice[] | Ref[], ownerId: stri
       const version = pinned ? page.publishedVersion : page.latestVersion;
       if (!version) continue;
       candidates.push({ ...blank, kind: 'artifact', subjectId: page.id, version, ownerId: page.ownerId,
-        brickName: page.makerName, makerName: page.nameOnLink === true && page.ownerId ? people.get(page.ownerId) ?? null : null,
+        brickName: page.makerName, makerName: page.ownerId ? people.get(page.ownerId) ?? null : null,
         artifactKind: page.kind, title: pinned ? page.publishedTitle ?? page.title : page.title });
     }
     const versions = await tx.artifactVersion.findMany({
