@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { connect, startTestDatabase } from './credit-books-db';
 import type { WorkCommand, WorkRoute } from '../../lib/brick-work-contract';
+import { storedPlayerId } from '../../lib/player-id';
 
 async function main() {
   const db = await startTestDatabase();
@@ -13,13 +14,13 @@ async function main() {
     try {
       Object.assign(globalThis, { prisma });
       process.env.DATABASE_URL = db.url;
-      const { workCardCommand: send, readWorkRecord, deleteWorkRecord, listOpenWork, stopWork } = await import('@/lib/brick-work-cards');
+      const { workCardCommand: send, readWorkRecord, deleteWorkRecord, listOpenWork, stopWork, askMoreForWork } = await import('@/lib/brick-work-cards');
       const { workCommand } = await import('@/lib/brick-work-contract');
       const ownerId = randomUUID(), fromId = randomUUID(), toId = randomUUID(), guest = randomUUID();
-      const userId = 'case-owner', matrixUserId = '@maker:example.test', matrixChatId = matrixUserId, roomId = '!home:example.test';
+      const userId = 'case-owner', email = `${ownerId}@example.test`, matrixUserId = '@maker:example.test', matrixChatId = matrixUserId, roomId = '!home:example.test';
       const origin = { fromId, userId, roomId };
       await prisma.user.createMany({ data: [
-        { id: ownerId, uuid: userId, matrixChatId: matrixUserId },
+        { id: ownerId, uuid: userId, email, matrixChatId: matrixUserId },
         { id: guest, uuid: 'visitor', matrixChatId: '@visitor:example.test' },
       ] });
       await prisma.botsAiProvider.createMany({ data: [
@@ -131,9 +132,46 @@ async function main() {
       assert.deepEqual(record.toRoute, route);
       assert(!('files' in record || 'claim' in record || 'matrixUserId' in record));
       const pending = (await poll()).notice!;
+      assert.equal(pending.forgotten, undefined);
       assert.equal((await poll()).notice, null, 'cannot concurrently deliver');
       await expire(work.id);
       await mustFail({ op: 'deliver', id: work.id, claim: pending.claim });
+      // A Forget since the job was asked is said with every offer of the outcome, whichever way it was recorded and with either Brick
+      const forgottenNow = async () => {
+        const offered = (await poll()).notice!;
+        await expire(work.id);
+        return offered.forgotten ?? false;
+      };
+      // Deleting a reported Forget leaves a note of it (a database trigger), so both go between cases
+      const clearForgets = async () => {
+        const botId = { in: [fromId, toId] };
+        await prisma.botMemoryForget.deleteMany({ where: { botId } });
+        await prisma.botMemoryForgetDone.deleteMany({ where: { botId } });
+      };
+      const earlier = new Date(Date.now() - 60_000);
+      await prisma.botMemoryForget.create({ data: { botId: fromId, userUuid: userId, createdAt: earlier } });
+      await prisma.botMemoryForget.create({ data: { botId: fromId, userUuid: 'someone-else' } });
+      assert.equal(await forgottenNow(), false, 'an earlier Forget, or another person\'s, leaves the outcome to be kept');
+      await prisma.botMemoryForget.create({ data: { botId: fromId, userUuid: userId } });
+      assert.equal(await forgottenNow(), true);
+      await clearForgets();
+      assert.equal(await forgottenNow(), false);
+      await prisma.botMemoryForgetDone.create({ data: { botId: toId, userUuid: null, doneAt: new Date(), number: 1 } });
+      assert.equal(await forgottenNow(), true);
+      await clearForgets();
+      const item = await prisma.botMemoryItemForget.create({ data: { botId: fromId, userUuid: userId, itemKey: 'a'.repeat(64), kind: 'fact' } });
+      assert.equal(await forgottenNow(), true);
+      await prisma.botMemoryItemForget.delete({ where: { id: item.id } });
+      assert.equal(await forgottenNow(), false);
+      // Every id a Brick may keep this account under: their address, the id made from it, and that of a memory row of theirs
+      const row = await prisma.botsMemory.create({ data: { botId: toId, userUuid: 'earlier-kept-row', userId: ownerId } });
+      for (const theirs of [email, storedPlayerId(email), row.userUuid]) {
+        assert.equal(await forgottenNow(), false, `nothing filed before ${theirs}`);
+        await prisma.botMemoryForget.create({ data: { botId: toId, userUuid: theirs } });
+        assert.equal(await forgottenNow(), true, theirs);
+        await clearForgets();
+      }
+      await prisma.botsMemory.delete({ where: { id: row.id } });
       await receipt(null);
       assert.equal(await deleteWorkRecord(ownerId, work.id), true);
       assert.equal(await readWorkRecord(ownerId, work.id), null);
@@ -356,6 +394,18 @@ async function main() {
       const pinned = await start();
       await mustFail({ ...model(pinned), route: { ...route, account: route.provider, source: 'provider' } });
       await receipt('usage');
+      // The card says which limit stopped it: everything is used up here, so chat is held too
+      const askOpen = (what: string) => prisma.meterRequest.findMany({ where: { personId: ownerId, what, answeredAt: null }, select: { askedByBrickId: true } });
+      const whole = (await readWorkRecord(ownerId, pinned.id))!;
+      assert.equal(whole.replies, 0);
+      assert.equal(whole.ownKey, false);
+      assert.deepEqual({ ...whole.usedUp, resumesAt: typeof whole.usedUp?.resumesAt }, { limit: 'replies', resumesAt: 'string', canAsk: true, asked: false });
+      assert(!('admitted' in whole) && !('attempts' in whole), 'the running claim is never sent to a screen');
+      assert.equal(await askMoreForWork(guest, pinned.id), null, 'another person cannot ask through it');
+      assert.equal(await askMoreForWork(ownerId, pinned.id), true);
+      assert.equal(await askMoreForWork(ownerId, pinned.id), true, 'a second tap is the same ask');
+      assert.deepEqual(await askOpen('replies'), [{ askedByBrickId: fromId }]);
+      assert.equal((await readWorkRecord(ownerId, pinned.id))!.usedUp?.asked, true);
       await prisma.bot.update({ where: { id: toId }, data: { aiProviderRef: askRoute.provider } });
       const held = await start();
       await mustFail(model(held));
@@ -364,7 +414,13 @@ async function main() {
       await mustPass({ ...model(own), route: askRoute });
       await mustPass({ ...end(own), route: askRoute });
       await receipt(null);
+      const onKey = (await readWorkRecord(ownerId, own.id))!;
+      assert.deepEqual([onKey.replies, onKey.ownKey, onKey.usedUp], [0, true, undefined]);
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
+      // Room again: nothing is used up and there is nothing to ask for
+      assert.equal((await readWorkRecord(ownerId, pinned.id))!.usedUp, undefined);
+      assert.equal(await askMoreForWork(ownerId, pinned.id), false);
+      await prisma.meterRequest.deleteMany({ where: { personId: ownerId } });
       // The calls a job already made never hold its own next try back from the share, as for a goal or task
       const { getBrickLimits } = await import('@/lib/bot-limits');
       const share = Math.max(1, Math.floor((fairUsage.signedIn * (await getBrickLimits()).goalsShare) / 100));
@@ -376,6 +432,12 @@ async function main() {
       await mustPass(model(again));
       await mustPass(end(again));
       await receipt(null);
+      // What the card counts is this job's replies from the allowance: not a failed call, not one its own key paid for
+      await prisma.botsAiUsage.createMany({ data: [
+        { botId: toId, providerId: route.provider, talkedPersonId: ownerId, channel: 'task', brickRunId: again.id, error: true },
+        { botId: toId, providerId: askRoute.provider, talkedPersonId: ownerId, channel: 'task', brickRunId: again.id, keyOwnerId: ownerId },
+      ] });
+      assert.equal((await readWorkRecord(ownerId, again.id))!.replies, share);
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
 
       if (db.kind === 'postgres') {
@@ -464,9 +526,16 @@ async function main() {
       const next = await start();
       await mustFail(model(next));
       await receipt('usage');
+      // Only the share for goals and tasks is used up: the ask is for that, so a chat reply does not close it
+      assert.equal((await readWorkRecord(ownerId, next.id))!.usedUp?.limit, 'tasks');
+      assert.equal(await askMoreForWork(ownerId, next.id), true);
+      const { closeRepliesAsk } = await import('@/lib/reply-limits');
+      await closeRepliesAsk(ownerId, new Date());
+      assert.deepEqual(await askOpen('tasks'), [{ askedByBrickId: fromId }]);
       await prisma.brickWorkCard.update({ where: { id: halted.id }, data: { heldUntil: new Date(0) } });
       const after = await start();
       await mustPass(model(after));
+      assert.deepEqual(await askOpen('tasks'), [], 'a job starting shows the share has room again');
       await mustPass(end(after));
       await receipt(null);
       // A stopped run hands its place back without waiting for the lease: only that run, and the outcome is still sent once
