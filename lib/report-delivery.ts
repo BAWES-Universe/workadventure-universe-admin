@@ -1,12 +1,15 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from './db';
-import { RECEIPT_WAIT_MS, publicAppName, type ReaderLang, type ReportEffect } from './brick-reports';
+import { RECEIPT_WAIT_MS, publicAppName, reporterStatus, type ReaderLang, type ReportEffect } from './brick-reports';
 import { reportHeadline } from './report-words';
+import { markOrbitFixesLive } from './report-triage';
 import { EVENT_KEY, REPORT_TOOLS, VERSION, reportTool, reasonsFor, versionAtLeast } from './report-codes';
 
 const active = { takenBackAt: null, deliveredAt: { not: null } };
 /** A fix stays live this long after the last poll from a release that has it. Each bot server polls every half minute. */
 export const LIVE_HOLD_MS = 5 * 60 * 1000;
+/** How long a fix stands before its owners are told. */
+export const NOTICE_HOLD_MS = 60 * 60 * 1000;
 /** How often a poll renews that, so a live fix is not written on every one. */
 const LIVE_RENEW_MS = 60 * 1000;
 
@@ -49,37 +52,48 @@ export async function acknowledgeDiagnostic(key: string) {
  * only: a poll from an older release, or from one that says nothing, gets nothing. A fix no release that has it has polled for in LIVE_HOLD_MS
  * stops being marked live (a rollout that was reversed); while old and new bot servers run side by side it stays live. Nothing here issues a grant, starts a job or looks up a sender from the words of the report.
  */
-export async function claimFixNotice(release: string | undefined, now: Date) {
+export async function claimFixNotice(release: string | undefined, now: Date, plain = false) {
   // A live release is named with its v (v1.44.5): anything else is not one, and gets no notice
   if (!release || !release.startsWith('v') || !VERSION.test(release)) return null;
+  // What "live" means when an admin marks a game fix
+  await prisma.brickReportGame.upsert({ where: { id: 'live' }, create: { id: 'live', release, seenAt: now }, update: { release, seenAt: now } });
+  // And the first time it asked, kept once: "since it went live" cannot be counted without it
+  await prisma.brickReportGame.createMany({ data: [{ id: `first:${release}`.slice(0, 48), release, seenAt: now }], skipDuplicates: true });
+  await markOrbitFixesLive(now);
   // The release that runs is the fix's, or a later one: a production that jumps from v1.44.3 to v1.44.5 still has the fix entered as v1.44.4.
   // Decided once for each release a fix names, not fix by fix, so every waiting fix is covered on every poll however many there are.
-  const named = await prisma.brickReportProblem.groupBy({ by: ['release'], where: { state: 'fixed', release: { not: null } } });
+  // A fix in Orbit or by a setting is not the game's to hold or roll back
+  const byGame = { OR: [{ fixKind: null }, { fixKind: 'game' }] };
+  const named = await prisma.brickReportProblem.groupBy({ by: ['release'], where: { state: 'fixed', release: { not: null }, ...byGame } });
   const held = named.map((one) => one.release as string).filter((fix) => VERSION.test(fix) && versionAtLeast(release, fix));
   // `liveAt` is when a release that has the fix last said so
   await prisma.brickReportProblem.updateMany({
-    where: { state: 'fixed', release: { in: held }, OR: [{ liveAt: null }, { liveAt: { lt: new Date(now.getTime() - LIVE_RENEW_MS) } }] },
+    where: { state: 'fixed', release: { in: held }, AND: [byGame, { OR: [{ liveAt: null }, { liveAt: { lt: new Date(now.getTime() - LIVE_RENEW_MS) } }] }] },
     data: { liveAt: now },
   });
   // Not said for a while, and the release asking now does not have it: it was rolled back
   await prisma.brickReportProblem.updateMany({
-    where: { state: 'fixed', release: { not: null, notIn: held }, liveAt: { lt: new Date(now.getTime() - LIVE_HOLD_MS) } },
+    where: { state: 'fixed', release: { not: null, notIn: held }, liveAt: { lt: new Date(now.getTime() - LIVE_HOLD_MS) }, ...byGame },
     data: { liveAt: null },
   });
-  if (held.length === 0) return null;
   // Recheck withdrawal, deletion, ownership and live status as part of the claim itself, for the fixes THIS release has.
   // The owner can have several Bricks, but only one transaction per problem and release.
   const lease = new Date(now.getTime() + RECEIPT_WAIT_MS);
   // `idea` picks the words: an idea that was built is not a problem that was fixed
-  const rows = await prisma.$queryRaw<Array<{ key: string; botId: string; address: string; release: string; idea: boolean; problemId: string; lang: ReaderLang | null }>>`
+  // A setting fix has no release to name: only a game that can say so is given its notice (`plain`)
+  // Nobody is told for an hour after somebody marks it fixed, so a mistake can be opened again first
+  const settled = new Date(now.getTime() - NOTICE_HOLD_MS);
+  const rows = await prisma.$queryRaw<Array<{ key: string; botId: string; address: string; release: string | null; idea: boolean; problemId: string; lang: ReaderLang | null }>>`
     WITH eligible AS (
       SELECT n.created_at, n.bot_id, n.owner_hash, p.id AS problem_id, u.matrix_chat_id, p.release, p.kind = 'idea' AS idea,
-             encode(sha256(convert_to(p.id || '|' || p.release || '|' || u.id,'UTF8')), 'hex') AS key
+             encode(sha256(convert_to(p.id || '|' || COALESCE(p.release, 'setting:' || p.closed_at::text) || '|' || u.id,'UTF8')), 'hex') AS key
       FROM brick_report_notes n
-      JOIN brick_report_problems p ON p.id = n.problem_id
+      JOIN brick_report_problems m ON m.id = n.problem_id
+      JOIN brick_report_problems p ON p.id = COALESCE(m.same_as_id, m.id)
       JOIN bots b ON b.id = n.bot_id
       JOIN users u ON b.owner_id = u.id
-      WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND p.release = ANY(${held}::text[])
+      WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND (p.closed_at IS NULL OR p.closed_at <= ${settled})
+        AND (p.release = ANY(${held}::text[]) OR p.fix_kind = 'orbit' OR (p.fix_kind = 'setting' AND ${plain}))
         AND n.delivered_at IS NOT NULL AND n.taken_back_at IS NULL
         AND b.deleted_at IS NULL AND b.gone_at IS NULL AND u.matrix_chat_id IS NOT NULL
         AND n.owner_hash = encode(sha256(convert_to(u.id,'UTF8')), 'hex')
@@ -99,9 +113,9 @@ export async function claimFixNotice(release: string | undefined, now: Date) {
             ORDER BY o.created_at DESC LIMIT 1) AS lang
     FROM candidate JOIN claimed USING (key)`;
   if (!rows[0]) return null;
-  const { problemId, lang, ...notice } = rows[0];
+  const { problemId, lang, release: fixedIn, ...notice } = rows[0];
   const title = notice.idea ? undefined : await noticeTitle(problemId);
-  return { ...notice, ...(lang ? { lang } : {}), ...(title ? { title } : {}) };
+  return { ...notice, ...(fixedIn ? { release: fixedIn } : {}), ...(lang ? { lang } : {}), ...(title ? { title } : {}) };
 }
 
 /**
@@ -138,12 +152,13 @@ function stored(tool: string): Prisma.BrickReportNoteWhereInput {
 export async function caseBySymptom(tool: string, code: string, effect: ReportEffect) {
   const rows = await prisma.brickReportNote.findMany({
     where: { ...active, code, effect, ...stored(tool) },
-    select: { operation: true, problem: { select: { state: true, cameBack: true } } },
+    select: { operation: true, problem: { select: { state: true, kind: true, fixKind: true, release: true, liveAt: true, cameBack: true, sameAs: { select: { state: true, kind: true, fixKind: true, release: true, liveAt: true, cameBack: true } } } } },
     orderBy: { createdAt: 'desc' },
     take: 2, // Only distinguish one occurrence from more than one.
   });
   const matching = rows.filter((n) => reportTool(n.operation) === tool);
-  const problem = matching[0]?.problem;
-  if (!problem) return null;
-  return { tool, code, effect, status: problem.state, cameBack: problem.cameBack, frequency: matching.length > 1 ? 'recurring' : 'recorded' };
+  const own = matching[0]?.problem;
+  if (!own) return null;
+  const problem = own.sameAs ?? own;
+  return { tool, code, effect, status: reporterStatus(problem, false), cameBack: problem.cameBack, frequency: matching.length > 1 ? 'recurring' : 'recorded' };
 }

@@ -113,7 +113,7 @@ async function makeArtifact(who: string, options: { versions?: number; kind?: st
       id,
       ownerId: people[who].id,
       makerBotId: 'bot-1',
-      makerName: 'Scout',
+      makerName: 'Brick',
       title: `Report ${made}`,
       kind,
       latestVersion: count,
@@ -285,7 +285,7 @@ run('the team Library (real database)', () => {
       const source = await makeArtifact('maker', { versions: 3, media: true });
       await prisma.artifact.update({ where: { id: source.id }, data: { openScope: 'link', publishedVersion: 3 } });
       const added = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 2 }, ctx());
-      expect(added.item).toMatchObject({ universeId: universes.a, kind: 'page', makerName: 'Scout', addedByName: 'maker', latestVersion: 1, withdrawn: false });
+      expect(added.item).toMatchObject({ universeId: universes.a, kind: 'page', makerName: 'Brick', addedByName: 'maker', latestVersion: 1, withdrawn: false });
       expect(added.version).toMatchObject({ number: 1, sourceVersion: 2, title: expect.stringContaining('v2') });
       expect(added.you).toMatchObject({ view: true, add: true, organize: false, copy: false, export: false, shareToAnotherTeam: false, brickTransfer: false });
       // One version of the copy, with its own file at its own key, holding the text of version 2
@@ -630,7 +630,7 @@ run('the team Library (real database)', () => {
       const item = (await addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id }, ctx())).item;
       await leaveUniverse(prisma, universes.a, people[who].id);
       const opened = await openTeamCopy(item.id, personOf('member'), null, ctx());
-      expect(opened.item).toMatchObject({ addedByName: who, makerName: 'Scout' });
+      expect(opened.item).toMatchObject({ addedByName: who, makerName: 'Brick' });
       expect(await prisma.artifact.count({ where: { id: source.id } })).toBe(1);
       // They cannot update it any more (they are out), and nobody else can in their place
       expect(await refused(updateLatest({ itemId: item.id, person: personOf(who) }, ctx()))).toBe('not_found');
@@ -1129,7 +1129,7 @@ run('the team Library (real database)', () => {
 
       const found = await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query: needle.toLowerCase() }, ctx());
       expect(found.items.map((item) => item.title)).toEqual([`${needle} plan`]);
-      expect((await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query: 'Scout' }, ctx())).items.length).toBeGreaterThan(0);
+      expect((await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query: 'Brick' }, ctx())).items.length).toBeGreaterThan(0);
       // % and _ are text, not wildcards
       expect((await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query: '%' }, ctx())).items).toEqual([]);
 
@@ -1307,7 +1307,7 @@ run('the team Library (real database)', () => {
       const universeId = await fresh('crowd', 'owner');
       const owner = personOf('owner');
       const shelf = (await createShelf({ universeId, person: owner, name: 'Full' }, ctx())).shelf;
-      const rows = Array.from({ length: MAX_SHELF_ITEMS + 5 }, (_, number) => ({ id: randomUUID(), universeId, title: `Item ${number}`, kind: 'page', makerBotId: 'bot-1', makerName: 'Scout', addedByName: 'maker', latestVersion: 1 }));
+      const rows = Array.from({ length: MAX_SHELF_ITEMS + 5 }, (_, number) => ({ id: randomUUID(), universeId, title: `Item ${number}`, kind: 'page', makerBotId: 'bot-1', makerName: 'Brick', addedByName: 'maker', latestVersion: 1 }));
       await prisma.libraryItem.createMany({ data: rows });
       await prisma.libraryShelfItem.createMany({ data: rows.slice(0, MAX_SHELF_ITEMS - 2).map((row, position) => ({ shelfId: shelf.id, itemId: row.id, position })) });
       const crowd = await Promise.all(rows.slice(MAX_SHELF_ITEMS - 2, MAX_SHELF_ITEMS + 4).map((row) => refused(placeOnShelf({ shelfId: shelf.id, itemId: row.id, person: owner }, ctx()))));
@@ -1546,7 +1546,7 @@ run('the team Library (real database)', () => {
       const mine = async (copiedFromId: string | null) => (await makeArtifact('maker', { copiedFromId: copiedFromId ?? undefined })).id;
       const itemFor = async (sourceId: string) => {
         const item = await prisma.libraryItem.create({
-          data: { universeId: universes.a, title: 'Chain', kind: 'page', makerBotId: 'bot-1', makerName: 'Scout', addedById: people.maker.id, addedByName: 'maker', sourceArtifactId: sourceId, latestVersion: 1 },
+          data: { universeId: universes.a, title: 'Chain', kind: 'page', makerBotId: 'bot-1', makerName: 'Brick', addedById: people.maker.id, addedByName: 'maker', sourceArtifactId: sourceId, latestVersion: 1 },
         });
         return item.id;
       };
