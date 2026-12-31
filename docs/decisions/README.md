@@ -79,7 +79,7 @@ watching job that was allowed to read a version is not made stale by the re-chec
 | --- | --- | --- | --- |
 | `checking`, due (`check_queued_at <= now`), item still allowed and not held | yes / yes | yes / yes | This is the open question the engine answers. The same test as `listChecking` (`stillEligibleSql`, `notHeldSql`, not stale) |
 | `on_discover` | no / no | yes / yes (watching only) | Already answered. Only a Candidate may look at it, and its answer is logged, never handed on |
-| `on_discover` or `needs_changes` written by this engine for this very fingerprint (the one the listing recorded with that verdict) | yes / yes | yes / yes | A promote or roll back asked the decision again (see "Replacing an applied verdict" below). Nothing else may reach it |
+| `on_discover`, `needs_changes` or `cant_verify` (after a doubt) written by this engine for this very fingerprint (the one the listing recorded with that verdict) | yes / yes | yes / yes | A promote or roll back asked the decision again (see "Replacing an applied verdict" below). Nothing else may reach it |
 | `needs_changes`, `cant_verify`, `off` (not written by this engine for this fingerprint) | no / no | no / no | A settled verdict, a version that waits for a person or a new version, or a version that is not offered. Nothing here is ever read |
 | any state, item under a hold | no / `held: true` | no / `held: true` | No model answer clears a hold |
 
@@ -100,8 +100,9 @@ How the two queues relate
   `engine.enqueue` with a `subjectRef` that names the listing, and a fingerprint that covers the version, the shown title and the epoch, so
   a new epoch is a new job and an old one goes stale. The engine's wait for retries is the engine's; `check_queued_at` stays the core's and
   is not moved by the engine.
-- The answer goes back through the core only: `commit` maps the verdict to the core's outcome (eligible to a `pass`, not_listed to
-  `needs_changes` with a fixed reason). The core accepts it for the open question (same epoch, still `checking`, still allowed), or as a replacement
+- The answer goes back through the core only: `commit` maps the verdict to the core's outcome (eligible to a `pass`, a finding to
+  `needs_changes` with a fixed reason, and a doubt, where nothing was found but the page was only partly read or the model could not say, to
+  `cant_verify` with `coverage_missing`, so a maker is never told that a rule was broken when none was found). The core accepts it for the open question (same epoch, still `checking`, still allowed), or as a replacement
   of a verdict this engine wrote earlier for the same fingerprint ("Replacing an applied verdict" below), and drops anything else as stale. So the engine's claim makes a hand-over idempotent and ordered, and the core's epoch decides whether the answer still
   belongs to a question that is open; both must hold. The receiver enforces four conditions.
   1. **A write that takes the caller's transaction.** The receiver calls `verifyHandOver` with `decisionStoreFor(tx)` and
@@ -129,7 +130,7 @@ first one, and how a replay is told from a new decision:
 - With the outcome it writes, the core records the job id, the claim, the fingerprint it was written for and the verdict that was applied (the same transaction as the outcome).
 - A hand-over for the SAME listing, SAME epoch and SAME job id, with a claim HIGHER than the recorded one, whose recorded outcome was written by this
   engine, is taken even though the state is no longer `checking`, and moves the listing as the new verdict says (pass to `on_discover`, a refusal to
-  `needs_changes`). Everything else stays refused: another epoch (a new version or a version asked again), an item that is `off`, a version that is
+  `needs_changes`, a doubt to `cant_verify`). Everything else stays refused: another epoch (a new version or a version asked again), an item that is `off`, a version that is
   no longer allowed, a hold, and a lower or equal claim.
 - A replay after a lost acknowledgment arrives with a NEW claim (every re-claim counts up), so refusing an equal claim does not cover it. The receiver
   compares the verdict as well: a higher claim carrying the SAME verdict (kind, reason, shelf) as the recorded one only records the new claim and
