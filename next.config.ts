@@ -6,6 +6,7 @@ const playOrigin = getPlayOrigin();
 const frameAncestors = `frame-ancestors 'self' ${playOrigin};`;
 
 const nextConfig: NextConfig = {
+  outputFileTracingIncludes: { "/*": ["./node_modules/@fontsource/inter/files/inter-latin-*-normal.woff2", "./node_modules/@fontsource/noto-sans-arabic/files/noto-sans-arabic-arabic-*-normal.woff2"] },
   // Old addresses, answered before anything renders. The pages at these addresses redirect while rendering, which
   // trips React's development timings ("cannot have a negative time stamp"); these run first.
   async redirects() {
@@ -121,6 +122,8 @@ const nextConfig: NextConfig = {
 export default withSentryConfig(nextConfig, {
   org: "bawes-co",
   project: "universe-admin",
+  // The release's own version (issue #89); unset elsewhere, where the plugin picks one
+  release: { name: process.env.RELEASE_VERSION || undefined },
   authToken: process.env.SENTRY_AUTH_TOKEN_ADMIN || process.env.SENTRY_AUTH_TOKEN,
   telemetry: false,
   widenClientFileUpload: true,

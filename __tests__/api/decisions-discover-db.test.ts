@@ -21,6 +21,18 @@ import { prismaDecisionStore as store } from '@/lib/decisions/store-prisma';
 import { createDiscoverGate, type CommittedVerdict } from '@/lib/decisions/subject-gate';
 import type { DecisionSlotId, Verdict } from '@/lib/decisions/types';
 
+// Pictures are not checked, so the real reader marks no version as holding one. The engine still has a Picture check, and these cases
+// keep it honest: here a page with an inline picture is marked as the reader used to mark it.
+jest.mock('@/lib/decisions/content', () => {
+  const actual = jest.requireActual<typeof import('@/lib/decisions/content')>('@/lib/decisions/content');
+  const readSubject: typeof actual.readSubject = async (...args) => {
+    const result = await actual.readSubject(...args);
+    if (!result.ok || !result.subject.text.includes('data:image/png;base64,…')) return result;
+    return { ...result, subject: { ...result.subject, contains: [...result.subject.contains, 'image'], media: [{ kind: 'image', ref: 'data:image/png;base64,iVBORw0KGgo=' }] } };
+  };
+  return { ...actual, readSubject };
+});
+
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const discover = 'discover-check';
 const picture = 'picture-check';
@@ -102,7 +114,7 @@ type World = ReturnType<typeof world>;
 /** Let the old worker deliver its verdict, then swap the route before it can acknowledge the handover. */
 async function swap(w: World, subject: string) {
   await w.live();
-  w.routes.set('fixture', 'first', { mode: 'always-clean' });
+  w.routes.set('Perplexity', 'first', { mode: 'always-clean' });
   const next = await w.candidate('second');
   const job = await w.enqueue(subject);
   const deliver = w.gate.commit.bind(w.gate);
@@ -141,7 +153,7 @@ async function blockedBy(pid: number) {
 run('Discover decision handover in PostgreSQL', () => {
   beforeAll(async () => {
     owner = (await prisma.user.create({ data: { uuid: id, email: id + '@example.test', name: 'Lina' } })).id;
-    await prisma.botsAiProvider.create({ data: { providerId: id, name: 'fixture', type: 'openai', enabled: true } });
+    await prisma.decisionConnection.create({ data: { id: id, company: 'perplexity', model: 'made-up-' + id, name: 'Made up', url: 'https://' + id + '.example.test', apiKeyEncrypted: 'sealed', keyLast4: 'fake', priceIn: 0, priceOut: 0, termsSeen: '2026-12-23' } });
     await clearSlots();
   });
   beforeEach(() => {
@@ -157,7 +169,7 @@ run('Discover decision handover in PostgreSQL', () => {
     await clearSlots();
   });
   afterAll(async () => {
-    await prisma.botsAiProvider.deleteMany({ where: { providerId: id } });
+    await prisma.decisionConnection.deleteMany({ where: { id } });
     // Without an owner (the setup failed) these two would lose their filter and match every row
     if (owner !== undefined) {
       await prisma.bot.deleteMany({ where: { ownerId: owner } });
@@ -269,7 +281,7 @@ run('Discover decision handover in PostgreSQL', () => {
     const p = await page();
     const { job, spy } = await swap(w, p.subject);
     const first = await p.read();
-    w.routes.set('fixture', 'second', { mode: 'fail' });
+    w.routes.set('Perplexity', 'second', { mode: 'fail' });
     expect(await w.engine.runNext(discover)).toMatchObject({ kind: 'retry' });
     expect(await w.engine.runNext(discover)).toBeNull();
     w.retry(2);
@@ -333,7 +345,7 @@ run('Discover decision handover in PostgreSQL', () => {
   it('6: no write from a watching claim or a message substituted for the settled verdict', async () => {
     const w = world();
     await w.live();
-    await w.candidate('second');
+    await w.config.watch(discover, await w.candidate('second'), owner);
     const p = await page(png);
     const other = await page();
     const watching = await w.settle(p.subject, 'shadow');
@@ -418,7 +430,7 @@ run('Discover decision handover in PostgreSQL', () => {
   it('8: only the consumer marks an exhausted job without a verdict, and only on its current epoch', async () => {
     const w = world();
     await w.live();
-    w.routes.set('fixture', 'first', { mode: 'fail', retryable: false });
+    w.routes.set('Perplexity', 'first', { mode: 'fail', retryable: false });
     const p = await page();
     const job = await w.enqueue(p.subject);
     expect(await w.engine.runNext(discover)).toMatchObject({ kind: 'failed' });
@@ -482,6 +494,33 @@ run('Discover decision handover in PostgreSQL', () => {
     expect(await receipt(image.jobId)).toMatchObject({ applied: true, verdict: first });
     expect(await receipt(text.jobId)).toMatchObject({ applied: true, verdict: refuse });
     expect(await p.events()).toBe(before);
+  });
+
+  it.each([
+    ['a clean answer about a page that loads a code library, so only partly read', '<p>Coral</p><script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>'],
+    ['a model that could not say', '<p>Coral [[stand-in:unsure]]</p>'],
+  ])('a doubt is "cannot verify", never a broken rule: %s', async (_case, body) => {
+    const w = world();
+    await w.live();
+    const p = await page(body);
+    await w.enqueue(p.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ kind: 'committed', verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: 'coverage_missing', heldReason: null, listedAt: null, checkQueuedAt: null });
+  });
+
+  it('a later clean answer to the same question replaces a doubt', async () => {
+    const w = world();
+    await w.live();
+    const p = await page();
+    const message = await w.settle(p.subject);
+    const doubt: Verdict = { ...pass, kind: 'not_listed', reasonCode: 'doubt' };
+    await prisma.decisionJob.update({ where: { id: message.jobId }, data: { verdict: { ...doubt } } });
+    await w.gate.commit({ ...message, verdict: doubt });
+    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: 'coverage_missing' });
+    const claim = message.claim + 1;
+    await prisma.decisionJob.update({ where: { id: message.jobId }, data: { claim, verdict: { ...pass } } });
+    await w.gate.commit({ ...message, claim });
+    expect(await p.read()).toMatchObject({ state: 'on_discover', reasonCode: null, epoch: p.row.epoch });
   });
 
   it('7: replacing an immediate refusal with a text pass still requires the missing Picture check', async () => {
@@ -687,6 +726,7 @@ run('Discover decision handover in PostgreSQL', () => {
     const w = world();
     await w.live();
     const candidate = await w.candidate('second');
+    await w.config.watch(discover, candidate, owner);
     const p = await page('[[stand-in:flag]]');
     const live = await w.enqueue(p.subject);
     expect(await acceptCheckResult({ listingId: p.row.id, epoch: p.row.epoch, outcome: { kind: 'pass' } })).toMatchObject({ accepted: true });
@@ -697,7 +737,7 @@ run('Discover decision handover in PostgreSQL', () => {
     expect(await w.engine.runNext(discover, 'live')).toMatchObject({ kind: 'stale', jobId: live.id });
     expect(await w.engine.runNext(discover, 'shadow')).toMatchObject({ kind: 'shadow', verdict: { kind: 'not_listed' } });
     expect(await prisma.decisionLog.findMany({ where: { jobId: shadow.id } })).toMatchObject([{
-      revisionId: candidate, mode: 'shadow', verdict: 'not_listed', model: 'second', provider: 'fixture',
+      revisionId: candidate, mode: 'shadow', verdict: 'not_listed', model: 'second', provider: 'Perplexity',
       usage: { inputTokens: expect.any(Number), outputTokens: expect.any(Number) }, latencyMs: expect.any(Number),
     }]);
     expect(await p.read()).toEqual(before);
@@ -775,7 +815,7 @@ run('Discover decision handover in PostgreSQL', () => {
     const w = world();
     await w.live();
     const bot = await createBrick({ ownerId: owner, name: 'Reef helper', description: 'Coral', characterTextureId: 'brick-red', chatInstructions: 'Tell a reef story.', hello: 'Hi' });
-    const choices = { audience: 'everyone' as const, leaveOutLook: false, optionalNeeds: [], routines: [] };
+    const choices = { audience: 'everyone' as const, leaveOutLook: false, optionalNeeds: [], examples: {}, routines: [] };
     const looked = await lookAtTemplate(bot.id, owner, choices);
     if (!looked.ok) throw new Error(looked.error);
     const shared = await shareTemplate(bot.id, owner, { ...choices, token: looked.look.token });

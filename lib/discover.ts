@@ -285,6 +285,18 @@ async function lockPublication(tx: Db, ref: ItemRef): Promise<void> {
   await tx.$queryRaw`SELECT 1 AS "one" FROM "brick_templates" WHERE "id" = ${ref.id} FOR SHARE`;
 }
 
+/**
+ * Hold items still while something else reads them and then writes what it read (a collection that selects listings): the publication rows
+ * FOR SHARE first, then the items' locks, the order every writer of a listing uses (and never an item's lock while a publication row is still
+ * to be waited for). Until the caller's transaction ends, no publication change and no listing step for these items can commit, so what was
+ * read is still true when the write lands. The refs are taken in one sorted order. Held in the caller's transaction.
+ */
+export async function lockForSelection(tx: Db, refs: ItemRef[]): Promise<void> {
+  const sorted = [...refs].sort((a, b) => `${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`));
+  for (const ref of sorted) await lockPublication(tx, ref);
+  for (const ref of sorted) await lockSubject(tx, ref);
+}
+
 /** The tick the question the listing asks (or the approval it carries) belongs to: the clock when it was asked, never lower than a release it saw. */
 function askedAtTick(clock: number, released: ReachingHold[]): number {
   return Math.max(clock, ...released.map((row) => row.releasedGen ?? 1));
@@ -475,7 +487,7 @@ export function recheckDelayMs(epoch: number): number {
  *      · otherwise (checking, on Discover, needs changes, cannot be verified) it is left as it is.
  *  - A listing entering Checking clears the automatic shelf (it is worked out again); the maker's and Universe's choices stay.
  */
-export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: Date; actorId?: string | null } = {}): Promise<void> {
+export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsChanged?: number; now?: Date; actorId?: string | null } = {}): Promise<void> {
   const actorId = options.actorId ?? null;
   await lockSubject(tx, ref);
   // The moment is taken when this step has the lock, not before waiting for it: every time it writes (a check asked for, an approval) is then
@@ -497,12 +509,18 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'off', reasonCode: leaving, checkQueuedAt: null, askedGen: null, listedAt: null } });
     await logListing(tx, item, listing, listing.state, 'off', leaving, actorId);
   }
+  // The answer about the old line is no answer about this one, also while nothing of this version is on Discover: turning it on asks again
+  if (options.wordsChanged !== undefined && options.wordsChanged !== desired) {
+    await tx.discoverListing.updateMany({ where: { itemId: item.id, versionNumber: options.wordsChanged, heldReason: { not: null } }, data: { heldReason: null } });
+  }
   if (desired === null) return;
   const found = item.listings.find((listing) => listing.versionNumber === desired);
   // A listing whose counter differs from the subject's went through an end of its publication that nothing here saw (an older Orbit, see readGate):
   // it is treated as an Off listing (held back, or asked again with a new epoch) and carries this counter from now on
   const interrupted = !!found && found.state !== 'off' && found.gateGen !== gate;
-  const current = found && interrupted ? { ...found, state: 'off' } : found;
+  // An edited public line follows exactly the same path as a changed published title.
+  const previous = found && options.wordsChanged === desired ? { ...found, shownTitle: '' } : found;
+  const current = previous && interrupted ? { ...previous, state: 'off' } : previous;
   let started: DiscoverListing | null = null;
   const reaching = ownHold ? null : await reachingHolds(tx, ref);
   // What this step asks is stamped with the clock it read, or with a release it can see that is newer (it committed between the two reads)
@@ -1082,7 +1100,9 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     if (!listing || listing.epoch !== input.epoch) return stale;
     const replacement = handover?.replace;
     if (replacement) {
-      if (listing.state !== 'on_discover' && !(listing.state === 'needs_changes' && listing.heldReason)) return stale;
+      const answered = listing.state === 'on_discover' || (listing.state === 'needs_changes' && !!listing.heldReason)
+        || (listing.state === 'cant_verify' && listing.reasonCode === 'coverage_missing');
+      if (!answered) return stale;
       const prior = await tx.decisionReceipt.findUnique({ where: { jobId: replacement.jobId } });
       if (!prior?.applied || prior.subjectRef !== 'l:' + listing.id || prior.fingerprint !== replacement.fingerprint || prior.claim >= replacement.claim) return stale;
     } else if (listing.state !== 'checking' || !listing.checkQueuedAt || listing.checkQueuedAt > now) return stale;
@@ -1139,6 +1159,40 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     return { accepted: true as const, state };
   };
   return handover ? apply(handover.tx) : prisma.$transaction(apply);
+}
+
+/**
+ * A person overrules a check's "no" for the version it refused: it is listed as a pass would list it. Only that answer: a new version, a new
+ * title, a hold or a new question since the person looked makes it another one, and nothing changes. The epoch moves on, so a late answer to
+ * the old question (the picture check, say) can never land on what a person decided.
+ */
+export async function approveRefused(listingId: string, revision: string, adminId: string, record?: RecordCaseAction, askedNow?: Date): Promise<boolean> {
+  const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
+  if (!found) return false;
+  const ref = refOf(found.item);
+  return prisma.$transaction(async (tx) => {
+    await lockPublication(tx, ref);
+    await lockSubject(tx, ref);
+    const clock = await readClock(tx);
+    await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
+    const now = askedNow ?? new Date();
+    const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
+    if (!listing || listing.state !== 'needs_changes' || !listing.heldReason || refusalRevision(listing) !== revision) return false;
+    const eligible = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT l.id FROM discover_listings l JOIN discover_items i ON i.id = l.item_id AND i.on_discover
+      LEFT JOIN artifacts a ON a.id = i.artifact_id
+      LEFT JOIN brick_templates t ON t.id = i.brick_template_id LEFT JOIN bots b ON b.id = t.bot_id
+      WHERE l.id = ${listing.id} AND ${stillEligibleSql(now)} AND ${notHeldSql()} AND NOT ${staleSql()}`);
+    if (!eligible.length) return false;
+    const item = await tx.discoverItem.findUniqueOrThrow({ where: { id: listing.itemId } });
+    const listed = await tx.discoverListing.update({
+      where: { id: listing.id },
+      data: { state: 'on_discover', reasonCode: null, heldReason: null, epoch: listing.epoch + 1, checkQueuedAt: null, askedGen: clock, listedAt: now },
+    });
+    await logListing(tx, item, listed, 'needs_changes', 'on_discover', null, adminId);
+    await record?.(tx);
+    return true;
+  });
 }
 
 /**
@@ -1254,7 +1308,11 @@ async function afterCommit<T>(follow: Promise<T>): Promise<T> {
   }
 }
 
-/** Serialize the maker's request with a hold/release. A failed check is not a human hold. */
+/** A check's "no" as something a person can be asked about: which listing and which answer it was (a new question is another one). */
+export const refusalRevision = (listing: { id: string; epoch: number }): string => `check:${listing.id}:${listing.epoch}`;
+export const isRefusalRevision = (revision: string | null): revision is string => !!revision?.startsWith('check:');
+
+/** Serialize the maker's request with a hold/release. A check that could not finish is not something to review; a check that said no is. */
 export async function reviewableListing(tx: Db, itemId: string, ownerId: string): Promise<{ listingId: string; revision: string | null } | null> {
   const where = { id: itemId, OR: [{ artifact: { ownerId } }, { brickTemplate: { makerId: ownerId } }] };
   const found = await tx.discoverItem.findFirst({ where });
@@ -1282,7 +1340,11 @@ export async function reviewableListing(tx: Db, itemId: string, ownerId: string)
     locked.forEach((row) => taken.add(row.source_id));
     reaching = await reachingHolds(tx, ref);
   }
-  if (!item.universeHold && !heldBy(reaching)) return null;
+  if (!item.universeHold && !heldBy(reaching)) {
+    // Nobody holds it: what is left to ask a person about is a check that said no to what is published now
+    const refused = item.onDiscover ? await tx.discoverListing.findFirst({ where: { itemId, state: 'needs_changes', heldReason: { not: null } }, select: { id: true, epoch: true } }) : null;
+    return refused ? { listingId: refused.id, revision: refusalRevision(refused) } : null;
+  }
   // A listing held back only because of how it was copied (a chain longer than the limit, no hold of anybody on it) has nothing a review could
   // lift: no case is made and nobody is paged. The maker is told why.
   if (!item.universeHold && reaching.rows.length === 0) throw new DiscoverError('not_reviewable', 409, 'This App cannot be listed because the chain of copies it comes from is too long. A review cannot change that.');
@@ -1539,6 +1601,7 @@ export function discoverListingSql(now: Date): Prisma.Sql {
     FROM "discover_listings" l
     JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover"
     LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
+    LEFT JOIN "artifact_versions" pv ON pv.artifact_id=a.id AND pv.number=l.version_number
     LEFT JOIN "brick_templates" t ON t."id" = i."brick_template_id"
     LEFT JOIN "bots" b ON b."id" = t."bot_id"
     LEFT JOIN "discover_shelves" sh ON sh."id" = ${CHOSEN_SHELF_SQL} AND sh."retired_at" IS NULL

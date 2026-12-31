@@ -238,9 +238,9 @@ export default function ProviderDetailPage({ params }: { params: Promise<{ id: s
       )}
 
       <section aria-labelledby="provider-bots" className="min-w-0">
-        <SectionHeader id="provider-bots" title="Bots using it" count={provider.bots?.length ?? 0} />
+        <SectionHeader id="provider-bots" title="Bricks using it" count={provider.bots?.length ?? 0} />
         {!provider.bots || provider.bots.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No bots use this provider.</p>
+          <p className="text-sm text-muted-foreground">No Bricks use this provider.</p>
         ) : (
           <div className="grid min-w-0 gap-0.5">
             {provider.bots.map((bot) => (

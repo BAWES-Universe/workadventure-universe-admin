@@ -1,14 +1,15 @@
 import { prisma } from '@/lib/db';
 import { listChecking, listOnDiscover, recheckListing } from '@/lib/discover';
-import { decisionEngine, discoverGate } from '@/lib/decisions';
-import { pendingCollections, recheckCollections } from './collections';
+import { decisionEngine, discoverGate, selfTest } from '@/lib/decisions';
+import { pendingCollections, recheckCollections, type RecheckCursor } from './collections';
 import { listingFingerprint } from './content';
 import { BACKOFF_BASE_MS, GATE_TIMEOUT_MS, LEASE_MS, withDeadline, type DecisionEngine } from './engine';
 import { failSubject } from './receipt';
-import type { DecisionStore } from './store';
+import { BAD_ANSWER_LIMIT, type DecisionStore } from './store';
 import { prismaDecisionStore } from './store-prisma';
 import type { SubjectGate } from './subject-gate';
-import { DECISION_SLOTS, isDecisionSlot } from './types';
+import { JOB_SLOTS, isDecisionSlot } from './types';
+import { PAID_RETRIES } from '@/lib/decisions/types';
 
 // Match runDue's default page. The keyset cursors advance even over a refused item or a full queue, so e.g. a
 // pageful of images waiting for a Picture route cannot indefinitely hide a newer text-only version.
@@ -24,6 +25,8 @@ export interface PassOptions {
   /** Time for the picture preflights of one pass. */
   producerBudgetMs?: number;
   now?: () => number;
+  /** The daily test of the models in use (health.ts). Absent: none. */
+  selfTest?: () => Promise<void>;
 }
 
 async function attempt(stage: string, work: () => Promise<unknown>): Promise<void> {
@@ -96,14 +99,17 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
   const budgetMs = options.producerBudgetMs ?? PRODUCER_BUDGET_MS;
 
   /**
-   * A paid answer that was rejected is asked for again only as often as was typed, and with nothing typed never. A subject that used that up stays
-   * as it is (it is not asked for again by the retry loops below). A budget or the log that cannot be read counts as used up.
+   * A paid answer that was rejected is asked for again only as often as the number of retries (typed, or the standard one). A subject that used that
+   * up stays as it is (it is not asked for again by the retry loops below). A number or a log that cannot be read counts as used up.
    */
   async function paidOut(ref: string): Promise<boolean> {
     try {
-      for (const slot of DECISION_SLOTS) {
+      for (const slot of JOB_SLOTS) {
         const { paidRejectRetries } = await store.getSpend(slot);
-        if ((await store.countPaidRejects(slot, ref)) > (paidRejectRetries ?? 0)) return true;
+        const retries = paidRejectRetries ?? PAID_RETRIES;
+        if ((await store.countPaidRejects(slot, ref)) > retries) return true;
+        const { liveRevisionId } = await store.getSlot(slot);
+        if (liveRevisionId && (await store.countBadAnswers(slot, ref, liveRevisionId)) >= Math.max(BAD_ANSWER_LIMIT, retries + 1)) return true;
       }
       return false;
     } catch {
@@ -115,13 +121,22 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
   let listed: { listedAt: Date; listingId: string } | undefined;
   let collections: string | undefined;
   let publicCollections: string | undefined;
+  let rechecked: RecheckCursor | undefined;
   let failures: string | undefined;
   let retry: string | undefined;
 
+  let testing = false;
   return async function run(): Promise<void> {
-    const slots = await prisma.decisionSlot.findMany({ where: { slot: { in: [...DECISION_SLOTS] } } });
+    // Beside the pass, never in its way: a test takes minutes, and voice has a model even when no page check does
+    if (options.selfTest && !testing) {
+      testing = true;
+      void attempt('self_test', options.selfTest).finally(() => { testing = false; });
+    }
+    const slots = await prisma.decisionSlot.findMany({ where: { slot: { in: [...JOB_SLOTS] } } });
     const live = slots.some((s) => s.liveRevisionId);
-    const shadow = slots.some((s) => s.candidateRevisionId);
+    // A model being tried sees published items only after a super admin said so for it
+    const watched = (s: (typeof slots)[number]) => !!s.candidateRevisionId && s.watchRevisionId === s.candidateRevisionId;
+    const shadow = slots.some(watched);
     if (!live && !shadow) return; // Nothing to ask. Leave the queue in Checking, without reading content.
 
     const started = clock();
@@ -132,9 +147,9 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
         const purpose = watchingOnly || !live ? 'shadow' : 'live';
         const current = known ? { eligible: true, held: false, fingerprint: known } : await gate.recheck(ref, purpose);
         if (!current.eligible || current.held) return;
-        for (const slot of DECISION_SLOTS) {
+        for (const slot of JOB_SLOTS) {
           const route = slots.find((s) => s.slot === slot);
-          if (!route || (!route.candidateRevisionId && (watchingOnly || !route.liveRevisionId))) continue;
+          if (!route || (!watched(route) && (watchingOnly || !route.liveRevisionId))) continue;
           if (slot === 'picture-check') {
             // One time budget for all the preflights of this pass: past it, a picture preflight waits for the next pass and the text jobs go on
             const left = budgetMs - (clock() - started);
@@ -143,7 +158,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
             if (!loaded.ok || loaded.subject.held || loaded.subject.fingerprint !== current.fingerprint || !loaded.subject.contains.includes('image')) continue;
           }
           if (!watchingOnly && route.liveRevisionId) await engine.enqueue(slot, ref, current.fingerprint, 'live', automatic);
-          if (route.candidateRevisionId) await engine.enqueue(slot, ref, current.fingerprint, 'shadow', automatic);
+          if (watched(route)) await engine.enqueue(slot, ref, current.fingerprint, 'shadow', automatic);
         }
       });
     }
@@ -162,7 +177,9 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
           await attempt('retry_listing', () => recheckListing(row.id, undefined, { epoch: row.epoch, reason: 'check_unavailable' }));
         }
       });
-      await attempt('retry_collections', () => recheckCollections(PAGE, (id) => paidOut('c:' + id).then((out) => !out)));
+      await attempt('retry_collections', async () => {
+        rechecked = await recheckCollections(PAGE, (id) => paidOut('c:' + id).then((out) => !out), rechecked);
+      });
       await attempt('failure_scan', async () => { failures = await consumeFailures(failures, engine, gate); });
     }
     await attempt('checking', async () => {
@@ -189,7 +206,7 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
       });
     }
     // Jobs keep their own leases and backoff. Service the two queues independently of a failed producer.
-    for (const slot of DECISION_SLOTS) await attempt(slot, () => engine.runDue(slot, PAGE));
+    for (const slot of JOB_SLOTS) await attempt(slot, () => engine.runDue(slot, PAGE));
   };
 }
 
@@ -197,7 +214,7 @@ const KEY = Symbol.for('universe.decisions.runner');
 const timers = globalThis as unknown as Record<symbol, ReturnType<typeof setInterval> | undefined>;
 
 /** A single timer per process, including when Next loads a second copy of the module. Never overlap passes. */
-export function startDecisionRunner(run: () => Promise<unknown> = createDecisionPass(), timing: { intervalMs?: number; deadlineMs?: number } = {}): void {
+export function startDecisionRunner(run: () => Promise<unknown> = createDecisionPass(decisionEngine, discoverGate, { selfTest }), timing: { intervalMs?: number; deadlineMs?: number } = {}): void {
   if (timers[KEY]) return;
   let busy = false;
   const deadlineMs = timing.deadlineMs ?? LEASE_MS;
