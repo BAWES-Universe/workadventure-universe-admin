@@ -190,6 +190,14 @@ export function selected(row: { choice?: string; blank?: boolean; pictures?: unk
   return map[pick + size] ?? map[size];
 }
 
+/**
+ * The picture for Discover and what is made from it. The check there reads the page's words and code, never a picture, so one the
+ * owner sent in stays on their links, in chats and in their lists, and Discover shows what the page itself looks like.
+ */
+export function shelfPicture(row: Parameters<typeof selected>[0], size: PictureSize) {
+  return selected(row.choice === 'own' ? { ...row, choice: 'auto' } : row, size);
+}
+
 export async function analyse(bytes: Uint8Array) {
   const data = await sharp(bytes).resize(185, 111, { fit: 'fill' }).removeAlpha().toColourspace('srgb').raw().toBuffer();
   const counts = new Map<number, number>();

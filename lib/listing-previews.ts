@@ -1,5 +1,5 @@
 import { configuredOrigin } from './origin-policy';
-import { keys, selected } from './artifact-picture';
+import { keys, shelfPicture } from './artifact-picture';
 import { artifactFiles } from './artifact-storage';
 
 export type PublicMedia = { pictures?: { card: string | null; clip: string | null }; line?: string | null };
@@ -9,7 +9,7 @@ export function listedMedia<T extends ListingMedia & { kind: string; subjectId: 
   const { mediaKeys, pick, blankTitle, introduction, ...visible } = item;
   const template = item.kind === 'brick_template';
   const map = keys(mediaKeys);
-  const still = selected({ pictures: map, choice: pick, blank: blankTitle }, 'card');
+  const still = shelfPicture({ pictures: map, choice: pick, blank: blankTitle }, 'card');
   const origin = configuredOrigin();
   const media: PublicMedia = {};
   if (introduction) media.line = introduction;

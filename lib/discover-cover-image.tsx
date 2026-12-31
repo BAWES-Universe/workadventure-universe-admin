@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import sharp from 'sharp';
 import { prisma } from './db';
 import { artifactFiles } from './artifact-storage';
-import { bytesOf, encoded, escapeHtml, houseFonts, selected, serviceAddress, takePicture } from './artifact-picture';
+import { bytesOf, encoded, escapeHtml, houseFonts, selected, serviceAddress, shelfPicture, takePicture } from './artifact-picture';
 import { openByLink, type PublicView } from './artifact-service';
 import { discoverDetail } from './discover-browse';
 import bricks from './preview-bricks.json';
@@ -12,6 +13,29 @@ const headers = { 'Cache-Control': 'private, no-store, max-age=0', 'Referrer-Pol
 export function image(bytes: Uint8Array, card = false) {
   return new Response(new Uint8Array(bytes), { headers: { ...headers, 'Content-Type': card ? 'image/webp' : 'image/jpeg' } });
 }
+/**
+ * The covers made of our own words and tiles, by everything that is on them, so a page full of templates doesn't ask the picture
+ * service again for each visitor. Who may see one is asked by the caller on every request: nothing here decides that. A cover is
+ * tens to a few hundred kilobytes. A failed drawing is not kept, and visitors who arrive together wait for the same one.
+ */
+const KEPT_COVERS = 200;
+const covers = new Map<string, Promise<Uint8Array>>();
+function drawn(service: string, html: string, size: 'card' | 'link'): Promise<Uint8Array> {
+  const key = size + createHash('sha256').update(html).digest('hex');
+  const kept = covers.get(key);
+  const cover = kept ?? takePicture(service, html, [], 'page', size).then((bytes) => encoded(bytes, size));
+  // Last used goes last, so the first is the one to drop
+  covers.delete(key);
+  covers.set(key, cover);
+  if (!kept) {
+    cover.catch(() => {
+      if (covers.get(key) === cover) covers.delete(key);
+    });
+    if (covers.size > KEPT_COVERS) covers.delete(covers.keys().next().value!);
+  }
+  return cover;
+}
+
 async function fallback(title: string, line?: string | null) {
   // The renderer may itself be unavailable. Local text layout still shapes RTL without any network.
   const label = await sharp({ text: { text: escapeHtml(title), font: 'Sans Bold 60', width: 980, height: 280, rgba: true } })
@@ -28,12 +52,12 @@ async function fallback(title: string, line?: string | null) {
     .toBuffer();
 }
 
-export async function publicPicture(id: string, version: number, size: 'card' | 'link', wait = 0) {
+export async function publicPicture(id: string, version: number, size: 'card' | 'link', wait = 0, pick = selected) {
   const until = Date.now() + wait;
   do {
     const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: id, number: version } } });
     if (!row) return null;
-    const key = selected(row, size);
+    const key = pick(row, size);
     if (key) {
       const data = await bytesOf(artifactFiles, key).catch(() => null);
       if (data) {
@@ -70,7 +94,7 @@ export async function templatePicture(id: string, version: number, card: boolean
   p{border-radius:20px;background:white;margin:0;padding:2vh 5vw;max-width:80vw;font:700 7vh/1.4 Inter,"Noto Sans Arabic",sans-serif;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
   img{width:40vh;image-rendering:pixelated}</style><p dir="auto">${escapeHtml(words)}</p><img src="data:image/png;base64,${sprite}">`;
   const size = card ? 'card' : 'link';
-  const data = await encoded(await takePicture(service, html, [], 'page', size), size);
+  const data = await drawn(service, html, size);
   await check();
   return data;
 }
@@ -82,7 +106,7 @@ export async function coverImage(subjects: CoverSubject[], title: string) {
       .map((item) =>
         (item.kind === 'brick_template'
           ? templatePicture(item.subjectId, item.version, true)
-          : publicPicture(item.subjectId, item.version, 'card', 5000)
+          : publicPicture(item.subjectId, item.version, 'card', 5000, shelfPicture)
         ).catch(() => null),
       ),
   );
@@ -99,7 +123,7 @@ export async function coverImage(subjects: CoverSubject[], title: string) {
       img{width:100%;height:100%;object-fit:cover;min-height:0;min-width:0}img:nth-child(3):last-child{grid-column:1/-1}
       </style>${tilesHtml}`;
     try {
-      return image(await encoded(await takePicture(service, html, [], 'page', 'link'), 'link'));
+      return image(await drawn(service, html, 'link'));
     } catch {
       /* compose the authorized tiles locally if the renderer is unavailable */
     }
