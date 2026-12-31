@@ -102,7 +102,9 @@ export async function commitReceipt(tx: Tx, answer: CommittedVerdict, contains: 
     if (subjectRef.startsWith('c:')) {
       if (waiting || !(await acceptCollection(tx, id, epoch, state, applied))) throw new StaleHandover();
     } else if (isShowcaseWords(subjectRef)) {
-      if (waiting || !(await acceptShowcaseWords(tx, subjectRef, epoch, state, applied))) throw new StaleHandover();
+      // A doubt is no finding: organisers are not told their words broke a rule, and they are asked about again
+      const answer = next.kind === 'not_listed' && next.reasonCode === 'doubt' ? 'cant_verify' : state;
+      if (waiting || !(await acceptShowcaseWords(tx, subjectRef, epoch, answer, applied))) throw new StaleHandover();
     } else {
       const result = await acceptCheckResult({ listingId: id, epoch, outcome: outcomeOf(next) }, undefined, {
         tx, ...(applied ? { replace: { jobId, claim, fingerprint, waitForPicture: waiting } } : {}),

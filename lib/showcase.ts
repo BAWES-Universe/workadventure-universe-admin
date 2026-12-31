@@ -4,9 +4,8 @@ import { prisma } from '@/lib/db';
 import { retryOnDeadlock } from '@/lib/deadlock';
 import { COLLECTION_SIZE, MAX_COLLECTIONS, withFaces } from '@/lib/discover-collections';
 import { activeAccount, description, GalleryError, id, invalid, signedIn, snapshot, title, unavailable, type Tx, type Viewer } from '@/lib/discover-gallery';
-import { entry, key, listed, withStars, type Ref, type Selection } from '@/lib/discover-selection';
+import { entry, key, listed, missing, withStars, type Ref, type Selection } from '@/lib/discover-selection';
 import { libraryAccess, shutOut } from '@/lib/library-service';
-import { findUserByIdentifier } from '@/lib/user-identifier';
 import { parsePlayUri } from '@/lib/utils';
 
 /**
@@ -14,7 +13,7 @@ import { parsePlayUri } from '@/lib/utils';
  *
  *  - An entry points to the maker's own artifact or Brick template, never to a Library team copy, and is shown only while that work is
  *    on Discover, at the live version: it is read from the listing every time (lib/discover-selection listed), so a listing that ends, is
- *    held or is removed drops out at once.
+ *    held or is removed drops out at once. Its maker and the organisers keep a nameless placeholder, so they can take it out.
  *  - A maker offers (member or not); an organiser adds. Until then only the maker and the organisers know of it. The maker takes it back
  *    or out at any time; an organiser says no or takes it out. Leaving the universe changes nothing.
  *  - Organisers are the people who may organise the team Library (mayOrganize: the owner, Admins, Editors).
@@ -62,8 +61,9 @@ const changed = (): never => { throw new GalleryError('changed'); };
 async function viewerId(tx: Tx, viewer: Viewer): Promise<string | null> {
   const { signedIn: isSignedIn, identifier } = viewer.person;
   if (!isSignedIn || !identifier) return null;
-  const user = await findUserByIdentifier(identifier);
-  return user && !user.isGuest ? user.id : null;
+  // As signedIn: an identifier that matches two accounts (one's uuid, another's email) is neither of them
+  const matches = await tx.user.findMany({ where: { isGuest: false, OR: [{ uuid: identifier }, { email: identifier }] }, select: { id: true }, take: 2 });
+  return matches.length === 1 ? matches[0].id : null;
 }
 
 /** The listings of these works that may be shown now, keyed by work. A work whose owner is no longer its maker is left out. */
@@ -103,9 +103,12 @@ export async function showcaseView(tx: Tx, universeId: string, viewer: Viewer) {
   // What waits for an answer is for its maker and the organisers only
   const shown = rows.filter(row => row.addedAt || organiser || row.makerId === userId);
   const live = await liveWorks(tx, shown);
+  // A work that left Discover still holds its place: its maker and the organisers get it without a name, to take it out
   const work = (row: ShowcaseEntry) => {
     const item = live.get(key(row as Ref));
-    return item ? { ...entry(item), entryId: row.id, mine: item.ownerId === userId } : undefined;
+    if (item) return { ...entry(item), entryId: row.id, mine: item.ownerId === userId };
+    const mine = row.makerId === userId;
+    return mine || organiser ? { ...missing({ kind: (row as Ref).kind, subjectId: row.subjectId, version: 1, epoch: null, listingId: null }, false), entryId: row.id, mine } : undefined;
   };
   const added = rows.filter(row => row.addedAt).flatMap(row => work(row) ?? []);
   const inShowcase = new Set(added.map(item => item.entryId));
@@ -218,7 +221,7 @@ async function place(tx: Tx, row: ShowcaseEntry, collectionId: string | null) {
 async function putInCollection(tx: Tx, collectionId: string, entryIds: string[]) {
   const there = await tx.showcaseCollectionItem.findMany({ where: { collectionId } });
   const known = new Set(there.map(item => item.entryId));
-  const fresh = entryIds.filter(entryId => !known.has(entryId));
+  const fresh = [...new Set(entryIds)].filter(entryId => !known.has(entryId));
   if (!fresh.length) return;
   if (there.length + fresh.length > COLLECTION_SIZE) full();
   const last = Math.max(-1, ...there.map(item => item.position));
