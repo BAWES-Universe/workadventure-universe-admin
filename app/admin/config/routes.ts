@@ -96,6 +96,7 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/discover/cases', title: 'Pages on Discover', parent: '/admin' },
   { pattern: '/admin/library-reports', title: 'Library reports', parent: '/admin' },
   { pattern: '/admin/brick-reports/[id]', title: 'Brick reports', parent: '/admin/brick-reports' },
+  { pattern: '/admin/brick-reports/report/[number]', title: 'Brick reports', parent: '/admin/brick-reports' },
   { pattern: '/admin/ai-providers', title: 'Universe AI', parent: '/admin' },
   // The one-time setup of Universe's GitHub App (game #2041): a super admin opens it once and presses Create on GitHub
   { pattern: '/admin/github-app', title: 'GitHub for Universe', parent: '/admin' },

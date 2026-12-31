@@ -118,7 +118,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         await answerRequests(id, key, answeredAt, askedUntil, 'computer', tx);
         // Extra usage also raises their reply window (lib/reply-limits.ts), so it answers an ask for more replies too. Not for
         // someone whose exception gives them none: twice none is still none, and their ask keeps waiting
-        if (repliesBase > 0) await answerRequests(id, key, answeredAt, askedUntil, 'replies', tx);
+        if (repliesBase > 0) {
+          await answerRequests(id, key, answeredAt, askedUntil, 'replies', tx);
+          // The share goals and tasks may use grows with the window, so it answers an ask for more of that too
+          await answerRequests(id, key, answeredAt, askedUntil, 'tasks', tx);
+        }
         return result;
       },
       { timeout: 30_000, maxWait: 10_000 },
