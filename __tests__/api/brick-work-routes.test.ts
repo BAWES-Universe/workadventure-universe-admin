@@ -4,14 +4,17 @@ import { GET, DELETE } from '@/app/api/bricks/work-cards/[id]/route';
 import { brickOwner } from '@/lib/brick-api';
 import { POST as STOP } from '@/app/api/bricks/work-cards/[id]/stop/route';
 import { GET as LIST } from '@/app/api/bricks/work-cards/route';
-import { workCardCommand, readWorkRecord, deleteWorkRecord, listOpenWork, stopWork } from '@/lib/brick-work-cards';
+import { POST as MORE } from '@/app/api/bricks/work-cards/[id]/more/route';
+import { workCardCommand, readWorkRecord, deleteWorkRecord, listOpenWork, stopWork, askMoreForWork } from '@/lib/brick-work-cards';
+import { BrickAskDenied } from '@/lib/meter-requests';
 import { workCommand } from '@/lib/brick-work-contract';
 import * as Sentry from '@sentry/nextjs';
 
 jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn() }));
 jest.mock('@/lib/brick-work-cards', () => ({
-  workCardCommand: jest.fn(), readWorkRecord: jest.fn(), deleteWorkRecord: jest.fn(), listOpenWork: jest.fn(), stopWork: jest.fn(),
+  workCardCommand: jest.fn(), readWorkRecord: jest.fn(), deleteWorkRecord: jest.fn(), listOpenWork: jest.fn(), stopWork: jest.fn(), askMoreForWork: jest.fn(),
 }));
+jest.mock('@/lib/meter-requests', () => ({ BrickAskDenied: class extends Error {} }));
 jest.mock('@/lib/brick-api', () => ({
   brickOwner: jest.fn(), brickJson: (_r: unknown, body: unknown, status: number) => NextResponse.json(body, { status }),
 }));
@@ -124,4 +127,23 @@ it('refuses to delete a job that is still open', async () => {
   const response = await DELETE(new NextRequest(address + '/' + id, { method: 'DELETE' }), { params: Promise.resolve({ id }) });
   expect(response.status).toBe(409);
   expect(await response.json()).toEqual({ error: 'Stop this job before deleting it' });
+});
+it('asks for more only for the signed-in owner, and says when there is nothing to ask for', async () => {
+  const req = () => new NextRequest(address + '/' + id + '/more', { method: 'POST' });
+  (brickOwner as jest.Mock).mockResolvedValueOnce({ response: NextResponse.json({}, { status: 403 }) });
+  expect((await MORE(req(), context)).status).toBe(403);
+  expect(askMoreForWork).not.toHaveBeenCalled();
+  (brickOwner as jest.Mock).mockResolvedValue({ userId: 'signed' });
+  (askMoreForWork as jest.Mock).mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValueOnce(null)
+    .mockRejectedValueOnce(new BrickAskDenied()).mockRejectedValueOnce(new Error('private words'));
+  const made = await MORE(req(), context);
+  expect(askMoreForWork).toHaveBeenCalledWith('signed', id);
+  expect([made.status, await made.json()]).toEqual([200, { asked: true }]);
+  expect(made.headers.get('cache-control')).toContain('no-store');
+  expect((await MORE(req(), context)).status).toBe(409);
+  expect((await MORE(req(), context)).status).toBe(404);
+  expect((await MORE(req(), context)).status).toBe(404);
+  const failed = await MORE(req(), context);
+  expect(failed.status).toBe(500);
+  expect(JSON.stringify([await failed.json(), (Sentry.captureMessage as jest.Mock).mock.calls])).not.toContain('private words');
 });
