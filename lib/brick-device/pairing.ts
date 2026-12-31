@@ -6,7 +6,7 @@ import { ALGORITHM, digestOf, isDigest, randomDigits, randomSecret, readPublicKe
 import { badCode, badRequest, deviceRefused, notAllowed, notSetUp, staleChallenge, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
 import { endDevice, holdOwnBricks, lockDevice, lockKey, seatsOf, type SeatView } from './seats';
-import { clearLinkedNotice, tellLinked } from './told';
+import { clearLinkedNotice, tellLinked, tellMoved } from './told';
 import { mintToken, takeChallenge } from './tokens';
 import { firmwareText, MAX_WRONG_TRIES, MODEL_MAX, PAIRING_LIFE_MS, POLL_SECONDS } from './values';
 
@@ -206,14 +206,15 @@ export async function confirmPairing(
     const found = await tx.brickDevice.findUnique({ where: { publicKey: row.publicKey }, select: { id: true } });
     // Held before it is read, so a disconnect that came first is seen
     if (found) await lockDevice(tx, found.id);
-    const before = found ? await tx.brickDevice.findUnique({ where: { id: found.id }, select: { id: true, ownerId: true, linkNumber: true, revokedAt: true } }) : null;
+    const before = found ? await tx.brickDevice.findUnique({ where: { id: found.id }, select: { id: true, ownerId: true, name: true, linkNumber: true, revokedAt: true } }) : null;
     let number = before?.linkNumber ?? 0;
-    let replaced: { ownerId: string; deviceId: string } | null = null;
+    // Read before anything of the old record goes: what its owner is told names it
+    let replaced: { ownerId: string; deviceId: string; name: string; linkNumber: number } | null = null;
     if (before && before.revokedAt === null) {
       // Only a sealed device links over its own live link: the press on it ends the old one here
       if (read.algorithm !== SEALED_ALGORITHM) return null;
       number = await endDevice(tx, before.id, ownerId, 'replaced', now);
-      replaced = { ownerId: before.ownerId, deviceId: before.id };
+      replaced = { ownerId: before.ownerId, deviceId: before.id, name: before.name, linkNumber: before.linkNumber };
     }
     const fields = { ownerId, name: row.deviceName ?? '', model: row.model, firmwareVersion: row.firmwareVersion, algorithm: row.algorithm, speechVersion: row.speechVersion, lastSeenAt: now, revokedAt: null, secretDigest: nextDigest, previousSecretDigest: null };
     let deviceId: string;
@@ -233,8 +234,10 @@ export async function confirmPairing(
     return { replaced, ownerId, deviceId, name: fields.name, ...minted, seats: await seatsOf(tx, deviceId, ownerId) };
   });
   if (!done) return deviceRefused;
-  // The notice of the link that just ended would point at a device that isn't on it
-  if (done.replaced) await clearLinkedNotice(done.replaced.ownerId, done.replaced.deviceId);
+  const { replaced } = done;
+  // Another account's press: the first owner is told. The same owner linking again is only the notice of the new link
+  if (replaced && replaced.ownerId !== done.ownerId) await tellMoved(replaced.ownerId, replaced.deviceId, replaced.name, replaced.linkNumber);
+  else if (replaced) await clearLinkedNotice(replaced.ownerId, replaced.deviceId);
   await tellLinked(done.ownerId, done.deviceId, done.name, done.linkNumber);
   return { ok: true, linked: true, token: done.token, expiresAt: done.expiresAt, linkNumber: done.linkNumber, name: done.name, seats: done.seats };
 }

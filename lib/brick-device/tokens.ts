@@ -5,7 +5,7 @@ import { digestOf, isDeviceSecret, isDigest, randomSecret, readPublicKey, sameTe
 import { badRequest, deviceRefused, linkOver, notSetUp, oldFirmware, staleChallenge, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
 import { endDevice, lockDevice, lockKey, seatsOf, type SeatView } from './seats';
-import { clearLinkedNotice, tellCopied } from './told';
+import { tellCopied, tellUnlinked } from './told';
 import { CHALLENGE_LIFE_MS, firmwareText, LAST_SEEN_EXACT_MS, TOKEN_LIFE_MS } from './values';
 
 /**
@@ -184,9 +184,9 @@ export async function bye(
     const device = await heldByKey(tx, read.text);
     if (!device || device.revokedAt || !sameText(link, device.secretDigest)) return null;
     await endDevice(tx, device.id, device.ownerId, 'unlinked', now);
-    return { ownerId: device.ownerId, deviceId: device.id };
+    return { ownerId: device.ownerId, deviceId: device.id, name: device.name, linkNumber: device.linkNumber };
   });
-  if (ended) await clearLinkedNotice(ended.ownerId, ended.deviceId);
+  if (ended) await tellUnlinked(ended.ownerId, ended.deviceId, ended.name, ended.linkNumber);
   return { ok: true };
 }
 

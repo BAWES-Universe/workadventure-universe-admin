@@ -10,6 +10,11 @@ import { constants, generateKeyPairSync, randomBytes, randomUUID, sign, type Key
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () => undefined) }));
+jest.mock('@/lib/push', () => ({ sendPush: jest.fn(async () => 0) }));
+jest.mock('@/lib/notices', () => {
+  const actual = jest.requireActual('@/lib/notices');
+  return { ...actual, addNotice: jest.fn(actual.addNotice) };
+});
 
 import { prisma } from '@/lib/db';
 import { mayLinkWith } from '@/lib/brick-device/allowed';
@@ -17,6 +22,8 @@ import { digestOf, readPublicKey, serverName, signedText, type Purpose } from '@
 import { approvePairing, confirmPairing, openPairing, pairingState, pairingStatus, sendDigits, startPairing, type Started } from '@/lib/brick-device/pairing';
 import { bye, deviceByToken, issueChallenge, signIn } from '@/lib/brick-device/tokens';
 import { disconnectDevice } from '@/lib/brick-device/devices';
+import { addNotice } from '@/lib/notices';
+import { sendPush } from '@/lib/push';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -122,6 +129,12 @@ async function link(owner: Person, who: Sealed, botIds?: string[]) {
 }
 
 const record = (publicKey: string) => prisma.brickDevice.findUnique({ where: { publicKey } });
+/** What the person's phone was told, apart from the links that were made. */
+const pushed = (userId: string) => jest.mocked(sendPush).mock.calls.filter(([to, , message]) => to === userId && message.title !== 'A device was linked').map(([, , message]) => message.title);
+const notice = (userId: string, title: string) => prisma.userNotice.findFirstOrThrow({ where: { userId, title }, select: { body: true, href: true } });
+const UNLINKED = 'Pocket Brick was unlinked';
+const MOVED = 'Pocket Brick was linked to another account';
+
 const kinds = async (deviceId: string) => (await prisma.brickDeviceEvent.findMany({ where: { deviceId }, orderBy: { at: 'asc' } })).map((event) => event.kind);
 const titles = async (userId: string) => (await prisma.userNotice.findMany({ where: { userId, kind: 'brick-device', dismissedAt: null }, select: { title: true } })).map((notice) => notice.title);
 
@@ -335,11 +348,16 @@ run('a device with a sealed key, in a real database', () => {
     expect(await deviceByToken(linked.token)).toMatchObject({ ok: false });
     expect(await prisma.brickDeviceSeat.count({ where: { deviceId } })).toBe(0);
     expect(await kinds(deviceId)).toEqual(['linked', 'unlinked']);
-    // No notice for it, and the one that said it was linked goes
-    expect(await titles(owner.id)).toEqual([]);
+    // The owner is told, and the notice that said it was linked goes
+    expect(await titles(owner.id)).toEqual([UNLINKED]);
+    expect(await notice(owner.id, UNLINKED)).toEqual({ body: 'This was done on the device. Your Bricks are safe.', href: '/admin/devices' });
+    expect(pushed(owner.id)).toEqual([UNLINKED]);
+    // Once per link: not for a bye sent again, nor for the ended link trying again
     expect(await device.unlink()).toEqual({ ok: true });
     expect(await kinds(deviceId)).toEqual(['linked', 'unlinked']);
     expect(await device.signIn()).toMatchObject({ ok: false, status: 410 });
+    expect(await titles(owner.id)).toEqual([UNLINKED]);
+    expect(pushed(owner.id)).toEqual([UNLINKED]);
     // A key Orbit has never seen
     expect(await sealed(1).unlink()).toEqual({ ok: true });
   });
@@ -354,6 +372,7 @@ run('a device with a sealed key, in a real database', () => {
     expect(await record(device.publicKey)).toMatchObject({ revokedAt: null });
     expect(await device.signIn()).toMatchObject({ ok: true });
     expect(await kinds(deviceId)).toEqual(['linked', 'replaced', 'linked']);
+    expect(pushed(owner.id)).toEqual([]);
   });
 
   it('a wiped device links over its old link: it lasts until the press, for the same owner', async () => {
@@ -372,7 +391,9 @@ run('a device with a sealed key, in a real database', () => {
     expect(row!.linkNumber).toBeGreaterThan(first.linked.linkNumber);
     expect(await deviceByToken(first.linked.token)).toMatchObject({ ok: false });
     expect(await device.signIn(old)).toMatchObject({ ok: false, status: 410 });
+    // The same owner: only the notice of the new link
     expect(await titles(owner.id)).toEqual(['A device was linked']);
+    expect(pushed(owner.id)).toEqual([]);
   });
 
   it('a No on the device leaves the old link as it was', async () => {
@@ -386,7 +407,7 @@ run('a device with a sealed key, in a real database', () => {
     expect(await record(device.publicKey)).toEqual(earlier);
   });
 
-  it('another owner takes the device over by the press, and the first owner’s notice goes', async () => {
+  it('another owner takes the device over by the press, and the first owner is told, not by whom', async () => {
     const [first, second] = [await testPerson('khaled'), await testPerson('lina')];
     const device = sealed();
     const before_ = await link(first, device);
@@ -397,8 +418,55 @@ run('a device with a sealed key, in a real database', () => {
     expect((await record(device.publicKey))!.linkNumber).toBeGreaterThan(before_.linked.linkNumber);
     expect(await deviceByToken(before_.linked.token)).toMatchObject({ ok: false });
     expect(await device.signIn(old)).toMatchObject({ ok: false, status: 410 });
-    expect(await titles(first.id)).toEqual([]);
+    expect(await titles(first.id)).toEqual([MOVED]);
+    expect(await notice(first.id, MOVED)).toEqual({ body: 'It left your account. Your Bricks are safe.', href: '/admin/devices' });
+    expect(pushed(first.id)).toEqual([MOVED]);
     expect(await titles(second.id)).toEqual(['A device was linked']);
+    expect(pushed(second.id)).toEqual([]);
+  });
+
+  it('two presses by another owner at once tell the first owner once', async () => {
+    const [first, second] = [await testPerson('yara'), await testPerson('zain')];
+    const device = sealed();
+    await link(first, device);
+    device.renew();
+    const started = await device.start();
+    await approve(second, started, [await brick(second.id)]);
+    await Promise.all([device.press(started.deviceCode), device.press(started.deviceCode)]);
+    expect(await titles(first.id)).toEqual([MOVED]);
+    expect(pushed(first.id)).toEqual([MOVED]);
+  });
+
+  it('says nothing about a link its owner ended with Disconnect', async () => {
+    const [first, second] = [await testPerson('adel'), await testPerson('bader')];
+    const device = sealed();
+    const { deviceId } = await link(first, device);
+    await disconnectDevice(first.id, deviceId);
+    expect(await device.unlink()).toEqual({ ok: true });
+    await link(second, device);
+    expect(await titles(first.id)).toEqual([]);
+    expect(pushed(first.id)).toEqual([]);
+  });
+
+  it.each([
+    ['push', () => jest.mocked(sendPush).mockRejectedValue(new Error('no push service')), () => jest.mocked(sendPush).mockResolvedValue(0)],
+    ['notice', () => jest.mocked(addNotice).mockRejectedValue(new Error('not written')), () => jest.mocked(addNotice).mockImplementation(jest.requireActual('@/lib/notices').addNotice)],
+  ])('a %s that fails undoes neither the unlink nor the new link', async (_what, fail, mend) => {
+    const [first, second] = [await testPerson('dalal'), await testPerson('faisal')];
+    const device = sealed();
+    await link(first, device);
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    fail();
+    try {
+      // Taken over: the press still answers, and the link is the new owner's
+      await link(second, device);
+      expect(await record(device.publicKey)).toMatchObject({ ownerId: second.id, revokedAt: null });
+      expect(await device.unlink()).toEqual({ ok: true });
+      expect(await record(device.publicKey)).toMatchObject({ revokedAt: expect.any(Date) });
+    } finally {
+      mend();
+      log.mockRestore();
+    }
   });
 
   it('two presses over a live link at once make one new link', async () => {

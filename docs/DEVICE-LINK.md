@@ -114,6 +114,14 @@ expired challenge `409` (ask for a new one and sign again), too many tries `429`
 A sealed key may `start` while Orbit still has a link for it (a device that was wiped holds none to sign in with). The
 old link stays until the press on the device, which ends it and makes the new one in one step.
 
+An owner is told, by a notice on Orbit home and a push, when their link ends this way without their phone:
+
+- `bye` ended it: "<name> was unlinked".
+- The press linked the device to another account: "<name> was linked to another account". It never says whose.
+
+Nothing is sent when the same owner links it again, when the owner pressed Disconnect, or when an ended link is tried
+again.
+
 ## The changing secret
 
 For `ES256` only. A second proof next to the key, so that a copied key is noticed. It finds a copy; it does not prevent one, and the first
