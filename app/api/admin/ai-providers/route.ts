@@ -5,6 +5,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { encryptApiKey } from '@/lib/encryption';
 import { isVisionEligible } from '@/lib/vision-models';
 import { UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * GET /api/admin/ai-providers
@@ -51,6 +52,7 @@ export async function GET(request: NextRequest) {
     );
   } catch (error) {
     console.error('Error listing AI providers:', error);
+    reportFailure('api/admin/ai-providers', 'Error listing AI providers', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -178,6 +180,7 @@ export async function POST(request: NextRequest) {
     }
 
     console.error('Error creating AI provider:', error);
+    reportFailure('api/admin/ai-providers', 'Error creating AI provider', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

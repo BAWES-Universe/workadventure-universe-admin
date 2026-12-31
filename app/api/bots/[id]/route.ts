@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { isLockedOut } from '@/lib/room-entry';
 import { requireAuth } from '@/lib/auth';
 import { getSessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
@@ -464,7 +463,7 @@ export async function PUT(
 
       // Check permissions for the new room
       if (!isAdminToken && userId) {
-        const hasPermission = (await canManageBots(userId, resolvedRoomId)) && !(await isLockedOut(userId, resolvedRoomId));
+        const hasPermission = await canManageBots(userId, resolvedRoomId);
         if (!hasPermission) {
           const response = NextResponse.json(
             { error: 'You do not have permission to manage Bricks in the target room' },

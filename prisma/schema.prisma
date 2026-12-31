@@ -41,13 +41,14 @@ model User {
   following         Follow[]          @relation("Following")
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
-  friendOffers BrickFriendOffer[] @relation("FriendOfferOwner")
-  friendOffersTo BrickFriendOffer[] @relation("FriendOfferTo")
-  brickConnections1 BrickConnection[] @relation("BrickConnectionUser1")
-  brickConnections2 BrickConnection[] @relation("BrickConnectionUser2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
+  peopleMet1        PersonMet[]       @relation("PersonMet1")
+  peopleMet2        PersonMet[]       @relation("PersonMet2")
+  friendLink        FriendLink?
   playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
   blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
+  teachingMute       BrickTeachingMute?
+  teachingInvites    BrickTeachingInvite[]
   playerBlockLifts   PlayerBlockLift[]   @relation("PlayerBlockLifter")
   liftedByPlayers    PlayerBlockLift[]   @relation("PlayerBlockLifted")
   heldRequestsSent   HeldFriendRequest[] @relation("HeldRequestFrom")
@@ -509,6 +510,8 @@ model Universe {
   // Visiting Bricks (game #2005): whether people may bring their own Brick along here. On for every universe,
   // those that existed before it shipped included (migration 20261114120000); a host can turn it off.
   allowVisitingBricks Boolean @default(true) @map("allow_visiting_bricks")
+  // House rules (lib/house-rules.ts): what this place makes quieter for everyone inside it. Null: no rule of its own.
+  houseRules Json? @map("house_rules")
   // Set when the universe was passed to this owner (#820): when, and from whom. Null for the person who created it.
   ownerSince      DateTime? @map("owner_since")
   previousOwnerId String?   @map("previous_owner_id")
@@ -546,6 +549,8 @@ model World {
   isPublic    Boolean  @default(true) @map("is_public")
   featured    Boolean  @default(false) // For discovery
   thumbnailUrl String? @map("thumbnail_url")
+  // House rules (lib/house-rules.ts): what this place makes quieter for everyone inside it. Null: no rule of its own.
+  houseRules Json? @map("house_rules")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
@@ -577,8 +582,8 @@ model Room {
   templateMapId String? @map("template_map_id") // Reference to template map if created from template
   authenticationMandatory Boolean @default(false) @map("authentication_mandatory")
   isPublic    Boolean  @default(true) @map("is_public")
-  /// "Who can enter" a private room: role ids. Empty = everyone who joined the world. Ids of deleted roles stay, and open it to nobody.
-  enterRoleIds String[] @default([]) @map("enter_role_ids")
+  // House rules (lib/house-rules.ts): what this place makes quieter for everyone inside it. Null: no rule of its own.
+  houseRules Json? @map("house_rules")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
@@ -898,6 +903,34 @@ model Friendship {
   @@map("friendships")
 }
 
+// People a signed-in player has shared a proximity bubble with (lib/people-met.ts). One row per pair, stored with
+// user1Id < user2Id, holding only the room of their latest bubble and when. Rows older than 90 days are deleted.
+model PersonMet {
+  user1Id String   @map("user1_id")
+  user2Id String   @map("user2_id")
+  playUri String   @map("play_uri")
+  metAt   DateTime @map("met_at")
+
+  user1 User @relation("PersonMet1", fields: [user1Id], references: [id], onDelete: Cascade)
+  user2 User @relation("PersonMet2", fields: [user2Id], references: [id], onDelete: Cascade)
+
+  @@id([user1Id, user2Id])
+  @@index([user2Id])
+  @@index([metAt])
+  @@map("people_met")
+}
+
+// A player's friend link (/u/<code> in the game): opening it shows their card with Add friend.
+model FriendLink {
+  userId    String   @id @map("user_id")
+  code      String   @unique
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("friend_links")
+}
+
 // A Block kept beside the pair's one row. `kind` is `requests` for the everyday one (from a person's card or a chat: their
 // friend requests stop, nothing else changes here), or `person` for a People list Block of someone who blocked first.
 model PlayerBlock {
@@ -1177,6 +1210,9 @@ model Bot {
   // The Brick of the same owner that made this Brick when its owner asked for it in their chat with it ("made by" in its hello). Written only by makeBrickFromChat, from the Brick that asked, never from a request body. Null for every
   // other Brick, and null again when the maker is gone.
   madeByBrickId       String?  @map("made_by_brick_id")
+  brickSkills         BrickSkill[]
+  learningRequests    BrickTeachingRequest[]
+  teachingInvites     BrickTeachingInvite[]
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
   madeByBrick Bot? @relation("BrickMadeBy", fields: [madeByBrickId], references: [id], onDelete: SetNull)
@@ -1198,9 +1234,6 @@ model Bot {
   voiceReplyUses VoiceReplyUse[]
   voiceListenUses VoiceListenUse[]
   defaultBrickOf  DefaultBrick?
-  friendOffers BrickFriendOffer[]
-  friendConnections1 BrickConnection[] @relation("BrickConnectionBrick1")
-  friendConnections2 BrickConnection[] @relation("BrickConnectionBrick2")
   visit           BrickVisit?
   metBy           BrickMet[]
   computer        BrickComputer?
@@ -2483,6 +2516,10 @@ model BotsAiUsage {
   cost            Decimal? @db.Decimal(10, 4)
   latency         Int?
   error           Boolean  @default(false)
+  // Why a failed call failed, one word of lib/ai-failure.ts, and the model it was made on. Also on a counted reply whose follow-up call
+  // failed. Empty on calls that worked and on rows from before the bot server said, which have no cause saved.
+  errorReason     String?  @map("error_reason") @db.VarChar(24)
+  model           String?  @db.VarChar(100)
   timestamp       DateTime @default(now())
   // What a reply cost and how that was worked out (game #1173). Empty on rows from before it, which are the "old estimates".
   // Token counts never overlap: inputTokens is input that was neither read from nor written to a cache, outputTokens is
@@ -3949,6 +3986,8 @@ model BrickComputer {
   id            String    @id @default(uuid())
   botId         String    @unique @map("bot_id")
   enabled       Boolean   @default(true)
+  // Whether any skill was ever written onto the machine, so it is kept up to date there
+  skillsOnComputer Boolean @default(false) @map("skills_on_computer")
   // none (not made yet), waking, resting, working, cold (resting a long while), broken, restoring, stopped (stopped by us)
   machine       String    @default("none") @db.VarChar(10)
   // Which provider holds the machine: "fake" (the pretend one, for tests and the dev server) or "real" (Agent37, on wherever the Agent37 key is set)
@@ -5623,120 +5662,80 @@ model DiscoverCase {
   @@map("discover_cases")
 }
 
-// One row per invitation, kept after End so the pair still has its record. Only a live
-// invitation or connection holds the pair's unique key. The recipient's suggested
-// Brick is provisional until acceptance. A refusal is private until the usual deadline.
-model BrickConnection {
-  asks BrickFriendAsk[]
-  notices BrickFriendNotice[]
-  id            String    @id @default(uuid())
-  user1Id       String    @map("user1_id")
-  user2Id       String    @map("user2_id")
-  requestedById String    @map("requested_by_id")
-  brick1Id      String?   @map("brick1_id")
-  brick2Id      String?   @map("brick2_id")
-  share1        String    @default("ask")
-  share2        String    @default("ask")
-  firstQuestion String    @map("first_question") @db.VarChar(300)
-  requestKey    String    @map("request_key")
-  liveKey       String?   @unique @map("live_key")
-  createdAt     DateTime  @default(now()) @map("created_at")
-  expiresAt     DateTime  @map("expires_at")
-  acceptedAt    DateTime? @map("accepted_at")
-  refusedAt     DateTime? @map("refused_at")
-  endedAt       DateTime? @map("ended_at")
+// A skill of one Brick (approved item 21): a SKILL.md folder, checked before it is added. Written by lib/brick-skills.ts.
+model BrickSkill {
+  id           String    @id @default(uuid())
+  botId        String    @map("bot_id")
+  name         String    @db.VarChar(64)
+  title        String    @db.VarChar(80)
+  description  String    @db.VarChar(1024)
+  source       String    @db.VarChar(8)
+  origin       String?   @db.VarChar(300)
+  files        Json      @default("[]")
+  programs     Int       @default(0)
+  status       String    @db.VarChar(8)
+  on           Boolean   @default(true) @map("is_on")
+  reason       String?   @db.VarChar(300)
+  lease        String?   @db.VarChar(36)
+  claimedUntil DateTime? @map("claimed_until")
+  attempts     Int       @default(0)
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+  bot          Bot       @relation(fields: [botId], references: [id], onDelete: Cascade)
 
-  user1  User @relation("BrickConnectionUser1", fields: [user1Id], references: [id], onDelete: Cascade)
-  user2  User @relation("BrickConnectionUser2", fields: [user2Id], references: [id], onDelete: Cascade)
-  brick1 Bot? @relation("BrickConnectionBrick1", fields: [brick1Id], references: [id], onDelete: Cascade)
-  brick2 Bot? @relation("BrickConnectionBrick2", fields: [brick2Id], references: [id], onDelete: Cascade)
-
-  @@unique([requestedById, requestKey])
-  @@index([user1Id])
-  @@index([user2Id])
-  @@index([brick1Id])
-  @@index([brick2Id])
-  @@map("brick_connections")
+  @@index([botId, status])
+  @@index([status, claimedUntil])
+  @@map("brick_skills")
 }
 
-// A suggestion in the speaker's private DM. A worker can propose, never consent.
-model BrickFriendOffer {
-  id         String   @id @default(uuid())
-  ownerId    String   @map("owner_id")
-  friendId   String   @map("friend_id")
-  brickId    String   @map("brick_id")
-  roomId     String   @map("room_id")
-  eventId    String   @map("event_id")
-  question   String   @db.VarChar(300)
-  createdAt  DateTime @default(now()) @map("created_at")
-  expiresAt  DateTime @map("expires_at")
-  dismissed  Boolean  @default(false)
+// One direct request can produce at most one offer. No message, prompt, file, draft text or name is copied here.
+model BrickTeachingRequest {
+  id           String    @id @default(uuid())
+  learnerId    String    @map("learner_id")
+  eventHash    String    @map("event_hash")
+  topic        String
+  question     String
+  state        String    @default("offer")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  startedAt    DateTime? @map("started_at")
+  draftId      String?   @unique @map("draft_id")
+  dismissed    Boolean   @default(false)
+  learner      Bot       @relation(fields: [learnerId], references: [id], onDelete: Cascade)
+  invites      BrickTeachingInvite[]
 
-  owner   User @relation("FriendOfferOwner", fields: [ownerId], references: [id], onDelete: Cascade)
-  friend  User @relation("FriendOfferTo", fields: [friendId], references: [id], onDelete: Cascade)
-  brick   Bot @relation(fields: [brickId], references: [id], onDelete: Cascade)
-  notices BrickFriendNotice[]
-
-  @@unique([ownerId, eventId])
-  @@index([friendId])
-  @@index([brickId])
-  @@map("brick_friend_offers")
+  @@unique([learnerId, eventHash])
+  @@index([learnerId, dismissed])
+  @@map("brick_teaching_requests")
 }
 
-// An unanswered row holds the pair even when its recipient has privately declined.
-// The public projection never serializes this row or a revision time.
-model BrickFriendAsk {
-  id             String    @id @default(uuid())
-  connectionId   String    @map("connection_id")
-  askerId        String    @map("asker_id")
-  requestKey     String    @map("request_key")
-  openKey        String?   @unique @map("open_key")
-  question       String    @db.VarChar(300)
-  rev1           Int
-  rev2           Int
-  createdAt      DateTime  @default(now()) @map("created_at")
-  expiresAt      DateTime  @map("expires_at")
-  quiet          Boolean   @default(false)
-  stoppedAt      DateTime? @map("stopped_at")
-  topic          String?
-  category       String?
-  draft          String?
-  digest         String?
-  revision       Int       @default(0)
-  calendarSeal   String?   @map("calendar_seal")
-  answer         String?
-  sentAt         DateTime? @map("sent_at")
-  automatic      Boolean   @default(false)
-  remembered     Boolean   @default(false)
+// A later slot can never be opened before the earlier slot has ended. Only opened slots count against the person's allowance.
+model BrickTeachingInvite {
+  id          String    @id @default(uuid())
+  requestId   String    @map("request_id")
+  teacherId   String?   @map("teacher_id")
+  personId    String    @map("person_id")
+  skillId     String    @map("skill_id")
+  startsAt    DateTime  @map("starts_at")
+  endsAt      DateTime  @map("ends_at")
+  askedAt     DateTime? @map("asked_at")
+  answer      String?
+  review      String?
+  digest      String?
+  publicName  String?   @map("public_name")
+  dismissed   Boolean   @default(false)
+  request     BrickTeachingRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  teacher     Bot?      @relation(fields: [teacherId], references: [id], onDelete: SetNull)
+  person      User      @relation(fields: [personId], references: [id], onDelete: Cascade)
 
-  connection BrickConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
-  notices BrickFriendNotice[]
-
-  @@unique([askerId, requestKey])
-  @@index([connectionId, createdAt])
-  @@map("brick_friend_asks")
+  @@unique([requestId, personId])
+  @@index([teacherId, dismissed])
+  @@index([personId, askedAt])
+  @@map("brick_teaching_invites")
 }
 
-// The immutable id doubles as the Matrix transaction id. Notices only carry a pointer.
-model BrickFriendNotice {
-  id            String    @id @default(uuid())
-  offerId       String?   @map("offer_id")
-  connectionId  String?   @map("connection_id")
-  askId         String?   @map("ask_id")
-  kind          String
-  dueAt         DateTime  @default(now()) @map("due_at")
-  lease         String?
-  leaseUntil    DateTime? @map("lease_until")
-  doneAt        DateTime? @map("done_at")
-  eventId       String?   @map("event_id")
+model BrickTeachingMute {
+  userId String @id @map("user_id")
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  offer      BrickFriendOffer? @relation(fields: [offerId], references: [id], onDelete: Cascade)
-  connection BrickConnection? @relation(fields: [connectionId], references: [id], onDelete: Cascade)
-  ask        BrickFriendAsk? @relation(fields: [askId], references: [id], onDelete: Cascade)
-
-  @@unique([offerId, kind])
-  @@unique([connectionId, kind])
-  @@unique([askId, kind])
-  @@index([doneAt, dueAt])
-  @@map("brick_friend_notices")
+  @@map("brick_teaching_mutes")
 }

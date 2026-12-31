@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireSession } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
-import { unseenRooms } from '@/lib/room-entry';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/admin/stars/rooms
 // Fetch all starred rooms for the current user
@@ -45,12 +45,10 @@ export async function GET(request: NextRequest) {
       },
     });
 
-    // A room since closed to them keeps its star and shows again if they are let back in
-    const starred = favorites.flatMap((f) => (f.room ? [f.room.id] : []));
-    const unseen = starred.length > 0 ? await unseenRooms(user, { id: { in: starred } }) : new Set<string>();
-
     // Get star counts for all rooms in one query
-    const roomIds = starred.filter((roomId) => !unseen.has(roomId));
+    const roomIds = favorites
+      .filter((f) => f.room !== null)
+      .map((f) => f.room!.id);
 
     const starCounts = await prisma.favorite.groupBy({
       by: ['roomId'],
@@ -70,7 +68,7 @@ export async function GET(request: NextRequest) {
 
     // Transform to room format with star information
     const starredRooms = favorites
-      .filter((f) => f.room !== null && !unseen.has(f.room.id))
+      .filter((f) => f.room !== null)
       .map((favorite) => {
         const room = favorite.room!;
         return {
@@ -98,6 +96,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching starred rooms:', error);
+    reportFailure('api/admin/stars/rooms', 'Error fetching starred rooms', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

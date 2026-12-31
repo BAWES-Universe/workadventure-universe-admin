@@ -4,6 +4,7 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { adapterIsOn } from '@/lib/app-adapter';
 import { isAppKey } from '@/lib/provider-apps/key';
 import { SetupError, saveSetup, setupInfo } from '@/lib/provider-apps/setup';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -62,6 +63,7 @@ export async function POST(request: NextRequest, { params }: Params) {
       return quiet(NextResponse.json({ error: error.code, message }, { status }));
     }
     console.error('[AppSetup] Could not save the setup:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/admin/provider-apps/[key]/setup', '[AppSetup] Could not save the setup', error);
     return quiet(NextResponse.json({ error: 'Internal server error' }, { status: 500 }));
   }
 }

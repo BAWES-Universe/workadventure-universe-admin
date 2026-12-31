@@ -6,7 +6,6 @@ import { prisma } from '@/lib/db';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
-import { roomsOpenByRole } from '@/lib/room-entry';
 import type { SessionUser } from '@/lib/auth-session';
 
 export interface UniverseRoomDescription {
@@ -81,7 +80,7 @@ export async function GET(request: NextRequest) {
             slug: true,
             isPublic: true,
             thumbnailUrl: true,
-            rooms: { select: { id: true, name: true, slug: true, description: true, isPublic: true, enterRoleIds: true } },
+            rooms: { select: { id: true, name: true, slug: true, description: true, isPublic: true } },
           },
         },
       },
@@ -99,10 +98,6 @@ export async function GET(request: NextRequest) {
         )
       : new Set<string>();
     const universeRecord = { isPublic: universe.isPublic, ownerId: universe.ownerId };
-    const openByRole = await roomsOpenByRole(
-      viewer?.id,
-      universe.worlds.flatMap((world) => world.rooms.map((room) => ({ ...room, world: { id: world.id } }))),
-    );
 
     const worlds = universe.worlds
       .map((world) => {
@@ -111,7 +106,7 @@ export async function GET(request: NextRequest) {
         const rooms = world.rooms.filter(
           (room) =>
             (isCurrentWorld && room.isPublic) ||
-            canSeeRoom({ ...room, world: worldRecord }, viewer, memberWorldIds, openByRole),
+            canSeeRoom({ isPublic: room.isPublic, world: worldRecord }, viewer, memberWorldIds),
         );
         return { world, isCurrentWorld, rooms };
       })

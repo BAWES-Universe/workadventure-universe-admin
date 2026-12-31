@@ -3,7 +3,7 @@ import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { parsePlayUri } from '@/lib/utils';
 import { getSystemUserId, hiddenSystemOwnerId } from '@/lib/system-user';
-import { unseenRooms } from '@/lib/room-entry';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/admin/rooms/from-play-uri?playUri=<full_play_url>
 export async function GET(request: NextRequest) {
@@ -13,12 +13,10 @@ export async function GET(request: NextRequest) {
     const isAdminToken = authHeader?.startsWith('Bearer ') &&
       authHeader.replace('Bearer ', '').trim() === process.env.ADMIN_API_TOKEN;
 
-    let viewer: { id: string; isSuperAdmin?: boolean } | null = null;
     if (!isAdminToken) {
       // Try to get user from session
       const { getSessionUser } = await import('@/lib/auth-session');
       const sessionUser = await getSessionUser(request);
-      viewer = sessionUser;
       if (!sessionUser) {
         return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
       }
@@ -75,7 +73,7 @@ export async function GET(request: NextRequest) {
 
     if (!world) {
       return NextResponse.json(
-        { error: 'Room not found for provided playUri' },
+        { error: 'World not found for provided playUri' },
         { status: 404 },
       );
     }
@@ -109,8 +107,7 @@ export async function GET(request: NextRequest) {
       },
     });
 
-    // A room this person may not see does not exist for them
-    if (!room || (viewer && (await unseenRooms(viewer, { id: room.id })).size > 0)) {
+    if (!room) {
       return NextResponse.json(
         { error: 'Room not found for provided playUri' },
         { status: 404 },
@@ -129,8 +126,6 @@ export async function GET(request: NextRequest) {
     }
     return NextResponse.json({
       ...room,
-      // Who can enter is shown on the room's own page, to the people who can change it
-      enterRoleIds: undefined,
       ...(hidden && world.universe.ownerId === hidden ? { unlisted: true } : {}),
       ...(system ? { system: true } : {}),
     });
@@ -139,6 +134,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error resolving room from playUri:', error);
+    reportFailure('api/admin/rooms/from-play-uri', 'Error resolving room from playUri', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 },

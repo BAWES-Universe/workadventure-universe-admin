@@ -5,14 +5,13 @@ import { prisma } from '@/lib/db';
 import { deleteWithBotData } from '@/lib/bot-privacy';
 import { z } from 'zod';
 import { bindWam, lockRoomParents, patchWamMapUrl, storedMapMatches, validWamSegment } from '@/lib/map-storage';
+import { reportFailure } from '@/lib/report-failure';
 import {
   configuredPlayUrl, discoveryBinding, findRoomWam, findSwitchTarget, keepBuiltAddress, reserveRoomAddress, retireRoomWams, RoomAddressError,
   roomBinding, roomWamAddresses,
 } from '@/lib/room-wam';
 import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
-import { canSeeRoom, isRestricted } from '@/lib/room-visibility';
-import { editsRoomsIn, entryRoles, nextEnterRoleIds, roomsOpenByRole } from '@/lib/room-entry';
-import { tellGameRoomRule, turnAwayThoseInside } from '@/lib/room-turn-away';
+import { canSeeRoom } from '@/lib/room-visibility';
 import { isStaleSave, staleMessage } from '@/lib/stale-save';
 
 class MapSwitchError extends Error {}
@@ -24,15 +23,12 @@ const updateRoomSchema = z.object({
   mapUrl: z.string().url().optional().nullable().or(z.literal('')),
   templateMapId: z.string().uuid().optional().nullable(),
   isPublic: z.boolean().optional(),
-  // "Who can enter" a private room: role ids from the room's universe. Empty (or Member) is every member.
-  enterRoleIds: z.array(z.string().min(1)).max(250).optional(),
   // What the page loaded, for the settings a stale page must not put back (lib/stale-save.ts).
   loaded: z.object({
     slug: z.string(),
     isPublic: z.boolean(),
     mapUrl: z.string().nullable(),
     templateMapId: z.string().nullable(),
-    enterRoleIds: z.array(z.string()),
   }).partial().optional(),
 });
 
@@ -96,11 +92,7 @@ export async function GET(
     // A private room, or one in a private world or universe, is only for the universe's owner, the world's members
     // and super admins; to anyone else it doesn't exist.
     const memberWorldIds = sessionUser && room ? await memberWorldIdsOf(sessionUser.id, [room.world.id]) : new Set<string>();
-    const openByRole = room ? await roomsOpenByRole(sessionUser?.id, [room]) : new Set<string>();
-    let visible = !!room && (isAdminToken || canSeeRoom(room, sessionUser, memberWorldIds, openByRole));
-    // A room open to chosen roles only is still managed by the people who edit the world's rooms
-    if (!visible && room && sessionUser && isRestricted(room)) visible = await editsRoomsIn(sessionUser.id, room.world.id);
-    if (!room || !visible) {
+    if (!room || (!isAdminToken && !canSeeRoom(room, sessionUser, memberWorldIds))) {
       return NextResponse.json(
         { error: 'Room not found' },
         { status: 404 }
@@ -148,6 +140,7 @@ export async function GET(
         }
       } catch (error) {
         console.warn('Could not sync the room WAM address:', error);
+        reportFailure('api/admin/rooms/[id]', 'Could not sync the room WAM address', error);
       }
     }
 
@@ -169,20 +162,9 @@ export async function GET(
       isStarred = !!userFavorite;
     }
 
-    // The saved list is for the people who can change it, without the roles whose badge they may not see
-    let enterRoleIds: string[] | undefined;
-    if (canEdit) {
-      enterRoleIds = room.enterRoleIds ?? [];
-      if (enterRoleIds.length > 0 && !isAdminToken) {
-        const { hidden } = await entryRoles(room.world.universe.id, sessionUser);
-        enterRoleIds = enterRoleIds.filter((roleId) => !hidden.has(roleId));
-      }
-    }
-
     // Return room with canEdit flag and star information
     const responseData = {
       ...room,
-      enterRoleIds,
       canEdit,
       manages,
       isStarred,
@@ -195,6 +177,7 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching room:', error);
+    reportFailure('api/admin/rooms/[id]', 'Error fetching room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -208,11 +191,6 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   let madePrivate = false;
-  let listSaved = false;
-  // Set once a change that can close the room is about to be saved
-  let closingRoomId: string | null = null;
-  // Set when a private room, or one kept to chosen roles, is about to be opened
-  let openedRoomId: string | null = null;
   try {
     // Check if using admin token or session
     const authHeader = request.headers.get('authorization');
@@ -221,7 +199,6 @@ export async function PATCH(
     
     let userId: string | null = null;
     let isSuperAdminSession = false;
-    let viewer: { id: string; isSuperAdmin: boolean } | null = null;
     
     if (!isAdminToken) {
       // Try to get user from session
@@ -232,7 +209,6 @@ export async function PATCH(
       }
       userId = sessionUser.id;
       isSuperAdminSession = sessionUser.isSuperAdmin;
-      viewer = sessionUser;
     } else {
       // Admin token - require it
       requireAuth(request);
@@ -382,28 +358,7 @@ export async function PATCH(
     }
     // Written only when it differs, so it cannot undo a change that lands between the read above and this write.
     if (data.isPublic !== undefined && data.isPublic !== existing.isPublic) updateData.isPublic = data.isPublic;
-    if (data.isPublic ?? existing.isPublic) {
-      // A public room is open to everyone; if it is made private again it starts with every member
-      if (existing.enterRoleIds?.length) updateData.enterRoleIds = [];
-    } else if (data.enterRoleIds !== undefined) {
-      const offered = await entryRoles(
-        existing.world.universe.id,
-        { id: userId ?? '', isSuperAdmin: isAdminToken || isSuperAdminSession },
-      );
-      const next = nextEnterRoleIds(data.enterRoleIds, existing.enterRoleIds, offered);
-      if (!next) return NextResponse.json({ error: 'Choose roles from this universe.' }, { status: 400 });
-      // A stale page must not put an old list back either. It is compared by the roles that page could show.
-      const shown = (ids: string[] = []) => ids.filter((roleId) => !offered.hidden.has(roleId)).sort().join();
-      const now = shown(existing.enterRoleIds);
-      if (!isAdminToken && shown(next) !== now && (!data.loaded?.enterRoleIds || shown(data.loaded.enterRoleIds) !== now)) {
-        return NextResponse.json({ error: staleMessage('room', data.loaded) }, { status: 409 });
-      }
-      updateData.enterRoleIds = next;
-    }
     
-    if (data.isPublic === false || updateData.enterRoleIds !== undefined) closingRoomId = id;
-    if ((data.isPublic ?? existing.isPublic) && (!existing.isPublic || existing.enterRoleIds?.length)) openedRoomId = id;
-
     const { PUBLIC_MAP_STORAGE_URL: storage, MAP_STORAGE_API_TOKEN: token } = process.env;
     const play = configuredPlayUrl();
     // Choosing the current map again checks the file, and switches it if an earlier switch never reached it.
@@ -417,6 +372,7 @@ export async function PATCH(
         if (file && !await storedMapMatches(file.url, mapUrl, token)) updateData.mapUrl = mapUrl;
       } catch (error) {
         console.error('Could not check the saved map:', error);
+        reportFailure('api/admin/rooms/[id]', 'Could not check the saved map', error);
         return NextResponse.json({ error: 'Could not check the saved map. Please try again.' }, { status: 503 });
       }
     }
@@ -461,16 +417,6 @@ export async function PATCH(
         },
       },
     } as const;
-    // Every way out of a save answers through here: roles this person may not see are not named back to them. The
-    // change is saved by then, so a failed look leaves the list out rather than reporting the save as failed.
-    const answer = async (saved: { enterRoleIds?: string[] }) => {
-      let enterRoleIds = saved.enterRoleIds;
-      if (viewer && enterRoleIds?.length) {
-        const offered = await entryRoles(existing.world.universe.id, viewer).catch(() => null);
-        enterRoleIds = offered ? enterRoleIds.filter((roleId) => !offered.hidden.has(roleId)) : undefined;
-      }
-      return NextResponse.json({ ...saved, enterRoleIds });
-    };
     if (updateData.slug !== undefined) {
       if (changeMap) {
         return NextResponse.json({
@@ -487,10 +433,10 @@ export async function PATCH(
         });
         return tx.room.update({ ...update, data: { ...updateData, wamUrl: null } });
       }, existing, async () => leave?.());
-      return answer(renamed);
+      return NextResponse.json(renamed);
     }
     if (!changeMap || !storage || !token || !play) {
-      return answer(await prisma.room.update(update));
+      return NextResponse.json(await prisma.room.update(update));
     }
 
     // A WAM change can become visible even if the following database commit fails.
@@ -501,15 +447,10 @@ export async function PATCH(
           ...roomBinding(existing), isPublic: true,
           world: { slug: existing.world.slug, universe: { slug: existing.world.universe.slug } },
         },
-        data: { isPublic: false, ...(updateData.enterRoleIds ? { enterRoleIds: updateData.enterRoleIds } : {}) },
+        data: { isPublic: false },
         select: { id: true },
       });
       madePrivate = true;
-    } else if (!existing.isPublic && updateData.enterRoleIds !== undefined &&
-        [...updateData.enterRoleIds].sort().join() !== [...(existing.enterRoleIds ?? [])].sort().join()) {
-      // A new list of who can enter is a restriction too: saved first, so a failed switch never loses it
-      await prisma.room.update({ where: { ...roomBinding(existing), isPublic: false }, data: { enterRoleIds: updateData.enterRoleIds }, select: { id: true } });
-      listSaved = true;
     }
     const expectedPublic = madePrivate ? false : existing.isPublic;
 
@@ -576,18 +517,13 @@ export async function PATCH(
         if (cause instanceof RoomAddressError) throw cause;
         const changed = cause instanceof Error && 'code' in cause && cause.code === 'P2025';
         console.error('Could not confirm the room record after saving the map:', cause);
+        reportFailure('api/admin/rooms/[id]', 'Could not confirm the room record after saving the map', cause);
         throw new RoomAddressError(changed ? 409 : 503,
           'Storage accepted the map change, but the room record could not be confirmed. Reload and check the selection before retrying.');
       }
     });
-    return answer(room);
+    return NextResponse.json(room);
   } catch (error) {
-    if (listSaved) {
-      console.error('Who can enter was saved, the rest of the change was not:', error);
-      return NextResponse.json({
-        error: 'Who can enter was saved. Reload to check the map before retrying.',
-      }, { status: error instanceof RoomAddressError ? error.status : 503 });
-    }
     if (madePrivate) {
       const conflict = error instanceof Error && 'code' in error && error.code === 'P2025';
       const status = error instanceof RoomAddressError ? error.status : conflict ? 409 : 503;
@@ -600,6 +536,7 @@ export async function PATCH(
     }
     if (error instanceof MapSwitchError) {
       console.error('Map switch failed:', error);
+      reportFailure('api/admin/rooms/[id]', 'Map switch failed', error);
       return NextResponse.json({ error: error.message }, { status: 503 });
     }
     if (error instanceof Error && 'code' in error && error.code === 'P2025') {
@@ -622,14 +559,11 @@ export async function PATCH(
       );
     }
     console.error('Error updating room:', error);
+    reportFailure('api/admin/rooms/[id]', 'Error updating room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
     );
-  } finally {
-    // Anyone inside who may no longer enter leaves now. A save that failed leaves the old rule, which turns nobody away.
-    if (closingRoomId) await turnAwayThoseInside({ id: closingRoomId });
-    if (openedRoomId) await tellGameRoomRule(openedRoomId);
   }
 }
 
@@ -739,6 +673,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error deleting room:', error);
+    reportFailure('api/admin/rooms/[id]', 'Error deleting room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

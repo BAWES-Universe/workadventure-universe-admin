@@ -3,7 +3,6 @@ import { has, type PermissionKey } from '@/lib/permissions';
 import { ADMIN_KEY, worldAccessFor } from '@/lib/roles';
 import { verdictFor, type RuleBits } from '@/lib/bot-rules';
 import { canSeeRoom } from '@/lib/room-visibility';
-import { roomsOpenByRole } from '@/lib/room-entry';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { bansCoveringWorld } from '@/lib/moderation';
@@ -193,9 +192,7 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
       accessRules: { select: { roleId: true, userId: true, allow: true, deny: true } },
       room: {
         select: {
-          id: true,
           isPublic: true,
-          enterRoleIds: true,
           world: {
             select: { id: true, isPublic: true, universeId: true, universe: { select: { isPublic: true, ownerId: true } } },
           },
@@ -316,7 +313,6 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
 
   // A visiting Brick has no rules of its own here: the roles of the place decide, like any bot that has none
   const rules = visitor ? [] : (bot.accessRules ?? []);
-  const openByRole = await roomsOpenByRole(user?.id, [place]);
   const roleIds = new Set(roles.map((role) => role.id));
   const personRule = user ? (rules.find((rule) => rule.userId === user.id) ?? null) : null;
   const roleRules = rules.filter((rule) => rule.roleId && roleIds.has(rule.roleId));
@@ -337,7 +333,6 @@ export async function checkBotAccess(request: BotAccessRequest): Promise<BotAcce
         place,
         user ? { id: user.id, isSuperAdmin: superAdmin } : null,
         new Set(membership ? [world.id] : []),
-        openByRole,
       ),
     });
   const passes = !visitor && !!user && (bot.createdById === user.id || world.universe.ownerId === user.id || superAdmin);

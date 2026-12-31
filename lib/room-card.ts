@@ -2,7 +2,6 @@ import { prisma } from '@/lib/db';
 import type { SessionUser } from '@/lib/auth-session';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { bansCoveringWorld } from '@/lib/moderation';
-import { roomsOpenByRole } from '@/lib/room-entry';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { validWamSegment } from '@/lib/map-storage';
 import { configuredPlayUrl, roomWamAddresses } from '@/lib/room-wam';
@@ -89,7 +88,6 @@ export async function findRoomCard(
       id: true,
       name: true,
       isPublic: true,
-      enterRoleIds: true,
       mapUrl: true,
       wamUrl: true,
       templateMap: { select: { previewImageUrl: true, mapUrl: true } },
@@ -107,7 +105,7 @@ export async function findRoomCard(
   if (!room) return null;
 
   const memberWorldIds = viewer ? await memberWorldIdsOf(viewer.id, [room.world.id]) : new Set<string>();
-  if (!canSeeRoom(room, viewer, memberWorldIds, await roomsOpenByRole(viewer?.id, [room]))) return null;
+  if (!canSeeRoom(room, viewer, memberWorldIds)) return null;
 
   const who = [...(viewer ? [{ userId: viewer.id }] : []), ...(ipAddress ? [{ ipAddress }] : [])];
   if (who.length) {

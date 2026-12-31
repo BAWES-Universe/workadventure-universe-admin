@@ -3,6 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { LimitsRefused, getServerLimits, saveServerLimits } from '@/lib/bot-limits';
 import { checkServerLimits } from '@/lib/bot-limit-values';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -17,6 +18,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ limits: await getServerLimits() });
   } catch (error) {
     console.error('[BotLimits] Could not list the limits:', error);
+    reportFailure('api/admin/bot-limits', '[BotLimits] Could not list the limits', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -41,6 +43,7 @@ export async function PATCH(request: NextRequest) {
   } catch (error) {
     if (error instanceof LimitsRefused) return NextResponse.json({ error: error.message }, { status: 400 });
     console.error('[BotLimits] Could not save the limits:', error);
+    reportFailure('api/admin/bot-limits', '[BotLimits] Could not save the limits', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

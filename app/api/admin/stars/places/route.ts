@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireSession } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { withoutBanned } from '@/lib/banned';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { hiddenSystemOwnerId } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/admin/stars/places
 // The universes and worlds the current user starred themselves (stars on rooms are /api/admin/stars/rooms), newest first,
@@ -35,9 +35,8 @@ export async function GET(request: NextRequest) {
       }),
       prisma.worldMember.findMany({ where: { userId: user.id }, select: { worldId: true, world: { select: { universeId: true } } } }),
     ]);
-    const current = await withoutBanned(memberships.map((membership) => ({ ...membership, userId: user.id })));
-    const memberWorldIds = new Set(current.map((membership) => membership.worldId));
-    const memberUniverseIds = new Set(current.map((membership) => membership.world.universeId));
+    const memberWorldIds = new Set(memberships.map((membership) => membership.worldId));
+    const memberUniverseIds = new Set(memberships.map((membership) => membership.world.universeId));
 
     const universeFavorites = favorites.filter((favorite) => favorite.worldId === null && favorite.universe);
     const worldFavorites = favorites.filter((favorite) => favorite.worldId !== null && favorite.world);
@@ -95,6 +94,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching starred places:', error);
+    reportFailure('api/admin/stars/places', 'Error fetching starred places', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

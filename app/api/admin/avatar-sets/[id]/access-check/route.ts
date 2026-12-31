@@ -7,6 +7,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { requireSuperAdminSession } from '@/lib/auth'
+import { reportFailure } from '@/lib/report-failure';
 
 type Params = { params: Promise<{ id: string }> }
 
@@ -19,6 +20,7 @@ export async function GET(req: NextRequest, { params }: Params) {
     if (message === 'Unauthorized') return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     if (message === 'Forbidden') return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
     console.error('Error checking super admin for avatar-set access check:', error)
+    reportFailure('api/admin/avatar-sets/[id]/access-check', 'Error checking super admin for avatar-set access check', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
   const { searchParams } = new URL(req.url)

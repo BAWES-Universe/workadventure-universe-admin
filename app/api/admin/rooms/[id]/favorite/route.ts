@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireSession } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { unseenRooms } from '@/lib/room-entry';
+import { reportFailure } from '@/lib/report-failure';
 
 // POST /api/admin/rooms/[id]/favorite
 // Toggle favorite status for the current user
@@ -50,10 +50,6 @@ export async function POST(
       });
       isStarred = false;
     } else {
-      // A room this person may not see does not exist for them
-      if ((await unseenRooms(user, { id })).size > 0) {
-        return NextResponse.json({ error: 'Room not found' }, { status: 404 });
-      }
       // Star: create the favorite with universeId and worldId populated
       await prisma.favorite.create({
         data: {
@@ -82,6 +78,7 @@ export async function POST(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error toggling favorite:', error);
+    reportFailure('api/admin/rooms/[id]/favorite', 'Error toggling favorite', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

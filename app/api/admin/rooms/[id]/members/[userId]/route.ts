@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { accessDetailFor, forbiddenResponse, getViewer, unauthorizedResponse } from '@/lib/access-scope';
 import { accessFor, worldsAllowing } from '@/lib/role-access';
+import { reportFailure } from '@/lib/report-failure';
 
 export const dynamic = 'force-dynamic';
 
@@ -54,6 +55,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error('Error fetching room membership:', error);
+    reportFailure('api/admin/rooms/[id]/members/[userId]', 'Error fetching room membership', error);
     return NextResponse.json({ error: 'Failed to fetch membership' }, { status: 500 });
   }
 }

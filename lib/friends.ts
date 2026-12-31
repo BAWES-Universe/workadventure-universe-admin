@@ -1,7 +1,9 @@
 import { Prisma } from '@prisma/client';
-import { unseenRoomsOfAccount } from '@/lib/room-entry';
 import { prisma } from './db';
+import { effectiveRules, parseHouseRules, placesAt, reach, strictest } from './house-rules';
+import { fetchPresenceSnapshot } from './live-presence';
 import { notifyFriendAccepted, notifyFriendRequest } from './push-messages';
+import { lockAccounts, metWith } from './people-met';
 import { parsePlayUri } from './utils';
 import { wokaTexturesForMany } from './woka-avatar';
 import { visibleStamps } from './passport';
@@ -341,6 +343,8 @@ export interface FriendsList {
     name: string | null;
     characterTextures: WokaLayers;
     sharedWorld: string | null;
+    /** The room of your latest bubble with them and when, or null when you haven't shared one. */
+    met: { room: string; at: string } | null;
     requestedAt: string;
     /** What they wrote with the request, in their own words; null without any. */
     reason: string | null;
@@ -381,7 +385,13 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   const friendIds = friendRows.map((row) => otherId(me.id, row));
   const settings = await loadPeopleSettingsFor(friendIds);
   const lastSeen = await lastRoomEntries(friendIds.filter((id) => settings.get(id)?.friendsSeeLocation !== false));
-  const shared = await shownSharedWorlds(me.id, incomingRows.map((row) => otherId(me.id, row)));
+  const incomingIds = incomingRows.map((row) => otherId(me.id, row));
+  const shared = await shownSharedWorlds(me.id, incomingIds);
+  // An extra line on a request: without it, the list still loads.
+  const met = await metRooms(me.id, incomingIds).catch((error) => {
+    console.error('[Friends] Where requesters were met could not be read:', error);
+    return new Map<string, { room: string; at: string }>();
+  });
   // Never fails the list: someone without a Woka here is drawn with the game's default one.
   const drawn = rows.filter((row) => relationshipFor(me.id, row) !== 'blocked_by_me' && relationshipFor(me.id, row) !== 'blocked_by_them');
   const drawnIds = [...new Set([...drawn.map((row) => otherId(me.id, row)), ...held.map((one) => one.toId)])];
@@ -420,6 +430,7 @@ export async function listFriends(me: Account): Promise<FriendsList> {
         name: user.name,
         characterTextures: wokas.get(id) ?? [],
         sharedWorld: shared.get(id) ?? null,
+        met: met.get(id) ?? null,
         requestedAt: row.createdAt.toISOString(),
         reason: row.reason ?? null,
       });
@@ -446,6 +457,18 @@ export async function listFriends(me: Account): Promise<FriendsList> {
   return list;
 }
 
+/** For each of `otherIds` that `meId` has met in a room that still exists: its name and when. */
+async function metRooms(meId: string, otherIds: string[]): Promise<Map<string, { room: string; at: string }>> {
+  const met = await metWith(meId, otherIds);
+  const places = await placeNames([...met.values()].slice(0, MAX_PLACES).map((entry) => entry.playUri));
+  const result = new Map<string, { room: string; at: string }>();
+  for (const [id, entry] of met) {
+    const room = places[entry.playUri]?.room;
+    if (room) result.set(id, { room, at: entry.metAt.toISOString() });
+  }
+  return result;
+}
+
 /** Each user's latest room entry. */
 async function lastRoomEntries(userIds: string[]): Promise<Map<string, Date>> {
   const result = new Map<string, Date>();
@@ -465,15 +488,14 @@ export interface PlaceNames {
   universe: string;
   world: string;
   room: string;
-  /** The person asked for may not go in: the game then says nothing of the place. */
-  restricted?: true;
+  /** House rules there: rings are off (a quiet room). */
+  quiet?: true;
+  /** House rules there: someone inside shows as in the world, never the room. */
+  hideRoomName?: true;
 }
 
-/**
- * Display names for room links, for showing where friends are. Unknown or malformed links map to null.
- * `viewerUuid` is who will be shown them; with nobody named, a room open to chosen roles only is kept from all.
- */
-export async function placeNames(playUris: string[], viewerUuid?: string): Promise<Record<string, PlaceNames | null>> {
+/** Display names for room links, for showing where friends are. Unknown or malformed links map to null. */
+export async function placeNames(playUris: string[]): Promise<Record<string, PlaceNames | null>> {
   const result: Record<string, PlaceNames | null> = {};
   const slugs = new Map<string, { universe: string; world: string; room: string }>();
   for (const playUri of new Set(playUris)) {
@@ -494,24 +516,54 @@ export async function placeNames(playUris: string[], viewerUuid?: string): Promi
         world: { slug: world, universe: { slug: universe } },
       })),
     },
-    select: { id: true, slug: true, name: true, isPublic: true, world: { select: { slug: true, name: true, isPublic: true, universe: { select: { slug: true, name: true, isPublic: true } } } } },
+    select: {
+      slug: true,
+      name: true,
+      houseRules: true,
+      world: { select: { slug: true, name: true, houseRules: true, universe: { select: { slug: true, name: true, houseRules: true } } } },
+    },
   });
-  // A room that is not public is named only to somebody who may go in
-  const closed = rooms.filter((room) => !room.isPublic || !room.world.isPublic || !room.world.universe.isPublic).map((room) => room.id);
-  const viewer = viewerUuid && closed.length > 0 ? await findAccount(viewerUuid) : null;
-  const kept = viewer
-    ? await unseenRoomsOfAccount(viewer.id, { id: { in: closed } }, { editorsPass: false })
-    : new Set(closed);
   for (const [playUri, wanted] of slugs) {
     const found = rooms.find((room) =>
       room.slug === wanted.room && room.world.slug === wanted.world && room.world.universe.slug === wanted.universe);
     if (!found) continue;
-    // A room kept from the viewer says nothing of where it is: not its world or universe either
-    result[playUri] = kept.has(found.id)
-      ? { universe: '', world: '', room: 'Private room', restricted: true }
-      : { universe: found.world.universe.name, world: found.world.name, room: found.name };
+    const rules = strictest(...[found.world.universe, found.world, found].map((place) => parseHouseRules(place.houseRules)));
+    result[playUri] = {
+      universe: found.world.universe.name,
+      world: found.world.name,
+      room: found.name,
+      ...(rules.rings === 'off' ? { quiet: true as const } : {}),
+      ...(rules.hideRoomName ? { hideRoomName: true as const } : {}),
+    };
   }
   return result;
+}
+
+/**
+ * The rooms each of these players has a tab in right now, as the game says: what decides which house rules hold for
+ * them. Nobody is listed when the game can't say (or for someone who is offline): they are inside no place then.
+ */
+async function roomsOfPeople(uuids: string[]): Promise<Map<string, string[]>> {
+  const snapshot = await fetchPresenceSnapshot();
+  const wanted = new Set(uuids);
+  return new Map(
+    (snapshot?.users ?? [])
+      .filter((user) => wanted.has(user.uuid))
+      .map((user) => [user.uuid, user.sessions.map((session) => session.playUri)]),
+  );
+}
+
+/**
+ * Of these players, the ones the house rules where they are now keep a request from `meId` away from: only members of
+ * the place may send one, or nobody.
+ */
+export async function keptOutByHouseRules(meId: string, uuids: string[]): Promise<Set<string>> {
+  const rooms = await roomsOfPeople(uuids);
+  const kept = new Set<string>();
+  for (const [uuid, playUris] of rooms) {
+    if ((await reach('friendRequests', meId, playUris)) !== 'ok') kept.add(uuid);
+  }
+  return kept;
 }
 
 /** Applies `action` from `me` towards `target` and returns how the pair looks afterwards. `choice`: see chooseEveryday. */
@@ -523,6 +575,9 @@ export async function applyFriendAction(
   choice: EverydayChoice = {},
 ): Promise<Relationship> {
   if (me.id === target.id) throw new FriendsError('cannot_friend_yourself', 400);
+  // Read before the pair is held: it asks the game who is where, and no transaction waits on that
+  const keptOut = action === 'request' && (await keptOutByHouseRules(me.id, [target.uuid])).has(target.uuid);
+  const blocking = action === 'block' || action === 'block_requests';
   // Sent only once the change is kept
   const notices: (() => void)[] = [];
   // One change at a time for a pair: what one reads, a cancel, an accept or a Block of the other side cannot change under it
@@ -531,7 +586,11 @@ export async function applyFriendAction(
       notices.length = 0;
       const { user1Id, user2Id } = orderedPair(me.id, target.id);
       await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`friends:${user1Id}:${user2Id}`}, 0))`;
-      return runAction(db, me, target, action, reason, notices, choice);
+      // A Block holds both accounts before it touches a row, so it never deadlocks with an account deletion
+      if (blocking) {
+        if ((await lockAccounts(db, [me.id, target.id])).size < 2) throw new FriendsError('player_not_found', 404);
+      }
+      return runAction(db, me, target, action, reason, keptOut, notices, choice);
     });
   let result: Relationship;
   try {
@@ -665,14 +724,24 @@ async function hasBlock(blockerId: string, blockedId: string, kind?: BlockKind, 
   return !!(await db.playerBlock.findFirst({ where: { blockerId, blockedId, ...(kind ? { kind } : {}) }, select: { kind: true } }));
 }
 
-/** Why their choice of who may send requests refuses `me`; null when it takes yours. */
-async function requestRefusal(db: Db, me: Account, target: Account): Promise<'not_accepting_requests' | 'no_shared_world' | null> {
+/** Why their choice of who may send requests, or the house rules where they are, refuse `me`; null when yours is taken. */
+async function requestRefusal(
+  db: Db,
+  me: Account,
+  target: Account,
+  keptOut: boolean,
+): Promise<'not_accepting_requests' | 'no_shared_world' | null> {
   const settings = (await loadPeopleSettingsFor([target.id], db)).get(target.id)!;
   if (settings.friendRequestsFrom === 'nobody') return 'not_accepting_requests';
-  if (settings.friendRequestsFrom === 'shared_world' && !(await sharedWorldNames(me.id, [target.id], db)).has(target.id)) {
+  // "People I've met or share a world with"
+  if (
+    settings.friendRequestsFrom === 'shared_world' &&
+    !(await sharedWorldNames(me.id, [target.id], db)).has(target.id) &&
+    !(await metWith(me.id, [target.id], db)).has(target.id)
+  ) {
     return 'no_shared_world';
   }
-  return null;
+  return keptOut ? 'not_accepting_requests' : null;
 }
 
 /** Makes friends on a request of theirs that was held, with their words as the first ones. */
@@ -698,6 +767,8 @@ async function runAction(
   target: Account,
   action: FriendAction,
   reason: string | null,
+  /** The house rules where the target is now keep a request from `me` away. */
+  keptOut: boolean,
   notices: (() => void)[],
   choice: EverydayChoice,
 ): Promise<Relationship> {
@@ -740,7 +811,7 @@ async function runAction(
         // Still blocked, the first words stand, as on a waiting request. Once lifted, the words you send now are the ones that go
         const words = blocked ? held.reason ?? reason : reason ?? held.reason;
         // Their Block is lifted: asking again is what sends it, where they still take requests from you
-        if (!blocked && !(await requestRefusal(db, me, target))) {
+        if (!blocked && !(await requestRefusal(db, me, target, keptOut))) {
           await db.heldFriendRequest.deleteMany({ where: { fromId: me.id, toId: target.id } });
           // With the date you first asked, and quietly where they had said "Not now": it is the same request
           await db.friendship.create({
@@ -760,7 +831,7 @@ async function runAction(
       }
 
       // A blocked sender meets the same rules as anyone, so no answer gives the block away
-      const refusal = await requestRefusal(db, me, target);
+      const refusal = await requestRefusal(db, me, target, keptOut);
       if (refusal) throw new FriendsError(refusal, 403);
       const [open, heldOpen] = await Promise.all([
         db.friendship.count({ where: { requestedById: me.id, status: { in: OPEN_REQUEST } } }),
@@ -1010,10 +1081,19 @@ export async function searchPeople(
   // Never fails the search: someone without a Woka here is drawn with the game's default one.
   const wokas = await wokaTexturesForMany(users.map((user) => user.id)).catch(() => new Map<string, WokaLayers>());
 
+  // A place can turn "Find me by name" off for everyone inside it.
+  const rooms = await roomsOfPeople(users.map((user) => user.uuid));
+  const places = await placesAt([...rooms.values()].flat());
+  const unfindable = (uuid: string) =>
+    (rooms.get(uuid) ?? []).some((playUri) => {
+      const place = places.get(playUri);
+      return !!place && effectiveRules(place).findByName === 'off';
+    });
+
   const results: SearchResult[] = [];
   for (const user of users) {
     const standing = relationshipFor(me.id, rowFor.get(user.id));
-    if (standing === 'blocked_by_me' || standing === 'blocked_by_them' || blocked.has(user.id)) continue;
+    if (standing === 'blocked_by_me' || standing === 'blocked_by_them' || blocked.has(user.id) || unfindable(user.uuid)) continue;
     const relationship = standing !== 'friends' && heldFor.has(user.id) ? 'request_sent' : standing;
     const audience = sharePassportFromRows(user.preferences);
     const mayShowPlaces = audience === 'everyone' || (audience === 'friends' && relationship === 'friends');

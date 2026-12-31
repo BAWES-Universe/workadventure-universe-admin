@@ -2,12 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { memberWorldIdsOf } from '@/lib/access-scope';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { canSeeRoom } from '@/lib/room-visibility';
-import { roomsOpenByRole } from '@/lib/room-entry';
-import { flag } from '@/lib/permissions';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 const ROOM_SELECT = {
   id: true,
@@ -16,7 +14,6 @@ const ROOM_SELECT = {
   description: true,
   mapUrl: true,
   isPublic: true,
-  enterRoleIds: true,
   world: {
     select: {
       id: true,
@@ -36,7 +33,6 @@ type RecentRoomRecord = {
   description: string | null;
   mapUrl: string | null;
   isPublic: boolean;
-  enterRoleIds: string[];
   world: {
     id: string;
     name: string;
@@ -75,7 +71,11 @@ export async function GET(request: NextRequest) {
     const limit = Math.min(20, Math.max(1, parseInt(searchParams.get('limit') || '2', 10) || 2));
     const excludeRoomId = searchParams.get('excludeRoomId');
 
-    const memberWorldIds = viewer ? await memberWorldIdsOf(viewer.id) : new Set<string>();
+    const memberWorldIds = new Set(
+      (viewer ? await prisma.worldMember.findMany({ where: { userId: viewer.id }, select: { worldId: true } }) : []).map(
+        (membership) => membership.worldId,
+      ),
+    );
 
     const recent: {
       roomId: string;
@@ -101,31 +101,12 @@ export async function GET(request: NextRequest) {
     const whose = viewer
       ? Prisma.sql`AND (ra.user_id = ${viewer.id}${viewer.uuid ? Prisma.sql` OR ra.user_uuid = ${viewer.uuid}` : Prisma.empty})`
       : Prisma.empty;
-    // A private room open to chosen roles only asks for one of them (or Admin, or Administrator), as in lib/room-entry.ts.
-    // A banned member counts as no member, as in lib/banned.ts
-    const notBanned = viewer
-      ? Prisma.sql`NOT EXISTS (
-          SELECT 1 FROM bans b
-          WHERE b.user_id = ${viewer.id} AND b.is_active AND (b.expires_at IS NULL OR b.expires_at > (now() AT TIME ZONE 'utc'))
-            AND (b.world_id = w.id OR (b.world_id IS NULL AND (b.universe_id IS NULL OR b.universe_id = u.id)))
-        )`
-      : Prisma.empty;
     const visible =
       viewer && !viewer.isSuperAdmin
         ? Prisma.sql`AND (
-            u.owner_id = ${viewer.id}
-            OR CASE WHEN NOT r.is_public AND COALESCE(cardinality(r.enter_role_ids), 0) > 0 THEN
-              EXISTS (
-                SELECT 1 FROM world_members wm
-                LEFT JOIN roles ro ON ro.universe_id = u.id AND ro.key = ANY(wm.tags)
-                WHERE wm.world_id = w.id AND wm.user_id = ${viewer.id}
-                  AND ('admin' = ANY(wm.tags) OR ro.id = ANY(r.enter_role_ids) OR (ro.permissions & ${flag('ADMINISTRATOR')}::bigint) <> 0)
-              )
-              AND ${notBanned}
-            ELSE
-              (r.is_public AND w.is_public AND u.is_public)
-              OR (EXISTS (SELECT 1 FROM world_members wm WHERE wm.world_id = w.id AND wm.user_id = ${viewer.id}) AND ${notBanned})
-            END
+            (r.is_public AND w.is_public AND u.is_public)
+            OR u.owner_id = ${viewer.id}
+            OR EXISTS (SELECT 1 FROM world_members wm WHERE wm.world_id = w.id AND wm.user_id = ${viewer.id})
           )`
         : Prisma.empty;
     const latest = await prisma.$queryRaw<Array<{ room_id: string; last_at: Date }>>`
@@ -147,7 +128,6 @@ export async function GET(request: NextRequest) {
       ? await prisma.room.findMany({ where: { id: { in: latest.map((row) => row.room_id) } }, select: ROOM_SELECT })
       : [];
     const byId = new Map(records.map((record) => [record.id, record as RecentRoomRecord]));
-    const openByRole = await roomsOpenByRole(viewer?.id, records as RecentRoomRecord[]);
 
     for (const row of latest) {
       const room = byId.get(row.room_id);
@@ -155,7 +135,7 @@ export async function GET(request: NextRequest) {
       // The query applied these already; kept as a guard should the two ever drift apart.
       if (isStartRoom(room) || (hidden && room.world.universe.ownerId === hidden)) continue;
       if (excludeRoomId && room.id === excludeRoomId) continue;
-      if (!isAdminToken && !canSeeRoom(room, viewer, memberWorldIds, openByRole)) continue;
+      if (!isAdminToken && !canSeeRoom(room, viewer, memberWorldIds)) continue;
       recent.push({
         roomId: room.id,
         roomName: room.name,
@@ -176,6 +156,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ rooms: recent });
   } catch (error) {
     console.error('Error fetching recent rooms:', error);
+    reportFailure('api/admin/rooms/recent', 'Error fetching recent rooms', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

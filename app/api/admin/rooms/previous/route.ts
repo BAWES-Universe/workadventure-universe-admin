@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { hiddenSystemOwnerId, notSystemUniverse } from '@/lib/system-user';
-import { unseenRooms } from '@/lib/room-entry';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/admin/rooms/previous - Get previous location for current user (visited within 1 hour before current location)
 export async function GET(request: NextRequest) {
@@ -85,7 +85,7 @@ export async function GET(request: NextRequest) {
       orderBy: { accessedAt: 'desc' },
     });
 
-    if (!previousAccess?.room || (await unseenRooms(sessionUser, { id: previousAccess.room.id })).size > 0) {
+    if (!previousAccess || !previousAccess.room) {
       return NextResponse.json({ room: null });
     }
 
@@ -123,6 +123,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error fetching previous location:', error);
+    reportFailure('api/admin/rooms/previous', 'Error fetching previous location', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

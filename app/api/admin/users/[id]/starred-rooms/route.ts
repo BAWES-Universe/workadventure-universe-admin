@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, isPrivileged, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
-import { roomsOpenByRole, unseenRooms } from '@/lib/room-entry';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
 
@@ -60,15 +59,8 @@ export async function GET(
     // show everything.
     const seesAll = isPrivileged(viewer) || sessionUser?.id === id;
     const memberWorldIds = seesAll || !sessionUser ? new Set<string>() : await memberWorldIdsOf(sessionUser.id);
-    const openByRole = seesAll
-      ? new Set<string>()
-      : await roomsOpenByRole(sessionUser?.id, favorites.flatMap((f) => (f.room ? [f.room] : [])));
-    // A room since closed to you is left out, your own stars included
-    const locked = !isPrivileged(viewer) && sessionUser && favorites.length > 0
-      ? await unseenRooms(sessionUser, { id: { in: favorites.flatMap((f) => (f.room ? [f.room.id] : [])) } })
-      : new Set<string>();
     const visible = favorites.filter(
-      (f) => f.room !== null && !locked.has(f.room.id) && (seesAll || canSeeRoom(f.room, sessionUser, memberWorldIds, openByRole))
+      (f) => f.room !== null && (seesAll || canSeeRoom(f.room, sessionUser, memberWorldIds))
     );
 
     // Get star counts for all rooms in one query

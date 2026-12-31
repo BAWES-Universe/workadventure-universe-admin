@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { z } from 'zod';
+import { reportFailure } from '@/lib/report-failure';
 
 const toolCallSettingSchema = z.object({ showToolCalls: z.boolean() }).strict();
 
@@ -33,6 +34,7 @@ export async function PATCH(
       return NextResponse.json({ error: 'Show app use must be a boolean' }, { status: 400 });
     }
     console.error('Error saving bot tool-call setting:', error);
+    reportFailure('api/admin/bots/[id]', 'Error saving bot tool-call setting', error);
     return NextResponse.json({ error: 'Could not save Show app use' }, { status: 500 });
   }
 }
@@ -207,6 +209,7 @@ export async function GET(
     } catch (aggError) {
       // If aggregation fails, use defaults (only _sum is used below)
       console.error('Error in usage aggregation:', aggError);
+      reportFailure('api/admin/bots/[id]', 'Error in usage aggregation', aggError);
       usageStats = {
         _sum: { apiCalls: null, tokensUsed: null, cost: null, durationSeconds: null },
         _count: { _all: 0 },
@@ -265,6 +268,7 @@ export async function GET(
           };
         } catch (providerError) {
           console.error(`Error processing provider ${providerStat.providerId}:`, providerError);
+          reportFailure('api/admin/bots/[id]', 'Error processing provider …', providerError);
           // Continue with other providers even if one fails
         }
       }
@@ -291,6 +295,7 @@ export async function GET(
       });
     } catch (usageError) {
       console.error('Error fetching usage history:', usageError);
+      reportFailure('api/admin/bots/[id]', 'Error fetching usage history', usageError);
       // Continue with empty usage array
       usage = [];
     }
@@ -315,6 +320,7 @@ export async function GET(
     });
   } catch (error) {
     console.error('Error getting bot details:', error);
+    reportFailure('api/admin/bots/[id]', 'Error getting bot details', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { withoutBanned } from '@/lib/banned';
 import { validateAdminToken } from '@/lib/auth';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { canManageThisBot } from '@/lib/bot-permissions';
@@ -16,8 +15,7 @@ export type Viewer =
   | { kind: 'admin-token' }
   | { kind: 'user'; user: SessionUser };
 
-/** Whether the caller presented ADMIN_API_TOKEN. Never throws. */
-export function hasAdminToken(request: NextRequest): boolean {
+function hasAdminToken(request: NextRequest): boolean {
   try {
     return validateAdminToken(request);
   } catch {
@@ -265,12 +263,12 @@ export async function botContentReadDenied(
   return (await isSomeoneElsesBrick(viewer, botId)) ? forbiddenResponse(headers) : null;
 }
 
-/** The worlds this person is a member of and not banned from, optionally limited to the given worlds. */
+/** The worlds this person is a member of, optionally limited to the given worlds. */
 export async function memberWorldIdsOf(userId: string, worldIds?: string[]): Promise<Set<string>> {
   if (worldIds && worldIds.length === 0) return new Set();
   const rows = await prisma.worldMember.findMany({
     where: { userId, ...(worldIds ? { worldId: { in: worldIds } } : {}) },
-    select: { worldId: true, world: { select: { universeId: true } } },
+    select: { worldId: true },
   });
-  return new Set((await withoutBanned(rows.map((row) => ({ ...row, userId })))).map((row) => row.worldId));
+  return new Set(rows.map((row) => row.worldId));
 }

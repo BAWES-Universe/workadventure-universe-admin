@@ -27,15 +27,6 @@ async function asSuperAdmin(request: NextRequest) {
 
 const refuse = () => NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
 
-// The grant has committed. Waiting items can still run at their next due time if the immediate wake fails.
-async function wakeAfterGrant(id: string) {
-  try {
-    await wakeWaitingItems(id);
-  } catch {
-    console.error('[ExtraUsage] Could not wake waiting items after saving extra usage.');
-  }
-}
-
 const endsAtOf = (value: unknown, now: Date): Date | null => {
   if (typeof value !== 'string') return null;
   const date = new Date(value);
@@ -141,7 +132,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: outcome.status === 404 ? 'Person not found' : 'endsAt must be a date in the future, within a year' }, { status: outcome.status });
     }
     const { recorded } = outcome;
-    await wakeAfterGrant(id);
+    await wakeWaitingItems(id);
     return NextResponse.json({ recorded, usage: await personUsage(id, new Date(), admin.id) }, { status: recorded ? 201 : 200 });
   } catch (error) {
     // Something is saved under this key, with other figures than these (changed since, most likely): not a refusal, so the sheet
@@ -203,7 +194,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     } else {
       return NextResponse.json({ error: 'action must be change, end or billed' }, { status: 400 });
     }
-    if (body.action === 'change') await wakeAfterGrant(id);
+    if (body.action === 'change') await wakeWaitingItems(id);
     return NextResponse.json({ usage: await personUsage(id, new Date(), viewer.id) });
   } catch (error) {
     if (error instanceof GrantRefused) return NextResponse.json({ error: error.message }, { status: 400 });

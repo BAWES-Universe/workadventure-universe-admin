@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { withoutBanned } from '@/lib/banned';
 import { reserveRoomAddress, RoomAddressError } from '@/lib/room-wam';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 const createRoomSchema = z.object({
   worldId: z.string().uuid(),
@@ -87,9 +87,9 @@ export async function GET(request: NextRequest) {
               has: 'admin',
             },
           },
-          select: { worldId: true, world: { select: { universeId: true } } },
+          select: { worldId: true },
         });
-        const adminWorldIds = (await withoutBanned(adminWorlds.map((w) => ({ ...w, userId })))).map((w) => w.worldId);
+        const adminWorldIds = adminWorlds.map((w: { worldId: string }) => w.worldId);
         
         const accessibleWorlds = await prisma.world.findMany({
           where: {
@@ -237,8 +237,7 @@ export async function GET(request: NextRequest) {
     }
     
     return NextResponse.json({
-      // Which roles open a room is for the people who set it (they read it from the room), hidden roles included
-      rooms: rooms.map(({ enterRoleIds: _enterRoleIds, ...room }) => room),
+      rooms,
       pagination: {
         page,
         limit,
@@ -251,6 +250,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching rooms:', error);
+    reportFailure('api/admin/rooms', 'Error fetching rooms', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -444,6 +444,7 @@ export async function POST(request: NextRequest) {
       );
     }
     console.error('Error creating room:', error);
+    reportFailure('api/admin/rooms', 'Error creating room', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
