@@ -26,6 +26,9 @@ export interface ArtifactFiles {
   urlFor(key: string): string;
 }
 
+/** The bucket answered that there is no such file, as opposed to not answering, or failing. */
+export const isNoSuchFile = (error: unknown): boolean => ['NoSuchKey', 'NotFound'].includes((error as { name?: unknown } | null)?.name as string);
+
 let client: S3Client | null = null;
 
 function config() {
