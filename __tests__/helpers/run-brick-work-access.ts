@@ -88,6 +88,18 @@ async function checks(db: PrismaClient) {
     await db.brickVisit.delete({ where: { botId } });
 
     const where = { botId_userId: { botId, userId: other } };
+    await db.brickMember.create({ data: { botId, userId: other, part: 'uses', state: 'invited' } });
+    assert.deepEqual(await pair(), expected, 'someone only asked to join cannot reach it yet');
+    await db.brickMember.update({ where, data: { state: 'joined' } });
+    assert.equal(await pair(), null, 'shared with a teammate');
+    assert.equal(await canNotify(), botId === to);
+    await db.brickMember.delete({ where });
+
+    await db.brickTeam.create({ data: { botId, universeId: 'place' } });
+    assert.equal(await pair(), null, 'shared with everyone in a universe');
+    await db.brickTeam.delete({ where: { botId_universeId: { botId, universeId: 'place' } } });
+    assert.deepEqual(await pair(), expected);
+
     await db.brickMet.create({ data: { botId, userId: other, lastMetAt: new Date(), metAt: old } });
     assert.equal(await pair(), null, 'recent meeting');
     await db.brickMet.update({ where, data: { lastMetAt: old } });
@@ -107,6 +119,7 @@ async function locks(db: PrismaClient, url: string) {
   const old = new Date('2000-01-01T00:00:00Z');
   await db.brickVisit.create({ data: { botId: 'build', userId: 'maker', seenAt: old } });
   await db.brickMet.create({ data: { botId: 'mock', userId: 'visitor', dmAt: old, revokedAt: old } });
+  await db.brickMember.create({ data: { botId: 'mock', userId: 'visitor', part: 'uses', state: 'left' } });
   const other = new Client({ connectionString: url });
   const reads = [
     "SELECT id FROM users WHERE id = 'maker' FOR NO KEY UPDATE NOWAIT",
@@ -114,6 +127,7 @@ async function locks(db: PrismaClient, url: string) {
     "SELECT id FROM bots WHERE id = 'mock' FOR KEY SHARE NOWAIT",
     "SELECT bot_id FROM brick_visits WHERE bot_id = 'build' FOR NO KEY UPDATE NOWAIT",
     "SELECT bot_id FROM brick_met WHERE bot_id = 'mock' FOR NO KEY UPDATE NOWAIT",
+    "SELECT bot_id FROM brick_members WHERE bot_id = 'mock' FOR NO KEY UPDATE NOWAIT",
   ];
   await other.connect();
   try {
