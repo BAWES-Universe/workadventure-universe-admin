@@ -33,7 +33,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 }
 
 /**
- * PUT /api/bricks/:id/template/discover  { on?, shelf? }
+ * PUT /api/bricks/:id/template/discover  { on?, shelf?, second?, tags? }
  * The owner's "On Discover" setting and shelf for the Brick's template. `shelf` is "auto" (Universe chooses), "none" (New only) or a shelf id.
  * Turning it on sends nothing anywhere: the version shared with everyone now becomes a candidate and waits as Checking. Sharing a new
  * version takes the old listing off at once.

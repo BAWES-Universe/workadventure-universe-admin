@@ -118,6 +118,52 @@ it('tells the model what each category is, and keeps the name of one it has no l
   expect(send).toHaveBeenCalledTimes(1);
 });
 
+const categories = { shelves: ['a', 'b'], shelfNames: [{ id: 'a', slug: 'tools', labelEn: 'Tools', labelAr: 'أدوات' }, { id: 'b', slug: 'money', labelEn: 'Money', labelAr: 'المال' }] };
+const split = (shelf: Record<string, number>, tags: Record<string, Record<string, number>> = {}) => reply({ answers: {
+  ...answers(),
+  shelf: { type: 'choice', choice: 'a', probabilities: shelf },
+  ...Object.fromEntries(Object.entries(tags).map(([group, probabilities]) => ['tags:' + group, { type: 'choice', choice: Object.keys(probabilities)[0], probabilities }])),
+} });
+
+it('asks for tags in the same call, and takes a second category only when the work is split between two', async () => {
+  const { run } = await live();
+  send.mockImplementation(async () => split(
+    { a: 0.55, b: 0.35, none: 0.1 },
+    { doing: { calculator: 0.7, planner: 0.26, none: 0.04 }, life: { none: 0.8, shopping: 0.2 }, learning: { math: 0.45, none: 0.55 } },
+  ));
+  expect(await run(input(categories))).toMatchObject({ shelf: { choice: 'a' }, second: 'b', tags: ['calculator', 'math', 'planner'] });
+  expect(send).toHaveBeenCalledTimes(1);
+  const { questions } = JSON.parse(send.mock.calls[0][1].body);
+  expect(Object.keys(questions)).toEqual(['verdict', 'shelf', 'tags:play', 'tags:who-and-how', 'tags:learning', 'tags:doing', 'tags:making', 'tags:life']);
+  expect(questions['tags:doing'].criteria).toMatchObject({ none: expect.any(String), calculator: 'Calculator' });
+
+  // A clear work has one category, and a doubt about the category leaves both out
+  send.mockImplementation(async () => split({ a: 0.95, b: 0.03, none: 0.02 }));
+  const clear = await run(input(categories));
+  expect(clear.shelf.choice).toBe('a');
+  expect([clear.second, clear.tags]).toEqual([undefined, undefined]);
+  send.mockImplementation(async () => split({ a: 0.3, b: 0.25, none: 0.45 }));
+  const unsure = await run(input(categories));
+  expect([unsure.status, unsure.shelf.choice, unsure.second]).toEqual(['answered', null, undefined]);
+});
+
+it('asks no tags of a picture check', async () => {
+  const { run } = await live();
+  await run(picture);
+  expect(Object.keys(JSON.parse(send.mock.calls[0][1].body).questions)).toEqual(['verdict', 'shelf']);
+});
+
+it('reads a chat model’s second category and tags, and drops a badly shaped one without failing the check', async () => {
+  read.mockResolvedValue(deepseek);
+  const { run } = await live('structured-chat', 'deepseek-flash');
+  const base = { policy: 'pass', confidence: 0.9, shelf: { id: 'a', confidence: 1 }, coverage: { text: 'full', image: 'none' } };
+  send.mockImplementation(async () => chat({ ...base, second: { id: 'b', confidence: 0.8 }, tags: ['calculator', 'made-up', 'calculator', 7] }));
+  expect(await run(input(categories))).toMatchObject({ status: 'answered', second: 'b', tags: ['calculator'] });
+  send.mockImplementation(async () => chat({ ...base, second: 'b', tags: 'calculator' }));
+  const odd = await run(input(categories));
+  expect([odd.status, odd.shelf.choice, odd.second, odd.tags]).toEqual(['answered', 'a', undefined, undefined]);
+});
+
 it('sends pictures as data only, and refuses a model that cannot read them', async () => {
   const { run } = await live();
   expect(await run(picture)).toMatchObject({ status: 'answered' });

@@ -25,6 +25,9 @@ Nothing on the page needs doing once a model is in use.
   second model, where one was chosen, is still asked and can refuse.
 - **Refused.** The maker is told which kind it is: a scam, hateful or harassing, extreme violence or sexual content. Ordinary violence in games and stories is fine (31 Dec 2026). The kinds are asked in
   the same one question, and how sure the model is that a page is bad at all is their sum, so doubt about which kind does not let it through.
+- **Categories and tags.** The same call also asks which of the twenty categories the work is, and six short questions for tags (one per group). A main category is
+  taken at 35% or more; a second only when the model gave another category 20% or more; up to five tags. Anything unsure is left out and the work still lists. The
+  maker can change all three, and what they chose stands through later checks. These thresholds have not been measured against a real model yet.
 - **Slow or down.** A page waits and is tried again. A Brick asks the speaker.
 - **Wrong.** Once a day each model in use is asked the made-up test set again (`lib/decisions/health.ts`), which costs a test's worth. One that
   would now get a bad item through, on two runs an hour apart, is left alone until a later run passes: community pages wait, and a Brick asks
