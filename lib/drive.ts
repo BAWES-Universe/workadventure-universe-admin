@@ -255,12 +255,18 @@ async function lookAtComputers(userId: string): Promise<{ found: Leftovers; read
   });
   const names = new Map(bricks.map((brick) => [brick.id, brick.name]));
   const found: Leftovers = { bytes: 0, looking: false, bricks: [] };
-  for (const { botId } of computers) {
-    // One saved copy that cannot be read hides only its own leftovers, never the rest of what can be cleared
-    const read = await readCopy(botId, LOOK_MS, userId).catch((error) => {
-      Sentry.captureException(error, { tags: { area: 'drive', step: 'leftovers' } });
-      return null;
-    });
+  // Looked at all together: one after another, every copy still being read held the whole answer LOOK_MS longer
+  const looked = await Promise.all(
+    computers.map(async ({ botId }) => ({
+      botId,
+      // One saved copy that cannot be read hides only its own leftovers, never the rest of what can be cleared
+      read: await readCopy(botId, LOOK_MS, userId).catch((error) => {
+        Sentry.captureException(error, { tags: { area: 'drive', step: 'leftovers' } });
+        return null;
+      }),
+    })),
+  );
+  for (const { botId, read } of looked) {
     if (!read) continue;
     if (read.state === 'preparing') {
       found.looking = true;
