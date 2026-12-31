@@ -112,6 +112,8 @@ model User {
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
   brickTeamsAdded    BrickTeam[]   @relation("BrickTeamAddedBy")
+  showcaseEntries ShowcaseEntry[]
+
   @@map("users")
   // Drive space given to this person above the server's amount, in GB. Null: the server's.
   driveGb Int? @map("drive_gb")
@@ -601,6 +603,8 @@ model Universe {
   ownershipOffer OwnershipOffer?
 
   brickTeams BrickTeam[]
+  showcase    Showcase?
+
   @@map("universes")
 }
 
@@ -5579,7 +5583,7 @@ model DiscoverEvent {
   id        String   @id @default(uuid())
   itemId    String?  @map("item_id")
   listingId String?  @map("listing_id")
-  // listing | shelf | lock | shelf_record | setting | hold
+  // listing | shelf | lock | shelf_record | setting | hold | showcase_offer (counted against the hourly limit)
   kind      String   @db.VarChar(20)
   // The person who did it; null when Orbit did it by itself
   actorId   String?  @map("actor_id")
@@ -5587,6 +5591,7 @@ model DiscoverEvent {
   createdAt DateTime @default(now()) @map("created_at")
 
   @@index([itemId, createdAt])
+  @@index([actorId, kind, createdAt])
   @@map("discover_events")
 }
 
@@ -6160,4 +6165,77 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
+}
+
+// The Showcase of a universe: one public page of work its makers offered and an organiser added (lib/showcase.ts).
+// It points to the maker's own artifact or Brick template, never to a Library team copy, and shows only the version live on Discover.
+model Showcase {
+  universeId String    @id @map("universe_id")
+  intro      String    @default("") @db.VarChar(280)
+  // Set when an organiser closed it, or its universe turned private (a trigger); cleared when an organiser opens it again
+  closedAt   DateTime? @map("closed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  universe    Universe             @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  collections ShowcaseCollection[]
+  entries     ShowcaseEntry[]
+
+  @@map("showcases")
+}
+
+model ShowcaseCollection {
+  id         String   @id @default(uuid())
+  universeId String   @map("universe_id")
+  title      String   @db.VarChar(120)
+  intro      String   @default("") @db.VarChar(280)
+  // anyone | members (who may see it; only "anyone" is written yet)
+  audience   String   @default("anyone") @db.VarChar(10)
+  position   Int
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  showcase Showcase                 @relation(fields: [universeId], references: [universeId], onDelete: Cascade)
+  items    ShowcaseCollectionItem[]
+  offers   ShowcaseEntry[]
+
+  @@index([universeId, position])
+  @@map("showcase_collections")
+}
+
+// One work in one Showcase. In it when addedAt is set; offer "waiting" is the maker asking for it to be added (to the Showcase, or to
+// the collection named), "declined" is an organiser's "No thanks" the maker has not dismissed. audience is what the maker agreed to.
+model ShowcaseEntry {
+  id                String    @id @default(uuid())
+  universeId        String    @map("universe_id")
+  kind              String    @db.VarChar(20)
+  subjectId         String    @map("subject_id")
+  makerId           String    @map("maker_id")
+  audience          String    @default("anyone") @db.VarChar(10)
+  addedAt           DateTime? @map("added_at")
+  position          Int       @default(0)
+  offer             String?   @db.VarChar(10)
+  offerCollectionId String?   @map("offer_collection_id")
+  offeredAt         DateTime  @default(now()) @map("offered_at")
+
+  showcase        Showcase                 @relation(fields: [universeId], references: [universeId], onDelete: Cascade)
+  maker           User                     @relation(fields: [makerId], references: [id], onDelete: Cascade)
+  offerCollection ShowcaseCollection?      @relation(fields: [offerCollectionId], references: [id], onDelete: SetNull)
+  items           ShowcaseCollectionItem[]
+
+  @@unique([universeId, kind, subjectId])
+  @@index([makerId])
+  @@index([offerCollectionId])
+  @@map("showcase_entries")
+}
+
+model ShowcaseCollectionItem {
+  collectionId String @map("collection_id")
+  entryId      String @map("entry_id")
+  position     Int
+
+  collection ShowcaseCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  entry      ShowcaseEntry      @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  @@id([collectionId, entryId])
+  @@index([entryId])
+  @@map("showcase_collection_items")
 }
