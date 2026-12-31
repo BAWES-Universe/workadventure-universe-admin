@@ -97,6 +97,13 @@ describe('the secret check of the look before sharing', () => {
 });
 
 describe('the secret check on code, and on very large text', () => {
+  it('asked only for secrets, answers with the first one and looks for nothing else', () => {
+    expect(findInText('a@b.co '.repeat(20), 'published', { secretsOnly: true })).toEqual([]);
+    const found = findInText('a@b.co password: Zx9qLm4TvB7n and sk-proj-abcdefghijklmnopqrstuvwxyz123456', 'published', { secretsOnly: true });
+    expect(found).toHaveLength(1);
+    expect(found[0].kind).toBe('secret');
+  });
+
   const code = (text: string) => findInText(text, 'published', { code: true }).filter((finding) => finding.kind === 'secret').map((finding) => finding.what);
 
   it('takes a name set to something worked out for code, not a key', () => {

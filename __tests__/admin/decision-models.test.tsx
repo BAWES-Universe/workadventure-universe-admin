@@ -62,7 +62,7 @@ describe('the Automatic checks section', () => {
     const pages = await screen.findByTestId('decision-job-community');
     expect(pages.getAttribute('href')).toBe('/admin/checks/community');
     expect(pages.textContent).toContain('Is this page fine to show everyone?');
-    expect(pages.textContent).toContain('38 today. 3 were unsure, so they were not listed');
+    expect(pages.textContent).toContain('38 today. 3 were unsure and passed');
     expect(pages.textContent).toContain('Working');
     const voice = screen.getByTestId('decision-job-voice');
     expect(voice.textContent).toContain('Is this meant for the Brick?');

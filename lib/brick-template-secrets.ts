@@ -168,11 +168,12 @@ function sampleOf(match: string): string {
  * What looks like a secret or a personal detail in one piece of text; the caller names the part it came from. With `code`, the
  * text is a program: a name like "token" set to something worked out is not a key, only a quoted value is.
  */
-export function findInText(text: string | null | undefined, where: string, { code = false, open = '' }: { code?: boolean; /** What the program is already in where `text` starts. */ open?: Lexical } = {}): Finding[] {
+export function findInText(text: string | null | undefined, where: string, { code = false, open = '', secretsOnly = false }: { code?: boolean; /** What the program is already in where `text` starts. */ open?: Lexical; /** Stop at the first secret and look for nothing else: for a caller that only asks whether there is one. */ secretsOnly?: boolean } = {}): Finding[] {
   if (!text) return [];
   const found: Finding[] = [];
   const taken: [number, number][] = [];
   for (const { kind, what, pattern, accept } of PATTERNS) {
+    if (secretsOnly && kind !== 'secret') continue;
     pattern.lastIndex = 0;
     const written = writtenThrough(text, open);
     for (const match of text.matchAll(pattern)) {
@@ -185,6 +186,7 @@ export function findInText(text: string | null | undefined, where: string, { cod
       if (taken.some(([from, to]) => start < to && from < end)) continue;
       taken.push([start, end]);
       found.push({ kind, where, what, sample: sampleOf(match[0]) });
+      if (secretsOnly) return found;
     }
   }
   return found;
