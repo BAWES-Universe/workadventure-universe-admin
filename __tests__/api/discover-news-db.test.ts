@@ -144,7 +144,8 @@ run('A Brick’s good news about its person’s work', () => {
     await openedBy(id, fans);
     // Opened today: in no row yet, so the star first
     const [first] = await mine(noon(0));
-    expect(first).toMatchObject({ news: 'people', title: 'Big one', count: 27 });
+    expect(first).toMatchObject({ news: 'people', title: 'Big one', count: 25 });
+    expect(first).not.toHaveProperty('copies');
     await newsTold(first.id);
     // The smaller milestone went with the bigger one, and this week is used up
     expect(await mine(noon(1))).toEqual([]);
@@ -153,6 +154,54 @@ run('A Brick’s good news about its person’s work', () => {
     expect(['first_star', 'trending']).toContain(next.news);
     expect(await prisma.discoverNews.count({ where: { subjectId: id, news: { in: ['people_25', 'people_5'] }, toldAt: { not: null } } })).toBe(2);
     expect(await prisma.discoverNews.count({ where: { subjectId: quiet } })).toBe(0);
+  });
+
+  it('drops a first star that would come too late, and says nothing of a Trending that has passed', async () => {
+    const id = await page('Loved one');
+    const fans = await crowd(5);
+    for (const fan of fans) await star(id, fan.id);
+    const got = await mine(noon(1));
+    expect(got.map((one) => one.news)).not.toContain('first_star');
+    expect(await prisma.discoverNews.findFirstOrThrow({ where: { subjectId: id, news: 'first_star' } })).toMatchObject({ toldAt: expect.any(Date), claimedAt: new Date(0) });
+    // A Trending message never confirmed, asked for again once the work has left the row
+    await prisma.discoverNews.deleteMany({ where: { userId: maker.id } });
+    const passed = await prisma.discoverNews.create({
+      data: { id: randomUUID(), userId: maker.id, kind: 'artifact', subjectId: id, news: 'trending', claimedAt: noon(19) },
+    });
+    expect(await mine(noon(20))).toEqual([]);
+    expect(await prisma.discoverNews.findUniqueOrThrow({ where: { id: passed.id } })).toMatchObject({ toldAt: expect.any(Date) });
+  });
+
+  it('says since when for work from before counting, and the copies only from five', async () => {
+    const id = await page('Old favourite');
+    await prisma.discoverListing.updateMany({ where: { item: { artifactId: id } }, data: { listedAt: ago(40) } });
+    const fans = await crowd(8);
+    await openedBy(id, fans);
+    const copy = (owner: Person) =>
+      prisma.artifact.create({
+        data: { ownerId: owner.id, title: 'Copy', kind: 'app', openScope: 'link', makerBotId: randomUUID(), makerName: 'Lina', copiedFromId: id, publishedVersion: 1, latestVersion: 1 },
+      });
+    for (const fan of fans.slice(0, 4)) await copy(fan);
+    // Someone who copied it without ever opening it is not one "of them"
+    await copy(await person());
+
+    const [news] = await mine(noon(0));
+    expect(news).toMatchObject({ news: 'people', count: 5, since: expect.any(String) });
+    expect(news).not.toHaveProperty('copies');
+    expect(news).not.toHaveProperty('timeZone');
+    await copy(fans[4]);
+    expect(await mine(new Date(noon(0).getTime() + 2 * HOUR))).toEqual([{ ...news, copies: 5 }]);
+  });
+
+  it('keeps to the person’s own noon when their time zone is known', async () => {
+    const id = await page();
+    const [fan] = await crowd(1);
+    await star(id, fan.id);
+    await prisma.dailyPublisher.create({ data: { userId: maker.id, timeZone: 'America/Los_Angeles' } });
+    // 12:00 UTC is 4 in the morning there; 21:00 UTC is 1 PM; 05:00 UTC the next day is 9 PM
+    expect(await mine(noon(2))).toEqual([]);
+    expect(await mine(new Date(noon(2).getTime() + 17 * HOUR))).toEqual([]);
+    expect(await mine(new Date(noon(2).getTime() + 9 * HOUR))).toMatchObject([{ news: 'first_star' }]);
   });
 
   it('says nothing to someone with no Brick to hear it from', async () => {
