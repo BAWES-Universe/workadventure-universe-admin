@@ -193,6 +193,20 @@ run('A Brick’s good news about its person’s work', () => {
     expect(await mine(new Date(noon(0).getTime() + 2 * HOUR))).toEqual([{ ...news, copies: 5 }]);
   });
 
+  it('leaves the copies out when there are more of them than the milestone', async () => {
+    const id = await page('Copied a lot');
+    const fans = await crowd(7);
+    await openedBy(id, fans);
+    for (const fan of fans.slice(0, 6)) {
+      await prisma.artifact.create({
+        data: { ownerId: fan.id, title: 'Copy', kind: 'app', openScope: 'link', makerBotId: randomUUID(), makerName: 'Lina', copiedFromId: id, publishedVersion: 1, latestVersion: 1 },
+      });
+    }
+    const [news] = await mine(noon(0));
+    expect(news).toMatchObject({ news: 'people', count: 5 });
+    expect(news).not.toHaveProperty('copies');
+  });
+
   it('keeps to the person’s own noon when their time zone is known', async () => {
     const id = await page();
     const [fan] = await crowd(1);

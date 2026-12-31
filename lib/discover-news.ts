@@ -36,7 +36,7 @@ export interface GoodNews {
   title: string;
   /** The milestone reached: 5, 25 or 100. */
   count?: number;
-  /** For people: how many of them made their own copy, when five or more did. */
+  /** For people: how many of them made their own copy, from five up to the milestone. */
   copies?: number;
   /** For people, on work listed before counting began: when it began. */
   since?: string;
@@ -160,6 +160,9 @@ function notice(id: string, brick: Brick, item: Subject, stored: string, counts:
   const news = newsOf(stored);
   const milestone = news === 'people' || news === 'made';
   const beforeCounting = news === 'people' && item.firstListed < since;
+  const reached = milestone ? Number(stored.slice(stored.indexOf('_') + 1)) : 0;
+  // Today's copies, said only while they fit inside the milestone: "25 people. 40 of them" is not a sentence
+  const copies = news === 'people' && counts && counts.copies >= NUMBER_FROM && counts.copies <= reached ? counts.copies : undefined;
   return {
     id,
     brickId: brick.brickId,
@@ -167,8 +170,8 @@ function notice(id: string, brick: Brick, item: Subject, stored: string, counts:
     matrixUserId: brick.matrixUserId,
     news,
     title: item.title,
-    ...(milestone ? { count: Number(stored.slice(stored.indexOf('_') + 1)) } : {}),
-    ...(news === 'people' && counts && counts.copies >= NUMBER_FROM ? { copies: counts.copies } : {}),
+    ...(milestone ? { count: reached } : {}),
+    ...(copies === undefined ? {} : { copies }),
     ...(beforeCounting ? { since: since.toISOString(), ...(clock.timeZone ? { timeZone: clock.timeZone } : {}) } : {}),
   };
 }
