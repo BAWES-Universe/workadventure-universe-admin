@@ -18,6 +18,7 @@ import { failSubject } from '@/lib/decisions/receipt';
 import type { Verdict } from '@/lib/decisions/types';
 import { POST as showcaseRoute } from '@/app/api/showcases/route';
 import { GET as showcasePage } from '@/app/showcase/[universeId]/route';
+import { GET as showcasePicture } from '@/app/showcase/[universeId]/cover.jpg/route';
 import { GET as collectionPage } from '@/app/showcase/[universeId]/[collectionId]/route';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -25,7 +26,7 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../helpers/artifacts-db').fakeFiles }));
 
 it('keeps the migration\'s locks inside the 5 second window and stores who may see each entry and collection', () => {
-  const sql = readFileSync('prisma/migrations/20261231090000_showcases/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
+  const sql = readFileSync('prisma/migrations/20261231120000_showcases/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
   expect(sql).toMatch(/^SET lock_timeout = '5s';/);
   expect(sql).toMatch(/RESET lock_timeout;$/);
   expect(sql.match(/"audience" VARCHAR\(10\) NOT NULL/g)).toHaveLength(2);
@@ -525,6 +526,17 @@ run('Showcase', () => {
     await answer(call({ action: 'takeBack', universeId: place.id, entryId: own.mine[0].entryId }, rami));
     await answer(call({ action: 'takeOut', universeId: place.id, entryId }, place.owner));
     expect(await prisma.showcaseEntry.count({ where: { universeId: place.id } })).toBe(0);
+  });
+
+  it('previews a shared Showcase with the covers of its work, only while it is open', async () => {
+    const place = await universe();
+    await offered(place.id, place.owner, await work(place.owner));
+    const picture = () => showcasePicture(new Request('https://orbit.example.test/'), { params: Promise.resolve({ universeId: place.id }) });
+    expect((await webPage(place.id)).html).toContain(`/showcase/${place.id}/cover.jpg?v=`);
+    const shown = await picture();
+    expect([shown.status, shown.headers.get('content-type')]).toEqual([200, 'image/jpeg']);
+    await answer(call({ action: 'close', universeId: place.id }, place.owner));
+    expect((await picture()).status).toBe(404);
   });
 
   it('adds a work named twice in one save once, and reads an identifier two accounts answer to as neither', async () => {

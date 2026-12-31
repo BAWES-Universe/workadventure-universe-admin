@@ -496,6 +496,33 @@ run('Discover decision handover in PostgreSQL', () => {
     expect(await p.events()).toBe(before);
   });
 
+  it.each([
+    ['a clean answer about a page that loads a code library, so only partly read', '<p>Coral</p><script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>'],
+    ['a model that could not say', '<p>Coral [[stand-in:unsure]]</p>'],
+  ])('a doubt is "cannot verify", never a broken rule: %s', async (_case, body) => {
+    const w = world();
+    await w.live();
+    const p = await page(body);
+    await w.enqueue(p.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ kind: 'committed', verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: 'coverage_missing', heldReason: null, listedAt: null, checkQueuedAt: null });
+  });
+
+  it('a later clean answer to the same question replaces a doubt', async () => {
+    const w = world();
+    await w.live();
+    const p = await page();
+    const message = await w.settle(p.subject);
+    const doubt: Verdict = { ...pass, kind: 'not_listed', reasonCode: 'doubt' };
+    await prisma.decisionJob.update({ where: { id: message.jobId }, data: { verdict: { ...doubt } } });
+    await w.gate.commit({ ...message, verdict: doubt });
+    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: 'coverage_missing' });
+    const claim = message.claim + 1;
+    await prisma.decisionJob.update({ where: { id: message.jobId }, data: { claim, verdict: { ...pass } } });
+    await w.gate.commit({ ...message, claim });
+    expect(await p.read()).toMatchObject({ state: 'on_discover', reasonCode: null, epoch: p.row.epoch });
+  });
+
   it('7: replacing an immediate refusal with a text pass still requires the missing Picture check', async () => {
     const w = world();
     await w.live();

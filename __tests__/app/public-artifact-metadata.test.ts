@@ -17,26 +17,26 @@ describe('what a pasted artifact link previews as', () => {
     opened.mockResolvedValue({ ...page, content: '# Secret notes' });
     const metadata = await metadataFor('a1');
     expect(metadata.title).toBe('Dubai trip, day 3');
-    expect(metadata.description).toBe('Page by Laura');
+    expect(metadata.description).toBe('By Laura');
     expect(metadata.openGraph).toEqual({
-      title: 'Dubai trip, day 3', description: 'Page by Laura', siteName: 'Universe',
-      images: [{ url: '/a/a1/cover.png', width: 1200, height: 630, alt: 'Dubai trip, day 3' }],
+      title: 'Dubai trip, day 3', description: 'By Laura', siteName: 'Universe',
+      images: [{ url: '/a/a1/cover.jpg?v=4&p=pending', width: 1200, height: 630, alt: 'Dubai trip, day 3' }],
     });
     expect(JSON.stringify(metadata)).not.toContain('Secret notes');
     expect(JSON.stringify(metadata)).not.toContain('artifacts.example');
     expect(metadata.robots).toEqual({ index: false, follow: false });
   });
 
-  it('uses the same kind names as the game cards', async () => {
+  it('shows the public line before the credit, for each format', async () => {
     for (const [kind, name] of [['app', 'Mini app'], ['markdown', 'Document'], ['svg', 'Drawing']] as const) {
-      opened.mockResolvedValue({ ...page, kind });
-      expect((await metadataFor(`k-${kind}`)).description).toBe(`${name} by Laura`);
+      opened.mockResolvedValue({ ...page, kind, line: name });
+      expect((await metadataFor(`k-${kind}`)).description).toBe(`${name} By Laura`);
     }
   });
 
   it('names the person with their Brick when the link may show their name', async () => {
     opened.mockResolvedValue({ ...page, byName: 'AH(Melon)', makerName: 'Brick' });
-    expect((await metadataFor('named')).description).toBe('Page by AH(Melon) with Brick');
+    expect((await metadataFor('named')).description).toBe('By AH(Melon) with Brick');
   });
 
   it('keeps the plain "Universe" for a link that is not available or could not be loaded', async () => {
@@ -53,7 +53,7 @@ describe('what a pasted artifact link previews as', () => {
     const forVersion = (id: string, version: string) => versionMetadata({ params: Promise.resolve({ id, version }) });
     const third = await forVersion('ver-3', '3');
     expect(third.title).toBe('Dubai trip, day 3');
-    expect(JSON.stringify(third.openGraph)).toContain('/a/ver-3/cover.png?v=3');
+    expect(JSON.stringify(third.openGraph)).toContain('/a/ver-3/cover.jpg?v=3&p=pending');
     expect(opened).toHaveBeenLastCalledWith('ver-3', undefined, 3);
     // The plain address has no version, and a query on it does not give it one
     await generateMetadata({ params: Promise.resolve({ id: 'ver-none' }), searchParams: Promise.resolve({ v: '3' }) } as never);

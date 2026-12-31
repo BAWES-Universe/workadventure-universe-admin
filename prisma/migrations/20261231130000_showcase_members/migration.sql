@@ -36,7 +36,7 @@ ALTER TABLE "showcase_passes" ADD CONSTRAINT "showcase_passes_user_id_fkey"
     FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- Nothing becomes visible to more people on its own: a universe that changes between public and private, either way, closes its
--- Showcase until an organiser opens it again (20261231090000 closed it for one way only).
+-- Showcase until an organiser opens it again (20261231120000 closed it for one way only).
 DROP TRIGGER "universe_private_showcase" ON "universes";
 CREATE TRIGGER "universe_private_showcase" AFTER UPDATE OF "is_public" ON "universes"
     FOR EACH ROW WHEN (OLD."is_public" IS DISTINCT FROM NEW."is_public") EXECUTE FUNCTION "close_private_showcase"();

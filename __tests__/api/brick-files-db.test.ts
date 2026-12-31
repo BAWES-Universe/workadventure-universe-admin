@@ -820,6 +820,12 @@ run('a Brick’s files (real database)', () => {
       await deleteFileRows({ id: linked.id });
       await linkedNearby(people.omar.id, key, `https://${host}/${linked.fileId}`);
     }
+    // What waits in Deleted files is not handed over either, kept there by its id or only by its link
+    const [binned, binnedLink] = [await file(brickId, people.sara.id), await file(brickId, people.sara.id)];
+    for (const row of [binned, binnedLink]) await deleteFileRows({ id: row.id });
+    const bin = { ownerId: people.sara.id, botId: brickId, name: 'n.pdf', kind: 'document', sizeBytes: 1 };
+    await prisma.driveTrash.create({ data: { ...bin, id: randomUUID(), bucket: binned.bucket, fileId: binned.fileId, row: {} } });
+    await prisma.driveTrash.create({ data: { ...bin, id: randomUUID(), row: { url: `https://cdn.test/${binnedLink.fileId}?v=1` } } });
     const doc = readFileSync(path.join(__dirname, '../../docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
     const block = doc.slice(doc.indexOf('<!-- hand-removals-back:start -->'), doc.indexOf('<!-- hand-removals-back:end -->'));
     const statements = block.slice(block.indexOf('```sql') + 6, block.lastIndexOf('```')).split(';').map((part) => part.trim()).filter((part) => part && part !== 'BEGIN' && part !== 'COMMIT');
@@ -832,6 +838,7 @@ run('a Brick’s files (real database)', () => {
     await prisma.botFileRemovalEarlier.deleteMany({ where: { botId: brickId } });
     await prisma.botFileRemoval.deleteMany({ where: { botId: brickId } });
     await prisma.nearbySharedItem.deleteMany({ where: { userId: people.omar.id } });
+    await prisma.driveTrash.deleteMany({ where: { botId: brickId } });
   });
 
   it('takes a linked copy when the person deletes it, and never one a nearby chat named by a link', async () => {

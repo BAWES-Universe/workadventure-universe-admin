@@ -17,7 +17,8 @@ import { acceptShowcaseWords, pendingShowcaseWords, showcaseWords } from '@/lib/
 import { POST as showcaseRoute } from '@/app/api/showcases/route';
 import { GET as showcasePage } from '@/app/showcase/[universeId]/route';
 import { GET as collectionPage } from '@/app/showcase/[universeId]/[collectionId]/route';
-import { GET as coverRoute } from '@/app/showcase/[universeId]/cover.png/route';
+import { GET as coverRoute } from '@/app/showcase/[universeId]/cover.jpg/route';
+import { GET as collectionCover } from '@/app/showcase/[universeId]/[collectionId]/cover.jpg/route';
 import { fakeFiles } from '../helpers/artifacts-db';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -25,7 +26,7 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: jest.requireActual('../helpers/artifacts-db').fakeFiles }));
 
 it('keeps the migration\'s locks inside the 5 second window and closes a Showcase whichever way its universe changes', () => {
-  const sql = readFileSync('prisma/migrations/20261231100000_showcase_members/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
+  const sql = readFileSync('prisma/migrations/20261231130000_showcase_members/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
   expect(sql).toMatch(/^SET lock_timeout = '5s';/);
   expect(sql).toMatch(/RESET lock_timeout;$/);
   expect(sql).toContain('OLD."is_public" IS DISTINCT FROM NEW."is_public"');
@@ -128,6 +129,15 @@ run('Showcase for members', () => {
       : await showcasePage(at, { params: Promise.resolve({ universeId }) });
     return { status: response.status, html: await response.text() };
   };
+  /** What a chat app would fetch as the picture of a shared link. */
+  const preview = async (universeId: string, collectionId?: string) => {
+    const at = new Request('https://orbit.example.test/');
+    const response = collectionId
+      ? await collectionCover(at, { params: Promise.resolve({ universeId, collectionId }) })
+      : await coverRoute(at, { params: Promise.resolve({ universeId }) });
+    return [response.status, response.headers.get('content-type')];
+  };
+  const noPicture = [404, null];
   const open = (universeId: string, person: Person | null, entryId: string) => call({ action: 'openEntry', universeId, entryId }, person);
   const served = (url: string, cookies: string | null = null) => {
     const [, , , , token, number, name] = new URL(url).href.split('/');
@@ -169,7 +179,7 @@ run('Showcase for members', () => {
       await answer(call({ action: 'candidates', universeId: place.id }, person), 'not_found');
     }
     expect((await webPage(place.id)).status).toBe(404);
-    expect((await coverRoute(new Request('https://orbit.example.test/'), { params: Promise.resolve({ universeId: place.id }) })).status).toBe(404);
+    expect(await preview(place.id)).toEqual(noPicture);
     expect((await webPage(place.id)).html).not.toContain('Falcon');
     expect(await get(place.id, place.member)).toMatchObject({ membersOnly: true, entries: [{ subjectId: id, membersOnly: true, makerName: 'Member' }] });
   });
@@ -289,6 +299,11 @@ run('Showcase for members', () => {
     for (const secret of ['Falcon', place.slug, 'Secret plans', 'Demo Night', 'Offer your work', 'showcase=']) expect(page.html).not.toContain(secret);
     expect((await webPage(place.id)).status).toBe(404);
     expect((await webPage(place.id, inside)).status).toBe(404);
+    // Its link previews with its own covers; the universe's page and a members collection have no picture at all
+    expect(page.html).toContain(`/showcase/${place.id}/${open_}/cover.jpg?v=`);
+    expect(await preview(place.id, open_)).toEqual([200, 'image/jpeg']);
+    expect(await preview(place.id)).toEqual(noPicture);
+    expect(await preview(place.id, inside)).toEqual(noPicture);
     await answer(offer(place.id, outsider, await work(outsider, 'Mine', true), open_), 'not_found');
 
     // A members-only work offered to "Anyone" stays members-only until an organiser adds it, then follows Discover
@@ -327,6 +342,7 @@ run('Showcase for members', () => {
     expect(page.html).toContain('Pixel Kitchen');
     for (const secret of ['Trip notes', 'Team only']) expect(page.html).not.toContain(secret);
     expect((await webPage(place.id, team)).status).toBe(404);
+    expect(await preview(place.id, team)).toEqual(noPicture);
     expect(await get(place.id, place.member)).toMatchObject({ collections: [{ title: 'Team only', audience: 'members' }], entries: { length: 2 } });
     expect(await pendingShowcaseWords(1000)).not.toContain('g:' + team);
     // Anyone still offers to the public page, member or not
@@ -337,6 +353,9 @@ run('Showcase for members', () => {
     await answer(call({ action: 'saveCollection', universeId: place.id, collectionId: anyone, title: 'For all', intro: '', entries: [entryId], removed: [] }, place.owner));
     await judge('g:' + anyone);
     expect((await webPage(place.id, anyone)).html).not.toContain('Trip notes');
+    // With nothing for anyone in it, a page has no picture, whatever its members see
+    expect((await webPage(place.id, anyone)).html).not.toContain('cover.jpg?v=');
+    expect(await preview(place.id, anyone)).toEqual(noPicture);
   });
 
   it('closes whichever way the universe changes, and what was for members stays for members when it opens again', async () => {
