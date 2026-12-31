@@ -1,3 +1,4 @@
+import { listedMedia, type ListingMedia, type PublicMedia } from './listing-previews';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import type { ArtifactKind } from '@/lib/artifacts';
@@ -8,7 +9,7 @@ import { listShelves } from '@/lib/discover-shelves';
 
 type Reader = Pick<Prisma.TransactionClient, '$queryRaw'>;
 export type Target = { kind: ItemRef['kind']; subjectId: string };
-export interface DiscoverCard extends ListedItem {
+export interface DiscoverCard extends ListedItem, PublicMedia {
   title: string;
   artifactKind: ArtifactKind | null;
   makerName: string | null;
@@ -62,6 +63,7 @@ function cardFields(userId: string | null, profile: ReturnType<typeof listedPers
   // A template goes by its shared version's name; a page by the Brick it was made with.
   return Prisma.sql`l."id" AS "listingId", ${kind} AS kind, ${subjectId} AS "subjectId", l."version_number" AS version,
     l."listed_at" AS "listedAt", sh."id" AS "shelfId", l."shown_title" AS title, a."kind" AS "artifactKind",
+    pv.pictures AS "mediaKeys", pv.choice AS pick, pv.blank AS "blankTitle", pv.line AS introduction,
     ${profile.name} AS "makerName", ${profile.handle} AS "makerHandle",
     CASE WHEN a."id" IS NULL THEN l."shown_title" ELSE a."maker_name" END AS "brickName", ${starred} AS starred`;
 }
@@ -82,13 +84,13 @@ export async function discoverPage(options: ListOptions & { search?: string; for
   // shelf/search filter in the very statement that reads names and shown titles.
   const shelf = picks || options.shelf === 'new' ? Prisma.empty : Prisma.sql`AND sh."id" = ${options.shelf}`;
   const now = new Date();
-  const items = await prisma.$queryRaw<DiscoverCard[]>(Prisma.sql`
+  const items = await prisma.$queryRaw<(DiscoverCard & ListingMedia)[]>(Prisma.sql`
     SELECT ${cardFields(userId, profile)}
     ${discoverListingSql(now)}
       AND l."id" IN (${Prisma.join(page.items.map((item) => item.listingId))})
       ${shelf} ${filter}
     ORDER BY l."listed_at" DESC, l."id" DESC`);
-  return { items, next: page.next };
+  return { items:items.map(listedMedia), next: page.next };
 }
 
 type Collection = { id: string; title: string };
@@ -103,11 +105,11 @@ export async function discoverDetail(ref: string | Target, userId: string | null
     WHERE c."owner_id" = ${userId} AND NOT c."curated" AND e."kind" = ${kind} AND e."subject_id" = ${subjectId})`
       : Prisma.sql`NULL::json`;
   const now = new Date();
-  const [card] = await db.$queryRaw<Array<DiscoverCard & { collections: Collection[] | null }>>(Prisma.sql`
+  const [card] = await db.$queryRaw<Array<DiscoverCard & ListingMedia & { collections: Collection[] | null }>>(Prisma.sql`
     SELECT ${cardFields(userId, listedPerson(profiles))}, ${collections} AS collections
     ${discoverListingSql(now)}
       AND ${where}`);
   if (!card) throw notFound();
   const { collections: saved, ...item } = card;
-  return { item, collections: saved ?? [] };
+  return { item:listedMedia(item), collections: saved ?? [] };
 }
