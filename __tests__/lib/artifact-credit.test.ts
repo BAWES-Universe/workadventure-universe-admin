@@ -7,13 +7,15 @@ describe('the credit says the Brick is a Brick', () => {
   });
 
   it('never says it twice for a name that already does', () => {
-    for (const name of ['Brick', 'Big Boss Brick', 'BigBossBrick', 'Brick Master', 'Lego Bricks', 'بريك', 'A deleted Brick']) {
+    for (const name of ['Brick', 'Big Boss Brick', 'BigBossBrick', 'Brick Master', 'Lego Bricks', 'بريك', 'بريك ميداس', 'Midas Brick', 'MyBrick 2', 'A deleted Brick']) {
       expect(brickCalled(name)).toBe(name);
     }
   });
 
   it('adds it where "brick" is only part of another word', () => {
     expect(brickCalled('Brickell')).toBe('Brickell Brick');
+    expect(brickCalled('Kubrick')).toBe('Kubrick Brick');
+    expect(brickCalled('Goldbrick')).toBe('Goldbrick Brick');
   });
 
   it('adds nothing to an empty name', () => {
