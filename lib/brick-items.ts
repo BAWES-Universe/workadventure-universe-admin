@@ -12,8 +12,8 @@ import { noModelWorks } from '@/lib/ai-key-model-list';
 import { AI_KEY_KINDS } from '@/lib/ai-key-kinds';
 import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
-import { extraFor } from '@/lib/limit-extras';
 import { windowStart } from '@/lib/reply-limits';
+import { closeTasksRequest } from '@/lib/meter-requests';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
 import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
@@ -838,17 +838,15 @@ export type GoalsRoom = { ok: true } | { ok: false; resumesAt: Date; noUsage?: t
  */
 export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings, ownRunId = ''): Promise<GoalsRoom> {
   // A caller inside a transaction passes it, and the settings it has already read, so nothing here takes another connection from the pool
-  const [{ signedIn, windowHours }, { goalsShare }, extra, more] = await Promise.all([
+  const [{ signedIn, windowHours }, { goalsShare }, extra] = await Promise.all([
     settings ?? getUniverseAiReplyLimits(),
     settings ?? getBrickLimits(),
     runningExtra(ownerId, now, db),
-    extraFor(ownerId, 'replies', now, db),
   ]);
   // Extra usage a super admin gave (game #1999) raises the person's window while it runs, a multiple of the usual or no limit, so goals and
   // tasks and their share rise with it, exactly as chat does: a person with room on their usage bar is never held
   if (extra?.noLimit) return { ok: true };
-  // Replies given from the People page are in the window too, as the replies check counts them
-  const total = (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1) + more;
+  const total = (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1);
   // A person with none has none with or without a window running (`resumesAt` is only when it is looked at again)
   if (total <= 0) return { ok: false, resumesAt: new Date(now.getTime() + windowHours * 60 * MINUTE), noUsage: true, whole: true };
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });
@@ -879,10 +877,12 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
               AND starts_with(a."report_key", 'w' || c."attempts"::text || '-')
               AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)})) AS in_flight`);
   const inFlight = Number(rows[0]?.in_flight ?? 0);
-  const used = Number(rows[0]?.counted ?? 0) + inFlight;
+  const counted = Number(rows[0]?.counted ?? 0);
+  const used = counted + inFlight;
   const byTasks = Number(rows[0]?.counted_tasks ?? 0) - Number(rows[0]?.own_tasks ?? 0) + inFlight;
   const share = Math.max(1, Math.floor((total * goalsShare) / 100));
-  if (used >= total) return { ok: false, resumesAt: ends, whole: true };
+  // A place held by a run stops more goals and tasks, but not live chat, which counts only the replies recorded
+  if (used >= total) return { ok: false, resumesAt: ends, ...(counted >= total ? { whole: true as const } : {}) };
   return byTasks >= share ? { ok: false, resumesAt: ends } : { ok: true };
 }
 
@@ -969,8 +969,6 @@ export interface ClaimedRun {
   history: CheckHistory | null;
   /** An extra delivery at the time picked for an item. No App reads or model work. */
   itemReminder: boolean;
-  /** Steps this check may take (the super admin's limit); a bot server from before it takes its own 8. */
-  maxRounds?: number;
 }
 
 const claimedOf = (run: Prisma.BrickItemRunGetPayload<{ include: { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } } }>): ClaimedRun => {
@@ -1247,6 +1245,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
               return null;
             }
             await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+            if (!universeAi) await closeTasksRequest(item.ownerId, now, tx);
             universeAttempt = run.attempts + 1;
           }
           // Once a run has used Universe AI it stays counted, whoever pays for a later try
@@ -1304,7 +1303,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         }
         // It is the person's run now. The item's own time, held wait and state are not touched: it was extra.
         const handed = await tx.brickItemRun.update({ where: { id }, data: { state: 'claimed', claimedAt: now, leaseUntil: lease, attempts: 1, late: false, fresh: false, universeAi: onUniverse, universeAttempt: onUniverse ? 1 : null }, include: RUN_INCLUDE });
-        if (onUniverse) await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+        if (onUniverse) {
+          await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+          await closeTasksRequest(item.ownerId, now, tx);
+        }
         return handed;
       });
       if (claimed) {
@@ -1514,7 +1516,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (!made.length) return null;
         // A run on Universe AI is the person's first use of the window when none is running, exactly as their first chat reply is: it
         // starts the window, so what goals and tasks use is counted in it and held against their share, never left outside any window
-        if (onUniverse) await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+        if (onUniverse) {
+          await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+          if (!takeBack?.universeAi) await closeTasksRequest(item.ownerId, now, tx);
+        }
         return tx.brickItemRun.findUniqueOrThrow({ where: { id: made[0].id }, include: RUN_INCLUDE });
       });
     } catch (error) {
@@ -1644,7 +1649,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       for (const run of checks) run.history = null;
     }
   }
-  return { runs: out.map((run) => ({ ...run, maxRounds: limits.checkRounds })), held, failed };
+  return { runs: out, held, failed };
 }
 
 export const runReportSchema = z
@@ -1745,6 +1750,7 @@ async function admitOnUniverse(runId: string, attempt: number, item: { id: strin
     if (room.ok && today < limits.runsPerDay) {
       await tx.brickItemRun.update({ where: { id: runId }, data: { universeAi: true, universeAttempt: attempt } });
       await windowStart(`ua:person:${item.ownerId}`, settings.windowHours, now, tx);
+      if (!run.universeAi) await closeTasksRequest(item.ownerId, now, tx);
       return { ok: true as const };
     }
     await tx.brickItemRun.update({ where: { id: runId }, data: { state: 'dropped', error: !room.ok && room.noUsage ? NO_USAGE : NO_ROOM, finishedAt: now } });

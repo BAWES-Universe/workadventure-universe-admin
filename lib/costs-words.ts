@@ -67,8 +67,8 @@ export function goesLines(row: CostsReport['goes'][number]): string[] {
 }
 
 /** Only a request made by a Brick has the extra phrase. Read by the Universe team, so it names the Brick and never says "for you". */
-export function askedForLine(category: 'apps' | 'computer' | 'replies' | undefined, brick?: string): string {
+export function askedForLine(category: 'apps' | 'computer' | 'replies' | 'storage' | 'tasks' | undefined, brick?: string): string {
   // An answer that does not say what was asked for (a server from before it did) names nothing: it is never taken to be computer time
-  const used = category === 'apps' ? 'Instant Apps credit is used up' : category === 'computer' ? 'Computer time is used up for this month' : category === 'replies' ? 'Universe AI replies are used up' : null;
+  const used = category === 'apps' ? 'Instant Apps credit is used up' : category === 'replies' ? 'Universe AI replies are used up for now' : category === 'tasks' ? 'Universe AI replies for goals and tasks are used up for now' : category === 'computer' ? 'Computer time is used up for this month' : category === 'storage' ? 'Asked for more Drive space' : null;
   return [used, brick ? `Asked by ${brick}` : null].filter(Boolean).join(' · ');
 }

@@ -10,6 +10,7 @@ import { FormSheet } from '../components/form-sheet';
 import { EnabledPill, providerTypeLabel } from './components/provider-state';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { useToast } from '@/components/ui/toast';
+import { UniverseAiLimits } from '../components/limits';
 import { CapabilityPauses } from '../components/pauses';
 import { VoiceSection } from './voice-section';
 
@@ -270,9 +271,7 @@ export default function AiProvidersPage() {
 
       <CapabilityPauses />
 
-      <div className="grid min-w-0 gap-0.5">
-        <EntityRow href="/admin/limits" kind="provider" title="Limits" chevron context={<StatLine items={['What each person gets, what everyone shares, and the safety limits']} />} />
-      </div>
+      <UniverseAiLimits />
 
       <FormSheet
         open={makingDefault !== null}

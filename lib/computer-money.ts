@@ -19,6 +19,9 @@ import { roomFor } from '@/lib/computer-values';
 /** Jobs stopped by a limit are shown as history for this long. */
 export const STOPPED_RECENTLY_DAYS = 7;
 
+/** The read-only screen is shown only where this is switched on (the dev server first): off, the route does not exist and the Limits page is exactly as it was. */
+export const computerMoneyScreenOn = (): boolean => process.env.COMPUTER_MONEY_SCREEN === 'on';
+
 export type WorkState = 'paused' | 'winding_down' | 'not_set' | 'no_provider' | 'budget' | 'budget_too_small' | 'slots_busy' | 'open';
 
 export interface BudgetParts {
@@ -37,8 +40,6 @@ export interface BudgetParts {
   setAsideMicros: number;
   /** Everything counted against the budget: what `fits()` compares to it. */
   totalMicros: number;
-  /** What people's own credit pays for (spent, held and awaiting): not counted against the budget, and part of the supplier's bill all the same. */
-  paidByCreditMicros: number;
 }
 
 export interface WorkLine {
@@ -125,27 +126,22 @@ const asNumber = (value: bigint | number | null | undefined): number => (value =
  * (`unbookedPauses`, read in the same snapshot).
  */
 export function budgetPartsOf(envelope: Envelope, budgetMicros: number | null, unbookedPauses = 0): BudgetParts {
-  const credit = envelope.paidByCredit;
-  const total = envelope.freeMicros;
+  const total = envelope.committedMicros + envelope.reservedMicros + envelope.unsettledMicros + envelope.keptStorageMicros + envelope.reserveMicros;
   const budget = budgetMicros ?? 0;
-  const waiting = envelope.lapsed.micros + unbookedPauses;
-  // Each part without what credit pays for: the budget counts free use only
-  const spent = envelope.committedMicros + (envelope.unsettledMicros - waiting) - credit.spentMicros;
-  const held = envelope.reservedMicros - credit.heldMicros;
-  const awaiting = waiting - credit.awaitingMicros;
+  const awaiting = envelope.lapsed.micros + unbookedPauses;
+  const recorded = envelope.committedMicros + (envelope.unsettledMicros - awaiting);
   return {
     budgetMicros,
-    spentMicros: spent,
-    heldMicros: held,
+    spentMicros: recorded,
+    heldMicros: envelope.reservedMicros,
     awaitingMicros: awaiting,
     disksMicros: envelope.keptStorageMicros,
     reserveMicros: envelope.reserveMicros,
     // No budget set: nothing is "available" and nothing is "over"; the screen says the budget is not set
     availableMicros: budgetMicros === null ? 0 : Math.max(0, budget - total),
     shortfallMicros: budgetMicros === null ? 0 : Math.max(0, total - budget),
-    setAsideMicros: held + awaiting + envelope.keptStorageMicros + envelope.reserveMicros,
+    setAsideMicros: envelope.reservedMicros + awaiting + envelope.keptStorageMicros + envelope.reserveMicros,
     totalMicros: total,
-    paidByCreditMicros: credit.spentMicros + credit.heldMicros + credit.awaitingMicros,
   };
 }
 
@@ -168,15 +164,15 @@ export function workLineOf(input: { paused: boolean; winding: boolean; missing: 
   if (left <= 0) {
     return {
       state: 'budget',
-      headline: 'New free computer work is blocked by the monthly budget.',
-      detail: `${dollars(input.parts.totalMicros)} is counted against a ${dollars(input.parts.budgetMicros)} budget. Work that people’s own credit pays for still runs. Topping up an account does not clear this; raising the budget does.`,
+      headline: 'New computer work is blocked by the monthly budget.',
+      detail: `${dollars(input.parts.totalMicros)} is counted against a ${dollars(input.parts.budgetMicros)} budget. Topping up an account does not clear this; raising the budget does.`,
     };
   }
   if (left < needed) {
     return {
       state: 'budget_too_small',
       headline: 'The monthly budget cannot cover the next step.',
-      detail: `${dollars(left)} is left, and the next start needs about ${dollars(needed)}. This is our limit, not an empty account. Work that people’s own credit pays for still runs.`,
+      detail: `${dollars(left)} is left, and the next start needs about ${dollars(needed)}. This is our limit, not an empty account.`,
     };
   }
   if (input.slotsAll !== null && input.running >= input.slotsAll) {
@@ -291,12 +287,12 @@ export async function readComputerMoney(now: Date = new Date()): Promise<Compute
 
   // The cross-check: the admission rule's own parts against a separate count of the same records
   const sumOfParts = parts.spentMicros + parts.heldMicros + parts.awaitingMicros + parts.disksMicros + parts.reserveMicros;
-  const leftByRule = Math.max(0, (settings.poolCeilingMicros ?? 0) - envelope.freeMicros);
+  const leftByRule = Math.max(0, (settings.poolCeilingMicros ?? 0) - envelope.totalMicros);
   const rows: CheckRow[] = [
-    moneyRow('Spent this month (every recorded cost)', parts.spentMicros + envelope.paidByCredit.spentMicros, again.committed + again.unsettledEvents),
-    moneyRow('Awaiting settlement (lapsed holds and paused stretches not yet booked)', parts.awaitingMicros + envelope.paidByCredit.awaitingMicros, again.lapsed + again.unbookedPauses),
+    moneyRow('Spent this month (every recorded cost)', parts.spentMicros, again.committed + again.unsettledEvents),
+    moneyRow('Awaiting settlement (lapsed holds and paused stretches not yet booked)', parts.awaitingMicros, again.lapsed + again.unbookedPauses),
     moneyRow('Held for active work', envelope.reservedMicros, again.live),
-    { label: 'The parts add up to what the admission rule counts', rule: dollars(envelope.freeMicros), recount: dollars(sumOfParts), same: envelope.freeMicros === sumOfParts },
+    { label: 'The parts add up to what the admission rule counts', rule: dollars(envelope.totalMicros), recount: dollars(sumOfParts), same: envelope.totalMicros === sumOfParts },
     { label: 'Available matches the admission rule', rule: dollars(leftByRule), recount: dollars(parts.availableMicros), same: leftByRule === parts.availableMicros },
     { label: 'Computer events with no price yet', rule: String(envelope.unknownEvents), recount: String(again.unknown), same: envelope.unknownEvents === again.unknown },
     { label: 'Jobs holding a computer: held rooms against the job table, running plus waiting for the person (a different kind of count, shown for information)', rule: String(again.running), recount: String(jobs.running + jobs.withPerson), same: again.running === jobs.running + jobs.withPerson, info: true },

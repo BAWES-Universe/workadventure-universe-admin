@@ -1,8 +1,7 @@
-import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getMeterSettings, saveMeterSettings, scheduleMemberAllowance } from '@/lib/meter';
 import { getServerLimits } from '@/lib/bot-limits';
-import { FAIR_USAGE_WINDOW_HOURS, type ServerLimits } from '@/lib/bot-limit-values';
+import { FAIR_USAGE_WINDOW_HOURS } from '@/lib/bot-limit-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
 import { answerFromSharedCredit } from '@/lib/credit-issue';
 import { answerRequestsOfMany, reopenRequests } from '@/lib/meter-requests';
@@ -25,7 +24,7 @@ import {
 import { markCreditBilled } from '@/lib/credit-billing';
 import { CreditRefused, readRecipient, type MoneyCategory, type Recipient, type Schedule } from '@/lib/credit-values';
 import { PLATFORM_ACCOUNT_ID, exposureOf } from '@/lib/credit-funding';
-import { currentRules, idsReached, lockAll, lockOfAccount, lockOfRules, type Tx } from '@/lib/credit-store';
+import { currentRules, idsReached, type Tx } from '@/lib/credit-store';
 import { MONEY_CATEGORIES, type AudienceView, type ClashView, type ExceptionSetting, type ExceptionView, type GiftScope, type GiftView, type GrantsOverview, type MoneyDefaultView, type PersonView, type PreviewNumbers, type PreviewRequest, type PreviewView, type Recipients } from '@/lib/grants-view';
 
 /**
@@ -139,19 +138,14 @@ async function giftFigures(programIds: string[]): Promise<Map<string, { used: nu
 /** How many ended gifts stay listed under the running ones. */
 const RECENTLY_ENDED_GIFTS = 30;
 
-export async function overview(
-  now: Date = new Date(),
-  /** Already read by a caller that must not show a recommended value for a saved one it could not read. */
-  read?: { limits: ServerLimits; settings: Awaited<ReturnType<typeof getMeterSettings>> },
-): Promise<GrantsOverview> {
-  const [programs, limits, settings, people] = await Promise.all([
+export async function overview(now: Date = new Date()): Promise<GrantsOverview> {
+  const [programs, limits, settings, people, exposure] = await Promise.all([
     listPrograms(undefined, { includeEnded: true }),
-    read?.limits ?? getServerLimits(),
-    read?.settings ?? getMeterSettings(),
+    getServerLimits(),
+    getMeterSettings(),
     prisma.user.count({ where: { isGuest: false } }),
+    exposureOf(PLATFORM_ACCOUNT_ID, now),
   ]);
-  // From the same settings the page shows: a second read of its own could fail and show a saved budget as not set
-  const exposure = await exposureOf(PLATFORM_ACCOUNT_ID, now, settings);
   const money = programs.filter((program) => asMoney(program.categoryId));
 
   const defaults = {} as Record<MoneyCategory, MoneyDefaultView>;
@@ -531,24 +525,14 @@ export async function endException(id: string, issuer: Issuer, now: Date = new D
   return results.some((result) => result !== 'not_found') ? 'ended' : 'not_found';
 }
 
-export async function createGiftFor(
-  request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; grantKey?: string },
-  issuer: Issuer,
-  now: Date = new Date(),
-  after?: Parameters<typeof createGift>[3],
-  // `claimEndsAt`: it may be put in a name only until then (before the credit itself ends). `answerLater`: the caller answers what was asked
-  // once the credit is in their name, not at the save
-  only: { claimEndsAt?: Date; answerLater?: boolean } = {},
-): Promise<ProgramView> {
+export async function createGiftFor(request: Extract<PreviewRequest, { what: 'gift' }> & { settlement?: 'gift' | 'to_bill'; note?: string | null; grantKey?: string }, issuer: Issuer, now: Date = new Date()): Promise<ProgramView> {
   // A gift of Instant Apps credit to people picked answers what they asked for, as extra usage answers an ask for computer time: in the
   // gift's own save, so both are kept or neither. The credit itself is written when first needed, so "End it now" can still take it back
   // (Read after the gift's own checks, so a request with nobody picked is refused in words)
-  const input = { ...(await giftInput(request, now)), ...(only.claimEndsAt ? { claimEndsAt: only.claimEndsAt } : {}) };
-  const asked = !only.answerLater && input.recipients.kind === 'people' && scopeCovers(request.scope).includes('instant_apps') ? input.recipients.userIds : [];
+  const input = await giftInput(request, now);
+  const asked = input.recipients.kind === 'people' && scopeCovers(request.scope).includes('instant_apps') ? input.recipients.userIds : [];
   const grantKey = `gift:${request.grantKey ?? 'unkeyed'}`;
   const gift = await createGift(input, issuer, now, async (tx) => {
-    // The caller's own check comes first: what it refuses is not saved and answers nothing
-    await after?.(tx);
     await answerRequestsOfMany(asked, grantKey, now, 'apps', tx);
   });
   // Made by an earlier try (perhaps by an Orbit from before gifts answered requests): what was asked before it was made is answered by it
@@ -564,23 +548,12 @@ export async function createGiftFor(
 }
 
 /** "End it now" for a gift: stops it reaching anyone new. Only a gift can be ended here, never a default or an exception. */
-export async function endGift(
-  programId: string,
-  issuer: Issuer,
-  now: Date = new Date(),
-  // More of the same commit: `locks` are taken together with the gift's own, in one sorted order, before anything is read
-  also?: { locks: string[]; run: (tx: Prisma.TransactionClient) => Promise<void> },
-): Promise<'ended' | 'already_ended' | 'not_found'> {
-  const program = await prisma.grantProgram.findUnique({ where: { id: programId }, select: { kind: true, requestKey: true, categoryId: true, rules: { where: { state: 'current' }, take: 1, select: { fundingAccountId: true } } } });
+export async function endGift(programId: string, issuer: Issuer, now: Date = new Date()): Promise<'ended' | 'already_ended' | 'not_found'> {
+  const program = await prisma.grantProgram.findUnique({ where: { id: programId }, select: { kind: true, requestKey: true } });
   if (!program || program.kind !== 'gift') return 'not_found';
   // What the gift answered and never paid for is asked for again, in the same commit as the end
   return prisma.$transaction(async (tx) => {
-    if (also) {
-      const [rule] = program.rules;
-      await lockAll(tx, [...also.locks, ...(rule ? [lockOfAccount(rule.fundingAccountId), lockOfRules(program.categoryId)] : [])]);
-    }
     const [result] = await endProgramsIn(tx, [programId], issuer, now);
-    await also?.run(tx);
     // Also when it was ended already: an earlier Orbit ends a gift without opening its requests again, and ending it once more puts that right
     if (result !== 'not_found' && program.requestKey) await answerFromSharedCredit(tx, await reopenRequests(`gift:${program.requestKey}`, programId, tx, now), now);
     return result;

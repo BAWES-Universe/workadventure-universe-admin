@@ -8,8 +8,11 @@ import { prisma } from '@/lib/db';
  * it. Nothing the person said is kept, only that they asked and when.
  */
 
-/** What a person can ask for more of: computer time, Instant Apps credit, or Universe AI replies. */
-export type AskedFor = 'computer' | 'apps' | 'replies';
+/**
+ * What a person can ask for more of: computer time, Instant Apps credit, Universe AI replies, Drive space, or the replies goals and
+ * tasks may use (`tasks`: chat still has room then, so a chat reply must not close this ask as it closes one for `replies`).
+ */
+export type AskedFor = 'computer' | 'apps' | 'replies' | 'storage' | 'tasks';
 
 export interface OpenRequest {
   id: string;
@@ -54,21 +57,13 @@ export async function askForMore(personId: string, now: Date = new Date(), what:
   throw new Error('Could not record the ask for more');
 }
 
-/** The lock an ask holds until it is saved. A grant takes it before it reads the clock, so it never skips an ask that was saved meanwhile. */
-export const lockRequests = (tx: Prisma.TransactionClient, personId: string, what: AskedFor) => tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${personId}:${what}`}))`);
-
 /** The request a person has open, if any. */
 export async function openRequestFor(personId: string, what?: AskedFor, db: Pick<typeof prisma, 'meterRequest'> = prisma): Promise<OpenRequest | null> {
   const open = await db.meterRequest.findFirst({ where: { personId, answeredAt: null, ...(what ? { what } : {}) }, orderBy: { createdAt: 'desc' } });
   return open ? { id: open.id, personId: open.personId, what: open.what, createdAt: open.createdAt, askedByBrickId: open.askedByBrickId } : null;
 }
 
-/** Everyone waiting, each with the ask they have waited on longest, oldest first. All of them: a page's counts and search are over everyone. */
-export async function everyoneWaiting(): Promise<{ personId: string; what: string; createdAt: Date }[]> {
-  return prisma.meterRequest.findMany({ where: { answeredAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], distinct: ['personId'], select: { personId: true, what: true, createdAt: true } });
-}
-
-/** The longest waiting, oldest first. */
+/** Everyone waiting, oldest first. */
 export async function openRequests(): Promise<OpenRequest[]> {
   const rows = await prisma.meterRequest.findMany({ where: { answeredAt: null }, orderBy: { createdAt: 'asc' }, take: 200 });
   return rows.map((row) => ({ id: row.id, personId: row.personId, what: row.what, createdAt: row.createdAt }));
@@ -83,12 +78,21 @@ export async function answerRequests(personId: string, grantKey: string, now: Da
   // Under the lock an ask holds until it is saved: a grant that answers while an ask is being written waits for it, so it never misses one
   // that was already asked for before the grant began
   const answer = async (tx: Prisma.TransactionClient) => {
-    await lockRequests(tx, personId, what);
+    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${personId}:${what}`}))`);
     const { count } = await tx.meterRequest.updateMany({ where: { personId, what, answeredAt: null, createdAt: { lte: askedUntil } }, data: { answeredAt: now, grantKey } });
     return count;
   };
   // Inside the grant's own transaction the answer is saved with the grant or not at all, so a grant that is saved never leaves an ask it answered open
   return within ? answer(within) : prisma.$transaction(answer);
+}
+
+/**
+ * A goal, task or job that Universe AI pays for was just let in for the first time: the share goals and tasks may use has
+ * room again, so an ask for more of it is over, as a chat reply ends one for replies. Only for one never let in before: the
+ * own calls of a later try are left out of the share, so its being let in proves nothing.
+ */
+export async function closeTasksRequest(personId: string, now: Date, within: Prisma.TransactionClient): Promise<void> {
+  await within.meterRequest.updateMany({ where: { personId, what: 'tasks', answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now } });
 }
 
 /** `answerRequests` for many people at once, inside the caller's transaction: two round trips however long the list is. */

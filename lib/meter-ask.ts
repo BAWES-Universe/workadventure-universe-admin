@@ -3,15 +3,17 @@ import { askForMore, type AskedFor } from '@/lib/meter-requests';
 import { memberUsage } from '@/lib/meter-usage';
 
 type Standing = 'ask' | 'not_used_up' | 'unreadable';
+/** What runs out over time. Drive space is asked for from the Drive itself (app/api/bricks/drive/more), and the share goals and tasks use from a job's card. */
+type RunsOut = Exclude<AskedFor, 'storage' | 'tasks'>;
 
-function standing(usage: Awaited<ReturnType<typeof memberUsage>>, category: AskedFor): Standing {
-  const part = category === 'replies' ? usage.chat : usage[category];
+function standing(usage: Awaited<ReturnType<typeof memberUsage>>, category: Exclude<RunsOut, 'replies'>): Standing {
+  const part = usage[category];
   if (part?.unavailable) return 'unreadable';
   return part?.canAskForMore === true ? 'ask' : 'not_used_up';
 }
 
 /** One decision for an owner's own tap and their Brick's request. Never return any part of the usage report. */
-export async function requestExtraUsage(personId: string, category: AskedFor, viaBrickId: string | null = null) {
+export async function requestExtraUsage(personId: string, category: Exclude<RunsOut, 'replies'>, viaBrickId: string | null = null) {
   const before = standing(await memberUsage(personId), category);
   if (before !== 'ask') return { status: before } as const;
   const { request: open, created } = await askForMore(personId, new Date(), category, viaBrickId);
