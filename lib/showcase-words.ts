@@ -37,8 +37,7 @@ async function read(tx: Tx, ref: string, hold = false): Promise<Row | null> {
 /** The words a check of this subject is about, or null when there is nothing to ask. */
 export async function showcaseWords(tx: Tx, ref: string) {
   const row = await read(tx, ref);
-  // Words that could not be verified are asked again under a new revision (recheckShowcaseWords)
-  if (!row || row.state === 'cant_verify') return null;
+  if (!row) return null;
   return { revision: row.revision, state: row.state, title: row.title, intro: row.intro };
 }
 
@@ -48,7 +47,7 @@ export async function showcaseWords(tx: Tx, ref: string) {
  */
 export async function acceptShowcaseWords(tx: Tx, ref: string, revision: number, verdict: Verdict, replace: boolean): Promise<boolean> {
   const row = await read(tx, ref, true);
-  if (!row || row.revision !== revision || !(replace ? ['passed', 'needs_changes'] : ['checking']).includes(row.state)) return false;
+  if (!row || row.revision !== revision || !(replace ? ['passed', 'needs_changes', 'cant_verify'] : ['checking']).includes(row.state)) return false;
   const showcase = ref.startsWith('u:');
   const onShow = row.state === 'passed';
   const shown = verdict === 'public' ? { title: row.title, intro: row.intro } : onShow ? { title: null, intro: '' } : undefined;

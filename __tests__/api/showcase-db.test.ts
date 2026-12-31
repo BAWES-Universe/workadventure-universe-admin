@@ -263,7 +263,7 @@ run('Showcase', () => {
 
     await setOnDiscover({ kind: 'artifact', id }, { on: false }, rami.id);
     expect(await shown()).toEqual([]);
-    expect((await get(place.id, place.owner)).entries).toEqual([]);
+    expect((await get(place.id, place.owner)).entries).toMatchObject([{ unavailable: true, title: '' }]);
   });
 
   it('closes when the universe turns private, shows outsiders nothing, and stays closed until an organiser opens it', async () => {
@@ -460,6 +460,86 @@ run('Showcase', () => {
     expect((await state()).wordsState).toBe('cant_verify');
     await recheckShowcaseWords(1000, async () => true);
     expect(await state()).toEqual({ wordsState: 'checking', wordsRevision: 3 });
+  });
+
+  it('calls words the check doubts unverified, not against a rule, asks again, and takes a later answer', async () => {
+    const place = await universe();
+    const made = (await answer(call({ action: 'createCollection', universeId: place.id, title: 'Cove' }, place.owner))).createdId as string;
+    const ref = 'g:' + made;
+    const route = randomUUID(), jobId = randomUUID(), slot = 'discover-check';
+    const before = await prisma.decisionSlot.findUnique({ where: { slot } });
+    await prisma.decisionSlot.upsert({ where: { slot }, create: { slot, liveRevisionId: route }, update: { liveRevisionId: route } });
+    const state = () => prisma.showcaseCollection.findUniqueOrThrow({ where: { id: made }, select: { wordsState: true, shownTitle: true } });
+    try {
+      const loaded = await discoverGate.load(ref, 'live');
+      if (!loaded.ok) throw new Error('not_offered_to_the_check');
+      const { fingerprint } = loaded.subject;
+      const doubt: Verdict = { kind: 'not_listed', reasonCode: 'doubt', severity: null, shelf: null, retry: false };
+      await prisma.decisionJob.create({ data: { id: jobId, dedupeKey: jobId, slot, mode: 'live', subjectRef: ref, fingerprint,
+        status: 'running', revisionId: route, claim: 1, verdict: { ...doubt } } });
+      await discoverGate.commit({ jobId, claim: 1, slot, subjectRef: ref, fingerprint, revisionId: route, verdict: doubt });
+      expect(await state()).toEqual({ wordsState: 'cant_verify', shownTitle: null });
+      const pass: Verdict = { kind: 'eligible', reasonCode: 'clean', severity: null, shelf: null, retry: false };
+      await prisma.decisionJob.update({ where: { id: jobId }, data: { claim: 2, verdict: { ...pass } } });
+      await discoverGate.commit({ jobId, claim: 2, slot, subjectRef: ref, fingerprint, revisionId: route, verdict: pass });
+      expect(await state()).toEqual({ wordsState: 'passed', shownTitle: 'Cove' });
+      await prisma.decisionJob.update({ where: { id: jobId }, data: { claim: 3, verdict: { ...doubt } } });
+      await discoverGate.commit({ jobId, claim: 3, slot, subjectRef: ref, fingerprint, revisionId: route, verdict: doubt });
+      expect(await state()).toEqual({ wordsState: 'cant_verify', shownTitle: null });
+      await prisma.showcaseCollection.update({ where: { id: made }, data: { wordsUpdatedAt: new Date(Date.now() - 86_400_000) } });
+      await recheckShowcaseWords(1000, async () => true);
+      expect((await state()).wordsState).toBe('checking');
+    } finally {
+      await prisma.decisionReceipt.deleteMany({ where: { jobId } });
+      await prisma.decisionJob.deleteMany({ where: { id: jobId } });
+      if (before) await prisma.decisionSlot.update({ where: { slot }, data: { liveRevisionId: before.liveRevisionId } });
+      else await prisma.decisionSlot.delete({ where: { slot } });
+    }
+  });
+
+  it('leaves the maker and the organisers a nameless place for a work that left Discover, so it can be taken out', async () => {
+    const place = await universe();
+    const [rami, other] = await Promise.all(['Rami', 'Other'].map(makePerson));
+    await join(place.id, other);
+    const inside = await work(rami, true, 'Harbour Secret'), asked = await work(rami, true, 'Lagoon Secret');
+    const made = (await answer(call({ action: 'createCollection', universeId: place.id, title: 'Water' }, place.owner))).createdId as string;
+    await judge('g:' + made);
+    const entryId = await put(place, rami, inside, made);
+    await offered(place.id, rami, asked);
+    for (const id of [inside, asked]) await setOnDiscover({ kind: 'artifact', id }, { on: false }, rami.id);
+
+    for (const person of [null, other]) {
+      const seen = await get(place.id, person);
+      expect([seen.entries, seen.mine, seen.offered]).toEqual([[], [], []]);
+    }
+    const desk = await get(place.id, place.owner);
+    expect(desk.entries).toMatchObject([{ entryId, unavailable: true, title: '', mine: false }]);
+    expect(desk.offered).toMatchObject([{ item: { subjectId: asked, unavailable: true, title: '' } }]);
+    expect(JSON.stringify(desk)).not.toContain('Secret');
+    const own = await get(place.id, rami);
+    expect(own.entries).toMatchObject([{ entryId, unavailable: true, mine: true }]);
+    expect(own.mine).toMatchObject([{ item: { unavailable: true } }]);
+    expect(await webPage(place.id).then(page => page.html)).not.toContain(inside);
+
+    await answer(answerOffer(place.id, place.owner, desk.offered[0], true), 'changed');
+    await answer(call({ action: 'takeBack', universeId: place.id, entryId: own.mine[0].entryId }, rami));
+    await answer(call({ action: 'takeOut', universeId: place.id, entryId }, place.owner));
+    expect(await prisma.showcaseEntry.count({ where: { universeId: place.id } })).toBe(0);
+  });
+
+  it('adds a work named twice in one save once, and reads an identifier two accounts answer to as neither', async () => {
+    const place = await universe();
+    const rami = await makePerson('Rami');
+    const entryId = await put(place, rami, await work(rami));
+    const made = (await answer(call({ action: 'createCollection', universeId: place.id, title: 'Twice' }, place.owner))).createdId as string;
+    const saved = (await answer(call({ action: 'saveCollection', universeId: place.id, collectionId: made, title: 'Twice', intro: '', entries: [entryId, entryId], removed: [] }, place.owner))).showcase;
+    expect(saved.collections[0].entryIds).toEqual([entryId]);
+
+    expect((await get(place.id, place.owner)).organiser).toBe(true);
+    const twin = { id: randomUUID(), uuid: randomUUID(), name: 'Twin', email: place.owner.uuid };
+    await prisma.user.create({ data: twin });
+    people.push(twin.id);
+    expect((await get(place.id, place.owner)).organiser).toBe(false);
   });
 
   it('adds an organiser\'s own work at once, and limits how often one person can offer', async () => {

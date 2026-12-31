@@ -4,9 +4,8 @@ import { prisma } from '@/lib/db';
 import { retryOnDeadlock } from '@/lib/deadlock';
 import { COLLECTION_SIZE, MAX_COLLECTIONS, withFaces } from '@/lib/discover-collections';
 import { activeAccount, description, GalleryError, id, invalid, signedIn, snapshot, title, unavailable, type Tx, type Viewer } from '@/lib/discover-gallery';
-import { entry, key, listed, withStars, type Ref, type Selection } from '@/lib/discover-selection';
+import { entry, key, listed, missing, withStars, type Ref, type Selection } from '@/lib/discover-selection';
 import { libraryAccess, shutOut } from '@/lib/library-service';
-import { findUserByIdentifier } from '@/lib/user-identifier';
 import { parsePlayUri } from '@/lib/utils';
 import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { openShowcaseEntry } from '@/lib/showcase-open';
@@ -20,6 +19,7 @@ import { offeredWork, ownWorks, removedPages, type Offered, type Work } from '@/
  *    agreed to, and a collection's choice is made when it is made and never changed.
  *  - An "anyone" entry is shown only while the work is on Discover, at the live version: it is read from the listing every time
  *    (lib/discover-selection listed), so a listing that ends, is held or is removed drops out at once.
+ *  - A work that can no longer be shown keeps a nameless placeholder for its maker and the organisers, so they can take it out.
  *  - A members-only entry is any of its maker's own creations at the exact version offered (lib/showcase-works). Only the maker
  *    moves it to a newer one. Who is a member is asked on every read (libraryAccess, the Library's test).
  *  - A public universe's page is for anyone, a private one's for its members. An "anyone" collection of a private universe has its
@@ -78,8 +78,9 @@ function changed(): never { throw new GalleryError('changed'); }
 async function viewerId(tx: Tx, viewer: Viewer): Promise<string | null> {
   const { signedIn: isSignedIn, identifier } = viewer.person;
   if (!isSignedIn || !identifier) return null;
-  const user = await findUserByIdentifier(identifier);
-  return user && !user.isGuest ? user.id : null;
+  // As signedIn: an identifier that matches two accounts (one's uuid, another's email) is neither of them
+  const matches = await tx.user.findMany({ where: { isGuest: false, OR: [{ uuid: identifier }, { email: identifier }] }, select: { id: true }, take: 2 });
+  return matches.length === 1 ? matches[0].id : null;
 }
 
 /** The listings of these works that may be shown now, keyed by work. A work whose owner is no longer its maker is left out. */
@@ -131,13 +132,21 @@ export async function showcaseView(tx: Tx, universeId: string, viewer: Viewer) {
   const live = await liveWorks(tx, wanted('anyone'));
   const own = await ownWorks(tx, wanted('members'));
   const removed = await removedPages(tx, universeId, wanted('members').map(row => row.contentHash));
+  // A work that can no longer be shown (it left Discover, or is gone) still holds its place: its maker and the organisers get it
+  // without a name, to take it out
+  const gone = (row: ShowcaseEntry, seenBy: string) => {
+    const mine = row.makerId === userId;
+    if (!mine && !organiser) return undefined;
+    const item = missing({ kind: (row as Ref).kind, subjectId: row.subjectId, version: 1, epoch: null, listingId: null }, false);
+    return { ...item, entryId: row.id, mine, membersOnly: seenBy === 'members' ? true : undefined };
+  };
   const work = (row: ShowcaseEntry, seenBy: string) => {
     if (seenBy === 'anyone') {
       const item = live.get(key(row as Ref));
-      return item ? { ...entry(item), entryId: row.id, mine: item.ownerId === userId } : undefined;
+      return item ? { ...entry(item), entryId: row.id, mine: item.ownerId === userId } : gone(row, seenBy);
     }
     const item = own.get(key(row as Ref));
-    if (!item || item.version !== row.version || (row.contentHash && removed.has(row.contentHash))) return undefined;
+    if (!item || item.version !== row.version || (row.contentHash && removed.has(row.contentHash))) return gone(row, seenBy);
     const mine = item.ownerId === userId;
     const newer = item.latest > item.version;
     // A template can only be opened at its newest version, so an older one is off the page until its maker moves it on
@@ -364,7 +373,7 @@ async function place(tx: Tx, row: ShowcaseEntry, collectionId: string | null) {
 async function putInCollection(tx: Tx, collectionId: string, entryIds: string[]) {
   const there = await tx.showcaseCollectionItem.findMany({ where: { collectionId } });
   const known = new Set(there.map(item => item.entryId));
-  const fresh = entryIds.filter(entryId => !known.has(entryId));
+  const fresh = [...new Set(entryIds)].filter(entryId => !known.has(entryId));
   if (!fresh.length) return;
   if (there.length + fresh.length > COLLECTION_SIZE) full();
   const last = Math.max(-1, ...there.map(item => item.position));

@@ -366,7 +366,13 @@ run('Showcase for members', () => {
       removedAt: new Date(), removedById: place.owner.id,
     } });
     await prisma.artifact.delete({ where: { id: gone } });
-    for (const person of [place.member, place.owner]) expect((await get(place.id, person)).entries).toEqual([]);
+    // The maker and the organisers keep a nameless place for each, to take it out
+    const nameless = { unavailable: true, title: '', membersOnly: true };
+    for (const person of [place.member, place.owner]) {
+      const seen = await get(place.id, person);
+      expect(seen.entries).toMatchObject([{ entryId, ...nameless }, { entryId: second, ...nameless }]);
+      expect(JSON.stringify(seen)).not.toContain('Star Catcher');
+    }
     await answer(open(place.id, place.member, entryId), 'not_found');
     await answer(open(place.id, place.member, second), 'not_found');
     await expect(served(opened.url)).rejects.toMatchObject({ code: 'not_found' });

@@ -63,6 +63,8 @@ async function allowed(tx: Tx, ref: string, purpose: GatePurpose): Promise<Allow
     if (!found) return refused();
     const { revision, state, title, intro } = found;
     const fingerprint = revision + '.' + digest([id, revision, title, intro]);
+    // Words that could not be verified are asked again under a new revision (recheckShowcaseWords); until then only the answer they
+    // already have may be given again
     if (state === 'checking' || (state === 'passed' && purpose === 'shadow') || await hasVerdict(tx, ref, fingerprint)) {
       return { eligible: true, held: false, fingerprint, words: found };
     }
