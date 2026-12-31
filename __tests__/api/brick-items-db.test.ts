@@ -2077,6 +2077,59 @@ run('goals and tasks, in a real database', () => {
       expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), watch.id)).toEqual([]);
     });
 
+    it('a place held by a run stops more goals and tasks without saying live chat is used up', async () => {
+      const gshold = await person('gshold');
+      const watch = await set(gshold, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      // 29 replies recorded, 7 of them by tasks, and one task still running: the last place is held, but chat counts only the 29
+      await usage(gshold, 22, 'dm');
+      await usage(gshold, 7, 'task');
+      await prisma.brickItemRun.create({ data: { itemId: watch.id, dueAt: at(MIN), claimedAt: at(MIN), leaseUntil: at(2 * HOUR), revision: 1, universeAi: true } });
+      expect(await goalsRoom(gshold.id, at(HOUR))).toEqual({ ok: false, resumesAt: WINDOW_ENDS });
+      await usage(gshold, 1, 'dm');
+      expect(await goalsRoom(gshold.id, at(HOUR))).toEqual({ ok: false, resumesAt: WINDOW_ENDS, whole: true });
+    });
+
+    describe('an ask for more goals and tasks ends when one is let in on Universe AI', () => {
+      const askTasks = (who: { id: string }) => prisma.meterRequest.create({ data: { personId: who.id, what: 'tasks', createdAt: at(0) } });
+      const waiting = (who: { id: string }) => prisma.meterRequest.count({ where: { personId: who.id, what: 'tasks', answeredAt: null } });
+      const flight = { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } } as const;
+
+      it('by the clock, but not by another try of a run let in before', async () => {
+        const gsclock = await person('gsclock');
+        const watch = await set(gsclock, flight);
+        await askTasks(gsclock);
+        expect(mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id)).toHaveLength(1);
+        expect(await waiting(gsclock)).toBe(0);
+        // Its server never reported: the same run is handed out again, which shows nothing about room for a new one
+        await askTasks(gsclock);
+        expect(mineIn(await claimWork(at(HOUR + 20 * MIN), 1000), watch.id)).toHaveLength(1);
+        expect(await runsOf(watch.id)).toMatchObject([{ attempts: 2 }]);
+        expect(await waiting(gsclock)).toBe(1);
+      });
+
+      it('by Run now', async () => {
+        const gstap = await person('gstap');
+        const watch = await set(gstap, flight);
+        await askTasks(gstap);
+        expect(await changeItem(gstap.brickId, watch.id, { userId: gstap.uuid, action: 'run' }, at(2 * MIN))).toMatchObject({ ok: true });
+        // Asking for a run lets nothing in yet
+        expect(await waiting(gstap)).toBe(1);
+        expect(mineIn(await claimWork(at(3 * MIN), 1000), watch.id)).toHaveLength(1);
+        expect(await waiting(gstap)).toBe(0);
+      });
+
+      it('not on the owner\u2019s own key, until Universe AI ends up paying for that run', async () => {
+        const gsmine = await person('gsmine');
+        await ownKey(gsmine, {});
+        const watch = await set(gsmine, flight);
+        await askTasks(gsmine);
+        const [run] = mineIn(await claimWork(at(HOUR + 2 * MIN), 1000), watch.id) as { itemId: string; runId: string; attempt: number }[];
+        expect(await waiting(gsmine)).toBe(1);
+        expect(await checkRun(run.runId, run.attempt, at(HOUR + 3 * MIN), 'universe')).toEqual({ ok: true });
+        expect(await waiting(gsmine)).toBe(0);
+      });
+    });
+
     it('a picked reminder being sent holds no place in the usage, since it asks no AI', async () => {
       const gsrem = await person('gsrem');
       const watch = await set(gsrem, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
