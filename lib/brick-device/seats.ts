@@ -39,11 +39,19 @@ export async function lockDevice(tx: Db, deviceId: string): Promise<void> {
 }
 
 /**
+ * One lock for every change that turns on a device key: a link being started, pressed, signed in to or ended by the
+ * device. Taken after the Bricks and before the device's own lock.
+ */
+export async function lockKey(tx: Db, publicKey: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-device-key:${publicKey}`}))`;
+}
+
+/**
  * Ends a device's link, at once and also while it sleeps: no token it holds is good after this, and its key can only
  * start a new link. The caller holds `lockDevice`. The seats go first, then the device's row: the order a Brick delete
  * takes them in.
  */
-export async function endDevice(tx: Db, deviceId: string, byUserId: string, kind: 'disconnected' | 'copied', now: Date): Promise<number> {
+export async function endDevice(tx: Db, deviceId: string, byUserId: string, kind: 'disconnected' | 'copied' | 'unlinked' | 'replaced', now: Date): Promise<number> {
   await tx.brickDeviceSeat.deleteMany({ where: { deviceId } });
   const { linkNumber } = await tx.brickDevice.update({ where: { id: deviceId }, data: { revokedAt: now, linkNumber: { increment: 1 } }, select: { linkNumber: true } });
   await tx.brickDeviceToken.updateMany({ where: { deviceId, revokedAt: null }, data: { revokedAt: now } });

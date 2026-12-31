@@ -59,7 +59,7 @@ export async function claimFixNotice(release: string | undefined, now: Date, pla
   await prisma.brickReportGame.upsert({ where: { id: 'live' }, create: { id: 'live', release, seenAt: now }, update: { release, seenAt: now } });
   // And the first time it asked, kept once: "since it went live" cannot be counted without it
   await prisma.brickReportGame.createMany({ data: [{ id: `first:${release}`.slice(0, 48), release, seenAt: now }], skipDuplicates: true });
-  await markOrbitFixesLive(now);
+  const orbitHeld = await markOrbitFixesLive(now);
   // The release that runs is the fix's, or a later one: a production that jumps from v1.44.3 to v1.44.5 still has the fix entered as v1.44.4.
   // Decided once for each release a fix names, not fix by fix, so every waiting fix is covered on every poll however many there are.
   // A fix in Orbit or by a setting is not the game's to hold or roll back
@@ -93,7 +93,10 @@ export async function claimFixNotice(release: string | undefined, now: Date, pla
       JOIN bots b ON b.id = n.bot_id
       JOIN users u ON b.owner_id = u.id
       WHERE p.state = 'fixed' AND p.live_at IS NOT NULL AND (p.closed_at IS NULL OR p.closed_at <= ${settled})
-        AND (p.release = ANY(${held}::text[]) OR p.fix_kind = 'orbit' OR (p.fix_kind = 'setting' AND ${plain}))
+        -- One grouped into it just now waits the hour too, so a wrong grouping can be undone first
+        AND (m.id = p.id OR m.state_at <= ${settled})
+        AND ((p.release = ANY(${held}::text[]) AND COALESCE(p.fix_kind, 'game') = 'game')
+          OR (p.fix_kind = 'orbit' AND p.release = ANY(${orbitHeld}::text[])) OR (p.fix_kind = 'setting' AND ${plain}))
         AND n.delivered_at IS NOT NULL AND n.taken_back_at IS NULL
         AND b.deleted_at IS NULL AND b.gone_at IS NULL AND u.matrix_chat_id IS NOT NULL
         AND n.owner_hash = encode(sha256(convert_to(u.id,'UTF8')), 'hex')

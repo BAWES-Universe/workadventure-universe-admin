@@ -497,7 +497,11 @@ async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Prom
     const root = own.sameAsId ?? row.problemId;
     const members = { OR: [{ id: root }, { sameAsId: root }] };
     const live = await tx.brickReportNote.findMany({ where: { problem: members, takenBackAt: null }, orderBy: { createdAt: 'asc' }, select: { createdAt: true, problemId: true } });
-    if (own.sameAsId && !live.some((note) => note.problemId === row.problemId)) await tx.brickReportProblem.delete({ where: { id: row.problemId } });
+    if (own.sameAsId && !live.some((note) => note.problemId === row.problemId)) {
+      // Those grouped into it were, through it, grouped into what it was put into
+      const gone = await tx.brickReportProblem.delete({ where: { id: row.problemId }, select: { groupedInto: true } });
+      await tx.brickReportProblem.updateMany({ where: { groupedInto: row.problemId }, data: { groupedInto: gone.groupedInto } });
+    }
     if (live.length === 0) {
       await tx.brickReportProblem.deleteMany({ where: { id: root } });
       return true;
@@ -1118,7 +1122,7 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
   const gameLive = move.to === 'fixed' && move.by === 'game' ? await liveGame() : null;
   return prisma.$transaction(async (tx) => {
     await lockProblems(tx);
-    const problem = await tx.brickReportProblem.findUnique({ where: { id }, select: { code: true, state: true, stateAt: true, issue: true, sameAsId: true } });
+    const problem = await tx.brickReportProblem.findUnique({ where: { id }, select: { code: true, state: true, stateAt: true, issue: true, sameAsId: true, groupedFrom: true } });
     if (!problem) return false;
     const held = await tx.brickReportNote.count({ where: { problem: { OR: [{ id }, { sameAsId: id }] }, takenBackAt: null, deliveredAt: { not: null } } });
     if (held === 0) return false;
@@ -1131,13 +1135,20 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
       cameBack: false,
       reopenedByNote: false,
       sameAsId: null,
+      groupedInto: null,
+      groupedFrom: null,
       liveAt: null as Date | null,
     };
     let data: Prisma.BrickReportProblemUncheckedUpdateInput;
     if (move.to === 'new') {
       if (problem.state === 'new') return false;
       // Opened again from closed, everything it holds counts again; put back from Working on, the last closing still marks what is new since
-      data = { state: 'new', stateAt: now, closedAt: problem.state === 'working' ? undefined : null, closedById: null, onItId: null, onItSince: null, sameAsId: null, release: null, fixKind: null, liveAt: null, done: null, ignoredLevel: null, reopenedByNote: false };
+      data = { state: 'new', stateAt: now, closedAt: problem.state === 'working' ? undefined : null, closedById: null, onItId: null, onItSince: null, sameAsId: null, groupedInto: null, groupedFrom: null, release: null, fixKind: null, liveAt: null, done: null, ignoredLevel: null, reopenedByNote: false };
+      if (problem.state === 'same_as') {
+        // Undo: what was grouped into this one comes back with it, and one that was being worked on still is, by the same person
+        await ungroupFollowers(tx, id, problem.sameAsId);
+        if (problem.groupedFrom === 'working') data = { state: 'working', stateAt: now, closedAt: null, closedById: null, sameAsId: null, groupedInto: null, groupedFrom: null };
+      }
     } else if (move.to === 'working') {
       if (coded && (!move.issue || problem.state !== 'new')) return false;
       if (!coded && problem.state === 'same_as') return false;
@@ -1158,9 +1169,9 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
       const other = await tx.brickReportProblem.findUnique({ where: { id: move.other }, select: { id: true, sameAsId: true } });
       const root = other ? (other.sameAsId ?? other.id) : null;
       if (!root || root === id) return false;
-      // Those already grouped into this one follow it
-      await tx.brickReportProblem.updateMany({ where: { sameAsId: id }, data: { sameAsId: root } });
-      data = { ...closing, state: 'same_as', sameAsId: root, release: null, fixKind: null };
+      // Those already grouped into this one follow it, and their owners wait the hour again before being told of the other's fix
+      await tx.brickReportProblem.updateMany({ where: { sameAsId: id }, data: { sameAsId: root, stateAt: now } });
+      data = { ...closing, state: 'same_as', sameAsId: root, groupedInto: root, groupedFrom: problem.state, release: null, fixKind: null };
     } else {
       if (!open) return false;
       data = { ...closing, state: move.to, release: null, fixKind: null, ignoredLevel: move.to === 'ignored' ? (ignored?.rulesLevel ?? null) : null };
@@ -1170,6 +1181,17 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
     if (CLOSING.includes(move.to)) await tx.brickReportNote.updateMany({ where: { problem: { OR: [{ id }, { sameAsId: id }] }, reopened: true }, data: { reopened: false } });
     return true;
   });
+}
+
+/** Puts back under `id` everything that was grouped into it, or into something grouped into it, and has moved on with it to `root`. */
+async function ungroupFollowers(tx: Prisma.TransactionClient, id: string, root: string | null): Promise<void> {
+  if (!root) return;
+  let under = [id];
+  while (under.length > 0) {
+    const next = await tx.brickReportProblem.findMany({ where: { sameAsId: root, groupedInto: { in: under }, id: { not: id } }, select: { id: true } });
+    under = next.map((one) => one.id);
+    if (under.length > 0) await tx.brickReportProblem.updateMany({ where: { id: { in: under } }, data: { sameAsId: id } });
+  }
 }
 
 /** A level set by hand stays until "Back to automatic". An idea has none. */
