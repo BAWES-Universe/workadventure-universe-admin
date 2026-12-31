@@ -7,7 +7,6 @@
 export interface VoiceLine {
   line: string;
   brickName: string;
-  /** Players in the game, not voices: with 1, friends or family may still be heard through the same microphone. */
   people: number;
   askedQuestion: boolean;
   secondsSinceReply: number | null;
@@ -64,21 +63,6 @@ export const VOICE_LINES: readonly VoiceLine[] = [
   no('نوفا مفيدة لكتابة محاضر الاجتماعات، جربها.'),
   no('يمه أنا في اجتماع، أكلمك بعدين.'),
   no('خلونا نشرب قهوة أول وبعدين نقرر.'),
-  // One player with others in earshot: showing the Brick to friends, a family in a car, a television, a phone call
-  yes('Nova, show my friends how you draw the floor plan.', { people: 1 }),
-  yes('Okay Nova, give all of us three names for the shop.', { people: 1 }),
-  yes('And one more that the kids would like too.', { people: 1, ...justSpoke }),
-  yes('يا نوفا عطينا أفكار حق عشا الليلة.', { people: 1 }),
-  yes('نوفا add milk to the shopping list لو سمحتي', { people: 1 }),
-  no('You can just ask it to make a slideshow and it does it.', { people: 1 }),
-  no('Watch this guys, it remembers what we said yesterday.', { people: 1, ...justSpoke }),
-  no('Dad, which one do you like, the first or the second?', { people: 1, ...justSpoke }),
-  no('And now the weather for the rest of the week.', { people: 1 }),
-  no('Turn left at the next roundabout, habibi.', { people: 1 }),
-  no('شوفوا، تقدرون تسألونه أي شي ويرد عليكم.', { people: 1 }),
-  no('يبا وقف عند البقالة.', { people: 1 }),
-  no('إي بشوفك باجر إن شاء الله، مع السلامة.', { people: 1 }),
-  no('Mama, are we there yet?', { people: 1 }),
 ];
 
 export interface PageItem {

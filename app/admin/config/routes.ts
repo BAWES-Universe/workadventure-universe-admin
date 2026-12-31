@@ -48,9 +48,9 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/invitations/[id]', title: 'Invitation', parent: '/admin/you' },
 
   // Space: explore
-  { pattern: '/admin/discover/universes', title: 'Universes', parent: '/admin/space' },
-  { pattern: '/admin/discover/worlds', title: 'Worlds', parent: '/admin/space' },
-  { pattern: '/admin/discover/rooms', title: 'Rooms', parent: '/admin/space' },
+  { pattern: '/admin/discover/universes', title: 'Discover Universes', parent: '/admin/space' },
+  { pattern: '/admin/discover/worlds', title: 'Discover Worlds', parent: '/admin/space' },
+  { pattern: '/admin/discover/rooms', title: 'Discover Rooms', parent: '/admin/space' },
   { pattern: '/admin/live', title: 'Live now', parent: '/admin/space' },
   { pattern: '/admin/users', title: 'People', parent: '/admin/space' },
   { pattern: '/admin/users/[id]', title: 'Person', parent: '/admin/users' },
@@ -99,8 +99,8 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/github-app', title: 'GitHub for Universe', parent: '/admin' },
   { pattern: '/admin/ai-providers/new', title: 'New provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/usage', title: 'AI usage', parent: '/admin/ai-providers' },
-  { pattern: '/admin/checks', title: 'Automatic checks', parent: '/admin' },
-  { pattern: '/admin/checks/[job]', title: 'Decision model', parent: '/admin/checks' },
+  { pattern: '/admin/checks', title: 'Universe AI', parent: '/admin' },
+  { pattern: '/admin/checks/[job]', title: 'Decision model', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/grants', title: 'Grants', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/voice/new', title: 'New voice provider', parent: '/admin/ai-providers' },
   { pattern: '/admin/ai-providers/voice/[id]', title: 'Voice provider', parent: '/admin/ai-providers' },
