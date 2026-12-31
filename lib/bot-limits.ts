@@ -20,6 +20,8 @@ import {
  */
 
 const SETTING_KEY = 'bot-limits';
+/** When the replies a signed-in person gets last became another number: who ran out is only said under the number saved now. */
+export const REPLY_AMOUNT_SINCE_KEY = 'replyAmountSince';
 
 /**
  * The super admin's limits as saved, the recommended value for anything never changed. A read that fails is logged and
@@ -32,8 +34,9 @@ export async function getServerLimits(db: Pick<Prisma.TransactionClient, 'appSet
   if (savepoint) await savepoint`SAVEPOINT bot_limits_read`;
   try {
     const row = await db.appSetting.findUnique({ where: { key: SETTING_KEY } });
+    const value = row?.value;
     if (savepoint) await savepoint`RELEASE SAVEPOINT bot_limits_read`;
-    return readServerLimits(row?.value);
+    return readServerLimits(value);
   } catch (error) {
     if (savepoint) await savepoint`ROLLBACK TO SAVEPOINT bot_limits_read`.catch(() => undefined);
     console.error('[BotLimits] Could not read the saved limits:', error instanceof Error ? error.message : 'unknown');
@@ -58,6 +61,8 @@ export class LimitsRefused extends Error {}
  */
 export async function saveServerLimits(change: ServerChange, userId: string): Promise<ServerLimits> {
   return prisma.$transaction(async (tx) => {
+    // One save at a time: each writes the whole value back, so two read together would lose one's change
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${SETTING_KEY}))`;
     const row = await tx.appSetting.findUnique({ where: { key: SETTING_KEY } });
     const now = readServerLimits(row?.value);
     // Universe AI's: only what a super admin changed is kept, as on a key, so one never set follows the recommended
@@ -82,6 +87,10 @@ export async function saveServerLimits(change: ServerChange, userId: string): Pr
       create: { key: SETTING_KEY, value, updatedById: userId },
       update: { value, updatedById: userId },
     });
+    if (now.fairUsage.signedIn !== next.fairUsage.signedIn) {
+      const at = new Date().toISOString();
+      await tx.appSetting.upsert({ where: { key: REPLY_AMOUNT_SINCE_KEY }, create: { key: REPLY_AMOUNT_SINCE_KEY, value: at, updatedById: userId }, update: { value: at, updatedById: userId } });
+    }
     return next;
   });
 }
@@ -169,6 +178,10 @@ export interface ServedLimits {
   roomChars: number;
   /** Characters of a document's text kept to find and read again (Orbit clips to it; the bot server reads this much). */
   fileTextChars: number;
+  /** The most a ZIP may unpack to, all its files together. */
+  zipTotalBytes: number;
+  /** The most one file inside a ZIP may be, unpacked. */
+  zipFileBytes: number;
 }
 
 export function servedLimits(reply: ReplyLimits, server: ServerLimits, bot: { maxReplyTokens?: number | null; maxSteps?: number | null }): ServedLimits {
@@ -191,6 +204,8 @@ export function servedLimits(reply: ReplyLimits, server: ServerLimits, bot: { ma
     partChars: Math.min(own.part, own.read),
     roomChars: own.room,
     fileTextChars: server.files.text,
+    zipTotalBytes: server.files.zipTotalMb * 1024 * 1024,
+    zipFileBytes: server.files.zipFileMb * 1024 * 1024,
   };
 }
 

@@ -3,6 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { openNotices } from '@/lib/notices';
 import { dropOrphanedToolSignInNotices } from '@/lib/tool-signin';
+import { refreshStoppedNotices } from '@/lib/ai-key-model-marks';
 
 export const runtime = 'nodejs';
 
@@ -19,6 +20,7 @@ export async function GET(request: NextRequest) {
   if (!user) return respond(request, { error: 'Unauthorized' }, 401);
   try {
     await dropOrphanedToolSignInNotices(user.id);
+    await refreshStoppedNotices(user.id);
     const notices = await openNotices(user.id);
     return respond(request, {
       notices: notices.map((notice) => ({

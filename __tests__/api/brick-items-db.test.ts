@@ -6,6 +6,7 @@
  *
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest __tests__/api/brick-items-db.test.ts
  */
+import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 
@@ -19,13 +20,18 @@ import { makeBrick } from '@/lib/brick-make';
 import { saveServerLimits } from '@/lib/bot-limits';
 import { saveException } from '@/lib/credit-rules';
 import { itemsForScreen } from '@/lib/brick-item-screens';
+import { Prisma } from '@prisma/client';
 import { recheckIfDue } from '@/lib/ai-key-health';
-import { changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, markAsked, readItem, runReportSchema, wakeWaitingItems, type NewItemInput } from '@/lib/brick-items';
+import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
+import { PAID_BY_UNIVERSE_SQL, paidByUniverse, changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, markAsked, readItem, runReportSchema, wakeWaitingItems, type NewItemInput } from '@/lib/brick-items';
 import { recordGrant } from '@/lib/meter-grants';
 import { checkReplyAllowance, windowStart } from '@/lib/reply-limits';
 
 // A Down key's check calls its provider: here only that it was asked for is looked at
 jest.mock('@/lib/ai-key-health', () => ({ ...jest.requireActual('@/lib/ai-key-health'), recheckIfDue: jest.fn(async (key) => key) }));
+
+// Marked models are asked at their provider: here only that it was asked for is looked at
+jest.mock('@/lib/ai-key-model-marks', () => ({ ...jest.requireActual('@/lib/ai-key-model-marks'), askRefusedModelsIfDue: jest.fn(async () => undefined) }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -199,6 +205,66 @@ run('goals and tasks, in a real database', () => {
     expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: check.item.id } })).toMatchObject({ state: 'paused' });
     await changeItem(second.id, goal.id, { userId: dot.uuid, action: 'resume' }, at(2 * HOUR));
     expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: check.item.id } })).toMatchObject({ state: 'on', pausedBy: null, nextDueAt: at(3 * HOUR) });
+  });
+
+  it('a check that keeps to hours runs only inside them, also when it comes late', async () => {
+    const huda = await person('huda-hours');
+    const watch = await set(huda, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    // Set at 9:00 in Kuwait: the next one is 12:00
+    expect(watch.nextDueAt).toBe(at(3 * HOUR).toISOString());
+    // Down until 2 AM: nothing runs at night, it waits for 8 AM
+    expect((await claimDueRuns(at(17 * HOUR))).filter((one) => one.itemId === watch.id)).toEqual([]);
+    expect(await runsOf(watch.id)).toHaveLength(0);
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).nextDueAt).toEqual(at(23 * HOUR));
+    expect((await claimDueRuns(at(23 * HOUR + MIN))).filter((one) => one.itemId === watch.id)).toHaveLength(1);
+  });
+
+  it('a run of a check with hours that was never reported is not handed out again at night', async () => {
+    const noor = await person('noor-hours');
+    const watch = await set(noor, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    // Handed out at 12:00, the bot server goes down, and asks again at 3:00 the next morning
+    const [run] = (await claimDueRuns(at(3 * HOUR))).filter((one) => one.itemId === watch.id);
+    expect(run).toBeDefined();
+    expect((await claimDueRuns(at(18 * HOUR))).filter((one) => one.itemId === watch.id)).toEqual([]);
+    expect((await runsOf(watch.id)).map((one) => one.state)).toEqual(['dropped']);
+    // At 8:00 it is taken back as that same run: its message may have gone out unreported, so the bot server looks it up before saying it
+    const [again] = (await claimDueRuns(at(23 * HOUR + MIN))).filter((one) => one.itemId === watch.id);
+    expect(again).toMatchObject({ runId: run.runId, attempt: 2 });
+    expect((await runsOf(watch.id)).map((one) => one.state)).toEqual(['claimed']);
+  });
+
+  it('a check with hours whose last try ran out at night is given up, and says so only in its hours', async () => {
+    const dana = await person('dana-hours');
+    const item = await set(dana, { kind: 'schedule', words: 'Morning news', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    const mine = <T extends { itemId: string }>(all: T[]) => all.filter((one) => one.itemId === item.id);
+    for (const attempt of [1, 2, 3]) expect(mine(await claimDueRuns(at(3 * HOUR + (attempt - 1) * 20 * MIN)))).toMatchObject([{ attempt }]);
+    // 3 AM: no fourth try, and nothing said
+    const night = await claimWork(at(18 * HOUR));
+    expect(mine(night.runs)).toEqual([]);
+    expect(mine(night.failed)).toEqual([]);
+    expect((await runsOf(item.id))[0]).toMatchObject({ state: 'failed', attempts: 3 });
+    expect(mine((await claimWork(at(23 * HOUR + MIN))).failed)).toHaveLength(1);
+    // Never confirmed: not sent again at 1 AM, and sent again from 8
+    expect(mine((await claimWork(at(40 * HOUR))).failed)).toEqual([]);
+    expect(mine((await claimWork(at(47 * HOUR + MIN))).failed)).toHaveLength(1);
+  });
+
+  it('a run put down outside its hours opens again when it says it had sent its message', async () => {
+    const rami = await person('rami-hours');
+    const watch = await set(rami, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    const [run] = (await claimDueRuns(at(3 * HOUR))).filter((one) => one.itemId === watch.id);
+    await claimDueRuns(at(18 * HOUR));
+    expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped' });
+    expect(await markDelivered(run.runId, `$late-${tag}`, at(18 * HOUR + MIN))).toMatchObject({ ok: true, first: true });
+    expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'claimed' });
+  });
+
+  it('a time put off for usage is not the person’s own snooze: it still waits for the check’s hours', async () => {
+    const sami = await person('sami-hours');
+    const watch = await set(sami, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    await prisma.brickItem.update({ where: { id: watch.id }, data: { nextDueAt: at(14 * HOUR + 5 * MIN), regularDueAt: at(23 * HOUR) } });
+    expect((await claimDueRuns(at(14 * HOUR + 6 * MIN))).filter((one) => one.itemId === watch.id)).toEqual([]);
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).nextDueAt).toEqual(at(23 * HOUR));
   });
 
   it('after an outage a reminder comes once and says it is late, a watch does one fresh check, and nothing is replayed', async () => {
@@ -627,12 +693,16 @@ run('goals and tasks, in a real database', () => {
     const item = await set(wael);
     const [first] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === item.id);
     expect(first).toMatchObject({ deliveredReport: null });
-    const report = { outcome: 'spoke' as const, result: 'The site shows Issued', reached: true, progress: { statusLine: 'Done' } };
+    const report = { outcome: 'spoke' as const, result: 'The site shows Issued', headline: 'Told you it is issued', reached: true, progress: { statusLine: 'Done' } };
     expect(await markDelivered(first.runId, '$event-9', at(HOUR + 2 * MIN), report)).toEqual({ ok: true, eventId: '$event-9', first: true });
     // The first one stands: the same id again, with another report, changes nothing
     expect(await markDelivered(first.runId, '$event-9', undefined, { outcome: 'waiting', result: 'Other' })).toEqual({ ok: true, eventId: '$event-9', first: false });
     const again = (await claimDueRuns(at(HOUR + 20 * MIN))).filter((one) => one.runId === first.runId);
     expect(again).toMatchObject([{ attempt: 2, deliveredEventId: '$event-9', deliveredReport: report }]);
+    // The few words are on the run, not in the kept report, which an earlier release reads with a closed list of keys
+    const kept = await prisma.brickItemRun.findUniqueOrThrow({ where: { id: first.runId } });
+    expect(kept.headline).toBe('Told you it is issued');
+    expect(kept.deliveredReport).not.toHaveProperty('headline');
     // What the run saw and left out, and whether it looked at everything, come back with it
     const full = await set(await person('hessa-report'));
     const [third] = (await claimDueRuns(at(HOUR + 15 * MIN))).filter((one) => one.itemId === full.id);
@@ -1074,6 +1144,19 @@ run('goals and tasks, in a real database', () => {
       expect((await itemRow(goal.id)).askKind).toBe('unsure');
     });
 
+    it('an answer that names its question lands only while that question is the open one', async () => {
+      const { who, goal } = await newGoal('askwhich');
+      const first = await check(goal, 1, unsure);
+      await markAsked(first.runId);
+      const tap = (action: 'keep' | 'done', askRun: string, when: number) => changeItem(who.brickId, goal.id, { userId: who.uuid, action, askRun }, at(when));
+      expect(await tap('keep', first.runId, HOUR + 5 * MIN)).toMatchObject({ ok: true, item: { asking: null } });
+      // A different question is open now: the old message's buttons change nothing
+      const next = await check(goal, 3, { ...unsure, ask: 'date_passed', result: 'The date has passed' });
+      for (const action of ['keep', 'done'] as const) expect(await tap(action, first.runId, 3 * HOUR + 5 * MIN)).toMatchObject({ ok: false, status: 409, code: 'wrong_state' });
+      expect(await itemRow(goal.id)).toMatchObject({ state: 'on', askKind: 'date_passed', askRunId: next.runId });
+      expect(await tap('done', next.runId, 3 * HOUR + 10 * MIN)).toMatchObject({ ok: true, item: { state: 'done' } });
+    });
+
     it('keep going answers it: the goal carries on untouched and that question is never asked of this goal again', async () => {
       const { who, goal } = await newGoal('askkeep');
       const asked = await check(goal, 1, unsure);
@@ -1244,6 +1327,32 @@ run('goals and tasks, in a real database', () => {
       expect(await checkReplyAllowance(gsabel.brickId, { userId: gsabel.uuid, isGuest: false, source: 'universe-ai' }, at(HOUR + 2 * MIN))).toEqual({ allowed: true });
     });
 
+    it('a check that keeps to hours names a time inside them, and a lost notice is not sent again outside them', async () => {
+      const nora = await person('gsnora-hours');
+      const watch = await set(nora, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:05' } });
+      await usage(nora, 9, 'task');
+      const first = await claimWork(at(HOUR + 2 * MIN));
+      // The usage is back at 2 PM, after its hours: it carries on at 8 the next morning
+      expect(first.held.find((one) => one.itemId === watch.id)).toMatchObject({ resumesAt: at(23 * HOUR).toISOString() });
+      // 10:13, never confirmed: outside its hours, so nothing is said
+      expect((await claimWork(at(HOUR + 13 * MIN))).held.filter((one) => one.itemId === watch.id)).toEqual([]);
+      expect(mineIn(await claimWork(at(23 * HOUR + MIN)), watch.id)).toHaveLength(1);
+    });
+
+    it('a notice kept back outside its hours never keeps another from being sent again', async () => {
+      // Only this test's waits, so the batch of one below is decided by them alone
+      await prisma.brickItem.deleteMany({ where: { ownerId: { in: people } } });
+      const rima = await person('gsrima-hours');
+      const night = await set(rima, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:05' } });
+      const plain = await set(rima, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(rima, 9, 'task');
+      await claimWork(at(HOUR + 2 * MIN));
+      // The one with hours has waited longest
+      await prisma.brickItem.update({ where: { id: plain.id }, data: { heldSince: at(HOUR + 3 * MIN) } });
+      expect((await claimWork(at(HOUR + 13 * MIN), 1, 1)).held.map((one) => one.itemId)).toEqual([plain.id]);
+      expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: night.id } })).heldSince).not.toBeNull();
+    });
+
     it('holds a watch once its share is used, says so once with when it carries on, runs nothing meanwhile and carries on when the usage is back', async () => {
       const gsbea = await person('gsbea');
       const watch = await set(gsbea, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
@@ -1270,6 +1379,10 @@ run('goals and tasks, in a real database', () => {
       // The resent notice carries the item's time zone too (the retry path reads it again)
       expect(offered.timeZone).toBe(first.held.find((one) => one.itemId === watch.id)!.timeZone);
       expect(offered.waitId).toBe(first.held.find((one) => one.itemId === watch.id)!.waitId);
+      // Those handed out together name one message, and a notice handed out again keeps that name
+      const named = (work: typeof first) => new Set(work.held.filter((one) => one.userId === gsbea.uuid).map((one) => one.delivery));
+      expect(named(first).size).toBe(1);
+      expect(named(retry)).toEqual(named(first));
       // A confirm for another wait marks nothing; the right one keeps it, and it is not handed out again for this wait
       expect(await markHeldTold(watch.id, new Date(0).toISOString())).toEqual({ ok: true, told: false });
       expect(await markHeldTold('00000000-0000-4000-8000-000000000000', offered.waitId)).toMatchObject({ ok: false, status: 404 });
@@ -1278,6 +1391,8 @@ run('goals and tasks, in a real database', () => {
       const after = await claimWork(at(2 * HOUR));
       expect(mineIn(after, watch.id, briefing.id)).toEqual([]);
       expect(after.held.filter((one) => one.userId === gsbea.uuid).map((one) => one.itemId)).toEqual([briefing.id]);
+      // Only one of the two was confirmed: the other is still the same message, so the chat does not notify again
+      expect(after.held.find((one) => one.itemId === briefing.id)!.delivery).toBe(offered.delivery);
       // The window ends: they carry on, as ordinary runs, and nothing is marked late
       const back = await claimWork(at(5 * HOUR + MIN));
       expect(mineIn(back, watch.id, briefing.id)).toHaveLength(2);
@@ -1495,10 +1610,37 @@ run('goals and tasks, in a real database', () => {
     async function ownNumber(who: { id: string }, amount: number | null) {
       await saveException({ categoryId: 'universe_ai', ...(amount === null ? { schedule: 'none' as const } : { amount, schedule: 'once' as const }), recipients: { kind: 'people', userIds: [who.id] } }, { userId: who.id, superAdmin: true }, NOW);
     }
-    async function ownKey(who: { id: string; brickId: string }, data: { downSince?: Date; ifDown?: 'universe-ai' | 'stop' }, keyId = `key-${who.id}`) {
+    async function ownKey(who: { id: string; brickId: string }, data: { downSince?: Date; ifDown?: 'universe-ai' | 'stop'; model?: string; settings?: object }, keyId = `key-${who.id}`) {
       await prisma.botsAiProvider.create({ data: { providerId: keyId, name: 'Mine', type: 'openai', enabled: true, ownerId: who.id, ...data } });
       await prisma.bot.update({ where: { id: who.brickId }, data: { aiProviderRef: keyId } });
     }
+
+    it('a wait picked up late, outside the check’s hours, is the same wait and is not said again', async () => {
+      const lina = await person('gslina-late');
+      await ownNumber(lina, null);
+      const watch = await set(lina, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:05' } });
+      const told = (work: { held: { itemId: string; waitId: string }[] }) => work.held.filter((one) => one.itemId === watch.id);
+      const [said] = told(await claimWork(at(HOUR + 2 * MIN), 20, undefined, undefined, NEW_SERVER));
+      expect(await markHeldTold(watch.id, said.waitId)).toEqual({ ok: true, told: true });
+      // The bot server is away, and asks again after the next day's hours
+      expect(told(await claimWork(at(26 * HOUR), 20, undefined, undefined, NEW_SERVER))).toEqual([]);
+      expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).heldSince?.toISOString()).toBe(said.waitId);
+      expect(told(await claimWork(at(47 * HOUR + 2 * MIN), 20, undefined, undefined, NEW_SERVER))).toEqual([]);
+    });
+
+    it('a wait for the owner’s go-ahead on their own account is not ended by the check’s hours', async () => {
+      const gsgohours = await person('gsgohours');
+      await ownNumber(gsgohours, null);
+      const watch = await set(gsgohours, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:05' } });
+      await claimWork(at(HOUR + 2 * MIN), 20, undefined, undefined, NEW_SERVER);
+      // The Brick is moved to the owner's own account, and they have not said go on
+      await ownKey(gsgohours, {});
+      for (const when of [26 * HOUR, 47 * HOUR + 2 * MIN]) {
+        expect(mineIn(await claimWork(at(when), 20, undefined, undefined, NEW_SERVER), watch.id)).toEqual([]);
+      }
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: at(HOUR + 2 * MIN) });
+      expect(await runsOf(watch.id)).toHaveLength(0);
+    });
 
     it('a person with no usage: nothing runs, the words for it go only to a server that has them, and Run now says so without a time', async () => {
       const gsnone = await person('gsnone');
@@ -1546,6 +1688,82 @@ run('goals and tasks, in a real database', () => {
       expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), watch.id)).toHaveLength(runs ? 1 : 0);
     });
 
+    const mark = NOW.toISOString();
+    it.each([
+      ['whose only model is marked', 'universe-ai', { refusedModels: { one: mark } }, false],
+      ['whose only model is marked, set to stop', 'stop', { refusedModels: { one: mark } }, true],
+      ['with another model marked', 'universe-ai', { refusedModels: { other: mark } }, true],
+    ] as const)('checks usage for a Brick on a working own key %s', async (name, ifDown, settings, runs) => {
+      const who = await person(`gsmark-${ifDown}-${name.length}`);
+      await ownKey(who, { ifDown, model: 'one', settings });
+      const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(who, 9, 'task');
+      expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), watch.id)).toHaveLength(runs ? 1 : 0);
+    });
+
+    it('names the same payer in code and in SQL for marked models', async () => {
+      const who = await person('gspayer');
+      await ownKey(who, { model: 'one' });
+      const keyId = `key-${who.id}`;
+      const noTools = { modelFacts: { one: { tools: false } } };
+      for (const [aiModel, model, settings] of [
+        [null, 'one', {}],
+        [null, 'one', { refusedModels: { one: mark } }],
+        ['two', 'one', { refusedModels: { two: mark } }],
+        ['two', 'one', { refusedModels: { two: mark, one: mark } }],
+        ['two', 'one', { refusedModels: { two: mark }, ...noTools }],
+        ['two', 'one', { refusedModels: { two: mark }, caps: { tools: false } }],
+        ['two', null, { refusedModels: { two: mark } }],
+        ['models/two', 'one', { kind: 'gemini', refusedModels: { two: mark, one: mark } }],
+        [null, null, { refusedModels: { one: mark } }],
+        [null, 'one', { refusedModels: { one: mark }, standIn: 'three' }],
+        [null, 'one', { refusedModels: { one: mark, three: mark }, standIn: 'three' }],
+        ['two', 'one', { refusedModels: { two: mark, one: mark }, standIn: 'three' }],
+        [null, null, { refusedModels: { one: mark }, standIn: 'three' }],
+        [null, 'one', { refusedModels: { one: mark }, standIn: 'three', modelFacts: { three: { tools: false } } }],
+        // Where a provider has no long names, "models/two" is a model of its own
+        ['models/two', 'one', { kind: 'lmstudio', refusedModels: { two: mark, one: mark } }],
+        ['models/two', 'models/one', { kind: 'lmstudio', refusedModels: { 'models/two': mark, one: mark } }],
+      ] as const) {
+        await prisma.botsAiProvider.update({ where: { providerId: keyId }, data: { model, settings } });
+        const bot = await prisma.bot.update({ where: { id: who.brickId }, data: { aiModel } });
+        const [inSql] = await prisma.$queryRaw<{ paid: boolean }[]>(Prisma.sql`SELECT COALESCE(${PAID_BY_UNIVERSE_SQL}, false) AS "paid" FROM "bots" b WHERE b."id" = ${who.brickId}`);
+        expect([aiModel, model, settings, inSql.paid]).toEqual([aiModel, model, settings, await paidByUniverse(prisma, bot)]);
+      }
+    });
+
+    it('reaches every marked key of waiting items in turn, past one page of them', async () => {
+      const mine: string[] = [];
+      for (let n = 0; n < 55; n += 1) {
+        const who = await person(`gsmany-${n}`);
+        await ownNumber(who, null);
+        await ownKey(who, { model: 'one', settings: { refusedModels: { one: mark } } });
+        await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+        mine.push(`key-${who.id}`);
+      }
+      jest.mocked(askRefusedModelsIfDue).mockClear();
+      for (let poll = 0; poll < 8; poll += 1) await claimWork(at(HOUR + (2 + poll * 6) * MIN));
+      const asked = new Set(jest.mocked(askRefusedModelsIfDue).mock.calls.map(([key]) => key.providerId));
+      expect(mine.filter((id) => !asked.has(id))).toEqual([]);
+      // Their waiting items would crowd the pages the tests after this one claim from
+      await prisma.brickItem.deleteMany({ where: { bot: { aiProviderRef: { in: mine } } } });
+      await prisma.botsAiProvider.deleteMany({ where: { providerId: { in: mine } } });
+    }, 120_000);
+
+    it('asks the marked models of a waiting item\u2019s key again, as a Brick asking for the key does', async () => {
+      const who = await person('gsask');
+      await ownNumber(who, null);
+      await ownKey(who, { model: 'one', settings: { refusedModels: { one: mark } } });
+      const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await claimWork(at(HOUR + 2 * MIN));
+      jest.mocked(askRefusedModelsIfDue).mockClear();
+      await claimWork(at(HOUR + 10 * MIN));
+      expect(jest.mocked(askRefusedModelsIfDue).mock.calls.map(([key]) => key.providerId)).toContain(`key-${who.id}`);
+      // The model answered again: its own key pays, and the item runs without any usage of Universe AI
+      await prisma.botsAiProvider.update({ where: { providerId: `key-${who.id}` }, data: { settings: {} } });
+      expect(mineIn(await claimWork(at(HOUR + 12 * MIN)), watch.id)).toHaveLength(1);
+    });
+
     it('looks again at the Down key of a waiting item, so it runs once the key works', async () => {
       const gsdown = await person('gsdown');
       await ownNumber(gsdown, null);
@@ -1559,6 +1777,107 @@ run('goals and tasks, in a real database', () => {
       await prisma.botsAiProvider.update({ where: { providerId: `key-${gsdown.id}` }, data: { downSince: null } });
       expect(mineIn(await claimWork(at(HOUR + 12 * MIN)), watch.id)).toHaveLength(1);
       expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: null, heldNoUsage: false });
+    });
+
+    it('does not carry a wait over to another of the owner’s accounts until they say go on', async () => {
+      const gsswap = await person('gsswap');
+      await ownNumber(gsswap, null);
+      await ownKey(gsswap, { downSince: NOW });
+      const watch = await set(gsswap, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await claimWork(at(HOUR + 2 * MIN));
+      await ownKey(gsswap, {}, `key2-${gsswap.id}`);
+      expect(mineIn(await claimWork(at(7 * DAY)), watch.id)).toEqual([]);
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: at(HOUR + 2 * MIN), heldGoOnRef: `key-${gsswap.id}` });
+      expect(await changeItem(gsswap.brickId, watch.id, { action: 'run', userId: gsswap.uuid, key: randomUUID() })).toMatchObject({ ok: true });
+      expect(mineIn(await claimWork(new Date(Date.now() + MIN)), watch.id)).toHaveLength(1);
+    });
+
+    it('says which account a waiting item waits for their word on, and takes “Go on” for that account only', async () => {
+      const gsword = await person('gsword');
+      const watch = await set(gsword, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(gsword, 9, 'task');
+      await claimWork(at(HOUR + 2 * MIN));
+      const shown = async () => {
+        const listed = await listItems(gsword.brickId, gsword.uuid);
+        return listed.ok ? listed.items.find((one) => one.id === watch.id)?.goOn : undefined;
+      };
+      // On Universe AI it goes on by itself when there is room: nothing is asked of them
+      expect(await shown()).toBeUndefined();
+      await ownKey(gsword, { settings: { kind: 'openai' } });
+      expect(await shown()).toEqual({ account: 'OpenAI', key: `key-${gsword.id}` });
+      await ownKey(gsword, {}, `key2-${gsword.id}`);
+      // The card still names the first account: nothing is taken for the second
+      const goOn = (onKey: string) => changeItem(gsword.brickId, watch.id, { action: 'run', userId: gsword.uuid, key: randomUUID(), onKey });
+      expect(await goOn(`key-${gsword.id}`)).toMatchObject({ ok: false, code: 'account_changed' });
+      expect(await shown()).toEqual({ account: 'Mine', key: `key2-${gsword.id}` });
+      expect(await goOn(`key2-${gsword.id}`)).toMatchObject({ ok: true });
+      // Said: it is about to run, so it no longer waits for them
+      expect(await shown()).toBeUndefined();
+    });
+
+    it('brings a wait from before these columns across: said once, and ending by itself only where the account is known to be the same', async () => {
+      const gsoldwait = await person('gsoldwait');
+      const gsmovedwait = await person('gsmovedwait');
+      const waits: { item: string; since: Date }[] = [];
+      for (const who of [gsoldwait, gsmovedwait]) {
+        await ownKey(who, {});
+        const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+        waits.push({ item: watch.id, since: at(HOUR) });
+        await prisma.brickItem.update({ where: { id: watch.id }, data: { heldSince: at(HOUR), heldToldAt: at(HOUR), nextDueAt: at(5 * HOUR) } });
+      }
+      // The first Brick was last changed before its wait began; the second one since, so its account may be another one
+      await prisma.bot.update({ where: { id: gsoldwait.brickId }, data: { updatedAt: at(0) } });
+      await prisma.bot.update({ where: { id: gsmovedwait.brickId }, data: { updatedAt: at(2 * HOUR) } });
+      const updates = readFileSync('prisma/migrations/20270105100600_brick_item_held_again/migration.sql', 'utf8')
+        .replace(/^--.*$/gm, '')
+        .split(';')
+        .map((one) => one.trim())
+        .filter((one) => one.startsWith('UPDATE'));
+      expect(updates).toHaveLength(2);
+      const undo = new Error('undo');
+      let rows: { heldTimes: number; heldToldUntil: Date | null; heldGoOnRef: string | null }[] = [];
+      // Rolled back, so the rows other tests made stay as they were
+      await expect(
+        prisma.$transaction(async (tx) => {
+          for (const one of updates) await tx.$executeRawUnsafe(one);
+          rows = await Promise.all(waits.map(({ item }) => tx.brickItem.findUniqueOrThrow({ where: { id: item } })));
+          throw undo;
+        }),
+      ).rejects.toBe(undo);
+      expect(rows[0]).toMatchObject({ heldTimes: 1, heldToldUntil: at(5 * HOUR), heldGoOnRef: `key-${gsoldwait.id}` });
+      expect(rows[1]).toMatchObject({ heldTimes: 1, heldToldUntil: at(5 * HOUR), heldGoOnRef: null });
+    });
+
+    it('answers the same “Go on” again without a second run, also after what it let go on has run', async () => {
+      const gsagaintap = await person('gsagaintap');
+      await ownNumber(gsagaintap, null);
+      await ownKey(gsagaintap, { downSince: NOW });
+      const watch = await set(gsagaintap, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await claimWork(at(HOUR + 2 * MIN));
+      await ownKey(gsagaintap, {}, `key2-${gsagaintap.id}`);
+      const tap = { action: 'run' as const, userId: gsagaintap.uuid, key: randomUUID(), onKey: `key2-${gsagaintap.id}` };
+      expect(await changeItem(gsagaintap.brickId, watch.id, tap)).toMatchObject({ ok: true });
+      expect(mineIn(await claimWork(new Date(Date.now() + MIN)), watch.id)).toHaveLength(1);
+      const runs = () => prisma.brickItemRun.count({ where: { itemId: watch.id } });
+      const before = await runs();
+      expect(await changeItem(gsagaintap.brickId, watch.id, tap)).toMatchObject({ ok: true });
+      expect(await runs()).toBe(before);
+    });
+
+    it('keeps a confirm for one telling from marking the next one', async () => {
+      const gsdupsay = await person('gsdupsay');
+      const watch = await set(gsdupsay, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      await usage(gsdupsay, 9, 'task');
+      const mine = (work: Awaited<ReturnType<typeof claimWork>>) => work.held.filter((one) => one.itemId === watch.id);
+      const [first] = mine(await claimWork(at(HOUR + 2 * MIN), 1000));
+      expect(await markHeldTold(watch.id, first.waitId, '$first', first.delivery)).toEqual({ ok: true, told: true });
+      await usage(gsdupsay, 9, 'task');
+      await prisma.botsAiUsage.updateMany({ where: { talkedPersonId: gsdupsay.id }, data: { timestamp: at(5 * HOUR + MIN) } });
+      await prisma.replyWindow.update({ where: { key: `ua:person:${gsdupsay.id}` }, data: { startedAt: at(5 * HOUR) } });
+      const [second] = mine(await claimWork(at(5 * HOUR + 2 * MIN), 1000));
+      expect(second.delivery).not.toBe(first.delivery);
+      expect(await markHeldTold(watch.id, first.waitId, '$first', first.delivery)).toEqual({ ok: true, told: false });
+      expect(await markHeldTold(watch.id, second.waitId, '$second', second.delivery)).toEqual({ ok: true, told: true });
     });
 
     it('a wait that turns from used up to none is a new one, said again without a time', async () => {
@@ -1591,12 +1910,12 @@ run('goals and tasks, in a real database', () => {
     });
 
     it('a run handed out again after its own key went Down is checked like a new one', async () => {
-      const gsagain = await person('gsagain');
-      await ownKey(gsagain, {});
-      const watch = await set(gsagain, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      const gstwice = await person('gstwice');
+      await ownKey(gstwice, {});
+      const watch = await set(gstwice, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       expect(mineIn(await claimWork(at(HOUR + 2 * MIN)), watch.id)).toHaveLength(1);
-      await ownNumber(gsagain, null);
-      await prisma.botsAiProvider.update({ where: { providerId: `key-${gsagain.id}` }, data: { downSince: at(HOUR + 3 * MIN) } });
+      await ownNumber(gstwice, null);
+      await prisma.botsAiProvider.update({ where: { providerId: `key-${gstwice.id}` }, data: { downSince: at(HOUR + 3 * MIN) } });
       expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
       expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped', universeAi: false });
       expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldNoUsage: true });
@@ -1853,11 +2172,57 @@ run('goals and tasks, in a real database', () => {
         expect(mineIn(await claimWork(at(HOUR + 30 * MIN), 1000), watch.id)).toEqual([]);
         const kept = await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } });
         expect(kept.heldNoUsage).toBe(false);
-        // A new wait: what was said of having none is no longer on record
-        expect(kept).toMatchObject({ heldSince: at(HOUR + 30 * MIN), heldToldAt: null, heldNoticeAt: null });
+        // A new wait, now for the runs a day: what was said of having none is no longer on record, and this one is told
+        expect(kept).toMatchObject({ heldSince: at(HOUR + 30 * MIN), heldToldAt: null, heldNoticeAt: at(HOUR + 30 * MIN), heldTimes: 0 });
       } finally {
         await saveServerLimits({ bricks: { runsPerDay: 24 } }, gsgiven.id);
       }
+    });
+
+    it('says that a check waits when the runs a day are used up, once, with the figures of the card', async () => {
+      const gsday2 = await person('gsday2');
+      await saveServerLimits({ bricks: { runsPerDay: 1 } }, gsday2.id);
+      try {
+        const watch = await set(gsday2, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+        const other = await set(gsday2, { kind: 'watch', words: 'Other', condition: 'It drops', cadence: { type: 'every', minutes: 600 } });
+        await prisma.brickItemRun.create({ data: { itemId: other.id, dueAt: at(MIN), claimedAt: at(HOUR), leaseUntil: at(2 * HOUR), revision: 1, state: 'done', attempts: 1, universeAi: true } });
+        const first = await claimWork(at(HOUR + 2 * MIN), 1000);
+        expect(mineIn(first, watch.id)).toEqual([]);
+        const told = first.held.filter((one) => one.itemId === watch.id);
+        expect(told).toMatchObject([{ resumesAt: at(25 * HOUR).toISOString(), facts: { reason: 'day_full', used: 1, share: 1, eligibleAt: at(25 * HOUR).toISOString() } }]);
+        expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ nextDueAt: at(25 * HOUR), heldToldUntil: at(25 * HOUR) });
+        expect(await markHeldTold(watch.id, told[0].waitId)).toEqual({ ok: true, told: true });
+        const later = await claimWork(at(2 * HOUR), 1000);
+        expect(later.held.filter((one) => one.itemId === watch.id)).toEqual([]);
+      } finally {
+        await saveServerLimits({ bricks: { runsPerDay: 24 } }, gsday2.id);
+      }
+    });
+
+    it('says once more when the named time passes and it still waits, and after that only asks for the card to change', async () => {
+      const gsonemore = await person('gsonemore');
+      const watch = await set(gsonemore, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      // The window starts at NOW and is 5 hours long; each window below is used up again before it is looked at
+      const full = async (from: number) => {
+        await usage(gsonemore, 9, 'task');
+        await prisma.botsAiUsage.updateMany({ where: { talkedPersonId: gsonemore.id }, data: { timestamp: at(from + MIN) } });
+        await prisma.replyWindow.update({ where: { key: `ua:person:${gsonemore.id}` }, data: { startedAt: at(from) } });
+      };
+      const notices = async (when: number) => (await claimWork(at(when), 1000)).held.filter((one) => one.itemId === watch.id);
+      await full(0);
+      const [first] = await notices(HOUR + 2 * MIN);
+      expect(first.again).toBeUndefined();
+      expect(await markHeldTold(watch.id, first.waitId, '$first')).toEqual({ ok: true, told: true });
+      await full(5 * HOUR);
+      const [second] = await notices(5 * HOUR + 2 * MIN);
+      expect(second).toMatchObject({ again: 'message', waitId: first.waitId, resumesAt: at(10 * HOUR).toISOString() });
+      expect(await markHeldTold(watch.id, second.waitId, '$second')).toEqual({ ok: true, told: true });
+      expect(await notices(6 * HOUR)).toEqual([]);
+      await full(10 * HOUR);
+      const [third] = await notices(10 * HOUR + 2 * MIN);
+      expect(third).toMatchObject({ again: 'card', eventId: '$second' });
+      expect(await markHeldTold(watch.id, third.waitId)).toEqual({ ok: true, told: true });
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldTimes: 3, heldEventId: '$second' });
     });
 
     it.each([['another person’s', true], ['a server provider', false]] as const)('checks usage for a Brick on %s key, which the server pays for', async (_name, personal) => {
@@ -1902,14 +2267,15 @@ run('goals and tasks, in a real database', () => {
         },
         replyWindow: { findUnique: async () => (seen.push('window') as unknown, { startedAt: at(0) }) },
         meterGrant: { findMany: async () => (seen.push('extra usage') as unknown, []) },
+        limitExtra: { aggregate: async () => (seen.push('extra replies') as unknown, { _sum: { amount: BigInt(0) } }) },
         grantRule: { findMany: async () => (seen.push('own number') as unknown, []) },
       };
       // The global client must not be touched by either
-      const spies = [jest.spyOn(prisma, '$queryRaw'), jest.spyOn(prisma.replyWindow, 'findUnique'), jest.spyOn(prisma.meterGrant, 'findMany'), jest.spyOn(prisma.botsAiUsage, 'count'), jest.spyOn(prisma.grantRule, 'findMany')];
+      const spies = [jest.spyOn(prisma, '$queryRaw'), jest.spyOn(prisma.replyWindow, 'findUnique'), jest.spyOn(prisma.meterGrant, 'findMany'), jest.spyOn(prisma.limitExtra, 'aggregate'), jest.spyOn(prisma.botsAiUsage, 'count'), jest.spyOn(prisma.grantRule, 'findMany')];
       try {
         expect(await goalsRoom(gstx.id, at(HOUR), db as never, settings)).toEqual({ ok: true });
         expect(await windowStart(`ua:person:${gstx.id}`, 5, at(HOUR), db as never)).toEqual(at(HOUR));
-        expect(seen.sort()).toEqual(['extra usage', 'own number', 'usage', 'window', 'window start']);
+        expect(seen.sort()).toEqual(['extra replies', 'extra usage', 'own number', 'usage', 'window', 'window start']);
         for (const spy of spies) expect(spy).not.toHaveBeenCalled();
       } finally {
         for (const spy of spies) spy.mockRestore();

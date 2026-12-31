@@ -21,10 +21,16 @@ jest.mock('@/lib/db', () => ({
     botsAiUsage: { count: jest.fn() },
     botReplyLimitHit: { createMany: jest.fn() },
     meterGrant: { findMany: jest.fn() },
+    meterRequest: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
     grantRule: { findMany: jest.fn().mockResolvedValue([]) },
   },
 }));
 import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { extraFor } from '@/lib/limit-extras';
+jest.mock('@/lib/limit-extras', () => {
+  const actual = jest.requireActual('@/lib/limit-extras');
+  return { ...actual, extraFor: jest.fn(actual.extraFor) };
+});
 
 const db = prisma as unknown as {
   $queryRaw: jest.Mock;
@@ -159,6 +165,15 @@ describe('Universe AI, per person', () => {
     expect(await checkReplyAllowance('bot-1', { ...SARA, source: 'universe-ai' }, NOW)).toMatchObject({ allowed: false, limit: 'universe-ai', noTime: true });
     counts(30);
     expect(await checkReplyAllowance('bot-1', { ...SARA, source: 'universe-ai' }, NOW)).not.toHaveProperty('noTime');
+  });
+
+  it('keeps the ordinary reset when extra replies make a zero base usable', async () => {
+    jest.mocked(repliesPerWindowFor).mockResolvedValueOnce(0);
+    jest.mocked(extraFor).mockResolvedValueOnce(2);
+    counts(2);
+    const answer = await checkReplyAllowance('bot-1', { ...SARA, source: 'universe-ai' }, NOW);
+    expect(answer).toMatchObject({ allowed: false, limit: 'universe-ai', who: 'member' });
+    expect(answer).not.toHaveProperty('noTime');
   });
 
   it('still has a time when the one reply a person has is kept from a greeting', async () => {

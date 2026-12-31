@@ -452,6 +452,15 @@ export async function refundHold(input: { holdKey: string; refundKey: string; am
   });
 }
 
+/** End the unused part of a People gift while the caller holds the person's spending lock. Existing holds can still settle. */
+export async function endLotIn(tx: Tx, input: { lotId: string; personId: string; note: string }, now: Date): Promise<boolean> {
+  const lot = await tx.creditLot.findFirst({ where: { id: input.lotId, personId: input.personId, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] }, select: { startsAt: true } });
+  if (!lot) return false;
+  // A lot ends after it starts, also when it is ended in the moment it was made
+  await tx.creditLot.update({ where: { id: input.lotId }, data: { expiresAt: new Date(Math.max(now.getTime(), lot.startsAt.getTime() + 1)), note: input.note } });
+  return true;
+}
+
 /** Holds whose time ran out without being settled or released: what they spent is not known, so they keep counting until a reconciler closes them. */
 export async function lapsedHolds(now: Date = new Date(), limit = 100): Promise<HoldView[]> {
   const rows = await prisma.creditHold.findMany({ where: { state: 'held', expiresAt: { lte: now } }, include: { allocations: { orderBy: { position: 'asc' } } }, orderBy: { expiresAt: 'asc' }, take: limit });

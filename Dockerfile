@@ -28,7 +28,7 @@ RUN rm -f next-env.d.ts || true
 # next build (the TypeScript step in particular) can run out of Node's default heap and crash
 # with "JavaScript heap out of memory" on a big build. Give the build 4 GB of heap. This is a
 # ceiling, not a reservation, and it only applies to this builder stage, not the runtime image.
-ENV NODE_OPTIONS=--max-old-space-size=4096
+ENV NODE_OPTIONS=--max-old-space-size=6144
 
 # Production builds must provide the exact WorkAdventure play origin.
 ARG NEXT_PUBLIC_PLAY_URL
@@ -38,6 +38,11 @@ ENV NEXT_PUBLIC_PLAY_URL=$NEXT_PUBLIC_PLAY_URL
 # unset before the build, so a build without them produces the same bundle as before.
 ARG NEXT_PUBLIC_SENTRY_DSN_ADMIN
 ARG NEXT_PUBLIC_SENTRY_ENVIRONMENT
+
+# The version this image is released as (production builds only; empty otherwise). The error tracker names the
+# release by it. Declared late: a new value rebuilds only what comes after.
+ARG RELEASE_VERSION=""
+ENV RELEASE_VERSION=$RELEASE_VERSION
 
 # DATABASE_URL is required during build for Prisma Client initialization
 # Use a dummy value since we're not connecting to a database during build
@@ -50,6 +55,8 @@ FROM node:20.19-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3333
+ARG RELEASE_VERSION=""
+ENV RELEASE_VERSION=$RELEASE_VERSION
 
 # Copy production dependencies (includes next and @prisma/client)
 COPY --from=deps /app/node_modules ./node_modules
@@ -85,6 +92,9 @@ COPY --from=builder /app/config ./config
 # Copy built application
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/public ./public
+# The one-off scripts/add-page-links.ts, run by hand in the container (tsconfig.json resolves its @/ imports)
+COPY --from=builder /app/tsconfig.json ./tsconfig.json
+COPY scripts/add-page-links.ts ./scripts/add-page-links.ts
 # The start script: applies the database migrations, then starts the app (see CMD below)
 COPY scripts/start.sh ./scripts/start.sh
 RUN chmod +x ./scripts/start.sh

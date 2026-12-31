@@ -756,8 +756,10 @@ shared list (`lib/cors.ts`): Orbit's own origin, the game's origin and any in `C
 
 - Query: `path` (required), the room's path `/@/universe/world/room`.
 - Headers: `Authorization: Bearer {sessionId}` for a signed-in person. Without it the caller is a guest.
-- `200` `{ "status": "open", "room": { "id", "name" }, "world": { "name" }, "universe": { "name" }, "pictureUrl": string | null }`
-  when they may enter the room (public, or theirs, or a world they belong to, and not banned from it).
+- `200` `{ "status": "open", "room": { "id", "name" }, "world": { "name" }, "universe": { "name" }, "pictureUrl": string | null, "mapUrl": string | null }`
+  when they may enter the room (public, or theirs, or a world they belong to, and not banned from it). `mapUrl` is the
+  file the room opens (its saved `.wam`, or its plain map while never opened), for the game to draw a picture from when
+  there is no `pictureUrl`. Asking never creates or moves a room file.
 - `200` `{ "status": "unavailable" }` (signed in) or `{ "status": "sign_in" }` (guest) when they may not, or there is no
   such room. The two are not told apart.
 - `400` not a room path, `401` the session has run out, `403` an origin outside that list,
@@ -958,6 +960,14 @@ Get a single bot by UUID.
 **Error:** `401 Unauthorized` if authentication required but missing, `404 Not Found` if bot not found
 
 ---
+
+### GET /api/bots/:id/places
+
+Rooms a person may enter, for their Brick to show as a card. Service token only.
+
+**Query:** `userId` (game uuid or email, required), `signedIn=true` when the game checked that they signed in (without it they are answered as a guest), and either `q` (words to match against room, world and universe names) or `roomUrl` (one room; an empty list when the person may not enter it).
+
+**Response:** `{ places: [{ roomUrl, room, world, universe, description?, pictureUrl? }] }`, at most 5. "May enter" is the game's rule: a public room, or one in a world or universe of theirs, and no ban on their account. A ban on an IP address is not checked here (no address is sent); entry itself refuses it. Rooms are looked for, by words or by address, only in the universes the Brick is in now and the person's own. `pictureUrl` is the preview of the template the room was made from.
 
 ### PUT /api/bots/:id
 

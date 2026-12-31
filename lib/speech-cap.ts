@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
+import { extraFor } from '@/lib/limit-extras';
 import { monthOf } from '@/lib/meter-values';
 
 /**
@@ -17,7 +18,7 @@ import { monthOf } from '@/lib/meter-values';
  */
 export type SpeechStop = { stopped: 'month' | 'person' | 'not_set'; resetsAt: string };
 
-type Db = Pick<typeof prisma, 'meterEvent' | 'appSetting'>;
+type Db = Pick<typeof prisma, 'meterEvent' | 'appSetting' | 'limitExtra'>;
 
 export async function checkSpeechCap(input: { personId: string | null; seconds: number; inFlight?: { all: number; mine: number } }, now: Date = new Date(), db: Db = prisma): Promise<SpeechStop | null> {
   const month = monthOf(now);
@@ -33,6 +34,6 @@ export async function checkSpeechCap(input: { personId: string | null; seconds: 
   // reserved in the meantime would see the same total and all pass at the last minute of a Limit
   const waiting = input.inFlight ?? { all: 0, mine: 0 };
   if (Number(all._sum.quantity ?? 0) + waiting.all + input.seconds > settings.speechCeilingSeconds) return { stopped: 'month', resetsAt };
-  if (mine && Number(mine._sum.quantity ?? 0) + waiting.mine + input.seconds > settings.speechMemberCeilingSeconds) return { stopped: 'person', resetsAt };
+  if (mine && input.personId && Number(mine._sum.quantity ?? 0) + waiting.mine + input.seconds > settings.speechMemberCeilingSeconds + (await extraFor(input.personId, 'voice', now, db))) return { stopped: 'person', resetsAt };
   return null;
 }
