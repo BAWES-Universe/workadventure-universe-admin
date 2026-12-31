@@ -289,7 +289,7 @@ export function createEngine(deps: EngineDeps) {
     required: requiredFor(job.slot),
     policyVersion: revision.policyVersion,
     shelves: subject.shelves,
-    ...(subject.shelfNames ? { shelfNames: subject.shelfNames.map(({ id, labelEn, labelAr }) => ({ id, labelEn, labelAr })) } : {}),
+    ...(subject.shelfNames ? { shelfNames: subject.shelfNames.map(({ id, slug, labelEn, labelAr }) => ({ id, slug, labelEn, labelAr })) } : {}),
   });
 
   /** One row in the decision log. A failure to write it is logged by code and never stops the decision. */

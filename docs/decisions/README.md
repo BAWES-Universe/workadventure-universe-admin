@@ -23,6 +23,8 @@ Nothing on the page needs doing once a model is in use.
   rest). So is a finding the model is less than 80% sure of (`REFUSE_AT` in `lib/decisions/ask.ts`, not yet tried on a real model), and a page
   that could not all be read. The exception is a page that may hold a password or a key: it stays off. Sound and video are not checked. A
   second model, where one was chosen, is still asked and can refuse.
+- **Refused.** The maker is told which kind it is: a scam, hateful or harassing, graphic violence or sexual content. The kinds are asked in
+  the same one question, and how sure the model is that a page is bad at all is their sum, so doubt about which kind does not let it through.
 - **Slow or down.** A page waits and is tried again. A Brick asks the speaker.
 - **Wrong.** Once a day each model in use is asked the made-up test set again (`lib/decisions/health.ts`), which costs a test's worth. One that
   would now get a bad item through, on two runs an hour apart, is left alone until a later run passes: community pages wait, and a Brick asks

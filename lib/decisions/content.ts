@@ -175,7 +175,7 @@ export async function readSubject(tx: Tx, subjectRef: string, purpose: GatePurpo
   const content = await evidence(tx, item);
   const shelves = 'collection' in item ? [] : await tx.discoverShelf.findMany({
     where: { retiredAt: null, ...(item.listing.template ? { artifactsOnly: false } : {}) },
-    select: { id: true, labelEn: true, labelAr: true },
+    select: { id: true, slug: true, labelEn: true, labelAr: true },
     orderBy: [{ order: 'asc' }, { id: 'asc' }],
   });
   // Object reads are outside the handover transaction. Check again before any data leaves Orbit.
