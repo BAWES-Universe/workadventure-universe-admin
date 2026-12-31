@@ -1,7 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { extendHoldIn, leaseUntil } from '@/lib/computer-lease';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What the game relay saw go wrong on a computer job's model calls, kept by Orbit (table computer_job_faults) so that Orbit, and not the memory of one
@@ -140,7 +139,6 @@ export async function recordFaults(botId: string, jobId: string, rows: FaultInpu
       if (outcome.conflict) {
         conflicts++;
         console.error(outcome.unnamedSlots ? '[Computer] A fault row could not be kept: too many different reports for one turn of unnamed runs. Job' : '[Computer] A fault row could not be kept: its call id is already used by another run or turn of the job. Job', jobId);
-        reportFailure('lib/computer-faults', 'A fault row could not be kept');
       }
       continue;
     }
@@ -153,7 +151,6 @@ export async function recordFaults(botId: string, jobId: string, rows: FaultInpu
       if (outcome.conflict) {
         conflicts++;
         console.error('[Computer] A fault row could not be kept: too many different reports for one turn of unnamed runs. Job', jobId);
-        reportFailure('lib/computer-faults', 'A fault row could not be kept');
       }
       continue;
     }
@@ -178,7 +175,6 @@ export async function recordFaults(botId: string, jobId: string, rows: FaultInpu
       if (kept && (kept.run !== data.run || kept.turn !== data.turn)) {
         conflicts++;
         console.error('[Computer] A fault row could not be kept: its call id is already used by another run or turn of the job. Job', jobId);
-        reportFailure('lib/computer-faults', '[Computer] A fault row could not be kept: its call id is already used by anothe…', error);
       }
     }
   }

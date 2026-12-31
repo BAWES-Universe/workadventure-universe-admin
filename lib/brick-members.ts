@@ -13,7 +13,6 @@ import { reconcileDiscover } from '@/lib/discover';
 import { dropOthersVisionKey } from '@/lib/bot-vision';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { memberKeyChoice, takesMyKey, type MemberKeyChoice } from '@/lib/brick-own-key';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A Brick a team shares, step 1: the people and their two parts.
@@ -995,7 +994,7 @@ export async function changeSettings(botId: string, userId: string, change: Shar
   // Told after the save: a notice that fails never undoes what was saved
   if (done.at && done.holderId !== userId) {
     await tellHolder(botId, done.holderId, userId, done.saved.name, done.before, done.saved.chatInstructions, done.at).catch((error: unknown) =>
-      { console.error('Error telling a holder their Brick’s instructions changed:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/brick-members', 'Error telling a holder their Brick’s instructions changed', error); });
+      console.error('Error telling a holder their Brick’s instructions changed:', error instanceof Error ? error.message : 'unknown'));
   }
   return done.saved;
 }

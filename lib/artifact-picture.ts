@@ -8,13 +8,18 @@
  */
 import { createHash } from 'node:crypto';
 import { drawingPolicy } from '@/lib/artifact-pass';
-import type { ArtifactKind, MediaFile } from '@/lib/artifacts';
+import type { ArtifactKind } from '@/lib/artifacts';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
-import { prisma } from '@/lib/db';
-import { reportFailure } from '@/lib/report-failure';
+import sharp from 'sharp';
+import { markdownDocument } from '@/lib/artifact-public';
+import { METHOD } from '@/lib/preview-queue';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { parse, type DefaultTreeAdapterMap } from 'parse5';
 
 /** What `pictureKeyFor` makes, and nothing else in an artifact's folder does. */
-export const PICTURE_KEY = /^artifacts\/[^/]+\/card-[0-9a-f]{32}\.webp$/;
+export const PICTURE_KEY =
+  /^(?:artifacts\/[^/]+|library\/[^/]+\/[^/]+)\/(?:card-[0-9a-f]{32}\.webp|preview-\d+-[0-9a-f]{32}\.(?:webp|jpg|mp4))$/;
 
 /**
  * In the artifact's own folder, named by a digest of the version's file. So there is one per file (a version saved before
@@ -25,42 +30,41 @@ export function pictureKeyFor(fileKey: string): string {
   return `${root}/${artifact}/card-${createHash('sha256').update(fileKey).digest('hex').slice(0, 32)}.webp`;
 }
 
-/** A document has no picture: its card is its title. */
-const PICTURED: readonly ArtifactKind[] = ['app', 'page', 'svg'];
-
-/** The top of the page as a narrow phone shows it, in the shape of the card's picture, at twice the dots. */
 export const PICTURE_WIDTH = 370;
-export const PICTURE_HEIGHT = 221;
-
-/**
- * The page is given a moment to draw itself, then pictured if it is still the page: one that sent itself somewhere else is
- * not, since what would be taken is not the page. The service evaluates this until it is true.
- */
-const SETTLED = "performance.now() > 1500 && location.protocol === 'file:' && location.pathname.endsWith('.html')";
-/** No longer than a reader would wait. */
-const GIVE_UP_AFTER_MS = 15_000;
-/** The pictures beside the page that are sent along; what is over this is left out of the picture. */
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-/** Far more than a picture of this size ever is. */
+export const PICTURE_HEIGHT = 222;
 const MAX_PICTURE_BYTES = 2 * 1024 * 1024;
-/** No call to the bucket or the database is waited for longer. */
+const GIVE_UP_AFTER_MS = 15_000;
 const STORE_GIVES_UP_AFTER_MS = 10_000;
-/** How long a picture whose keeping was never settled stays before the pass that removes old files takes it. */
-const UNSETTLED_FOR_MS = 60 * 60_000;
-/**
- * As many at once as the picture service draws (--chromium-max-concurrency), and one of any one owner's, so a person whose
- * pages never settle holds up only their own. A card that finds the line full asks again another time.
- */
-const AT_ONCE = 2;
-const WAITING_AT_MOST = 40;
-const WAITING_PER_OWNER = 5;
-/** A card is answered by now even when its picture is still in line or being made: it is there the next time. */
-const ANSWER_WITHIN_MS = 20_000;
-/** A page that could not be pictured is not tried again for a while. */
-const TRY_AGAIN_AFTER_MS = 10 * 60_000;
-const REMEMBERED = 5000;
+export const serviceAddress = (): string | null => process.env.ARTIFACT_PICTURES_URL?.replace(/\/+$/, '') || null;
 
-const serviceAddress = (): string | null => process.env.ARTIFACT_PICTURES_URL?.replace(/\/+$/, '') || null;
+export type PictureSize = 'card' | 'link';
+export function captureSettings(kind: ArtifactKind, size: PictureSize, retry: boolean) {
+  const app = kind === 'app';
+  const link = size === 'link';
+  const wait = retry ? 6000 : app ? 2500 : 1500;
+  const ready = app
+    ? "document.fonts.status === 'loaded'"
+    : `(performance.now() >= 8000 ||
+    (document.fonts.status === 'loaded' && Array.from(document.images).every(i => i.complete) &&
+     performance.now() - window.__stillSince >= 500))`;
+  return {
+    width: link ? 800 : app ? 640 : PICTURE_WIDTH,
+    height: link ? 420 : app ? 384 : PICTURE_HEIGHT,
+    deviceScaleFactor: link ? 1.5 : app ? 1.15625 : 2,
+    clip: true,
+    format: link ? 'jpeg' : 'webp',
+    quality: link ? 85 : 80,
+    waitForExpression: `(() => {
+      if (location.protocol !== 'file:' || !location.pathname.endsWith('/index.html')) return false;
+      if (window.__stillSince === undefined) {
+        window.__stillSince = performance.now();
+        new MutationObserver(() => { window.__stillSince = performance.now() })
+          .observe(document, { childList:true, subtree:true, characterData:true, attributes:true });
+      }
+      return performance.now() >= ${wait} && ${ready};
+    })()`,
+  };
+}
 
 /** A request may not carry a sign-in in its address: it goes in the header. */
 function reach(service: string): { address: string; headers: Record<string, string> } {
@@ -90,27 +94,43 @@ export function pictureDocument(content: string, kind: ArtifactKind): string {
           'media-src file: data: blob:',
         ];
   const policy = [...limits, "connect-src 'none'", "form-action 'none'", "base-uri 'none'"].join('; ');
-  const style = kind === 'svg' ? '<style>body{margin:0}svg{max-width:100%;height:auto}</style>' : '';
+  const style =
+    kind === 'svg'
+      ? '<style>body{margin:0;display:grid;place-items:center;height:100vh}svg{display:block;max-width:100vw;max-height:100vh;width:auto;height:auto}</style>'
+      : '';
+  if (kind === 'markdown') {
+    return markdownDocument(content)
+      .replace('img-src https: data:', 'img-src data:')
+      .replace(
+        '</head>',
+        '<style>html{background:#edeaf3}body{margin:5%;border-radius:8px;background:white;color:#17141f;box-shadow:0 4px 16px #211a3333}pre{color:white}</style></head>',
+      )
+      .replace('<body>', '<body dir="auto">');
+  }
   // The policy comes first, so nothing the page holds can get ahead of it
   return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}">${style}${content}`;
 }
 
-export async function takePicture(service: string, document: string, images: { name: string; body: Uint8Array }[]): Promise<Uint8Array> {
+export async function takePicture(
+  service: string,
+  document: string,
+  images: { name: string; body: Uint8Array }[],
+  kind: ArtifactKind = 'page',
+  size: PictureSize = 'card',
+  retry = false,
+): Promise<Uint8Array> {
   const form = new FormData();
   form.append('files', new Blob([document], { type: 'text/html' }), 'index.html');
   for (const image of images) form.append('files', new Blob([image.body as BlobPart]), image.name);
-  const fields = {
-    width: PICTURE_WIDTH,
-    height: PICTURE_HEIGHT,
-    deviceScaleFactor: 2,
-    clip: true,
-    format: 'webp',
-    quality: 80,
-    waitForExpression: SETTLED,
-  };
+  const fields = captureSettings(kind, size, retry);
   for (const [name, value] of Object.entries(fields)) form.append(name, String(value));
   const { address, headers } = reach(service);
-  const response = await fetch(`${address}/forms/chromium/screenshot/html`, { method: 'POST', headers, body: form, signal: AbortSignal.timeout(GIVE_UP_AFTER_MS) });
+  const response = await fetch(`${address}/forms/chromium/screenshot/html`, {
+    method: 'POST',
+    headers,
+    body: form,
+    signal: AbortSignal.timeout(GIVE_UP_AFTER_MS),
+  });
   if (!response.ok) throw new Error(`The picture service answered ${response.status}`);
   return readUpTo(response, MAX_PICTURE_BYTES);
 }
@@ -131,7 +151,7 @@ async function readUpTo(response: Response, most: number): Promise<Uint8Array> {
 }
 
 /** A bucket or a database that does not answer must not hold a place in the line for good. */
-function soon<T>(work: Promise<T>): Promise<T> {
+export function soon<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error('The bucket or the database took too long')), STORE_GIVES_UP_AFTER_MS);
@@ -139,158 +159,128 @@ function soon<T>(work: Promise<T>): Promise<T> {
   return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
-class Busy extends Error {}
-
-let drawing = 0;
-const drawingFor = new Set<string>();
-const line: { owner: string; go: () => void }[] = [];
-
-function moveUp(): void {
-  for (let at = 0; drawing < AT_ONCE && at < line.length; ) {
-    if (drawingFor.has(line[at].owner)) {
-      at++;
-      continue;
-    }
-    const [first] = line.splice(at, 1);
-    drawing++;
-    drawingFor.add(first.owner);
-    first.go();
-  }
-}
-
-async function inTurn<T>(owner: string, work: () => Promise<T>): Promise<T> {
-  if (line.length >= WAITING_AT_MOST || line.filter((waiting) => waiting.owner === owner).length >= WAITING_PER_OWNER) throw new Busy();
-  await new Promise<void>((go) => {
-    line.push({ owner, go });
-    moveUp();
-  });
-  try {
-    return await work();
-  } finally {
-    drawing--;
-    drawingFor.delete(owner);
-    moveUp();
-  }
-}
-
-async function stored(files: ArtifactFiles, key: string): Promise<boolean> {
-  try {
-    const first = await soon(files.read(key, { start: 0, end: 0 }));
-    if (first instanceof ReadableStream) await first.cancel();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function bytesOf(files: ArtifactFiles, key: string): Promise<Uint8Array> {
-  return soon(files.read(key).then(async (body) => (body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer()))));
-}
-
-/** What is being made or has been answered, so that a card seen by many at once is pictured once. */
-const known = new Map<string, { at: number; made: Promise<boolean> }>();
-const failed = new WeakSet<Promise<boolean>>();
-
-/**
- * Its row goes: it is a version's picture, to be kept. When that cannot be said now, what was answered is forgotten, so
- * the next ask finds the picture and says it.
- */
-function settle(key: string, fileKey: string): Promise<void> {
-  return soon(prisma.libraryPendingFile.deleteMany({ where: { key } })).then(
-    () => undefined,
-    () => void known.delete(fileKey),
+export async function bytesOf(files: ArtifactFiles, key: string): Promise<Uint8Array> {
+  return soon(
+    files.read(key).then(async (body) => (body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer()))),
   );
 }
 
-async function take(files: ArtifactFiles, service: string, fileKey: string, kind: ArtifactKind, media: MediaFile[]): Promise<boolean> {
-  const key = pictureKeyFor(fileKey);
-  const images: { name: string; body: Uint8Array }[] = [];
-  let bytes = 0;
-  for (const file of media) {
-    if (!file.contentType.startsWith('image/') || bytes + file.sizeBytes > MAX_IMAGE_BYTES) continue;
-    bytes += file.sizeBytes;
-    images.push({ name: file.name, body: await bytesOf(files, file.key) });
-  }
-  const picture = await takePicture(service, pictureDocument(await soon(files.get(fileKey)), kind), images);
-  // Listed before it is stored: if anything below fails, or Orbit stops half way, the pass that removes old files takes it
-  await soon(prisma.libraryPendingFile.deleteMany({ where: { key } }));
-  await soon(prisma.libraryPendingFile.createMany({ data: [{ key, notBefore: new Date(Date.now() + UNSETTLED_FOR_MS) }], skipDuplicates: true }));
-  /** Whether no version of the page is at this address any more: deleted, or moved ("Just you", unpublished). */
-  const gone = async () => (await soon(prisma.artifactVersion.count({ where: { fileKey } }))) === 0;
-  const written = files.put(key, picture, 'image/webp');
-  try {
-    await soon(written);
-    // Its page went while it was being made: the picture goes too
-    if (await gone()) {
-      await soon(files.remove([key]));
-      return false;
+export type Keys = Record<string, string>;
+export function keys(value: unknown): Keys {
+  if (!value || typeof value !== 'object') return {};
+  return Object.fromEntries(Object.entries(value).filter(([, key]) => typeof key === 'string' && PICTURE_KEY.test(key)));
+}
+
+export function previewKey(file: string, slot: string, revision = ''): string {
+  const prefix = file
+    .split('/')
+    .slice(0, file.startsWith('library/') ? 3 : 2)
+    .join('/');
+  const id = createHash('sha256')
+    .update(JSON.stringify([file, METHOD, slot, revision]))
+    .digest('hex')
+    .slice(0, 32);
+  const ext = slot === 'clip' ? 'mp4' : slot.endsWith('link') ? 'jpg' : 'webp';
+  return `${prefix}/preview-${METHOD}-${id}.${ext}`;
+}
+
+export function selected(row: { choice?: string; blank?: boolean; pictures?: unknown }, size: PictureSize): string | undefined {
+  const map = keys(row.pictures);
+  const pick = row.choice && row.choice !== 'auto' ? row.choice : row.blank ? 'moment2' : '';
+  return map[pick + size] ?? map[size];
+}
+
+/**
+ * The picture for Discover and what is made from it. The check there reads the page's words and code, never a picture, so one the
+ * owner sent in stays on their links, in chats and in their lists, and Discover shows what the page itself looks like.
+ */
+export function shelfPicture(row: Parameters<typeof selected>[0], size: PictureSize) {
+  return selected(row.choice === 'own' ? { ...row, choice: 'auto' } : row, size);
+}
+
+export async function analyse(bytes: Uint8Array) {
+  const data = await sharp(bytes).resize(185, 111, { fit: 'fill' }).removeAlpha().toColourspace('srgb').raw().toBuffer();
+  const counts = new Map<number, number>();
+  let best = 0,
+    count = 0;
+  for (let i = 0; i < data.length; i += 3) {
+    const rgb = data.readUIntBE(i, 3);
+    const n = (counts.get(rgb) ?? 0) + 1;
+    counts.set(rgb, n);
+    if (n > count) {
+      count = n;
+      best = rgb;
     }
-  } catch (error) {
-    // A write that was given up on may still land, after the removal below: looked at again when it does. A page that is
-    // still there keeps it
-    written
-      .then(async () => {
-        if (await gone()) return files.remove([key]);
-        await settle(key, fileKey);
-        known.delete(fileKey);
+  }
+  let close = 0;
+  const paper = [best >> 16, (best >> 8) & 255, best & 255];
+  for (let i = 0; i < data.length; i += 3) if (paper.every((c, j) => Math.abs(data[i + j] - c) <= 12)) close++;
+  return { paper, fraction: close / (185 * 111), solid: counts.size === 1 };
+}
+
+export function fallbackFor(kind: ArtifactKind, stats: Awaited<ReturnType<typeof analyse>>, retry: boolean) {
+  if (stats.fraction < 0.98) return 'keep';
+  if (!retry) return 'retry';
+  return kind === 'app' || (kind === 'page' ? stats.fraction >= 0.99 : stats.solid) ? 'typeset' : 'keep';
+}
+
+export const escapeHtml = (text: string) =>
+  text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+export function firstWords(source: string) {
+  let words = '';
+  function walk(node: DefaultTreeAdapterMap['node']) {
+    if (words.length > 160 || ['script', 'style', 'head', 'template', 'noscript'].includes(node.nodeName)) return;
+    if ('attrs' in node && node.attrs.some((a) => a.name === 'hidden' || (a.name === 'aria-hidden' && a.value === 'true'))) return;
+    if ('value' in node) words += ' ' + node.value;
+    if ('childNodes' in node) node.childNodes.forEach(walk);
+  }
+  walk(parse(source));
+  return [...words.replace(/\s+/g, ' ').trim()].slice(0, 120).join('');
+}
+
+let fonts: string | undefined;
+export function houseFonts() {
+  if (fonts) return fonts;
+  const embed = (family: string, name: string, subset: string) =>
+    [400, 700]
+      .map((weight) => {
+        const font = readFileSync(join(process.cwd(), 'node_modules', '@fontsource', name, 'files', `${name}-${subset}-${weight}-normal.woff2`));
+        return `@font-face{font-family:"${family}";font-weight:${weight};src:url(data:font/woff2;base64,${font.toString(
+          'base64',
+        )}) format("woff2")}`;
       })
-      .catch(() => undefined);
-    // Its row stays, so whatever did land is removed even if this does not manage it
-    await soon(files.remove([key])).catch(() => undefined);
-    throw error;
+      .join('');
+  return (fonts = embed('Inter', 'inter', 'latin') + embed('Noto Sans Arabic', 'noto-sans-arabic', 'arabic'));
+}
+
+function luminance(rgb: number[]) {
+  const [r, g, b] = rgb.map((n) => (n / 255 <= 0.04045 ? n / 3294.6 : ((n / 255 + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+export function typeset(title: string, words = '', paper = [246, 245, 250]) {
+  const l = luminance(paper) + 0.05;
+  const ink = l / (luminance([23, 20, 31]) + 0.05) >= 1.05 / l ? '#17141f' : '#fff';
+  return pictureDocument(
+    `<style>${houseFonts()}
+*{box-sizing:border-box;margin:0}
+body{width:100vw;height:100vh;overflow:hidden;background:rgb(${paper.join(
+      ',',
+    )});color:${ink};display:flex;flex-direction:column;justify-content:center;gap:3vh;padding:9vh 9vw;font-family:Inter,"Noto Sans Arabic",sans-serif}
+h1,p{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+h1{font-size:clamp(20px,11.5vh,72px);line-height:1.2;padding-bottom:.08em;font-weight:750;letter-spacing:-.015em;text-align:start;text-wrap:balance}
+h1:dir(rtl){letter-spacing:0;line-height:1.35}
+p{font-size:clamp(12px,6vh,34px);line-height:1.45;opacity:.78}</style>
+<body><h1 dir="auto">${escapeHtml(title)}</h1><p dir="auto">${escapeHtml(words)}</p>`,
+    'page',
+  );
+}
+
+export async function encoded(bytes: Uint8Array, size: PictureSize) {
+  const image = sharp(bytes, { limitInputPixels: 40_000_000 }).rotate().flatten({ background: '#f6f5fa' });
+  if (size === 'card') return image.resize(740, 444).webp({ quality: 80 }).toBuffer();
+  for (const quality of [85, 78, 70, 60, 50, 40]) {
+    const result = await image.clone().resize(1200, 630).jpeg({ quality }).toBuffer();
+    if (result.length < 600_000) return result;
   }
-  await settle(key, fileKey);
-  return true;
-}
-
-async function make(files: ArtifactFiles, service: string, fileKey: string, kind: ArtifactKind, media: MediaFile[], owner: string): Promise<boolean> {
-  const key = pictureKeyFor(fileKey);
-  if (await stored(files, key)) {
-    // It is this version's picture: nothing is to take it away, even if Orbit stopped before saying so
-    await settle(key, fileKey);
-    return true;
-  }
-  return inTurn(owner, () => take(files, service, fileKey, kind, media));
-}
-
-
-/** Whether this version has a picture, taking it first if it has none yet. */
-export function ensurePicture(files: ArtifactFiles, fileKey: string, kind: ArtifactKind, media: MediaFile[], owner: string): Promise<boolean> {
-  const service = serviceAddress();
-  if (!service || !PICTURED.includes(kind)) return Promise.resolve(false);
-  const before = known.get(fileKey);
-  if (before && !(failed.has(before.made) && Date.now() - before.at > TRY_AGAIN_AFTER_MS)) return answered(before.made);
-  const made: Promise<boolean> = make(files, service, fileKey, kind, media, owner)
-    .catch((error: unknown) => {
-      // The line was full: nothing is wrong with the page, so the next ask tries it
-      if (error instanceof Busy) {
-        known.delete(fileKey);
-        return false;
-      }
-      // Never the file's key: it is the address the page is served from
-      console.error('Could not picture a page for its card:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/artifact-picture', 'Could not picture a page for its card', error);
-      return false;
-    })
-    .then((has) => {
-      if (!has) failed.add(made);
-      return has;
-    });
-  if (known.size >= REMEMBERED) known.delete(known.keys().next().value as string);
-  known.set(fileKey, { at: Date.now(), made });
-  return answered(made);
-}
-
-/** What was made, or "no picture" for now when that takes too long. The making goes on. */
-function answered(made: Promise<boolean>): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout>;
-  const late = new Promise<boolean>((done) => {
-    timer = setTimeout(() => done(false), ANSWER_WITHIN_MS);
-  });
-  return Promise.race([made, late]).finally(() => clearTimeout(timer));
-}
-
-/** Only for tests. */
-export function forgetPictures(): void {
-  known.clear();
+  throw new Error('Picture too large');
 }

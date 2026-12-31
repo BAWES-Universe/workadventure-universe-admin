@@ -2,7 +2,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { Prisma } from '@prisma/client';
 import { ArtifactError } from '@/lib/artifacts';
 import { prisma } from '@/lib/db';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Fills, for one person, what rows made before the work identity was kept (or by the release before, while the upgrade rolls
@@ -380,7 +379,6 @@ export async function reconcileWork(userId: string, files: Files, page?: string,
     if (leaving && page !== undefined) await prisma.$transaction((tx) => closeComparisons(tx, userId, page, unanswered));
   } catch (error) {
     console.error('[DailyPublishing] Could not look at earlier versions:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error instanceof Error ? error.name : 'unknown');
-    reportFailure('lib/daily-publishing/reconcile', '[DailyPublishing] Could not look at earlier versions', error);
     if (leaving) throw error;
   }
 }

@@ -2,7 +2,6 @@ import { classifyCharge } from '@/lib/credit-values';
 import { findRefund, holdCredit, refundHold, releaseHold, releaseKeyIfNothingHeld, settleHold } from '@/lib/credit-spend';
 import { checkSpend } from '@/lib/spend-rules';
 import { setInstantFunds, type InstantFunds } from '@/lib/instant/funds';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What the Instant executor (O2) needs from the funding books, as the contract in lib/instant/funds.ts. Amounts are whole micros of a
@@ -40,7 +39,6 @@ export function createInstantFunds(clock: () => Date = () => new Date()): Instan
         return { ok: false, reason: held.reason === 'credit_used_up' || held.reason === 'not_set' ? held.reason : held.reason === 'not_given' ? 'credit_not_given' : 'unavailable' };
       } catch (error) {
         console.error('[Funding] Could not hold Instant credit:', error instanceof Error ? error.message : 'unknown');
-        reportFailure('lib/funding/instant-funds', '[Funding] Could not hold Instant credit', error);
         return { ok: false, reason: 'unavailable' };
       }
     },
@@ -53,7 +51,6 @@ export function createInstantFunds(clock: () => Date = () => new Date()): Instan
         return { ok: false };
       } catch (error) {
         console.error('[Funding] Could not settle Instant credit:', error instanceof Error ? error.message : 'unknown');
-        reportFailure('lib/funding/instant-funds', '[Funding] Could not settle Instant credit', error);
         return { ok: false };
       }
     },
@@ -69,7 +66,6 @@ export function createInstantFunds(clock: () => Date = () => new Date()): Instan
         return { ok: false };
       } catch (error) {
         console.error('[Funding] Could not release Instant credit:', error instanceof Error ? error.message : 'unknown');
-        reportFailure('lib/funding/instant-funds', '[Funding] Could not release Instant credit', error);
         return { ok: false };
       }
     },
@@ -80,7 +76,6 @@ export function createInstantFunds(clock: () => Date = () => new Date()): Instan
         return done.ok ? { ok: true, refundedMicros: done.refundedMicros } : { ok: false, refundedMicros: 0, reason: done.reason };
       } catch (error) {
         console.error('[Funding] Could not refund Instant credit:', error instanceof Error ? error.message : 'unknown');
-        reportFailure('lib/funding/instant-funds', '[Funding] Could not refund Instant credit', error);
         return { ok: false, refundedMicros: 0, reason: 'unavailable' };
       }
     },
@@ -90,7 +85,6 @@ export function createInstantFunds(clock: () => Date = () => new Date()): Instan
         return seen.found ? { status: 'found', refundedMicros: seen.refundedMicros } : { status: 'none' };
       } catch (error) {
         console.error('[Funding] Could not look up an Instant give-back:', error instanceof Error ? error.message : 'unknown');
-        reportFailure('lib/funding/instant-funds', '[Funding] Could not look up an Instant give-back', error);
         return { status: 'unavailable' };
       }
     },

@@ -1,6 +1,5 @@
 import { addNotice, clearNotices } from '@/lib/notices';
 import { sendPush } from '@/lib/push';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Telling the owner a device was linked, the ways Orbit can without a game change: a notice on Orbit home and a push.
@@ -17,7 +16,6 @@ export async function tellLinked(ownerId: string, deviceId: string, name: string
     await addNotice({ userId: ownerId, kind: DEVICE_NOTICE, dedupeKey: `linked:${deviceId}:${linkNumber}`, title: 'A device was linked', body, badge: null, href: devicePath(deviceId) });
   } catch (error) {
     console.error('[Devices] Could not write the notice:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/brick-device/told', '[Devices] Could not write the notice (linked)', error);
   }
   // No `url`: the game's service worker only opens the game's own addresses, so a tap just opens Universe
   await sendPush(ownerId, 'directMessages', { title: 'A device was linked', body, tag: `brick-device:${deviceId}` });
@@ -31,7 +29,6 @@ export async function tellCopied(ownerId: string, deviceId: string, name: string
     await addNotice({ userId: ownerId, kind: DEVICE_NOTICE, dedupeKey: `copied:${deviceId}:${linkNumber}`, title: 'A device was disconnected', body, badge: null, href: '/admin/devices' });
   } catch (error) {
     console.error('[Devices] Could not write the notice:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/brick-device/told', '[Devices] Could not write the notice (disconnected)', error);
   }
   await sendPush(ownerId, 'directMessages', { title: 'A device was disconnected', body, tag: `brick-device:${deviceId}` });
 }
@@ -41,7 +38,6 @@ async function clear(ownerId: string, prefix: string): Promise<void> {
     await clearNotices(ownerId, DEVICE_NOTICE, prefix);
   } catch (error) {
     console.error('[Devices] Could not clear the notice:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/brick-device/told', '[Devices] Could not clear the notice', error);
   }
 }
 

@@ -3,7 +3,6 @@ import { Prisma } from '@prisma/client';
 import { ALERT_TRANSACTION_OPTIONS, tellSentry } from '@/lib/computer-alerts';
 import { prisma } from '@/lib/db';
 import { sweepLimits, DISCOVER_SWEEP_MS } from '@/lib/discover-sweep';
-import { reportFailure } from '@/lib/report-failure';
 
 // PagerDuty's default escalation timeout for an unacknowledged incident.
 // https://docs.pagerduty.com/incident-management/schedules/escalation-policies
@@ -105,7 +104,6 @@ export function startDiscoverCaseAlerts(run: () => Promise<number> = alertCases)
     } catch {
       // Cases stay due. A driver or SDK error could contain private data.
       console.error('[Discover] Could not send case alerts.');
-      reportFailure('lib/discover-case-alerts', '[Discover] Could not send case alerts');
     } finally {
       running = false;
     }

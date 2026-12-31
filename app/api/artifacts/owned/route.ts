@@ -11,4 +11,4 @@ export const runtime = 'nodejs';
  * Auth: ADMIN_API_TOKEN (the game's server). Body: { person: { signedIn, identifier, name? }, offset? }
  * Response: { artifacts: [...], total, next }. A guest owns none.
  */
-export const POST = artifactRoute('POST /api/artifacts/owned', 'game', ownedListSchema, (body) => listOwnedBy(body.person, body.offset ?? 0));
+export const POST = artifactRoute('POST /api/artifacts/owned', 'game', ownedListSchema, (body) => listOwnedBy(body.person, body.offset ?? 0, body.kind));

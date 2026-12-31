@@ -11,7 +11,6 @@ import type { Prisma } from '@prisma/client';
 import { markCommand, parseMark, validMark } from '@/lib/computer-fence-script';
 import type { MachineMark, MarkPart } from '@/lib/computer-fence-script';
 import type { ComputerProvider } from '@/lib/computer-provider';
-import { reportFailure } from '@/lib/report-failure';
 
 export type { MachineMark };
 
@@ -68,14 +67,12 @@ export async function refreshMarkParts(botId: string, ref: string, provider: Com
     const mark = done.exitCode === 0 ? parseMark(done.stdout) : null;
     if (!mark) {
       console.error('[Computer] The computer’s parts could not be read after a restart');
-      reportFailure('lib/computer-mark', 'The computer’s parts could not be read after a restart');
       return false;
     }
     const saved = await prisma.brickComputer.updateMany({ where: { botId, providerRef: ref, machine: 'working', markBootId: mark.bootId }, data: { markParts: mark.parts as unknown as Prisma.InputJsonValue } });
     return saved.count === 1;
   } catch (error) {
     console.error('[Computer] The computer’s parts could not be saved after a restart:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer-mark', '[Computer] The computer’s parts could not be saved after a restart', error);
     return false;
   }
 }

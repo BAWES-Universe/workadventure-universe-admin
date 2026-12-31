@@ -7,7 +7,6 @@ import { coldHoldKey, coldProofPendingKey, deleteAllArchives, removeBrickObjects
 import { lockPurgeAlone } from '@/lib/brick-purge-lock';
 import { clearBrickRefusals, KeyMoved, lockKeysOfRun, whileKeyMoves } from '@/lib/ai-key-refusals';
 import { sentCopiesOf } from '@/lib/brick-files';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The final purge of a deleted Brick (audit F08, GPT 6.10; Khalid, 17 Nov: when a Brick is deleted, delete EVERYTHING, keep nothing).
@@ -166,7 +165,6 @@ export async function finishOutside(botId: string, now: Date = new Date()): Prom
         machineGone = true;
       } catch (error) {
         console.error('[Brick purge] A machine could not be removed:', error instanceof Error ? error.message : 'unknown');
-        reportFailure('lib/brick-purge', '[Brick purge] A machine could not be removed', error);
         left.push('machine');
       }
     }
@@ -185,7 +183,6 @@ export async function finishOutside(botId: string, now: Date = new Date()): Prom
     } catch (error) {
       coldGone = false;
       console.error('[Brick purge] Cold storage copies could not be deleted:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/brick-purge', '[Brick purge] Cold storage copies could not be deleted', error);
       left.push('cold storage copies');
     }
     if (!coldGone) {
@@ -210,7 +207,6 @@ export async function finishOutside(botId: string, now: Date = new Date()): Prom
         }
       } catch (error) {
         console.error('[Brick purge] Saved files could not be deleted:', error instanceof Error ? error.message : 'unknown');
-        reportFailure('lib/brick-purge', '[Brick purge] Saved files could not be deleted', error);
         left.push('saved files');
       }
     }
@@ -260,7 +256,6 @@ export async function sweepPurges(now: Date = new Date(), only?: string[], batch
     } catch (error) {
       // The database failed under the note: it is still there, and the next sweep tries again
       console.error('[Brick purge] A purged Brick could not be finished:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/brick-purge', '[Brick purge] A purged Brick could not be finished', error);
     }
   }
   return finished;
@@ -307,7 +302,6 @@ export async function confirmChatPurges(botIds: string[], now: Date = new Date()
     } catch (error) {
       // The note is there and the next sweep tries again
       console.error('[Brick purge] A purged Brick could not be finished after its chats were cleared:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/brick-purge', '[Brick purge] A purged Brick could not be finished after its chats were cleared', error);
     }
   }
   return count;

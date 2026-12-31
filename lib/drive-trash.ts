@@ -2,7 +2,6 @@ import { Prisma, type BotFile } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { dropTrashedCopy, goingCopies, idsALinkHolds, inStoredDeletes } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Deleted files (the Drive, approved item 28): a file a person deletes is kept 30 days, the usual time of a file manager's
@@ -157,7 +156,7 @@ export function startDriveSweep(): void {
   const timer = setInterval(() => {
     void (async () => {
       while ((await purgeOldTrash()) >= PURGE_BATCH);
-    })().catch((error) => { console.error('[Drive] Could not clear old deleted files:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/drive-trash', '[Drive] Could not clear old deleted files', error); });
+    })().catch((error) => console.error('[Drive] Could not clear old deleted files:', error instanceof Error ? error.message : 'unknown'));
   }, SWEEP_EVERY_MS);
   timer.unref?.();
   slot[SLOT] = timer;

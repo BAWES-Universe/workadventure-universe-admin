@@ -16,7 +16,6 @@ import { carriedOnFrom } from '@/lib/computer-continue';
 import { getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { checkFileById, copiedPath, copyCommand, failureOfExit, judgeSnapshotFile, linkOk, removeCommand, type CopyFailure, type SnapshotFile } from '@/lib/computer-job-files';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The broker (build handoff v2, section 5): how the bot server's runner reaches a computer without ever holding Agent37's key.
@@ -250,7 +249,6 @@ async function prepareClaimed(jobId: string, address: string, now: Date, claim: 
     }
   } catch (error) {
     console.error('[Computer] Could not prepare a machine:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer-broker', '[Computer] Could not prepare a machine', error);
     await endOwnKey(jobId, minted.token, now, claim, ownerEpoch);
     return { ok: false, reason: 'failed' };
   }
@@ -321,7 +319,6 @@ async function gitLoginFor(jobId: string, generation: number, now: Date, epoch: 
     return command ? { on: true, command } : off;
   } catch (error) {
     console.error('[Computer] Could not prepare a git login:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer-broker', '[Computer] Could not prepare a git login', error);
     return off;
   }
 }
@@ -433,7 +430,6 @@ export async function startTurn(jobId: string, text: unknown, signal?: AbortSign
     ready = fresh;
   } catch (error) {
     console.error('[Computer] Could not get a turn ready to start:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer-broker', '[Computer] Could not get a turn ready to start', error);
     await releaseOnJob(job.jobId, 'turnClaimedAt', claim);
     return { ok: false, reason: 'failed' };
   }
@@ -511,7 +507,6 @@ export async function startTurn(jobId: string, text: unknown, signal?: AbortSign
   } catch (error) {
     clearTimeout(timer);
     console.error('[Computer] Could not start a turn:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer-broker', '[Computer] Could not start a turn', error);
     if (!sessionId) {
       // The agent said no (an answer that is not a stream), or the machine was never reached: no turn was opened, the mark goes and the start can be
       // asked again. Anything else (a connection that broke, a limit that ran out, a server error) may have left a turn running that nothing names:
@@ -549,7 +544,6 @@ async function endJobOfUnknownTurn(jobId: string, epoch: number): Promise<Unknow
     return done.job && ['done', 'failed', 'stopped'].includes(done.job.status) && !done.stale ? 'ended' : 'unresolved';
   } catch (error) {
     console.error('[Computer] Could not end a job whose first turn has no id:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer-broker', '[Computer] Could not end a job whose first turn has no id', error);
     return 'unresolved';
   }
 }
@@ -739,7 +733,6 @@ async function cancelOrFence(job: Live, provider: NonNullable<ReturnType<typeof 
       return true;
     } catch (error) {
       console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/computer-broker', '[Computer] Could not cancel a turn', error);
     }
   }
   await fenceMachine(job.botId);
@@ -770,7 +763,6 @@ export async function cancelJobTurn(jobId: string, owner: { epoch: EpochSaid; re
     await provider.cancelTurn(row.providerRef, named);
   } catch (error) {
     console.error('[Computer] Could not cancel a turn:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer-broker', '[Computer] Could not cancel a turn (stopping a job)', error);
     return { ok: false, reason: 'failed' };
   }
   return { ok: true, cancelled: true };
@@ -792,7 +784,6 @@ export async function reattachJobTurn(jobId: string, signal?: AbortSignal, owner
       return { ok: false, reason: 'no_turn' };
     }
     console.error('[Computer] Could not reconnect to a turn:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/computer-broker', '[Computer] Could not reconnect to a turn', error);
     return { ok: false, reason: 'failed' };
   }
 }

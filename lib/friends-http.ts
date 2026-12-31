@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from './auth';
 import { FriendsError } from './friends';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Wraps a friends service route. These are called by the game's pusher with ADMIN_API_TOKEN, on behalf of
@@ -21,7 +20,6 @@ export function friendsRoute(name: string, handler: (request: NextRequest) => Pr
         return NextResponse.json({ error: error.code }, { status: error.status });
       }
       console.error(`Error in ${name}:`, error);
-      reportFailure('lib/friends-http', `Error in ${name}`, error);
       return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
     }
   };

@@ -2,7 +2,6 @@ import { NextRequest } from 'next/server';
 import { prisma } from './db';
 import { getSessionId, getSessionData } from './auth-token';
 import { isSuperAdmin } from './super-admin';
-import { reportFailure } from '@/lib/report-failure';
 
 export interface SessionUser {
   id: string;
@@ -57,7 +56,6 @@ export async function getSessionUser(request: NextRequest): Promise<SessionUser 
     };
   } catch (error) {
     console.error('Get session user error:', error instanceof Error ? error.message : 'Unknown error');
-    reportFailure('lib/auth-session', 'Get session user error', error);
     return null;
   }
 }

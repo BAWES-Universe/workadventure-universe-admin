@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { LONGEST_ACCOUNT_CALL_MS } from '@/lib/agent37/client';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Serial power operations per machine (post-0.5.0 patch 2, B; GPT's eighth note). A stop or sleep that was sent to the provider cannot be withdrawn, and Agent37 gives no
@@ -184,12 +183,12 @@ export async function underPowerOp<T>(id: string, work: (late: { mayLand: () => 
     if (late) {
       const closing = setTimeout(() => {
         clearInterval(beat);
-        void endPowerOp(id).catch((error) => { console.error('[Computer] Could not mark a power operation done:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer-power', '[Computer] Could not mark a power operation done', error); });
+        void endPowerOp(id).catch((error) => console.error('[Computer] Could not mark a power operation done:', error instanceof Error ? error.message : 'unknown'));
       }, timing.marginMs);
       closing.unref?.();
     } else {
       clearInterval(beat);
-      await endPowerOp(id).catch((error) => { console.error('[Computer] Could not mark a power operation done:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer-power', '[Computer] Could not mark a power operation done', error); });
+      await endPowerOp(id).catch((error) => console.error('[Computer] Could not mark a power operation done:', error instanceof Error ? error.message : 'unknown'));
     }
   }
 }

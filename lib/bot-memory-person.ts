@@ -4,7 +4,6 @@ import { prisma } from '@/lib/db';
 import { botStands, purgedUnderLock } from '@/lib/brick-purge-lock';
 import { apartIdOf, currentIdOf, earlierIdOf, isSetAsideId, isEmailId, isMadeFromEmail, nameForBotServer, storedPlayerId, type BotServerAsker } from '@/lib/player-id';
 import { memoryItemsOf, withoutForgotten, withoutItems, MEMORY_ITEM_KINDS, type ForgottenKey, type MemoryItem, type MemoryItemKind } from '@/lib/bot-memory-items';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A person's own view of what a bot remembers about them, and their Forget (game #2003). It is for the person alone:
@@ -81,10 +80,7 @@ export interface MyMemory {
 /** What the bot remembers about this person, from every row it keeps for them, without what they forgot. */
 export async function listMyMemory(botId: string, who: Remembering): Promise<MyMemory> {
   // What the release before #505 wrote under their email since the move is theirs to see too; a read still answers without it
-  await adoptEmailRows(botId).catch((error: unknown) => {
-    console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/bot-memory-person', 'Error moving earlier memory to the saved id', error);
-  });
+  await adoptEmailRows(botId).catch((error: unknown) => console.error('Error moving earlier memory to the saved id:', error instanceof Error ? error.message : 'unknown'));
   const rows = await prisma.botsMemory.findMany({ where: rowsWhere(botId, who), select: { userUuid: true, userId: true, memories: true } });
   const forgotten = await forgottenFor(botId, rows);
   const seen = new Set<string>();
@@ -498,7 +494,6 @@ export async function botServerAsker(botId: string, savedIds: boolean, sent: Rea
   // Only extra names: a failed look-up leaves those Forgets waiting and never fails the save or the check that asked
   const known = await addressesForUnnamed(botId, sent).catch((error: unknown) => {
     console.error('Error looking up addresses for a Forget:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/bot-memory-person', 'Error looking up addresses for a Forget', error);
     return new Map<string, string>();
   });
   return { savedIds, emails: new Map([...known, ...sent]) };

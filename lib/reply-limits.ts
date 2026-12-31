@@ -6,7 +6,6 @@ import { textReserve } from '@/lib/voice-limit-values';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { runningExtra } from '@/lib/meter-grants';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
-import { reportFailure } from '@/lib/report-failure';
 import { activeMember } from '@/lib/brick-members';
 import { takesMyKey, answersNow } from '@/lib/brick-own-key';
 
@@ -119,7 +118,7 @@ export interface ReplySlot {
 export async function closeRepliesAsk(personId: string, now: Date): Promise<void> {
   await prisma.meterRequest
     .updateMany({ where: { personId, what: 'replies', answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now } })
-    .catch((error) => { console.error('Error closing an answered ask for more replies:', error); reportFailure('lib/reply-limits', 'Error closing an answered ask for more replies', error); });
+    .catch((error) => console.error('Error closing an answered ask for more replies:', error));
 }
 
 /**
@@ -224,7 +223,7 @@ export async function checkReplyAllowance(
     if (!greeting) {
       await prisma.botReplyLimitHit
         .createMany({ data: [{ botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: resetsAt }], skipDuplicates: true })
-        .catch((error) => { console.error('Error remembering a reached reply limit:', error); reportFailure('lib/reply-limits', 'Error remembering a reached reply limit', error); });
+        .catch((error) => console.error('Error remembering a reached reply limit:', error));
     }
     return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}) };
   }

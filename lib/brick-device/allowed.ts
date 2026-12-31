@@ -1,13 +1,36 @@
+import { prisma } from '@/lib/db';
+import { digestOf, SEALED_ALGORITHM } from './crypto';
+
 /**
- * Who may link a device while the device's own key storage is not yet proven (device link contract v2.2, part 7):
- * only the accounts named in BRICK_DEVICE_TEST_ACCOUNTS (their email or account id, separated by commas). Empty, which
- * is how it starts, means nobody. A safety fence, not a feature switch: it goes away when part 7 is met.
+ * Who may link a device. Two lists, both empty at first, which means nobody:
+ *  - BRICK_DEVICE_TEST_ACCOUNTS: the test accounts (their email or account id), with either kind of device key.
+ *  - BRICK_DEVICE_SEALED_KEYS: the SHA-256 (hex) of each allowed sealed key's text. Any account may link one of these.
+ * Any other account with any other key may not. A safety fence, not a feature switch.
  */
-export function mayLinkDevice(user: { id: string; email?: string | null }): boolean {
-  const named = (process.env.BRICK_DEVICE_TEST_ACCOUNTS || '')
+const listed = (value: string | undefined): string[] =>
+  (value || '')
     .split(',')
     .map((entry) => entry.trim().toLowerCase())
     .filter(Boolean);
-  if (named.length === 0) return false;
+
+function isTestAccount(user: { id: string; email?: string | null }): boolean {
+  const named = listed(process.env.BRICK_DEVICE_TEST_ACCOUNTS);
   return named.includes(user.id.toLowerCase()) || (!!user.email && named.includes(user.email.toLowerCase()));
+}
+
+/** Whether any sealed key is allowed at all, so that an account that isn't a test one could link something. */
+export const someSealedKeyListed = (): boolean => listed(process.env.BRICK_DEVICE_SEALED_KEYS).length > 0;
+
+/** May this person link, or stay linked with, this device? Without a device: whether they are a test account. */
+export function mayLinkDevice(user: { id: string; email?: string | null }, device?: { publicKey: string; algorithm: string } | null): boolean {
+  if (isTestAccount(user)) return true;
+  return device?.algorithm === SEALED_ALGORITHM && listed(process.env.BRICK_DEVICE_SEALED_KEYS).includes(digestOf(device.publicKey));
+}
+
+/** The same for the device behind a link being made, found by the link's secret. */
+export async function mayLinkWith(user: { id: string; email?: string | null }, secret: string | null | undefined): Promise<boolean> {
+  if (isTestAccount(user)) return true;
+  if (!someSealedKeyListed() || !secret) return false;
+  const device = await prisma.brickDevicePairing.findUnique({ where: { secretDigest: digestOf(secret) }, select: { publicKey: true, algorithm: true } });
+  return mayLinkDevice(user, device);
 }

@@ -4,7 +4,6 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { derivedKey } from '@/lib/encryption';
 import { CopyOutcomeUnknown, SavedCopyMissing, deleteSealed, listSealed, openSealedStream, storeSealed, type Sealed } from '@/lib/agent37/saved-copies';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The versioned copies of a Brick computer's home folder that cold storage keeps (lib/computer-cold.ts).
@@ -176,7 +175,7 @@ async function writeArchive(botId: string, archive: ReadableStream<Uint8Array>, 
         await prisma.computerArchive
           .upsert({ where: { id }, create: { id, botId, generation, state: 'superseded', objectKey: row.objectKey, deletionSince: new Date() }, update: { state: 'superseded' } })
           .then(() => markWaiting([id], new Date()))
-          .catch((recordError) => { console.error('[Computer] A copy’s object could not be deleted and its record could not be written; the purge and the sweep look for it by listing:', recordError instanceof Error ? recordError.message : 'unknown'); reportFailure('lib/computer-archives', '[Computer] A copy’s object could not be deleted and its record could not be wri…', recordError); });
+          .catch((recordError) => console.error('[Computer] A copy’s object could not be deleted and its record could not be written; the purge and the sweep look for it by listing:', recordError instanceof Error ? recordError.message : 'unknown'));
       }
       throw error;
     } finally {
@@ -285,7 +284,6 @@ export async function pruneArchives(botId: string, keepId: string | null = null,
       await store.remove([row.objectKey, `${row.objectKey}.new`]);
     } catch (error) {
       console.error('[Computer] Could not delete an old copy:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/computer-archives', '[Computer] Could not delete an old copy', error);
       // A row left `superseded` by an older version has no time written: its wait begins here, so it can be read like any other
       await markWaiting([row.id], now).catch(() => undefined);
       continue;
@@ -441,12 +439,12 @@ async function swapStrayState(before: Prisma.JsonValue | null, value: Prisma.Inp
 async function noteStrayFailure(now: Date, before: Prisma.JsonValue | null): Promise<void> {
   const state = strayStateOf(before);
   await swapStrayState(before, { after: state.after ?? null, failingSince: (state.failingSince ?? now).toISOString() }).catch((error) =>
-    { console.error('[Computer] Could not write down that the sweep for stray copies failed to delete:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer-archives', '[Computer] Could not write down that the sweep for stray copies failed to delete', error); },
+    console.error('[Computer] Could not write down that the sweep for stray copies failed to delete:', error instanceof Error ? error.message : 'unknown'),
   );
 }
 /** A pass that deleted everything writes the place alone, which clears a failure (unless a newer pass wrote since this one read). */
 async function writeStrayCursor(after: string | null, before: Prisma.JsonValue | null): Promise<void> {
-  await swapStrayState(before, { after }).catch((error) => { console.error('[Computer] Could not write down how far the sweep for stray copies has looked:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer-archives', '[Computer] Could not write down how far the sweep for stray copies has looked', error); });
+  await swapStrayState(before, { after }).catch((error) => console.error('[Computer] Could not write down how far the sweep for stray copies has looked:', error instanceof Error ? error.message : 'unknown'));
 }
 const COPY_OBJECT = /^computer-cold\/[^/]+\/\d+\.([0-9a-f-]{36})\.ubc(?:\.new)?$/;
 
